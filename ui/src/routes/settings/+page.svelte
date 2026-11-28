@@ -29,6 +29,7 @@
 	import ConnectedApps from '#lib/components/inbox/ConnectedApps.svelte';
 	import ClinvarSwitch from '#lib/components/ClinvarSwitch.svelte';
 	import DueAnswers from '#lib/components/DueAnswers.svelte';
+	import RecoveryCodes from '#lib/components/pages2/RecoveryCodes.svelte';
 	import CalendarFeed from './CalendarFeed.svelte';
 	import { ago, day } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
@@ -214,8 +215,7 @@
 			<h3>{t('i2_rc')}<span class="r">{codesLeft != null ? tf('i2_rc_left', { n: codesLeft }) : ''}</span></h3>
 			<div class="muted" style="font-size:12px">{t('i2_rc_d')}</div>
 			{#if codes}
-				<div class="p2secret" style="margin-top:8px;columns:2" aria-live="polite" tabindex="-1" bind:this={codesEl}>{#each codes as c (c)}<div>{c}</div>{/each}</div>
-				<div class="note" style="margin-top:6px;color:var(--watch)">{t('i2_rc_once')}</div>
+				<div class="rc"><RecoveryCodes {codes} name={app.me?.household.name || app.me?.user.display_name || ''} bind:el={codesEl} /></div>
 			{/if}
 			<div class="p2row" style="margin-top:8px">
 				<!-- With no code left there is nothing to replace, so the first set needs no warning. -->
@@ -361,6 +361,11 @@
 <StepUpDialog />
 
 <style>
+	.rc {
+		display: grid;
+		gap: 8px;
+		margin-top: 8px;
+	}
 	.cols {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr) 400px;

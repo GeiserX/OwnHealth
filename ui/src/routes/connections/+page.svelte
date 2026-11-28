@@ -12,7 +12,6 @@
 	import { disconnectConnector, hideConnection, listSourceHealth, reconnectConnector, type DisconnectOut } from '#lib/api/connections';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { ago, day } from '#lib/components/pages2/fmt';
@@ -227,7 +226,6 @@
 
 <PageHeader title={t('con_nav')} sub={t('con_sub')}>
 	{#snippet right()}
-		<PhaseChip phase="v1.0" />
 		{#if mayManageConnections(app.me?.profiles)}<a class="btn" href="/connections/wearables">{t('ow_setup_index')}</a>{/if}
 		<a class="btn" href="/inbox">{t('fu_inbox')}</a>
 		{#if manageable(app.me?.profiles ?? []).length}<a class="btn pri" id="con-add" href="/connections/add">{t('con_add')}</a>{/if}

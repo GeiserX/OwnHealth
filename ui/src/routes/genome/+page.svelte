@@ -4,7 +4,6 @@
 	import '#lib/components/pages2/pages2.css';
 	import { dismissReview, getGenomeView, listReview, lookupVariant, setGenomeConsent } from '#lib/api';
 	import type { GenomeFindingFull, GenomeView, PgxStale, ReviewItem } from '#lib/api/types';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
@@ -161,7 +160,6 @@
 		</div>
 	</div>
 	<div class="right">
-		<PhaseChip phase="v0.1" /><PhaseChip phase={t('i2_gen_ph')} />
 		{#if !canRaw}<span class="dim" style="font-size:11.5px">{t('i2_lookup_noraw')}</span>{/if}
 		<button class="btn" onclick={() => (lookupOpen = !lookupOpen)} aria-expanded={lookupOpen} disabled={!canRaw}>{t('i2_lookup')}</button>
 	</div>

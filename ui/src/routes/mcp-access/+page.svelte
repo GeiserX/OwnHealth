@@ -6,7 +6,6 @@
 	import { listConsents, type OAuthConsentOut } from '#lib/api/inbox';
 	import type { AuditChainOut, AuditOut, AuditWhoOut, TokenOut, TokenUsage } from '#lib/api/types';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, scopeText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
@@ -132,7 +131,6 @@
 		<div class="sub">{t('i2_mcp_sub1')} <span class="mono">/mcp</span> {t('i2_mcp_sub2')}</div>
 	</div>
 	<div class="right">
-		<PhaseChip phase={t('i2_mcp_ph1')} /><PhaseChip phase={t('i2_mcp_ph2')} />
 		<a class="btn" href="/settings#ca-h">{t('fu_ca')}</a>
 		<button class="btn pri" onclick={() => (creating = !creating)} aria-expanded={creating}>{t('i2_tok_new')}</button>
 	</div>
