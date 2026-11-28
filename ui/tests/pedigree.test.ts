@@ -199,6 +199,28 @@ test('a condition reads with its detail: the kind first, then which one', () => 
 	}
 });
 
+test('an imported text that only repeats the kind name shows the name once', () => {
+	// a portal sends the breast cancer code with the text "Breast cancer": the importer keeps that text
+	const names = ['breast cancer', 'cáncer de mama', 'Brustkrebs', 'breast ca.', 'ca. mama'];
+	assert.equal(conditionLabel('breast cancer', 'cancer_breast', 'Breast cancer', names), 'breast cancer');
+	assert.equal(conditionLabel('cáncer de mama', 'cancer_breast', ' BREAST CANCER ', names), 'cáncer de mama');
+	assert.equal(conditionLabel('cáncer de mama', 'cancer_breast', 'triple negative', names), 'cáncer de mama: triple negative');
+
+	const imported = { kind: 'cancer_breast', text: 'Breast cancer', en: 'breast cancer', es: 'cáncer de mama', short_en: 'breast ca.', short_es: 'ca. mama', group: 'cancer', onset_age: 44, onset_approx: false };
+	const ped: Pedigree = { ...rivera, nodes: [node({ id: 'g', relationship: 'MTH', label: { en: 'mother', es: 'madre' }, generation: -1, slot: 35, sex_at_birth: 'female', conditions: [imported] as PedigreeNode['conditions'] })] };
+	for (const [lang, line, title] of [
+		['en', 'breast ca. 44', 'breast cancer (44)'],
+		['es', 'ca. mama 44', 'cáncer de mama (44)']
+	] as const) {
+		const g = layout(ped, lang, false, words).nodes.find((n) => n.id === 'g')!;
+		assert.ok(g.lines.includes(line), `${lang}: ${g.lines.join(' | ')}`);
+		assert.ok(g.title.includes(title) && !/Breast cancer/.test(g.title), `${lang}: ${g.title}`);
+	}
+	const rel = (c: string) => ({ MTH: 'mother' })[c] ?? c;
+	const kind = (k: string) => ({ cancer_breast: 'breast ca.' })[k] ?? k;
+	assert.equal(patternWho({ members: ['g'], rel: ['MTH'], kinds: ['cancer_breast'] }, ped.nodes, rel, kind), 'mother · breast ca.');
+});
+
 test('a pattern names the detail of the conditions it rests on, and only those', () => {
 	const nodes = [
 		{ id: 'm', conditions: [{ kind: 'hereditary_variant', text: 'BRCA2' }, { kind: 't2d', text: 'LADA' }] },

@@ -789,8 +789,9 @@ async fn a_recorded_decision_prints_beside_its_medicine_without_its_reason() -> 
 }
 
 /// A relative's condition detail (which gene, which cancer) prints beside them in the pattern that
-/// condition feeds, as the Family screen shows it. A detail on a condition the pattern does not rest
-/// on stays out, and a relative whose condition has none prints alone.
+/// condition feeds: "mother (BRCA2 c.5946del)". A detail on a condition the pattern does not rest on
+/// stays out, a relative whose condition has none prints alone, and so does one whose text only
+/// repeats the kind's name (a portal's "Breast cancer" on cancer_breast).
 #[tokio::test]
 async fn a_family_pattern_names_the_detail_of_the_condition_it_rests_on() -> R {
     let s = seeded().await?;
@@ -803,7 +804,10 @@ async fn a_family_pattern_names_the_detail_of_the_condition_it_rests_on() -> R {
         "alex",
         "alex",
         "MTH",
-        vec![with("hereditary_variant", 40, "BRCA2 c.5946del")],
+        vec![
+            with("hereditary_variant", 40, "BRCA2 c.5946del"),
+            with("cancer_breast", 44, "Breast cancer"),
+        ],
         None,
     )
     .await?;
@@ -832,6 +836,8 @@ async fn a_family_pattern_names_the_detail_of_the_condition_it_rests_on() -> R {
         };
         assert_eq!(row("fam.variant")["relatives"], mother, "{lang}: {m}");
         assert_eq!(row("fam.ascvd")["relatives"], father, "{lang}: {m}");
+        let alone = mother.split(' ').next().unwrap_or_default();
+        assert_eq!(row("fam.hboc")["relatives"], alone, "{lang}: {m}");
         let lines = check_sheet(&m, lang);
         // the cell wraps, so its words are read across the lines
         let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();

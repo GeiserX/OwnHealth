@@ -22,7 +22,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { addEach, asksSex, conditionLabel, detailHint, fromHousehold, layout, needsDetail, patternWho, sexOnRelChange, type Box } from '#lib/logic/pedigree';
+	import { addEach, asksSex, conditionLabel, detailHint, fromHousehold, kindNames, layout, needsDetail, patternWho, sexOnRelChange, type Box } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -206,6 +206,8 @@
 		const k = catalog?.conditions.find((x) => x.kind === kind);
 		return k ? k[lang] : kind;
 	};
+	// a condition with its detail, unless the detail only repeats the kind's name (an imported "Breast cancer")
+	const condLabel = (c: { kind: string; text?: string | null }) => conditionLabel(condName(c.kind), c.kind, c.text, kindNames(catalog?.conditions.find((x) => x.kind === c.kind)));
 	// a pattern's relatives and kinds, each kind with the details its relatives gave: "padre · variante gen. (BRCA2)"
 	const patternLine = (p: { members: string[]; rel: string[]; kinds: string[] }) => patternWho(p, ped.data?.nodes ?? [], relLabel, kindLabel);
 
@@ -245,7 +247,7 @@
 		const bits: string[] = [];
 		if (m.deceased) bits.push(m.death_age == null ? '†' : `† ${m.death_age}`);
 		else if (m.born_year != null) bits.push(String(m.born_year));
-		for (const c of m.conditions) bits.push(conditionLabel(condName(c.kind), c.kind, c.text) + (c.onset_age == null ? '' : ` (${c.onset_approx ? '~' : ''}${c.onset_age})`));
+		for (const c of m.conditions) bits.push(condLabel(c) + (c.onset_age == null ? '' : ` (${c.onset_approx ? '~' : ''}${c.onset_age})`));
 		return bits.length ? `${head} · ${bits.join(', ')}` : head;
 	};
 </script>
@@ -360,9 +362,12 @@
 							{#each catalog.conditions as k (k.kind)}<option value={k.kind}>{cap(k[lang])}</option>{/each}
 						</select>
 						<input class="p2in detail" aria-label={t(detailHint(c.kind))} placeholder={t(detailHint(c.kind))} bind:value={c.text} maxlength="200" required={needsDetail(c.kind)} />
-						<label class="inline">{t('fam_onset')}<input class="p2in num" type="number" min="0" max="130" bind:value={c.onset_age} /></label>
-						<label class="check"><input type="checkbox" bind:checked={c.onset_approx} disabled={c.onset_age == null} /> {t('fam_approx')}</label>
-						<button class="btn" type="button" aria-label={t('fam_cond_remove')} title={t('fam_cond_remove')} onclick={() => draft?.conditions.splice(i, 1)}>✕</button>
+						<!-- onset, approximate and remove wrap as one, so the ✕ never sits alone under the next row -->
+						<span class="tail">
+							<label class="inline">{t('fam_onset')}<input class="p2in num" type="number" min="0" max="130" bind:value={c.onset_age} /></label>
+							<label class="check"><input type="checkbox" bind:checked={c.onset_approx} disabled={c.onset_age == null} /> {t('fam_approx')}</label>
+							<button class="btn" type="button" aria-label={t('fam_cond_remove')} title={t('fam_cond_remove')} onclick={() => draft?.conditions.splice(i, 1)}>✕</button>
+						</span>
 					</div>
 				{/each}
 				<button class="btn" type="button" onclick={() => draft?.conditions.push({ kind: 'mi', text: null, onset_age: null, onset_approx: false })}>{t('fam_cond_add')}</button>
@@ -550,9 +555,17 @@
 	.num {
 		width: 84px;
 	}
+	/* wide enough for its longest hint ("which cancer (for example, lung)"): the controls after it wrap
+	   to the next line before the hint is cut */
 	.cond .detail {
-		flex: 1;
-		min-width: 160px;
+		flex: 1 1 240px;
+		min-width: 240px;
+	}
+	.cond .tail {
+		display: inline-flex;
+		flex-wrap: nowrap;
+		align-items: center;
+		gap: 8px;
 	}
 	label.check,
 	label.inline {
@@ -585,6 +598,14 @@
 		}
 		.drawer select.p2in {
 			width: 100%;
+		}
+		/* a phone keeps the onset on its own line, approximate and remove together under it */
+		.cond .tail {
+			flex: 1 1 100%;
+			flex-wrap: wrap;
+		}
+		.cond .tail > label.inline {
+			flex: 1 1 100%;
 		}
 	}
 </style>

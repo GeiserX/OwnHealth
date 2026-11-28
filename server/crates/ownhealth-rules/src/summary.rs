@@ -596,10 +596,23 @@ fn due_rows(doc: &Value, areas: &[String], l: &Map<String, Value>, pack: &str) -
         .collect()
 }
 
+/// Whether `text` is only one of the kind's catalog names, short names included, in any language:
+/// trimmed, compared without case.
+fn repeats_name(kind: Option<&ownhealth_core::family::ConditionKind>, text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    kind.is_some_and(|k| {
+        k.names()
+            .into_iter()
+            .chain(k.shorts())
+            .any(|(_, n)| n.trim().to_lowercase() == text)
+    })
+}
+
 /// The family slot from a rendered ownhealth.family/v1 document built from the person's own family
 /// history (never its hints): the listed patterns, each with the relatives it names, or why it could
-/// not be checked. A relative reads with the details they gave for the kinds the pattern matched,
-/// as the Family screen shows them: "mother (BRCA2)".
+/// not be checked. Each relative carries the details they gave for the kinds the pattern matched:
+/// "mother (BRCA2)". A detail that only repeats one of the kind's catalog names (a portal's "Breast
+/// cancer" on cancer_breast) is no detail.
 fn family_rows(doc: &Value, ids: &[String], lang: &str, relatives: &[crate::family::Relative]) -> Result<Vec<Value>> {
     let cat = ownhealth_core::family::catalog()?;
     Ok(doc["items"]
@@ -634,6 +647,7 @@ fn family_rows(doc: &Value, ids: &[String], lang: &str, relatives: &[crate::fami
                 for c in member.into_iter().flat_map(|m| &m.conditions) {
                     if let Some(t) = c.text.as_deref().map(str::trim).filter(|t| !t.is_empty())
                         && kinds.contains(&c.kind.as_str())
+                        && !repeats_name(cat.condition(&c.kind), t)
                         && !details.contains(&t)
                     {
                         details.push(t);
