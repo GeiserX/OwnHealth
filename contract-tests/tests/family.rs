@@ -473,3 +473,72 @@ async fn invites_that_claim_a_profile() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> anyhow::Result<()> {
+    let c = Client::new()?;
+    let u = uniq();
+    let r = c
+        .post(
+            "/api/household/profiles",
+            &json!({"display_name": format!("Marta{u} Rivra"), "role": "guardian", "relationship": "sibling",
+                    "birth_date": "1984-03-02", "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?
+        .expect(201)?;
+    let slug = r.json["slug"].as_str().context("slug")?.to_string();
+    let fixed = format!("Marta{u} Rivera Ortega");
+    let r = c
+        .put(
+            &format!("/api/profiles/{slug}/identity"),
+            &json!({"display_name": fixed, "birth_date": "1984-02-03", "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?
+        .expect(200)?;
+    assert_eq!(
+        r.json,
+        json!({"ok": true, "slug": slug, "changed": ["display_name", "birth_date"]})
+    );
+    let profiles = c.get("/api/profiles").await?.expect(200)?.json;
+    let p = profile(&profiles, &slug).context("corrected profile")?;
+    assert_eq!(
+        (p["display_name"].clone(), p["relationship"].clone()),
+        (json!(fixed), json!("sibling"))
+    );
+    let hh = c.get("/api/household").await?.expect(200)?.json;
+    let hp = profile(&hh["profiles"], &slug).context("household profile")?;
+    assert_eq!(hp["birth_date"], "1984-02-03");
+    // a relationship outside the list is refused
+    let r = c
+        .post(
+            "/api/household/profiles",
+            &json!({"display_name": "Cousin", "role": "guardian", "relationship": "cousin"}),
+        )
+        .await?;
+    assert_eq!(r.status, 422);
+    // Alex is a viewer of Sam's profile and Carmen's caregiver: neither may correct it
+    for other in ["sam", "carmen"] {
+        let r = c
+            .put(
+                &format!("/api/profiles/{other}/identity"),
+                &json!({"display_name": "Someone Else"}),
+            )
+            .await?;
+        assert_eq!((r.status, r.code()), (403, Some("forbidden")), "{other}");
+    }
+    let audit = c.audit(500).await?;
+    let row = audit
+        .iter()
+        .find(|e| e["action"] == "profile_change" && e["profile"] == json!(slug))
+        .context("profile_change row")?;
+    assert_eq!(row["tool"], "PUT /api/profiles/identity");
+    let args = row["args_summary"].as_str().unwrap_or_default();
+    assert!(
+        args.starts_with("display_name=h:")
+            && args.contains(";birth_date=h:")
+            && !args.contains("Marta"),
+        "{args}"
+    );
+    Ok(())
+}
