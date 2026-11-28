@@ -73,3 +73,10 @@ test('switching kind keeps what was typed, and coming back brings it again', () 
 	f = switchKind(drafts, 'medication', f, 'condition', fresh);
 	assert.deepEqual(f, { text: 'Migraine' });
 });
+
+test('a vaccine dose typed in a number field is sent as a number', () => {
+	// a number input binds a number, not text: the form must not fail on it
+	const f = { vaccine: 'Tetanus', occurred: '', dose_number: 2 } as unknown as Fields;
+	assert.deepEqual(recordBody('immunization', f, today), { vaccine: 'Tetanus', occurred: null, dose_number: 2 });
+	assert.equal(recordBody('immunization', { vaccine: 'Tetanus', dose_number: null } as unknown as Fields, today).dose_number, null);
+});

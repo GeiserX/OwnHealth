@@ -33,7 +33,8 @@ export const FIELDS: Record<EntryKind, Field[]> = {
 	smoking: [['date', 'me_f_date', 'date', true]]
 };
 
-const val = (f: Fields, k: string) => (f[k] ?? '').trim() || null;
+// a number input binds a number, not text, so every value is read as text first
+const val = (f: Fields, k: string) => String(f[k] ?? '').trim() || null;
 
 /**
  * A medicine is stopped when the person says they no longer take it (`no_longer`, with or without an end
