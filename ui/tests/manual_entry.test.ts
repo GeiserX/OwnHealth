@@ -1,4 +1,5 @@
-// The hand-entry form (ManualEntry.svelte) reads every field through fieldText and fieldNumber.
+// The hand-entry form (ManualEntry.svelte) reads every field through fieldText and fieldNumber. No
+// component harness runs Svelte here, so e2e/manual_vaccine.spec.ts covers the form's own save.
 // Svelte's bind:value gives a string for a text or date input, but a number (or null when empty) for a
 // number input, so a vaccine's dose number reaches the form as a number. A correction pre-fills every
 // field as text, and a field the person never touched is undefined.
@@ -34,14 +35,4 @@ test('text is trimmed, and a correction pre-filled as text still sends a number'
 test('text that is not a number sends no number', () => {
 	assert.equal(fieldNumber('abc'), null);
 	assert.equal(fieldNumber(Number.NaN), null);
-});
-
-// The form itself reads its fields through these two, for every kind and for a correction.
-import { readFileSync } from 'node:fs';
-
-test('ManualEntry reads its fields through fieldText and its number fields through fieldNumber', () => {
-	const src = readFileSync(new URL('../src/lib/components/ManualEntry.svelte', import.meta.url), 'utf8');
-	assert.match(src, /const val = \(k: string\) => fieldText\(f\[k\]\);/);
-	assert.match(src, /type === 'number' \? fieldNumber\(f\[k\]\) : val\(k\)/);
-	assert.doesNotMatch(src, /\.trim\(\) \|\| null/);
 });
