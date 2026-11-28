@@ -804,7 +804,7 @@ fn es_identity_slip(patient_lines: &[&'static str]) -> Vec<u8> {
 #[tokio::test]
 async fn spanish_identity_layouts_find_the_full_name_profile() -> R {
     fake_normalizer();
-    let cases: [(&str, &[&'static str], &str); 9] = [
+    let cases: [(&str, &[&'static str], &str); 10] = [
         // public health lab: surnames and given name on one line
         (
             "apellidos-one-line",
@@ -842,6 +842,12 @@ async fn spanish_identity_layouts_find_the_full_name_profile() -> R {
         (
             "value-on-next-line",
             &["Nombre:", "ALEX RIVERA ORTEGA", "Fecha nacimiento:", "14/05/1979"],
+            "matched",
+        ),
+        // surnames and a one-word given name, each under its own lone label
+        (
+            "one-word-name-on-next-line",
+            &["Apellidos:", "RIVERA ORTEGA", "Nombre:", "ALEX", "F. Nac: 14/05/1979"],
             "matched",
         ),
         // someone else's page in the same layout

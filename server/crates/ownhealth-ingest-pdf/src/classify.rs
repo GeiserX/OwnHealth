@@ -224,8 +224,18 @@ const LABELS: [(&str, &[&str]); 8] = [
         ],
     ),
     // Spanish public health labs print the surnames apart from the given name; `classify` joins them
-    ("surname", &["apellidos", "apellido", "primer apellido"]),
-    ("surname2", &["segundo apellido"]),
+    (
+        "surname",
+        &[
+            "apellidos",
+            "apellido",
+            "primer apellido",
+            "1er apellido",
+            "1o apellido",
+            "apellido 1",
+        ],
+    ),
+    ("surname2", &["segundo apellido", "2o apellido", "apellido 2"]),
     (
         "birth",
         &[
@@ -233,6 +243,12 @@ const LABELS: [(&str, &[&str]); 8] = [
             "f.nacimiento",
             "fecha de nacimiento",
             "fecha nacimiento",
+            "f. de nacimiento",
+            "f. de nac.",
+            "f. de nac",
+            "fecha de nac.",
+            "fecha de nac",
+            "nacimiento",
             "f. nac.",
             "f. nac",
             "f.nac.",
@@ -333,6 +349,8 @@ const LABELS: [(&str, &[&str]); 8] = [
             "nhc",
             "dni",
             "procedencia",
+            // ends a birth label's search: `Lugar de nacimiento: MURCIA` is no date
+            "lugar de nacimiento",
         ],
     ),
 ];
@@ -351,6 +369,16 @@ const STAFF: [&str; 12] = [
     "solicitante",
     "peticionario",
     "physician",
+];
+
+/// A line under a lone name label that holds one of these names a place, not the patient.
+const INSTITUTION: [&str; 6] = [
+    "hospital",
+    "centro",
+    "clinica",
+    "servicio",
+    "laboratorio",
+    "laboratorios",
 ];
 
 /// Words that join a label's parts (`Nombre del médico`); a label whose value is only these is part of
@@ -474,6 +502,10 @@ static TWO_LETTERS: LazyLock<Regex> = LazyLock::new(|| rx(r"[A-Za-zÀ-ÿ]{2}"));
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| rx(r"\d"));
 /// A line that opens with a label of its own (`Médico: ...`), known to the table or not.
 static LABELISH: LazyLock<Regex> = LazyLock::new(|| rx(r"^[^\d:]{1,40}:"));
+/// What ends the previous label's value before a label: its colon, a separator, or a column gap.
+static VALUE_END: LazyLock<Regex> = LazyLock::new(|| rx(r"[:|;,\t]|\s{2,}"));
+/// `del titular:` after a name label: the label names someone else (`Nombre del titular:`).
+static OF_WHOM: LazyLock<Regex> = LazyLock::new(|| rx(r"^\s*(?:de la|del|de)\s+([a-z]+)\s*:"));
 
 /// Lowercase, strip accents, normalise the ordinal sign: for matching only.
 pub fn fold(s: &str) -> String {
@@ -580,10 +612,15 @@ pub fn label_values(line: &str) -> Vec<(&'static str, String)> {
     out
 }
 
-/// The last word before a label, connectors skipped, is a doctor's title (`Médico del paciente:`).
+/// The last word of the label's own words before it, connectors skipped, is a doctor's title
+/// (`Médico del paciente:`). Words up to the previous label's colon, a separator or a column gap are the
+/// previous value (`Medico: SANZ GIL, DR   Paciente:`), not part of this label.
 fn after_staff_word(before: &str) -> bool {
-    before
-        .rsplit(|c: char| !c.is_ascii_lowercase())
+    let own = VALUE_END
+        .find_iter(before)
+        .last()
+        .map_or(before, |m| &before[m.end()..]);
+    own.rsplit(|c: char| !c.is_ascii_lowercase())
         .filter(|w| !w.is_empty())
         .find(|w| !CONNECTORS.contains(w))
         .is_some_and(|w| STAFF.contains(&w))
@@ -609,8 +646,16 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
             let rest = &f[j..];
             let ws = rest.len() - rest.trim_start_matches(char::is_whitespace).len();
             let mut end = j + ws;
+            let mut of_whom = false;
             if f[end..].starts_with(':') {
                 end += 1;
+            } else if NAME_KINDS.contains(kind)
+                && let Some(m) = OF_WHOM.captures(&f[j..])
+            {
+                // `Nombre del titular:`, `Apellidos de la madre:` name someone else and are never read;
+                // `Apellidos del paciente:` is the patient's surname label
+                end = j + m.get(0).map_or(0, |g| g.end());
+                of_whom = m.get(1).is_some_and(|w| w.as_str() != "paciente");
             } else if let Some(r) = f[end..].strip_prefix('(')
                 && let Some(close) = r.find(')')
                 && close <= 24
@@ -634,7 +679,7 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
             }
             taken.push((a, b));
             // still taken: a doctor's name label ends the value before it, it is just never read
-            let kind = if NAME_KINDS.contains(kind) && after_staff_word(&f[..i]) {
+            let kind = if NAME_KINDS.contains(kind) && (of_whom || after_staff_word(&f[..i])) {
                 &"other"
             } else {
                 kind
@@ -665,7 +710,8 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
 }
 
 /// The value printed on the line after a label that stands alone at the end of its line: only a line
-/// that holds no label itself, and only when it reads as that kind of value.
+/// that holds no label itself, and only when it reads as that kind of value. A name of one word comes
+/// back too; `classify` uses it only next to surnames read on the page.
 fn next_line_value(kind: &str, next: &str) -> Option<String> {
     let v = strip_chars(next, " :|;,\t");
     let f = fold(v);
@@ -674,12 +720,15 @@ fn next_line_value(kind: &str, next: &str) -> Option<String> {
     }
     let ok = match kind {
         "name" | "surname" | "surname2" => {
-            // a section heading under the label is not a name; a full name has two words or more
+            // a section heading, a place or a doctor under the label is not the patient's name
             !DIGIT.is_match(v)
                 && !TYPE_WORDS
                     .iter()
                     .any(|(_, ws)| ws.iter().any(|w| has_bounded(&f, w, az)))
-                && (kind != "name" || name_tokens(v).len() >= 2)
+                && !INSTITUTION.iter().any(|w| has_bounded(&f, w, az))
+                && f.split(|c: char| !c.is_ascii_lowercase())
+                    .find(|w| !w.is_empty())
+                    .is_some_and(|w| !STAFF.contains(&w))
         }
         "birth" => parse_date(v).is_some(),
         "collected" | "reported" => parse_datetime(v).is_some(),
@@ -739,6 +788,8 @@ pub fn classify(lines: &[String]) -> Classification {
         c.doc_type = t.to_string();
     }
     let mut given: Option<String> = None;
+    // one word under a lone name label: the given name only when surnames are on the page too
+    let mut given_one_word: Option<String> = None;
     let mut surnames: [Option<String>; 2] = [None, None];
     for (n, line) in lines.iter().enumerate() {
         let mut found = label_values(line);
@@ -748,7 +799,11 @@ pub fn classify(lines: &[String]) -> Classification {
             && !found.iter().any(|(k, _)| k == kind)
             && let Some(v) = lines.get(n + 1).and_then(|next| next_line_value(kind, next))
         {
-            found.push((kind, v));
+            match (*kind, name_tokens(&v).len()) {
+                ("name", 0) => {}
+                ("name", 1) => given_one_word = given_one_word.or(Some(v)),
+                _ => found.push((kind, v)),
+            }
         }
         for (kind, value) in found {
             let name_like = TWO_LETTERS.is_match(&value);
@@ -768,6 +823,9 @@ pub fn classify(lines: &[String]) -> Classification {
                 _ => {}
             }
         }
+    }
+    if given.is_none() && surnames.iter().any(Option::is_some) {
+        given = given_one_word;
     }
     c.patient_name = page_name(&surnames, given);
     for (status, words) in STATUS.iter() {
@@ -1013,6 +1071,40 @@ mod tests {
             // label alone on its line, value on the next
             &["Nombre:", "ALEX RIVERA ORTEGA", "Fecha nacimiento:", "14/05/1979"],
             &["Paciente: RIVERA ORTEGA, ALEX      F. nacimiento:", "14/05/1979"],
+            // ordinal surname labels, on one line or one per line
+            &[
+                "1er Apellido: RIVERA   2º Apellido: ORTEGA   Nombre: ALEX",
+                "F. Nac: 14/05/1979",
+            ],
+            &[
+                "1º Apellido: RIVERA   2º Apellido: ORTEGA   Nombre: ALEX",
+                "F. Nac: 14/05/1979",
+            ],
+            &[
+                "1er Apellido: RIVERA",
+                "2º Apellido: ORTEGA",
+                "Nombre: ALEX",
+                "F. Nac: 14/05/1979",
+            ],
+            &[
+                "Apellido 1: RIVERA",
+                "Apellido 2: ORTEGA",
+                "Nombre: ALEX",
+                "F. Nac: 14/05/1979",
+            ],
+            &[
+                "Apellido 1: RIVERA   Apellido 2: ORTEGA   Nombre: ALEX",
+                "F. Nac: 14/05/1979",
+            ],
+            // a doctor's value that ends in a title does not hide the patient's label after it
+            &[
+                "Medico: SANZ GIL, DR   Paciente: RIVERA ORTEGA, ALEX",
+                "F. nacimiento: 14/05/1979",
+            ],
+            &[
+                "Solicitante: DRA   Nombre: ALEX RIVERA ORTEGA",
+                "F. nacimiento: 14/05/1979",
+            ],
         ] {
             assert_eq!(against_full_name(lines), "matched", "{lines:?}");
         }
@@ -1026,9 +1118,18 @@ mod tests {
             "F.Nac: 14/05/1979",
             "Fecha Nac: 14/05/1979",
             "Fecha nacimiento: 14/05/1979",
+            "F. de nacimiento: 14/05/1979",
+            "F. de nac.: 14/05/1979",
+            "F. de nac: 14/05/1979",
+            "Fecha de nac.: 14/05/1979",
+            "Fecha de nac: 14/05/1979",
+            "Nacimiento: 14/05/1979",
+            // the place of birth is no birth date, and does not hide the one after it
+            "Lugar de nacimiento: MURCIA   F. Nac: 14/05/1979",
         ] {
             assert_eq!(page(&[line]).birth_date, Some(d(1979, 5, 14)), "{line}");
         }
+        assert_eq!(page(&["Lugar de nacimiento: MURCIA"]).birth_date, None);
     }
 
     #[test]
@@ -1100,12 +1201,132 @@ mod tests {
         // nor an address line
         assert_eq!(page(&["Paciente:", "Calle Mayor 12"]).patient_name, None);
         assert_eq!(page(&["Fecha nacimiento:", "RIVERA ORTEGA"]).birth_date, None);
+        // nor a line that opens with a label of its own, known to the table or not
+        assert_eq!(
+            page(&["Paciente:", "Centro: HOSPITAL GENERAL", "F. Nac: 14/05/1979"]).patient_name,
+            None
+        );
+        assert_eq!(page(&["Paciente:", "Remitido por: SANZ GIL PEDRO"]).patient_name, None);
+        // nor a line that holds a known label without a colon
+        assert_eq!(page(&["Nombre:", "Médico SANZ GIL PEDRO"]).patient_name, None);
+        assert_eq!(page(&["Nombre:", "Cobertura PRIVADA SANITAS"]).patient_name, None);
+        // nor an institution or a doctor printed under the label
+        for next in [
+            "HOSPITAL GENERAL UNIVERSITARIO",
+            "Centro de Salud Norte",
+            "Clínica San Rafael",
+            "Dr. Pedro Sanz Gil",
+            "Dra. Elena Ruiz Mora",
+        ] {
+            assert_eq!(
+                page(&["Nombre:", next, "F. Nac: 14/05/1979"]).patient_name,
+                None,
+                "{next}"
+            );
+            assert_eq!(page(&["Paciente:", next]).patient_name, None, "{next}");
+        }
         // a lone surname on the next line is read
         assert_eq!(
             page(&["Apellidos:", "RIVERA ORTEGA", "Nombre: ALEX"])
                 .patient_name
                 .as_deref(),
             Some("RIVERA ORTEGA, ALEX")
+        );
+    }
+
+    #[test]
+    fn a_one_word_given_name_under_its_label_joins_the_surnames() {
+        for lines in [
+            &["Apellidos:", "RIVERA ORTEGA", "Nombre:", "ALEX", "F. Nac: 14/05/1979"][..],
+            &["Apellidos: RIVERA ORTEGA", "Nombre:", "ALEX", "F. Nac: 14/05/1979"],
+            &["Nombre:", "ALEX", "Apellidos:", "RIVERA ORTEGA", "F. Nac: 14/05/1979"],
+            &[
+                "Nombre:",
+                "ALEX",
+                "Primer apellido: RIVERA",
+                "Segundo apellido: ORTEGA",
+                "F. Nac: 14/05/1979",
+            ],
+        ] {
+            assert_eq!(against_full_name(lines), "matched", "{lines:?}");
+        }
+        let c = page(&[
+            "Apellidos:",
+            "NAVARRO PRIETO",
+            "Nombre:",
+            "INÉS",
+            "F. Nac:",
+            "03/09/1984",
+        ]);
+        assert_eq!(
+            identity_match(
+                c.patient_name.as_deref(),
+                c.birth_date,
+                "Inés Navarro Prieto",
+                Some(d(1984, 9, 3))
+            ),
+            "matched"
+        );
+        // without a surname label on the page one word under the label is no name (a heading)
+        assert_eq!(page(&["Paciente:", "ORINA"]).patient_name, None);
+        assert_eq!(page(&["Nombre:", "ALEX", "F. Nac: 14/05/1979"]).patient_name, None);
+        // a value on the label's own line still wins over one word under another label
+        assert_eq!(
+            page(&["Apellidos: RIVERA ORTEGA", "Nombre: ALEX", "Paciente:", "ORINA"])
+                .patient_name
+                .as_deref(),
+            Some("RIVERA ORTEGA, ALEX")
+        );
+    }
+
+    #[test]
+    fn a_name_label_for_someone_else_is_not_the_patient() {
+        let p = |lines: &[String]| classify(lines).patient_name;
+        for who in ["del tutor", "del titular", "del padre", "de la madre", "del asegurado"] {
+            assert_eq!(p(&[format!("Nombre {who}: INÉS NAVARRO PRIETO")]), None, "{who}");
+            assert_eq!(
+                p(&["Nombre: INÉS".into(), format!("Apellidos {who}: NAVARRO PRIETO")]).as_deref(),
+                Some("INÉS"),
+                "{who}"
+            );
+            assert_eq!(
+                p(&[format!(
+                    "Paciente: ROSA GIL HERRERA   Nombre {who}: INÉS NAVARRO PRIETO"
+                )])
+                .as_deref(),
+                Some("ROSA GIL HERRERA"),
+                "{who}"
+            );
+        }
+        // the titular's line before the patient's does not make the page Inés's
+        let c = page(&[
+            "Nombre del titular: INÉS NAVARRO PRIETO",
+            "Paciente: ROSA GIL HERRERA",
+            "F. Nac: 03/09/1984",
+        ]);
+        assert_eq!(c.patient_name.as_deref(), Some("ROSA GIL HERRERA"));
+        assert_eq!(
+            identity_match(
+                c.patient_name.as_deref(),
+                c.birth_date,
+                "Inés Navarro Prieto",
+                Some(d(1984, 9, 3))
+            ),
+            "mismatch"
+        );
+        // the patient's own long label still reads, and names the kind of its value
+        assert_eq!(
+            against_full_name(&[
+                "Apellidos del paciente: RIVERA ORTEGA   Nombre: ALEX",
+                "F. Nac: 14/05/1979"
+            ]),
+            "matched"
+        );
+        assert_eq!(
+            page(&["Nombre del paciente: ALEX RIVERA ORTEGA"])
+                .patient_name
+                .as_deref(),
+            Some("ALEX RIVERA ORTEGA")
         );
     }
 
