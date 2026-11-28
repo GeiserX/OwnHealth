@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Spanish lab PDFs find their person.** A lab PDF that prints `Apellidos:` and `Nombre:` apart, a birth date as `F. Nac:` or `Fecha de nacimiento (edad):`, or a label with its value on the next line now matches the profile with the full name and birth date, so its values no longer all wait in review. A doctor named on the page is never read as the patient, and a page of someone else, or with another birth date, still waits.
+- **Spanish lab PDFs find their person.** A lab PDF that prints `Apellidos:` and `Nombre:` apart (or `1er Apellido` / `Apellido 2`), a birth date as `F. Nac:`, `F. de nacimiento:` or `Fecha de nacimiento (edad):`, or a label with its value on the next line now matches the profile with the full name and birth date, so its values no longer all wait in review. A doctor, an institution or someone else's label on the page (`Nombre del titular:`) is never read as the patient, and a page of someone else, or with another birth date, still waits.
 
 ## 1.0.0 (2026-11-26)
 
