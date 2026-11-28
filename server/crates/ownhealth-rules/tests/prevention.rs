@@ -321,6 +321,60 @@ async fn the_vaccine_join_matches_whole_words_and_lists_what_it_does_not_know() 
     Ok(())
 }
 
+/// An install may hold a `templates.yaml` from before the Due words changed in its override
+/// directory: no `due.never.from_age` or `due.never.taking`, and `{rule}` in `due.stale` and
+/// `due.never`. Its Due rows still read, in that override's own words.
+#[test]
+fn an_older_override_templates_file_still_renders_the_due_words() -> R {
+    const OLD: &str = r#"  due.stale:
+    en: "overdue · rule {rule} ({window_months} months)"
+    es: "pendiente · regla {rule} ({window_months} meses)"
+    de: "überfällig · Regel {rule} ({window_months} Monate)"
+    fr: "en retard · règle {rule} ({window_months} mois)"
+    ca: "pendent · regla {rule} ({window_months} mesos)"
+    it: "in ritardo · regola {rule} ({window_months} mesi)"
+    pt: "em atraso · regra {rule} ({window_months} meses)"
+  due.never:
+    en: "never measured · rule {rule}"
+    es: "nunca medido · regla {rule}"
+    de: "nie gemessen · Regel {rule}"
+    fr: "jamais mesuré · règle {rule}"
+    ca: "mai mesurat · regla {rule}"
+    it: "mai misurato · regola {rule}"
+    pt: "nunca medido · regra {rule}"
+"#;
+    let shipped = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../data/rules/pack/templates.yaml"
+    ))?;
+    let (start, end) = (
+        shipped.find("  due.stale:").expect("due.stale"),
+        shipped.find("  due.retest:").expect("due.retest"),
+    );
+    let dir = Copy(std::env::temp_dir().join(format!("oh-templates-{}", Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0)?;
+    std::fs::write(
+        dir.0.join("templates.yaml"),
+        format!("{}{OLD}{}", &shipped[..start], &shipped[end..]),
+    )?;
+    let pack = ownhealth_rules::pack::load(dir.0.to_str())?;
+    let why = |rule: &str, never: bool, lang: &str| ownhealth_rules::rendering::due_why(&pack, rule, never, lang);
+    assert_eq!(
+        why("recency.kidney", false, "en")?,
+        "overdue · rule recency.kidney (12 months)"
+    );
+    assert_eq!(
+        why("lipid.lpa.once_adult", true, "es")?,
+        "nunca medido · regla lipid.lpa.once_adult"
+    );
+    assert_eq!(
+        why("iron.ferritin.on_iron", true, "en")?,
+        "never measured · rule iron.ferritin.on_iron"
+    );
+    assert_eq!(why("no.such.rule", true, "en")?, "never measured · rule no.such.rule");
+    Ok(())
+}
+
 /// A copy of data/prevention in a temporary directory, removed on drop.
 struct Copy(PathBuf);
 

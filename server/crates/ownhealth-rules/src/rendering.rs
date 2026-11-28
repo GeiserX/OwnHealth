@@ -45,25 +45,31 @@ pub fn window_months(pack: &Pack, rule_id: &str) -> i64 {
 /// The Due words of a lab gap of the rule pack (the dashboard card, the Due screen, the calendar feed):
 /// what is missing and, in words, what the rule asks for. A stale series names its window; a
 /// never-measured analyte names the medicine or the age that makes the rule apply, from the rule's
-/// `when`. The rule id is not in the sentence: it stays in the row's `rule` field.
+/// `when`. The rule id is not in the shipped sentence: it stays in the row's `rule` field. It is
+/// still passed as `{rule}`, and a missing `due.never.*` key falls back to `due.never`, so an
+/// install's override `templates.yaml` written before these words keeps rendering.
 pub fn due_why(pack: &Pack, rule_id: &str, never: bool, lang: &str) -> std::result::Result<String, PackError> {
+    let rule = ("rule", P::from(rule_id));
     if !never {
         return pack.text(
             "due.stale",
             lang,
-            &[("window_months", P::I(window_months(pack, rule_id)))],
+            &[rule, ("window_months", P::I(window_months(pack, rule_id)))],
         );
     }
     let when = pack
         .rule(rule_id)
         .and_then(|r| r.get("when"))
         .and_then(Value::as_object);
-    if when.is_some_and(|w| w.contains_key("taking")) {
-        return pack.text("due.never.taking", lang, &[]);
-    }
-    match when.and_then(|w| int(w.get("min_age"))) {
-        Some(age) => pack.text("due.never.from_age", lang, &[("age", P::I(age))]),
-        None => pack.text("due.never", lang, &[]),
+    let reason = if when.is_some_and(|w| w.contains_key("taking")) {
+        Some(pack.text("due.never.taking", lang, std::slice::from_ref(&rule)))
+    } else {
+        when.and_then(|w| int(w.get("min_age")))
+            .map(|age| pack.text("due.never.from_age", lang, &[rule.clone(), ("age", P::I(age))]))
+    };
+    match reason {
+        Some(Ok(words)) => Ok(words),
+        _ => pack.text("due.never", lang, &[rule]),
     }
 }
 
