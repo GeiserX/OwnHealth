@@ -1,5 +1,5 @@
 # The phenotype terms a genome fact carries (CPIC's standard terms, as PharmCAT and OwnGenome write
-# them), in the reader's language. Screens and texts for a person show these words; the facts, the
+# them, and the older, allele-function and G6PD terms they also write), in the reader's language. Screens and texts for a person show these words; the facts, the
 # API fields, MCP and every export keep the term as written. A term with no row here shows as written.
 # Keys are the term in lower case with spaces as underscores. `positive` and `negative` are the last
 # word of an allele result ("HLA-B*58:01 negative"); the allele stays as written. The UI holds the
@@ -21,5 +21,11 @@ templates:
   poor_function: {en: Poor Function, es: Función deficiente, de: Geringe Funktion, fr: Fonction faible, ca: Funció deficient, it: Funzione scarsa, pt: Função deficiente}
   indeterminate: {en: Indeterminate, es: Indeterminado, de: Unbestimmt, fr: Indéterminé, ca: Indeterminat, it: Indeterminato, pt: Indeterminado}
   no_result: {en: No Result, es: Sin resultado, de: Kein Ergebnis, fr: Aucun résultat, ca: Sense resultat, it: Nessun risultato, pt: Sem resultado}
+  extensive_metabolizer: {en: Extensive Metabolizer, es: Metabolizador extenso, de: Extensiver Metabolisierer, fr: Métaboliseur extensif, ca: Metabolitzador extensiu, it: Metabolizzatore estensivo, pt: Metabolizador extensivo}
+  reduced_function: {en: Reduced Function, es: Función reducida, de: Reduzierte Funktion, fr: Fonction réduite, ca: Funció reduïda, it: Funzione diminuita, pt: Função reduzida}
+  uncertain_function: {en: Uncertain Function, es: Función incierta, de: Unklare Funktion, fr: Fonction incertaine, ca: Funció incerta, it: Funzione incerta, pt: Função incerta}
+  unknown_function: {en: Unknown Function, es: Función desconocida, de: Unbekannte Funktion, fr: Fonction inconnue, ca: Funció desconeguda, it: Funzione sconosciuta, pt: Função desconhecida}
+  no_function: {en: No Function, es: Sin función, de: Keine Funktion, fr: Fonction nulle, ca: Sense funció, it: Nessuna funzione, pt: Sem função}
+  deficient: {en: Deficient, es: Deficiente, de: Defizient, fr: Déficitaire, ca: Deficitari, it: Carente, pt: Deficiente}
   positive: {en: positive, es: positivo, de: positiv, fr: positif, ca: positiu, it: positivo, pt: positivo}
   negative: {en: negative, es: negativo, de: negativ, fr: négatif, ca: negatiu, it: negativo, pt: negativo}

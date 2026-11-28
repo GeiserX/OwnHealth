@@ -11,11 +11,11 @@
  },
  "pack": {
   "version": "ownhealth-rules 0.2.0",
-  "sha256": "341d1e43589b1f23c66e1e6b03518190171f7f94b9d98b6d56497ae17ead6a9c"
+  "sha256": "2d93f283ec13543ee6a4510a303cdec2328f3017456001fa0eeb3c2a93aba746"
  },
  "rules": {
   "version": "ownhealth-rules 0.2.0",
-  "sha256": "341d1e43589b1f23c66e1e6b03518190171f7f94b9d98b6d56497ae17ead6a9c",
+  "sha256": "2d93f283ec13543ee6a4510a303cdec2328f3017456001fa0eeb3c2a93aba746",
   "systems": [
    {
     "key": "cardiometabolic",
@@ -5925,7 +5925,7 @@
      "src": "src_m02",
      "pgx": {
       "gene": "SLCO1B1",
-      "label": "SLCO1B1 DF",
+      "label": "SLCO1B1 Función disminuida",
       "phenotype": "Decreased Function",
       "level": "A",
       "text": "SLCO1B1 Función disminuida · CPIC A · para comentar con quien lo prescribe",
@@ -6013,8 +6013,8 @@
    "genome": {
     "summary": "2 PGx accionables · 0 hallazgos de portador · 0 sensibles ocultos",
     "chips": [
-     "CYP2C19 *1/*2 IM",
-     "SLCO1B1 *1/*5 DF",
+     "CYP2C19 *1/*2 Metabolizador intermedio",
+     "SLCO1B1 *1/*5 Función disminuida",
      "LPA rs10455872"
     ],
     "hidden": 0,

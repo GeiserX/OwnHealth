@@ -6,8 +6,10 @@
 //! ```text
 //! words("Rapid Metabolizer", "es")     -> "Metabolizador rápido"
 //! words("HLA-B*58:01 negative", "es")  -> "HLA-B*58:01 negativo"
-//! words("Rapid Metabolizer", "en")     -> "Rapid Metabolizer"   (English keeps the term as written)
+//! words("Rapid Metabolizer", "en")     -> "Rapid Metabolizer"   (the English row is CPIC's term)
 //! words("VKORC1 -1639 G/A", "es")      -> "VKORC1 -1639 G/A"    (no row: as written)
+//! short(Some("Intermediate Metabolizer"), "en") -> "IM"   (CPIC's initials)
+//! short(Some("Intermediate Metabolizer"), "es") -> "Metabolizador intermedio"
 //! ```
 
 use std::path::Path;
@@ -19,6 +21,9 @@ use serde_json::{Map, Value};
 use crate::cited::{self, CitedError, CitedFile};
 
 pub const FILE: &str = "phenotypes.yaml";
+
+/// The language CPIC writes its terms in, so the language of their initials ("IM").
+const CPIC_LANG: &str = "en";
 const SHIPPED: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../data/genome/phenotypes.yaml"
@@ -52,12 +57,9 @@ fn row_text(key: &str, lang: &str) -> Option<&'static str> {
 }
 
 /// The term in `lang`: its row's text, an allele result with its last word translated, or the term
-/// as written. English always keeps the term as written.
+/// as written. The English rows are CPIC's terms, so English reads CPIC's words.
 pub fn words(term: &str, lang: &str) -> String {
     let lang = lang_or_default(lang);
-    if lang == "en" {
-        return term.to_string();
-    }
     if let Some(s) = row_text(&key(term), lang) {
         return s.to_string();
     }
@@ -69,6 +71,23 @@ pub fn words(term: &str, lang: &str) -> String {
         return format!("{} {s}", allele.trim_end());
     }
     term.to_string()
+}
+
+/// The short form of a term on a chip: CPIC's initials ("Likely Poor Metabolizer" -> "PM") while the
+/// reader's words are CPIC's own, else the words in full, because the initials are English.
+pub fn short(term: Option<&str>, lang: &str) -> String {
+    let Some(term) = term else {
+        return String::new();
+    };
+    let w = words(term, lang);
+    if w != words(term, CPIC_LANG) {
+        return w;
+    }
+    term.split_whitespace()
+        .filter(|w| !["likely", "possible"].contains(&w.to_lowercase().as_str()))
+        .filter_map(|w| w.chars().next())
+        .flat_map(char::to_uppercase)
+        .collect()
 }
 
 /// [`words`] for an optional term (a fact without one stays without one).
@@ -87,7 +106,16 @@ mod tests {
         assert_eq!(words("Decreased Function", "de"), "Verminderte Funktion");
         assert_eq!(words("No Result", "fr"), "Aucun résultat");
         assert_eq!(words("Rapid Metabolizer", "en"), "Rapid Metabolizer");
-        assert_eq!(words("intermediate metabolizer", "en"), "intermediate metabolizer");
+        assert_eq!(words("intermediate metabolizer", "en"), "Intermediate Metabolizer");
+    }
+
+    #[test]
+    fn the_short_form_is_cpic_initials_only_while_the_words_are_cpic_words() {
+        assert_eq!(short(Some("Intermediate Metabolizer"), "en"), "IM");
+        assert_eq!(short(Some("Likely Poor Metabolizer"), "en"), "PM");
+        assert_eq!(short(Some("Decreased Function"), "es"), "Función disminuida");
+        assert_eq!(short(Some("Decreased Function"), "de"), "Verminderte Funktion");
+        assert_eq!(short(None, "es"), "");
     }
 
     #[test]

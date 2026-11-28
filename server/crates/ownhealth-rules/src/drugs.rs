@@ -536,9 +536,17 @@ pub async fn check_drug(
                     .unwrap_or_default();
                 let phen = lookup
                     .iter()
-                    .map(|g| match values.get(*g) {
-                        Some(p) => format!("{g} {}", words(p.phenotype.as_deref().unwrap_or("None"), lang)),
-                        None => format!("{g} {}", words(NO_RESULT, lang)),
+                    .map(|g| {
+                        // a lookup by activity score names no phenotype on the finding: the row's own
+                        // phenotype for the gene says what the score stands for
+                        let term = values.get(*g).and_then(|p| p.phenotype.as_deref()).or_else(|| {
+                            values.get(*g)?;
+                            r.get("phenotypes")?
+                                .get(g.as_str())?
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                        format!("{g} {}", words(term.unwrap_or(NO_RESULT), lang))
                     })
                     .collect::<Vec<_>>()
                     .join("; ");
@@ -589,7 +597,7 @@ pub async fn check_drug(
         // DPWG beside CPIC: the genome file's own text, for the genotype phenotype only
         for (gene, d) in &dpwg {
             let Some(f) = finding(&findings, gene) else { continue };
-            let phen = format!("{gene} {}", words(f.phenotype.as_deref().unwrap_or("None"), lang));
+            let phen = format!("{gene} {}", words(f.phenotype.as_deref().unwrap_or(NO_RESULT), lang));
             guidance.push(json!({
                 "source": "DPWG",
                 "level": d["level"],

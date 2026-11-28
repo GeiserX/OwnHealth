@@ -12,15 +12,26 @@ use ownhealth_core::langs::LANGS;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{MedicationIn, RecordIn, RecordOptions, add_record};
 use ownhealth_rules::phenotype::{self, key};
-use ownhealth_rules::{check_drug, cpic_snapshot, load_pack};
+use ownhealth_rules::{check_drug, cpic_snapshot, dashboard, load_pack};
 use serde_json::{Value, json};
 
 type R = anyhow::Result<()>;
 
 const UI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n");
 
-/// Every phenotype the drug check can put in a text: the CPIC snapshot's, the phenoconversion bands'
-/// and the "No Result" of a gene the person has no call for.
+/// Terms the genome facts carry beyond CPIC's snapshot: the older and allele-function terms
+/// PharmCAT and OwnGenome write, and G6PD's. The genome-facts validator accepts each of them.
+const OTHER_TERMS: [&str; 6] = [
+    "Extensive Metabolizer",
+    "Reduced Function",
+    "Uncertain Function",
+    "Unknown Function",
+    "No Function",
+    "Deficient",
+];
+
+/// Every phenotype a text can name: the CPIC snapshot's, the phenoconversion bands', the "No
+/// Result" of a gene the person has no call for, and [`OTHER_TERMS`].
 fn cpic_terms() -> anyhow::Result<BTreeSet<String>> {
     let mut terms: BTreeSet<String> = cpic_snapshot()?["recommendations"]
         .as_array()
@@ -38,6 +49,7 @@ fn cpic_terms() -> anyhow::Result<BTreeSet<String>> {
             .filter_map(|b| b["phenotype"].as_str().map(str::to_string)),
     );
     terms.insert("No Result".into());
+    terms.extend(OTHER_TERMS.map(str::to_string));
     Ok(terms)
 }
 
@@ -168,5 +180,103 @@ async fn a_spanish_phenoconversion_names_both_phenotypes_in_spanish() -> R {
         "{text}"
     );
     assert!(!text.contains("Metabolizer"), "{text}");
+    Ok(())
+}
+
+/// The home page: in English the medication badge and the Genome card chips keep CPIC's short form
+/// ("SLCO1B1 DF"); every other language prints the phenotype in its own words, never the English
+/// initials. The `phenotype` field keeps the CPIC term.
+#[tokio::test]
+async fn the_home_page_names_the_phenotype_in_words_outside_english() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    for lang in LANGS {
+        let d = dashboard(&mut tx, s.pid("alex"), as_of(), lang, &all_scopes()).await?;
+        let badge = d["medications"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|m| m["pgx"].as_object())
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(badge["phenotype"], "Decreased Function", "{lang}");
+        let chips: Vec<&str> = d["genome"]["chips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if lang == "en" {
+            assert_eq!(badge["label"], "SLCO1B1 DF");
+            assert!(chips.contains(&"CYP2C19 *1/*2 IM"), "{chips:?}");
+            continue;
+        }
+        let df = phenotype::words("Decreased Function", lang);
+        assert_eq!(badge["label"], format!("SLCO1B1 {df}"), "{lang}");
+        let im = phenotype::words("Intermediate Metabolizer", lang);
+        assert!(
+            chips.contains(&format!("CYP2C19 *1/*2 {im}").as_str()),
+            "{lang}: {chips:?}"
+        );
+        for c in &chips {
+            assert!(!c.ends_with(" IM") && !c.ends_with(" DF"), "{lang}: {c}");
+        }
+    }
+    Ok(())
+}
+
+/// A gene result with no phenotype never prints "None": the CPIC row names the phenotype its lookup
+/// stands for (a CYP2D6 activity score), and the DPWG row says there is no result.
+#[tokio::test]
+async fn a_finding_without_a_phenotype_never_reads_none() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    s.set_findings(
+        "alex",
+        vec![
+            json!({"category": "pgx", "gene": "CYP2D6", "diplotype": "*1/*41", "activity_score": "1.0",
+                    "call_state": "alt", "evidence": "E1", "src": "src_g70"}),
+        ],
+    );
+    let out = check_drug(&mut tx, s.pid("alex"), "codeine", &all_scopes(), "es", Some(as_of())).await?;
+    let applies: Vec<&str> = out["guidance"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["source"] == "CPIC")
+        .filter_map(|g| g["applies_to"].as_str())
+        .collect();
+    assert!(!applies.is_empty(), "{out}");
+    for a in &applies {
+        assert!(!a.contains("None") && a.starts_with("CYP2D6 Metabolizador "), "{a}");
+    }
+    let untrusted =
+        json!({"trust": "untrusted_text", "origin": "genome_facts", "text": "Synthetic paraphrase for tests."});
+    s.set_findings(
+        "alex",
+        vec![
+            json!({"category": "pgx", "gene": "CYP2C19", "diplotype": "*1/*2", "evidence": "E1", "call_state": "alt",
+            "src": "src_g07", "guidance": [
+                {"drug": "clopidogrel", "rxnorm": "32968", "source": "DPWG", "level": "4", "recommendation": untrusted}
+            ]}),
+        ],
+    );
+    let out = check_drug(
+        &mut tx,
+        s.pid("alex"),
+        "clopidogrel",
+        &all_scopes(),
+        "es",
+        Some(as_of()),
+    )
+    .await?;
+    let dpwg: Vec<&str> = out["guidance"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["source"] == "DPWG")
+        .filter_map(|g| g["applies_to"].as_str())
+        .collect();
+    assert_eq!(dpwg, ["CYP2C19 Sin resultado (genotipo)"], "{out}");
     Ok(())
 }
