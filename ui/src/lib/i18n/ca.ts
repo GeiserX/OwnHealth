@@ -1599,6 +1599,7 @@ export const ca: Table = {
 	fam_cond_text: "Quina malaltia",
 	fam_cond_which_cancer: "Quin càncer (per exemple, pulmó)",
 	fam_cond_which_gene: "Quin gen o variant (per exemple, BRCA2)",
+	fam_cond_name_only: "El detall repeteix el nom de la malaltia; ha de dir quin càncer, gen o malaltia.",
 	fam_cond_detail: "Detall (opcional)",
 	fam_onset: "Edat d'inici",
 	fam_approx: "aproximada",

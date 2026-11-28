@@ -1599,6 +1599,7 @@ export const pt: Table = {
 	fam_cond_text: "Que doença",
 	fam_cond_which_cancer: "Que cancro (por exemplo, pulmão)",
 	fam_cond_which_gene: "Que gene ou variante (por exemplo, BRCA2)",
+	fam_cond_name_only: "O detalhe repete o nome da doença; tem de dizer que cancro, gene ou doença.",
 	fam_cond_detail: "Detalhe (opcional)",
 	fam_onset: "Idade de início",
 	fam_approx: "aproximada",
