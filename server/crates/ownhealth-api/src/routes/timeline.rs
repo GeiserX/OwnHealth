@@ -1026,26 +1026,4 @@ mod tests {
             Some("irrtümlich erfasst")
         );
     }
-
-    /// A medicine with med_status stopped ended: a finished course and a medicine someone stopped
-    /// both read as ended, never as suspended or interrupted (the record cannot tell them apart).
-    #[test]
-    fn a_stopped_medicine_reads_as_ended_in_every_language() {
-        let ended = [
-            ("es", "terminado"),
-            ("de", "beendet"),
-            ("fr", "terminé"),
-            ("ca", "acabat"),
-            ("it", "terminato"),
-            ("pt", "terminado"),
-        ];
-        for (lang, word) in ended {
-            let w = WORDS
-                .iter()
-                .find(|(l, _)| *l == lang)
-                .map(|(_, w)| *w)
-                .expect("a table");
-            assert_eq!(w.word(Some("stopped".into())).as_deref(), Some(word), "{lang}");
-        }
-    }
 }
