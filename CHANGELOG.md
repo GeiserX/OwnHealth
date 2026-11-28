@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **First screens speak to people.** Recovery codes get a Copy button and a Download .txt button, on first setup, on an invite and in Settings. No screen shows roadmap chips such as `v0.1` any more. The dashboard and Family keep rule files, rule ids and the snapshot hashes one hover or one click away (Source, Technical details), and a Due row says what its rule asks for, for example `never measured · once from age 18`. The rule pack's words changed, so its hash moves; no `state_hash` moves.
+- **Import & review cards.** Each card now says what its number counts, "to review" or "in quarantine", so a finished import no longer reads as a bare 0. Apple Health, which leaves nothing to review, shows no number. The agent card says "sent by agents over MCP" instead of a token scope. The inbox card no longer counts the weekly ClinVar check that the app adds by itself after a genome import, so a fresh install asks you to set up an inbox instead of showing "1 source".
 
 ## 1.0.0 (2026-11-26)
 
