@@ -129,7 +129,7 @@ const ES: Words = Words {
         ("active", "activo"),
         ("paused", "en pausa"),
         ("on-hold", "en pausa"),
-        ("stopped", "suspendido"),
+        ("stopped", "terminado"),
         ("completed", "completado"),
         ("intended", "previsto"),
     ],
@@ -162,7 +162,7 @@ const DE: Words = Words {
         ("active", "aktiv"),
         ("paused", "pausiert"),
         ("on-hold", "pausiert"),
-        ("stopped", "abgesetzt"),
+        ("stopped", "beendet"),
         ("completed", "abgeschlossen"),
         ("intended", "geplant"),
     ],
@@ -195,7 +195,7 @@ const FR: Words = Words {
         ("active", "actif"),
         ("paused", "en pause"),
         ("on-hold", "en pause"),
-        ("stopped", "arrêté"),
+        ("stopped", "terminé"),
         ("completed", "terminé"),
         ("intended", "prévu"),
     ],
@@ -228,7 +228,7 @@ const CA: Words = Words {
         ("active", "actiu"),
         ("paused", "en pausa"),
         ("on-hold", "en pausa"),
-        ("stopped", "suspès"),
+        ("stopped", "acabat"),
         ("completed", "completat"),
         ("intended", "previst"),
     ],
@@ -261,7 +261,7 @@ const IT: Words = Words {
         ("active", "attivo"),
         ("paused", "in pausa"),
         ("on-hold", "in pausa"),
-        ("stopped", "sospeso"),
+        ("stopped", "terminato"),
         ("completed", "completato"),
         ("intended", "previsto"),
     ],
@@ -294,7 +294,7 @@ const PT: Words = Words {
         ("active", "ativo"),
         ("paused", "em pausa"),
         ("on-hold", "em pausa"),
-        ("stopped", "suspenso"),
+        ("stopped", "terminado"),
         ("completed", "concluído"),
         ("intended", "previsto"),
     ],
@@ -1025,5 +1025,27 @@ mod tests {
             DE.word(Some("entered-in-error".into())).as_deref(),
             Some("irrtümlich erfasst")
         );
+    }
+
+    /// A medicine with med_status stopped ended: a finished course and a medicine someone stopped
+    /// both read as ended, never as suspended or interrupted (the record cannot tell them apart).
+    #[test]
+    fn a_stopped_medicine_reads_as_ended_in_every_language() {
+        let ended = [
+            ("es", "terminado"),
+            ("de", "beendet"),
+            ("fr", "terminé"),
+            ("ca", "acabat"),
+            ("it", "terminato"),
+            ("pt", "terminado"),
+        ];
+        for (lang, word) in ended {
+            let w = WORDS
+                .iter()
+                .find(|(l, _)| *l == lang)
+                .map(|(_, w)| *w)
+                .expect("a table");
+            assert_eq!(w.word(Some("stopped".into())).as_deref(), Some(word), "{lang}");
+        }
     }
 }

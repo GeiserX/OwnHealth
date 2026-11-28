@@ -1523,7 +1523,7 @@ export const de: Table = {
 	med_reason: "Grund",
 	med_prescriber: "Verordnet von",
 	med_st_active: "Wird eingenommen",
-	med_st_stopped: "Abgesetzt",
+	med_st_stopped: "Beendet",
 	med_st_on_hold: "Pausiert",
 	med_st_later: "Beginnt später",
 	med_st_superseded: "Korrigiert",
