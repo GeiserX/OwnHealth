@@ -166,6 +166,58 @@ async fn hcv_shows_exactly_once() -> R {
         .collect();
     assert_eq!(on_card.len(), 1);
     assert_eq!(on_card[0]["title"], "Anticuerpos hepatitis C");
+    // the card says why in words; the rule id stays in `rule`, for the tooltip and for agents
+    assert_eq!(on_card[0]["why"], "nunca medido · una vez a partir de los 18 años");
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// The Due words a person reads name no rule id and no rule file, in any language and on any row of
+/// the dashboard's two lists; the id stays in the row's `rule` field. Each kind of lab gap reads as
+/// what the rule asks for: a window for a stale series, an age or a medicine for a never-measured one.
+#[tokio::test]
+async fn the_due_words_say_why_without_the_rule_id() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let mut seen = 0;
+    for slug in SLUGS {
+        for lang in ownhealth_core::langs::LANGS {
+            let dash = ownhealth_rules::dashboard(&mut tx, s.pid(slug), as_of(), lang, &all_scopes()).await?;
+            for list in ["due", "prevention_due"] {
+                for row in dash[list].as_array().into_iter().flatten() {
+                    let (rule, why) = (
+                        row["rule"].as_str().unwrap_or_default(),
+                        row["why"].as_str().unwrap_or_default(),
+                    );
+                    if rule.is_empty() {
+                        continue;
+                    }
+                    seen += 1;
+                    assert!(!why.contains(rule), "{slug} {lang} {list}: {why}");
+                    assert!(!why.contains(".yaml"), "{slug} {lang} {list}: {why}");
+                }
+            }
+        }
+    }
+    assert!(seen > 0, "the check read no row with a rule");
+    let pack = load_pack()?;
+    let why = |rule: &str, never: bool, lang: &str| ownhealth_rules::rendering::due_why(&pack, rule, never, lang);
+    assert_eq!(why("recency.kidney", false, "es")?, "pendiente · cada 12 meses");
+    assert_eq!(why("recency.kidney", false, "en")?, "overdue · every 12 months");
+    assert_eq!(
+        why("lipid.lpa.once_adult", true, "en")?,
+        "never measured · once from age 18"
+    );
+    assert_eq!(
+        why("iron.ferritin.on_iron", true, "es")?,
+        "nunca medido · ligado a un medicamento o suplemento registrado"
+    );
+    assert_eq!(
+        why("iron.ferritin.on_iron", true, "en")?,
+        "never measured · linked to a medicine or supplement on record"
+    );
+    // a rule the pack does not hold (an override removed it) still reads, without a reason
+    assert_eq!(why("no.such.rule", true, "es")?, "nunca medido");
     tx.rollback().await?;
     Ok(())
 }

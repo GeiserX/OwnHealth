@@ -11,11 +11,11 @@
  },
  "pack": {
   "version": "ownhealth-rules 0.2.0",
-  "sha256": "49986dbdab728a0699d873eb51fcb843f0adf686dec2fbc076bc720575b1d3cf"
+  "sha256": "341d1e43589b1f23c66e1e6b03518190171f7f94b9d98b6d56497ae17ead6a9c"
  },
  "rules": {
   "version": "ownhealth-rules 0.2.0",
-  "sha256": "49986dbdab728a0699d873eb51fcb843f0adf686dec2fbc076bc720575b1d3cf",
+  "sha256": "341d1e43589b1f23c66e1e6b03518190171f7f94b9d98b6d56497ae17ead6a9c",
   "systems": [
    {
     "key": "cardiometabolic",
@@ -5282,7 +5282,7 @@
    "due": [
     {
      "title": "Urine ACR retest",
-     "why": "overdue · rule recency.kidney (12 months)",
+     "why": "overdue · every 12 months",
      "status": "stale",
      "kind": "lab",
      "phase": null,
@@ -5290,7 +5290,7 @@
     },
     {
      "title": "Free T4 + TSH retest",
-     "why": "overdue · rule recency.thyroid (12 months)",
+     "why": "overdue · every 12 months",
      "status": "stale",
      "kind": "lab",
      "phase": null,
@@ -5298,7 +5298,7 @@
     },
     {
      "title": "Hepatitis C antibody",
-     "why": "never measured · rule infect.hcv.once_adult",
+     "why": "never measured · once from age 18",
      "status": "watch",
      "kind": "lab",
      "phase": null,
@@ -5987,7 +5987,7 @@
    "due": [
     {
      "title": "Control de Cociente alb/creat",
-     "why": "pendiente · regla recency.kidney (12 meses)",
+     "why": "pendiente · cada 12 meses",
      "status": "stale",
      "kind": "lab",
      "phase": null,
@@ -5995,7 +5995,7 @@
     },
     {
      "title": "Control de T4 libre + TSH",
-     "why": "pendiente · regla recency.thyroid (12 meses)",
+     "why": "pendiente · cada 12 meses",
      "status": "stale",
      "kind": "lab",
      "phase": null,
@@ -6003,7 +6003,7 @@
     },
     {
      "title": "Anticuerpos hepatitis C",
-     "why": "nunca medido · regla infect.hcv.once_adult",
+     "why": "nunca medido · una vez a partir de los 18 años",
      "status": "watch",
      "kind": "lab",
      "phase": null,
@@ -6256,7 +6256,7 @@
    "due": [
     {
      "title": "Hepatitis C antibody",
-     "why": "never measured · rule infect.hcv.once_adult",
+     "why": "never measured · once from age 18",
      "status": "watch",
      "kind": "lab",
      "phase": null,
@@ -6264,7 +6264,7 @@
     },
     {
      "title": "Lp(a)",
-     "why": "never measured · rule lipid.lpa.once_adult",
+     "why": "never measured · once from age 18",
      "status": "watch",
      "kind": "lab",
      "phase": null,
@@ -6513,7 +6513,7 @@
    "due": [
     {
      "title": "Anticuerpos hepatitis C",
-     "why": "nunca medido · regla infect.hcv.once_adult",
+     "why": "nunca medido · una vez a partir de los 18 años",
      "status": "watch",
      "kind": "lab",
      "phase": null,
@@ -6521,7 +6521,7 @@
     },
     {
      "title": "Lp(a)",
-     "why": "nunca medido · regla lipid.lpa.once_adult",
+     "why": "nunca medido · una vez a partir de los 18 años",
      "status": "watch",
      "kind": "lab",
      "phase": null,
@@ -7098,7 +7098,7 @@
    "due": [
     {
      "title": "Hepatitis C antibody",
-     "why": "never measured · rule infect.hcv.once_adult",
+     "why": "never measured · once from age 18",
      "status": "watch",
      "kind": "lab",
      "phase": null,
@@ -7106,7 +7106,7 @@
     },
     {
      "title": "Lp(a)",
-     "why": "never measured · rule lipid.lpa.once_adult",
+     "why": "never measured · once from age 18",
      "status": "watch",
      "kind": "lab",
      "phase": null,
@@ -7348,7 +7348,7 @@
    "due": [
     {
      "title": "Anticuerpos hepatitis C",
-     "why": "nunca medido · regla infect.hcv.once_adult",
+     "why": "nunca medido · una vez a partir de los 18 años",
      "status": "watch",
      "kind": "lab",
      "phase": null,
@@ -7356,7 +7356,7 @@
     },
     {
      "title": "Lp(a)",
-     "why": "nunca medido · regla lipid.lpa.once_adult",
+     "why": "nunca medido · una vez a partir de los 18 años",
      "status": "watch",
      "kind": "lab",
      "phase": null,
