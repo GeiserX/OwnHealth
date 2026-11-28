@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Import & review cards.** Each card now says what its number counts, "to review" or "in quarantine", so a finished import no longer reads as a bare 0. Apple Health, which leaves nothing to review, shows no number. The agent card says "sent by agents over MCP" instead of a token scope. The inbox card no longer counts the weekly ClinVar check that the app adds by itself after a genome import, so a fresh install asks you to set up an inbox instead of showing "1 source".
+
 ## 1.0.0 (2026-11-26)
 
 Connected: OwnHealth now pulls records from US patient portals and Medicare, reads wearables through their APIs and account exports, opens hospital imaging CDs, shares a summary through a SMART Health Link, and keeps each profile's files under its own key. Upgrade in place. Take a backup first, while the compose file still names 0.4.0. Then set `admin` and `app` to `drumsergio/ownhealth:1.0.0` and `ocr` to `drumsergio/ownhealth:1.0.0-ocr`, and follow the 1.0 steps for the secrets key and the keyring folder ([UPGRADING.md](UPGRADING.md#upgrading-to-10)). Twenty-three new migrations (1200, 1201, 1202, 1203, 1210, 1220, 1221, 1230, 1231, 1232, 1233, 1234, 1249, 1250, 1260, 1270, 1271, 1280, 1290, 1291, 1292, 1298, 1299) apply at start. The rule pack stays at 0.2.0, so on an upgrade from 0.4.0 every profile's `state_hash` stays as it was. From 0.3.0 or earlier it moves once, as the 0.4.0 entry says. Passwords, passkeys, access tokens and OAuth connections keep working.
