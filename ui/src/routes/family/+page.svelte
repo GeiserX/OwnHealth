@@ -13,7 +13,6 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { copyText } from '#lib/logic/inbox';
 	import { RELATIONSHIPS, foreignOrigin, matrixHeads, matrixRowLabel, nameTaken, todayIso } from '#lib/logic/people';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import Pedigree from '#lib/components/Pedigree.svelte';
 	import GedcomImport from '#lib/components/GedcomImport.svelte';
 	import FamilyConsent from '#lib/components/FamilyConsent.svelte';
@@ -163,7 +162,6 @@
 		{#if me}<div class="sub">{tp('h1_fam_sub', cols.length, { hh: me.household.name })}</div>{/if}
 	</div>
 	<div class="right">
-		<PhaseChip phase={t('h1_ph_roles')} /><PhaseChip phase={t('h1_ph_ped')} /><PhaseChip phase={t('h1_ph_bg')} />
 		<button class="btn" onclick={() => (form === 'relative' ? closeForm() : ((form = 'relative'), (error = null)))} aria-expanded={form === 'relative'}>{t('fm_add')}</button>
 		<button class="btn pri" onclick={() => (form === 'invite' ? closeForm() : ((form = 'invite'), (error = null)))} aria-expanded={form === 'invite'} disabled={!canInvite} aria-describedby={canInvite ? undefined : 'fm-inv-why'}>{t('fm_invite')}</button>
 		{#if !canInvite && me}<span class="dim" id="fm-inv-why" style="font-size:11.5px;flex-basis:100%;text-align:right">{t('fm_inv_owner')}</span>{/if}

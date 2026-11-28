@@ -9,6 +9,7 @@
 	import { Loader, errText } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import LangButtons from '#lib/components/LangButtons.svelte';
+	import RecoveryCodes from './RecoveryCodes.svelte';
 	import { todayIso } from '#lib/logic/people';
 	import { createPasskey, usePasskey } from './webauthn';
 
@@ -92,8 +93,7 @@
 		<section class="card p2form" aria-labelledby="rc-h">
 			<h1 id="rc-h">{t('i2_rc_t')}</h1>
 			<div class="muted">{t('i2_rc_setup')}</div>
-			<div class="p2secret" style="columns:2">{#each codes as c (c)}<div>{c}</div>{/each}</div>
-			<div class="note" style="color:var(--watch)">{t('i2_rc_once')}</div>
+			<RecoveryCodes {codes} name={f.household_name.trim() || f.display_name.trim()} />
 			<button class="btn pri" onclick={ondone}>{t('i2_continue')}</button>
 		</section>
 	{:else if s.setup_needed}

@@ -4,7 +4,7 @@ A clickable mockup of the OwnHealth web page. Open `index.html` in a browser: it
 
 Every value is synthetic. The household is invented: Alex Rivera, Sam Rivera, Lucía Rivera (child, 9) and Carmen Ortega (parent, 71). The sidebar shows Alex's role on each profile (`owner`, `viewer`, `guardian`, `caregiver`). The profile switcher changes the header only; every profile shows Alex's values. Alex's values match the MCP examples in [PLAN.md](../PLAN.md#the-mcp-experience): Lp(a) 142 nmol/L high, vitamin D 24 ng/mL low, SLCO1B1 decreased function with atorvastatin, TSH stale, hepatitis C antibody never measured, CYP2C19 *1/*2 with cenobamate.
 
-The phase chips (`v0.1`, `v0.2`, `v0.3`, `v1.0`) say in which [roadmap](../ROADMAP.md) phase a part ships. A screen chip covers the whole screen; a chip on a button, card or row overrides it for that element (on the dashboard: emergency card v1.0, doctor summary v0.3, screening and vaccine reminders v0.3).
+The phase chips (`v0.1`, `v0.2`, `v0.3`, `v1.0`) say in which [roadmap](../ROADMAP.md) phase a part ships. A screen chip covers the whole screen; a chip on a button, card or row overrides it for that element (on the dashboard: emergency card v1.0, doctor summary v0.3, screening and vaccine reminders v0.3). They are a planning aid of this mockup only: the app does not show them.
 
 Screenshots are 1440×900, dark colour scheme, taken with Playwright.
 
