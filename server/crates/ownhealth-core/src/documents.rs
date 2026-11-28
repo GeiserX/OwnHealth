@@ -158,11 +158,14 @@ const APPLE_HEALTH_SNIFF_BYTES: u64 = 4096;
 const APPLE_HEALTH_SNIFF_MEMBERS: usize = 16;
 
 /// The members of a zip that are the main file of an Apple Health export, by index. iOS names that
-/// file in the phone's language: `export.xml`, `Export.xml` in German, `exportar.xml` in Portuguese,
-/// `exportación.xml` in Spanish (decomposed, and without the zip's UTF-8 flag). So a member counts
-/// when its file name is `export.xml` in any case, or when it is another XML file whose root element
-/// is `HealthData`; that test does not depend on how the name was decoded. The clinical-document
-/// twin (`export_cda.xml`, `exportación_cda.xml`) never counts. The importer needs exactly one.
+/// file in the phone's language: `export.xml`, `exportar.xml` in Portuguese, `exportación.xml` in
+/// Spanish (decomposed, and without the zip's UTF-8 flag), and some iOS versions write `Export.xml`.
+/// So a member counts when its file name is `export.xml` in any case, or when it is another XML file
+/// whose root element is `HealthData`; that test does not depend on how the name was decoded. At most
+/// `APPLE_HEALTH_SNIFF_MEMBERS` XML members are opened, the bound on what an upload makes the server
+/// unpack. The clinical-document twin (`export_cda.xml`, `exportación_cda.xml`) is never opened: its
+/// root is `ClinicalDocument`, so skipping it only saves a read and a place under that bound. The
+/// importer needs exactly one.
 pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<usize> {
     let mut found = Vec::new();
     let mut sniffed = 0;
@@ -184,8 +187,13 @@ pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) ->
             .by_index(index)
             .map_err(std::io::Error::other)
             .and_then(|member| member.take(APPLE_HEALTH_SNIFF_BYTES).read_to_end(&mut head));
-        if read.is_ok() && is_health_data(&head) {
-            found.push(index);
+        match read {
+            Ok(_) if is_health_data(&head) => found.push(index),
+            Ok(_) => {}
+            // the zip then classifies as something else, so say why in the log
+            Err(error) => {
+                tracing::debug!(member = index, %error, "a zip member could not be read for its root element")
+            }
         }
     }
     found
@@ -1572,7 +1580,7 @@ mod tests {
                 "apple_health_export/export_cda.xml",
                 true,
             ),
-            // German capitalises it, Portuguese translates it and keeps the CDA name
+            // some iOS versions capitalise it; Portuguese translates it and keeps the CDA name
             (
                 "apple_health_export/Export.xml",
                 "apple_health_export/Export_cda.xml",
@@ -1624,6 +1632,24 @@ mod tests {
         )?;
         assert!(exports_in(&bytes)?.is_empty());
         assert_eq!(sniff_reader("other.zip", std::io::Cursor::new(&bytes))?, "unknown");
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_first_xml_members_are_opened_and_the_clinical_twin_takes_no_place() -> anyhow::Result<()> {
+        let names: Vec<String> = (0..APPLE_HEALTH_SNIFF_MEMBERS)
+            .map(|i| format!("notes/{i}.xml"))
+            .collect();
+        let others: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "<notes/>")).collect();
+        let main = ("apple_health_export/exportar.xml", HEALTH_DATA);
+        let cda = ("apple_health_export/export_cda.xml", CDA);
+        // as many other XML members as the bound: the export after them is not opened
+        let bytes = zip_of(&[others.as_slice(), &[main]].concat(), true)?;
+        assert!(exports_in(&bytes)?.is_empty());
+        assert_eq!(sniff_reader("many.zip", std::io::Cursor::new(&bytes))?, "unknown");
+        // one fewer and it is, also with the clinical twin before it
+        let fewer = [&others[1..], &[cda, main]].concat();
+        assert_eq!(exports_in(&zip_of(&fewer, true)?)?, [main.0]);
         Ok(())
     }
 

@@ -33,6 +33,13 @@ pub fn ips_for(name: &str) -> anyhow::Result<Vec<u8>> {
 
 /// A handmade Apple Health export.zip with steps from the iPhone and a resting heart rate.
 pub fn apple_export() -> anyhow::Result<Vec<u8>> {
+    apple_export_named("apple_health_export/export.xml", true)
+}
+
+/// The same export with its main file named `member`. Without `utf8_flag` the UTF-8 name flag (bit
+/// 11 of the general purpose flags) the writer set for a non-ASCII name is cleared again, in the
+/// local and the central header, as an iPhone set to Spanish leaves `exportación.xml`.
+pub fn apple_export_named(member: &str, utf8_flag: bool) -> anyhow::Result<Vec<u8>> {
     let dev = |d: &str| format!("&lt;&lt;HKDevice: 0x1&gt;, name:{d}, model:{d}&gt;");
     let rec = |t: &str, unit: &str, d: &str, start: &str, end: &str, v: &str| {
         format!(
@@ -70,14 +77,28 @@ pub fn apple_export() -> anyhow::Result<Vec<u8>> {
     let mut buf = std::io::Cursor::new(Vec::new());
     {
         let mut z = zip::ZipWriter::new(&mut buf);
-        z.start_file(
-            "apple_health_export/export.xml",
-            zip::write::SimpleFileOptions::default(),
-        )?;
+        z.start_file(member, zip::write::SimpleFileOptions::default())?;
         z.write_all(xml.as_bytes())?;
         z.finish()?;
     }
-    Ok(buf.into_inner())
+    let mut bytes = buf.into_inner();
+    if !utf8_flag {
+        // one member and no comment: its local header starts the file, the end record ends it
+        let end = bytes.len() - 22;
+        anyhow::ensure!(
+            bytes[end..end + 4] == *b"PK\x05\x06",
+            "end of central directory"
+        );
+        let central = u32::from_le_bytes(bytes[end + 16..end + 20].try_into()?) as usize;
+        for (header, flags) in [(0, 6), (central, 8)] {
+            anyhow::ensure!(
+                bytes[header + flags + 1] & 0x08 != 0,
+                "the writer set the UTF-8 flag"
+            );
+            bytes[header + flags + 1] &= !0x08;
+        }
+    }
+    Ok(bytes)
 }
 
 /// Alex's genome facts fixture as another sample, so it can go on a new profile.
@@ -483,6 +504,28 @@ async fn a_fhir_ips_bundle_projects_records_and_queues_the_rest() -> anyhow::Res
         .len(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn an_apple_health_export_from_a_spanish_iphone_imports() -> anyhow::Result<()> {
+    // its main file is exportación.xml, decomposed and without the UTF-8 flag, so the server finds
+    // it by opening the member in the sealed upload and reading its HealthData root
+    let c = Client::new()?;
+    let p = c.new_relative().await?;
+    let zip = apple_export_named("apple_health_export/exportacio\u{301}n.xml", false)?;
+    let (up, jobs) = c
+        .import(&p, &[("exportación.zip", &zip, "application/zip")])
+        .await?;
+    assert_eq!(up["items"][0]["kind"], "apple_health_zip", "{up}");
+    assert_eq!(
+        (jobs[0]["kind"].clone(), jobs[0]["state"].clone()),
+        (json!("import.apple_health"), json!("done")),
+        "{}",
+        jobs[0]
+    );
+    assert_eq!(jobs[0]["result"]["accepted"], 3, "{}", jobs[0]);
     Ok(())
 }
 
