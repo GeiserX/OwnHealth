@@ -22,7 +22,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { addEach, fromHousehold, layout, type Box } from '#lib/logic/pedigree';
+	import { addEach, asksSex, conditionLabel, detailHint, fromHousehold, layout, needsDetail, patternWho, sexOnRelChange, type Box } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -93,7 +93,18 @@
 	let busy = $state(false);
 	let error = $state<{ text: string; raw: string } | null>(null);
 	let confirming = $state(false);
-	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: '', born_year: null, deceased: false, death_age: null, linked_profile: '', conditions: [], sensitivity: [] });
+	const rels = $derived(catalog?.relationships ?? []);
+	// a new relative starts as a father, so the sex the relationship says is filled before anyone answers
+	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', conditions: [], sensitivity: [] });
+	// The relationship says the sex of a father, a sister or a son: the form asks it only for one that
+	// does not (a sibling, a cousin), or when a stored value differs from what the relationship says.
+	// what the row being edited holds, when it keeps its relationship: a stored value the relationship
+	// contradicts keeps the question on screen while the person edits it
+	const storedSex = (code: string): Sex | '' => (editing && editing.relationship === code ? (editing.sex_at_birth ?? '') : '');
+	function setRel(d: Draft, code: string) {
+		d.sex_at_birth = sexOnRelChange(rels, d.relationship, code, d.sex_at_birth);
+		d.relationship = code;
+	}
 	function openNew() {
 		editing = null;
 		draft = blank();
@@ -190,12 +201,13 @@
 		// a new kind is a new code: the server writes the catalog code for it
 		c.code = null;
 		c.code_system = null;
-		if (kind !== 'other') c.text = null;
 	}
 	const condName = (kind: string) => {
 		const k = catalog?.conditions.find((x) => x.kind === kind);
 		return k ? k[lang] : kind;
 	};
+	// a pattern's relatives and kinds, each kind with the details its relatives gave: "padre · variante gen. (BRCA2)"
+	const patternLine = (p: { members: string[]; rel: string[]; kinds: string[] }) => patternWho(p, ped.data?.nodes ?? [], relLabel, kindLabel);
 
 	// ---- drawing helpers ----
 	function keyOpen(e: KeyboardEvent, b: Box) {
@@ -233,7 +245,7 @@
 		const bits: string[] = [];
 		if (m.deceased) bits.push(m.death_age == null ? '†' : `† ${m.death_age}`);
 		else if (m.born_year != null) bits.push(String(m.born_year));
-		for (const c of m.conditions) bits.push((c.text ?? condName(c.kind)) + (c.onset_age == null ? '' : ` (${c.onset_approx ? '~' : ''}${c.onset_age})`));
+		for (const c of m.conditions) bits.push(conditionLabel(condName(c.kind), c.kind, c.text) + (c.onset_age == null ? '' : ` (${c.onset_approx ? '~' : ''}${c.onset_age})`));
 		return bits.length ? `${head} · ${bits.join(', ')}` : head;
 	};
 </script>
@@ -318,16 +330,16 @@
 			<h3 id="fam-h">{editing ? tf('fam_edit', { rel: relLabel(editing.relationship) }) : t('fam_new')}</h3>
 			<div class="p2row">
 				<label>{t('fam_rel')}
-					<select class="p2in" bind:value={draft.relationship}>
+					<select class="p2in" value={draft.relationship} onchange={(e) => draft && setRel(draft, e.currentTarget.value)}>
 						{#each catalog.relationships as r (r.code)}<option value={r.code}>{cap(r[lang])}</option>{/each}
 					</select>
 				</label>
 				<label class="wide">{t('fam_name')}<input class="p2in" bind:value={draft.display_name} maxlength="80" autocomplete="off" /></label>
-				<label>{t('i2_sex')}
+				{#if asksSex(rels, draft.relationship, storedSex(draft.relationship))}<label>{t('i2_sex')}
 					<select class="p2in" bind:value={draft.sex_at_birth}>
 						<option value="">—</option><option value="female">{t('i2_sex_f')}</option><option value="male">{t('i2_sex_m')}</option><option value="unknown">{t('i2_sex_u')}</option>
 					</select>
-				</label>
+				</label>{/if}
 			</div>
 			<div class="p2row">
 				<label>{t('fam_born')}<input class="p2in num" type="number" min="1800" max={new Date().getFullYear()} bind:value={draft.born_year} /></label>
@@ -347,7 +359,7 @@
 						<select class="p2in" aria-label={t('fam_conds')} value={c.kind} onchange={(e) => setKind(c, e.currentTarget.value)}>
 							{#each catalog.conditions as k (k.kind)}<option value={k.kind}>{cap(k[lang])}</option>{/each}
 						</select>
-						{#if c.kind === 'other'}<input class="p2in" aria-label={t('fam_cond_text')} placeholder={t('fam_cond_text')} bind:value={c.text} maxlength="200" required />{/if}
+						<input class="p2in detail" aria-label={t(detailHint(c.kind))} placeholder={t(detailHint(c.kind))} bind:value={c.text} maxlength="200" required={needsDetail(c.kind)} />
 						<label class="inline">{t('fam_onset')}<input class="p2in num" type="number" min="0" max="130" bind:value={c.onset_age} /></label>
 						<label class="check"><input type="checkbox" bind:checked={c.onset_approx} disabled={c.onset_age == null} /> {t('fam_approx')}</label>
 						<button class="btn" type="button" aria-label={t('fam_cond_remove')} title={t('fam_cond_remove')} onclick={() => draft?.conditions.splice(i, 1)}>✕</button>
@@ -386,7 +398,7 @@
 	<div class="note">{t('fam_pat_note')}</div>
 	{#if ped.data}<div class="mono dim rules">{ped.data.rules}</div>{/if}
 </div>
-{#if patterns && ped.data?.nodes.length}<FamilyPatterns {patterns} {relLabel} {kindLabel} bind:selected={pattern} />{/if}
+{#if patterns && ped.data?.nodes.length}<FamilyPatterns {patterns} who={patternLine} bind:selected={pattern} />{/if}
 {#if patterns?.hints?.length}<FamilyHints hints={patterns.hints} {relLabel} />{/if}
 
 <style>
@@ -537,6 +549,10 @@
 	}
 	.num {
 		width: 84px;
+	}
+	.cond .detail {
+		flex: 1;
+		min-width: 160px;
 	}
 	label.check,
 	label.inline {

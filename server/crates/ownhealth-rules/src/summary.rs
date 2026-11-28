@@ -598,8 +598,9 @@ fn due_rows(doc: &Value, areas: &[String], l: &Map<String, Value>, pack: &str) -
 
 /// The family slot from a rendered ownhealth.family/v1 document built from the person's own family
 /// history (never its hints): the listed patterns, each with the relatives it names, or why it could
-/// not be checked.
-fn family_rows(doc: &Value, ids: &[String], lang: &str) -> Result<Vec<Value>> {
+/// not be checked. A relative reads with the details they gave for the kinds the pattern matched,
+/// as the Family screen shows them: "mother (BRCA2)".
+fn family_rows(doc: &Value, ids: &[String], lang: &str, relatives: &[crate::family::Relative]) -> Result<Vec<Value>> {
     let cat = ownhealth_core::family::catalog()?;
     Ok(doc["items"]
         .as_array()
@@ -607,13 +608,44 @@ fn family_rows(doc: &Value, ids: &[String], lang: &str) -> Result<Vec<Value>> {
         .flatten()
         .filter(|i| ids.iter().any(|id| i["rule"] == id.as_str()))
         .map(|i| {
+            let kinds: Vec<&str> = i["kinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
             let mut rel: Vec<String> = Vec::new();
-            for code in i["rel"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            // members and rel are in the same drawing order, one RoleCode per member
+            let members: Vec<&str> = i["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let codes = i["rel"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            for (n, code) in codes.enumerate() {
                 let name = cat
                     .relationship(code)
                     .map_or(code, |r| ownhealth_core::langs::pick(&r.names(), lang));
-                if !rel.iter().any(|n| n == name) {
-                    rel.push(name.to_string());
+                let mut details: Vec<&str> = Vec::new();
+                let member = members
+                    .get(n)
+                    .and_then(|id| relatives.iter().find(|r| r.id.to_string() == *id));
+                for c in member.into_iter().flat_map(|m| &m.conditions) {
+                    if let Some(t) = c.text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                        && kinds.contains(&c.kind.as_str())
+                        && !details.contains(&t)
+                    {
+                        details.push(t);
+                    }
+                }
+                let name = if details.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{name} ({})", details.join(", "))
+                };
+                if !rel.contains(&name) {
+                    rel.push(name);
                 }
             }
             json!({
@@ -820,7 +852,7 @@ pub async fn read_for(
         )
         .await?;
         let doc = crate::family::document(&ev.slug, opts.as_of, &rel)?;
-        family = family_rows(&crate::family::render(&doc)?, &slots.family, lang)?;
+        family = family_rows(&crate::family::render(&doc)?, &slots.family, lang, &rel)?;
     }
 
     let by_scope: Vec<&str> = [("labs", labs_ok), ("records", records_ok), ("genome", genome_ok)]

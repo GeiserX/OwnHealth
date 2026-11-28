@@ -788,6 +788,59 @@ async fn a_recorded_decision_prints_beside_its_medicine_without_its_reason() -> 
     Ok(())
 }
 
+/// A relative's condition detail (which gene, which cancer) prints beside them in the pattern that
+/// condition feeds, as the Family screen shows it. A detail on a condition the pattern does not rest
+/// on stays out, and a relative whose condition has none prints alone.
+#[tokio::test]
+async fn a_family_pattern_names_the_detail_of_the_condition_it_rests_on() -> R {
+    let s = seeded().await?;
+    let with = |kind: &str, onset: i32, text: &str| FamilyCondition {
+        text: Some(text.into()),
+        ..condition(kind, onset)
+    };
+    relative(
+        &s,
+        "alex",
+        "alex",
+        "MTH",
+        vec![with("hereditary_variant", 40, "BRCA2 c.5946del")],
+        None,
+    )
+    .await?;
+    relative(
+        &s,
+        "alex",
+        "alex",
+        "FTH",
+        vec![condition("mi", 50), with("t2d", 60, "LADA")],
+        None,
+    )
+    .await?;
+    for (lang, mother, father) in [
+        ("en", "mother (BRCA2 c.5946del)", "father"),
+        ("es", "madre (BRCA2 c.5946del)", "padre"),
+    ] {
+        let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", lang)).await?;
+        let row = |rule: &str| {
+            m["slots"]["family"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r["rule"] == rule)
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(row("fam.variant")["relatives"], mother, "{lang}: {m}");
+        assert_eq!(row("fam.ascvd")["relatives"], father, "{lang}: {m}");
+        let lines = check_sheet(&m, lang);
+        // the cell wraps, so its words are read across the lines
+        let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+        assert!(words.contains(&"c.5946del)"), "{lang}: {lines:#?}");
+        assert!(!words.iter().any(|w| w.contains("LADA")), "{lang}: {lines:#?}");
+    }
+    Ok(())
+}
+
 /// A family pattern on the sheet counts only the relatives the viewer may read, as on the Family
 /// screen: Lucía's father is linked to Alex's profile, which Sam may not read beyond its summary. A
 /// build with no viewer prints no family slot.
