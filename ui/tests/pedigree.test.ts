@@ -2,7 +2,7 @@
 // joined, and the name toggle that leaves no name anywhere in the drawing's text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addEach, asksSex, conditionLabel, detailHint, fromHousehold, impliedSex, layout, needsDetail, patternWho, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
+import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
 
 const words: Words = {
@@ -197,6 +197,16 @@ test('a condition reads with its detail: the kind first, then which one', () => 
 		assert.ok(g.lines.includes(line), `${lang}: ${g.lines.join(' | ')}`);
 		assert.ok(g.title.includes(title) && g.title.includes(': BRCA2'), `${lang}: ${g.title}`);
 	}
+});
+
+test('a required detail that only repeats the kind name is still missing', () => {
+	const names = ['cancer (other site)', 'cáncer (otra localización)', 'cancer', 'cáncer'];
+	assert.equal(detailMissing('cancer_other', ' Cancer ', names), true);
+	assert.equal(detailMissing('cancer_other', 'cáncer (otra localización)', names), true);
+	assert.equal(detailMissing('cancer_other', '', names), true);
+	assert.equal(detailMissing('cancer_other', 'lung', names), false);
+	// a kind that needs no detail never lacks one
+	assert.equal(detailMissing('cancer_breast', 'Breast cancer', ['breast cancer']), false);
 });
 
 test('an imported text that only repeats the kind name shows the name once', () => {

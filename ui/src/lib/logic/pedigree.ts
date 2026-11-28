@@ -98,6 +98,14 @@ export function conditionDetail(text: string | null | undefined, names: readonly
 }
 
 /**
+ * Whether a condition still lacks the detail its kind needs: empty, or only one of `names` (the kind's
+ * catalog names), so "cancer" on a cancer at another site says no more than the kind.
+ */
+export function detailMissing(kind: string, text: string | null | undefined, names: readonly string[]): boolean {
+	return needsDetail(kind) && conditionDetail(text, names) == null;
+}
+
+/**
  * A condition with its detail: "cancer (other site): lung". A condition of kind other is its text
  * alone, and one without a detail, or whose text is only one of `names` (the kind's catalog names), is
  * its name.
