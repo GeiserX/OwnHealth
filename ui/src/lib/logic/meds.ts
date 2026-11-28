@@ -65,6 +65,18 @@ function notTaken(entries: MedRecord[], today: string): MedGroup['state'] {
 	return started && started > today ? 'later' : 'stopped';
 }
 
+/**
+ * The dates of one version as the History card prints them: its start (null when nobody knows it) and its
+ * end: the stop date, 'ongoing', or 'unknown' for a stopped course with no end date. A replaced version's
+ * end is the version that replaced it, so it has none (null).
+ */
+export function courseDates(r: MedRecord): { start: string | null; end: string | 'ongoing' | 'unknown' | null } {
+	const start = str(r.detail.started);
+	if (r.status === 'superseded' || r.status === 'retracted') return { start, end: null };
+	const stopped = str(r.detail.stopped);
+	return { start, end: stopped ?? (str(r.detail.med_status) === 'stopped' ? 'unknown' : 'ongoing') };
+}
+
 const SYSTEMS: Record<string, string> = {
 	rxnorm: 'RxNorm',
 	'http://www.nlm.nih.gov/research/umls/rxnorm': 'RxNorm',

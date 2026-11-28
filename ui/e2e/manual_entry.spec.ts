@@ -1,0 +1,134 @@
+// Records typed by hand, as a person enters them: a medicine with no known start, a medicine no longer
+// taken with no known end, a procedure from the timeline, and a record form on the timeline that is wide
+// enough to read and keeps what was typed when the person switches kind. Lucía Rivera's records (the
+// demo has no medicine for her, and no other check reads them).
+import { expect, test, type Locator, type Page } from '@playwright/test';
+
+type Med = { id: string; status: string; detail: { name: string; started: string | null; stopped: string | null; med_status: string } };
+
+async function meds(page: Page, history = false): Promise<Med[]> {
+	const res = await page.request.get(`/api/profiles/lucia/records/medication${history ? '?history=true' : ''}`);
+	expect(res.ok()).toBe(true);
+	return ((await res.json()) as { items: Med[] }).items;
+}
+
+/** How many lines the text of each field label takes. */
+const labelLines = (form: Locator) =>
+	form.locator('label').evaluateAll((ls) =>
+		ls.map((l) => {
+			const text = [...l.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.textContent!.trim());
+			if (!text) return [l.textContent ?? '', 0] as const;
+			const range = document.createRange();
+			range.selectNodeContents(text);
+			return [text.textContent!.trim(), new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size] as const;
+		})
+	);
+
+test.beforeEach(async ({ page }) => {
+	await page.addInitScript(() => localStorage.setItem('oh.profile', 'lucia'));
+});
+
+test('a medicine saves with no start, and stops without an end date, keeping the earlier version', async ({ page }) => {
+	await page.goto('/drug-check?lang=es');
+	const current = page.locator('section[aria-labelledby="med-current"]');
+	const history = page.locator('section[aria-labelledby="med-history"]');
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	const add = current.getByRole('form', { name: 'Añadir a mano' });
+	await add.getByRole('button', { name: 'Suplemento' }).click();
+	await add.getByLabel('Medicamento o suplemento').fill('Magnesio sintético');
+	await expect(add.getByLabel('desde')).toHaveValue('');
+	await expect(add.getByText('Déjalo vacío si no lo sabes.')).toBeVisible();
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+
+	const row = current.locator('.medrow', { hasText: 'Magnesio sintético' });
+	await expect(row).toContainText('inicio desconocido');
+	let saved = (await meds(page)).find((m) => m.detail.name === 'Magnesio sintético')!;
+	expect([saved.detail.started, saved.detail.med_status]).toEqual([null, 'active']);
+
+	// "I no longer take this" on the current row: the end date stays empty, the reason is filled in
+	await row.getByRole('button', { name: 'Ya no lo tomo' }).click();
+	const stop = row.getByRole('form', { name: 'Ya no lo tomo' });
+	await expect(stop.getByLabel('hasta')).toHaveValue('');
+	await expect(stop.getByLabel('Motivo del cambio')).toHaveValue('Ya no lo tomo');
+	await stop.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(current.locator('.medrow', { hasText: 'Magnesio sintético' })).toHaveCount(0);
+
+	const group = history.locator('.medrow', { hasText: 'Magnesio sintético' });
+	await expect(group.locator('.pill')).toHaveText('Suspendido');
+	await expect(group.locator('li').first()).toContainText('inicio desconocido → fin desconocido');
+	await expect(group.locator('li').nth(1)).toContainText('Corregido');
+	saved = (await meds(page)).find((m) => m.detail.name === 'Magnesio sintético')!;
+	expect([saved.detail.stopped, saved.detail.med_status]).toEqual([null, 'stopped']);
+	expect((await meds(page, true)).filter((m) => m.detail.name === 'Magnesio sintético').map((m) => m.status).sort()).toEqual(['current', 'superseded']);
+
+	// a new medicine can be entered as no longer taken, with no dates at all
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	await add.getByLabel('Medicamento o suplemento').fill('Hierro sintético');
+	await add.getByLabel('Ya no lo tomo').check();
+	await expect(add.getByText('Déjala vacía si no la sabes.')).toBeVisible();
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(history.locator('.medrow', { hasText: 'Hierro sintético' }).locator('li')).toContainText('inicio desconocido → fin desconocido');
+	await expect(current.locator('.medrow', { hasText: 'Hierro sintético' })).toHaveCount(0);
+	const iron = (await meds(page)).find((m) => m.detail.name === 'Hierro sintético')!;
+	expect([iron.detail.started, iron.detail.stopped, iron.detail.med_status]).toEqual([null, null, 'stopped']);
+});
+
+for (const lang of ['es', 'en'] as const) {
+	test(`the timeline's record form is wide enough for one-line labels, in every kind (${lang})`, async ({ page }) => {
+		await page.setViewportSize({ width: 1920, height: 1080 });
+		await page.goto(`/timeline?lang=${lang}`);
+		const card = page.locator('.card', { has: page.getByRole('heading', { name: lang === 'es' ? 'Registros' : 'Records' }) });
+		await card.getByRole('button', { name: lang === 'es' ? 'Añadir a mano' : 'Add by hand' }).click();
+		const dialog = page.getByRole('dialog');
+		await expect(dialog).toBeVisible();
+		expect((await dialog.boundingBox())!.width).toBeGreaterThan(700);
+		const kinds = dialog.getByRole('group', { name: lang === 'es' ? 'Qué añadir' : 'What to add' }).getByRole('button');
+		await expect(kinds).toHaveText(lang === 'es' ? ['Medicación', 'Diagnóstico', 'Alergia', 'Vacuna', 'Visita médica', 'Procedimiento'] : ['Medication', 'Condition', 'Allergy', 'Vaccine', 'Visit', 'Procedure']);
+		for (let i = 0; i < 6; i++) {
+			await kinds.nth(i).click();
+			for (const [text, lines] of await labelLines(dialog.getByRole('form'))) expect(lines, `${text} takes one line`).toBe(1);
+		}
+		// control: squeezed to 60 px, the medicine's labels do wrap, so the count above can fail
+		await kinds.nth(0).click();
+		await dialog.getByRole('form').locator('label').evaluateAll((ls) => ls.forEach((l) => ((l as HTMLElement).style.width = '60px')));
+		expect(Math.max(...(await labelLines(dialog.getByRole('form'))).map(([, n]) => n))).toBeGreaterThan(1);
+	});
+}
+
+test('switching kind on the timeline keeps what was typed, and a procedure saves from there', async ({ page }) => {
+	await page.goto('/timeline?lang=es');
+	const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
+	await card.getByRole('button', { name: 'Añadir a mano' }).click();
+	const dialog = page.getByRole('dialog');
+	const kinds = dialog.getByRole('group', { name: 'Qué añadir' });
+	await dialog.getByLabel('Medicamento o suplemento').fill('Vitamina D sintética');
+	await kinds.getByRole('button', { name: 'Diagnóstico' }).click();
+	await dialog.getByLabel('Diagnóstico').fill('Migraña sintética');
+	await kinds.getByRole('button', { name: 'Medicación' }).click();
+	await expect(dialog.getByLabel('Medicamento o suplemento')).toHaveValue('Vitamina D sintética');
+	await kinds.getByRole('button', { name: 'Diagnóstico' }).click();
+	await expect(dialog.getByLabel('Diagnóstico')).toHaveValue('Migraña sintética');
+
+	await kinds.getByRole('button', { name: 'Procedimiento' }).click();
+	await dialog.getByLabel('Qué se hizo').fill('Apendicectomía sintética');
+	await dialog.getByLabel('Fecha').fill('2019-05-04');
+	await dialog.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(dialog).toBeHidden();
+	// the list turns to procedures, and the timeline places it on its day
+	await expect(card.getByRole('button', { name: 'Procedimiento' })).toHaveAttribute('aria-pressed', 'true');
+	await expect(card).toContainText('Apendicectomía sintética');
+	await expect(card).toContainText('2019-05-04');
+	await expect(page.locator('.ev', { hasText: 'Apendicectomía sintética' })).toContainText('05-04');
+});
+
+test('on a phone the record dialog fits the screen', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto('/timeline?lang=es');
+	const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
+	await card.getByRole('button', { name: 'Añadir a mano' }).click();
+	const box = (await page.getByRole('dialog').boundingBox())!;
+	expect(box.x).toBeGreaterThanOrEqual(0);
+	expect(box.x + box.width).toBeLessThanOrEqual(390);
+	await page.keyboard.press('Escape');
+	await expect(page.getByRole('dialog')).toBeHidden();
+});
