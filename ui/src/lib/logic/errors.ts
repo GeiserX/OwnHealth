@@ -13,6 +13,10 @@ const PATTERNS: [RegExp, string][] = [
 	[/^not a readable C-CDA document: the file carries more than \d+ different security labels/i, 'err_ccda_too_many_labels'],
 	[/^not a readable C-CDA document: the file's records would carry more than \d+ security labels in all/i, 'err_ccda_too_many_label_copies'],
 	[/^not a readable C-CDA document/i, 'err_ccda_unreadable'],
+	// Apple Health refusals, also before the connection patterns: the two-exports message names member
+	// paths and the birth-date one the profile's slug, either of which can hold 'certificate' or 'tls'
+	[/the zip holds \d+ Apple Health exports/i, 'err_apple_two_exports'],
+	[/the export's birth date does not match profile/i, 'err_apple_wrong_profile'],
 	[/connection refused/i, 'err_refused'],
 	[/error sending request|failed to connect|connection (timed out|reset)|operation timed out/i, 'err_unreachable'],
 	[/failed to lookup address|nodename nor servname|name or service not known|dns error/i, 'err_dns'],
