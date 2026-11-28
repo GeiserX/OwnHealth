@@ -2,7 +2,7 @@
 // joined, and the name toggle that leaves no name anywhere in the drawing's text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addEach, fromHousehold, layout, type Words } from '../src/lib/logic/pedigree.ts';
+import { addEach, asksSex, conditionLabel, detailHint, fromHousehold, impliedSex, layout, needsDetail, patternWho, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
 
 const words: Words = {
@@ -138,4 +138,75 @@ test('a condition reads in the drawing language: IAM in es, MI in en', () => {
 		assert.ok(f.lines.includes(want) && !f.lines.includes(other), `${lang}: ${f.lines.join(' | ')}`);
 		assert.ok(f.title.includes(lang === 'es' ? 'padre' : 'father'), `${lang}: ${f.title}`);
 	}
+});
+
+// ---- the form says which condition, and asks the sex only when the relationship does not say it ----
+
+const RELS = [
+	{ code: 'FTH', sex: 'male' as const },
+	{ code: 'MTH', sex: 'female' as const },
+	{ code: 'SIB', sex: null },
+	{ code: 'BRO', sex: 'male' as const },
+	{ code: 'PCOUSN', sex: null }
+];
+
+test('a relationship that says the sex fills it, and one that does not leaves it to the person', () => {
+	assert.equal(impliedSex(RELS, 'FTH'), 'male');
+	assert.equal(impliedSex(RELS, 'MTH'), 'female');
+	assert.equal(impliedSex(RELS, 'SIB'), null);
+	assert.equal(impliedSex(RELS, 'PCOUSN'), null);
+	assert.equal(impliedSex(RELS, 'XYZ'), null);
+	// a new father is male before anyone answers, and the form does not ask
+	assert.equal(sexOnRelChange(RELS, null, 'FTH', ''), 'male');
+	assert.equal(asksSex(RELS, 'FTH', 'male'), false);
+	// a sibling: the form asks, and keeps what the person picked
+	assert.equal(asksSex(RELS, 'SIB', ''), true);
+	assert.equal(sexOnRelChange(RELS, 'PCOUSN', 'SIB', 'female'), 'female');
+	// a sibling picked as female who turns out a brother is male; a brother turned sibling is unanswered
+	assert.equal(sexOnRelChange(RELS, 'SIB', 'BRO', 'female'), 'male');
+	assert.equal(sexOnRelChange(RELS, 'BRO', 'SIB', 'male'), '');
+	// a stored father of unknown sex (an import) shows the question, so an edit never changes it unseen
+	assert.equal(asksSex(RELS, 'FTH', 'unknown'), true);
+});
+
+test('the detail is required where the kind says nothing without it, and optional elsewhere', () => {
+	for (const k of ['other', 'cancer_other', 'hereditary_variant']) assert.equal(needsDetail(k), true, k);
+	for (const k of ['mi', 'cancer_breast', 't2d']) assert.equal(needsDetail(k), false, k);
+	assert.equal(detailHint('cancer_other'), 'fam_cond_which_cancer');
+	assert.equal(detailHint('hereditary_variant'), 'fam_cond_which_gene');
+	assert.equal(detailHint('other'), 'fam_cond_text');
+	assert.equal(detailHint('cancer_breast'), 'fam_cond_detail');
+});
+
+test('a condition reads with its detail: the kind first, then which one', () => {
+	assert.equal(conditionLabel('cancer (other site)', 'cancer_other', 'lung'), 'cancer (other site): lung');
+	assert.equal(conditionLabel('known hereditary gene variant', 'hereditary_variant', ' BRCA2 '), 'known hereditary gene variant: BRCA2');
+	// "other" is its text alone, and a condition without a detail is its name
+	assert.equal(conditionLabel('other condition', 'other', 'migraine'), 'migraine');
+	assert.equal(conditionLabel('heart attack', 'mi', null), 'heart attack');
+	assert.equal(conditionLabel('heart attack', 'mi', '  '), 'heart attack');
+
+	const lung = { kind: 'cancer_other', text: 'lung', en: 'cancer (other site)', es: 'cáncer (otra localización)', short_en: 'cancer', short_es: 'cáncer', group: 'cancer', onset_age: 61, onset_approx: true };
+	const brca = { kind: 'hereditary_variant', text: 'BRCA2', en: 'known hereditary gene variant', es: 'variante genética hereditaria conocida', short_en: 'gene variant', short_es: 'variante gen.', group: 'other', onset_age: null, onset_approx: false };
+	const ped: Pedigree = { ...rivera, nodes: [node({ id: 'g', relationship: 'MTH', label: { en: 'mother', es: 'madre' }, generation: -1, slot: 35, sex_at_birth: 'female', conditions: [lung, brca] as PedigreeNode['conditions'] })] };
+	for (const [lang, line, title] of [
+		['en', 'cancer: lung ~61', 'cancer (other site): lung (~61)'],
+		['es', 'cáncer: lung ~61', 'cáncer (otra localización): lung (~61)']
+	] as const) {
+		const g = layout(ped, lang, false, words).nodes.find((n) => n.id === 'g')!;
+		assert.ok(g.lines.includes(line), `${lang}: ${g.lines.join(' | ')}`);
+		assert.ok(g.title.includes(title) && g.title.includes(': BRCA2'), `${lang}: ${g.title}`);
+	}
+});
+
+test('a pattern names the detail of the conditions it rests on, and only those', () => {
+	const nodes = [
+		{ id: 'm', conditions: [{ kind: 'hereditary_variant', text: 'BRCA2' }, { kind: 't2d', text: 'LADA' }] },
+		{ id: 'a', conditions: [{ kind: 'hereditary_variant', text: 'BRCA2' }] },
+		{ id: 'f', conditions: [{ kind: 'mi', text: null }] }
+	];
+	const rel = (c: string) => ({ MTH: 'mother', MAUNT: 'maternal aunt', FTH: 'father' })[c] ?? c;
+	const kind = (k: string) => ({ hereditary_variant: 'gene variant', mi: 'MI' })[k] ?? k;
+	assert.equal(patternWho({ members: ['m', 'a'], rel: ['MTH', 'MAUNT'], kinds: ['hereditary_variant'] }, nodes, rel, kind), 'mother · maternal aunt · gene variant (BRCA2)');
+	assert.equal(patternWho({ members: ['f'], rel: ['FTH'], kinds: ['mi'] }, nodes, rel, kind), 'father · MI');
 });
