@@ -28,7 +28,6 @@
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
@@ -396,7 +395,6 @@
 
 <PageHeader title={t('nav_imp')} sub={t('i2_imp_sub')}>
 	{#snippet right()}
-		<PhaseChip phase={t('i2_imp_ph1')} /><PhaseChip phase={t('i2_imp_ph2')} />
 		<button class="btn" onclick={() => (showShc = !showShc)} aria-expanded={showShc}>{t('shc_btn')}</button>
 		<button class="btn pri" onclick={() => (showUpload = !showUpload)} aria-expanded={showUpload}>{t('i2_upload')}</button>
 	{/snippet}
@@ -446,7 +444,7 @@
 	{#if ready && inbox && !inbox.sources}
 		<a class="ib lnkt" href="/inbox">
 			<div style="min-width:0">
-				<div style="font-weight:600;font-size:12.5px">{t('i2_inbox_tile')} <PhaseChip phase="v0.2" /></div>
+				<div style="font-weight:600;font-size:12.5px">{t('i2_inbox_tile')}</div>
 				<div class="dim" style="font-size:11px">{t('fu_tile_setup')}</div>
 			</div>
 		</a>

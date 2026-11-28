@@ -166,6 +166,58 @@ async fn hcv_shows_exactly_once() -> R {
         .collect();
     assert_eq!(on_card.len(), 1);
     assert_eq!(on_card[0]["title"], "Anticuerpos hepatitis C");
+    // the card says why in words; the rule id stays in `rule`, for the tooltip and for agents
+    assert_eq!(on_card[0]["why"], "nunca medido · una vez a partir de los 18 años");
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// The Due words a person reads name no rule id and no rule file, in any language and on any row of
+/// the dashboard's two lists; the id stays in the row's `rule` field. Each kind of lab gap reads as
+/// what the rule asks for: a window for a stale series, an age or a medicine for a never-measured one.
+#[tokio::test]
+async fn the_due_words_say_why_without_the_rule_id() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let mut seen = 0;
+    for slug in SLUGS {
+        for lang in ownhealth_core::langs::LANGS {
+            let dash = ownhealth_rules::dashboard(&mut tx, s.pid(slug), as_of(), lang, &all_scopes()).await?;
+            for list in ["due", "prevention_due"] {
+                for row in dash[list].as_array().into_iter().flatten() {
+                    let (rule, why) = (
+                        row["rule"].as_str().unwrap_or_default(),
+                        row["why"].as_str().unwrap_or_default(),
+                    );
+                    if rule.is_empty() {
+                        continue;
+                    }
+                    seen += 1;
+                    assert!(!why.contains(rule), "{slug} {lang} {list}: {why}");
+                    assert!(!why.contains(".yaml"), "{slug} {lang} {list}: {why}");
+                }
+            }
+        }
+    }
+    assert!(seen > 0, "the check read no row with a rule");
+    let pack = load_pack()?;
+    let why = |rule: &str, never: bool, lang: &str| ownhealth_rules::rendering::due_why(&pack, rule, never, lang);
+    assert_eq!(why("recency.kidney", false, "es")?, "pendiente · cada 12 meses");
+    assert_eq!(why("recency.kidney", false, "en")?, "overdue · every 12 months");
+    assert_eq!(
+        why("lipid.lpa.once_adult", true, "en")?,
+        "never measured · once from age 18"
+    );
+    assert_eq!(
+        why("iron.ferritin.on_iron", true, "es")?,
+        "nunca medido · ligado a un medicamento o suplemento registrado"
+    );
+    assert_eq!(
+        why("iron.ferritin.on_iron", true, "en")?,
+        "never measured · linked to a medicine or supplement on record"
+    );
+    // a rule the pack does not hold (an override removed it) still reads, without a reason
+    assert_eq!(why("no.such.rule", true, "es")?, "nunca medido");
     tx.rollback().await?;
     Ok(())
 }
@@ -266,6 +318,60 @@ async fn the_vaccine_join_matches_whole_words_and_lists_what_it_does_not_know() 
     // a word inside another word is not a match: "Tdap" is Td, "Stdx" is not
     assert!(prevention::words("Stdx booster").iter().all(|w| w != "td"));
     tx.rollback().await?;
+    Ok(())
+}
+
+/// An install may hold a `templates.yaml` from before the Due words changed in its override
+/// directory: no `due.never.from_age` or `due.never.taking`, and `{rule}` in `due.stale` and
+/// `due.never`. Its Due rows still read, in that override's own words.
+#[test]
+fn an_older_override_templates_file_still_renders_the_due_words() -> R {
+    const OLD: &str = r#"  due.stale:
+    en: "overdue · rule {rule} ({window_months} months)"
+    es: "pendiente · regla {rule} ({window_months} meses)"
+    de: "überfällig · Regel {rule} ({window_months} Monate)"
+    fr: "en retard · règle {rule} ({window_months} mois)"
+    ca: "pendent · regla {rule} ({window_months} mesos)"
+    it: "in ritardo · regola {rule} ({window_months} mesi)"
+    pt: "em atraso · regra {rule} ({window_months} meses)"
+  due.never:
+    en: "never measured · rule {rule}"
+    es: "nunca medido · regla {rule}"
+    de: "nie gemessen · Regel {rule}"
+    fr: "jamais mesuré · règle {rule}"
+    ca: "mai mesurat · regla {rule}"
+    it: "mai misurato · regola {rule}"
+    pt: "nunca medido · regra {rule}"
+"#;
+    let shipped = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../data/rules/pack/templates.yaml"
+    ))?;
+    let (start, end) = (
+        shipped.find("  due.stale:").expect("due.stale"),
+        shipped.find("  due.retest:").expect("due.retest"),
+    );
+    let dir = Copy(std::env::temp_dir().join(format!("oh-templates-{}", Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0)?;
+    std::fs::write(
+        dir.0.join("templates.yaml"),
+        format!("{}{OLD}{}", &shipped[..start], &shipped[end..]),
+    )?;
+    let pack = ownhealth_rules::pack::load(dir.0.to_str())?;
+    let why = |rule: &str, never: bool, lang: &str| ownhealth_rules::rendering::due_why(&pack, rule, never, lang);
+    assert_eq!(
+        why("recency.kidney", false, "en")?,
+        "overdue · rule recency.kidney (12 months)"
+    );
+    assert_eq!(
+        why("lipid.lpa.once_adult", true, "es")?,
+        "nunca medido · regla lipid.lpa.once_adult"
+    );
+    assert_eq!(
+        why("iron.ferritin.on_iron", true, "en")?,
+        "never measured · rule iron.ferritin.on_iron"
+    );
+    assert_eq!(why("no.such.rule", true, "en")?, "never measured · rule no.such.rule");
     Ok(())
 }
 

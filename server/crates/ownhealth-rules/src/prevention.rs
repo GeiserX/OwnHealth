@@ -1411,21 +1411,8 @@ pub fn render(doc: &Value, pack: &Pack, lang: &str, scopes: &Scopes) -> Result<V
                 (Some(title), Some(why))
             } else {
                 let group = it.get("group").map(text).unwrap_or_default();
-                let why = if it.get("kind").and_then(Value::as_str) == Some("never_measured") {
-                    pack.text("due.never", lang, &[("rule", crate::pack::P::from(&rule))])?
-                } else {
-                    pack.text(
-                        "due.stale",
-                        lang,
-                        &[
-                            ("rule", crate::pack::P::from(&rule)),
-                            (
-                                "window_months",
-                                crate::pack::P::I(crate::rendering::window_months(pack, &rule)),
-                            ),
-                        ],
-                    )?
-                };
+                let never = it.get("kind").and_then(Value::as_str) == Some("never_measured");
+                let why = crate::rendering::due_why(pack, &rule, never, lang)?;
                 (Some(pack.name(&group, lang)), Some(why))
             };
             out.insert("title".into(), json!(title));

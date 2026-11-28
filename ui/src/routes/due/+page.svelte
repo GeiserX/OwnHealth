@@ -14,7 +14,6 @@
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
 	import { errCode, errText, Loader, shortHash, tf } from '#lib/components/pages1/util.svelte';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { addDays, documentEvidence, dueColor, dueGroups, evidenceDay, evidenceLimit, isOpen, type DueDecisionIn, type DueDoc, type DueItem } from '#lib/logic/due';
@@ -214,7 +213,6 @@
 		<h1>{t('due_nav')}</h1>
 		<div class="sub">{prof?.display_name ?? ''} · {t('due_sub')}</div>
 	</div>
-	<div class="right"><PhaseChip phase="v0.3" /></div>
 </div>
 <Tabs />
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **First screens speak to people.** Recovery codes get a Copy button and a Download .txt button, on first setup, on an invite and in Settings. No screen shows roadmap chips such as `v0.1` any more. The dashboard and Family keep rule files, rule ids and the snapshot hashes one hover or one click away (Source, Technical details), and a Due row says what its rule asks for, for example `never measured · once from age 18`. The rule pack's words changed, so its hash moves; no `state_hash` moves.
 - **Apple Health in any language.** iOS names the main file of a Health export in the phone's language (`exportación.xml` in Spanish, `exportar.xml` in Portuguese), and some iOS versions write `Export.xml`. OwnHealth refused those zips as an unknown file. It now finds that file by its content, whatever its name. A zip that holds two exports is refused, and the import says why in the reader's language. When the export's birth date is not the profile's, that refusal is in the reader's language too, and the upload screens no longer name the file `export.zip`.
 
 ## 1.0.0 (2026-11-26)
