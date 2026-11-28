@@ -16,7 +16,15 @@ test('a vaccine with a dose number saves by hand, and a correction changes the d
 	const add = card.getByRole('form', { name: 'Añadir a mano' });
 	await add.getByLabel('Vacuna', { exact: true }).fill(vaccine);
 	await add.getByLabel('Fecha', { exact: true }).fill('2024-05-02');
-	await add.getByLabel('N.º de dosis').fill('1');
+	// a dose number starts at 1 (FHIR positiveInt): 0 and 100 keep the form open, the browser says why
+	const dose = add.getByLabel('N.º de dosis');
+	for (const bad of ['0', '100']) {
+		await dose.fill(bad);
+		await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+		await expect(add).toHaveCount(1);
+		expect(await dose.evaluate((el: HTMLInputElement) => el.validity.valid)).toBe(false);
+	}
+	await dose.fill('1');
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	// saved: the form closes and the record is in the list, with no error shown
 	await expect(add).toHaveCount(0);
@@ -29,8 +37,12 @@ test('a vaccine with a dose number saves by hand, and a correction changes the d
 	await expect(fix.getByLabel('N.º de dosis')).toHaveValue('1');
 	await fix.getByLabel('N.º de dosis').fill('2');
 	await fix.getByLabel('Motivo del cambio').fill('Segunda dosis');
+	// the list keeps the superseded row on screen until it reloads: wait for that reload, or the next
+	// Corregir can open the old version (dose 1)
+	const reloaded = page.waitForResponse((r) => r.request().method() === 'GET' && /\/records\/immunization(\?|$)/.test(r.url()));
 	await fix.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 	await expect(fix).toHaveCount(0);
+	await reloaded;
 	await row.getByRole('button', { name: 'Corregir' }).click();
 	await expect(card.getByRole('form', { name: 'Corregir' }).getByLabel('N.º de dosis')).toHaveValue('2');
 	await expect(card.getByRole('alert')).toHaveCount(0);

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A vaccine entered or corrected by hand with a dose number saves again. Before, Save showed a script error and stored nothing.
+- A vaccine entered or corrected by hand with a dose number saves again. Before, Save showed a script error and stored nothing. The dose number now takes 1 to 99.
 
 ## 1.0.0 (2026-11-26)
 

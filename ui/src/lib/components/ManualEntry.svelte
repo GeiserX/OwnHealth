@@ -13,11 +13,12 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
-	import { fieldNumber, fieldText } from '#lib/logic/manual';
+	import { fieldNumber, fieldText, type FieldValue } from '#lib/logic/manual';
 	import { visitPeriod } from '#lib/logic/visit';
 	import { todayIso } from '#lib/logic/people';
 
-	type Fields = Record<string, string>;
+	// a number input binds a number, or null when empty, so a field is not always text
+	type Fields = Record<string, FieldValue>;
 	let {
 		profile,
 		kinds = ['observation', 'medication', 'condition', 'allergy', 'immunization'],
@@ -128,7 +129,7 @@
 			error = t('calc_smk_pick');
 			return;
 		}
-		if (kind === 'observation' && !correcting && decimalText(f.value ?? '') == null) {
+		if (kind === 'observation' && !correcting && decimalText(fieldText(f.value) ?? '') == null) {
 			error = t('err_decimal');
 			return;
 		}
@@ -151,7 +152,7 @@
 			} else if (kind === 'observation') {
 				id = (await addManualObservation(profile, {
 					name: val('name')!,
-					value: decimalText(f.value ?? '')!,
+					value: decimalText(fieldText(f.value) ?? '')!,
 					unit: val('unit'),
 					effective_at: `${val('date') ?? today}T12:00:00Z`,
 					note: val('note')
@@ -201,7 +202,7 @@
 						bind:value={f[k]}
 						required={req}
 						oninput={checkValue}
-					/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req || needsStart(k)} max={((kind === 'observation' || kind === 'smoking') && k === 'date') || (kind === 'visit' && k === 'period_start') ? today : undefined} />{/if}</label
+					/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req || needsStart(k)} min={type === 'number' ? 1 : undefined} max={type === 'number' ? 99 : ((kind === 'observation' || kind === 'smoking') && k === 'date') || (kind === 'visit' && k === 'period_start') ? today : undefined} />{/if}</label
 			>
 		{/each}
 	</div>
