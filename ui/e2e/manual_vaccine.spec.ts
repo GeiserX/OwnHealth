@@ -37,12 +37,12 @@ test('a vaccine with a dose number saves by hand, and a correction changes the d
 	await expect(fix.getByLabel('N.º de dosis')).toHaveValue('1');
 	await fix.getByLabel('N.º de dosis').fill('2');
 	await fix.getByLabel('Motivo del cambio').fill('Segunda dosis');
-	// the list keeps the superseded row on screen until it reloads: wait for that reload, or the next
-	// Corregir can open the old version (dose 1)
-	const reloaded = page.waitForResponse((r) => r.request().method() === 'GET' && /\/records\/immunization(\?|$)/.test(r.url()));
+	// The list keeps the superseded row on screen until the reload renders; a Corregir click before
+	// that opens the old version (dose 1). Mark the row and wait until the list has dropped it.
+	await row.evaluate((el) => el.setAttribute('data-e2e-old', ''));
 	await fix.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 	await expect(fix).toHaveCount(0);
-	await reloaded;
+	await expect(card.locator('[data-e2e-old]')).toHaveCount(0);
 	await row.getByRole('button', { name: 'Corregir' }).click();
 	await expect(card.getByRole('form', { name: 'Corregir' }).getByLabel('N.º de dosis')).toHaveValue('2');
 	await expect(card.getByRole('alert')).toHaveCount(0);
