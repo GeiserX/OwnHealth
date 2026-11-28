@@ -13,6 +13,10 @@ const PATTERNS: [RegExp, string][] = [
 	[/^not a readable C-CDA document: the file carries more than \d+ different security labels/i, 'err_ccda_too_many_labels'],
 	[/^not a readable C-CDA document: the file's records would carry more than \d+ security labels in all/i, 'err_ccda_too_many_label_copies'],
 	[/^not a readable C-CDA document/i, 'err_ccda_unreadable'],
+	// Apple Health refusals, also before the connection patterns: the two-exports message names member
+	// paths and the birth-date one the profile's slug, either of which can hold 'certificate' or 'tls'
+	[/the zip holds \d+ Apple Health exports/i, 'err_apple_two_exports'],
+	[/the export's birth date does not match profile/i, 'err_apple_wrong_profile'],
 	[/connection refused/i, 'err_refused'],
 	[/error sending request|failed to connect|connection (timed out|reset)|operation timed out/i, 'err_unreachable'],
 	[/failed to lookup address|nodename nor servname|name or service not known|dns error/i, 'err_dns'],
@@ -28,10 +32,6 @@ const PATTERNS: [RegExp, string][] = [
 	[/^garmin_zip_unreadable$/i, 'err_garmin_zip_unreadable'],
 	[/ZIP could not be read/i, 'err_zip_unreadable'],
 	[/ZIP holds too many files to import/i, 'err_zip_too_many'],
-	// an Apple Health zip with two main export files (the Spanish one is exportación.xml)
-	[/the zip holds \d+ Apple Health exports/i, 'err_apple_two_exports'],
-	// the export's <Me> birth date is not the profile's; the server text names the profile's slug
-	[/the export's birth date does not match profile/i, 'err_apple_wrong_profile'],
 	[/^garmin_zip_limit$/i, 'err_garmin_zip_limit'],
 	[/^strava_zip_unreadable$/i, 'err_strava_zip_unreadable'],
 	[/^strava_zip_limit$/i, 'err_strava_zip_limit'],
