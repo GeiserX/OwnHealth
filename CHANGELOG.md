@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Records typed by hand.** A medicine or supplement saves without a start date, and its start then reads "start unknown" instead of a made-up day. "I no longer take this" marks a medicine as stopped, with or without an end date, as a new version, and History reads "end date unknown". The timeline can add a procedure. Its record forms open in a wide dialog that keeps what was typed in each kind.
+
 - **First screens speak to people.** Recovery codes get a Copy button and a Download .txt button, on first setup, on an invite and in Settings. No screen shows roadmap chips such as `v0.1` any more. The dashboard and Family keep rule files, rule ids and the snapshot hashes one hover or one click away (Source, Technical details), and a Due row says what its rule asks for, for example `never measured · once from age 18`. The rule pack's words changed, so its hash moves; no `state_hash` moves.
 
 ## 1.0.0 (2026-11-26)

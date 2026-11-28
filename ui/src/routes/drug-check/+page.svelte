@@ -15,7 +15,7 @@
 	import { Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { isActionable } from '#lib/logic/health';
-	import { DECISION_RECORDED, codeChips, decisionOf, decisionReasonOf, historyGroups, isCurrent, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
+	import { DECISION_RECORDED, codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, isCurrent, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -25,6 +25,8 @@
 	const pgx = new Loader<PgxViews<DrugCheckView>>();
 	let adding = $state(false);
 	let correcting = $state<string | null>(null);
+	// the current row whose "I no longer take this" form is open
+	let stopping = $state<string | null>(null);
 
 	function load() {
 		const slug = prof?.slug;
@@ -35,6 +37,7 @@
 	function saved() {
 		adding = false;
 		correcting = null;
+		stopping = null;
 		load();
 	}
 
@@ -93,7 +96,7 @@
 	<section class="card" aria-labelledby="med-current">
 		<h3 id="med-current">
 			{t('med_current')}
-			{#if canWrite}<span class="r"><button class="btn sm" onclick={() => ((adding = !adding), (correcting = null))} aria-expanded={adding}>{t('me_add')}</button></span>{/if}
+			{#if canWrite}<span class="r"><button class="btn sm" onclick={() => ((adding = !adding), (correcting = null), (stopping = null))} aria-expanded={adding}>{t('me_add')}</button></span>{/if}
 		</h3>
 		{#if adding && prof}
 			<ManualEntry profile={prof.slug} kinds={['medication']} onsaved={saved} oncancel={() => (adding = false)} />
@@ -114,7 +117,7 @@
 							</div>
 							<div class="muted line">
 								{#each [s(r, 'dose_text'), s(r, 'schedule_text')].filter(Boolean) as x, i (i)}{i ? ' · ' : ''}{x}{/each}
-								{#if s(r, 'started')}{s(r, 'dose_text') || s(r, 'schedule_text') ? ' · ' : ''}<span style="white-space:nowrap">{t('med_since')} <span class="num">{s(r, 'started')}</span></span>{/if}
+								{s(r, 'dose_text') || s(r, 'schedule_text') ? ' · ' : ''}{#if s(r, 'started')}<span style="white-space:nowrap">{t('med_since')} <span class="num">{s(r, 'started')}</span></span>{:else}<span style="white-space:nowrap">{t('med_start_unknown')}</span>{/if}
 								{#if !badges(r).length && !chips.length}<SourceChip label="" name={r.title} src={r.src} onopen={openSource} />{/if}
 							</div>
 							{#if s(r, 'reason_text') || s(r, 'prescriber')}
@@ -137,10 +140,15 @@
 								<SourceChip label="" name={r.title} src={r.src} onopen={openSource} />
 							</div>{/if}
 						</div>
-						{#if canWrite}<button class="btn sm" onclick={() => ((correcting = correcting === r.id ? null : r.id), (adding = false))} aria-expanded={correcting === r.id}>{t('me_correct')}</button>{/if}
+						{#if canWrite}<div class="acts">
+							<button class="btn sm" onclick={() => ((stopping = stopping === r.id ? null : r.id), (correcting = null), (adding = false))} aria-expanded={stopping === r.id}>{t('me_no_longer')}</button>
+							<button class="btn sm" onclick={() => ((correcting = correcting === r.id ? null : r.id), (stopping = null), (adding = false))} aria-expanded={correcting === r.id}>{t('me_correct')}</button>
+						</div>{/if}
 					</div>
 					{#if correcting === r.id && prof}
 						<ManualEntry profile={prof.slug} correcting={r} onsaved={saved} oncancel={() => (correcting = null)} />
+					{:else if stopping === r.id && prof}
+						<ManualEntry profile={prof.slug} correcting={r} stopping onsaved={saved} oncancel={() => (stopping = null)} />
 					{/if}
 				</div>
 			{:else}
@@ -162,9 +170,10 @@
 					<div><b>{g.title}</b>{#if g.state}<span class="pill p-stale" style="margin-left:6px"><i aria-hidden="true"></i>{t('med_st_' + g.state)}</span>{/if}</div>
 					<ol class="hist">
 						{#each g.entries as e (e.id)}
+							{@const c = courseDates(e)}
 							<li class:old={e.status !== 'current'}>
 								<!-- a replaced version's end is the version that replaced it, so it shows only its start -->
-								<span class="num" style="white-space:nowrap">{s(e, 'started') ?? '—'}{#if e.status !== 'superseded' && e.status !== 'retracted'}{' '}→ {s(e, 'stopped') ?? t('med_ongoing')}{/if}</span>
+								<span class="num" style="white-space:nowrap">{c.start ?? t('med_start_unknown')}{#if c.end}{' '}→ {c.end === 'ongoing' ? t('med_ongoing') : c.end === 'unknown' ? t('med_end_unknown') : c.end}{/if}</span>
 								{#if stateWord(e)}<span class="muted">· {stateWord(e)}</span>{/if}
 								{#if s(e, 'strength') || s(e, 'dose_text') || s(e, 'schedule_text')}<span class="muted">· {[s(e, 'strength'), s(e, 'dose_text'), s(e, 'schedule_text')].filter(Boolean).join(' · ')}</span>{/if}
 								{#if s(e, 'reason_text')}<span class="muted">· {t('med_reason')}: {s(e, 'reason_text')}</span>{/if}
@@ -208,6 +217,12 @@
 		gap: 5px;
 		align-items: center;
 		margin-top: 5px;
+	}
+	.acts {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: 4px;
 	}
 	.chips a.pill {
 		text-decoration: none;
