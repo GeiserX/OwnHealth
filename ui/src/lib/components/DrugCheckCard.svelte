@@ -15,6 +15,7 @@
 	import { openSource } from '#lib/components/pages1/source.svelte';
 	import { Loader, tf, tp, unitLabel } from '#lib/components/pages1/util.svelte';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
+	import { phenotypeText } from '#lib/logic/genome';
 	import { isActionable, withheldBy } from '#lib/logic/health';
 	import { currentProfile } from '#lib/state/app.svelte';
 
@@ -112,7 +113,7 @@
 					<div style="display:flex;gap:22px;align-items:center;margin:4px 0 8px;flex-wrap:wrap">
 						<div><div class="dim" style="font-size:11px">{t('i2_g_gene')}</div><div style="font-size:18px;font-weight:650">{x.gene}</div></div>
 						<div><div class="dim" style="font-size:11px">{t('i2_diplotype')}</div><div style="font-size:18px;font-weight:650" class="mono">{x.diplotype ?? '—'}</div></div>
-						<div><div class="dim" style="font-size:11px">{t('i2_phenotype')}</div><div style="font-size:15px;font-weight:600;color:{act ? 'var(--watch)' : 'var(--text)'}">{x.phenotype ?? '—'}</div></div>
+						<div><div class="dim" style="font-size:11px">{t('i2_phenotype')}</div><div style="font-size:15px;font-weight:600;color:{act ? 'var(--watch)' : 'var(--text)'}">{phenotypeText(x.phenotype, t) ?? '—'}</div></div>
 						<div style="margin-left:auto;text-align:right">
 							{#if x.evidence}<span class="pgx ev-{x.evidence}">{x.evidence}</span>{/if}
 							{#if x.confidence}<span class="pill {x.confidence === 'high' ? 'p-ok' : x.confidence === 'medium' ? 'p-watch' : 'p-stale'}"><i aria-hidden="true"></i>{t('i2_conf_' + x.confidence)}</span>{/if}

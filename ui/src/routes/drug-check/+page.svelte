@@ -15,6 +15,7 @@
 	import { openSource } from '#lib/components/pages1/source.svelte';
 	import { Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { phenotypeText } from '#lib/logic/genome';
 	import { isActionable } from '#lib/logic/health';
 	import { DECISION_RECORDED, codeChips, decisionOf, decisionReasonOf, historyGroups, isCurrent, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
@@ -132,7 +133,7 @@
 										class="pill {na ? 'p-stale' : guided(r, x.gene) && isActionable(x.phenotype) ? 'p-watch' : 'p-info'}"
 										href="?drug={encodeURIComponent(drugOf(r))}#check"
 										title={t('med_pgx_open')}
-										><i aria-hidden="true"></i>{na ? tf('med_pgx_na', { gene: x.gene }) : `${x.gene} · ${x.phenotype ?? x.diplotype}`}</a
+										><i aria-hidden="true"></i>{na ? tf('med_pgx_na', { gene: x.gene }) : `${x.gene} · ${phenotypeText(x.phenotype, t) ?? x.diplotype}`}</a
 									>
 								{/each}
 								{#each chips as c (c.label + c.code)}<span class="chip mono" title={[t('med_codes'), c.display, c.system].filter(Boolean).join(' · ')}>{c.label} {c.code}</span>{/each}

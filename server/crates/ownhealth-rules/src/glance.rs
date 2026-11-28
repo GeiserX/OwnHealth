@@ -509,7 +509,7 @@ pub async fn build_dashboard(
                         "level": pair.get("cpiclevel"),
                         "text": pack.text("pgx.badge", lang, &[
                             ("gene", P::from(f.gene.as_deref())),
-                            ("phenotype", P::from(f.phenotype.as_deref())),
+                            ("phenotype", P::from(crate::phenotype::words_opt(f.phenotype.as_deref(), lang))),
                             ("level", P::from(level)),
                         ])?,
                         "src": f.src,

@@ -23,6 +23,7 @@ use crate::engine::{Finding, casefold, drug_key, evaluate, iso, med_drug, str_of
 use crate::genome;
 use crate::num::{self, dec, num};
 use crate::pack::{P, Pack, cpic_snapshot, load_pack, text};
+use crate::phenotype::{words, words_opt};
 use crate::rendering::capitalize;
 
 /// CPIC looks these genes up by activity score.
@@ -458,8 +459,8 @@ pub async fn check_drug(
                             ("strength", P::from(&strength_txt)),
                             ("score", P::from(num(&score))),
                             ("score_functional", P::from(score_key(&fscore))),
-                            ("functional_phenotype", P::from(fphen.clone())),
-                            ("phenotype", P::from(f.phenotype.clone())),
+                            ("functional_phenotype", P::from(words_opt(fphen.as_deref(), lang))),
+                            ("phenotype", P::from(words_opt(f.phenotype.as_deref(), lang))),
                         ],
                     )?),
                 );
@@ -536,8 +537,8 @@ pub async fn check_drug(
                 let phen = lookup
                     .iter()
                     .map(|g| match values.get(*g) {
-                        Some(p) => format!("{g} {}", p.phenotype.as_deref().unwrap_or("None")),
-                        None => format!("{g} {NO_RESULT}"),
+                        Some(p) => format!("{g} {}", words(p.phenotype.as_deref().unwrap_or("None"), lang)),
+                        None => format!("{g} {}", words(NO_RESULT, lang)),
                     })
                     .collect::<Vec<_>>()
                     .join("; ");
@@ -588,7 +589,7 @@ pub async fn check_drug(
         // DPWG beside CPIC: the genome file's own text, for the genotype phenotype only
         for (gene, d) in &dpwg {
             let Some(f) = finding(&findings, gene) else { continue };
-            let phen = format!("{gene} {}", f.phenotype.as_deref().unwrap_or("None"));
+            let phen = format!("{gene} {}", words(f.phenotype.as_deref().unwrap_or("None"), lang));
             guidance.push(json!({
                 "source": "DPWG",
                 "level": d["level"],
@@ -619,7 +620,10 @@ pub async fn check_drug(
                 for (gene, f) in &findings {
                     not_assessed.push(t(
                         "drug.na.no_rec",
-                        &[("gene", P::from(gene)), ("phenotype", P::from(f.phenotype.clone()))],
+                        &[
+                            ("gene", P::from(gene)),
+                            ("phenotype", P::from(words_opt(f.phenotype.as_deref(), lang))),
+                        ],
                     )?);
                 }
             }
