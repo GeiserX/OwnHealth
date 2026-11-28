@@ -5,10 +5,12 @@ declare module 'node:child_process' {
 	export function execFileSync(file: string, args: readonly string[], options: { encoding: 'utf8' }): string;
 }
 
-// The audit checks write the anchor file a backup would write, in the folder the config picks.
+// The audit checks write the anchor file a backup would write, in the folder the config picks; the
+// recovery code checks read the .txt file the browser downloaded.
 declare module 'node:fs' {
 	export function mkdirSync(path: string, options: { recursive: true; mode?: number }): string | undefined;
 	export function writeFileSync(path: string, data: string, options?: { mode?: number }): void;
+	export function readFileSync(path: string, encoding: 'utf8'): string;
 }
 declare module 'node:os' {
 	export function tmpdir(): string;
