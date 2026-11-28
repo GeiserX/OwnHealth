@@ -373,7 +373,7 @@
 						</div>
 						<button class="btn sm" disabled={busy} onclick={() => editIdentity(p)} aria-label="{t('pid_edit')} · {p.display_name}">{t('pid_edit')}</button>
 					</div>
-					{#if savedFor === p.slug}<div class="note" role="status" tabindex="-1" bind:this={savedEl}>{t('pid_saved')} {t('pid_not_rechecked')} <a href="/import-review">{t('nav_imp')}</a></div>{/if}
+					{#if savedFor === p.slug}<div class="note" role="status" tabindex="-1" bind:this={savedEl}>{t('pid_saved')} {t('pid_not_rechecked')} <a href="/import-review" onclick={() => setProfile(p.slug)}>{t('nav_imp')}</a></div>{/if}
 				{/if}
 				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('i2_sensitive')}</div>
 				<div class="set">

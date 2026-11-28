@@ -99,6 +99,14 @@ for (const c of CASES) {
 		});
 		expect(r.status(), await r.text()).toBe(201);
 		const { slug } = await r.json();
+		// another profile is the active one, so the Import & review link has to switch to the corrected one
+		const o = await page.request.post('/api/household/profiles', {
+			headers: { Origin: baseURL! },
+			data: { display_name: `Carmen${stamp} Ortega`, role: 'guardian', relationship: 'parent' }
+		});
+		expect(o.status(), await o.text()).toBe(201);
+		const other = (await o.json()).slug;
+		await page.addInitScript((s) => localStorage.setItem('oh.profile', s), other);
 
 		await page.goto(`/settings?lang=${c.lang}`);
 		const card = page.locator('section.card').filter({ has: page.getByRole('heading', { name: typo }) });
@@ -124,6 +132,10 @@ for (const c of CASES) {
 		expect(p?.display_name).toBe(fixed);
 		const audit = await (await page.request.get(`/api/audit?profile=${slug}&limit=20`)).json();
 		expect(audit.items.some((e: { action: string }) => e.action === 'profile_change')).toBe(true);
+		// the link to Import & review opens the corrected profile's queue, not the active one's
+		await done.getByRole('status').getByRole('link').click();
+		await expect(page).toHaveURL(/\/import-review/);
+		expect(await page.evaluate(() => localStorage.getItem('oh.profile'))).toBe(slug);
 		expect(errors).toEqual([]);
 	});
 
