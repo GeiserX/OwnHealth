@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **Medicines in the reader's language.** Gene results (for example CYP2C19 Rapid Metabolizer) show in the screen's language on Medications, the drug check, the Genome page, the home page and the doctor summary. The genome facts, the API fields, MCP fields and exports keep the CPIC term. A medicine whose course ended now reads "Terminado" ("Ended") instead of "Suspendido", in the medication history and on the timeline, in every language.
+- **First screens speak to people.** Recovery codes get a Copy button and a Download .txt button, on first setup, on an invite and in Settings. No screen shows roadmap chips such as `v0.1` any more. The dashboard and Family keep rule files, rule ids and the snapshot hashes one hover or one click away (Source, Technical details), and a Due row says what its rule asks for, for example `never measured · once from age 18`. The rule pack's words changed, so its hash moves; no `state_hash` moves.
+- **Medicines in the reader's language.** Gene results (for example CYP2C19 Rapid Metabolizer) show in the screen's language on Medications, the drug check, the Genome page, the home page and the doctor summary. On the home page, CPIC's short form (CYP2C19 IM) stays only in English; other languages print the words. The genome facts, the API fields, MCP fields and exports keep the CPIC term. A medicine whose course ended now reads "Terminado" ("Ended") instead of "Suspendido" in the medication history, in every language.
 
 ## 1.0.0 (2026-11-26)
 

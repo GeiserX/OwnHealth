@@ -10,7 +10,6 @@
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
 	import { Loader, shortHash, tf, tp, unitLabel } from '#lib/components/pages1/util.svelte';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
@@ -110,8 +109,7 @@
 		{#if dash.data?.subtitle}<div class="sub">{dash.data.subtitle}</div>{/if}
 	</div>
 	<div class="right">
-		<PhaseChip phase="v0.1" />
-		<button class="btn" aria-disabled="true" title={t('h1_soon_btn')}>{t('ice')} <PhaseChip phase="v1.0" /></button>
+		<button class="btn" aria-disabled="true" title={t('h1_soon_btn')}>{t('ice')}</button>
 		<a class="btn" href="/summary">{t('prep')}</a>
 	</div>
 </div>
@@ -180,7 +178,7 @@
 		<!-- The tail stays together and moves to its own line when the chips need the room. -->
 		<span class="tail">
 			{#if medSrc}<SourceChip label={d.medications[0].since ? `Rx · ${d.medications[0].since}` : 'Rx'} src={medSrc} onopen={openSource} />{/if}
-			<a class="btn sm" href="/drug-check">{t('chk')}</a><PhaseChip phase="v0.1" />
+			<a class="btn sm" href="/drug-check">{t('chk')}</a>
 		</span>
 	</div>
 
@@ -213,7 +211,7 @@
 					{/if}
 					<div class="ft">
 						<span>{t('newest')} {s.newest ?? '—'}</span>
-						<a class="mono" style="font-size:10px;color:inherit" href="{RULES_URL}{s.rule_file ?? s.rule}" target="_blank" rel="noopener" title={t('h1_rule_t')}>{s.rule}</a>
+						<a style="font-size:10.5px;color:inherit" href="{RULES_URL}{s.rule_file ?? s.rule}" target="_blank" rel="noopener" title="{t('h1_rule_t')}: {s.rule}">{t('h1_src')}</a>
 					</div>
 				</div>
 			{/each}
@@ -255,8 +253,7 @@
 				{#each dueView.rows as x (x.key)}
 					<div class="due">
 						<div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true">{@html DUE_ICON[x.area] ?? DUE_ICON.lab}</svg></div>
-						<div class="w"><div>{#each dateParts(x.title) as part, k (k)}{#if k % 2}<span style="white-space:nowrap">{part}</span>{:else}{part}{/if}{/each}</div><div>{x.area === 'document' ? t(gapShortKey(x.key)) : x.why}</div></div>
-						{#if x.phase}<PhaseChip phase={x.phase} />{/if}
+						<div class="w"><div>{#each dateParts(x.title) as part, k (k)}{#if k % 2}<span style="white-space:nowrap">{part}</span>{:else}{part}{/if}{/each}</div><div title={x.rule && x.area !== 'document' ? tf('h1_src_rule', { rule: x.rule }) : undefined}>{x.area === 'document' ? t(gapShortKey(x.key)) : x.why}</div></div>
 						<i style="width:8px;height:8px;border-radius:50%;background:{C[x.color as Status]};flex:none" title={t(x.word)}></i><span class="sr-only">{t(x.word)}</span>
 					</div>
 				{:else}
@@ -286,12 +283,16 @@
 		</div>
 	</div>
 
-	<div class="foot-hash">
-		<span>state_hash <span class="mono" title={d.state_hash}>{shortHash(d.state_hash)}</span></span>
-		<span>{t('footer')} <span class="mono">{d.rules_version}</span></span>
-		<span>{fmtTime(d.generated_at)}</span>
-		<span style="margin-left:auto">{t('h1_snapshot')} <span class="mono">get_health_status(profile="{d.profile}")</span></span>
-	</div>
+	<!-- What the agents read and which rule pack made it: kept for whoever checks, folded away for everyone else. -->
+	<details class="foot-hash tech">
+		<summary>{t('h1_tech')}</summary>
+		<div class="tech-row">
+			<span>state_hash <span class="mono" title={d.state_hash}>{shortHash(d.state_hash)}</span></span>
+			<span>{t('footer')} <span class="mono">{d.rules_version}</span></span>
+			<span>{fmtTime(d.generated_at)}</span>
+			<span>{t('h1_snapshot')} <span class="mono">get_health_status(profile="{d.profile}")</span></span>
+		</div>
+	</details>
 {/if}
 
 <SourcePanel />
@@ -299,6 +300,19 @@
 <style>
 	.hh {
 		margin-bottom: 12px;
+	}
+	.tech {
+		display: block;
+	}
+	.tech summary {
+		cursor: pointer;
+		width: max-content;
+	}
+	.tech-row {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px 16px;
+		margin-top: 8px;
 	}
 	.hh table {
 		width: 100%;

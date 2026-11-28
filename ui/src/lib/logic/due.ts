@@ -218,8 +218,11 @@ export const dateParts = (s: string): string[] => s.split(/(\d{4}-\d{2}-\d{2})/)
 /** The dict key of a document gap's one-line note on the dashboard card (its full why is on Due). */
 export const gapShortKey = (key: string): 'gap_short_visit' | 'gap_short_hole' => (key.startsWith('gap:visit:') ? 'gap_short_visit' : 'gap_short_hole');
 
-/** A row of the Due card; `color` is a key of colors.ts C and `word` the dict key of its status. */
-export type CardRow = { key: string; title: string; why: string; color: string; word: string; area: string; phase: string | null };
+/**
+ * A row of the Due card; `color` is a key of colors.ts C and `word` the dict key of its status.
+ * `rule` is the rule pack id behind a lab gap: the card shows it on hover, never in the words.
+ */
+export type CardRow = { key: string; title: string; why: string; color: string; word: string; area: string; rule: string | null };
 
 /**
  * The Due card: the open prevention items, then each older `due` row whose rule no prevention item
@@ -236,11 +239,11 @@ export function dueCard(glance: GlanceDue[], prevention: DueItem[] | undefined):
 		color: dueColor(i.status),
 		word: `due_st_${i.status}`,
 		area: i.area,
-		phase: null
+		rule: i.rule || null
 	}));
 	for (const g of glance) {
 		if (g.rule && rules.has(g.rule)) continue;
-		rows.push({ key: `glance:${g.rule ?? g.title}`, title: g.title, why: g.why, color: g.status, word: g.status, area: g.kind, phase: g.phase });
+		rows.push({ key: `glance:${g.rule ?? g.title}`, title: g.title, why: g.why, color: g.status, word: g.status, area: g.kind, rule: g.rule ?? null });
 	}
 	return rows;
 }
