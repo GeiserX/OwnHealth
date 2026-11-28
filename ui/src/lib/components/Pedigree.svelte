@@ -22,7 +22,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { addEach, asksSex, conditionLabel, detailHint, fromHousehold, kindNames, layout, needsDetail, patternWho, sexOnRelChange, type Box } from '#lib/logic/pedigree';
+	import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, patternWho, sexOnRelChange, type Box } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -165,6 +165,13 @@
 		e.preventDefault();
 		const d = draft;
 		if (!d) return;
+		// "required" only rejects an empty box: a detail that only repeats the kind's name says nothing either
+		const bad = d.conditions.findIndex((c) => detailMissing(c.kind, c.text, condNames(c.kind)));
+		if (bad >= 0) {
+			error = { text: t('fam_cond_name_only'), raw: '' };
+			(e.currentTarget as HTMLFormElement).querySelectorAll<HTMLInputElement>('.cond input.detail')[bad]?.focus();
+			return;
+		}
 		const body: MemberIn = {
 			relationship: d.relationship,
 			display_name: d.display_name.trim() || null,
@@ -206,8 +213,9 @@
 		const k = catalog?.conditions.find((x) => x.kind === kind);
 		return k ? k[lang] : kind;
 	};
+	const condNames = (kind: string) => kindNames(catalog?.conditions.find((x) => x.kind === kind));
 	// a condition with its detail, unless the detail only repeats the kind's name (an imported "Breast cancer")
-	const condLabel = (c: { kind: string; text?: string | null }) => conditionLabel(condName(c.kind), c.kind, c.text, kindNames(catalog?.conditions.find((x) => x.kind === c.kind)));
+	const condLabel = (c: { kind: string; text?: string | null }) => conditionLabel(condName(c.kind), c.kind, c.text, condNames(c.kind));
 	// a pattern's relatives and kinds, each kind with the details its relatives gave: "padre · variante gen. (BRCA2)"
 	const patternLine = (p: { members: string[]; rel: string[]; kinds: string[] }) => patternWho(p, ped.data?.nodes ?? [], relLabel, kindLabel);
 

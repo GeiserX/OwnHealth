@@ -18,6 +18,8 @@ const CASES = [
 		cancer: 'Which cancer (for example, lung)',
 		gene: 'Which gene or variant (for example, BRCA2)',
 		lung: 'lung',
+		nameOnly: ' Cancer ',
+		nameOnlyError: "The detail repeats the condition's name; it needs to say which cancer, gene or condition.",
 		cousin: 'Paternal cousin · cancer (other site): lung',
 		grandfather: 'Paternal grandfather · known hereditary gene variant: BRCA2',
 		pattern: 'Paternal grandfather · gene variant (BRCA2)',
@@ -36,6 +38,8 @@ const CASES = [
 		cancer: 'Qué cáncer (por ejemplo, pulmón)',
 		gene: 'Qué gen o variante (por ejemplo, BRCA2)',
 		lung: 'pulmón',
+		nameOnly: 'cáncer (otra localización)',
+		nameOnlyError: 'El detalle repite el nombre de la enfermedad; tiene que decir qué cáncer, gen o enfermedad.',
 		cousin: 'Primo o prima por parte de padre · cáncer (otra localización): pulmón',
 		grandfather: 'Abuelo paterno · variante genética hereditaria conocida: BRCA2',
 		pattern: 'Abuelo paterno · variante gen. (BRCA2)',
@@ -118,6 +122,11 @@ for (const c of CASES) {
 		page.on('request', count);
 		await form.getByRole('button', { name: c.save, exact: true }).click();
 		expect(await detail.evaluate((e: HTMLInputElement) => e.validity.valueMissing)).toBe(true);
+		// a detail that only repeats the condition's name says nothing: the form says so and sends nothing
+		await detail.fill(c.nameOnly);
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		await expect(form.getByRole('alert')).toHaveText(c.nameOnlyError);
+		await expect(detail).toBeFocused();
 		expect(sent).toBe(0);
 		page.off('request', count);
 		await detail.fill(c.lung);
