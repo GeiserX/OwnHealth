@@ -17,7 +17,6 @@
 		type QuarantineOut
 	} from '#lib/api/inbox';
 	import PageHeader from '#lib/components/PageHeader.svelte';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
@@ -150,7 +149,6 @@
 
 <PageHeader title={t('fu_inbox')} sub={t('fu_inbox_sub')}>
 	{#snippet right()}
-		<PhaseChip phase="v0.2" />
 		<a class="btn" href="/import-review">{t('nav_imp')}</a>
 		{#if manager}<button class="btn pri" onclick={() => (form = form === 'new' ? null : 'new')} aria-expanded={form === 'new'}>{t('fu_add')}</button>{/if}
 	{/snippet}

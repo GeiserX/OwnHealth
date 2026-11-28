@@ -5,7 +5,6 @@
 	import { page } from '$app/state';
 	import { documentFileUrl, listDocuments, listJobs, retractDocument } from '#lib/api';
 	import type { DocumentSummary, JobInfo } from '#lib/api/types';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { errText, Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { ApiError } from '#lib/api/core';
@@ -94,7 +93,7 @@
 		<h1>{t('i2_docs')}</h1>
 		<div class="sub">{prof?.display_name ?? ''} · {t('i2_docs_sub')}</div>
 	</div>
-	<div class="right"><PhaseChip phase="v0.1" />{#if canWrite && !denied}<a class="btn pri" href="/import-review">{t('i2_upload')}</a>{/if}</div>
+	<div class="right">{#if canWrite && !denied}<a class="btn pri" href="/import-review">{t('i2_upload')}</a>{/if}</div>
 </div>
 
 {#if denied}

@@ -7,7 +7,6 @@
 	import type { DrugCheckView, RecordOut } from '#lib/api/types';
 	import DrugCheckCard from '#lib/components/DrugCheckCard.svelte';
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import SupplementsCard from '#lib/components/SupplementsCard.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
@@ -88,7 +87,6 @@
 		<h1>{t('med_nav')}</h1>
 		<div class="sub">{prof?.display_name ?? ''} · {t('med_sub')}</div>
 	</div>
-	<div class="right"><PhaseChip phase="v0.1" /><PhaseChip phase="v0.3" /></div>
 </div>
 
 <div class="drug" style="margin-bottom:14px">
