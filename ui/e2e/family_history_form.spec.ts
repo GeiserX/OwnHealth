@@ -91,6 +91,25 @@ for (const c of CASES) {
 		await form.locator('.cond select').selectOption('cancer_other');
 		await expect(detail).toHaveAttribute('placeholder', c.cancer);
 		expect(await detail.evaluate((e: HTMLInputElement) => e.required)).toBe(true);
+		// at desktop widths the onset, approximate and remove controls wrap as one: the ✕ never sits alone
+		// on a line of its own, just above the next row
+		for (const width of [1280, 1440]) {
+			await page.setViewportSize({ width, height: 900 });
+			// each control's vertical middle, read in one frame (a resize may scroll the page between reads):
+			// controls on one line share it
+			const [onset, approx, remove] = await form
+				.locator('.cond')
+				.first()
+				.evaluate((row) =>
+					['label.inline', 'label.check', 'button'].map((sel) => {
+						const b = row.querySelector(sel)!.getBoundingClientRect();
+						return b.top + b.height / 2;
+					})
+				);
+			expect(Math.abs(remove - approx), `${width}px ✕ beside approximate`).toBeLessThan(6);
+			expect(Math.abs(approx - onset), `${width}px approximate beside onset`).toBeLessThan(6);
+		}
+		await page.setViewportSize({ width: 1280, height: 720 });
 		// the browser holds the form until the detail is there
 		let sent = 0;
 		const count = (r: { method(): string; url(): string }) => {
