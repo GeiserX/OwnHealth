@@ -112,7 +112,16 @@ test('switching kind on the timeline keeps what was typed, and a procedure saves
 	await kinds.getByRole('button', { name: 'Procedimiento' }).click();
 	await dialog.getByLabel('Qué se hizo').fill('Apendicectomía sintética');
 	await dialog.getByLabel('Fecha').fill('2019-05-04');
+	// while the save is on its way the kind cannot change, so the answer is filed under the kind sent
+	let release = () => {};
+	const held = new Promise<void>((r) => (release = r));
+	await page.route('**/api/profiles/lucia/records/procedure', async (route) => {
+		await held;
+		await route.continue();
+	});
 	await dialog.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(kinds.getByRole('button', { name: 'Diagnóstico' })).toBeDisabled();
+	release();
 	await expect(dialog).toBeHidden();
 	// the list turns to procedures, and the timeline places it on its day
 	await expect(card.getByRole('button', { name: 'Procedimiento' })).toHaveAttribute('aria-pressed', 'true');

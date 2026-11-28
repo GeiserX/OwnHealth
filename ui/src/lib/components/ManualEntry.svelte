@@ -114,6 +114,8 @@
 			return;
 		}
 		busy = true;
+		// the kind being saved: the answer may come back after the person has switched to another one
+		const k = kind;
 		let id: string | undefined;
 		try {
 			if (correcting) {
@@ -141,9 +143,8 @@
 				id = (await createRecord(profile, kind, body())).id;
 			}
 			saved++;
-			const k = kind;
 			delete drafts[k];
-			if (!correcting) f = { ...fresh(k), ...(k === 'observation' || k === 'smoking' ? { date: f.date } : {}) };
+			if (!correcting && kind === k) f = { ...fresh(k), ...(k === 'observation' || k === 'smoking' ? { date: f.date } : {}) };
 			onsaved(k, id);
 		} catch (err) {
 			error = errText(err);
@@ -156,7 +157,7 @@
 <form class="p2form" onsubmit={save} use:focusOnOpen={{ oncancel }} aria-label={stopping ? t('me_no_longer') : correcting ? t('me_correct') : t('me_add')}>
 	{#if !correcting && kinds.length > 1}
 		<div class="seg" role="group" aria-label={t('me_kind')}>
-			{#each kinds as k (k)}<button type="button" class:on={k === kind} aria-pressed={k === kind} onclick={() => pick(k)}>{kindName(k)}</button>{/each}
+			{#each kinds as k (k)}<button type="button" class:on={k === kind} aria-pressed={k === kind} disabled={busy} onclick={() => pick(k)}>{kindName(k)}</button>{/each}
 		</div>
 	{/if}
 	{#if kind === 'medication' && !stopping}
