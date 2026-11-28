@@ -30,6 +30,8 @@ const PATTERNS: [RegExp, string][] = [
 	[/ZIP holds too many files to import/i, 'err_zip_too_many'],
 	// an Apple Health zip with two main export files (the Spanish one is exportación.xml)
 	[/the zip holds \d+ Apple Health exports/i, 'err_apple_two_exports'],
+	// the export's <Me> birth date is not the profile's; the server text names the profile's slug
+	[/the export's birth date does not match profile/i, 'err_apple_wrong_profile'],
 	[/^garmin_zip_limit$/i, 'err_garmin_zip_limit'],
 	[/^strava_zip_unreadable$/i, 'err_strava_zip_unreadable'],
 	[/^strava_zip_limit$/i, 'err_strava_zip_limit'],
