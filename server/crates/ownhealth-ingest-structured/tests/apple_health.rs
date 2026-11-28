@@ -485,6 +485,39 @@ async fn a_spanish_export_imports_and_a_zip_with_two_exports_is_refused() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_second_export_behind_many_other_xml_files_is_still_found() -> R {
+    // the upload sniffer opens only the first XML members; the importer must open them all, or it
+    // would import export.xml and skip the second export without a word
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let records = rec(
+        "HKQuantityTypeIdentifierStepCount",
+        "2026-11-06 10:00:00 +0100",
+        "2026-11-06 10:05:00 +0100",
+        "420",
+        "count",
+        "iPhone",
+    );
+    let xml = handmade_xml(&records, "1979-05-14");
+    let notes: Vec<String> = (0..20).map(|i| format!("notes/{i}.xml")).collect();
+    let mut members: Vec<(&str, &str)> = vec![("apple_health_export/export.xml", &xml)];
+    members.extend(notes.iter().map(|n| (n.as_str(), "<notes/>")));
+    members.push(("apple_health_export/exportar.xml", &xml));
+    let zip = unflagged_zip(&members)?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &zip, "many.zip", ZIP).await?;
+    match import_apple_health(&mut tx, &env.blobs, doc).await {
+        Err(Error::Upload(m)) => assert_eq!(
+            m,
+            "the zip holds 2 Apple Health exports (apple_health_export/export.xml, \
+             apple_health_export/exportar.xml): import each export on its own"
+        ),
+        other => panic!("expected the two-exports refusal, got {other:?}"),
+    }
+    Ok(())
+}
+
 /// The streaming parser keeps one event in a reused buffer: ten times more records do not grow it.
 /// (Python measured this with tracemalloc; the process-level measurement is `examples/measure_memory.rs`.)
 #[test]

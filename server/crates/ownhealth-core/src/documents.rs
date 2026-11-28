@@ -162,11 +162,13 @@ const APPLE_HEALTH_SNIFF_MEMBERS: usize = 16;
 /// Spanish (decomposed, and without the zip's UTF-8 flag), and some iOS versions write `Export.xml`.
 /// So a member counts when its file name is `export.xml` in any case, or when it is another XML file
 /// whose root element is `HealthData`; that test does not depend on how the name was decoded. At most
-/// `APPLE_HEALTH_SNIFF_MEMBERS` XML members are opened, the bound on what an upload makes the server
-/// unpack. The clinical-document twin (`export_cda.xml`, `exportación_cda.xml`) is never opened: its
-/// root is `ClinicalDocument`, so skipping it only saves a read and a place under that bound. The
-/// importer needs exactly one.
-pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<usize> {
+/// `max_opened` XML members are opened. The upload sniffer passes `APPLE_HEALTH_SNIFF_MEMBERS`, its
+/// bound on what a request makes the server unpack, and needs only one export. The importer passes
+/// `usize::MAX`, so a second export is found wherever it sits and the zip is refused. The
+/// clinical-document twin (`export_cda.xml`, `exportación_cda.xml`) is never opened: its root is
+/// `ClinicalDocument`, so skipping it only saves a read and a place under that bound. The importer
+/// needs exactly one.
+pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, max_opened: usize) -> Vec<usize> {
     let mut found = Vec::new();
     let mut sniffed = 0;
     for index in 0..archive.len() {
@@ -178,7 +180,7 @@ pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) ->
             found.push(index);
             continue;
         }
-        if !base.ends_with(".xml") || base.ends_with("_cda.xml") || sniffed == APPLE_HEALTH_SNIFF_MEMBERS {
+        if !base.ends_with(".xml") || base.ends_with("_cda.xml") || sniffed == max_opened {
             continue;
         }
         sniffed += 1;
@@ -209,7 +211,7 @@ fn classify_zip(reader: impl Read + Seek) -> UploadKind {
         Err(_) => return "broken_zip",
     };
     // Apple Health takes precedence over the other exports.
-    if !apple_health_exports(&mut archive).is_empty() {
+    if !apple_health_exports(&mut archive, APPLE_HEALTH_SNIFF_MEMBERS).is_empty() {
         return "apple_health_zip";
     }
     let mut kind = "unknown";
@@ -1558,7 +1560,7 @@ mod tests {
     /// The main export's name, as the sniffer and the importer find it.
     fn exports_in(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-        let found = apple_health_exports(&mut archive);
+        let found = apple_health_exports(&mut archive, APPLE_HEALTH_SNIFF_MEMBERS);
         found
             .into_iter()
             .map(|i| {
@@ -1647,6 +1649,12 @@ mod tests {
         let bytes = zip_of(&[others.as_slice(), &[main]].concat(), true)?;
         assert!(exports_in(&bytes)?.is_empty());
         assert_eq!(sniff_reader("many.zip", std::io::Cursor::new(&bytes))?, "unknown");
+        // the importer opens them all
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes))?;
+        assert_eq!(
+            apple_health_exports(&mut archive, usize::MAX),
+            [APPLE_HEALTH_SNIFF_MEMBERS]
+        );
         // one fewer and it is, also with the clinical twin before it
         let fewer = [&others[1..], &[cda, main]].concat();
         assert_eq!(exports_in(&zip_of(&fewer, true)?)?, [main.0]);
