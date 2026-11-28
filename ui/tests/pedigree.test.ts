@@ -117,6 +117,20 @@ test('fill from household turns the founder household into relatives once', () =
 	assert.deepEqual(rows.map((r) => [r.relationship, r.linked_profile]), [['DAU', 'lucia'], ['MTH', 'carmen']]);
 });
 
+test('fill from household places a sister or brother as a sibling of the founder', () => {
+	const rows = fromHousehold(
+		[
+			{ slug: 'alex', relationship: 'self', sex_at_birth: 'male' },
+			{ slug: 'marta', relationship: 'sibling', sex_at_birth: 'female' },
+			{ slug: 'pablo', relationship: 'sibling', sex_at_birth: 'male' },
+			{ slug: 'noa', relationship: 'sibling', sex_at_birth: null }
+		],
+		'alex',
+		new Set()
+	);
+	assert.deepEqual(rows.map((r) => [r.relationship, r.linked_profile]), [['SIS', 'marta'], ['BRO', 'pablo'], ['SIB', 'noa']]);
+});
+
 test('fill from household: a refused row does not keep the later rows out', async () => {
 	const sent: string[] = [];
 	const refused = new Error('already linked');

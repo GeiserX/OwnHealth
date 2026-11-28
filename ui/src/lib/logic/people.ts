@@ -230,6 +230,21 @@ export function auditDetail(
 			if (s) return s;
 		}
 	}
+	// A corrected profile: 'display_name=h:…>h:…;sex_at_birth=female>unknown;country=ES>-'. The name and
+	// the birth date travel only as hashes, so they show as the field alone; the codes show as they changed.
+	if (a.action === 'profile_change') {
+		const label: Record<string, string> = { display_name: 'fm_name', birth_date: 'i2_birth', sex_at_birth: 'i2_sex', country: 'i2_country' };
+		const sex: Record<string, string> = { female: 'i2_sex_f', male: 'i2_sex_m', unknown: 'i2_sex_u' };
+		const value = (field: string, v: string) => (v === '-' ? '—' : field === 'sex_at_birth' && sex[v] ? w.t(sex[v]).toLocaleLowerCase() : v);
+		const parts = args.split(';').flatMap((part) => {
+			const m = /^([a-z_]+)=([^>]*)>(.*)$/.exec(part);
+			if (!m || !label[m[1]]) return [];
+			const [, field, before, after] = m;
+			if (before.startsWith('h:') || after.startsWith('h:')) return [w.t(label[field])];
+			return [`${w.t(label[field])}: ${value(field, before)} → ${value(field, after)}`];
+		});
+		if (parts.length) return parts.join(' · ');
+	}
 	if (a.action === 'lock_change') {
 		const locked = args.split(',').filter(Boolean);
 		return `${w.t('i2_lock_on')}: ${locked.length ? locked.map(w.scope).join(', ') : w.t('i2_ad_nothing')}`;
@@ -295,3 +310,7 @@ export function tokenProblem(label: string, profiles: string[], scopes: string[]
 	if (days == null || !Number.isInteger(days) || days < 1 || days > 365) return 'i2_tok_need_days';
 	return null;
 }
+
+/** What a new relative can be to the household's founder, in the order the 'Add a relative' form lists them. */
+export const RELATIONSHIPS = ['child', 'parent', 'partner', 'sibling', 'other'] as const;
+export type Relationship = (typeof RELATIONSHIPS)[number];
