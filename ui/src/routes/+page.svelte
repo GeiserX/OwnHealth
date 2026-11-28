@@ -15,7 +15,6 @@
 	import StatusChip from '#lib/components/StatusChip.svelte';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { dateParts, dueCard, dueCardView, dueScreenOpen, gapShortKey, lockedScopes, partialScopes } from '#lib/logic/due';
-	import { phenotypeText } from '#lib/logic/genome';
 	import { memberCounts, showHousehold, type DashboardCounts, type MemberCounts, type StatusCounts } from '#lib/logic/household';
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
@@ -168,7 +167,7 @@
 			<span class="med" title={m.since ? `${m.name} · ${m.since}` : m.name}>
 				<b>{m.name}</b>{#if m.strength}&nbsp;{unitLabel(m.strength)}{/if}
 				{#if m.pgx}
-					<span class="pgx" style="color:var(--watch);border-color:rgba(224,168,74,.5)" title="{m.pgx.gene} · {phenotypeText(m.pgx.phenotype, t)}{m.pgx.level ? ' · CPIC ' + m.pgx.level : ''} · {m.pgx.text}">{m.pgx.label}</span>
+					<span class="pgx" style="color:var(--watch);border-color:rgba(224,168,74,.5)" title={m.pgx.text}>{m.pgx.label}</span>
 				{/if}
 				{#if !medSrc}<SourceChip label="" name={m.name} src={m.src} onopen={openSource} />{/if}
 			</span>
