@@ -17,7 +17,6 @@ use uuid::Uuid;
 use crate::engine::{Evaluation, Marker, casefold, iso, med_drug, parse_date, str_of};
 use crate::num::{self, num, to_f64};
 use crate::pack::{P, Pack, cpic_snapshot, int, text, truthy};
-use crate::rendering::window_months;
 
 /// A country's name per language: (code, its name in each registry language).
 const COUNTRIES: &[(&str, &[(&str, &str)])] = &[
@@ -436,10 +435,7 @@ pub async fn build_dashboard(
                 .join(" + ");
             due.push(json!({
                 "title": pack.text("due.retest", lang, &[("name", P::from(names))])?,
-                "why": pack.text("due.stale", lang, &[
-                    ("rule", P::from(&rule)),
-                    ("window_months", P::I(window_months(pack, &rule))),
-                ])?,
+                "why": crate::rendering::due_why(pack, &rule, false, lang)?,
                 "status": "stale",
                 "kind": "lab",
                 "phase": null,
@@ -456,7 +452,7 @@ pub async fn build_dashboard(
             let rule = n.get("rule").map(text).unwrap_or_default();
             due.push(json!({
                 "title": pack.name(str_of(n, "group").unwrap_or_default(), lang),
-                "why": pack.text("due.never", lang, &[("rule", P::from(&rule))])?,
+                "why": crate::rendering::due_why(pack, &rule, true, lang)?,
                 "status": "watch",
                 "kind": "lab",
                 "phase": null,

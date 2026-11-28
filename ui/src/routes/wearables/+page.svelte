@@ -3,7 +3,6 @@
 	// one chart per metric with its average, its coverage and the days it is missing.
 	import { getWearables } from '#lib/api';
 	import { getCgmSummary, type CgmSummary } from '#lib/api/inbox';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import type { WearableMetric, WearablesSummary } from '#lib/api/types';
 	import { C } from '#lib/components/colors';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
@@ -166,7 +165,6 @@
 		<div class="sub">{tf('h1_w_sub', { name: profile?.display_name ?? '', d: mDays })}</div>
 	</div>
 	<div class="right">
-		<PhaseChip phase="Apple Health v0.1" /><PhaseChip phase="Nightscout v0.2" /><PhaseChip phase="Oura, Withings v1.0" />
 		{#if windows.length > 1}
 			<div class="seg" role="group" aria-label={t('title_wear')}>
 				{#each windows as d (d)}
