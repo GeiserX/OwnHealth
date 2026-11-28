@@ -11,7 +11,6 @@
 	import type { BrandDirectory, BrandHit, ConnectorProfiles, SavedClient } from '#lib/api/types';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { dict } from '#lib/i18n/dict';
@@ -234,7 +233,6 @@
 
 <PageHeader title={t('cw_title')} sub={t('cw_sub')}>
 	{#snippet right()}
-		<PhaseChip phase="v1.0" />
 		<a class="btn" href="/connections">{t('cw_back')}</a>
 	{/snippet}
 </PageHeader>

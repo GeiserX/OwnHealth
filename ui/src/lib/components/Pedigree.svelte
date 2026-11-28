@@ -384,7 +384,7 @@
 		<div class="p2err" role="alert" title={error.raw}>{error.text}</div>
 	{/if}
 	<div class="note">{t('fam_pat_note')}</div>
-	{#if ped.data}<div class="mono dim rules">{ped.data.rules}</div>{/if}
+	{#if ped.data}<details class="dim rules"><summary>{t('h1_src')}</summary><span class="mono">{ped.data.rules}</span></details>{/if}
 </div>
 {#if patterns && ped.data?.nodes.length}<FamilyPatterns {patterns} {relLabel} {kindLabel} bind:selected={pattern} />{/if}
 {#if patterns?.hints?.length}<FamilyHints hints={patterns.hints} {relLabel} />{/if}
@@ -392,6 +392,10 @@
 <style>
 	.rules {
 		font-size: 10.5px;
+	}
+	.rules summary {
+		cursor: pointer;
+		width: max-content;
 	}
 	.tools {
 		margin-bottom: 6px;

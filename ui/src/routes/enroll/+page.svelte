@@ -9,6 +9,7 @@
 	import { createPasskey } from '#lib/components/pages2/webauthn';
 	import { t } from '#lib/i18n/index.svelte';
 	import LangButtons from '#lib/components/LangButtons.svelte';
+	import RecoveryCodes from '#lib/components/pages2/RecoveryCodes.svelte';
 
 	const code = $derived(page.url.searchParams.get('code') ?? '');
 	const inv = new Loader<InviteInfo>();
@@ -59,8 +60,7 @@
 		<section class="card p2form" aria-labelledby="rc-h">
 			<h1 id="rc-h">{t('i2_rc_t')}</h1>
 			<div class="muted">{t('i2_rc_setup')}</div>
-			<div class="p2secret" style="columns:2" data-testid="recovery-codes">{#each codes as c (c)}<div>{c}</div>{/each}</div>
-			<div class="note" style="color:var(--watch)">{t('i2_rc_once')}</div>
+			<RecoveryCodes {codes} name={s.household || s.display_name} />
 			<a class="btn pri" href="/">{t('i2_continue')}</a>
 		</section>
 	{:else}

@@ -3,7 +3,7 @@
 	// this profile's own family history shows (ownhealth.family/v1, under `patterns` in GET /pedigree).
 	// Picking one rings the relatives it rests on in the pedigree card above; picking it again clears it.
 	import type { FamilyPatterns } from '#lib/api/family';
-	import { cap } from '#lib/components/pages1/util.svelte';
+	import { cap, tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 
 	let {
@@ -40,16 +40,15 @@
 					<div class="why">{p.status === 'not_assessed' && p.reason ? p.reason[lang] : p.why[lang]}</div>
 					<div class="meta">
 						<span>{cap(who(p))}</span>
-						<a class="chip" href={p.cite} target="_blank" rel="noopener" title={t('fam_pat_cite')}>{p.source}</a>
+						<a class="chip" href={p.cite} target="_blank" rel="noopener" title="{t('fam_pat_cite')} · {tf('h1_src_rule', { rule: p.rule })}">{p.source}</a>
 						{#if p.basis === 'pack_default'}<span class="chip" title={t('fam_pat_ours_d')}>{t('fam_pat_ours')}</span>{/if}
-						<span class="mono">{p.rule}</span>
 					</div>
 				</li>
 			{/each}
 		</ul>
 	{/if}
 	<div class="dim note">{t('fam_pat_kind')}</div>
-	<div class="mono dim rules">{patterns.rules}</div>
+	<details class="dim rules"><summary>{t('h1_src')}</summary><span class="mono">{patterns.rules}</span></details>
 </section>
 
 <style>
@@ -141,5 +140,9 @@
 	.rules {
 		font-size: 10.5px;
 		margin-top: 4px;
+	}
+	.rules summary {
+		cursor: pointer;
+		width: max-content;
 	}
 </style>

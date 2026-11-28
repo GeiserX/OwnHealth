@@ -12,7 +12,6 @@
 	import Tip from '#lib/components/pages1/Tip.svelte';
 	import { Loader, tf, tp, unitLabel, yfrac } from '#lib/components/pages1/util.svelte';
 	import { ApiError } from '#lib/api/core';
-	import PhaseChip from '#lib/components/PhaseChip.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
 	import Sparkline from '#lib/components/Sparkline.svelte';
@@ -209,7 +208,6 @@
 		</div>
 		<div class="right">
 			{#if profile && profile.role !== 'viewer'}<button class="btn" onclick={() => (adding = !adding)} aria-expanded={adding}>{t('me_add_value')}</button>{/if}
-			<PhaseChip phase="v0.1" />
 		</div>
 	</div>
 	{#if adding && profile}
@@ -270,7 +268,7 @@
 				{/if}
 			</div>
 		</div>
-		<div class="right"><a class="btn sm" href="/biomarkers">{t('h1_back')}</a><PhaseChip phase="v0.1" /><PhaseChip phase={t('h1_ph_calc')} /></div>
+		<div class="right"><a class="btn sm" href="/biomarkers">{t('h1_back')}</a></div>
 	</div>
 
 	{#if trends.loading && !trends.data}

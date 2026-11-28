@@ -21,9 +21,8 @@
 					<div class="why">{h.why[lang]}</div>
 					<div class="meta">
 						<span>{tf('fam_hint_from', { rel: cap(relLabel(h.rel)) })}</span>
-						<a class="chip" href={h.cite} target="_blank" rel="noopener" title={t('fam_hint_cite')}>{h.source}</a>
+						<a class="chip" href={h.cite} target="_blank" rel="noopener" title="{t('fam_hint_cite')} · {tf('h1_src_rule', { rule: h.rule })}">{h.source}</a>
 						{#if h.basis === 'pack_default'}<span class="chip" title={t('fam_pat_ours_d')}>{t('fam_pat_ours')}</span>{/if}
-						<span class="mono">{h.rule}</span>
 					</div>
 				</div>
 			</li>
@@ -75,9 +74,6 @@
 	.meta a.chip {
 		text-decoration: none;
 		white-space: normal;
-	}
-	.mono {
-		font-size: 10px;
 	}
 	.note {
 		font-size: 11.5px;
