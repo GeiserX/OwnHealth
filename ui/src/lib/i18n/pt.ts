@@ -1787,7 +1787,7 @@ export const pt: Table = {
 	fam_pat_cite: "A norma de onde vem este padrão",
 	fam_pat_ours: "a nossa leitura",
 	fam_pat_ours_d: "Não é uma linha de uma norma: é a leitura própria do OwnHealth das orientações sobre antecedentes familiares.",
-	fam_pat_kind: "Os padrões leem a doença escolhida da lista e a sua idade de início. Uma doença escrita à mão (outra) nunca conta.",
+	fam_pat_kind: "Os padrões leem a doença escolhida da lista e a sua idade de início, nunca o detalhe escrito. Uma doença escrita à mão (outra) nunca conta; um cancro que a lista nomeia só conta se for escolhido nela.",
 	fam_lg_pattern: "no padrão escolhido",
 	fam_pat_note: "Cada familiar é um registo introduzido à mão ou importado. Os padrões familiares não alteram nenhum resultado nem alerta de análises; um agente com acesso aos registos também os vê.",
 	gen_cv_t: "Histórico do ClinVar",

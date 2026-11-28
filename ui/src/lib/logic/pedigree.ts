@@ -7,7 +7,7 @@
 // square male, circle female, diamond unknown, a slash for deceased, a fill when a condition is
 // recorded, an arrow at the proband).
 import type { Pedigree, PedigreeNode, Sex } from '#lib/api/family';
-import type { Lang } from '#lib/i18n/langs';
+import { LANGS, type Lang } from '../i18n/langs.ts';
 
 export const SLOT_PX = 10;
 export const GAP = 120;
@@ -79,23 +79,42 @@ export function detailHint(kind: string): 'fam_cond_text' | 'fam_cond_which_canc
 	return kind === 'other' ? 'fam_cond_text' : kind === 'cancer_other' ? 'fam_cond_which_cancer' : kind === 'hereditary_variant' ? 'fam_cond_which_gene' : 'fam_cond_detail';
 }
 
+/** A condition kind's catalog names in every language, short names included, from a catalog or pedigree row. */
+export function kindNames(row: object | null | undefined): string[] {
+	if (!row) return [];
+	const r = row as Record<string, unknown>;
+	return LANGS.flatMap((l) => [r[l.code], r[`short_${l.code}`]]).filter((n): n is string => typeof n === 'string');
+}
+
+/**
+ * The detail a condition gives: its text, unless the text only repeats one of the kind's catalog names
+ * (a portal sends "Breast cancer" with the breast cancer code). Trimmed, compared without case.
+ */
+export function conditionDetail(text: string | null | undefined, names: readonly string[]): string | null {
+	const detail = text?.trim();
+	if (!detail) return null;
+	const key = detail.toLowerCase();
+	return names.some((n) => n.trim().toLowerCase() === key) ? null : detail;
+}
+
 /**
  * A condition with its detail: "cancer (other site): lung". A condition of kind other is its text
- * alone, and one without a detail is its name.
+ * alone, and one without a detail, or whose text is only one of `names` (the kind's catalog names), is
+ * its name.
  */
-export function conditionLabel(name: string, kind: string, text: string | null | undefined): string {
-	const detail = text?.trim();
+export function conditionLabel(name: string, kind: string, text: string | null | undefined, names: readonly string[] = []): string {
+	const detail = conditionDetail(text, [name, ...names]);
 	if (!detail) return name;
 	return kind === 'other' ? detail : `${name}: ${detail}`;
 }
 
 function conditionLine(c: PedigreeNode['conditions'][number], lang: Lang): string {
-	const name = conditionLabel(c[`short_${lang}`] ?? c.kind, c.kind, c.text);
+	const name = conditionLabel(c[`short_${lang}`] ?? c.kind, c.kind, c.text, kindNames(c));
 	return c.onset_age == null ? name : `${name} ${c.onset_approx ? '~' : ''}${c.onset_age}`;
 }
 
 function conditionFull(c: PedigreeNode['conditions'][number], lang: Lang): string {
-	const name = conditionLabel(c[lang] ?? c.kind, c.kind, c.text);
+	const name = conditionLabel(c[lang] ?? c.kind, c.kind, c.text, kindNames(c));
 	return c.onset_age == null ? name : `${name} (${c.onset_approx ? '~' : ''}${c.onset_age})`;
 }
 
@@ -126,7 +145,8 @@ export function asksSex(rels: { code: string; sex: Sex | null }[], code: string,
 
 /**
  * A pattern's line: its relatives, then the kinds it matched, each with the details its relatives gave
- * for that kind: "mother · maternal aunt · gene variant (BRCA2)". A detail on another kind stays out.
+ * for that kind: "mother · maternal aunt · gene variant (BRCA2)". A detail on another kind stays out,
+ * and so does one that only repeats the kind's name (an imported "Breast cancer").
  */
 export function patternWho(
 	p: { members: string[]; rel: string[]; kinds: string[] },
@@ -136,7 +156,18 @@ export function patternWho(
 ): string {
 	const of = nodes.filter((n) => p.members.includes(n.id));
 	const kinds = p.kinds.map((k) => {
-		const details = [...new Set(of.flatMap((n) => n.conditions.filter((c) => c.kind === k).flatMap((c) => (c.text?.trim() ? [c.text.trim()] : []))))];
+		const details = [
+			...new Set(
+				of.flatMap((n) =>
+					n.conditions
+						.filter((c) => c.kind === k)
+						.flatMap((c) => {
+							const d = conditionDetail(c.text, [kindLabel(k), ...kindNames(c)]);
+							return d ? [d] : [];
+						})
+				)
+			)
+		];
 		return details.length ? `${kindLabel(k)} (${details.join(', ')})` : kindLabel(k);
 	});
 	return [...[...new Set(p.rel)].map((r) => relLabel(r)), ...kinds].join(' · ');

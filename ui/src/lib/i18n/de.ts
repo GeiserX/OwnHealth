@@ -1787,7 +1787,7 @@ export const de: Table = {
 	fam_pat_cite: "Die Leitlinie, aus der dieses Muster stammt",
 	fam_pat_ours: "unsere Lesart",
 	fam_pat_ours_d: "Keine Leitlinienzeile: die eigene Lesart von OwnHealth zu Empfehlungen zur Familienanamnese.",
-	fam_pat_kind: "Muster lesen die aus der Liste gewählte Erkrankung und das Alter bei Beginn. Eine von Hand eingetragene Erkrankung (sonstige) zählt nie.",
+	fam_pat_kind: "Muster lesen die aus der Liste gewählte Erkrankung und das Alter bei Beginn, nie das eingetragene Detail. Eine von Hand eingetragene Erkrankung (sonstige) zählt nie; ein Krebs, den die Liste nennt, zählt nur, wenn er dort gewählt ist.",
 	fam_lg_pattern: "im gewählten Muster",
 	fam_pat_note: "Jede angehörige Person ist ein von Hand eingegebener oder importierter Eintrag. Familienmuster ändern kein Laborergebnis und keine Markierung; ein Agent mit Zugriff auf Einträge sieht sie auch.",
 	gen_cv_t: "ClinVar-Verlauf",
