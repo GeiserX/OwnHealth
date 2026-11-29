@@ -1407,7 +1407,7 @@ fn the_newest_lipids_count_by_their_own_date_not_by_their_report() {
 }
 
 #[tokio::test]
-async fn past_diabetes_is_not_a_current_input_but_prior_ascvd_is_still_an_exclusion() -> R {
+async fn cardiovascular_regression_keeps_established_diabetes_and_prior_ascvd() -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
 
@@ -1427,7 +1427,8 @@ async fn past_diabetes_is_not_a_current_input_but_prior_ascvd_is_still_an_exclus
         let record = RecordIn::from_json(
             "condition",
             json!({
-                "profile_id": pid, "text": text, "clinical_status": status, "onset": "2020-01-01", "abatement": end
+                "profile_id": pid, "text": text, "clinical_status": status, "onset": "2020-01-01", "abatement": end,
+                "verification_status": "confirmed"
             }),
         )?;
         let id = add_record(&mut conn, &record, &src, RecordOptions::new("person"))
@@ -1438,7 +1439,10 @@ async fn past_diabetes_is_not_a_current_input_but_prior_ascvd_is_still_an_exclus
         }
     }
     let past = cardio::facts(&mut conn, cv(), pid, Some("ES"), day(ON), &scopes).await?;
-    assert!(!past.conditions.contains_key("diabetes"));
+    assert!(
+        past.conditions.contains_key("diabetes"),
+        "established diabetes remains recorded"
+    );
     assert!(!past.conditions.contains_key("ckd"));
     assert!(past.conditions.contains_key("ascvd"));
 
@@ -1457,5 +1461,36 @@ async fn past_diabetes_is_not_a_current_input_but_prior_ascvd_is_still_an_exclus
     .await?;
     let current = cardio::facts(&mut conn, cv(), pid, Some("ES"), day(ON), &scopes).await?;
     assert!(current.conditions.contains_key("diabetes"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cardiovascular_regression_counts_ckd_only_before_its_recorded_end() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+
+    let seed = seeded().await?;
+    let pid = seed.pid("alex");
+    let mut conn = seed.db.pool.acquire().await?;
+    let record = RecordIn::from_json(
+        "condition",
+        json!({
+            "profile_id": pid, "text": "Chronic kidney disease", "clinical_status": "resolved",
+            "verification_status": "confirmed", "onset": "2020-01-01", "abatement": "2026-11-10"
+        }),
+    )?;
+    add_record(
+        &mut conn,
+        &record,
+        &SrcRef::New(SrcIn::manual(None)),
+        RecordOptions::new("person"),
+    )
+    .await?;
+
+    let scopes = scope_set(all_scopes());
+    for (date, expected) in [("2026-11-07", true), ("2026-11-10", false), ("2026-11-11", false)] {
+        let facts = cardio::facts(&mut conn, cv(), pid, Some("ES"), day(date), &scopes).await?;
+        assert_eq!(facts.conditions.contains_key("ckd"), expected, "CKD on {date}");
+    }
     Ok(())
 }

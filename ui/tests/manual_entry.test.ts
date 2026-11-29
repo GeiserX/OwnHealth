@@ -2,7 +2,7 @@
 // end date, a procedure has its own form, and a half-typed form survives a switch of kind.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, fieldText, fieldsOf, medStatus, recordBody, statusParts, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, fieldText, fieldsOf, medStatus, recordBody, statusParts, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 const today = '2026-11-10';
@@ -90,7 +90,7 @@ test('a field is read as text whatever the input bound: a number, 0, null or bla
 });
 
 test('a diagnosis can be resolved with no end date, and an Active choice clears the end date', () => {
-	const fresh = { text: 'Bronchitis', clinical_status: 'active', verification_status: 'confirmed' };
+	const fresh = { text: 'Bronchitis', clinical_status: 'active', verification_choice: 'confirmed' };
 	assert.equal(recordBody('condition', fresh, today).clinical_status, 'active');
 	const over = recordBody('condition', { ...fresh, clinical_status: 'resolved', abatement: '' }, today);
 	assert.deepEqual([over.clinical_status, over.abatement], ['resolved', null], 'resolved, and no day is made up');
@@ -102,32 +102,34 @@ test('a diagnosis can be resolved with no end date, and an Active choice clears 
 });
 
 test('a diagnosis typed by hand says whether a doctor confirmed it; a stored status the form does not offer is kept', () => {
-	assert.equal(recordBody('condition', { text: 'Asthma', verification_status: 'confirmed' }, today).verification_status, 'confirmed');
-	assert.equal(recordBody('condition', { text: 'Asthma', verification_status: 'provisional' }, today).verification_status, 'provisional');
+	assert.equal(recordBody('condition', { text: 'Asthma', verification_choice: 'confirmed' }, today).verification_status, 'confirmed');
+	assert.equal(recordBody('condition', { text: 'Asthma', verification_choice: 'provisional' }, today).verification_status, 'provisional');
 	// a correction opens with the stored choices, so a differential diagnosis or a remission stays as it was
 	const stored = { text: 'Asthma', clinical_status: 'remission', verification_status: 'differential', onset: null, abatement: null };
 	const f = fieldsOf('condition', stored);
-	assert.deepEqual([f.clinical_status, f.verification_status], ['remission', 'differential']);
-	assert.deepEqual([recordBody('condition', f, today).clinical_status, recordBody('condition', f, today).verification_status], ['remission', 'differential']);
-	assert.ok(!('verification_status' in recordBody('condition', { text: 'Asthma', verification_status: '' }, today)), 'nothing chosen: the stored one stays');
+	assert.deepEqual([f.clinical_status, f.verification_choice], ['remission', '']);
+	const body = recordBody('condition', f, today, stored);
+	assert.ok(!('verification_status' in body), 'nothing chosen: the stored one stays');
+	const corrected = { ...stored, ...body };
+	assert.deepEqual([corrected.clinical_status, corrected.verification_status], ['remission', 'differential']);
 });
 
 test('an allergy says whether it is confirmed and how severe it is, and the severity may stay unsaid', () => {
-	assert.deepEqual(recordBody('allergy', { substance: 'Penicillin', reaction_text: '', verification_status: 'unconfirmed', criticality: 'high' }, today), {
+	assert.deepEqual(recordBody('allergy', { substance: 'Penicillin', reaction_text: '', verification_choice: 'unconfirmed', criticality: 'high' }, today), {
 		substance: 'Penicillin',
 		reaction_text: null,
 		verification_status: 'unconfirmed',
 		criticality: 'high'
 	});
-	assert.equal(recordBody('allergy', { substance: 'Latex', verification_status: 'confirmed', criticality: '' }, today).criticality, null);
+	assert.equal(recordBody('allergy', { substance: 'Latex', verification_choice: 'confirmed', criticality: '' }, today).criticality, null);
 	const f = fieldsOf('allergy', { substance: 'Latex', reaction_text: null, verification_status: 'confirmed', criticality: 'unable-to-assess' });
-	assert.deepEqual([f.verification_status, f.criticality], ['confirmed', 'unable-to-assess']);
+	assert.deepEqual([f.verification_choice, f.criticality], ['confirmed', 'unable-to-assess']);
 	assert.equal(fieldsOf('allergy', { substance: 'Latex', criticality: null }).criticality, '');
 });
 
 test('a new diagnosis starts active and both forms start with generic confirmation', () => {
-	assert.deepEqual(FRESH_CHOICES.condition, { clinical_status: 'active', verification_status: 'confirmed' });
-	assert.deepEqual(FRESH_CHOICES.allergy, { verification_status: 'confirmed' });
+	assert.deepEqual(FRESH_CHOICES.condition, { clinical_status: 'active', verification_choice: 'confirmed' });
+	assert.deepEqual(FRESH_CHOICES.allergy, { verification_choice: 'confirmed' });
 	for (const [kind, choices] of Object.entries(CHOICES)) {
 		for (const c of choices!) {
 			const start = FRESH_CHOICES[kind as EntryKind]?.[c.field];
@@ -156,10 +158,32 @@ test('the list says a resolved diagnosis with no date is resolved, date unknown,
 test('generic confirmation and an explicit doctor confirmation round-trip distinctly', () => {
 	for (const [kind, detail] of [['condition', { text: 'Asthma' }], ['allergy', { substance: 'Latex' }]] as const) {
 		const generic = fieldsOf(kind, { ...detail, verification_status: 'confirmed' });
-		assert.equal(generic.verification_status, 'confirmed');
+		assert.equal(generic.verification_choice, 'confirmed');
 		const doctor = fieldsOf(kind, { ...detail, verification_status: 'confirmed', doctor_confirmed: true });
-		assert.equal(doctor.verification_status, 'doctor-confirmed');
+		assert.equal(doctor.verification_choice, 'doctor-confirmed');
 		const saved = recordBody(kind, doctor, today);
 		assert.deepEqual([saved.verification_status, saved.doctor_confirmed], ['confirmed', true]);
 	}
+});
+
+test('a legacy allergy verification code is kept until a choice is made', () => {
+	const stored = { substance: 'Synthetic latex', verification_status: 'doctor-confirmed' };
+	const f = fieldsOf('allergy', stored);
+	const choice = CHOICES.allergy!.find((c) => c.label === 'me_f_verif')!;
+	const unchanged = { ...stored, ...recordBody('allergy', f, today, stored) };
+	assert.equal(unchanged.verification_status, 'doctor-confirmed');
+	assert.equal(unchanged.doctor_confirmed, undefined);
+	assert.ok(choice.options.every(([value]) => value !== f[choice.field]));
+
+	const changed = { ...stored, ...recordBody('allergy', { ...f, [choice.field]: 'unconfirmed' }, today, stored) };
+	assert.equal(changed.verification_status, 'unconfirmed');
+	assert.equal(changed.doctor_confirmed, undefined);
+});
+
+test('the diagnosis end date limit accepts a stored future date only when it is unchanged', () => {
+	const stored = '2099-01-01';
+	assert.equal(conditionEndMax(stored, today, stored), undefined);
+	assert.equal(conditionEndMax('2099-01-02', today, stored), today);
+	assert.equal(conditionEndMax(stored, today), today);
+	assert.equal(conditionEndMax('2025-01-01', today, '2025-01-01'), today);
 });
