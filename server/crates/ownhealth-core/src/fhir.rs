@@ -341,7 +341,13 @@ pub fn allergy(a: &AllergyIn) -> Value {
         ),
         ("code", code(system_url(a.code_system.as_deref()).as_deref(), a.code.as_deref(), &a.substance)),
         ("criticality", s(a.criticality.as_deref())),
-        ("reaction", a.reaction_text.as_deref().filter(|r| !r.is_empty()).map_or(Value::Null, |r| json!([{"description": r}]))),
+        (
+            "reaction",
+            a.reaction_text
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+                .map_or(Value::Null, |r| json!([{"description": r, "manifestation": [{"text": r}]}])),
+        ),
     ])
 }
 

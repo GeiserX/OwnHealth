@@ -6,6 +6,8 @@
 //! browser session: a personal access token never reaches these routes (`Caller` refuses it; agents
 //! write only through MCP `propose`, into the review queue).
 
+use std::collections::HashSet;
+
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
@@ -219,7 +221,12 @@ async fn writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Per
     caller.require(conn, p, None, Some("write")).await
 }
 
-fn model(kind: &str, profile_id: Uuid, body: &Map<String, Value>) -> Result<RecordIn, Failure> {
+fn model(
+    kind: &str,
+    profile_id: Uuid,
+    body: &Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+) -> Result<RecordIn, Failure> {
     let mut data: Map<String, Value> = body
         .iter()
         .filter(|(k, _)| !matches!(k.as_str(), "profile_id" | "fhir" | "reason"))
@@ -236,7 +243,7 @@ fn model(kind: &str, profile_id: Uuid, body: &Map<String, Value>) -> Result<Reco
         data.insert("decision_reason".into(), text);
     }
     let refused = |errors: Vec<Value>| Failure::Api(bad_input("Invalid record.").with("errors", json!(errors)));
-    lax_record(kind, &mut data).map_err(refused)?;
+    lax_record(kind, &mut data, previous).map_err(refused)?;
     RecordIn::from_json(kind, Value::Object(data)).map_err(|e| refused(vec![json!({"msg": e.to_string()})]))
 }
 
@@ -249,6 +256,8 @@ enum Field {
     OptDatetime,
     OptInt,
     Literal(&'static [&'static str]),
+    /// A code whose old, already stored value may be kept even if it is no longer supported.
+    Status(&'static [&'static str]),
     OptLiteral(&'static [&'static str]),
     Sensitivity,
     /// `[{system?, code, display?}]`, the codings of a medicine as received.
@@ -269,7 +278,11 @@ fn record_fields(kind: &str) -> &'static [(&'static str, Field, bool)] {
             ("text", Str, true),
             CODED[0],
             CODED[1],
-            ("clinical_status", Str, false),
+            (
+                "clinical_status",
+                Status(&["active", "recurrence", "relapse", "inactive", "remission", "resolved"]),
+                false,
+            ),
             (
                 "verification_status",
                 Literal(&[
@@ -310,8 +323,12 @@ fn record_fields(kind: &str) -> &'static [(&'static str, Field, bool)] {
             CODED[1],
             ("criticality", OptLiteral(&["low", "high", "unable-to-assess"]), false),
             ("reaction_text", OptStr, false),
-            ("clinical_status", Str, false),
-            ("verification_status", Str, false),
+            ("clinical_status", Status(&["active", "inactive", "resolved"]), false),
+            (
+                "verification_status",
+                Status(&ownhealth_core::fhir::ALLERGY_VERIFICATION),
+                false,
+            ),
         ],
         "immunization" => &[
             ("vaccine", Str, true),
@@ -336,11 +353,22 @@ fn record_fields(kind: &str) -> &'static [(&'static str, Field, bool)] {
 /// pydantic's lax validation of a record body: every failing field as `{type, loc, msg}` (what
 /// 0.1.1 sent, without input and ctx), in model order. A valid body has its lax values made exact
 /// (`"2"` -> 2, a midnight datetime -> its date) for the model's own parse.
-fn lax_record(kind: &str, data: &mut Map<String, Value>) -> Result<(), Vec<Value>> {
+fn lax_record(
+    kind: &str,
+    data: &mut Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+) -> Result<(), Vec<Value>> {
     let mut errors = Vec::new();
     let mut fail = |loc: Vec<Value>, kind: &str, msg: &str| errors.push(json!({"type": kind, "loc": loc, "msg": msg}));
     for (name, field, required) in COMMON.iter().chain(record_fields(kind)) {
         let loc = vec![json!(name)];
+        let stored = previous.and_then(|row| row.get(*name)).and_then(Value::as_str);
+        if let (Field::Status(allowed), Some(value)) = (field, stored)
+            && !allowed.contains(&value)
+        {
+            // Older records could store arbitrary codes. An unrelated correction can keep one.
+            data.entry(*name).or_insert_with(|| json!(value));
+        }
         let Some(v) = data.get_mut(*name) else {
             if *required {
                 fail(loc, "missing", "Field required");
@@ -365,8 +393,11 @@ fn lax_record(kind: &str, data: &mut Map<String, Value>) -> Result<(), Vec<Value
                     fail(loc, "string_type", "Input should be a valid string");
                 }
             }
-            Field::Literal(allowed) | Field::OptLiteral(allowed) => {
-                if !v.as_str().is_some_and(|s| allowed.contains(&s)) {
+            Field::Literal(allowed) | Field::OptLiteral(allowed) | Field::Status(allowed) => {
+                if !v
+                    .as_str()
+                    .is_some_and(|s| allowed.contains(&s) || (matches!(field, Field::Status(_)) && stored == Some(s)))
+                {
                     let msg = format!("Input should be {}", super::auth::literal_expected(allowed));
                     fail(loc, "literal_error", &msg);
                 }
@@ -433,12 +464,38 @@ fn lax_record(kind: &str, data: &mut Map<String, Value>) -> Result<(), Vec<Value
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
-fn src(principal: &Principal, profile_id: Uuid) -> SrcRef {
-    SrcRef::New(SrcIn {
-        profile_id: Some(profile_id),
+async fn manual_src(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    record: &RecordIn,
+    body: &Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+) -> Result<SrcRef, Failure> {
+    let confirmed = match record {
+        RecordIn::Condition(r) => r.verification_status == "confirmed",
+        RecordIn::Allergy(r) => r.verification_status == "confirmed",
+        _ => false,
+    };
+    let doctor_confirmed = if !confirmed {
+        false
+    } else if let Some(value) = body.get("doctor_confirmed") {
+        value
+            .as_bool()
+            .ok_or_else(|| bad_input("doctor_confirmed must be a boolean."))?
+    } else if let Some(id) = previous.and_then(|r| r.get("src_id")).and_then(Value::as_str) {
+        sqlx::query_scalar("select doctor_confirmed from src where id = $1")
+            .bind(id)
+            .fetch_one(conn)
+            .await?
+    } else {
+        false
+    };
+    Ok(SrcRef::New(SrcIn {
+        profile_id: Some(record.common().profile_id),
+        doctor_confirmed,
         label: Some("manual".into()), // a code: the UI says "entered by hand" in its language
         ..SrcIn::manual(principal.user_id)
-    })
+    }))
 }
 
 async fn owned(
@@ -463,6 +520,26 @@ async fn fetch(conn: &mut PgConnection, kind: &str, id: Uuid) -> Result<Map<Stri
 /// (`labels`: document ids, newest first).
 async fn records_out(conn: &mut PgConnection, kind: &str, rows: &[Map<String, Value>]) -> Result<Vec<Value>, ApiError> {
     let mut out: Vec<Value> = rows.iter().map(|r| record_out(kind, r)).collect();
+    if matches!(kind, "condition" | "allergy") {
+        let ids: Vec<_> = rows
+            .iter()
+            .filter_map(|r| r.get("src_id").and_then(Value::as_str))
+            .collect();
+        let confirmed: HashSet<String> =
+            sqlx::query_scalar("select id from src where id = any($1) and doctor_confirmed")
+                .bind(&ids)
+                .fetch_all(&mut *conn)
+                .await?
+                .into_iter()
+                .collect();
+        for o in &mut out {
+            if o["detail"]["verification_status"] == "confirmed"
+                && o["src"].as_str().is_some_and(|id| confirmed.contains(id))
+            {
+                o["detail"]["doctor_confirmed"] = json!(true);
+            }
+        }
+    }
     if kind == "medication" {
         let ids: Vec<Uuid> = rows.iter().filter_map(|r| Uuid::parse_str(&id_of(r)).ok()).collect();
         let labels = rec::labels_of(conn, &ids).await?;
@@ -561,14 +638,9 @@ async fn add(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
-    let record = model(kind, perm.profile.id, &body)?;
-    let committed = rec::add_record(
-        &mut tx,
-        &record,
-        &src(&caller.0, perm.profile.id),
-        RecordOptions::new("person"),
-    )
-    .await?;
+    let record = model(kind, perm.profile.id, &body, None)?;
+    let src = manual_src(&mut tx, &caller.0, &record, &body, None).await?;
+    let committed = rec::add_record(&mut tx, &record, &src, RecordOptions::new("person")).await?;
     audit(&mut tx, &caller.0, &perm, "write", kind, &[committed.id.to_string()]).await?;
     let row = one_out(&mut tx, kind, committed.id).await?;
     tx.commit().await?;
@@ -587,8 +659,9 @@ async fn correct(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
-    owned(&mut tx, kind, record_id, &perm).await?;
-    let record = model(kind, perm.profile.id, &body)?;
+    let previous = owned(&mut tx, kind, record_id, &perm).await?;
+    let record = model(kind, perm.profile.id, &body, Some(&previous))?;
+    let src = manual_src(&mut tx, &caller.0, &record, &body, Some(&previous)).await?;
     let reason = body
         .get("reason")
         .filter(|r| ownhealth_ingest_structured::py::truthy(Some(r)))
@@ -596,15 +669,7 @@ async fn correct(
             || "corrected".to_string(),
             |r| ownhealth_ingest_structured::py::py_str(Some(r)),
         );
-    let committed = rec::supersede_record(
-        &mut tx,
-        record_id,
-        &record,
-        &src(&caller.0, perm.profile.id),
-        "person",
-        &reason,
-    )
-    .await?;
+    let committed = rec::supersede_record(&mut tx, record_id, &record, &src, "person", &reason).await?;
     let ids = [record_id.to_string(), committed.id.to_string()];
     audit(&mut tx, &caller.0, &perm, "correct", kind, &ids).await?;
     let row = one_out(&mut tx, kind, committed.id).await?;

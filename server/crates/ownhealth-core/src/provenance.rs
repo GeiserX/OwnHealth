@@ -75,6 +75,9 @@ pub struct SrcIn {
     /// An explicit id (fixtures); otherwise generated.
     #[serde(default)]
     pub id: Option<String>,
+    /// Set when a person explicitly reports that a doctor confirmed the record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub doctor_confirmed: bool,
 }
 
 impl SrcIn {
@@ -92,6 +95,7 @@ impl SrcIn {
             actor_kind: system(),
             actor_id: None,
             id: None,
+            doctor_confirmed: false,
         }
     }
 
@@ -165,7 +169,8 @@ pub async fn create_src(conn: &mut PgConnection, src: &SrcIn) -> Result<String> 
     let bbox: Option<Vec<f32>> = src.bbox.map(|b| b.iter().map(|v| *v as f32).collect());
     sqlx::query(
         "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
-         import_ref, label, actor_kind, actor_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+         import_ref, label, actor_kind, actor_id, doctor_confirmed) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(&sid)
     .bind(src.profile_id)
@@ -179,6 +184,7 @@ pub async fn create_src(conn: &mut PgConnection, src: &SrcIn) -> Result<String> 
     .bind(&src.label)
     .bind(&src.actor_kind)
     .bind(src.actor_id)
+    .bind(src.doctor_confirmed)
     .execute(conn)
     .await?;
     Ok(sid)

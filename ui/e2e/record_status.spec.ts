@@ -28,7 +28,8 @@ test('a diagnosis can be resolved with no date and marked as suspected, and an a
 	await dialog.getByLabel('Diagnóstico').fill('Bronquitis sintética');
 	await dialog.getByLabel('Inicio', { exact: true }).fill('2019-02-01');
 	await expect(pressed('Estado', 'Activo')).toHaveAttribute('aria-pressed', 'true');
-	await expect(pressed('Certeza', 'Confirmado por un médico')).toHaveAttribute('aria-pressed', 'true');
+	await expect(pressed('Certeza', 'Confirmado')).toHaveAttribute('aria-pressed', 'true');
+	await pressed('Certeza', 'Confirmado por un médico').click();
 	await pressed('Estado', 'Resuelto').click();
 	await expect(dialog.getByText('Déjala vacía si no la sabes.')).toBeVisible();
 	await dialog.getByRole('button', { name: 'Guardar', exact: true }).click();
@@ -69,7 +70,7 @@ test('a diagnosis can be resolved with no date and marked as suspected, and an a
 	await card.getByRole('button', { name: 'Alergia', exact: true }).click();
 	await card.getByRole('button', { name: 'Añadir a mano' }).click();
 	await dialog.getByLabel('Sustancia').fill('Látex sintético');
-	await expect(pressed('Certeza', 'Confirmada por un médico')).toHaveAttribute('aria-pressed', 'true');
+	await expect(pressed('Certeza', 'Confirmada')).toHaveAttribute('aria-pressed', 'true');
 	await pressed('Certeza', 'Sospecha, sin confirmar').click();
 	await pressed('Gravedad', 'Alta').click();
 	await expect(pressed('Gravedad', 'Alta')).toHaveAttribute('aria-pressed', 'true');
@@ -100,4 +101,76 @@ test('a diagnosis can be resolved with no date and marked as suspected, and an a
 	await page.goto('/drug-check?lang=es&drug=clopidogrel');
 	const allergies = page.locator('section', { has: page.getByRole('heading', { name: 'Alergias e intolerancias' }) });
 	await expect(allergies.locator('div', { hasText: 'Látex sintético' }).locator('.chip')).toHaveText('sospecha, sin confirmar');
+});
+
+test.describe('record status on a narrow screen', () => {
+	test.use({ viewport: { width: 390, height: 844 } });
+
+	for (const [lang, words] of Object.entries({
+		en: { records: 'Records', condition: 'Condition', allergy: 'Allergy', certainty: 'Certainty', confirmed: 'Confirmed', doctor: 'Confirmed by a doctor', inactive: 'inactive', remission: 'in remission', end: 'Ended on', correct: 'Correct', status: 'Status', active: 'Active', reason: 'Reason for the change', save: 'Save as new version' },
+		es: { records: 'Registros', condition: 'Diagnóstico', allergy: 'Alergia', certainty: 'Certeza', confirmed: 'Confirmada', doctor: 'Confirmada por un médico', inactive: 'inactivo', remission: 'en remisión', end: 'Finalizó el', correct: 'Corregir', status: 'Estado', active: 'Activo', reason: 'Motivo del cambio', save: 'Guardar como versión nueva' }
+	})) {
+		test(`${lang}: a dated diagnosis keeps its status in Records and Timeline`, async ({ page }) => {
+			for (const status of ['inactive', 'remission'] as const) {
+				const res = await page.request.post('/api/profiles/lucia/records/condition', {
+					data: { text: `Synthetic ${lang} ${status === 'inactive' ? 'sprain' : 'eczema'}`, clinical_status: status, onset: '2021-11-09', abatement: '2022-05-07' }
+				});
+				expect(res.ok()).toBe(true);
+			}
+			await page.goto(`/timeline?lang=${lang}`);
+			const card = page.locator('.card', { has: page.getByRole('heading', { name: words.records }) });
+			await card.getByRole('button', { name: words.condition, exact: true }).click();
+			const row = (title: string) => card.locator('.p2row').filter({ hasText: title });
+			for (const status of ['inactive', 'remission'] as const) {
+				const title = `Synthetic ${lang} ${status === 'inactive' ? 'sprain' : 'eczema'}`;
+				const event = page.locator('.ev', { hasText: title });
+				await expect.soft(row(title)).toContainText(words[status]);
+				await expect.soft(row(title)).toContainText(words.end);
+				await expect.soft(event).toContainText(words[status]);
+				await expect.soft(event).toContainText(words.end.toLocaleLowerCase(lang));
+			}
+		});
+		test(`${lang}: choosing Active clears a past diagnosis's end date`, async ({ page }) => {
+			const title = `Synthetic ${lang} rhinitis`;
+			const res = await page.request.post('/api/profiles/lucia/records/condition', {
+				data: { text: title, clinical_status: 'resolved', onset: '2021-11-09', abatement: '2022-05-07' }
+			});
+			expect(res.ok()).toBe(true);
+			await page.goto(`/timeline?lang=${lang}`);
+			const card = page.locator('.card', { has: page.getByRole('heading', { name: words.records }) });
+			await card.getByRole('button', { name: words.condition, exact: true }).click();
+			await card.locator('.p2row').filter({ hasText: title }).getByRole('button', { name: words.correct }).click();
+			const dialog = page.getByRole('dialog');
+			await expect(dialog.locator('input[type=date][max]')).toHaveValue('2022-05-07');
+			await dialog.getByRole('group', { name: words.status }).getByRole('button', { name: words.active, exact: true }).click();
+			await expect.soft(dialog.locator('input[type=date][max]:visible')).toHaveCount(0);
+			await dialog.getByLabel(words.reason).fill('Synthetic correction');
+			await dialog.getByRole('button', { name: words.save }).click();
+			await expect(dialog).toBeHidden();
+			const saved = (await records(page, 'condition')).find((r) => r.detail.text === title);
+			expect([saved?.detail.clinical_status, saved?.detail.abatement]).toEqual(['active', null]);
+		});
+
+		test(`${lang}: Correct keeps an older allergy's default confirmation generic`, async ({ page }) => {
+			const title = `Synthetic ${lang} pollen`;
+			const res = await page.request.post('/api/profiles/lucia/records/allergy', { data: { substance: title } });
+			expect(res.ok()).toBe(true);
+			await page.goto(`/timeline?lang=${lang}`);
+			const card = page.locator('.card', { has: page.getByRole('heading', { name: words.records }) });
+			await card.getByRole('button', { name: words.allergy, exact: true }).click();
+			await card.locator('.p2row').filter({ hasText: title }).getByRole('button', { name: words.correct }).click();
+			const dialog = page.getByRole('dialog');
+			const certainty = dialog.getByRole('group', { name: words.certainty });
+			const option = (name: string) => certainty.getByRole('button', { name, exact: true });
+			await expect.soft(option(words.doctor)).toHaveAttribute('aria-pressed', 'false');
+			await expect(option(words.confirmed)).toHaveAttribute('aria-pressed', 'true');
+			await option(words.doctor).click();
+			await dialog.getByLabel(words.reason).fill('Synthetic allergy report');
+			await dialog.getByRole('button', { name: words.save }).click();
+			await expect(dialog).toBeHidden();
+			const updated = card.locator('.p2row').filter({ hasText: title }).filter({ hasText: words.doctor });
+			await updated.getByRole('button', { name: words.correct }).click();
+			await expect(option(words.doctor)).toHaveAttribute('aria-pressed', 'true');
+		});
+	}
 });

@@ -82,8 +82,8 @@ struct Words {
     document: &'static str,
     /// Stored status words (condition verification and clinical status, medication status) in this language.
     enums: &'static [(&'static str, &'static str)],
-    /// A diagnosis with the day it ended, and one recorded as resolved on a day nobody knows.
-    resolved_on: &'static str,
+    /// The end date of a diagnosis, and a resolved diagnosis whose end date is unknown.
+    ended_on: &'static str,
     resolved_undated: &'static str,
     recorded_on: &'static str,
 }
@@ -108,14 +108,18 @@ const EN: Words = Words {
     ],
     document: "Document",
     enums: &[
-        ("confirmed", "confirmed by a doctor"),
+        ("resolved", "resolved"),
+        ("recurrence", "recurrence"),
+        ("relapse", "relapse"),
+        ("confirmed", "confirmed"),
+        ("doctor-confirmed", "confirmed by a doctor"),
         ("provisional", "suspected, not confirmed"),
         ("unconfirmed", "suspected, not confirmed"),
         ("on-hold", "paused"),
         ("entered-in-error", "entered in error"),
         ("remission", "in remission"),
     ],
-    resolved_on: "resolved on {date}",
+    ended_on: "ended on {date}",
     resolved_undated: "resolved, date unknown",
     recorded_on: "recorded on {date}",
 };
@@ -140,7 +144,11 @@ const ES: Words = Words {
     ],
     document: "Documento",
     enums: &[
-        ("confirmed", "confirmado por un médico"),
+        ("resolved", "resuelto"),
+        ("recurrence", "recurrente"),
+        ("relapse", "recaída"),
+        ("confirmed", "confirmado"),
+        ("doctor-confirmed", "confirmado por un médico"),
         ("provisional", "sospecha, sin confirmar"),
         ("unconfirmed", "sospecha, sin confirmar"),
         ("differential", "diferencial"),
@@ -155,7 +163,7 @@ const ES: Words = Words {
         ("inactive", "inactivo"),
         ("remission", "en remisión"),
     ],
-    resolved_on: "resuelto el {date}",
+    ended_on: "finalizó el {date}",
     resolved_undated: "resuelto, fecha desconocida",
     recorded_on: "registrado el {date}",
 };
@@ -180,7 +188,11 @@ const DE: Words = Words {
     ],
     document: "Dokument",
     enums: &[
-        ("confirmed", "ärztlich bestätigt"),
+        ("resolved", "abgeklungen"),
+        ("recurrence", "wieder aufgetreten"),
+        ("relapse", "Rückfall"),
+        ("confirmed", "bestätigt"),
+        ("doctor-confirmed", "ärztlich bestätigt"),
         ("provisional", "vermutet, nicht bestätigt"),
         ("unconfirmed", "vermutet, nicht bestätigt"),
         ("differential", "Differenzialdiagnose"),
@@ -195,7 +207,7 @@ const DE: Words = Words {
         ("inactive", "inaktiv"),
         ("remission", "in Remission"),
     ],
-    resolved_on: "abgeklungen am {date}",
+    ended_on: "beendet am {date}",
     resolved_undated: "abgeklungen, Datum unbekannt",
     recorded_on: "erfasst am {date}",
 };
@@ -220,7 +232,11 @@ const FR: Words = Words {
     ],
     document: "Document",
     enums: &[
-        ("confirmed", "confirmé par un médecin"),
+        ("resolved", "résolu"),
+        ("recurrence", "récidive"),
+        ("relapse", "rechute"),
+        ("confirmed", "confirmé"),
+        ("doctor-confirmed", "confirmé par un médecin"),
         ("provisional", "soupçon, non confirmé"),
         ("unconfirmed", "soupçon, non confirmé"),
         ("differential", "différentiel"),
@@ -235,7 +251,7 @@ const FR: Words = Words {
         ("inactive", "inactif"),
         ("remission", "en rémission"),
     ],
-    resolved_on: "résolu le {date}",
+    ended_on: "fin le {date}",
     resolved_undated: "résolu, date inconnue",
     recorded_on: "enregistré le {date}",
 };
@@ -260,7 +276,11 @@ const CA: Words = Words {
     ],
     document: "Document",
     enums: &[
-        ("confirmed", "confirmat per un metge"),
+        ("resolved", "resolt"),
+        ("recurrence", "recurrència"),
+        ("relapse", "recaiguda"),
+        ("confirmed", "confirmat"),
+        ("doctor-confirmed", "confirmat per un metge"),
         ("provisional", "sospita, sense confirmar"),
         ("unconfirmed", "sospita, sense confirmar"),
         ("differential", "diferencial"),
@@ -275,7 +295,7 @@ const CA: Words = Words {
         ("inactive", "inactiu"),
         ("remission", "en remissió"),
     ],
-    resolved_on: "resolt el {date}",
+    ended_on: "va acabar el {date}",
     resolved_undated: "resolt, data desconeguda",
     recorded_on: "registrat el {date}",
 };
@@ -300,7 +320,11 @@ const IT: Words = Words {
     ],
     document: "Documento",
     enums: &[
-        ("confirmed", "confermato da un medico"),
+        ("resolved", "risolto"),
+        ("recurrence", "ricorrente"),
+        ("relapse", "recidiva"),
+        ("confirmed", "confermato"),
+        ("doctor-confirmed", "confermato da un medico"),
         ("provisional", "sospetto, non confermato"),
         ("unconfirmed", "sospetto, non confermato"),
         ("differential", "differenziale"),
@@ -315,7 +339,7 @@ const IT: Words = Words {
         ("inactive", "inattivo"),
         ("remission", "in remissione"),
     ],
-    resolved_on: "risolto il {date}",
+    ended_on: "terminato il {date}",
     resolved_undated: "risolto, data sconosciuta",
     recorded_on: "registrato il {date}",
 };
@@ -340,7 +364,11 @@ const PT: Words = Words {
     ],
     document: "Documento",
     enums: &[
-        ("confirmed", "confirmado por um médico"),
+        ("resolved", "resolvido"),
+        ("recurrence", "recorrência"),
+        ("relapse", "recidiva"),
+        ("confirmed", "confirmado"),
+        ("doctor-confirmed", "confirmado por um médico"),
         ("provisional", "suspeita, sem confirmação"),
         ("unconfirmed", "suspeita, sem confirmação"),
         ("differential", "diferencial"),
@@ -355,7 +383,7 @@ const PT: Words = Words {
         ("inactive", "inativo"),
         ("remission", "em remissão"),
     ],
-    resolved_on: "resolvido em {date}",
+    ended_on: "terminou em {date}",
     resolved_undated: "resolvido, data desconhecida",
     recorded_on: "registado em {date}",
 };
@@ -405,7 +433,7 @@ pub fn phrases() -> Value {
             w.visit,
             w.imaging,
             w.document,
-            w.resolved_on,
+            w.ended_on,
             w.resolved_undated,
             w.recorded_on,
         ];
@@ -601,19 +629,20 @@ async fn records(
         let sql = format!(
             "select c.text, c.code_system, c.code, coalesce(c.onset, c.effective_at::date) as day, \
              c.recorded_at::date as recorded_day, \
-             c.verification_status, c.clinical_status, c.abatement, c.src_id, s.label from condition c \
+             c.verification_status, c.clinical_status, c.abatement, c.src_id, s.label, s.doctor_confirmed from condition c \
              join src s on s.id = c.src_id where c.profile_id = $1 and {}",
             live("c", sens)
         );
         for r in rows(conn, &sql, pid).await? {
             // a diagnosis that is over says so, and says when the day it ended is not known
             let status = text(&r, "clinical_status")?;
-            let over = match (day(&r, "abatement")?, status.as_deref()) {
-                (Some(end), _) => Some(t.resolved_on.replace("{date}", &py_date(&end))),
+            let end = day(&r, "abatement")?;
+            let clinical = match (end, status.as_deref()) {
+                (Some(_), _) | (None, Some("inactive" | "remission")) => t.word(status),
                 (None, Some("resolved")) => Some(t.resolved_undated.to_string()),
-                (None, Some("inactive" | "remission")) => t.word(status),
                 _ => None,
             };
+            let end_label = end.map(|date| t.ended_on.replace("{date}", &py_date(&date)));
             // Place an undated diagnosis on the day it was recorded and name that date as such.
             let date = day(&r, "day")?;
             let recorded = day(&r, "recorded_day")?;
@@ -621,7 +650,11 @@ async fn records(
                 (None, Some(day)) => Some(t.recorded_on.replace("{date}", &py_date(&day))),
                 _ => None,
             };
-            let detail = joined(&[coded(&r)?, t.word(text(&r, "verification_status")?), over, date_label]);
+            let mut verification = text(&r, "verification_status")?;
+            if verification.as_deref() == Some("confirmed") && r.try_get::<bool, _>("doctor_confirmed")? {
+                verification = Some("doctor-confirmed".to_string());
+            }
+            let detail = joined(&[coded(&r)?, t.word(verification), clinical, end_label, date_label]);
             out.push(event(
                 date.or(recorded),
                 "diagnosis",

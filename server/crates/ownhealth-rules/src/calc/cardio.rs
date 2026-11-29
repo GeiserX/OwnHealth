@@ -562,7 +562,13 @@ pub async fn facts(
         if day.is_some_and(|d| d > as_of) {
             continue;
         }
+        let active = matches!(s("clinical_status"), Some("active" | "recurrence" | "relapse"));
         for class in condition_classes(cv, s("text").unwrap_or_default(), s("code_system"), s("code")) {
+            // Diabetes and CKD are current inputs. ASCVD and heart failure exclusions also use history,
+            // and an inherited lipid disorder still excludes SCORE2.
+            if matches!(class, "diabetes" | "ckd") && !active {
+                continue;
+            }
             let newer = out.conditions.get(class).is_none_or(|f| f.date < day);
             if newer {
                 out.conditions.insert(
