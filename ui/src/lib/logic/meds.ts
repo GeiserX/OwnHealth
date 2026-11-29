@@ -174,12 +174,16 @@ export function decisionReasonOf(detail: Record<string, unknown>): string | null
 	return text?.trim() ? text : null;
 }
 
-/** How a supplement row reads today: taken, starting later, on hold or stopped. */
+/**
+ * How a supplement row reads today: taken, starting later, on hold or stopped. A stopped row the
+ * person decided to keep taking (a seasonal vitamin) is on hold: it has not ended.
+ */
 export function supplementState(r: MedRecord, today: string): 'active' | 'later' | 'on_hold' | 'stopped' {
 	if (isCurrent(r, today)) return 'active';
 	// the same reading as the History card's group label
 	const state = notTaken([r], today);
-	return state === 'on_hold' || state === 'later' ? state : 'stopped';
+	if (state === 'on_hold' || state === 'later') return state;
+	return decisionOf(r.detail) === 'keep' ? 'on_hold' : 'stopped';
 }
 
 /** Every supplement's live version, taken or not: the ones taken today first, then by name. */
