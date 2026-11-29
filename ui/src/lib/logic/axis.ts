@@ -47,20 +47,23 @@ export function axisTicks(
 	return { lo, hi, step, ticks };
 }
 
-export type Annotation = { date: string; end: string | null; label: string };
-export type Bar = { x: number; x2: number; span: boolean; ongoing: boolean; label: string; row: number };
+export type Annotation = { date: string; end: string | null; end_unknown?: boolean; label: string };
+export type Bar = { x: number; x2: number; span: boolean; ongoing: boolean; endUnknown: boolean; label: string; row: number };
 
 /**
  * Medication courses for the biomarker chart. A course with no end is still running: it draws as a
- * bar to `asOf` on the Meds row. Only a one-day annotation (end equal to its date) is an event dot.
- * `start` is the first date of the axis.
+ * bar to `asOf` on the Meds row. A one-day annotation (end equal to its date) is an event dot, and so is
+ * a course that ended on a day nobody knows (`end_unknown`), marked `endUnknown` so it is drawn and
+ * named as such, never as running. `start` is the first date of the axis.
  */
 export function buildBars(annotations: Annotation[], clampX: (d: string) => number, asOf: string, start?: string): Bar[] {
 	// Anything that ended before the axis starts is outside the chart: drop it, never a sliver at the edge.
-	const shown = start ? annotations.filter((a) => (a.end ?? asOf) >= start) : annotations;
+	const last = (a: Annotation) => a.end ?? (a.end_unknown ? a.date : asOf);
+	const shown = start ? annotations.filter((a) => last(a) >= start) : annotations;
 	const bars = shown.map((a) => {
-		const ongoing = a.end == null;
-		return { x: clampX(a.date), x2: clampX(a.end ?? asOf), span: ongoing || a.end !== a.date, ongoing, label: a.label, row: 0 };
+		const endUnknown = a.end == null && !!a.end_unknown;
+		const ongoing = a.end == null && !endUnknown;
+		return { x: clampX(a.date), x2: clampX(last(a)), span: ongoing || (a.end != null && a.end !== a.date), ongoing, endUnknown, label: a.label, row: 0 };
 	});
 	// Courses that overlap in time go on separate rows, so two current medications never print over each other.
 	const rowEnd: number[] = [];

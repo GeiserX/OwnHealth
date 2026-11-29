@@ -113,7 +113,7 @@
 					<div class="p2row" style="align-items:flex-start;flex-wrap:nowrap">
 						<div style="flex:1;min-width:0">
 							<div>
-								<b>{s(r, 'name') ?? r.title}</b>{#if s(r, 'strength')}{' '}{s(r, 'strength')}{/if}
+								<b>{s(r, 'name') ?? r.title}</b>{#if s(r, 'strength')}{' '}<span class="str">{s(r, 'strength')}</span>{/if}
 								{#if s(r, 'kind') === 'supplement'}<span class="chip" style="margin-left:4px">{t('med_supplement')}</span>{/if}
 							</div>
 							<div class="muted line">
@@ -218,6 +218,11 @@
 		gap: 5px;
 		align-items: center;
 		margin-top: 5px;
+	}
+	/* the strength moves to the next line as one piece ("400 mg"), and wraps only when longer than the column */
+	.str {
+		display: inline-block;
+		max-width: 100%;
 	}
 	.acts {
 		display: flex;
