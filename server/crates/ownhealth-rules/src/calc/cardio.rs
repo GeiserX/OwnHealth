@@ -567,7 +567,9 @@ pub async fn facts(
             verification,
             None | Some("unconfirmed" | "provisional" | "differential")
         );
-        let active = matches!(s("clinical_status"), Some("active" | "recurrence" | "relapse"));
+        // Only a status known to be over ends the condition; an unrecognized one (FHIR import keeps
+        // non-standard codes) counts as current, so CKD never silently leaves the SCORE2 refusal.
+        let active = !matches!(s("clinical_status"), Some("resolved" | "inactive" | "remission"));
         let current_on_date = s("abatement")
             .and_then(|v| NaiveDate::parse_from_str(v, "%Y-%m-%d").ok())
             .map_or(active, |end| as_of < end);

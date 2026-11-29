@@ -387,6 +387,38 @@ async fn cardiovascular_regression_diabetes_history_across_fhir_statuses() -> R 
 }
 
 #[tokio::test]
+async fn cardiovascular_regression_ckd_with_unknown_status_still_refuses_score2() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+
+    // FHIR import stores a non-standard clinicalStatus unchanged. Only a status known to be
+    // over may drop CKD; anything else must keep the SCORE2 scope refusal.
+    let (s, _dir, _rt, app) = env().await?;
+    seed_risk_inputs(&s).await?;
+    let profile = s.pid("alex");
+    let mut conn = s.pool().acquire().await?;
+    let record = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": profile, "text": "Chronic kidney disease", "onset": "2020-01-01",
+               "clinical_status": "synthetic-unknown", "verification_status": "confirmed"}),
+    )?;
+    let src = SrcRef::New(SrcIn {
+        import_ref: Some("synthetic-ckd".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    add_record(&mut conn, &record, &src, RecordOptions::new("import")).await?;
+
+    let (status, doc) = get(&app, "/api/profiles/alex/calculators?as_of=2026-11-07&lang=en").await?;
+    assert_eq!(status, StatusCode::OK);
+    let score2 = risk(&doc, "score2");
+    assert_eq!(risk_input(&score2, "ckd")["value"], "recorded", "{score2}");
+    assert_eq!(score2["reason_code"], "outside_score2_scope", "{score2}");
+    assert_eq!(score2["reason"]["condition"], "ckd");
+    assert!(score2.get("value").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn cardiovascular_regression_historical_score2_respects_ckd_end() -> R {
     let (s, _dir, _rt, app) = env().await?;
     seed_risk_inputs(&s).await?;
