@@ -147,7 +147,7 @@
 
 			{#if c.phenoconversion.length}
 				<section class="card">
-					<h3>{t('i2_phenoconv')}{#if c.phenoconversion[0].rule}<span class="r">rule {c.phenoconversion[0].rule}</span>{/if}</h3>
+					<h3 title={c.phenoconversion[0].rule ? tf('h1_src_rule', { rule: c.phenoconversion[0].rule }) : undefined}>{t('i2_phenoconv')}</h3>
 					{#each c.phenoconversion as pc (pc.gene + pc.by)}
 						<div style="display:flex;gap:10px;align-items:center">
 							{#if pc.computed}<span class="pill p-info"><i aria-hidden="true"></i>{t('i2_computed')}</span>{:else}<span class="pill p-stale"><i aria-hidden="true"></i>{t('i2_not_computed')}</span>{/if}
