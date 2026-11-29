@@ -124,16 +124,6 @@ fn f(v: Option<Decimal>) -> Value {
     v.map_or(Value::Null, |d| json!(to_f64(&d)))
 }
 
-fn short(phenotype: Option<&str>) -> String {
-    phenotype
-        .unwrap_or_default()
-        .split_whitespace()
-        .filter(|w| !["likely", "possible"].contains(&w.to_lowercase().as_str()))
-        .filter_map(|w| w.chars().next())
-        .flat_map(char::to_uppercase)
-        .collect()
-}
-
 pub fn actionable_phenotype(phenotype: Option<&str>) -> bool {
     let p = casefold(phenotype.unwrap_or_default().trim());
     !p.is_empty() && !NORMAL_PHENOTYPES.contains(&p.as_str()) && !p.ends_with("negative")
@@ -500,12 +490,12 @@ pub async fn build_dashboard(
                     let level = pair.get("cpiclevel").map(text).unwrap_or_default();
                     badge = json!({
                         "gene": f.gene,
-                        "label": format!("{} {}", f.gene.as_deref().unwrap_or("None"), short(f.phenotype.as_deref())),
+                        "label": format!("{} {}", f.gene.as_deref().unwrap_or("None"), crate::phenotype::short(f.phenotype.as_deref(), lang)),
                         "phenotype": f.phenotype,
                         "level": pair.get("cpiclevel"),
                         "text": pack.text("pgx.badge", lang, &[
                             ("gene", P::from(f.gene.as_deref())),
-                            ("phenotype", P::from(f.phenotype.as_deref())),
+                            ("phenotype", P::from(crate::phenotype::words_opt(f.phenotype.as_deref(), lang))),
                             ("level", P::from(level)),
                         ])?,
                         "src": f.src,
@@ -547,7 +537,7 @@ pub async fn build_dashboard(
         let mut chips: Vec<String> = pgx
             .iter()
             .map(|f| {
-                let s = short(f.phenotype.as_deref());
+                let s = crate::phenotype::short(f.phenotype.as_deref(), lang);
                 join(&[f.gene.as_deref(), f.diplotype.as_deref(), Some(&s)])
             })
             .collect();

@@ -312,7 +312,10 @@ pub fn render_with(
                 &[
                     ("drug", P::from(&drug)),
                     ("gene", P::from(s(f, "gene"))),
-                    ("phenotype", P::from(s(f, "phenotype"))),
+                    (
+                        "phenotype",
+                        P::from(s(f, "phenotype").map(|p| crate::phenotype::words(p, lang))),
+                    ),
                 ],
             )?;
         }

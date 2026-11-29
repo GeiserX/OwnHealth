@@ -9,7 +9,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
-	import { Loader, shortHash, tp } from '#lib/components/pages1/util.svelte';
+	import { Loader, shortHash, tf, tp } from '#lib/components/pages1/util.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS, type Lang } from '#lib/i18n/langs';
@@ -112,10 +112,10 @@
 						<div><b>{it.name}</b>{#if it.loinc}<span class="mono dim loinc">LOINC {it.loinc}</span>{/if}</div>
 						{#each it.reasons as r (r.kind + r.rule)}
 							<div class="reason">
-								<span>{r.text}</span>
+								<span title={tf('h1_src_rule', { rule: r.rule })}>{r.text}</span>
 								<span class="meta">
 									{#each r.src as s (s)}<SourceChip label={s} name={it.name} src={s} onopen={openSource} />{/each}
-									{#if r.cite}<a class="chip" href={r.cite} target="_blank" rel="noopener" title={t('due_cite_t')}>{r.rule}</a>{:else}<span class="mono">{r.rule}</span>{/if}
+									{#if r.cite}<a class="chip" href={r.cite} target="_blank" rel="noopener" title="{t('due_cite_t')} · {tf('h1_src_rule', { rule: r.rule })}" aria-label="{t('h1_src')}: {it.name}">{t('h1_src')}</a>{/if}
 								</span>
 							</div>
 						{/each}
@@ -158,11 +158,15 @@
 	</div>
 
 	<div class="note" style="margin-top:12px">{t('due_draw_info')}</div>
-	<div class="foot-hash">
-		{#if d.state_hash}<span>state_hash <span class="mono" title={d.state_hash}>{shortHash(d.state_hash)}</span></span>{/if}
-		<span>{t('due_rules')} <span class="mono">{d.rules.join(' · ')}</span></span>
-		<span>{t('due_asof')} <span class="num">{d.as_of}</span></span>
-	</div>
+	<!-- Which rule files made the list, and their hash: kept for whoever checks, folded away for everyone else. -->
+	<details class="foot-hash tech">
+		<summary>{t('h1_tech')}</summary>
+		<div class="tech-row">
+			{#if d.state_hash}<span>state_hash <span class="mono" title={d.state_hash}>{shortHash(d.state_hash)}</span></span>{/if}
+			<span>{t('due_rules')} <span class="mono">{d.rules.join(' · ')}</span></span>
+			<span>{t('due_asof')} <span class="num">{d.as_of}</span></span>
+		</div>
+	</details>
 {/if}
 
 <SourcePanel />

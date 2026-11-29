@@ -174,10 +174,11 @@ pub enum ExportScan {
 /// Spanish (decomposed, and without the zip's UTF-8 flag), and some iOS versions write `Export.xml`.
 /// So a member counts when its file name is `export.xml` in any case, or when it is another XML file
 /// whose root element is `HealthData`; that test does not depend on how the name was decoded. How
-/// many members are opened, and what an undecided one counts as, depends on `scan`. The
-/// clinical-document twin (`export_cda.xml`, `exportación_cda.xml`) is never opened: its root is
-/// `ClinicalDocument`, so skipping it only saves a read and a place under the upload bound. The
-/// importer needs exactly one.
+/// many members are opened, and what an undecided one counts as, depends on `scan`. The upload
+/// sniffer skips the clinical-document twin (`export_cda.xml`, `exportación_cda.xml`) unread: its
+/// root is `ClinicalDocument`, so that only saves a read and a place under its bound. The importer
+/// reads it like any other member, so a `HealthData` file under such a name is still a second
+/// export. The importer needs exactly one.
 pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, scan: ExportScan) -> Vec<usize> {
     let mut found = Vec::new();
     let mut sniffed = 0;
@@ -190,10 +191,10 @@ pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, sc
             found.push(index);
             continue;
         }
-        if !base.ends_with(".xml") || base.ends_with("_cda.xml") {
+        if !base.ends_with(".xml") {
             continue;
         }
-        if scan == ExportScan::Upload && sniffed == APPLE_HEALTH_SNIFF_MEMBERS {
+        if scan == ExportScan::Upload && (base.ends_with("_cda.xml") || sniffed == APPLE_HEALTH_SNIFF_MEMBERS) {
             continue;
         }
         sniffed += 1;
@@ -1701,6 +1702,23 @@ mod tests {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes))?;
         assert_eq!(apple_health_exports(&mut archive, ExportScan::Upload), [0]);
         assert_eq!(apple_health_exports(&mut archive, ExportScan::Import), [0, 1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_upload_sniffer_skips_a_clinical_twin_by_its_name() -> anyhow::Result<()> {
+        let bytes = zip_of(
+            &[
+                ("apple_health_export/export.xml", HEALTH_DATA),
+                ("apple_health_export/export_cda.xml", CDA),
+                ("b/backup_cda.xml", HEALTH_DATA),
+            ],
+            true,
+        )?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes))?;
+        assert_eq!(apple_health_exports(&mut archive, ExportScan::Upload), [0]);
+        // the real twin is read and is no export; the HealthData file under a twin's name is one
+        assert_eq!(apple_health_exports(&mut archive, ExportScan::Import), [0, 2]);
         Ok(())
     }
 
