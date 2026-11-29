@@ -26,6 +26,7 @@ templates:
   born: {en: "born {date}", es: "nacimiento {date}", de: "geboren {date}", fr: "né(e) le {date}", ca: "naixement {date}", it: "nascita {date}", pt: "nascimento {date}"}
   sec:
     conditions: {en: Active conditions, es: Problemas de salud activos, de: "Aktive Erkrankungen", fr: "Problèmes de santé actifs", ca: "Problemes de salut actius", it: "Problemi di salute attivi", pt: "Problemas de saúde ativos"}
+    past_conditions: {en: Past conditions, es: Problemas de salud anteriores, de: "Frühere Erkrankungen", fr: "Antécédents médicaux", ca: "Problemes de salut anteriors", it: "Problemi di salute pregressi", pt: "Problemas de saúde anteriores"}
     allergies: {en: Allergies, es: Alergias, de: "Allergien", fr: "Allergies", ca: "Al·lèrgies", it: "Allergie", pt: "Alergias"}
     medications: {en: Medicines and supplements, es: Medicamentos y suplementos, de: "Arzneimittel und Nahrungsergänzungsmittel", fr: "Médicaments et compléments", ca: "Medicaments i suplements", it: "Farmaci e integratori", pt: "Medicamentos e suplementos"}
     genome: {en: Pharmacogenomics and genome findings, es: Farmacogenética y hallazgos genómicos, de: "Pharmakogenomik und Genombefunde", fr: "Pharmacogénomique et résultats génomiques", ca: "Farmacogenètica i troballes genòmiques", it: "Farmacogenomica e risultati genomici", pt: "Farmacogenómica e achados genómicos"}
@@ -80,6 +81,12 @@ templates:
   never: {en: none on record, es: sin registro, de: "nichts erfasst", fr: "aucun enregistrement", ca: "sense registre", it: "nessuna registrazione", pt: "sem registo"}
   # a diagnosis or an allergy nobody confirmed, printed beside its name
   unconfirmed: {en: "suspected, not confirmed", es: "sospecha, sin confirmar", de: "vermutet, nicht bestätigt", fr: "soupçon, non confirmé", ca: "sospita, sense confirmar", it: "sospetto, non confermato", pt: "suspeita, sem confirmação"}
+  allergy_confirmed: {en: confirmed, es: confirmada, de: "bestätigt", fr: "confirmée", ca: "confirmada", it: "confermata", pt: "confirmada"}
+  past_condition:
+    resolved_on: {en: "resolved on {date}", es: "resuelto el {date}", de: "abgeklungen am {date}", fr: "résolu le {date}", ca: "resolt el {date}", it: "risolto il {date}", pt: "resolvido em {date}"}
+    resolved: {en: "resolved, date unknown", es: "resuelto, fecha desconocida", de: "abgeklungen, Datum unbekannt", fr: "résolu, date inconnue", ca: "resolt, data desconeguda", it: "risolto, data sconosciuta", pt: "resolvido, data desconhecida"}
+    inactive: {en: inactive, es: inactivo, de: "inaktiv", fr: "inactif", ca: "inactiu", it: "inattivo", pt: "inativo"}
+    remission: {en: in remission, es: en remisión, de: "in Remission", fr: "en rémission", ca: "en remissió", it: "in remissione", pt: "em remissão"}
   # the person's own recorded choice, said as a fact about them (the lint reads a bare "keep" or
   # "stop" as advice)
   decision:

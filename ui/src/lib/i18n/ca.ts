@@ -862,6 +862,7 @@ export const ca: Table = {
 	me_l_inactive: "inactiu",
 	me_l_remission: "en remissió",
 	me_l_suspected: "sospita, sense confirmar",
+	me_l_allergy_confirmed: "confirmada",
 	me_l_refuted: "es va descartar",
 	me_l_error: "error de registre",
 	me_l_crit_low: "gravetat baixa",

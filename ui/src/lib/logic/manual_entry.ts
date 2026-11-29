@@ -78,7 +78,8 @@ export function statusParts(kind: string, d: Record<string, unknown>): { k: stri
 	if (kind === 'allergy') {
 		const crit = s('criticality');
 		if (crit && ['low', 'high', 'unable-to-assess'].includes(crit)) out.push({ k: crit === 'unable-to-assess' ? 'me_l_crit_unknown' : `me_l_crit_${crit}` });
-		if (verification === 'unconfirmed') out.push({ k: 'me_l_suspected', mark: true });
+		if (verification === 'confirmed') out.push({ k: 'me_l_allergy_confirmed' });
+		if (verification === 'unconfirmed' || verification === 'presumed') out.push({ k: 'me_l_suspected', mark: true });
 	}
 	if (verification === 'refuted') out.push({ k: 'me_l_refuted', mark: true });
 	if (verification === 'entered-in-error') out.push({ k: 'me_l_error', mark: true });

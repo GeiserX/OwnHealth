@@ -1,6 +1,6 @@
 // A diagnosis or an allergy typed by hand says whether it is over and whether a doctor confirmed it: a
-// diagnosis resolved on a day nobody knows, one only suspected and then confirmed on Correct, and an allergy
-// nobody confirmed with its severity. The list, the timeline and the drug check say the same words the form
+// diagnosis resolved on a day nobody knows, one only suspected and then confirmed and resolved on Correct, plus a
+// suspected allergy and a confirmed allergy with its severity and reaction. The list, the timeline and the drug check say the same words the form
 // chose, and a suspicion is set apart from a confirmed record. Lucía Rivera's records, in Spanish.
 import { expect, test, type Page } from '@playwright/test';
 
@@ -50,16 +50,19 @@ test('a diagnosis can be resolved with no date and marked as suspected, and an a
 	await expect(row('Bronquitis sintética').locator('.chip')).toHaveCount(0);
 	await expect(page.locator('.ev', { hasText: 'Asma sintética' })).toContainText('sospecha, sin confirmar');
 
-	// Correct opens on the stored choice; a doctor confirmed it later
+	// Correct opens on the stored choices; the condition was confirmed and has since resolved
 	await row('Asma sintética').getByRole('button', { name: 'Corregir' }).click();
 	await expect(pressed('Certeza', 'Sospecha, sin confirmar')).toHaveAttribute('aria-pressed', 'true');
+	await expect(pressed('Estado', 'Activo')).toHaveAttribute('aria-pressed', 'true');
 	await pressed('Certeza', 'Confirmado por un médico').click();
+	await pressed('Estado', 'Resuelto').click();
 	await dialog.getByLabel('Motivo del cambio').fill('Informe de neumología');
 	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 	await expect(dialog).toBeHidden();
 	await expect(row('Asma sintética').locator('.chip')).toHaveCount(0);
+	await expect(row('Asma sintética')).toContainText('resuelto, fecha desconocida');
 	saved = (await records(page, 'condition')).find((r) => r.detail.text === 'Asma sintética')!;
-	expect([saved.detail.clinical_status, saved.detail.verification_status]).toEqual(['active', 'confirmed']);
+	expect([saved.detail.clinical_status, saved.detail.abatement, saved.detail.verification_status]).toEqual(['resolved', null, 'confirmed']);
 	expect((await records(page, 'condition', true)).filter((r) => r.detail.text === 'Asma sintética').map((r) => r.detail.verification_status).sort()).toEqual(['confirmed', 'provisional']);
 
 	// an allergy nobody confirmed, with its severity; pressing the severity again leaves it unsaid
@@ -79,6 +82,19 @@ test('a diagnosis can be resolved with no date and marked as suspected, and an a
 	await expect(row('Látex sintético').locator('.chip')).toHaveText('sospecha, sin confirmar');
 	const latex = (await records(page, 'allergy')).find((r) => r.detail.substance === 'Látex sintético')!;
 	expect([latex.detail.verification_status, latex.detail.criticality]).toEqual(['unconfirmed', 'high']);
+
+	// a confirmed allergy gives the reader its criticality, reaction and certainty
+	await card.getByRole('button', { name: 'Añadir a mano' }).click();
+	await dialog.getByLabel('Sustancia').fill('Penicilina sintética');
+	await dialog.getByLabel('Reacción').fill('urticaria');
+	await pressed('Gravedad', 'Alta').click();
+	await dialog.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(dialog).toBeHidden();
+	const penicillin = row('Penicilina sintética');
+	await expect(penicillin).toContainText('urticaria');
+	await expect(penicillin).toContainText('gravedad alta');
+	await expect(penicillin).toContainText('confirmada');
+	await expect(penicillin.locator('.chip')).toHaveCount(0);
 
 	// a drug check lists it as a suspicion too
 	await page.goto('/drug-check?lang=es&drug=clopidogrel');
