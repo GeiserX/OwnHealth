@@ -62,7 +62,9 @@ function notTaken(entries: MedRecord[], today: string): MedGroup['state'] {
 	if (!live) return entries.some((e) => e.status === 'retracted') ? 'retracted' : null;
 	if (str(live.detail.med_status) === 'on_hold') return 'on_hold';
 	const started = str(live.detail.started);
-	return started && started > today ? 'later' : 'stopped';
+	if (started && started > today) return 'later';
+	// a stopped row the person decided to keep taking (a seasonal vitamin) has not ended
+	return decisionOf(live.detail) === 'keep' ? 'on_hold' : 'stopped';
 }
 
 /**
@@ -182,8 +184,7 @@ export function supplementState(r: MedRecord, today: string): 'active' | 'later'
 	if (isCurrent(r, today)) return 'active';
 	// the same reading as the History card's group label
 	const state = notTaken([r], today);
-	if (state === 'on_hold' || state === 'later') return state;
-	return decisionOf(r.detail) === 'keep' ? 'on_hold' : 'stopped';
+	return state === 'on_hold' || state === 'later' ? state : 'stopped';
 }
 
 /** Every supplement's live version, taken or not: the ones taken today first, then by name. */
