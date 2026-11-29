@@ -204,7 +204,8 @@
 				})
 			);
 			editing = null;
-			// the Edit button that takes the focus back is disabled while busy
+			// the Edit button that takes the focus back is disabled while busy; after a change it stays
+			// disabled until the household reloads, so a second edit never starts from the old values
 			busy = false;
 			if (!r.changed.length) {
 				await tick();
@@ -414,7 +415,7 @@
 							<div>{p.display_name}</div>
 							<div class="dim" style="font-size:11px"><span class="num">{day(p.birth_date)}</span> · {sexWord(p.sex_at_birth)} · {p.country ?? '—'}</div>
 						</div>
-						<button class="btn sm" id="pid-edit-{p.slug}" disabled={busy} onclick={() => editIdentity(p)} aria-label="{t('pid_edit')} · {p.display_name}">{t('pid_edit')}</button>
+						<button class="btn sm" id="pid-edit-{p.slug}" disabled={busy || hh.loading} onclick={() => editIdentity(p)} aria-label="{t('pid_edit')} · {p.display_name}">{t('pid_edit')}</button>
 					</div>
 					{#if savedFor === p.slug}
 						{@const parts = around(t('pid_not_rechecked'), t('nav_imp'))}
