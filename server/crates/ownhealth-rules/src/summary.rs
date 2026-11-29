@@ -845,7 +845,11 @@ pub async fn read_for(
                 "schedule": taken(m),
                 "prescriber": s(m, "prescriber"),
                 "decision": decision(m, &l, opts.as_of),
-                "since": s(m, "started"),
+                // a start nobody recorded reads as unknown, never as an empty cell
+                "since": match s(m, "started") {
+                    Value::Null => json!(label(&l, "start_unknown")),
+                    v => v,
+                },
                 "src": s(m, "src_id"),
             }));
         }

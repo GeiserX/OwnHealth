@@ -6,9 +6,7 @@ type LaneSegment = Annotation & { end_unknown?: boolean };
 
 export function laneBars<G extends LaneSegment>(segments: G[], x: (d: string) => number, today: string): { b: Bar; g: G }[] {
 	const started = segments.filter((g) => g.date <= today);
-	// A course with an unknown end has only one known point to plot.
-	const marks = started.map((g) => g.end_unknown ? { ...g, end: g.date } : g);
-	return buildBars(marks, x, today).map((b, i) => ({ b, g: started[i] }));
+	return buildBars(started, x, today).map((b, i) => ({ b, g: started[i] }));
 }
 
 /** The whole lane: x in percent of the time from Jan 1 of the first year drawn to today, the year ticks and
@@ -29,10 +27,11 @@ export function buildLane<S extends { segments: LaneSegment[] }>(spans: S[], tod
 	return { ticks, rows };
 }
 
-/** A course's dates as text: one day, `start – end`, `start – now` while it runs, and `from start` for a
- * course that starts after today. An undated end reads as unknown. */
-export function segRange(g: Omit<LaneSegment, 'label'>, today: string, w: { now: string; from: string; unknown: string }): string {
-	if (g.end_unknown) return `${g.date} – ${w.unknown}`;
+/** A course's dates as text: one day, `start – end`, `start – now` while it runs, `start – <end unknown>`
+ * for one that ended on a day nobody knows, and `from start` for a course that starts after today, which
+ * is not running now. */
+export function segRange(g: { date: string; end: string | null; end_unknown?: boolean }, today: string, w: { now: string; from: string; unknown: string }): string {
+	if (g.end == null && g.end_unknown) return `${g.date} – ${w.unknown}`;
 	if (g.end === g.date) return g.date;
 	if (g.end == null && g.date > today) return `${w.from} ${g.date}`;
 	return `${g.date} – ${g.end ?? w.now}`;

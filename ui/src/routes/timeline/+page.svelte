@@ -92,7 +92,8 @@
 		if (pick && !tip) pick = null;
 	});
 	// a course that starts after today reads 'from <day>' in the phone list, never '<day> – now'
-	const range = (g: TimelineSegment) => segRange(g, today, { now: t('tl_now'), from: t('tl_from'), unknown: t('tl_end_unknown') });
+	const range = (g: TimelineSegment) => segRange(g, today, { now: t('tl_now'), from: t('tl_from'), unknown: t('med_end_unknown') });
+	const listRange = (g: TimelineSegment) => segRange(g, today, { now: t('tl_now'), from: t('tl_from'), unknown: t('tl_end_unknown') });
 	// two courses of one medicine at once (two strengths) stack inside its row
 	const segStyle = (b: Bar, c: string) =>
 		(b.span ? `left:${b.x}%;width:${Math.max(b.x2 - b.x, 0.8)}%;` : `left:calc(${b.x}% - 5px);`) + `top:${6 + b.row * 12}px;--c:${c}`;
@@ -167,6 +168,7 @@
 										class="seg"
 										class:dot={!b.span}
 										class:open={b.ongoing}
+										class:unk={b.endUnknown}
 										class:sel={tip?.g === g}
 										style={segStyle(b, TY[r.span.type].c)}
 										title={`${g.label} · ${range(g)}`}
@@ -197,7 +199,7 @@
 						<div><i style="background:{TY[s.type].c}"></i><b>{s.label}</b> <span class="dim">{tyName(s.type)}</span></div>
 						{#each s.segments as g, gi (gi)}
 							<div class="lseg">
-								<span class="num nowrap">{range(g)}</span>
+								<span class="num nowrap">{listRange(g)}</span>
 								{#if g.label !== s.label}<span class="muted">{g.label}</span>{/if}
 								{#if g.src}<SourceChip label={g.src_label ?? g.src} name={g.label} src={g.src} onopen={openSource} />{/if}
 							</div>
@@ -353,6 +355,15 @@
 	.seg.dot {
 		width: 10px;
 		border-radius: 50%;
+	}
+	/* ended on a day nobody knows: a dot with a dotted tail, never a bar to today */
+	.seg.unk::after {
+		content: '';
+		position: absolute;
+		left: 11px;
+		top: 4px;
+		width: 14px;
+		border-top: 2px dotted var(--c);
 	}
 	.seg:hover,
 	.seg.sel {

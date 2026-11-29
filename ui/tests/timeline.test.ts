@@ -17,6 +17,16 @@ test('a resolved condition with no abatement date is a one-day dot, never an ope
 	assert.deepEqual([b.span, b.ongoing], [false, false]);
 });
 
+test('a course that ended on a day nobody knows is a dot marked end-unknown, never an open bar', () => {
+	const [b] = buildBars([{ date: '2024-03-01', end: null, end_unknown: true, label: 'Omeprazole' }], x, '2026-11-10');
+	assert.deepEqual([b.span, b.ongoing, b.endUnknown], [false, false, true]);
+	assert.equal(b.x2, b.x, 'it is not drawn to today');
+	const [open] = buildBars([{ date: '2024-03-01', end: null, label: 'Omeprazole' }], x, '2026-11-10');
+	assert.deepEqual([open.ongoing, open.endUnknown], [true, false]);
+	// on the biomarker chart, one that started before the axis is outside it: only its start is known
+	assert.deepEqual(buildBars([{ date: '2020-03-01', end: null, end_unknown: true, label: 'Omeprazole' }], x, '2026-11-10', '2021-01-01'), []);
+});
+
 test('the courses of one medicine share its row: the pause is a gap, the current course is open', () => {
 	const bars = buildBars(
 		[
@@ -107,5 +117,10 @@ test('the timeline range names an unknown end and the chart marks only the known
 	assert.equal(segRange(paused, today, { now: 'ahora', from: 'desde', unknown: 'desconocido' }), '2026-10-10 – desconocido');
 	const [row] = laneBars([paused], x, today);
 	assert.equal(row.g, paused);
-	assert.deepEqual([row.b.x, row.b.x2, row.b.span, row.b.ongoing], [x(paused.date), x(paused.date), false, false]);
+	assert.deepEqual([row.b.x, row.b.x2, row.b.span, row.b.ongoing, row.b.endUnknown], [x(paused.date), x(paused.date), false, false, true]);
+});
+
+test('a course that ended on a day nobody knows reads "<start> – end date unknown", never one day', () => {
+	const w = { now: 'now', from: 'from', unknown: 'end date unknown' };
+	assert.equal(segRange({ date: '2024-03-01', end: null, end_unknown: true }, '2026-11-12', w), '2024-03-01 – end date unknown');
 });

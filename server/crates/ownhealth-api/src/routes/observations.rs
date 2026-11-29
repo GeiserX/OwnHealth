@@ -953,18 +953,27 @@ async fn trend(
         for m in &meds {
             let Some(started) = date(m, "started") else { continue };
             let stopped = date(m, "stopped");
-            if start.is_none_or(|s| stopped.unwrap_or(today) >= s) {
+            // stopped or on hold with no stop date: not running, and its end is not known (the chart
+            // never draws it to today)
+            let end_unknown =
+                stopped.is_none() && matches!(m.get("med_status").and_then(Value::as_str), Some("stopped" | "on_hold"));
+            let last = stopped.unwrap_or(if end_unknown { started } else { today });
+            if start.is_none_or(|s| last >= s) {
                 let label: Vec<&str> = ["name", "strength"]
                     .iter()
                     .filter_map(|k| m.get(*k).and_then(Value::as_str))
                     .filter(|s| !s.is_empty())
                     .collect();
-                annotations.push(json!({
+                let mut a = json!({
                     "date": started.format("%Y-%m-%d").to_string(),
                     "end": stopped.map(|d| d.format("%Y-%m-%d").to_string()),
                     "label": label.join(" "),
                     "src": m.get("src_id").cloned().unwrap_or(Value::Null),
-                }));
+                });
+                if end_unknown {
+                    a["end_unknown"] = json!(true);
+                }
+                annotations.push(a);
             }
         }
         annotations.sort_by(|a, b| a["date"].as_str().cmp(&b["date"].as_str()));
