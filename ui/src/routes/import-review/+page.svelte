@@ -51,7 +51,7 @@
 	const THRESHOLD = 0.95;
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
-	const queue = new Loader<{ items: ReviewItem[]; openByKind: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
+	const queue = new Loader<{ items: ReviewItem[]; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
@@ -319,13 +319,16 @@
 	// this profile's newest job of a kind: the jobs list holds every profile the caller may read
 	const latest = (kind: string) => latestJob(queue.data?.jobs ?? [], kind, prof?.id);
 	const latestDoc = (type: string) => (queue.data?.docs ?? []).find((d) => d.doc_type === type) ?? null;
-	// the server's count per kind: `items` is one page of the queue (the oldest 100), so a long lab
-	// import would push every newer genome item or proposal out of it and its tile would read 0
-	const count = (...kinds: string[]) => kinds.reduce((n, k) => n + (queue.data?.openByKind?.[k] ?? 0), 0);
+	// The item list holds one page. The server's breakdown covers the whole queue and can confirm zero.
+	const count = (...kinds: string[]) => {
+		const byKind = queue.data?.openByKind;
+		if (!byKind) return undefined;
+		return kinds.reduce((total, kind) => total + (byKind[kind] ?? 0), 0);
+	};
 	// A connector pull runs no import job: the tile then names the newest FHIR document itself.
 	const fhir = $derived(fhirTileSource(latest('import.fhir_bundle'), queue.data?.fhirDoc ?? null));
 	// Each count says what it counts ("3 to review"): a bare 0 under a finished import read as "nothing happened".
-	const tiles = $derived<{ k: string; d: JobInfo | null; doc?: DocumentSummary | null; n: number | null; sub?: string; warn?: string }[]>([
+	const tiles = $derived<{ k: string; d: JobInfo | null; doc?: DocumentSummary | null; n: number | null | undefined; sub?: string; warn?: string }[]>([
 		{ k: 'i2_in_lab', d: latest('import.pdf'), doc: latestDoc('lab_report'), n: count('candidate_row', 'document_identity', 'amended_report', 'pending_document') },
 		// An Apple Health export's own records go straight in. Its clinical records (clinical-records/*.json)
 		// are FHIR: the ones that need a look wait as fhir_unmapped and count on the FHIR / IPS tile, so this
@@ -443,13 +446,21 @@
 		{@const job = b.sub == null && ready ? jobParts(b.d, b.doc) : null}
 		<div class="ib">
 			<div class="ibt">{t(b.k)}</div>
-			{#if !ready}<span class="c dim" aria-label={t('loading')}>—</span>{:else if b.n != null}<span class="cnt"><span class="c" style="color:{b.n ? 'var(--watch)' : 'var(--dim)'}">{b.n}</span> <span class="cw">{t('i2_tile_review')}</span></span>{/if}
+			{#if !ready}
+				<span class="c dim" aria-label={t('loading')}>—</span>
+			{:else if b.n === undefined}
+				<span class="c dim" title={t('i2_count_unavailable')}>
+					<span aria-hidden="true">—</span><span class="sr-only">{t('i2_count_unavailable')}</span>
+				</span>
+			{:else if b.n !== null}
+				<span class="cnt"><span class="c" style="color:{b.n ? 'var(--watch)' : 'var(--dim)'}">{b.n}</span> <span class="cw">{t('i2_tile_review')}</span></span>
+			{/if}
+			{#if b.warn}<div class="ibw">{b.warn}</div>{/if}
 			{#if job && (job.name || job.when)}
 				<div class="ibs dim job" title={[job.name, job.when].filter(Boolean).join(' · ')}>{#if job.name}<span class="nm">{job.name}</span>{/if}{#if job.name && job.when}<span class="dt">&nbsp;·&nbsp;</span>{/if}{#if job.when}<span class="dt">{job.when}</span>{/if}</div>
 			{:else}
 				<div class="ibs dim wrap">{b.sub ?? (ready ? t('i2_in_none') : '')}&nbsp;</div>
 			{/if}
-			{#if b.warn}<div class="ibw">{b.warn}</div>{/if}
 		</div>
 	{/each}
 	{#if ready && inbox && !inbox.sources}

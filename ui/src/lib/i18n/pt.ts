@@ -367,6 +367,7 @@ export const pt: Table = {
 	i2_in_later_d: "também Paperless-ngx",
 	i2_in_none: "ainda nada importado",
 	i2_tile_review: "por rever",
+	i2_count_unavailable: "Contagem de itens por rever indisponível",
 	i2_cv_failing: "a verificação do ClinVar falha",
 	i2_in_held: "em quarentena",
 	i2_queue_empty: "Nada por rever neste perfil.",
