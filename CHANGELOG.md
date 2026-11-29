@@ -10,7 +10,7 @@
 
 - A vaccine dose number typed by hand takes 1 to 99. Before, 0 and negative doses saved, and a very large one came back as an untranslated error. Fields that hold a number are typed as such, so the form cannot call text methods on them again.
 
-- **Correct a profile's name and birth date.** An owner or guardian can now fix a profile's name, birth date, sex at birth and country in Settings, after a fresh sign-in check. The short name stays the same, and the access log records the change. Lab reports are matched to a person by name and birth date, so the setup and Add relative forms now say to write both as the reports and the ID print them. Documents already imported are not checked again. Add relative now offers a sister or brother, and starts each new relative at the default relationship.
+- **Correct a profile's name and birth date.** An owner or guardian can now fix a profile's name, birth date, sex at birth and country in Settings, after a fresh sign-in check. The short name stays the same, and the access log records which fields changed, never the name or the date. A minor's birth date cannot be removed or moved to an adult age, so the findings withheld from minors stay withheld. Correcting your own name also renames your login, and the household when it carries your name. Lab reports are matched to a person by name and birth date, so the setup and Add relative forms now say to write both as the reports and the ID print them. Documents already imported are not checked again. Add relative now offers a sister or brother, and starts each new relative at the default relationship.
 
 ## 1.0.0 (2026-11-26)
 

@@ -576,35 +576,73 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// The fields that differ from `before`, by name, in a fixed order, each with its old and new value
-    /// as the audit row writes it: the name and the birth date hashed (`audit::hash_arg`), the two codes
-    /// as they are, `-` for none.
-    pub fn changes(&self, before: &Identity) -> Vec<(&'static str, String, String)> {
-        let hashed = |v: Option<String>| v.map_or_else(|| "-".to_string(), |t| ownhealth_core::audit::hash_arg(&t));
+    /// The fields that differ from `before`, in a fixed order, each with its part of the audit row: the
+    /// name and the birth date only as `<field>=changed` (a hash of a date or a name is found again by
+    /// trying every value, and the audit row outlives the profile), the two codes as `<field>=<old>><new>`,
+    /// `-` for none.
+    pub fn changes(&self, before: &Identity) -> Vec<(&'static str, String)> {
         let plain = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_string());
         let mut out = Vec::new();
         if self.display_name != before.display_name {
-            out.push((
-                "display_name",
-                hashed(Some(before.display_name.clone())),
-                hashed(Some(self.display_name.clone())),
-            ));
+            out.push(("display_name", "display_name=changed".to_string()));
         }
         if self.birth_date != before.birth_date {
-            out.push((
-                "birth_date",
-                hashed(before.birth_date.map(|d| d.to_string())),
-                hashed(self.birth_date.map(|d| d.to_string())),
-            ));
+            out.push(("birth_date", "birth_date=changed".to_string()));
         }
         if self.sex_at_birth != before.sex_at_birth {
-            out.push(("sex_at_birth", plain(&before.sex_at_birth), plain(&self.sex_at_birth)));
+            out.push((
+                "sex_at_birth",
+                format!(
+                    "sex_at_birth={}>{}",
+                    plain(&before.sex_at_birth),
+                    plain(&self.sex_at_birth)
+                ),
+            ));
         }
         if self.country != before.country {
-            out.push(("country", plain(&before.country), plain(&self.country)));
+            out.push((
+                "country",
+                format!("country={}>{}", plain(&before.country), plain(&self.country)),
+            ));
         }
         out
     }
+}
+
+/// A person corrected the name of their own profile: the name of their login follows while it is still
+/// the old name, and so does the household's name (setup names the household after its founder when no
+/// household name is typed). A login or household named otherwise keeps its name. Answers the audit parts
+/// of what moved, `account_name=changed` and `household_name=changed`.
+pub async fn follow_own_name(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    household_id: Uuid,
+    old: &str,
+    new: &str,
+) -> AuthResult<Vec<(&'static str, String)>> {
+    let mut out = Vec::new();
+    if old == new {
+        return Ok(out);
+    }
+    let login = sqlx::query("update app_user set display_name = $3 where id = $1 and display_name = $2")
+        .bind(user_id)
+        .bind(old)
+        .bind(new)
+        .execute(&mut *conn)
+        .await?;
+    if login.rows_affected() > 0 {
+        out.push(("account_name", "account_name=changed".to_string()));
+    }
+    let home = sqlx::query("update household set name = $3 where id = $1 and name = $2")
+        .bind(household_id)
+        .bind(old)
+        .bind(new)
+        .execute(&mut *conn)
+        .await?;
+    if home.rows_affected() > 0 {
+        out.push(("household_name", "household_name=changed".to_string()));
+    }
+    Ok(out)
 }
 
 /// Replace the name, birth date, sex at birth and country of a profile; the slug stays. Answers the

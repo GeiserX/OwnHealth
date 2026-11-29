@@ -606,9 +606,11 @@ struct IdentityIn {
 /// Correct a profile's name, birth date, sex at birth and country: a typo there sets the wrong
 /// reference ranges and makes the person's own lab reports look like someone else's. All four are
 /// replaced (absent or null clears the three optional ones); the slug stays. Whoever manages the
-/// profile, with step-up. Documents already imported are not matched again. The audit row names each
-/// field that changed with its old and new value, the name and the birth date hashed; a request that
-/// changes nothing writes none.
+/// profile, with step-up. A minor's birth date cannot be cleared or moved to an adult age: the findings
+/// withheld from minors would then show (409 `minor`). A person who corrects their own name renames
+/// their login too, and the household while it carries the old name. Documents already imported are
+/// not matched again. The audit row names each field that changed, the codes with their old and new
+/// value; a request that changes nothing writes none.
 async fn put_identity(
     State(rt): State<Runtime>,
     SessionCaller(p): SessionCaller,
@@ -628,6 +630,25 @@ async fn put_identity(
     person_fields(birth, body.country.as_deref())?;
     let mut tx = rt.pool.begin().await?;
     let perm = manage(&mut tx, &p, &profile).await?;
+    // the birth date as it is now, under the row lock that set_identity takes again
+    let born: Option<NaiveDate> = sqlx::query_scalar("select birth_date from profile where id = $1 for update")
+        .bind(perm.profile.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let today = ownhealth_core::access::today();
+    let aom = majority(&mut tx, perm.profile.household_id).await?;
+    let minor_with = |birth_date: Option<NaiveDate>| {
+        let mut who = perm.profile.clone();
+        who.birth_date = birth_date;
+        who.is_minor(today, aom)
+    };
+    if minor_with(born) && !minor_with(birth) {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "minor",
+            "A minor's birth date cannot be removed or moved to an adult age: the findings withheld from minors would show.",
+        ));
+    }
     step_up(&mut tx, &p).await?;
     let (before, after) = household::set_identity(
         &mut tx,
@@ -641,9 +662,23 @@ async fn put_identity(
     )
     .await
     .map_err(fail)?;
-    let changes = after.changes(&before);
+    let mut changes = after.changes(&before);
+    if let (Some(me), Some(own)) = (p.user_id, perm.profile.user_id)
+        && me == own
+    {
+        let follows = household::follow_own_name(
+            &mut tx,
+            me,
+            perm.profile.household_id,
+            &before.display_name,
+            &after.display_name,
+        )
+        .await
+        .map_err(fail)?;
+        changes.extend(follows);
+    }
     if !changes.is_empty() {
-        let summary: Vec<String> = changes.iter().map(|(k, old, new)| format!("{k}={old}>{new}")).collect();
+        let summary: Vec<&str> = changes.iter().map(|(_, part)| part.as_str()).collect();
         audit(
             &mut tx,
             &p,
@@ -655,7 +690,7 @@ async fn put_identity(
         .await?;
     }
     tx.commit().await?;
-    let changed: Vec<&str> = changes.iter().map(|(k, _, _)| *k).collect();
+    let changed: Vec<&str> = changes.iter().map(|(k, _)| *k).collect();
     ok(json!({"ok": true, "slug": perm.profile.slug, "changed": changed}))
 }
 

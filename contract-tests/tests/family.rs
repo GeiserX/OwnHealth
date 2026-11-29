@@ -509,6 +509,25 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
     let hh = c.get("/api/household").await?.expect(200)?.json;
     let hp = profile(&hh["profiles"], &slug).context("household profile")?;
     assert_eq!(hp["birth_date"], "1984-02-03");
+    // a minor's birth date cannot be cleared or moved to an adult age: the minor rule would lift
+    let r = c
+        .post(
+            "/api/household/profiles",
+            &json!({"display_name": format!("Nora{u} Rivera"), "role": "guardian", "relationship": "child",
+                    "birth_date": "2018-04-09"}),
+        )
+        .await?
+        .expect(201)?;
+    let child = r.json["slug"].as_str().context("child slug")?.to_string();
+    for birth in [json!(null), json!("2000-04-09")] {
+        let r = c
+            .put(
+                &format!("/api/profiles/{child}/identity"),
+                &json!({"display_name": format!("Nora{u} Rivera"), "birth_date": birth}),
+            )
+            .await?;
+        assert_eq!((r.status, r.code()), (409, Some("minor")), "{birth}");
+    }
     // a relationship outside the list is refused
     let r = c
         .post(
@@ -534,11 +553,7 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
         .context("profile_change row")?;
     assert_eq!(row["tool"], "PUT /api/profiles/identity");
     let args = row["args_summary"].as_str().unwrap_or_default();
-    assert!(
-        args.starts_with("display_name=h:")
-            && args.contains(";birth_date=h:")
-            && !args.contains("Marta"),
-        "{args}"
-    );
+    // the name and the date only as the fields that changed, never their values, not even hashed
+    assert_eq!(args, "display_name=changed;birth_date=changed");
     Ok(())
 }
