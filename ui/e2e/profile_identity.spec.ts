@@ -28,7 +28,7 @@ const CASES = [
 		yourName: 'Tu nombre',
 		nameNeeded: 'Hace falta un nombre.',
 		sameName: 'Otro perfil tiene este nombre.',
-		minor: 'Cuando un perfil tiene datos genómicos, la fecha de nacimiento de un menor no se puede cambiar',
+		minor: 'Cuando un perfil tiene datos genómicos o comparte datos con la familia, la fecha de nacimiento de un menor no se puede cambiar',
 		ofAge: 'Esta persona ya es mayor de edad, así que el acceso de los tutores termina cuando se haga cargo de este perfil',
 		link: 'Importar y revisar'
 	},
@@ -51,7 +51,7 @@ const CASES = [
 		yourName: 'Your name',
 		nameNeeded: 'A name is needed.',
 		sameName: 'Another profile has this name.',
-		minor: "Once a profile has genome data, a minor's birth date cannot be changed",
+		minor: "Once a profile has genome data or family sharing, a minor's birth date cannot be changed",
 		ofAge: 'This person is of age, so guardian access ends when they take over this profile',
 		link: 'Import & review'
 	}
