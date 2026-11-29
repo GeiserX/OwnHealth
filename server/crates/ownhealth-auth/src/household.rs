@@ -513,6 +513,10 @@ pub async fn set_majority(conn: &mut PgConnection, household_id: Uuid, years: i3
     Ok(())
 }
 
+/// What a relative's profile can be to the household's founder (`profile.relationship`, besides the
+/// founder's own `self`).
+pub const RELATIONSHIPS: [&str; 5] = ["partner", "child", "parent", "sibling", "other"];
+
 #[derive(Debug, Clone, Default)]
 pub struct RelativeIn<'a> {
     pub household_id: Uuid,
@@ -560,6 +564,120 @@ pub async fn add_relative(conn: &mut PgConnection, r: &RelativeIn<'_>) -> AuthRe
     .await?;
     set_grant(conn, r.created_by, pid, r.role, None, Some(r.created_by), None).await?;
     Ok((pid, s))
+}
+
+/// A profile's name, birth date, sex at birth and country as a person typed them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, sqlx::FromRow)]
+pub struct Identity {
+    pub display_name: String,
+    pub birth_date: Option<NaiveDate>,
+    pub sex_at_birth: Option<String>,
+    pub country: Option<String>,
+}
+
+impl Identity {
+    /// The fields that differ from `before`, in a fixed order, each with its part of the audit row: the
+    /// name and the birth date only as `<field>=changed` (a hash of a date or a name is found again by
+    /// trying every value, and the audit row outlives the profile), the two codes as `<field>=<old>><new>`,
+    /// `-` for none.
+    pub fn changes(&self, before: &Identity) -> Vec<(&'static str, String)> {
+        let plain = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_string());
+        let mut out = Vec::new();
+        if self.display_name != before.display_name {
+            out.push(("display_name", "display_name=changed".to_string()));
+        }
+        if self.birth_date != before.birth_date {
+            out.push(("birth_date", "birth_date=changed".to_string()));
+        }
+        if self.sex_at_birth != before.sex_at_birth {
+            out.push((
+                "sex_at_birth",
+                format!(
+                    "sex_at_birth={}>{}",
+                    plain(&before.sex_at_birth),
+                    plain(&self.sex_at_birth)
+                ),
+            ));
+        }
+        if self.country != before.country {
+            out.push((
+                "country",
+                format!("country={}>{}", plain(&before.country), plain(&self.country)),
+            ));
+        }
+        out
+    }
+}
+
+/// A person corrected the name of their own profile: the name of their login follows while it is still
+/// the old name, and so does the household's name (setup names the household after its founder when no
+/// household name is typed). A login or household named otherwise keeps its name. Answers the audit parts
+/// of what moved, `account_name=changed` and `household_name=changed`.
+pub async fn follow_own_name(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    household_id: Uuid,
+    old: &str,
+    new: &str,
+) -> AuthResult<Vec<(&'static str, String)>> {
+    let mut out = Vec::new();
+    if old == new {
+        return Ok(out);
+    }
+    let login = sqlx::query("update app_user set display_name = $3 where id = $1 and display_name = $2")
+        .bind(user_id)
+        .bind(old)
+        .bind(new)
+        .execute(&mut *conn)
+        .await?;
+    if login.rows_affected() > 0 {
+        out.push(("account_name", "account_name=changed".to_string()));
+    }
+    let home = sqlx::query("update household set name = $3 where id = $1 and name = $2")
+        .bind(household_id)
+        .bind(old)
+        .bind(new)
+        .execute(&mut *conn)
+        .await?;
+    if home.rows_affected() > 0 {
+        out.push(("household_name", "household_name=changed".to_string()));
+    }
+    Ok(out)
+}
+
+/// Replace the name, birth date, sex at birth and country of a profile; the slug stays. Answers the
+/// values it had (read under a row lock, so two corrections at once both see what the other wrote) and
+/// the values it has now. Whoever calls it checks who may manage the profile.
+pub async fn set_identity(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    new: &Identity,
+) -> AuthResult<(Identity, Identity)> {
+    let display_name = truncate_chars(new.display_name.trim(), 80);
+    if display_name.is_empty() {
+        return Err(AuthError::refused("bad_input", "A name is needed."));
+    }
+    let after = Identity {
+        display_name: display_name.to_string(),
+        ..new.clone()
+    };
+    let before: Option<Identity> =
+        sqlx::query_as("select display_name, birth_date, sex_at_birth, country from profile where id = $1 for update")
+            .bind(profile_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(before) = before else {
+        return Err(AuthError::refused("unknown", "No such profile."));
+    };
+    sqlx::query("update profile set display_name = $2, birth_date = $3, sex_at_birth = $4, country = $5 where id = $1")
+        .bind(profile_id)
+        .bind(&after.display_name)
+        .bind(after.birth_date)
+        .bind(&after.sex_at_birth)
+        .bind(&after.country)
+        .execute(&mut *conn)
+        .await?;
+    Ok((before, after))
 }
 
 // ------------------------------------------------------------------- deletion ----
