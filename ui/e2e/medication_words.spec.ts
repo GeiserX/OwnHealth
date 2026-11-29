@@ -1,7 +1,8 @@
 // The Medications screen speaks the reader's language: a gene result under a current medicine, the drug
-// check and the Genome screen name the phenotype in Spanish (the gene symbol as is), and a course that
-// ended reads "Terminado", never "Suspendido". English keeps CPIC's own terms, and on the home page its
-// short form ("SLCO1B1 DF"). Demo household, Alex.
+// check and the Genome screen name the phenotype in Spanish (the gene symbol as is), a course that ended
+// reads "Terminado", never "Suspendido", and a supplement kept for next winter reads "En pausa" on its
+// group and its live line. English keeps CPIC's own terms, and on the home page its short form
+// ("SLCO1B1 DF"). Demo household, Alex.
 import { expect, test } from '@playwright/test';
 
 test('Medications names the gene result and the ended course in Spanish', async ({ page }) => {
@@ -12,6 +13,11 @@ test('Medications names the gene result and the ended course in Spanish', async 
 	const history = page.locator('section[aria-labelledby=med-history]');
 	await expect(history).toContainText('Terminado');
 	await expect(history).not.toContainText('Suspendido');
+	// Alex kept his winter vitamin D3: its group and its live version both read paused, never ended
+	const vitD = history.locator('.medrow', { hasText: 'Vitamina D3' });
+	await expect(vitD.locator('.pill')).toHaveText('En pausa');
+	await expect(vitD.locator('li').first()).toContainText('En pausa');
+	await expect(vitD).not.toContainText('Terminado');
 });
 
 test('the drug check and the Genome screen name the phenotype in Spanish', async ({ page }) => {

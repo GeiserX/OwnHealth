@@ -63,8 +63,26 @@ function notTaken(entries: MedRecord[], today: string): MedGroup['state'] {
 	if (str(live.detail.med_status) === 'on_hold') return 'on_hold';
 	const started = str(live.detail.started);
 	if (started && started > today) return 'later';
-	// a stopped supplement the person decided to keep taking (a seasonal vitamin) has not ended
-	return live.detail.kind === 'supplement' && decisionOf(live.detail) === 'keep' ? 'on_hold' : 'stopped';
+	return keptOnHold(live.detail) ? 'on_hold' : 'stopped';
+}
+
+/**
+ * A supplement the person decided to keep taking (a seasonal vitamin): its stop is a pause, not an end,
+ * so its group, its live History version and the Supplements card all read on hold.
+ */
+export function keptOnHold(detail: Record<string, unknown>): boolean {
+	return detail.kind === 'supplement' && decisionOf(detail) === 'keep';
+}
+
+/**
+ * What one History version's dates do not already say, as a `med_st_` key: superseded, retracted, its
+ * med_status (a kept supplement's stop reads on_hold), or null for a version still taken.
+ */
+export function versionState(r: MedRecord): string | null {
+	if (r.status === 'superseded' || r.status === 'retracted') return r.status;
+	const status = str(r.detail.med_status) ?? 'active';
+	if (status === 'active') return null;
+	return status === 'stopped' && keptOnHold(r.detail) ? 'on_hold' : status;
 }
 
 /**

@@ -16,7 +16,7 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { phenotypeText } from '#lib/logic/genome';
 	import { isActionable } from '#lib/logic/health';
-	import { DECISION_RECORDED, codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, isCurrent, pgxFor, replacedReason, type PgxViews } from '#lib/logic/meds';
+	import { DECISION_RECORDED, codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, isCurrent, pgxFor, replacedReason, versionState, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -69,15 +69,11 @@
 	const view = (r: RecordOut) => pgxFor(pgx.data, prof?.slug, drugOf(r), r.detail.kind);
 	const badges = (r: RecordOut) => view(r)?.pgx ?? [];
 	const guided = (r: RecordOut, gene: string) => (view(r)?.guidance ?? []).some((g) => g.source !== 'DPWG' && g.applies_to.startsWith(gene));
-	// What a version's dates do not already say: corrected, retracted, stopped or on hold.
-	const stateWord = (r: RecordOut) =>
-		r.status === 'superseded'
-			? t('med_st_superseded')
-			: r.status === 'retracted'
-				? t('med_st_retracted')
-				: (s(r, 'med_status') ?? 'active') === 'active'
-					? null
-					: t('med_st_' + s(r, 'med_status'));
+	// What a version's dates do not already say: corrected, retracted, ended or on hold.
+	const stateWord = (r: RecordOut) => {
+		const state = versionState(r);
+		return state ? t('med_st_' + state) : null;
+	};
 	// Why a version was replaced, in the reader's language when an agent proposal replaced it.
 	const replaced = (r: RecordOut) => {
 		if (r.status_reason === DECISION_RECORDED) return t('med_sup_corr_reason');
