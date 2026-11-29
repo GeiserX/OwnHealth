@@ -551,6 +551,40 @@ async fn a_second_export_whose_root_comes_late_is_still_found() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_second_export_named_like_the_clinical_twin_is_still_found() -> R {
+    // the upload sniffer skips *_cda.xml by name; the importer reads its root, so a HealthData file
+    // under that name is a second export and the zip is refused, while the real twin is not one
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let records = rec(
+        "HKQuantityTypeIdentifierStepCount",
+        "2026-11-06 10:00:00 +0100",
+        "2026-11-06 10:05:00 +0100",
+        "420",
+        "count",
+        "iPhone",
+    );
+    let xml = handmade_xml(&records, "1979-05-14");
+    let cda = "<?xml version=\"1.0\"?>\n<ClinicalDocument xmlns=\"urn:hl7-org:v3\"/>\n";
+    let zip = unflagged_zip(&[
+        ("a/apple_health_export/export.xml", &xml),
+        ("a/apple_health_export/export_cda.xml", cda),
+        ("b/backup_cda.xml", &xml),
+    ])?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &zip, "cda-named.zip", ZIP).await?;
+    match import_apple_health(&mut tx, &env.blobs, doc).await {
+        Err(Error::Upload(m)) => assert_eq!(
+            m,
+            "the zip holds 2 Apple Health exports (a/apple_health_export/export.xml, \
+             b/backup_cda.xml): import each export on its own"
+        ),
+        other => panic!("expected the two-exports refusal, got {other:?}"),
+    }
+    Ok(())
+}
+
 /// The streaming parser keeps one event in a reused buffer: ten times more records do not grow it.
 /// (Python measured this with tracemalloc; the process-level measurement is `examples/measure_memory.rs`.)
 #[test]

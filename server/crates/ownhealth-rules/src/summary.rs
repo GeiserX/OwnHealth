@@ -608,24 +608,70 @@ fn due_rows(doc: &Value, areas: &[String], l: &Map<String, Value>, pack: &str) -
         .collect()
 }
 
+/// Whether `text` is only one of the kind's catalog names, short names included, in any language:
+/// trimmed, compared without case.
+fn repeats_name(kind: Option<&ownhealth_core::family::ConditionKind>, text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    kind.is_some_and(|k| {
+        k.names()
+            .into_iter()
+            .chain(k.shorts())
+            .any(|(_, n)| n.trim().to_lowercase() == text)
+    })
+}
+
 /// The family slot from a rendered ownhealth.family/v1 document built from the person's own family
 /// history (never its hints): the listed patterns, each with the relatives it names, or why it could
-/// not be checked.
-fn family_rows(doc: &Value, ids: &[String], lang: &str) -> Result<Vec<Value>> {
+/// not be checked. Each relative carries the details of their conditions that fire the pattern:
+/// "mother (BRCA2)". A detail that only repeats one of the kind's catalog names (a portal's "Breast
+/// cancer" on cancer_breast) is no detail.
+fn family_rows(doc: &Value, ids: &[String], lang: &str, relatives: &[crate::family::Relative]) -> Result<Vec<Value>> {
     let cat = ownhealth_core::family::catalog()?;
+    let hits = crate::family::hits(relatives)?;
     Ok(doc["items"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|i| ids.iter().any(|id| i["rule"] == id.as_str()))
         .map(|i| {
+            // the conditions that fire the pattern, not every condition of the item's `kinds`
+            let fired = i["rule"].as_str().and_then(|r| hits.get(r));
             let mut rel: Vec<String> = Vec::new();
-            for code in i["rel"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            // members and rel are in the same drawing order, one RoleCode per member
+            let members: Vec<&str> = i["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let codes = i["rel"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            for (n, code) in codes.enumerate() {
                 let name = cat
                     .relationship(code)
                     .map_or(code, |r| ownhealth_core::langs::pick(&r.names(), lang));
-                if !rel.iter().any(|n| n == name) {
-                    rel.push(name.to_string());
+                let mut details: Vec<&str> = Vec::new();
+                let member = members
+                    .get(n)
+                    .and_then(|id| relatives.iter().find(|r| r.id.to_string() == *id));
+                for (m, c) in member
+                    .into_iter()
+                    .flat_map(|m| m.conditions.iter().map(move |c| (m, c)))
+                {
+                    if let Some(t) = c.text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                        && fired.is_some_and(|f| f.contains(&(m.id, c.kind.clone(), c.onset_age)))
+                        && !repeats_name(cat.condition(&c.kind), t)
+                        && !details.contains(&t)
+                    {
+                        details.push(t);
+                    }
+                }
+                let name = if details.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{name} ({})", details.join(", "))
+                };
+                if !rel.contains(&name) {
+                    rel.push(name);
                 }
             }
             json!({
@@ -832,7 +878,7 @@ pub async fn read_for(
         )
         .await?;
         let doc = crate::family::document(&ev.slug, opts.as_of, &rel)?;
-        family = family_rows(&crate::family::render(&doc)?, &slots.family, lang)?;
+        family = family_rows(&crate::family::render(&doc)?, &slots.family, lang, &rel)?;
     }
 
     let by_scope: Vec<&str> = [("labs", labs_ok), ("records", records_ok), ("genome", genome_ok)]
