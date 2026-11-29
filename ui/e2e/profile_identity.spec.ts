@@ -283,14 +283,17 @@ for (const c of CASES) {
 		await page.goto(`/family?lang=${c.lang}`);
 		await page.getByRole('button', { name: c.add, exact: true }).click();
 		const form = relativeForm(page, c);
-		const name = await form.getByRole('textbox', { name: c.name, exact: true }).boundingBox();
-		const hint = await form.getByText(c.hintRel, { exact: true }).boundingBox();
-		expect(name && hint).toBeTruthy();
-		if (!name || !hint) return;
+		const hint = form.getByText(c.hintRel, { exact: true });
+		await expect(hint).toBeVisible();
+		// both boxes read in one layout: two separate reads let a page shift between them skew the result
+		const at = await form.getByRole('textbox', { name: c.name, exact: true }).evaluate((name, h) => {
+			const [n, b] = [name.getBoundingClientRect(), (h as Element).getBoundingClientRect()];
+			return { top: b.top - n.top, below: b.top - n.bottom, left: b.left - n.left };
+		}, await hint.elementHandle());
 		// right under the name field, not under the selects that wrap below it
-		expect(hint.y).toBeGreaterThan(name.y);
-		expect(hint.y - (name.y + name.height)).toBeLessThan(16);
-		expect(Math.abs(hint.x - name.x)).toBeLessThan(4);
+		expect(at.top).toBeGreaterThan(0);
+		expect(at.below).toBeLessThan(16);
+		expect(Math.abs(at.left)).toBeLessThan(4);
 	});
 
 	test(`the first-run setup form explains the name, in ${c.lang}`, async ({ page }) => {
