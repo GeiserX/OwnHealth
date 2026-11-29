@@ -62,6 +62,32 @@ export function eventLabelSide(x: number, name: string, pl: number, right: numbe
 	return null;
 }
 
+type EventLabel = Mark & { side: 'left' | 'right' | null; tx: number };
+
+/** Use the list below the chart for every name whose text would overlap another name on the Events row. */
+export function layoutEventLabels(events: Mark[], pl: number, right: number): EventLabel[] {
+	const labels = events.map((event) => {
+		const side = eventLabelSide(event.x, event.label, pl, right);
+		return { ...event, side, tx: event.x + (side === 'left' ? -7 : 7) };
+	});
+	const bounds = labels.flatMap((event) => {
+		if (!event.side) return [];
+		const width = event.label.length * 5.6;
+		const [left, right] = event.side === 'left' ? [event.tx - width, event.tx] : [event.tx, event.tx + width];
+		return [{ left, right, event }];
+	}).sort((a, b) => a.left - b.left);
+	// Compare with the label that reaches furthest right so a long label can cover several shorter ones.
+	let furthest: (typeof bounds)[number] | undefined;
+	for (const item of bounds) {
+		if (furthest && item.left < furthest.right + 6) {
+			item.event.side = null;
+			furthest.event.side = null;
+		}
+		if (!furthest || item.right > furthest.right) furthest = item;
+	}
+	return labels;
+}
+
 /**
  * Medication courses for the biomarker chart. A course with no end is still running: it draws as a
  * bar to `asOf` on the Meds row. A one-day annotation (end equal to its date) is an event dot, and so is
