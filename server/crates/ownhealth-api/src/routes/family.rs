@@ -603,16 +603,33 @@ struct IdentityIn {
     country: Option<String>,
 }
 
+/// Whether `profile_id` has a non-retracted genome dataset (whose uploaded facts document is also
+/// not retracted) or a `family_share` row where minor status protects the minor's own privacy:
+/// sharing results out (`source_profile_id`, `family_history.rs`) or receiving genetic `cascade`
+/// hints (`target_profile_id` with `cascade`).
+async fn birth_date_drives_minor_gate(conn: &mut sqlx::PgConnection, profile_id: Uuid) -> Result<bool, Fail> {
+    let locked: bool = sqlx::query_scalar(
+        "select exists (             select 1 from genome_dataset d             where d.profile_id = $1 and d.status <> 'retracted'               and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted')          ) or exists (             select 1 from family_share s             where s.source_profile_id = $1                or (s.target_profile_id = $1 and 'cascade' = any(s.categories))          )",
+    )
+    .bind(profile_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(locked)
+}
+
 /// Correct a profile's name, birth date, sex at birth and country: a typo there sets the wrong
 /// reference ranges and makes the person's own lab reports look like someone else's. All four are
 /// replaced (absent or null clears the three optional ones); the slug stays. Whoever manages the
-/// profile, with step-up. A minor's birth date cannot be cleared or moved earlier: the findings withheld
-/// from minors would then show, at once or sooner than due (409 `minor`). A child of age whose profile
-/// nobody has claimed keeps an adult's birth date: her claim ends the guardians' access only while she is
-/// of age (409 `of_age`). A person who corrects their own name renames
-/// their login too, and the household while it carries the old name. Documents already imported are
-/// not matched again. The audit row names each field that changed, the codes with their old and new
-/// value; a request that changes nothing writes none.
+/// profile, with step-up. While a profile has no non-retracted genome dataset and no protected
+/// `family_share` row, a guardian may correct its birth date either way (subject to `of_age`); once
+/// either exists, any birth-date change where the stored or new date makes the person a minor today,
+/// or clears the date, is refused (409 `minor`), while adult-to-adult corrections stay allowed. A
+/// child of age whose profile nobody has claimed keeps an adult's birth date: her claim ends the
+/// guardians' access only while she is of age (409 `of_age`). A person who corrects their own name
+/// renames their login too, and for the household founder (relationship `self`), the household while
+/// it carries the old name. Documents already imported are not matched again. The audit row names
+/// each field that changed, the codes with their old and new value; a request that changes nothing
+/// writes none.
 async fn put_identity(
     State(rt): State<Runtime>,
     SessionCaller(p): SessionCaller,
@@ -646,14 +663,6 @@ async fn put_identity(
         who.birth_date = birth_date;
         who
     };
-    // Any earlier date brings her majority closer, and repeated moves add up, so no earlier date at all.
-    if with(born).is_minor(today, aom) && born.is_some_and(|b| birth.is_none_or(|n| n < b)) {
-        return Err(detail(
-            StatusCode::CONFLICT,
-            "minor",
-            "A minor's birth date cannot be removed or moved earlier: the findings withheld from minors would show too soon.",
-        ));
-    }
     // Her claim ends the guardians' access only while she is of age (household::claim_profile).
     if perm.profile.user_id.is_none()
         && household::at_majority(&with(born), aom, today)
@@ -663,6 +672,18 @@ async fn put_identity(
             StatusCode::CONFLICT,
             "of_age",
             "This person is of age, so guardian access ends when they claim the profile: the birth date cannot be removed or moved to a minor's age.",
+        ));
+    }
+    // Free until genome (or protected family-hint sharing): once present, a minor's birth date is
+    // frozen both ways and an adult's cannot be cleared or turned into a minor's age.
+    if birth != born
+        && (with(born).is_minor(today, aom) || with(birth).is_minor(today, aom) || birth.is_none())
+        && birth_date_drives_minor_gate(&mut tx, perm.profile.id).await?
+    {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "minor",
+            "Once a profile has genome data or family sharing, a minor's birth date cannot be changed, and an adult's cannot be removed or set to a minor's age: genome findings and family hints depend on it.",
         ));
     }
     step_up(&mut tx, &p).await?;
@@ -686,6 +707,7 @@ async fn put_identity(
             &mut tx,
             me,
             perm.profile.household_id,
+            perm.profile.relationship.as_deref() == Some("self"),
             &before.display_name,
             &after.display_name,
         )

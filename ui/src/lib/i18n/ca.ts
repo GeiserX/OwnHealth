@@ -830,7 +830,7 @@ export const ca: Table = {
 	pid_not_rechecked: "Els documents ja importats no es tornen a comprovar. Un informe retingut perquè el nom o la data de naixement no coincidien continua a Importar i revisar.",
 	pid_saved: "Desat.",
 	pid_slug: "El nom curt {slug} no canvia.",
-	pid_minor: "Mentre aquesta persona sigui menor, la data de naixement no es pot treure ni canviar a una data anterior: les troballes ocultes als menors es mostrarien abans d'hora.",
+	pid_minor: "Quan un perfil té dades genòmiques, la data de naixement d'un menor no es pot canviar, i la d'un adult no es pot treure ni posar en edat de menor: les troballes genòmiques en depenen.",
 	pid_of_age: "Aquesta persona ja és major d'edat, així que l'accés dels tutors s'acaba quan es faci càrrec d'aquest perfil: la data de naixement no es pot treure ni canviar a una edat de menor.",
 	pid_name_needed: "Cal un nom.",
 	pid_same_name: "Un altre perfil té aquest nom. Si la data de naixement també coincideix, un informe de laboratori no es pot associar a cap dels dos i espera a Importar i revisar.",

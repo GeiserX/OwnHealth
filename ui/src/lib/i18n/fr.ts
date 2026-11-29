@@ -830,7 +830,7 @@ export const fr: Table = {
 	pid_not_rechecked: "Les documents déjà importés ne sont pas vérifiés à nouveau. Un compte rendu retenu parce que le nom ou la date de naissance ne correspondait pas reste dans Import et vérification.",
 	pid_saved: "Enregistré.",
 	pid_slug: "Le nom court {slug} ne change pas.",
-	pid_minor: "Tant que cette personne est mineure, sa date de naissance ne peut être ni effacée ni changée pour une date antérieure : les résultats masqués aux mineurs s'afficheraient trop tôt.",
+	pid_minor: "Lorsqu'un profil contient des données génomiques, la date de naissance d'un mineur ne peut pas être modifiée, et celle d'un adulte ne peut être ni effacée ni fixée à un âge de mineur : les résultats génomiques en dépendent.",
 	pid_of_age: "Cette personne est majeure, donc l'accès des tuteurs prend fin quand elle reprend ce profil : sa date de naissance ne peut être ni effacée ni changée pour un âge de mineur.",
 	pid_name_needed: "Un nom est nécessaire.",
 	pid_same_name: "Un autre profil porte ce nom. Si la date de naissance est aussi la même, un compte rendu de laboratoire ne peut être associé à aucun des deux et attend dans Import et vérification.",
