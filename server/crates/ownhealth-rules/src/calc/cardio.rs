@@ -552,7 +552,8 @@ pub async fn facts(
     }
     for c in list_records(&mut *conn, "condition", profile_id, None, false).await? {
         let s = |k: &str| c.get(k).and_then(Value::as_str);
-        if matches!(s("verification_status"), Some("refuted" | "entered-in-error")) {
+        let verification = s("verification_status");
+        if matches!(verification, Some("refuted" | "entered-in-error")) {
             continue;
         }
         let day = ["onset", "effective_at", "recorded_at"]
@@ -563,10 +564,15 @@ pub async fn facts(
             continue;
         }
         let active = matches!(s("clinical_status"), Some("active" | "recurrence" | "relapse"));
+        let current_on_date = s("abatement")
+            .and_then(|v| NaiveDate::parse_from_str(v, "%Y-%m-%d").ok())
+            .map_or(active, |end| as_of < end);
         for class in condition_classes(cv, s("text").unwrap_or_default(), s("code_system"), s("code")) {
-            // Diabetes and CKD are current inputs. ASCVD and heart failure exclusions also use history,
-            // and an inherited lipid disorder still excludes SCORE2.
-            if matches!(class, "diabetes" | "ckd") && !active {
+            // Established diabetes still counts in remission. ASCVD and heart failure exclusions also
+            // use history, while CKD is evaluated on the calculation date.
+            if (class == "diabetes" && !active && verification != Some("confirmed"))
+                || (class == "ckd" && !current_on_date)
+            {
                 continue;
             }
             let newer = out.conditions.get(class).is_none_or(|f| f.date < day);

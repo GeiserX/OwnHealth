@@ -4,7 +4,7 @@
 
 - **Vaccine doses in Records.** The Records list shows a vaccine's dose number, "Dose no. 2", so two doses of one vaccine no longer look the same. A correction that keeps a dose stored outside 1 to 99, saved before the bounds or imported as it came, saves again; a new dose typed there still takes 1 to 99.
 
-- **Diagnosis and allergy status.** Mark a diagnosis resolved even when its end date is unknown. A dated diagnosis shows its stored status alongside the end date. Choose confirmed, confirmed by a doctor, or suspected when adding or correcting a diagnosis or allergy. Past diagnoses appear in the doctor summary, IPS export and share links. Cardiovascular risk inputs use current diabetes and kidney disease records. IPS exports include allergy symptoms.
+- **Diagnosis and allergy status.** Mark a diagnosis resolved even when its end date is unknown. A dated diagnosis shows its stored status alongside the end date. Choose confirmed, confirmed by a doctor, or suspected when adding or correcting a diagnosis or allergy. Past diagnoses appear in the doctor summary, IPS export and share links. Cardiovascular risk calculations retain established diabetes history and consider when kidney disease ended. Corrections keep an unchanged end date and preserve legacy allergy verification codes until a new status is chosen. IPS exports include allergy symptoms.
 
 ## 1.0.1 (2026-11-29)
 

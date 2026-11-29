@@ -37,23 +37,23 @@ export const FIELDS: Record<EntryKind, Field[]> = {
 
 /**
  * The choices a condition or an allergy form offers besides its fields: each a field and its options as
- * [stored value, dict key]. A diagnosis is active, resolved or inactive, and confirmed, confirmed by a doctor or suspected. An allergy is
+ * [form value, dict key]. A diagnosis is active, resolved or inactive, and confirmed, confirmed by a doctor or suspected. An allergy is
  * confirmed or suspected, and its severity is low, high or not known (or not said: no button pressed).
  */
 export const CHOICES: Partial<Record<EntryKind, { field: string; label: string; options: [string, string][]; optional?: boolean }[]>> = {
 	condition: [
 		{ field: 'clinical_status', label: 'me_f_cstatus', options: [['active', 'me_cs_active'], ['resolved', 'me_cs_resolved'], ['inactive', 'me_cs_inactive']] },
-		{ field: 'verification_status', label: 'me_f_verif', options: [['confirmed', 'me_vs_cond_generic'], ['doctor-confirmed', 'me_vs_cond_confirmed'], ['provisional', 'me_vs_suspected']] }
+		{ field: 'verification_choice', label: 'me_f_verif', options: [['confirmed', 'me_vs_cond_generic'], ['doctor-confirmed', 'me_vs_cond_confirmed'], ['provisional', 'me_vs_suspected']] }
 	],
 	allergy: [
-		{ field: 'verification_status', label: 'me_f_verif', options: [['confirmed', 'me_vs_allergy_generic'], ['doctor-confirmed', 'me_vs_allergy_confirmed'], ['unconfirmed', 'me_vs_suspected']] },
+		{ field: 'verification_choice', label: 'me_f_verif', options: [['confirmed', 'me_vs_allergy_generic'], ['doctor-confirmed', 'me_vs_allergy_confirmed'], ['unconfirmed', 'me_vs_suspected']] },
 		{ field: 'criticality', label: 'me_f_crit', options: [['low', 'me_crit_low'], ['high', 'me_crit_high'], ['unable-to-assess', 'me_crit_unknown']], optional: true }
 	]
 };
 /** The form starts with generic confirmation. A doctor confirmation requires an explicit choice. */
 export const FRESH_CHOICES: Partial<Record<EntryKind, Fields>> = {
-	condition: { clinical_status: 'active', verification_status: 'confirmed' },
-	allergy: { verification_status: 'confirmed' }
+	condition: { clinical_status: 'active', verification_choice: 'confirmed' },
+	allergy: { verification_choice: 'confirmed' }
 };
 // FHIR condition-clinical: the states that are still going on, and the ones that are over for now
 const OVER = ['resolved', 'inactive', 'remission'];
@@ -99,6 +99,11 @@ export function statusParts(kind: string, d: Record<string, unknown>): { k: stri
 export const fieldText = (v: FieldValue) => String(v ?? '').trim() || null;
 const val = (f: Fields, k: string) => fieldText(f[k]);
 
+/** Leave an unchanged future end date valid when correcting an existing diagnosis. */
+export function conditionEndMax(end: FieldValue, today: string, storedEnd?: unknown): string | undefined {
+	return typeof storedEnd === 'string' && storedEnd > today && end === storedEnd ? undefined : today;
+}
+
 /**
  * A medicine is stopped when the person says they no longer take it (`no_longer`, with or without an end
  * date) or when its end date has passed; otherwise it is active.
@@ -133,7 +138,7 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 	}
 	if (kind === 'condition' || kind === 'allergy') {
 		// a stored status the form does not offer is kept as it was (a correction merges the stored record)
-		const verification = f.verification_status;
+		const verification = f.verification_choice;
 		if (verification) {
 			out.verification_status = verification === 'doctor-confirmed' ? 'confirmed' : verification;
 			if (out.verification_status === 'confirmed') out.doctor_confirmed = verification === 'doctor-confirmed';
@@ -154,8 +159,17 @@ export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fiel
 		out.kind = String(detail.kind ?? 'medication');
 		out.no_longer = detail.med_status === 'stopped' ? '1' : '';
 	}
-	for (const { field } of CHOICES[kind] ?? []) out[field] = detail[field] == null ? '' : String(detail[field]);
-	if (out.verification_status === 'confirmed' && detail.doctor_confirmed === true) out.verification_status = 'doctor-confirmed';
+	for (const { field, options } of CHOICES[kind] ?? []) {
+		if (field === 'verification_choice') {
+			// The doctor option represents an attestation, separate from the stored verification code.
+			const status = detail.verification_status;
+			out[field] = status === 'confirmed' && detail.doctor_confirmed === true
+				? 'doctor-confirmed'
+				: options.find(([value]) => value !== 'doctor-confirmed' && value === status)?.[0] ?? '';
+		} else {
+			out[field] = detail[field] == null ? '' : String(detail[field]);
+		}
+	}
 	return out;
 }
 
