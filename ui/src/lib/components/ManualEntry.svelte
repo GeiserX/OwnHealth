@@ -88,17 +88,21 @@
 	const val = (k: string) => fieldText(f[k]);
 	const body = () => recordBody(kind, f, today, correcting?.detail);
 	// Marking a medicine as no longer taken asks only for the day it ended, which may stay empty.
-	const shown = $derived(stopping ? FIELDS[kind].filter(([k]) => k === 'stopped') : FIELDS[kind]);
+	const shown = $derived(FIELDS[kind].filter(([k]) => {
+		if (stopping) return k === 'stopped';
+		return k !== 'abatement' || f.clinical_status !== 'active' || Boolean(f.abatement);
+	}));
 	// The line under a date that may stay empty when nobody knows it.
 	const hint = (k: string) =>
 		kind === 'medication' && k === 'started'
 			? t('me_start_why')
-			: (kind === 'medication' && k === 'stopped' && f.no_longer === '1') || (kind === 'condition' && k === 'abatement' && (f.clinical_status === 'resolved' || f.clinical_status === 'inactive'))
+			: (kind === 'medication' && k === 'stopped' && f.no_longer === '1') || (kind === 'condition' && k === 'abatement' && f.clinical_status !== 'active')
 				? t('me_stop_why')
 				: null;
 	// A choice that may stay unsaid (an allergy's severity) is cleared by pressing its button again.
 	function choose(field: string, value: string, optional = false) {
 		f[field] = optional && f[field] === value ? '' : value;
+		if (field === 'clinical_status' && value === 'active') f.abatement = '';
 	}
 	// A day that cannot be in the future: a value's day, a visit's day, and the end of a medicine no longer taken.
 	const maxToday = (k: string) =>
@@ -200,7 +204,7 @@
 							bind:value={f[k]}
 							required={req}
 							oninput={checkValue}
-						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxToday(k) ? today : undefined} aria-describedby={hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxToday(k) ? today : undefined} aria-describedby={hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
 				{#if hint(k)}<div class="dim mehint" id="{uid}-{k}">{hint(k)}</div>{/if}
 			</div>

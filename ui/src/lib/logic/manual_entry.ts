@@ -37,27 +37,34 @@ export const FIELDS: Record<EntryKind, Field[]> = {
 
 /**
  * The choices a condition or an allergy form offers besides its fields: each a field and its options as
- * [stored value, dict key]. A diagnosis is active, resolved or inactive, and confirmed by a doctor or only suspected; an allergy is
+ * [stored value, dict key]. A diagnosis is active, resolved or inactive, and confirmed, confirmed by a doctor or suspected. An allergy is
  * confirmed or suspected, and its severity is low, high or not known (or not said: no button pressed).
  */
 export const CHOICES: Partial<Record<EntryKind, { field: string; label: string; options: [string, string][]; optional?: boolean }[]>> = {
 	condition: [
 		{ field: 'clinical_status', label: 'me_f_cstatus', options: [['active', 'me_cs_active'], ['resolved', 'me_cs_resolved'], ['inactive', 'me_cs_inactive']] },
-		{ field: 'verification_status', label: 'me_f_verif', options: [['confirmed', 'me_vs_cond_confirmed'], ['provisional', 'me_vs_suspected']] }
+		{ field: 'verification_status', label: 'me_f_verif', options: [['confirmed', 'me_vs_cond_generic'], ['doctor-confirmed', 'me_vs_cond_confirmed'], ['provisional', 'me_vs_suspected']] }
 	],
 	allergy: [
-		{ field: 'verification_status', label: 'me_f_verif', options: [['confirmed', 'me_vs_allergy_confirmed'], ['unconfirmed', 'me_vs_suspected']] },
+		{ field: 'verification_status', label: 'me_f_verif', options: [['confirmed', 'me_vs_allergy_generic'], ['doctor-confirmed', 'me_vs_allergy_confirmed'], ['unconfirmed', 'me_vs_suspected']] },
 		{ field: 'criticality', label: 'me_f_crit', options: [['low', 'me_crit_low'], ['high', 'me_crit_high'], ['unable-to-assess', 'me_crit_unknown']], optional: true }
 	]
 };
-/** What a new form starts with: a diagnosis typed from a report is active and was made by a doctor. */
+/** The form starts with generic confirmation. A doctor confirmation requires an explicit choice. */
 export const FRESH_CHOICES: Partial<Record<EntryKind, Fields>> = {
 	condition: { clinical_status: 'active', verification_status: 'confirmed' },
 	allergy: { verification_status: 'confirmed' }
 };
 // FHIR condition-clinical: the states that are still going on, and the ones that are over for now
-const ONGOING = ['active', 'recurrence', 'relapse'];
 const OVER = ['resolved', 'inactive', 'remission'];
+const DATED_STATUS: Readonly<Record<string, string>> = {
+	active: 'me_cs_active',
+	recurrence: 'me_l_recurrence',
+	relapse: 'me_l_relapse',
+	inactive: 'me_l_inactive',
+	remission: 'me_l_remission',
+	resolved: 'me_l_resolved_dated'
+};
 
 /**
  * The status words of a stored condition or allergy for the line under its name, as dict keys with an
@@ -71,14 +78,16 @@ export function statusParts(kind: string, d: Record<string, unknown>): { k: stri
 	if (kind === 'condition') {
 		const status = s('clinical_status');
 		const end = s('abatement');
-		if (end) out.push({ k: 'me_f_abate', d: end });
+		if (status && end && Object.hasOwn(DATED_STATUS, status)) out.push({ k: DATED_STATUS[status] });
 		else if (status && OVER.includes(status)) out.push({ k: `me_l_${status}` });
+		if (end) out.push({ k: 'me_f_abate', d: end });
+		if (verification === 'confirmed') out.push({ k: d.doctor_confirmed === true ? 'me_vs_cond_confirmed' : 'me_l_cond_confirmed' });
 		if (verification && ['provisional', 'unconfirmed', 'differential'].includes(verification)) out.push({ k: 'me_l_suspected', mark: true });
 	}
 	if (kind === 'allergy') {
 		const crit = s('criticality');
 		if (crit && ['low', 'high', 'unable-to-assess'].includes(crit)) out.push({ k: crit === 'unable-to-assess' ? 'me_l_crit_unknown' : `me_l_crit_${crit}` });
-		if (verification === 'confirmed') out.push({ k: 'me_l_allergy_confirmed' });
+		if (verification === 'confirmed') out.push({ k: d.doctor_confirmed === true ? 'me_vs_allergy_confirmed' : 'me_l_allergy_confirmed' });
 		if (verification === 'unconfirmed' || verification === 'presumed') out.push({ k: 'me_l_suspected', mark: true });
 	}
 	if (verification === 'refuted') out.push({ k: 'me_l_refuted', mark: true });
@@ -113,14 +122,22 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 		out.kind = f.kind === 'supplement' ? 'supplement' : 'medication';
 	}
 	if (kind === 'condition') {
-		// the status the person chose; a day it ended makes an active one resolved
-		const status = val(f, 'clinical_status') ?? 'active';
-		out.clinical_status = val(f, 'abatement') && ONGOING.includes(status) ? 'resolved' : status;
+		const status = typeof f.clinical_status === 'string' && f.clinical_status === stored?.clinical_status
+			? f.clinical_status
+			: val(f, 'clinical_status') ?? 'active';
+		out.clinical_status = status;
+		// An Active choice clears the end date. Keep a legacy combination on an unrelated correction.
+		if (status === 'active' && (stored?.clinical_status !== status || stored?.abatement !== out.abatement)) {
+			out.abatement = null;
+		}
 	}
 	if (kind === 'condition' || kind === 'allergy') {
 		// a stored status the form does not offer is kept as it was (a correction merges the stored record)
-		const verification = val(f, 'verification_status');
-		if (verification) out.verification_status = verification;
+		const verification = f.verification_status;
+		if (verification) {
+			out.verification_status = verification === 'doctor-confirmed' ? 'confirmed' : verification;
+			if (out.verification_status === 'confirmed') out.doctor_confirmed = verification === 'doctor-confirmed';
+		}
 	}
 	if (kind === 'allergy') out.criticality = val(f, 'criticality');
 	if (kind === 'visit') Object.assign(out, visitPeriod(val(f, 'period_start'), stored));
@@ -138,6 +155,7 @@ export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fiel
 		out.no_longer = detail.med_status === 'stopped' ? '1' : '';
 	}
 	for (const { field } of CHOICES[kind] ?? []) out[field] = detail[field] == null ? '' : String(detail[field]);
+	if (out.verification_status === 'confirmed' && detail.doctor_confirmed === true) out.verification_status = 'doctor-confirmed';
 	return out;
 }
 

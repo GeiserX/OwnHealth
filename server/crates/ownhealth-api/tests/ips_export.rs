@@ -220,6 +220,14 @@ async fn alex_exports_an_ips_that_imports_back_with_the_same_values_and_units() 
         ("immunization", json!({"vaccine": "Td"})),
         ("procedure", json!({"text": "Apendicectomía"})),
         ("medication", json!({"name": "Paracetamol", "strength": "1 g"})),
+        (
+            "allergy",
+            json!({"substance": "Synthetic latex", "reaction_text": "Synthetic rash"}),
+        ),
+        (
+            "allergy",
+            json!({"substance": "Synthetic pollen", "reaction_text": "Synthetic itching"}),
+        ),
     ] {
         let mut body = body;
         body["profile_id"] = json!(carmen_id.to_string());
@@ -231,6 +239,19 @@ async fn alex_exports_an_ips_that_imports_back_with_the_same_values_and_units() 
         });
         add_record(&mut c, &record, &src, RecordOptions::new("person")).await?;
     }
+    let fresh_reaction: Value = sqlx::query_scalar(
+        "select fhir->'reaction'->0 from allergy where profile_id = $1 and substance = 'Synthetic latex'",
+    )
+    .bind(carmen_id)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(fresh_reaction["manifestation"], json!([{"text": "Synthetic rash"}]));
+    // Reproduce the stored FHIR of an older manual version.
+    sqlx::query("update allergy set fhir = jsonb_set(fhir, '{reaction}', $2) where profile_id = $1 and substance = 'Synthetic pollen'")
+        .bind(carmen_id)
+        .bind(json!([{"description": "Synthetic itching"}]))
+        .execute(&mut *c)
+        .await?;
     drop(c);
     let carmen = export(&db, carmen_id, "es").await?;
     let unknown = |r: &Value, k: &str| r[k]["extension"][0]["valueCode"] == "unknown";
@@ -250,6 +271,20 @@ async fn alex_exports_an_ips_that_imports_back_with_the_same_values_and_units() 
         "{}",
         carmen.bundle
     );
+
+    for (substance, symptom) in [
+        ("Synthetic latex", "Synthetic rash"),
+        ("Synthetic pollen", "Synthetic itching"),
+    ] {
+        let allergy = carmen.bundle["entry"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| &e["resource"])
+            .find(|r| r["code"]["text"] == substance)
+            .expect("manual allergy in IPS");
+        assert_eq!(allergy["reaction"][0]["manifestation"], json!([{"text": symptom}]));
+    }
 
     if let Ok(dir) = std::env::var("OWNHEALTH_FHIR_OUT") {
         std::fs::create_dir_all(&dir)?;

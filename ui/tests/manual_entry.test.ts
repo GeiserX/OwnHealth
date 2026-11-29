@@ -89,13 +89,14 @@ test('a field is read as text whatever the input bound: a number, 0, null or bla
 	assert.equal(recordBody('immunization', { vaccine: 'Tetanus', dose_number: 0 }, today).dose_number, 0);
 });
 
-test('a diagnosis can be resolved with no end date, and an end date still makes an active one resolved', () => {
+test('a diagnosis can be resolved with no end date, and an Active choice clears the end date', () => {
 	const fresh = { text: 'Bronchitis', clinical_status: 'active', verification_status: 'confirmed' };
 	assert.equal(recordBody('condition', fresh, today).clinical_status, 'active');
 	const over = recordBody('condition', { ...fresh, clinical_status: 'resolved', abatement: '' }, today);
 	assert.deepEqual([over.clinical_status, over.abatement], ['resolved', null], 'resolved, and no day is made up');
 	assert.equal(recordBody('condition', { ...fresh, clinical_status: 'inactive' }, today).clinical_status, 'inactive');
-	assert.equal(recordBody('condition', { ...fresh, abatement: '2024-03-01' }, today).clinical_status, 'resolved');
+	const corrected = recordBody('condition', { ...fresh, abatement: '2024-03-01' }, today);
+	assert.deepEqual([corrected.clinical_status, corrected.abatement], ['active', null]);
 	assert.equal(recordBody('condition', { ...fresh, clinical_status: 'inactive', abatement: '2024-03-01' }, today).clinical_status, 'inactive');
 	assert.equal(recordBody('condition', { text: 'Bronchitis' }, today).clinical_status, 'active', 'no choice: active, as before');
 });
@@ -124,7 +125,7 @@ test('an allergy says whether it is confirmed and how severe it is, and the seve
 	assert.equal(fieldsOf('allergy', { substance: 'Latex', criticality: null }).criticality, '');
 });
 
-test('a new diagnosis starts active and confirmed by a doctor, a new allergy confirmed with no severity', () => {
+test('a new diagnosis starts active and both forms start with generic confirmation', () => {
 	assert.deepEqual(FRESH_CHOICES.condition, { clinical_status: 'active', verification_status: 'confirmed' });
 	assert.deepEqual(FRESH_CHOICES.allergy, { verification_status: 'confirmed' });
 	for (const [kind, choices] of Object.entries(CHOICES)) {
@@ -137,12 +138,28 @@ test('a new diagnosis starts active and confirmed by a doctor, a new allergy con
 });
 
 test('the list says a resolved diagnosis with no date is resolved, date unknown, and marks what nobody confirmed', () => {
-	assert.deepEqual(statusParts('condition', { clinical_status: 'resolved', abatement: null, verification_status: 'confirmed' }), [{ k: 'me_l_resolved' }]);
-	assert.deepEqual(statusParts('condition', { clinical_status: 'resolved', abatement: '2024-03-01', verification_status: 'confirmed' }), [{ k: 'me_f_abate', d: '2024-03-01' }]);
+	assert.deepEqual(statusParts('condition', { clinical_status: 'resolved', abatement: null, verification_status: 'confirmed' }), [{ k: 'me_l_resolved' }, { k: 'me_l_cond_confirmed' }]);
+	for (const status of ['resolved', 'inactive', 'remission']) {
+		assert.deepEqual(statusParts('condition', { clinical_status: status, abatement: '2024-03-01' }), [
+			{ k: status === 'resolved' ? 'me_l_resolved_dated' : `me_l_${status}` },
+			{ k: 'me_f_abate', d: '2024-03-01' }
+		]);
+	}
 	assert.deepEqual(statusParts('condition', { clinical_status: 'inactive', verification_status: 'provisional' }), [{ k: 'me_l_inactive' }, { k: 'me_l_suspected', mark: true }]);
-	assert.deepEqual(statusParts('condition', { clinical_status: 'active', verification_status: 'confirmed' }), [], 'active and confirmed: nothing to say');
+	assert.deepEqual(statusParts('condition', { clinical_status: 'active', verification_status: 'confirmed' }), [{ k: 'me_l_cond_confirmed' }]);
 	assert.deepEqual(statusParts('allergy', { criticality: 'high', verification_status: 'confirmed' }), [{ k: 'me_l_crit_high' }, { k: 'me_l_allergy_confirmed' }]);
 	assert.deepEqual(statusParts('allergy', { criticality: 'unable-to-assess', verification_status: 'unconfirmed' }), [{ k: 'me_l_crit_unknown' }, { k: 'me_l_suspected', mark: true }]);
 	assert.deepEqual(statusParts('allergy', { criticality: null, verification_status: 'refuted' }), [{ k: 'me_l_refuted', mark: true }]);
 	assert.deepEqual(statusParts('medication', { med_status: 'active' }), []);
+});
+
+test('generic confirmation and an explicit doctor confirmation round-trip distinctly', () => {
+	for (const [kind, detail] of [['condition', { text: 'Asthma' }], ['allergy', { substance: 'Latex' }]] as const) {
+		const generic = fieldsOf(kind, { ...detail, verification_status: 'confirmed' });
+		assert.equal(generic.verification_status, 'confirmed');
+		const doctor = fieldsOf(kind, { ...detail, verification_status: 'confirmed', doctor_confirmed: true });
+		assert.equal(doctor.verification_status, 'doctor-confirmed');
+		const saved = recordBody(kind, doctor, today);
+		assert.deepEqual([saved.verification_status, saved.doctor_confirmed], ['confirmed', true]);
+	}
 });
