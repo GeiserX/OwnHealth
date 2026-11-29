@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode};
 use ownhealth_api::routes::calculators;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::Principal;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -172,5 +172,127 @@ async fn a_lang_outside_the_registry_is_refused_and_an_empty_one_reads_the_defau
     assert_eq!(b["detail"][0]["loc"], serde_json::json!(["query", "lang"]), "{b}");
     let (st, b) = get(&app, "/api/profiles/alex/calculators?as_of=2026-11-07&lang=").await?;
     assert_eq!((st, &b["lang"]), (StatusCode::OK, &serde_json::json!("es")), "{b}");
+    Ok(())
+}
+
+/// Complete Alex's synthetic lab draw and record the two vital inputs for risk calculations.
+async fn seed_risk_inputs(s: &common::Seeded) -> R {
+    let alex = s.pid("alex");
+    let (document, src): (Option<Uuid>, String) =
+        sqlx::query_as("select document_id, src_id from observation where profile_id = $1 limit 1")
+            .bind(alex)
+            .fetch_one(s.pool())
+            .await?;
+    sqlx::query(
+        "insert into observation (profile_id, category, document_id, source_kind, printed_name, printed_value, \
+         printed_unit, value_num, value_code, alias_group, unit_ucum, derivation_version, effective_at, src_id, accepted_by, fhir) \
+         select $1, 'vital-signs', $2, 'clinical', group_name, printed, unit, num, code, group_name, unit, \
+         'test', '2026-09-14T08:00:00Z', $3, 'import', '{}' from (values \
+           ('total_cholesterol', '212', 'mg/dL', 212::numeric, null::text), \
+           ('hdl_c', '52', 'mg/dL', 52, null), \
+           ('bp_systolic', '131', 'mm[Hg]', 131, null), \
+           ('smoking_status', 'Never smoked', null, null, '266919005') \
+         ) as inputs(group_name, printed, unit, num, code)",
+    )
+    .bind(alex)
+    .bind(document)
+    .bind(src)
+    .execute(s.pool())
+    .await?;
+    Ok(())
+}
+
+async fn create_condition(app: &Router, condition: Value) -> R {
+    let request = Request::post("/api/profiles/alex/records/condition")
+        .header("content-type", "application/json")
+        .body(Body::from(condition.to_string()))?;
+    let response = app.clone().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::CREATED, "{condition}");
+    Ok(())
+}
+
+fn risk(doc: &Value, id: &str) -> Value {
+    doc["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["id"] == id)
+        .unwrap_or_else(|| panic!("{id} missing"))
+        .clone()
+}
+
+fn risk_input<'a>(item: &'a Value, group: &str) -> &'a Value {
+    item["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|input| input["group"] == group)
+        .unwrap_or_else(|| panic!("{group} missing in {item}"))
+}
+
+#[tokio::test]
+async fn cardiovascular_regression_diabetes_in_remission_still_changes_risk() -> R {
+    let (s, _dir, _rt, app) = env().await?;
+    seed_risk_inputs(&s).await?;
+    let url = "/api/profiles/alex/calculators?as_of=2026-11-07&lang=en";
+    let (status, baseline) = get(&app, url).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(risk(&baseline, "score2")["status"], "ok");
+
+    let mut diabetes = json!({
+        "text": "Type 2 diabetes", "clinical_status": "remission", "verification_status": "confirmed",
+        "onset": "2020-01-01"
+    });
+    create_condition(&app, diabetes.clone()).await?;
+    let (status, remission) = get(&app, url).await?;
+    assert_eq!(status, StatusCode::OK);
+
+    diabetes["clinical_status"] = json!("active");
+    create_condition(&app, diabetes).await?;
+    let (status, active) = get(&app, url).await?;
+    assert_eq!(status, StatusCode::OK);
+    for id in ["prevent_cvd", "prevent_ascvd"] {
+        let before = risk(&baseline, id);
+        let in_remission = risk(&remission, id);
+        assert_eq!(risk_input(&before, "diabetes")["value"], "not_recorded");
+        assert_eq!(in_remission["status"], "ok", "{in_remission}");
+        assert_eq!(risk_input(&in_remission, "diabetes")["value"], "recorded", "{id}");
+        assert_ne!(in_remission["value"], before["value"], "{id}");
+        assert_eq!(in_remission["value"], risk(&active, id)["value"], "{id}");
+    }
+    let score2 = risk(&remission, "score2");
+    assert_eq!(score2["reason_code"], "outside_score2_scope", "{score2}");
+    assert_eq!(score2["reason"]["condition"], "diabetes");
+    assert!(score2.get("value").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cardiovascular_regression_historical_score2_respects_ckd_end() -> R {
+    let (s, _dir, _rt, app) = env().await?;
+    seed_risk_inputs(&s).await?;
+    create_condition(
+        &app,
+        json!({
+            "text": "Chronic kidney disease", "clinical_status": "resolved", "verification_status": "confirmed",
+            "onset": "2020-01-01", "abatement": "2026-11-10"
+        }),
+    )
+    .await?;
+
+    for (date, input) in [("2026-11-07", "recorded"), ("2026-11-11", "not_recorded")] {
+        let (status, doc) = get(&app, &format!("/api/profiles/alex/calculators?as_of={date}&lang=en")).await?;
+        assert_eq!(status, StatusCode::OK);
+        let score2 = risk(&doc, "score2");
+        assert_eq!(risk_input(&score2, "ckd")["value"], input, "CKD on {date}");
+        if input == "recorded" {
+            assert_eq!(score2["reason_code"], "outside_score2_scope", "{score2}");
+            assert_eq!(score2["reason"]["condition"], "ckd");
+            assert!(score2.get("value").is_none());
+        } else {
+            assert_eq!(score2["status"], "ok", "{score2}");
+            assert!(score2.get("value").is_some());
+        }
+    }
     Ok(())
 }

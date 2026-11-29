@@ -2,9 +2,10 @@
 // diagnosis resolved on a day nobody knows, one only suspected and then confirmed and resolved on Correct, plus a
 // suspected allergy and a confirmed allergy with its severity and reaction. The list, the timeline and the drug check say the same words the form
 // chose, and a suspicion is set apart from a confirmed record. Lucía Rivera's records, in Spanish.
+import { execFileSync } from 'node:child_process';
 import { expect, test, type Page } from '@playwright/test';
 
-type Rec = { id: string; status: string; detail: Record<string, string | null> };
+type Rec = { id: string; status: string; detail: Record<string, unknown> };
 
 async function records(page: Page, kind: string, history = false): Promise<Rec[]> {
 	const res = await page.request.get(`/api/profiles/lucia/records/${kind}${history ? '?history=true' : ''}`);
@@ -104,7 +105,7 @@ test('a diagnosis can be resolved with no date and marked as suspected, and an a
 });
 
 test.describe('record status on a narrow screen', () => {
-	test.use({ viewport: { width: 390, height: 844 } });
+	test.use({ viewport: { width: 390, height: 844 }, colorScheme: 'dark' });
 
 	for (const [lang, words] of Object.entries({
 		en: { records: 'Records', condition: 'Condition', allergy: 'Allergy', certainty: 'Certainty', confirmed: 'Confirmed', doctor: 'Confirmed by a doctor', inactive: 'inactive', remission: 'in remission', end: 'Ended on', correct: 'Correct', status: 'Status', active: 'Active', reason: 'Reason for the change', save: 'Save as new version' },
@@ -149,6 +150,68 @@ test.describe('record status on a narrow screen', () => {
 			await expect(dialog).toBeHidden();
 			const saved = (await records(page, 'condition')).find((r) => r.detail.text === title);
 			expect([saved?.detail.clinical_status, saved?.detail.abatement]).toEqual(['active', null]);
+		});
+
+		test(`${lang}: Correct preserves an unchanged future diagnosis end date`, async ({ page }) => {
+			const title = `${lang} Synthetic future end`;
+			const future = '2099-01-01';
+			const res = await page.request.post('/api/profiles/lucia/records/condition', {
+				data: { text: title, clinical_status: 'resolved', onset: '2021-11-09', abatement: future }
+			});
+			expect(res.ok()).toBe(true);
+			await page.goto(`/timeline?lang=${lang}`);
+			const card = page.locator('.card', { has: page.getByRole('heading', { name: words.records }) });
+			await card.getByRole('button', { name: words.condition, exact: true }).click();
+			await card.locator('.p2row').filter({ hasText: title }).getByRole('button', { name: words.correct }).click();
+			const dialog = page.getByRole('dialog');
+			const end = dialog.getByLabel(words.end, { exact: true });
+			await expect(end).toHaveValue(future);
+			await dialog.getByLabel(words.reason).fill('Synthetic correction');
+			await end.fill('2098-01-01');
+			expect(await end.evaluate((input: HTMLInputElement) => input.validity.rangeOverflow)).toBe(true);
+			await end.fill(future);
+			expect.soft(await end.evaluate((input: HTMLInputElement) => input.validity.rangeOverflow)).toBe(false);
+			await dialog.getByRole('button', { name: words.save }).click();
+			await expect(dialog).toBeHidden({ timeout: 3000 });
+			const saved = (await records(page, 'condition')).find((r) => r.detail.text === title);
+			expect(saved?.detail.abatement).toBe(future);
+			expect(saved?.id).not.toBe(((await res.json()) as Rec).id);
+		});
+
+		test(`${lang}: Correct keeps a legacy doctor-confirmed code without attesting`, async ({ page }) => {
+			const title = `${lang} Synthetic legacy allergy`;
+			// Current creates validate the verification code. Seed a manual record accepted in 1.0.1.
+			execFileSync('docker', ['exec', 'ownhealth-testpg', 'psql', '-U', 'postgres', '-d', process.env.OWNHEALTH_E2E_DB!, '-v', 'ON_ERROR_STOP=1', '-qc',
+				`with source as (
+					insert into src (id, profile_id, kind, actor_kind)
+					select 'src_legacy_allergy_${lang}', id, 'manual', 'user' from profile where slug = 'lucia'
+					returning id, profile_id
+				)
+				insert into allergy (profile_id, substance, verification_status, src_id, fhir)
+				select profile_id, '${title}', 'doctor-confirmed', id, '{}' from source`
+			], { encoding: 'utf8' });
+
+			await page.goto(`/timeline?lang=${lang}`);
+			const card = page.locator('.card', { has: page.getByRole('heading', { name: words.records }) });
+			await card.getByRole('button', { name: words.allergy, exact: true }).click();
+			const row = card.locator('.p2row').filter({ hasText: title });
+			await row.getByRole('button', { name: words.correct }).click();
+			const dialog = page.getByRole('dialog');
+			const certainty = dialog.getByRole('group', { name: words.certainty });
+			await expect.soft(certainty.locator('button[aria-pressed="true"]')).toHaveCount(0, { timeout: 3000 });
+			await dialog.getByLabel(words.reason).fill('Synthetic correction');
+			await dialog.getByRole('button', { name: words.save }).click();
+			await expect(dialog).toBeHidden();
+			let saved = (await records(page, 'allergy')).find((r) => r.detail.substance === title);
+			expect([saved?.detail.verification_status, saved?.detail.doctor_confirmed ?? null]).toEqual(['doctor-confirmed', null]);
+
+			await row.getByRole('button', { name: words.correct }).click();
+			await certainty.getByRole('button', { name: words.confirmed, exact: true }).click();
+			await dialog.getByLabel(words.reason).fill('Synthetic confirmation update');
+			await dialog.getByRole('button', { name: words.save }).click();
+			await expect(dialog).toBeHidden();
+			saved = (await records(page, 'allergy')).find((r) => r.detail.substance === title);
+			expect([saved?.detail.verification_status, saved?.detail.doctor_confirmed ?? null]).toEqual(['confirmed', null]);
 		});
 
 		test(`${lang}: Correct keeps an older allergy's default confirmation generic`, async ({ page }) => {
