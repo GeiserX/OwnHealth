@@ -8,7 +8,7 @@
 	import { openSource } from '#lib/components/pages1/source.svelte';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import { DECISIONS, DECISION_RECORDED, decisionOf, decisionReasonOf, isCurrent, supplementRows, supplementState, type Decision } from '#lib/logic/meds';
+	import { DECISIONS, DECISION_RECORDED, decisionOf, decisionReasonOf, medicationState, supplementRows, type Decision } from '#lib/logic/meds';
 	import { todayIso } from '#lib/logic/people';
 	import { tick } from 'svelte';
 
@@ -103,6 +103,7 @@
 		{@const label = r.labels?.[0]}
 		{@const decision = decisionOf(r.detail)}
 		{@const name = s(r, 'name') ?? r.title}
+		{@const state = medicationState(r, today)}
 		<div class="row">
 			<div class="thumb">
 				{#if label}
@@ -120,8 +121,8 @@
 			<div class="body">
 				<div>
 					<b>{name}</b>{#if s(r, 'strength')}{' '}{s(r, 'strength')}{/if}
-					<span class="pill {isCurrent(r, today) ? 'p-ok' : 'p-stale'}" style="margin-left:4px"
-						><i aria-hidden="true"></i>{t('med_st_' + supplementState(r, today))}</span
+					<span class="pill {state === 'active' ? 'p-ok' : 'p-stale'}" style="margin-left:4px"
+						><i aria-hidden="true"></i>{t('med_st_' + state)}</span
 					>
 				</div>
 				<div class="line">

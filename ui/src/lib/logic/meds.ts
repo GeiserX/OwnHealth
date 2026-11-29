@@ -1,11 +1,11 @@
-// The Medications screen: which medicine rows are current, the history of each medicine, and its code chips.
+import type { Lifecycle } from '#lib/api/types';
 
 /** The parts of a medication RecordOut these helpers read. */
 export interface MedRecord {
 	id: string;
 	title: string;
 	detail: Record<string, unknown>;
-	status: string;
+	status: Lifecycle;
 	status_reason: string | null;
 	supersedes: string | null;
 	recorded_at: string;
@@ -13,18 +13,23 @@ export interface MedRecord {
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
 
+type MedicationState = 'active' | 'stopped' | 'on_hold' | 'later' | 'superseded' | 'retracted';
+
 /**
- * Taken on `today` (YYYY-MM-DD), as the server's active_medications counts it: med_status active within
- * its dates, or a stopped course whose dates hold today. Only the record's current version counts.
+ * The displayed status of one medication version on a UTC day (YYYY-MM-DD). A live course is current
+ * between its start and stop as in the server's active_medications. A kept supplement pauses after a stop.
  */
-export function isCurrent(r: MedRecord, today: string): boolean {
-	if (r.status !== 'current' && r.status !== 'provisional') return false;
+export function medicationState(r: MedRecord, today: string): MedicationState {
+	if (r.status === 'superseded' || r.status === 'retracted') return r.status;
 	const started = str(r.detail.started);
 	const stopped = str(r.detail.stopped);
 	const status = str(r.detail.med_status) ?? 'active';
-	const startedOk = !started || started <= today;
-	const stoppedOk = !stopped || stopped > today;
-	return (status === 'active' && startedOk && stoppedOk) || (status !== 'on_hold' && !!started && !!stopped && startedOk && stoppedOk);
+	if (status === 'on_hold') return 'on_hold';
+	if (started && started > today) return 'later';
+	const beforeStop = !stopped || today < stopped;
+	const hasCourseDates = started !== null && stopped !== null;
+	if (beforeStop && (status === 'active' || hasCourseDates)) return 'active';
+	return r.detail.kind === 'supplement' && decisionOf(r.detail) === 'keep' ? 'on_hold' : 'stopped';
 }
 
 export interface MedGroup<T extends MedRecord = MedRecord> {
@@ -36,7 +41,7 @@ export interface MedGroup<T extends MedRecord = MedRecord> {
 	 * later, or retracted when no version is live. Null when current, or when every version was corrected
 	 * into another medicine.
 	 */
-	state: 'stopped' | 'on_hold' | 'later' | 'retracted' | null;
+	state: Exclude<MedicationState, 'active' | 'superseded'> | null;
 	/** Newest course first; corrected and retracted versions sit with their medicine. */
 	entries: T[];
 }
@@ -51,38 +56,13 @@ export function historyGroups<T extends MedRecord>(records: T[], today: string):
 	const since = (r: MedRecord) => str(r.detail.started) ?? '';
 	const groups: MedGroup<T>[] = [...byKey].map(([key, rows]) => {
 		const entries = [...rows].sort((a, b) => since(b).localeCompare(since(a)) || b.recorded_at.localeCompare(a.recorded_at));
-		const current = entries.some((e) => isCurrent(e, today));
-		return { key, title: str(entries[0].detail.name) ?? entries[0].title, current, state: current ? null : notTaken(entries, today), entries };
+		const states = entries.map((e) => medicationState(e, today));
+		const state = states.includes('active')
+			? 'active'
+			: states.find((s) => s !== 'superseded' && s !== 'retracted') ?? (states.includes('retracted') ? 'retracted' : null);
+		return { key, title: str(entries[0].detail.name) ?? entries[0].title, current: state === 'active', state: state === 'active' ? null : state, entries };
 	});
 	return groups.sort((a, b) => Number(b.current) - Number(a.current) || since(b.entries[0]).localeCompare(since(a.entries[0])) || a.title.localeCompare(b.title));
-}
-
-function notTaken(entries: MedRecord[], today: string): MedGroup['state'] {
-	const live = entries.find((e) => e.status === 'current' || e.status === 'provisional');
-	if (!live) return entries.some((e) => e.status === 'retracted') ? 'retracted' : null;
-	if (str(live.detail.med_status) === 'on_hold') return 'on_hold';
-	const started = str(live.detail.started);
-	if (started && started > today) return 'later';
-	return keptOnHold(live.detail) ? 'on_hold' : 'stopped';
-}
-
-/**
- * A supplement the person decided to keep taking (a seasonal vitamin): its stop is a pause, not an end,
- * so its group, its live History version and the Supplements card all read on hold.
- */
-export function keptOnHold(detail: Record<string, unknown>): boolean {
-	return detail.kind === 'supplement' && decisionOf(detail) === 'keep';
-}
-
-/**
- * What one History version's dates do not already say, as a `med_st_` key: superseded, retracted, its
- * med_status (a kept supplement's stop reads on_hold), or null for a version still taken.
- */
-export function versionState(r: MedRecord): string | null {
-	if (r.status === 'superseded' || r.status === 'retracted') return r.status;
-	const status = str(r.detail.med_status) ?? 'active';
-	if (status === 'active') return null;
-	return status === 'stopped' && keptOnHold(r.detail) ? 'on_hold' : status;
 }
 
 /**
@@ -194,20 +174,9 @@ export function decisionReasonOf(detail: Record<string, unknown>): string | null
 	return text?.trim() ? text : null;
 }
 
-/**
- * How a supplement row reads today: taken, starting later, on hold or stopped. A stopped row the
- * person decided to keep taking (a seasonal vitamin) is on hold: it has not ended.
- */
-export function supplementState(r: MedRecord, today: string): 'active' | 'later' | 'on_hold' | 'stopped' {
-	if (isCurrent(r, today)) return 'active';
-	// the same reading as the History card's group label
-	const state = notTaken([r], today);
-	return state === 'on_hold' || state === 'later' ? state : 'stopped';
-}
-
 /** Every supplement's live version, taken or not: the ones taken today first, then by name. */
 export function supplementRows<T extends MedRecord>(records: T[], today: string): T[] {
 	return records
 		.filter((r) => (r.status === 'current' || r.status === 'provisional') && r.detail.kind === 'supplement')
-		.sort((a, b) => Number(isCurrent(b, today)) - Number(isCurrent(a, today)) || a.title.localeCompare(b.title));
+		.sort((a, b) => Number(medicationState(b, today) === 'active') - Number(medicationState(a, today) === 'active') || a.title.localeCompare(b.title));
 }

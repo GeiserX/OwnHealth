@@ -3,7 +3,7 @@
 // reads "Terminado", never "Suspendido", and a supplement kept for next winter reads "En pausa" on its
 // group and its live line. English keeps CPIC's own terms, and on the home page its short form
 // ("SLCO1B1 DF"). Demo household, Alex.
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 test('Medications names the gene result and the ended course in Spanish', async ({ page }) => {
 	await page.goto('/drug-check?lang=es');
@@ -49,4 +49,65 @@ test('the home page names the gene result in words in Spanish and keeps the CPIC
 	await page.goto('/?lang=en');
 	await expect(page.locator('.meds .pgx').first()).toHaveText('SLCO1B1 DF');
 	await expect(page.locator('span.chip', { hasText: 'CYP2C19 *1/*2 IM' })).toBeVisible();
+});
+
+async function addKeptSupplement(page: Page, origin: string, name: string, started: string, stopped?: string) {
+	const response = await page.request.post('/api/profiles/alex/records/medication', {
+		headers: { Origin: origin },
+		data: { name, kind: 'supplement', med_status: 'stopped', decision: 'keep', started, stopped }
+	});
+	expect(response.status(), await response.text()).toBe(201);
+}
+
+const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+
+test('History uses the same dates as Current and Supplements for kept courses', async ({ page, baseURL }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const taking = 'Synthetic supplement with a planned stop';
+	const later = 'Synthetic supplement starting next month';
+	await addKeptSupplement(page, baseURL!, taking, day(-30), day(60));
+	await addKeptSupplement(page, baseURL!, later, day(30), day(60));
+
+	await page.goto('/drug-check?lang=en');
+	const current = page.locator('section[aria-labelledby="med-current"]');
+	const history = page.locator('section[aria-labelledby="med-history"]');
+	const supplements = page.locator('section[aria-labelledby="med-supp"]');
+	await expect(current.getByText(taking, { exact: true })).toBeVisible();
+	await expect(current.getByText(later, { exact: true })).toHaveCount(0);
+	await expect(supplements.locator('.row', { hasText: taking }).locator('.pill')).toHaveText('Taking');
+	await expect(supplements.locator('.row', { hasText: later }).locator('.pill')).toHaveText('Starts later');
+
+	const currentVersion = history.locator('.medrow', { hasText: taking }).locator('li');
+	const laterGroup = history.locator('.medrow', { hasText: later });
+	await expect(currentVersion).toBeVisible();
+	await expect(laterGroup.locator('.pill')).toHaveText('Starts later');
+	expect.soft(await currentVersion.innerText()).not.toMatch(/On hold|Ended/);
+	const laterDetails = await laterGroup.locator('li').innerText();
+	expect.soft(laterDetails).toContain('Starts later');
+	expect(laterDetails).not.toContain('On hold');
+});
+
+test('Timeline Records keeps the missing date when a kept supplement is on hold', async ({ page, baseURL }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const name = 'Synthetic supplement with an unknown end date';
+	await addKeptSupplement(page, baseURL!, name, day(-30));
+
+	await page.goto('/drug-check?lang=en');
+	const history = page.locator('section[aria-labelledby="med-history"]');
+	const version = history.locator('.medrow', { hasText: name }).locator('li');
+	await expect(version).toContainText('On hold');
+	await expect(version).toContainText('end date unknown');
+	await expect(page.locator('section[aria-labelledby="med-supp"] .row', { hasText: name }).locator('.pill')).toHaveText('On hold');
+
+	for (const [lang, heading, status] of [
+		['es', 'Registros', 'En pausa, fin desconocido'],
+		['en', 'Records', 'On hold, end date unknown']
+	]) {
+		await page.goto(`/timeline?lang=${lang}`);
+		const records = page.locator('.card', { has: page.getByRole('heading', { name: heading, level: 3 }) });
+		const row = records.locator('.p2row', { hasText: name });
+		await expect(row.getByText(name, { exact: true })).toBeVisible();
+		await row.scrollIntoViewIfNeeded();
+		expect.soft(await row.innerText()).toContain(status);
+	}
 });

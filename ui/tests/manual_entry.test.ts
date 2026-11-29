@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FIELDS, fieldText, fieldsOf, medStatus, recordBody, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
-import { courseDates, historyGroups, isCurrent, type MedRecord } from '../src/lib/logic/meds.ts';
+import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 const today = '2026-11-10';
 const required = (k: EntryKind) => FIELDS[k].filter(([, , , req]) => req).map(([f]) => f);
@@ -38,13 +38,13 @@ test('a stored medicine opens with its box ticked only when it is stopped, so un
 });
 
 test('a medicine stopped without an end date is not current and reads "end unknown", never "ongoing"', () => {
-	const rec = (detail: Record<string, unknown>, status = 'current'): MedRecord => ({ id: 'x', title: 'X', detail: { name: 'X', ...detail }, status, status_reason: null, supersedes: null, recorded_at: '2026-11-01T10:00:00Z' });
+	const rec = (detail: Record<string, unknown>, status: MedRecord['status'] = 'current'): MedRecord => ({ id: 'x', title: 'X', detail: { name: 'X', ...detail }, status, status_reason: null, supersedes: null, recorded_at: '2026-11-01T10:00:00Z' });
 	const undated = rec({ med_status: 'stopped', started: null, stopped: null });
-	assert.equal(isCurrent(undated, today), false);
+	assert.equal(medicationState(undated, today), 'stopped');
 	assert.deepEqual(courseDates(undated), { start: null, end: 'unknown' });
 	assert.equal(historyGroups([undated], today)[0].state, 'stopped');
 	assert.deepEqual(courseDates(rec({ med_status: 'active' })), { start: null, end: 'ongoing' }, 'no start: unknown, still taken');
-	assert.equal(isCurrent(rec({ med_status: 'active' }), today), true);
+	assert.equal(medicationState(rec({ med_status: 'active' }), today), 'active');
 	assert.deepEqual(courseDates(rec({ med_status: 'stopped', started: '2022-06-20', stopped: '2025-12-01' })), { start: '2022-06-20', end: '2025-12-01' });
 	assert.deepEqual(courseDates(rec({ med_status: 'active', started: '2025-01-01' }, 'superseded')), { start: '2025-01-01', end: null });
 });
