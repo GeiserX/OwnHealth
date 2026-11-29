@@ -217,7 +217,7 @@
 	// a condition with its detail, unless the detail only repeats the kind's name (an imported "Breast cancer")
 	const condLabel = (c: { kind: string; text?: string | null }) => conditionLabel(condName(c.kind), c.kind, c.text, condNames(c.kind));
 	// a pattern's relatives and kinds, each kind with the details its relatives gave: "padre · variante gen. (BRCA2)"
-	const patternLine = (p: { members: string[]; rel: string[]; kinds: string[] }) => patternWho(p, ped.data?.nodes ?? [], relLabel, kindLabel);
+	const patternLine = (p: Parameters<typeof patternWho>[0]) => patternWho(p, ped.data?.nodes ?? [], relLabel, kindLabel);
 
 	// ---- drawing helpers ----
 	function keyOpen(e: KeyboardEvent, b: Box) {

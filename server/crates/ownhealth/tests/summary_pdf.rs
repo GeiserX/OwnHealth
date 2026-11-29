@@ -847,6 +847,41 @@ async fn a_family_pattern_names_the_detail_of_the_condition_it_rests_on() -> R {
     Ok(())
 }
 
+/// A relative's detail prints only for a condition that fires the pattern: a stroke at 80 is not a
+/// young-onset stroke, so its detail stays out even when another relative's stroke puts the kind in
+/// the pattern.
+#[tokio::test]
+async fn a_family_pattern_leaves_out_the_detail_of_a_condition_that_does_not_fire_it() -> R {
+    let s = seeded().await?;
+    let with = |kind: &str, onset: i32, text: &str| FamilyCondition {
+        text: Some(text.into()),
+        ..condition(kind, onset)
+    };
+    relative(&s, "alex", "alex", "MTH", vec![with("stroke", 50, "ischaemic")], None).await?;
+    relative(
+        &s,
+        "alex",
+        "alex",
+        "FTH",
+        vec![condition("mi", 50), with("stroke", 80, "lacunar")],
+        None,
+    )
+    .await?;
+    let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", "en")).await?;
+    let row = m["slots"]["family"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["rule"] == "fam.ascvd")
+        .cloned()
+        .unwrap_or_default();
+    let relatives = row["relatives"].as_str().unwrap_or_default();
+    assert!(relatives.contains("mother (ischaemic)"), "{m}");
+    assert!(relatives.contains("father"), "{m}");
+    assert!(!relatives.contains("lacunar"), "{m}");
+    Ok(())
+}
+
 /// A family pattern on the sheet counts only the relatives the viewer may read, as on the Family
 /// screen: Lucía's father is linked to Alex's profile, which Sam may not read beyond its summary. A
 /// build with no viewer prints no family slot.

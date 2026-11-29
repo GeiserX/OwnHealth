@@ -154,19 +154,23 @@ export function asksSex(rels: { code: string; sex: Sex | null }[], code: string,
 /**
  * A pattern's line: its relatives, then the kinds it matched, each with the details its relatives gave
  * for that kind: "mother · maternal aunt · gene variant (BRCA2)". A detail on another kind stays out,
- * and so does one that only repeats the kind's name (an imported "Breast cancer").
+ * so does one on a condition of that kind that does not fire the pattern (with `hits`: a father's
+ * stroke at 80 beside the mother's stroke at 50), and one that only repeats the kind's name (an
+ * imported "Breast cancer").
  */
 export function patternWho(
-	p: { members: string[]; rel: string[]; kinds: string[] },
+	p: { members: string[]; rel: string[]; kinds: string[]; hits?: { member: string; kind: string }[] },
 	nodes: { id: string; conditions: { kind: string; text?: string | null }[] }[],
 	relLabel: (code: string) => string,
 	kindLabel: (kind: string) => string
 ): string {
 	const of = nodes.filter((n) => p.members.includes(n.id));
+	// which relatives a kind fires the pattern for; without hits, every relative named
+	const fires = (id: string, k: string) => !p.hits || p.hits.some((h) => h.member === id && h.kind === k);
 	const kinds = p.kinds.map((k) => {
 		const details = [
 			...new Set(
-				of.flatMap((n) =>
+				of.filter((n) => fires(n.id, k)).flatMap((n) =>
 					n.conditions
 						.filter((c) => c.kind === k)
 						.flatMap((c) => {
