@@ -799,12 +799,13 @@ fn es_identity_slip(patient_lines: &[&'static str]) -> Vec<u8> {
 
 /// Spanish lab layouts print the patient's identity in shapes other than `Paciente: ... F. nacimiento:`.
 /// Each one must find the person whose profile carries the full name (two surnames), and the rows of a
-/// matched page must auto-accept; a page of someone else, a different birth date or a doctor's name must
-/// not. Alex's profile is renamed to a two-surname name for this test.
+/// matched page must auto-accept; a page of someone else, a different birth date, a doctor's name or a
+/// guardian's block printed before the patient's must not. Alex's profile is renamed to a two-surname name
+/// for this test.
 #[tokio::test]
 async fn spanish_identity_layouts_find_the_full_name_profile() -> R {
     fake_normalizer();
-    let cases: [(&str, &[&'static str], &str); 10] = [
+    let cases: [(&str, &[&'static str], &str); 13] = [
         // public health lab: surnames and given name on one line
         (
             "apellidos-one-line",
@@ -883,6 +884,41 @@ async fn spanish_identity_layouts_find_the_full_name_profile() -> R {
                 "Fecha de nacimiento: 14/05/1979",
             ],
             "hinted",
+        ),
+        // a child's page that prints Alex's block as the guardian's, before the child's own
+        (
+            "guardian-block-first",
+            &[
+                "Apellidos del tutor/a: RIVERA ORTEGA",
+                "Nombre del tutor/a: ALEX",
+                "Fecha de nacimiento del tutor/a: 14/05/1979",
+                "Paciente: LUCÍA SANZ RIVERA",
+                "Fecha de nacimiento: 01/02/2015",
+            ],
+            "mismatch",
+        ),
+        // the same with no colon after the guardian's labels
+        (
+            "guardian-block-no-colon",
+            &[
+                "Apellidos del tutor RIVERA ORTEGA",
+                "Nombre del tutor ALEX",
+                "Fecha de nacimiento del tutor 14/05/1979",
+                "Paciente: LUCÍA SANZ RIVERA",
+                "Fecha de nacimiento: 01/02/2015",
+            ],
+            "mismatch",
+        ),
+        // another Alex, born the same day, whose guardian carries the profile's surnames
+        (
+            "guardian-surnames-another-alex",
+            &[
+                "Apellidos del tutor RIVERA ORTEGA",
+                "Nombre: ALEX",
+                "Apellidos: SANZ GIL",
+                "Fecha de nacimiento: 14/05/1979",
+            ],
+            "mismatch",
         ),
     ];
     for (case, lines, want) in cases {
