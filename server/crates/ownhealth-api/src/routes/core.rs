@@ -77,7 +77,8 @@ fn relationship_rank(r: Option<&str>) -> u8 {
         Some("partner") => 1,
         Some("child") => 2,
         Some("parent") => 3,
-        _ => 4,
+        Some("sibling") => 4,
+        _ => 5,
     }
 }
 
@@ -89,7 +90,8 @@ pub async fn household_majority(conn: &mut sqlx::PgConnection, perms: &[Permissi
     }
 }
 
-/// The caller first, then the household as the mockup lists it: partner, children, parents, others.
+/// The caller first, then the household as the mockup lists it: partner, children, parents, sisters and
+/// brothers, others.
 pub fn summaries(perms: &[Permission], principal: &Principal, age_of_majority: i32) -> Vec<Value> {
     let today = ownhealth_core::access::today();
     let mut rows: Vec<(bool, u8, String, Value)> = perms
