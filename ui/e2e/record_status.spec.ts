@@ -178,6 +178,63 @@ test.describe('record status on a narrow screen', () => {
 			expect(saved?.id).not.toBe(((await res.json()) as Rec).id);
 		});
 
+		for (const [kind, field, before, after] of [
+			['condition', 'text', 'asthma', 'type 2 diabetes'],
+			['allergy', 'substance', 'penicillin', 'latex']
+		] as const) {
+			test(`${lang}: Correct clears a doctor attestation when changing ${before} to ${after}`, async ({ page }) => {
+				const original = `Synthetic ${lang} ${before}`;
+				const replacement = `Synthetic ${lang} ${after}`;
+				const url = `/api/profiles/lucia/records/${kind}`;
+				const res = await page.request.post(url, {
+					data: { [field]: original, verification_status: 'confirmed', doctor_confirmed: true }
+				});
+				expect(res.ok()).toBe(true);
+				await page.goto(`/timeline?lang=${lang}`);
+				const card = page.locator('.card', { has: page.getByRole('heading', { name: words.records }) });
+				await card.getByRole('button', { name: words[kind], exact: true }).click();
+				const correct = (title: string) =>
+					card.locator('.p2row').filter({ hasText: title }).getByRole('button', { name: words.correct });
+				const dialog = page.getByRole('dialog');
+				const name = dialog.getByLabel(
+					kind === 'condition' ? words.condition : lang === 'es' ? 'Sustancia' : 'Substance',
+					{ exact: true }
+				);
+				const doctor = dialog.getByRole('group', { name: words.certainty }).getByRole('button', {
+					name: kind === 'condition' && lang === 'es' ? 'Confirmado por un médico' : words.doctor,
+					exact: true
+				});
+				const save = async () => {
+					await dialog.getByLabel(words.reason).fill('Synthetic correction');
+					const response = page.waitForResponse((r) => r.url().includes(`${url}/`) && r.url().endsWith('/correct'));
+					await dialog.getByRole('button', { name: words.save }).click();
+					const saved = await response;
+					expect(saved.ok()).toBe(true);
+					await expect(dialog).toBeHidden();
+					return saved.request().postDataJSON();
+				};
+
+				await correct(original).click();
+				await expect(doctor).toHaveAttribute('aria-pressed', 'true');
+				expect((await save()).doctor_confirmed).toBe(true);
+
+				await correct(original).click();
+				await name.fill(replacement);
+				await expect.soft(doctor).toHaveAttribute('aria-pressed', 'false', { timeout: 3000 });
+				expect((await save()).doctor_confirmed).toBe(false);
+				const saved = (await records(page, kind)).find((r) => r.detail[field] === replacement);
+				expect(saved?.detail.verification_status).toBe('confirmed');
+				expect(saved?.detail.doctor_confirmed).toBeUndefined();
+
+				await correct(replacement).click();
+				await name.fill(original);
+				await doctor.click();
+				expect((await save()).doctor_confirmed).toBe(true);
+				const attested = (await records(page, kind)).find((r) => r.detail[field] === original);
+				expect(attested?.detail.doctor_confirmed).toBe(true);
+			});
+		}
+
 		test(`${lang}: Correct keeps a legacy doctor-confirmed code without attesting`, async ({ page }) => {
 			const title = `${lang} Synthetic legacy allergy`;
 			// Current creates validate the verification code. Seed a manual record accepted in 1.0.1.

@@ -612,6 +612,62 @@ async fn doctor_confirmation_requires_an_explicit_attestation() -> R {
 }
 
 #[tokio::test]
+async fn a_correction_only_inherits_a_doctor_attestation_for_the_same_identity() -> R {
+    let a = app().await?;
+    for (kind, field, original, replacement) in [
+        ("condition", "text", "Synthetic asthma", "Synthetic type 2 diabetes"),
+        ("allergy", "substance", "Synthetic penicillin", "Synthetic latex"),
+    ] {
+        let url = format!("/profiles/lucia/records/{kind}");
+        let body = json!({
+            (field): original, "code": "test-one", "code_system": "urn:example:old",
+            "verification_status": "confirmed"
+        });
+        let (status, mut row) = post(&a, "alex", &url, merge(&body, json!({"doctor_confirmed": true}))).await?;
+        assert_eq!(status, StatusCode::CREATED, "{row}");
+        assert_eq!(row["detail"]["doctor_confirmed"], true);
+
+        for (change, confirmed, scenario) in [
+            (json!({"reason": "Updated details"}), true, "unchanged identity"),
+            (json!({"code": "test-two"}), false, "changed code"),
+            (
+                json!({"code_system": "urn:example:new", "doctor_confirmed": true}),
+                true,
+                "explicit attestation for a replacement",
+            ),
+            (
+                json!({(field): replacement, "code_system": "urn:example:new"}),
+                false,
+                "changed text",
+            ),
+            (
+                json!({(field): replacement, "code": null, "doctor_confirmed": true}),
+                true,
+                "explicit attestation after removing the code",
+            ),
+            (
+                json!({(field): replacement, "code": null, "code_system": "urn:example:newer"}),
+                false,
+                "changed code system",
+            ),
+        ] {
+            let id = row["id"].as_str().expect("created record id");
+            let url = format!("{url}/{id}/correct");
+            let (status, saved) = post(&a, "alex", &url, merge(&body, change)).await?;
+            assert_eq!(status, StatusCode::CREATED, "{kind}, {scenario}: {saved}");
+            let stored: bool = sqlx::query_scalar("select doctor_confirmed from src where id = $1")
+                .bind(saved["src"].as_str().expect("correction source id"))
+                .fetch_one(&a.rt.pool)
+                .await?;
+            assert_eq!(stored, confirmed, "{kind}, {scenario}");
+            assert_eq!(saved["detail"]["doctor_confirmed"].as_bool(), confirmed.then_some(true));
+            row = saved;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn manual_status_codes_are_checked_and_legacy_codes_can_be_kept() -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
