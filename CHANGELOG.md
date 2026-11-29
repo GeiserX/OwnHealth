@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Correct a profile's name and birth date.** An owner or guardian can now fix a profile's name, birth date, sex at birth and country in Settings, after a fresh sign-in check. The short name stays the same, and the access log records which fields changed, never the name or the date. A minor's birth date cannot be removed or moved to an adult age, so the findings withheld from minors stay withheld. Correcting your own name also renames your login, and the household when it carries your name. Lab reports are matched to a person by name and birth date, so the setup and Add relative forms now say to write both as the reports and the ID print them. Documents already imported are not checked again. Add relative now offers a sister or brother, and starts each new relative at the default relationship.
+
 ## 1.0.1 (2026-11-29)
 
 Onboarding fixes: the first screens of a new household, records typed by hand, the family history form, medicines and gene results in the reader's language, the Import & review cards, and Apple Health exports from iPhones in other languages. Upgrade in place. From 1.0.0, take a backup, then set `admin` and `app` to `drumsergio/ownhealth:1.0.1` and `ocr` to `drumsergio/ownhealth:1.0.1-ocr` ([UPGRADING.md](UPGRADING.md#every-upgrade)). From 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) first, with these tags: 1.0 needs the secrets key and the keyring folder before it starts. No new migrations. The rule pack's words changed, so its hash moves, but no profile's `state_hash` moves. Passwords, passkeys, access tokens and OAuth connections keep working.

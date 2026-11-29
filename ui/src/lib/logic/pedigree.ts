@@ -313,6 +313,7 @@ export function fromHousehold(
 		if (rel === 'partner') return 'SPS';
 		if (rel === 'child') return sex === 'female' ? 'DAU' : sex === 'male' ? 'SON' : 'CHILD';
 		if (rel === 'parent') return sex === 'female' ? 'MTH' : sex === 'male' ? 'FTH' : 'PRN';
+		if (rel === 'sibling') return sex === 'female' ? 'SIS' : sex === 'male' ? 'BRO' : 'SIB';
 		return null;
 	};
 	return profiles

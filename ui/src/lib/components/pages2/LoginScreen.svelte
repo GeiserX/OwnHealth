@@ -100,7 +100,8 @@
 		<form class="card p2form" onsubmit={setup} aria-labelledby="su-h">
 			<h1 id="su-h">{t('i2_setup_t')}</h1>
 			<div class="muted">{t('i2_setup_d')}</div>
-			<label>{t('i2_your_name')}<input class="p2in" bind:value={f.display_name} required maxlength="80" autocomplete="name" /></label>
+			<label>{t('i2_your_name')}<input class="p2in" bind:value={f.display_name} required maxlength="80" autocomplete="name" aria-describedby="su-name-d" /></label>
+			<div class="note" id="su-name-d">{t('pid_hint_self')}</div>
 			<label>{t('i2_hh_name')}<input class="p2in" bind:value={f.household_name} maxlength="80" placeholder={t('i2_hh_ph')} /></label>
 			<div class="p2row">
 				<label style="flex:1">{t('i2_birth')}<input class="p2in" type="date" min="1900-01-01" max={today} bind:value={f.birth_date} /></label>

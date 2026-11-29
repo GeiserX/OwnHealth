@@ -1,6 +1,7 @@
 <script lang="ts">
-	// Settings: your passkeys and recovery codes, and for each profile you manage its locks, the two
-	// sensitive-genome switches, and who has access (grants). Changes that widen access need step-up.
+	// Settings: your passkeys and recovery codes, and for each profile you manage its personal details
+	// (name, birth date, sex at birth, country), its locks, the two sensitive-genome switches, and who has
+	// access (grants). Changes that widen access, and corrections of the personal details, need step-up.
 	import { tick } from 'svelte';
 	import '#lib/components/pages2/pages2.css';
 	import {
@@ -17,8 +18,10 @@
 		newRecoveryCodes,
 		putGrant,
 		putLocks,
+		putIdentity,
 		putSensitive,
-		removePasskey
+		removePasskey,
+		ApiError
 	} from '#lib/api';
 	import type { AuthState, Household, PasskeyOut, Role, Scope } from '#lib/api/types';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
@@ -36,7 +39,7 @@
 	import { createPasskey } from '#lib/components/pages2/webauthn';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { t } from '#lib/i18n/index.svelte';
-	import { deletedNoteKeys, lastSignIn } from '#lib/logic/people';
+	import { around, deletedNoteKeys, identityNameProblem, lastSignIn, nameTaken, todayIso } from '#lib/logic/people';
 	import { app, setProfile } from '#lib/state/app.svelte';
 
 	const LOCKABLE: Scope[] = ['read:labs', 'read:vitals', 'read:wearables', 'read:records', 'read:genome', 'read:genome_raw', 'read:sensitive', 'read:documents_text'];
@@ -150,6 +153,79 @@
 			}
 		});
 	}
+	// Correct a profile's name, birth date, sex at birth or country: the values a lab report is matched
+	// against. One form open at a time; the slug stays. Its errors show inside the form, next to Save.
+	type HhProfile = Household['profiles'][number];
+	let editing = $state<string | null>(null);
+	let idf = $state({ display_name: '', birth_date: '', sex_at_birth: '', country: '' });
+	let idError = $state<{ slug: string; text: string; raw: string } | null>(null);
+	// The profile whose details were just saved: the note under its details says what that does not redo,
+	// and takes the focus, since the form that had it is gone. A save that changed nothing shows no note.
+	let savedFor = $state<string | null>(null);
+	let savedEl: HTMLElement | undefined = $state();
+	// The save went through but /me did not reload: the switcher and the headers still show the old values.
+	let meStale = $state(false);
+	// Two profiles with the same name and birth date stop a lab report from finding its person.
+	const idSameName = $derived(
+		editing !== null && nameTaken(idf.display_name, (hh.data?.profiles ?? []).filter((x) => x.slug !== editing))
+	);
+	function editIdentity(p: HhProfile) {
+		idf = { display_name: p.display_name, birth_date: p.birth_date ?? '', sex_at_birth: p.sex_at_birth ?? '', country: p.country ?? '' };
+		savedFor = null;
+		idError = null;
+		editing = p.slug;
+	}
+	async function refreshMe() {
+		meStale = false;
+		try {
+			// the switcher, the page headers and the ages read /me
+			app.me = await getMe();
+		} catch {
+			meStale = true;
+		}
+	}
+	async function saveIdentity(e: SubmitEvent, slug: string) {
+		e.preventDefault();
+		error = null;
+		const problem = identityNameProblem(idf.display_name);
+		if (problem) {
+			idError = { slug, text: t(problem), raw: '' };
+			return;
+		}
+		idError = null;
+		busy = true;
+		try {
+			const r = await withStepUp(() =>
+				putIdentity(slug, {
+					display_name: idf.display_name.trim(),
+					birth_date: idf.birth_date || null,
+					sex_at_birth: (idf.sex_at_birth || null) as 'female' | 'male' | 'unknown' | null,
+					country: idf.country.trim().toUpperCase() || null
+				})
+			);
+			editing = null;
+			// the Edit button that takes the focus back is disabled while busy
+			busy = false;
+			if (!r.changed.length) {
+				await tick();
+				document.getElementById(`pid-edit-${slug}`)?.focus();
+				return;
+			}
+			savedFor = slug;
+			loadAll();
+			await tick();
+			savedEl?.focus();
+			await refreshMe();
+		} catch (err) {
+			// a minor's birth date cannot lift the minor rule: the server's own words are English only
+			const text = err instanceof ApiError && err.code === 'minor' ? t('pid_minor') : errText(err);
+			idError = { slug, text, raw: errRaw(err) };
+		} finally {
+			busy = false;
+		}
+	}
+	const sexWord = (s: string | null | undefined) => (s === 'female' ? t('i2_sex_f') : s === 'male' ? t('i2_sex_m') : s === 'unknown' ? t('i2_sex_u') : '—');
+	const today = todayIso();
 	function toggleLock(slug: string, locks: Scope[], s: Scope, on: boolean) {
 		const next = on ? [...locks, s] : locks.filter((x) => x !== s);
 		act(slug, () => putLocks(slug, next));
@@ -310,7 +386,46 @@
 			<section class="card">
 				<h3>{p.display_name}<span class="r">{t('r_' + p.role)}{p.is_minor ? ' · ' + t('i2_minor') : ''}</span></h3>
 				{@render fail(p.slug)}
-				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:2px">{t('i2_sensitive')}</div>
+				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:2px">{t('pid_title')}</div>
+				{#if editing === p.slug}
+					<form class="p2form" style="margin:4px 0 6px" onsubmit={(e) => saveIdentity(e, p.slug)} aria-label="{t('pid_title')} · {p.display_name}" use:focusOnOpen={{ oncancel: () => (editing = null) }}>
+						<label>{t('fm_name')}<input class="p2in" bind:value={idf.display_name} required maxlength="80" aria-describedby={idSameName ? `pid-d-${p.slug} pid-same-${p.slug}` : `pid-d-${p.slug}`} /></label>
+						<div class="note" id="pid-d-{p.slug}">{t(p.is_self ? 'pid_hint_self' : 'pid_hint_rel')}</div>
+						{#if idSameName}<div class="note" id="pid-same-{p.slug}" style="color:var(--watch)">{t('pid_same_name')}</div>{/if}
+						<div class="p2row">
+							<label>{t('i2_birth')}<input class="p2in" type="date" min="1900-01-01" max={today} bind:value={idf.birth_date} /></label>
+							<label>{t('i2_sex')}
+								<select class="p2in" bind:value={idf.sex_at_birth}>
+									<option value="">—</option><option value="female">{t('i2_sex_f')}</option><option value="male">{t('i2_sex_m')}</option><option value="unknown">{t('i2_sex_u')}</option>
+								</select>
+							</label>
+							<label>{t('i2_country')}<input class="p2in" bind:value={idf.country} maxlength="2" pattern={'[A-Za-z]{2}'} title={t('i2_country_t')} style="width:56px" /></label>
+						</div>
+						<div class="note">{tf('pid_slug', { slug: p.slug })} {t('pid_not_rechecked')}</div>
+						{#if idError?.slug === p.slug}<div class="p2err" role="alert" title={idError.raw}>{idError.text}</div>{/if}
+						<div class="p2row">
+							<button class="btn sm" type="button" onclick={() => (editing = null)}>{t('i2_cancel')}</button>
+							<button class="btn sm pri" type="submit" disabled={busy}>{t('pid_save')}</button>
+						</div>
+					</form>
+				{:else}
+					<div class="set">
+						<div style="flex:1;min-width:0">
+							<div>{p.display_name}</div>
+							<div class="dim" style="font-size:11px"><span class="num">{day(p.birth_date)}</span> · {sexWord(p.sex_at_birth)} · {p.country ?? '—'}</div>
+						</div>
+						<button class="btn sm" id="pid-edit-{p.slug}" disabled={busy} onclick={() => editIdentity(p)} aria-label="{t('pid_edit')} · {p.display_name}">{t('pid_edit')}</button>
+					</div>
+					{#if savedFor === p.slug}
+						{@const parts = around(t('pid_not_rechecked'), t('nav_imp'))}
+						<div class="note" role="status" tabindex="-1" bind:this={savedEl}>
+							{t('pid_saved')}
+							{#if parts}{parts[0]}<a href="/import-review" onclick={() => setProfile(p.slug)}>{parts[1]}</a>{parts[2]}{:else}{t('pid_not_rechecked')} <a href="/import-review" onclick={() => setProfile(p.slug)}>{t('nav_imp')}</a>{/if}
+						</div>
+						{#if meStale}<div class="note" style="color:var(--watch)">{t('pid_me_stale')} <button class="btn sm" type="button" onclick={refreshMe}>{t('retry')}</button></div>{/if}
+					{/if}
+				{/if}
+				<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin:10px 0 2px">{t('i2_sensitive')}</div>
 				<div class="set">
 					<Switch on={p.genome_sensitive_ui} label="{t('i2_sens_ui')} · {p.display_name}" disabled={busy || (p.is_minor && !p.genome_sensitive_ui)} onchange={(on) => act(p.slug, () => putSensitive(p.slug, { ui: on }))} />
 					<div style="flex:1;min-width:0"><div>{t('i2_sens_ui')}</div><div class="dim" style="font-size:11px">{t('i2_sens_ui_d')}</div></div>
