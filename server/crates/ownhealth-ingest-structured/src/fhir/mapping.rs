@@ -1166,12 +1166,14 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
     for c in list(Some(r), "condition") {
         let (code_system, code) = first_coding(c.get("code"), Some(SNOMED));
         let mut text = concept_text(c.get("code")).filter(|t| !t.is_empty());
-        // our export names a coded kind by its catalog name, whatever code system it carries
+        // our export names a coded kind by its catalog name, whatever code system it carries; kind
+        // other goes out with no code, so a codeless text that matches a catalog name stays other
         let known = match (code_system.as_deref(), code.as_deref()) {
             (Some("snomed"), Some(code)) => cat.kind_for_code(code),
             _ => None,
         }
         .or_else(|| {
+            code.as_ref()?;
             cat.conditions
                 .iter()
                 .find(|k| k.kind != "other" && text.as_deref() == Some(k.fhir_text()))
@@ -1419,6 +1421,9 @@ mod tests {
         let icd = json!({"code": {"coding": [{"system": "http://hl7.org/fhir/sid/icd-10", "code": "C34.9"}],
                                   "text": "cancer (other site)"}, "note": [{"text": "lung"}]});
         assert_eq!(cond(icd), ("cancer_other".into(), Some("lung".into())));
+        // an exported other carries no code, so a text that is a catalog name stays other with that text
+        let other = json!({"code": {"text": "asthma"}});
+        assert_eq!(cond(other), ("other".into(), Some("asthma".into())));
     }
 
     #[test]
