@@ -89,7 +89,7 @@ jobs:
           echo "${VALIDATOR_SHA256}  /tmp/validator_cli.jar" | sha256sum -c -
       - name: Validate against FHIR R4
         working-directory: .
-        run: '"$JAVA_HOME_21_X64/bin/java" -Xmx3g -jar /tmp/validator_cli.jar "$OWNHEALTH_FHIR_OUT" -version 4.0.1'
+        run: '"$JAVA_HOME_21_X64/bin/java" -Xmx3g -jar /tmp/validator_cli.jar "$OWNHEALTH_FHIR_OUT" -version 4.0.1 -ig data/family/fhir-condition-kind.json'
       - name: Export Alex's, Carmen's and the panel IPS Bundles
         env:
           OWNHEALTH_FHIR_OUT: ${{ github.workspace }}/ips-out

@@ -1,0 +1,23 @@
+{
+  "resourceType": "StructureDefinition",
+  "id": "family-condition-kind",
+  "url": "https://raw.githubusercontent.com/GeiserX/OwnHealth/main/data/family/fhir-condition-kind.json",
+  "name": "OwnHealthFamilyConditionKind",
+  "status": "active",
+  "description": "The OwnHealth catalog kind for this relative's condition. It records how to restore the OwnHealth entry. The condition code retains its own coding and text.",
+  "fhirVersion": "4.0.1",
+  "kind": "complex-type",
+  "abstract": false,
+  "context": [{"type": "element", "expression": "FamilyMemberHistory.condition"}],
+  "type": "Extension",
+  "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Extension",
+  "derivation": "constraint",
+  "differential": {
+    "element": [
+      {"id": "Extension", "path": "Extension", "min": 0, "max": "1"},
+      {"id": "Extension.extension", "path": "Extension.extension", "max": "0"},
+      {"id": "Extension.url", "path": "Extension.url", "fixedUri": "https://raw.githubusercontent.com/GeiserX/OwnHealth/main/data/family/fhir-condition-kind.json"},
+      {"id": "Extension.value[x]", "path": "Extension.value[x]", "min": 1, "type": [{"code": "string"}]}
+    ]
+  }
+}
