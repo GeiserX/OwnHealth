@@ -79,15 +79,15 @@ export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fiel
 }
 
 /**
- * The first kind of `kinds` whose kept draft holds something typed (a field that differs from a fresh
- * form), so a save does not drop it; undefined when none does.
+ * The first kind of `kinds` whose kept draft differs from a fresh form in anything the person set (a
+ * field, a note, the smoking answer, the medicine type or the "no longer taken" box), so a save does not
+ * drop it; undefined when none does.
  */
 export function pendingKind(drafts: Partial<Record<EntryKind, Fields>>, kinds: EntryKind[], fresh: (k: EntryKind) => Fields): EntryKind | undefined {
 	return kinds.find((k) => {
 		const d = drafts[k];
 		const blank = fresh(k);
-		// the smoking answer is a code, not a field
-		return !!d && [...FIELDS[k].map(([key]) => key), 'code'].some((key) => val(d, key) != null && val(d, key) !== val(blank, key));
+		return !!d && Object.keys({ ...blank, ...d }).some((key) => val(d, key) !== val(blank, key));
 	});
 }
 

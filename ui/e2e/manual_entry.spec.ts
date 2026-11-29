@@ -159,6 +159,31 @@ test('switching kind on the timeline keeps what was typed, and a procedure saves
 	await expect(card).toContainText('Migraña sintética');
 });
 
+test('a saved value never comes back as a draft: the form stays on the kind still to save', async ({ page }) => {
+	await page.goto('/biomarkers?lang=es');
+	await page.getByRole('button', { name: 'Añadir un valor' }).click();
+	const form = page.getByRole('form', { name: 'Añadir a mano' });
+	const kinds = form.getByRole('group', { name: 'Qué añadir' });
+	// a smoking answer is chosen but not saved; then a value on a past day is typed and saved
+	await kinds.getByRole('button', { name: 'Tabaquismo' }).click();
+	await form.getByRole('button', { name: 'Nunca ha fumado' }).click();
+	await kinds.getByRole('button', { name: 'Valor' }).click();
+	await form.getByLabel('Nombre tal como aparece').fill('Glucosa sintética');
+	await form.getByLabel('Valor', { exact: true }).fill('91');
+	await form.getByLabel('Fecha').fill('2025-02-03');
+	await form.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(kinds.getByRole('button', { name: 'Tabaquismo' })).toHaveAttribute('aria-pressed', 'true');
+	await expect(form.getByRole('button', { name: 'Nunca ha fumado' })).toHaveAttribute('aria-pressed', 'true');
+	// saving it leaves nothing pending: the value saved before does not come back with its day
+	const save = form.getByRole('button', { name: 'Guardar', exact: true });
+	const done = page.waitForResponse((r) => r.url().includes('/manual-observations') && r.request().method() === 'POST');
+	await save.click();
+	await done;
+	await expect(save).toBeEnabled();
+	await expect(kinds.getByRole('button', { name: 'Tabaquismo' })).toHaveAttribute('aria-pressed', 'true');
+	await expect(kinds.getByRole('button', { name: 'Valor' })).toHaveAttribute('aria-pressed', 'false');
+});
+
 test('on a phone the record dialog fits the screen', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await page.goto('/timeline?lang=es');

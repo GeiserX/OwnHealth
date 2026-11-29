@@ -149,7 +149,11 @@
 			delete drafts[k];
 			if (!correcting && kind === k) f = { ...fresh(k), ...(k === 'observation' || k === 'smoking' ? { date: f.date } : {}) };
 			const next = correcting ? undefined : pendingKind(drafts, kinds, fresh);
-			if (next && kind === k) pick(next);
+			if (next && kind === k) {
+				pick(next);
+				// the kind just saved holds nothing to keep: it opens fresh, and never counts as a draft
+				delete drafts[k];
+			}
 			onsaved(k, id, !!next);
 		} catch (err) {
 			error = errText(err);

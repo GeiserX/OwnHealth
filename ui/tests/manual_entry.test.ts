@@ -88,8 +88,13 @@ test('after a save, the form names the next kind that still holds something type
 	const kinds: EntryKind[] = ['medication', 'condition', 'allergy', 'procedure'];
 	const fresh = (k: EntryKind): Fields => (k === 'medication' ? { kind: 'medication' } : {});
 	assert.equal(pendingKind({}, kinds, fresh), undefined);
-	// a kind opened and left as it started, or only switched to a supplement, holds nothing typed
-	assert.equal(pendingKind({ medication: { kind: 'supplement', name: ' ' }, allergy: {} }, kinds, fresh), undefined);
+	// a kind opened and left as it started holds nothing to keep
+	assert.equal(pendingKind({ medication: { kind: 'medication', name: ' ' }, allergy: {} }, kinds, fresh), undefined);
+	// what the person set outside the fields counts too: the medicine type, the box, a note
+	assert.equal(pendingKind({ medication: { kind: 'supplement' } }, kinds, fresh), 'medication');
+	assert.equal(pendingKind({ medication: { kind: 'medication', no_longer: '1' } }, kinds, fresh), 'medication');
+	const ofresh = (): Fields => ({ date: today, note: '' });
+	assert.equal(pendingKind({ observation: { date: today, note: 'fasting' } }, ['observation'], ofresh), 'observation');
 	assert.equal(pendingKind({ allergy: { substance: 'Penicillin' }, medication: { kind: 'medication', name: 'Vitamin D' } }, kinds, fresh), 'medication', 'in the order of the kinds');
 	// the smoking answer is a code, kept like a field
 	const sfresh = (): Fields => ({ date: today, code: '' });
