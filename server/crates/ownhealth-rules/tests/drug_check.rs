@@ -543,10 +543,18 @@ async fn dpwg_text_from_the_genome_file_sits_beside_cpic() -> R {
         assert_eq!(d["origin"], "genome_facts");
         assert_eq!(d["level"], "4");
         assert_eq!(d["based_on"], json!(["src_g07"]));
+        // the phenotype in the reader's language, the gene as is (phenotypes.yaml)
+        let phen = if lang == "en" {
+            "Intermediate Metabolizer"
+        } else {
+            "Metabolizador intermedio"
+        };
         assert!(
             d["applies_to"]
                 .as_str()
-                .is_some_and(|a| a.starts_with("CYP2C19 Intermediate Metabolizer ("))
+                .is_some_and(|a| a.starts_with(&format!("CYP2C19 {phen} ("))),
+            "{lang}: {}",
+            d["applies_to"]
         );
         assert_eq!(d["url"], "https://www.pharmgkb.org/guidelineAnnotation/PA166104956");
         let lims = out["limitations"].to_string();

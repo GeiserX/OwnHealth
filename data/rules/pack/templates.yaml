@@ -82,7 +82,7 @@ templates:
   GENE_DRUG:
     en: "Current {drug} with {gene} {phenotype}: CPIC lists this pair as actionable. To discuss with your prescriber."
     es: "{drug} actual con {gene} {phenotype}: CPIC considera accionable esta combinación. Para comentar con quien lo prescribe."
-    de: "Aktuell {drug} bei {gene} {phenotype}: CPIC führt diese Kombination als handlungsrelevant. Zur Besprechung mit der verordnenden Person."
+    de: "Aktuell {drug}, {gene}: {phenotype}. CPIC führt diese Kombination als handlungsrelevant. Zur Besprechung mit der verordnenden Person."
     fr: "{drug} actuel avec {gene} {phenotype} : le CPIC considère cette paire comme exploitable. À discuter avec la personne qui le prescrit."
     ca: "{drug} actual amb {gene} {phenotype}: CPIC considera accionable aquesta combinació. Per comentar amb qui t'ho prescriu."
     it: "{drug} attuale con {gene} {phenotype}: il CPIC considera questa coppia come rilevante per la terapia. Da discutere con chi lo prescrive."

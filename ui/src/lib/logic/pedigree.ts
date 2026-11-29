@@ -7,7 +7,7 @@
 // square male, circle female, diamond unknown, a slash for deceased, a fill when a condition is
 // recorded, an arrow at the proband).
 import type { Pedigree, PedigreeNode, Sex } from '#lib/api/family';
-import type { Lang } from '#lib/i18n/langs';
+import { LANGS, type Lang } from '../i18n/langs.ts';
 
 export const SLOT_PX = 10;
 export const GAP = 120;
@@ -66,14 +66,124 @@ function clip(s: string): string {
 	return s.length > MAX_CHARS ? s.slice(0, MAX_CHARS - 1).trimEnd() + '…' : s;
 }
 
+/** The kinds that say nothing without their detail: which cancer, which gene, which condition. */
+const DETAIL_REQUIRED = new Set(['other', 'cancer_other', 'hereditary_variant']);
+
+/** Whether a condition of this kind needs its detail text before it can be saved. */
+export function needsDetail(kind: string): boolean {
+	return DETAIL_REQUIRED.has(kind);
+}
+
+/** The dict key of the detail box's label for this kind. */
+export function detailHint(kind: string): 'fam_cond_text' | 'fam_cond_which_cancer' | 'fam_cond_which_gene' | 'fam_cond_detail' {
+	return kind === 'other' ? 'fam_cond_text' : kind === 'cancer_other' ? 'fam_cond_which_cancer' : kind === 'hereditary_variant' ? 'fam_cond_which_gene' : 'fam_cond_detail';
+}
+
+/** A condition kind's catalog names in every language, short names included, from a catalog or pedigree row. */
+export function kindNames(row: object | null | undefined): string[] {
+	if (!row) return [];
+	const r = row as Record<string, unknown>;
+	return LANGS.flatMap((l) => [r[l.code], r[`short_${l.code}`]]).filter((n): n is string => typeof n === 'string');
+}
+
+/**
+ * The detail a condition gives: its text, unless the text only repeats one of the kind's catalog names
+ * (a portal sends "Breast cancer" with the breast cancer code). Trimmed, compared without case.
+ */
+export function conditionDetail(text: string | null | undefined, names: readonly string[]): string | null {
+	const detail = text?.trim();
+	if (!detail) return null;
+	const key = detail.toLowerCase();
+	return names.some((n) => n.trim().toLowerCase() === key) ? null : detail;
+}
+
+/**
+ * Whether a condition still lacks the detail its kind needs: empty, or only one of `names` (the kind's
+ * catalog names), so "cancer" on a cancer at another site says no more than the kind.
+ */
+export function detailMissing(kind: string, text: string | null | undefined, names: readonly string[]): boolean {
+	return needsDetail(kind) && conditionDetail(text, names) == null;
+}
+
+/**
+ * A condition with its detail: "cancer (other site): lung". A condition of kind other is its text
+ * alone, and one without a detail, or whose text is only one of `names` (the kind's catalog names), is
+ * its name.
+ */
+export function conditionLabel(name: string, kind: string, text: string | null | undefined, names: readonly string[] = []): string {
+	const detail = conditionDetail(text, [name, ...names]);
+	if (!detail) return name;
+	return kind === 'other' ? detail : `${name}: ${detail}`;
+}
+
 function conditionLine(c: PedigreeNode['conditions'][number], lang: Lang): string {
-	const name = c.text ?? c[`short_${lang}`] ?? c.kind;
+	const name = conditionLabel(c[`short_${lang}`] ?? c.kind, c.kind, c.text, kindNames(c));
 	return c.onset_age == null ? name : `${name} ${c.onset_approx ? '~' : ''}${c.onset_age}`;
 }
 
 function conditionFull(c: PedigreeNode['conditions'][number], lang: Lang): string {
-	const name = c.text ?? c[lang] ?? c.kind;
+	const name = conditionLabel(c[lang] ?? c.kind, c.kind, c.text, kindNames(c));
 	return c.onset_age == null ? name : `${name} (${c.onset_approx ? '~' : ''}${c.onset_age})`;
+}
+
+/** The sex at birth a relationship says (a father is male), or null when it says none (a sibling). */
+export function impliedSex(rels: { code: string; sex: Sex | null }[], code: string): Sex | null {
+	return rels.find((r) => r.code === code)?.sex ?? null;
+}
+
+/**
+ * The form's sex after the relationship changes from `from` (null: a new relative) to `to`: the one the
+ * new relationship says; blank when only the old one said it, so a brother turned sibling is not
+ * male by leftover; else what the person picked.
+ */
+export function sexOnRelChange(rels: { code: string; sex: Sex | null }[], from: string | null, to: string, current: Sex | ''): Sex | '' {
+	const said = impliedSex(rels, to);
+	if (said) return said;
+	return from && impliedSex(rels, from) ? '' : current;
+}
+
+/**
+ * Whether the form asks the sex: the relationship says none, or the stored value differs from the one
+ * it says (an imported father of unknown sex), so an edit never changes it without the person seeing it.
+ */
+export function asksSex(rels: { code: string; sex: Sex | null }[], code: string, stored: Sex | ''): boolean {
+	const said = impliedSex(rels, code);
+	return !said || (stored !== '' && stored !== said);
+}
+
+/**
+ * A pattern's line: its relatives, then the kinds it matched, each with the details its relatives gave
+ * for that kind: "mother · maternal aunt · gene variant (BRCA2)". A detail on another kind stays out,
+ * so does one on a condition of that kind that does not fire the pattern (with `hits`: a father's
+ * stroke at 80 beside his or the mother's stroke at 50), and one that only repeats the kind's name (an
+ * imported "Breast cancer").
+ */
+export function patternWho(
+	p: { members: string[]; rel: string[]; kinds: string[]; hits?: { member: string; kind: string; onset_age: number | null }[] },
+	nodes: { id: string; conditions: { kind: string; text?: string | null; onset_age?: number | null }[] }[],
+	relLabel: (code: string) => string,
+	kindLabel: (kind: string) => string
+): string {
+	const of = nodes.filter((n) => p.members.includes(n.id));
+	// whether a condition fires the pattern (the rules read its kind and onset age); without hits, every one
+	const fires = (id: string, c: { kind: string; onset_age?: number | null }) =>
+		!p.hits || p.hits.some((h) => h.member === id && h.kind === c.kind && h.onset_age === (c.onset_age ?? null));
+	const kinds = p.kinds.map((k) => {
+		const details = [
+			...new Set(
+				of.flatMap((n) =>
+					n.conditions
+						.filter((c) => c.kind === k && fires(n.id, c))
+						.flatMap((c) => {
+							const d = conditionDetail(c.text, [kindLabel(k), ...kindNames(c)]);
+							return d ? [d] : [];
+						})
+				)
+			)
+		];
+		return details.length ? `${kindLabel(k)} (${details.join(', ')})` : kindLabel(k);
+	});
+	return [...[...new Set(p.rel)].map((r) => relLabel(r)), ...kinds].join(' · ');
 }
 
 interface Item {

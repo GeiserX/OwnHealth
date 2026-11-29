@@ -93,7 +93,7 @@
 		<section class="card p2form" aria-labelledby="rc-h">
 			<h1 id="rc-h">{t('i2_rc_t')}</h1>
 			<div class="muted">{t('i2_rc_setup')}</div>
-			<RecoveryCodes {codes} name={f.household_name.trim() || f.display_name.trim()} />
+			<RecoveryCodes {codes} person={f.display_name.trim()} household={f.household_name.trim()} />
 			<button class="btn pri" onclick={ondone}>{t('i2_continue')}</button>
 		</section>
 	{:else if s.setup_needed}
