@@ -467,11 +467,17 @@ export function manageable<T extends { can_manage: boolean }>(profiles: T[]): T[
 	return profiles.filter((p) => p.can_manage);
 }
 
-/** The one Inbox tile of Import & review: how many sources, how many failing, held mail. Null until loaded. */
+/**
+ * The one Inbox tile of Import & review: how many sources, how many failing, held mail. Null until loaded.
+ * The weekly ClinVar check is left out: the app adds it by itself once the household has a genome
+ * (clinvar_fetch::add_default_sources), so a fresh install read "1 source" where nobody set an inbox up.
+ * What the check finds is counted on the OwnGenome tile, and Settings switches it.
+ */
 export function inboxSummary(
-	sources: { kind: string; enabled: boolean; consecutive_failures: number; quarantined?: number }[] | null | undefined
+	all: { kind: string; enabled: boolean; consecutive_failures: number; quarantined?: number }[] | null | undefined
 ): { sources: number; failing: number; held: number } | null {
-	if (!sources) return null;
+	if (!all) return null;
+	const sources = all.filter((s) => s.kind !== 'clinvar');
 	return {
 		sources: sources.length,
 		failing: sources.filter((s) => s.enabled && s.consecutive_failures > 0).length,
