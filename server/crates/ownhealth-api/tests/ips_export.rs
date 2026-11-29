@@ -224,9 +224,16 @@ async fn alex_exports_an_ips_that_imports_back_with_the_same_values_and_units() 
             "allergy",
             json!({"substance": "Synthetic latex", "reaction_text": "Synthetic rash"}),
         ),
+        // Reproduce the stored FHIR of an older manual version at insertion.
         (
             "allergy",
-            json!({"substance": "Synthetic pollen", "reaction_text": "Synthetic itching"}),
+            json!({"substance": "Synthetic pollen", "reaction_text": "Synthetic itching", "fhir": {
+                "resourceType": "AllergyIntolerance",
+                "code": {"text": "Synthetic pollen"},
+                "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-clinical", "code": "active"}]},
+                "verificationStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-verification", "code": "confirmed"}]},
+                "reaction": [{"description": "Synthetic itching"}]
+            }}),
         ),
     ] {
         let mut body = body;
@@ -246,12 +253,6 @@ async fn alex_exports_an_ips_that_imports_back_with_the_same_values_and_units() 
     .fetch_one(&mut *c)
     .await?;
     assert_eq!(fresh_reaction["manifestation"], json!([{"text": "Synthetic rash"}]));
-    // Reproduce the stored FHIR of an older manual version.
-    sqlx::query("update allergy set fhir = jsonb_set(fhir, '{reaction}', $2) where profile_id = $1 and substance = 'Synthetic pollen'")
-        .bind(carmen_id)
-        .bind(json!([{"description": "Synthetic itching"}]))
-        .execute(&mut *c)
-        .await?;
     drop(c);
     let carmen = export(&db, carmen_id, "es").await?;
     let unknown = |r: &Value, k: &str| r[k]["extension"][0]["valueCode"] == "unknown";
