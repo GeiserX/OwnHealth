@@ -63,6 +63,19 @@ test('a medicine not taken today is labelled by its newest version, never stoppe
 	);
 });
 
+test('the history and the supplements card read a kept seasonal supplement the same way', () => {
+	const today = '2026-11-10';
+	const vitD = (decision?: string) =>
+		rec('d3', { name: 'Vitamin D3', kind: 'supplement', med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31', ...(decision ? { decision } : {}) });
+	for (const [decision, want] of [['keep', 'on_hold'], ['stop', 'stopped'], [undefined, 'stopped']] as const) {
+		const r = vitD(decision);
+		assert.equal(historyGroups([r], today)[0].state, want, `history, decision ${decision}`);
+		assert.equal(supplementState(r, today), want, `supplements card, decision ${decision}`);
+	}
+	const later = rec('f', { name: 'F', kind: 'supplement', med_status: 'active', started: '2026-12-01', decision: 'keep' });
+	assert.equal(historyGroups([later], today)[0].state, 'later', 'a kept supplement that starts later still reads later');
+});
+
 test('PGx answers show only for the profile they were asked for, and never on a supplement', () => {
 	const views = { slug: 'alex', views: { atorvastatin: { pgx: [{ gene: 'SLCO1B1' }] } } };
 	assert.deepEqual(pgxFor(views, 'alex', 'atorvastatin', 'medication'), { pgx: [{ gene: 'SLCO1B1' }] });
