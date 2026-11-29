@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **Vaccine doses in Records.** The Records list shows a vaccine's dose number, "Dose no. 2", so two doses of one vaccine no longer look the same. A correction that keeps a dose stored outside 1 to 99, saved before the bounds or imported as it came, saves again; a new dose typed there still takes 1 to 99.
-- FHIR exports keep the condition name and detail for relatives saved before or after the upgrade. Importing an OwnHealth export also restores the exact condition kind, including coded "other" conditions. Long notes from other systems stay in the original FHIR while the relative's coded condition is imported. A detail typed without accents, such as "cancer de mama", no longer shows the name twice.
+- FHIR exports keep the condition name and detail for relatives saved before or after the upgrade. New OwnHealth exports restore the exact condition kind, including coded "other" conditions. Backups from OwnHealth 1.0.1 keep their original restore behavior. Long notes from other systems stay in the original FHIR while the relative's coded condition is imported. A detail typed without accents, such as "cancer de mama", no longer shows the name twice.
 
 ## 1.0.1 (2026-11-29)
 

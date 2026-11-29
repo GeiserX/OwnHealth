@@ -291,6 +291,58 @@ async fn the_rivera_pedigree_exports_and_imports_back_with_nothing_dropped() -> 
 }
 
 #[tokio::test]
+async fn a_1_0_1_archive_restores_a_coded_other_condition() -> anyhow::Result<()> {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let f = ownhealth_core::demo::create_rivera_family(&mut c, "Legacy archive").await?;
+    let alex = f.profile("alex");
+    let profile = get_profile(&mut c, alex).await?.expect("alex");
+    let archived_profile = Uuid::from_u128(1);
+    // The Patient.ndjson and FamilyMemberHistory.ndjson entries from the v1.0.1 export format.
+    let patient = serde_json::json!({
+        "resourceType": "Patient",
+        "id": archived_profile,
+        "name": [{"text": profile.display_name}],
+        "birthDate": profile.birth_date,
+        "gender": profile.sex_at_birth,
+        "address": [{"country": profile.country}]
+    });
+    let relative = serde_json::json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": Uuid::from_u128(2),
+        "status": "completed",
+        "patient": {"reference": format!("Patient/{archived_profile}")},
+        "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "MTH"}], "text": "mother"},
+        "meta": {
+            "source": "urn:ownhealth:src:00000000000000000000000000000000",
+            "tag": [{"system": "urn:ownhealth:lifecycle", "code": "current"}]
+        },
+        "condition": [{
+            "code": {"coding": [{"system": "http://hl7.org/fhir/sid/icd-10", "code": "J45.9"}], "text": "asthma"}
+        }]
+    });
+    let ndjson = format!("{patient}\n{relative}\n");
+    let (fresh, summary) = import_fresh(&mut c, &blobs, alex, "Restore 1.0.1", ndjson.as_bytes()).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let restored = family::list(&mut c, fresh, true).await?;
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        restored[0].conditions.0,
+        [FamilyCondition {
+            kind: "other".into(),
+            text: Some("asthma".into()),
+            code_system: Some("icd10".into()),
+            code: Some("J45.9".into()),
+            onset_age: None,
+            onset_approx: false,
+        }]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_legacy_family_snapshot_exports_the_condition_name_and_detail() -> anyhow::Result<()> {
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
