@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Import & review cards count everything.** The numbers count the whole queue, not only its first 100 items, so a long lab import no longer makes the other cards read 0 (`GET /api/review` answers `open_by_kind`). The Inbox screen no longer counts the weekly ClinVar check either, so a fresh install sees "No sources yet" with Add; the check keeps its own card, and a failing check shows on the OwnGenome card. The newest-import line keeps its date when the file name is long. Apple Health shows no number because the clinical records of an export that need a look wait on the FHIR / IPS card, not because it leaves nothing to review.
+
 - **Vaccine doses in Records.** The Records list shows a vaccine's dose number, "Dose no. 2", so two doses of one vaccine no longer look the same. A correction that keeps a dose stored outside 1 to 99, saved before the bounds or imported as it came, saves again; a new dose typed there still takes 1 to 99.
 
 ## 1.0.1 (2026-11-29)

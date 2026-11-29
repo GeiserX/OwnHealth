@@ -468,16 +468,28 @@ export function manageable<T extends { can_manage: boolean }>(profiles: T[]): T[
 }
 
 /**
- * The one Inbox tile of Import & review: how many sources, how many failing, held mail. Null until loaded.
- * The weekly ClinVar check is left out: the app adds it by itself once the household has a genome
- * (clinvar_fetch::add_default_sources), so a fresh install read "1 source" where nobody set an inbox up.
- * What the check finds is counted on the OwnGenome tile, and Settings switches it.
+ * Whether a source row is an inbox a person set up. The weekly ClinVar check is a source row too, but the
+ * app adds it by itself once the household has a genome (clinvar_fetch::add_default_sources), so no
+ * inbox count holds it: a fresh install read "1 source" where nobody set an inbox up. Its own card stays
+ * on the Inbox screen, Settings switches it, and a failing check shows on the OwnGenome tile
+ * ({@link clinvarFailing}).
+ */
+export const isInbox = (s: { kind: string }) => s.kind !== 'clinvar';
+
+/** Whether the weekly ClinVar check is on and its last run failed: the OwnGenome tile of Import & review says so. */
+export function clinvarFailing(all: { kind: string; enabled: boolean; consecutive_failures: number }[] | null | undefined): boolean {
+	return (all ?? []).some((s) => s.kind === 'clinvar' && s.enabled && s.consecutive_failures > 0);
+}
+
+/**
+ * The inbox counts of Import & review's Inbox tile and of the Inbox screen's tiles: how many inboxes,
+ * how many failing, held mail. Null until loaded. The ClinVar check is no inbox ({@link isInbox}).
  */
 export function inboxSummary(
 	all: { kind: string; enabled: boolean; consecutive_failures: number; quarantined?: number }[] | null | undefined
 ): { sources: number; failing: number; held: number } | null {
 	if (!all) return null;
-	const sources = all.filter((s) => s.kind !== 'clinvar');
+	const sources = all.filter(isInbox);
 	return {
 		sources: sources.length,
 		failing: sources.filter((s) => s.enabled && s.consecutive_failures > 0).length,

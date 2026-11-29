@@ -367,6 +367,7 @@ export const fr: Table = {
 	i2_in_later_d: "Paperless-ngx aussi",
 	i2_in_none: "rien d'importé pour l'instant",
 	i2_tile_review: "à vérifier",
+	i2_cv_failing: "la vérification ClinVar échoue",
 	i2_in_held: "en quarantaine",
 	i2_queue_empty: "Rien n'attend de vérification pour ce profil.",
 	i2_no_doc_rows: "Aucune ligne de document n'attend de vérification ; les autres éléments ouverts sont plus bas.",
