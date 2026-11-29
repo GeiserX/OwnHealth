@@ -563,24 +563,30 @@ pub async fn facts(
         if day.is_some_and(|d| d > as_of) {
             continue;
         }
+        let unverified = matches!(
+            verification,
+            None | Some("unconfirmed" | "provisional" | "differential")
+        );
         let active = matches!(s("clinical_status"), Some("active" | "recurrence" | "relapse"));
         let current_on_date = s("abatement")
             .and_then(|v| NaiveDate::parse_from_str(v, "%Y-%m-%d").ok())
             .map_or(active, |end| as_of < end);
         for class in condition_classes(cv, s("text").unwrap_or_default(), s("code_system"), s("code")) {
-            // Established diabetes still counts in remission. ASCVD and heart failure exclusions also
-            // use history, while CKD is evaluated on the calculation date.
-            if (class == "diabetes" && !active && verification != Some("confirmed"))
-                || (class == "ckd" && !current_on_date)
-            {
+            // Diabetes, ASCVD and heart failure use history. CKD is evaluated on the calculation date.
+            if class == "ckd" && !current_on_date {
                 continue;
             }
             let newer = out.conditions.get(class).is_none_or(|f| f.date < day);
             if newer {
+                let value = if class == "diabetes" && unverified {
+                    "recorded_unverified"
+                } else {
+                    "recorded"
+                };
                 out.conditions.insert(
                     class.to_string(),
                     Fact {
-                        value: "recorded".into(),
+                        value: value.into(),
                         date: day,
                         src: s("src_id").unwrap_or_default().to_string(),
                         printed: None,

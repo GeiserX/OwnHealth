@@ -464,6 +464,18 @@ fn lax_record(
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
+fn same_attested_identity(record: &RecordIn, previous: &Map<String, Value>) -> bool {
+    let (field, text, system, code) = match record {
+        RecordIn::Condition(r) => ("text", &r.text, &r.code_system, &r.code),
+        RecordIn::Allergy(r) => ("substance", &r.substance, &r.code_system, &r.code),
+        _ => return false,
+    };
+    let stored = |field| previous.get(field).and_then(Value::as_str);
+    stored(field).map(str::trim) == Some(text.trim())
+        && stored("code_system") == system.as_deref()
+        && stored("code") == code.as_deref()
+}
+
 async fn manual_src(
     conn: &mut PgConnection,
     principal: &Principal,
@@ -482,7 +494,11 @@ async fn manual_src(
         value
             .as_bool()
             .ok_or_else(|| bad_input("doctor_confirmed must be a boolean."))?
-    } else if let Some(id) = previous.and_then(|r| r.get("src_id")).and_then(Value::as_str) {
+    } else if let Some(id) = previous
+        .filter(|r| same_attested_identity(record, r))
+        .and_then(|r| r.get("src_id"))
+        .and_then(Value::as_str)
+    {
         sqlx::query_scalar("select doctor_confirmed from src where id = $1")
             .bind(id)
             .fetch_one(&mut *conn)
