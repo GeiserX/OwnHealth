@@ -2,7 +2,8 @@
 	// The profile's records by kind, each with Correct (a new version with a reason; a medicine's correction
 	// also says "I no longer take this") and Retract (with a reason), and a form to add one by hand. The forms
 	// open in a dialog wide enough for their fields, since this card sits in a narrow column; the add form
-	// offers every kind and keeps what was typed in each. Writing needs a role that may write (not viewer).
+	// offers every kind and keeps what was typed in each: after a save it stays open on the next kind that
+	// still holds a draft. Writing needs a role that may write (not viewer).
 	import '#lib/components/pages2/pages2.css';
 	import { listRecords, retractRecord } from '#lib/api';
 	import type { RecordOut } from '#lib/api/types';
@@ -45,10 +46,10 @@
 		recs.run(async () => (await listRecords(p, k)).items, `${p}/${k}`);
 	}
 	$effect(load);
-	function changed(saved?: EntryKind) {
+	function changed(saved?: EntryKind, more = false) {
 		// the list turns to the kind just saved, so the new record is in sight
 		if (saved && saved !== kind && KINDS.includes(saved as RK)) kind = saved as RK;
-		close();
+		if (!more) close();
 		retracting = null;
 		load();
 		onchange?.();
@@ -150,7 +151,7 @@
 			{#if correcting}
 				{#key correcting}<ManualEntry {profile} {correcting} onsaved={() => changed()} oncancel={close} />{/key}
 			{:else}
-				<ManualEntry {profile} kinds={KINDS} start={kind} onsaved={(k) => changed(k)} oncancel={close} />
+				<ManualEntry {profile} kinds={KINDS} start={kind} onsaved={(k, _id, more) => changed(k, more)} oncancel={close} />
 			{/if}
 		</div>
 	{/if}

@@ -25,9 +25,11 @@ export function buildLane<S extends { segments: Annotation[] }>(spans: S[], toda
 	return { ticks, rows };
 }
 
-/** A course's dates as text: one day, `start – end`, `start – now` while it runs, and `from start` for a
- * course that starts after today, which is not running now. */
-export function segRange(g: { date: string; end: string | null }, today: string, w: { now: string; from: string }): string {
+/** A course's dates as text: one day, `start – end`, `start – now` while it runs, `start – <end unknown>`
+ * for one that ended on a day nobody knows, and `from start` for a course that starts after today, which
+ * is not running now. */
+export function segRange(g: { date: string; end: string | null; end_unknown?: boolean }, today: string, w: { now: string; from: string; unknown: string }): string {
+	if (g.end == null && g.end_unknown) return `${g.date} – ${w.unknown}`;
 	if (g.end === g.date) return g.date;
 	if (g.end == null && g.date > today) return `${w.from} ${g.date}`;
 	return `${g.date} – ${g.end ?? w.now}`;
