@@ -83,6 +83,7 @@ struct Words {
     /// A diagnosis with the day it ended, and one recorded as resolved on a day nobody knows.
     resolved_on: &'static str,
     resolved_undated: &'static str,
+    recorded_on: &'static str,
 }
 
 const EN: Words = Words {
@@ -112,6 +113,7 @@ const EN: Words = Words {
     ],
     resolved_on: "resolved on {date}",
     resolved_undated: "resolved, date unknown",
+    recorded_on: "recorded on {date}",
 };
 
 const ES: Words = Words {
@@ -149,6 +151,7 @@ const ES: Words = Words {
     ],
     resolved_on: "resuelto el {date}",
     resolved_undated: "resuelto, fecha desconocida",
+    recorded_on: "registrado el {date}",
 };
 
 const DE: Words = Words {
@@ -186,6 +189,7 @@ const DE: Words = Words {
     ],
     resolved_on: "abgeklungen am {date}",
     resolved_undated: "abgeklungen, Datum unbekannt",
+    recorded_on: "erfasst am {date}",
 };
 
 const FR: Words = Words {
@@ -223,6 +227,7 @@ const FR: Words = Words {
     ],
     resolved_on: "résolu le {date}",
     resolved_undated: "résolu, date inconnue",
+    recorded_on: "enregistré le {date}",
 };
 
 const CA: Words = Words {
@@ -260,6 +265,7 @@ const CA: Words = Words {
     ],
     resolved_on: "resolt el {date}",
     resolved_undated: "resolt, data desconeguda",
+    recorded_on: "registrat el {date}",
 };
 
 const IT: Words = Words {
@@ -297,6 +303,7 @@ const IT: Words = Words {
     ],
     resolved_on: "risolto il {date}",
     resolved_undated: "risolto, data sconosciuta",
+    recorded_on: "registrato il {date}",
 };
 
 const PT: Words = Words {
@@ -334,6 +341,7 @@ const PT: Words = Words {
     ],
     resolved_on: "resolvido em {date}",
     resolved_undated: "resolvido, data desconhecida",
+    recorded_on: "registado em {date}",
 };
 
 /// The words of every registry language, read with `langs::pick`.
@@ -381,6 +389,7 @@ pub fn phrases() -> Value {
             w.document,
             w.resolved_on,
             w.resolved_undated,
+            w.recorded_on,
         ];
         v.extend(w.doc_types.iter().map(|(_, t)| *t));
         v.extend(w.enums.iter().map(|(_, t)| *t));
@@ -560,6 +569,7 @@ async fn records(
     if want.contains("diagnosis") {
         let sql = format!(
             "select c.text, c.code_system, c.code, coalesce(c.onset, c.effective_at::date) as day, \
+             c.recorded_at::date as recorded_day, \
              c.verification_status, c.clinical_status, c.abatement, c.src_id, s.label from condition c \
              join src s on s.id = c.src_id where c.profile_id = $1 and {}",
             live("c", sens)
@@ -573,9 +583,16 @@ async fn records(
                 (None, Some("inactive" | "remission")) => t.word(status),
                 _ => None,
             };
-            let detail = joined(&[coded(&r)?, t.word(text(&r, "verification_status")?), over]);
+            // Place an undated diagnosis on the day it was recorded and name that date as such.
+            let date = day(&r, "day")?;
+            let recorded = day(&r, "recorded_day")?;
+            let date_label = match (date, recorded) {
+                (None, Some(day)) => Some(t.recorded_on.replace("{date}", &py_date(&day))),
+                _ => None,
+            };
+            let detail = joined(&[coded(&r)?, t.word(text(&r, "verification_status")?), over, date_label]);
             out.push(event(
-                day(&r, "day")?,
+                date.or(recorded),
                 "diagnosis",
                 text(&r, "text")?.unwrap_or_default(),
                 Some(detail),

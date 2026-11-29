@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Diagnoses and allergies say how sure they are.** A diagnosis typed by hand can be marked resolved or inactive without the day it ended. It then reads "resolved, date unknown" and no longer counts as an active condition. A diagnosis also says whether a doctor confirmed it or it is only suspected, and a new one starts as confirmed. The timeline uses the same words, where it used to print "provisional" under every diagnosis typed by hand. An allergy says whether a doctor confirmed it and how severe it is. The records list, the drug check, the doctor summary and the IPS narrative mark a suspected diagnosis or allergy as "suspected, not confirmed". Stored records keep their values.
+- **Diagnosis and allergy status.** Mark a diagnosis resolved even when its end date is unknown. Choose confirmed or suspected when adding or correcting a diagnosis. Allergy records show confirmation and severity. Past diagnoses appear in the doctor summary, IPS export and share links.
 
 ## 1.0.1 (2026-11-29)
 
