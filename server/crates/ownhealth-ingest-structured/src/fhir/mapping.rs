@@ -1165,18 +1165,24 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             .any(|k| truthy(r.get(*k)));
     for c in list(Some(r), "condition") {
         let (code_system, code) = first_coding(c.get("code"), Some(SNOMED));
+        let mut text = concept_text(c.get("code")).filter(|t| !t.is_empty());
+        // our export names a coded kind by its catalog name, whatever code system it carries
         let known = match (code_system.as_deref(), code.as_deref()) {
             (Some("snomed"), Some(code)) => cat.kind_for_code(code),
             _ => None,
-        };
-        let mut text = concept_text(c.get("code")).filter(|t| !t.is_empty());
+        }
+        .or_else(|| {
+            cat.conditions
+                .iter()
+                .find(|k| k.kind != "other" && text.as_deref() == Some(k.fhir_text()))
+        });
         if known.is_some_and(|k| text.as_deref() == Some(k.fhir_text())) {
             // the name we write ourselves, not a received one: our export sends the detail as a note
             text = list(Some(c), "note")
                 .iter()
-                .find_map(|n| n.get("text").and_then(Value::as_str))
+                .filter_map(|n| n.get("text").and_then(Value::as_str))
                 .map(str::trim)
-                .filter(|t| !t.is_empty())
+                .find(|t| !t.is_empty())
                 .map(String::from);
         }
         let kind = known.map_or("other", |k| k.kind.as_str());
@@ -1405,6 +1411,14 @@ mod tests {
         assert_eq!(cond(older), ("cancer_other".into(), Some("lung".into())));
         let plain = json!({"code": {"coding": coding, "text": "cancer (other site)"}});
         assert_eq!(cond(plain), ("cancer_other".into(), None));
+        // a blank note is skipped, not taken as the detail
+        let blank = json!({"code": {"coding": coding, "text": "cancer (other site)"},
+                           "note": [{"text": "   "}, {"text": "lung"}]});
+        assert_eq!(cond(blank), ("cancer_other".into(), Some("lung".into())));
+        // a coded kind we exported with another code system is still found by its name
+        let icd = json!({"code": {"coding": [{"system": "http://hl7.org/fhir/sid/icd-10", "code": "C34.9"}],
+                                  "text": "cancer (other site)"}, "note": [{"text": "lung"}]});
+        assert_eq!(cond(icd), ("cancer_other".into(), Some("lung".into())));
     }
 
     #[test]
