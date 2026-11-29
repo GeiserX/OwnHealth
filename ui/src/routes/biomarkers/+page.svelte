@@ -415,7 +415,7 @@
 						<div class="dim" style="font-size:11px;margin:0 0 6px {(pl / W) * 100}%">{t('h1_meds_row')}: {unlabelled.join(' · ')}</div>
 					{/if}
 					{#if unlabelledEvents.length}
-						<div class="dim" style="font-size:11px;margin:0 0 6px {(pl / W) * 100}%">{t('h1_ev_row')}: {unlabelledEvents.join('; ')}</div>
+						<div class="dim" style="font-size:11px;margin:0 0 6px {(pl / W) * 100}%;overflow-wrap:anywhere">{t('h1_ev_row')}: {unlabelledEvents.join('; ')}</div>
 					{/if}
 				</div>
 

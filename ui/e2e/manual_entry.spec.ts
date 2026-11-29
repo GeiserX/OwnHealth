@@ -240,6 +240,36 @@ test('two same-day courses with unknown ends have separate readable names below 
 	}
 });
 
+for (const lang of ['en', 'es'] as const) {
+	test('a 64-character same-day medication name wraps in Events at 390 px (' + lang + ')', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.clock.setFixedTime(new Date('2026-11-29T12:00:00Z'));
+		const observation = await page.request.post('/api/profiles/lucia/manual-observations', {
+			data: { name: 'LDL cholesterol', loinc: '13457-7', unit: 'mg/dL', value: '102', effective_at: '2024-01-04T12:00:00Z' }
+		});
+		expect(observation.ok()).toBe(true);
+		const name = 'W'.repeat(64);
+		const date = '2025-06-18';
+		await page.route('**/api/profiles/lucia/trend?**', async (route) => {
+			const response = await route.fetch();
+			if (!response.ok()) {
+				await route.fulfill({ response });
+				return;
+			}
+			const annotations = [{ date, end: date, label: name, src: 'synthetic-long-medication-' + lang }];
+			await route.fulfill({ response, json: { ...(await response.json()), annotations } });
+		});
+
+		await page.goto('/biomarkers?code=ldl_c&lang=' + lang);
+		const fallback = page.getByText(lang === 'es' ? /^Eventos: / : /^Events: /);
+		await expect(fallback).toBeVisible();
+		await expect(fallback).toContainText(name);
+		// The app view is the scroll container; the root stays 390 px even when this text overflows it.
+		expect(await page.locator('.view').evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(390);
+		expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+	});
+}
+
 test('on a phone the record dialog fits the screen', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await page.goto('/timeline?lang=es');
