@@ -11,6 +11,7 @@ use axum::http::{Method, StatusCode};
 use chrono::{Days, Months};
 use ownhealth_auth::household;
 use ownhealth_auth::tokens::{self, TokenIn, create_token};
+use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
 use serde_json::{Value, json};
 use support::Env;
 use uuid::Uuid;
@@ -173,19 +174,133 @@ async fn codes_go_to_the_audit_row_as_they_are_and_blanks_clear() -> R {
     Ok(())
 }
 
+/// Seed one `genome_dataset` row on `profile`, optionally backed by a `document` row.
+async fn seed_genome_dataset(env: &Env, profile: Uuid, status: &str, doc_status: Option<&str>) -> anyhow::Result<Uuid> {
+    let mut c = env.pool().acquire().await?;
+    let doc_id: Option<Uuid> = match doc_status {
+        Some(ds) => {
+            let sha: Vec<u8> = Uuid::new_v4().as_bytes().repeat(2);
+            let id: Uuid = sqlx::query_scalar(
+                "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, status)                  values ($1, $2, $3, 'application/json', 128, 'genomics', $4) returning id",
+            )
+            .bind(env.fam().household_id)
+            .bind(profile)
+            .bind(sha)
+            .bind(ds)
+            .fetch_one(&mut *c)
+            .await?;
+            Some(id)
+        }
+        None => None,
+    };
+    let mut s = SrcIn::new("genome_facts");
+    s.profile_id = Some(profile);
+    s.document_id = doc_id;
+    s.import_ref = Some(format!("facts-{}", Uuid::new_v4().simple()));
+    let sid = ensure_src(&mut c, &SrcRef::New(s), Some(profile)).await?;
+    let sha: Vec<u8> = Uuid::new_v4().as_bytes().repeat(2);
+    let id: Uuid = sqlx::query_scalar(
+        "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob,          owngenome_version, db_versions, status, src_id, document_id) values ($1, 'S1', 'wgs',          'ownhealth.genome-facts/v1', $2, $2, '1.4.2', '{}', $3, $4, $5) returning id",
+    )
+    .bind(profile)
+    .bind(sha)
+    .bind(status)
+    .bind(&sid)
+    .bind(doc_id)
+    .fetch_one(&mut *c)
+    .await?;
+    Ok(id)
+}
+
+async fn seed_family_share(env: &Env, source: Uuid, target: Uuid, categories: &[&str]) -> R {
+    let cats: Vec<String> = categories.iter().map(|s| (*s).to_string()).collect();
+    sqlx::query(
+        "insert into family_share (source_profile_id, target_profile_id, categories) values ($1, $2, $3)          on conflict (source_profile_id, target_profile_id) do update set categories = excluded.categories",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(cats)
+    .execute(env.pool())
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn a_minors_birth_date_cannot_be_cleared_or_moved_earlier() -> R {
+async fn a_minor_without_genome_data_can_have_her_birth_date_corrected_either_way() -> R {
     let env = Env::new(true).await?;
     let lucia = env.profile("lucia");
-    let before = person(&env, lucia).await?;
-    // a date that makes her an adult tomorrow keeps her a minor today, yet the findings withheld from
-    // minors would show from tomorrow on; any earlier date, one move or many, gets there in the end
+    let mut sam = env.as_user(env.user("sam")).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    // earlier: 200 with audit row
+    let r = sam
+        .put(
+            "/api/profiles/lucia/identity",
+            &json!({"display_name": "Lucía Rivera", "birth_date": "2017-06-12", "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!(["birth_date"]));
+    assert_eq!(person(&env, lucia).await?.birth_date, date("2017-06-12"));
+    assert_eq!(changes(&env, lucia).await?.len(), 1);
+    // later: 200 with audit row
+    let r = alex
+        .put(
+            "/api/profiles/lucia/identity",
+            &json!({"display_name": "Lucía Rivera", "birth_date": "2017-06-30", "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!(["birth_date"]));
+    assert_eq!(person(&env, lucia).await?.birth_date, date("2017-06-30"));
+    assert_eq!(changes(&env, lucia).await?.len(), 2);
+    // clear: 200 with audit row
+    let r = sam
+        .put(
+            "/api/profiles/lucia/identity",
+            &json!({"display_name": "Lucía Rivera", "birth_date": null, "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!(["birth_date"]));
+    assert_eq!(person(&env, lucia).await?.birth_date, None);
+    assert_eq!(changes(&env, lucia).await?.len(), 3);
+    // restore a minor date, then check retracted datasets and an incoming labs-only share do not freeze it
+    let r = sam
+        .put(
+            "/api/profiles/lucia/identity",
+            &json!({"display_name": "Lucía Rivera", "birth_date": "2017-06-21", "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    seed_genome_dataset(&env, lucia, "retracted", None).await?;
+    seed_genome_dataset(&env, lucia, "current", Some("retracted")).await?;
+    seed_family_share(&env, env.profile("sam"), lucia, &["labs"]).await?;
+    let r = sam
+        .put(
+            "/api/profiles/lucia/identity",
+            &json!({"display_name": "Lucía Rivera", "birth_date": "2017-06-15", "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(person(&env, lucia).await?.birth_date, date("2017-06-15"));
+    assert_eq!(changes(&env, lucia).await?.len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn once_a_profile_has_genome_data_minor_birth_dates_are_frozen_and_adults_cannot_become_minors() -> R {
+    let env = Env::new(true).await?;
+    let lucia = env.profile("lucia");
+    let alex = env.profile("alex");
+    seed_genome_dataset(&env, lucia, "current", Some("active")).await?;
+    seed_genome_dataset(&env, alex, "current", Some("active")).await?;
+    let lucia_before = person(&env, lucia).await?;
     let today = ownhealth_core::access::today();
     let adult_tomorrow = today
         .checked_sub_months(Months::new(18 * 12))
         .and_then(|d| d.checked_add_days(Days::new(1)))
         .map(|d| d.to_string());
-    // Sam and Alex are both her guardians; neither may lift the minor rule through her birth date
+    // minor with genome: earlier, later, adult, "18 tomorrow", null and omitted all get 409 minor
     for who in ["sam", "alex"] {
         let mut c = env.as_user(env.user(who)).await?;
         for birth in [
@@ -194,6 +309,7 @@ async fn a_minors_birth_date_cannot_be_cleared_or_moved_earlier() -> R {
             json!("2008-06-21"),
             json!(adult_tomorrow),
             json!("2017-06-20"),
+            json!("2017-06-30"),
         ] {
             let body =
                 json!({"display_name": "Lucía Rivera", "birth_date": birth, "sex_at_birth": "female", "country": "ES"});
@@ -216,31 +332,141 @@ async fn a_minors_birth_date_cannot_be_cleared_or_moved_earlier() -> R {
             r.json
         );
     }
-    assert_eq!(person(&env, lucia).await?, before);
+    assert_eq!(person(&env, lucia).await?, lucia_before);
     assert!(changes(&env, lucia).await?.is_empty());
     // the sensitive switches stay refused, as before the attempts
-    let mut c = env.as_user(env.user("sam")).await?;
-    let r = c.put("/api/profiles/lucia/sensitive", &json!({"ui": true})).await?;
+    let mut sam = env.as_user(env.user("sam")).await?;
+    let r = sam.put("/api/profiles/lucia/sensitive", &json!({"ui": true})).await?;
     assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "minor"), "{}", r.json);
-    // a later date keeps her a minor for longer: a plain correction
-    let r = c
+    // fixing her name while keeping the same birth date stays allowed
+    let r = sam
         .put(
             "/api/profiles/lucia/identity",
-            &json!({"display_name": "Lucía Rivera", "birth_date": "2017-06-30", "sex_at_birth": "female", "country": "ES"}),
+            &json!({"display_name": "Lucía Rivera Ortega", "birth_date": "2017-06-21", "sex_at_birth": "female", "country": "ES"}),
         )
         .await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
-    assert_eq!(r.json["changed"], json!(["birth_date"]));
-    // an adult may be given a minor's date (that only withholds more), and a date with no age yet
-    // cannot lift a rule that does not apply
-    let mut alex = env.as_user(env.user("alex")).await?;
-    let r = alex
+    assert_eq!(r.json["changed"], json!(["display_name"]));
+    // adult with genome: adult-to-adult stays allowed, adult-to-minor and clear get 409 minor
+    let mut alex_c = env.as_user(env.user("alex")).await?;
+    for adult_date in ["1979-05-13", "1979-05-15"] {
+        let r = alex_c
+            .put(
+                "/api/profiles/alex/identity",
+                &json!({"display_name": "Alex Rivera", "birth_date": adult_date, "sex_at_birth": "male", "country": "ES"}),
+            )
+            .await?;
+        assert_eq!(r.status, StatusCode::OK, "{adult_date} {}", r.json);
+        assert_eq!(r.json["changed"], json!(["birth_date"]));
+    }
+    let alex_before = person(&env, alex).await?;
+    let alex_audits = changes(&env, alex).await?.len();
+    for bad in [json!("2015-01-01"), json!("2019-05-14"), json!(null)] {
+        let r = alex_c
+            .put(
+                "/api/profiles/alex/identity",
+                &json!({"display_name": "Alex Rivera", "birth_date": bad, "sex_at_birth": "male", "country": "ES"}),
+            )
+            .await?;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::CONFLICT, "minor"),
+            "alex {bad} {}",
+            r.json
+        );
+    }
+    let r = alex_c
+        .put("/api/profiles/alex/identity", &json!({"display_name": "Alex Rivera"}))
+        .await?;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "minor"), "{}", r.json);
+    assert_eq!(person(&env, alex).await?, alex_before);
+    assert_eq!(changes(&env, alex).await?.len(), alex_audits);
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_family_sharing_freezes_birth_date_like_genome_data() -> R {
+    // 1. Source of a family_share row: a minor's results never feed hints out, and an adult source
+    // cannot be turned into a minor or cleared (adult-to-adult stays allowed).
+    let env = Env::new(true).await?;
+    let lucia = env.profile("lucia");
+    let sam = env.profile("sam");
+    let alex = env.profile("alex");
+    seed_family_share(&env, lucia, alex, &["labs"]).await?;
+    seed_family_share(&env, sam, alex, &["labs"]).await?;
+    let lucia_before = person(&env, lucia).await?;
+    let mut sam_c = env.as_user(env.user("sam")).await?;
+    for birth in [
+        json!("2017-06-20"),
+        json!("2017-06-30"),
+        json!("2000-01-01"),
+        json!(null),
+    ] {
+        let r = sam_c
+            .put(
+                "/api/profiles/lucia/identity",
+                &json!({"display_name": "Lucía Rivera", "birth_date": birth, "sex_at_birth": "female", "country": "ES"}),
+            )
+            .await?;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::CONFLICT, "minor"),
+            "{birth} {}",
+            r.json
+        );
+    }
+    assert_eq!(person(&env, lucia).await?, lucia_before);
+    assert!(changes(&env, lucia).await?.is_empty());
+    let r = sam_c
         .put(
-            "/api/profiles/alex/identity",
-            &json!({"display_name": "Alex Rivera", "birth_date": "2015-01-01"}),
+            "/api/profiles/sam/identity",
+            &json!({"display_name": "Sam Rivera", "birth_date": "1981-02-03", "sex_at_birth": "female", "country": "ES"}),
         )
         .await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    for birth in [json!("2019-02-03"), json!(null)] {
+        let r = sam_c
+            .put(
+                "/api/profiles/sam/identity",
+                &json!({"display_name": "Sam Rivera", "birth_date": birth, "sex_at_birth": "female", "country": "ES"}),
+            )
+            .await?;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::CONFLICT, "minor"),
+            "sam {birth} {}",
+            r.json
+        );
+    }
+    assert_eq!(person(&env, sam).await?.birth_date, date("1981-02-03"));
+    assert_eq!(changes(&env, sam).await?.len(), 1);
+    // 2. Cascade target: a genetic finding never feeds a hint into a minor's profile.
+    let env2 = Env::new(true).await?;
+    let lucia2 = env2.profile("lucia");
+    seed_family_share(&env2, env2.profile("alex"), lucia2, &["cascade"]).await?;
+    let lucia2_before = person(&env2, lucia2).await?;
+    let mut sam2 = env2.as_user(env2.user("sam")).await?;
+    for birth in [
+        json!("2017-06-20"),
+        json!("2017-06-30"),
+        json!("2000-01-01"),
+        json!(null),
+    ] {
+        let r = sam2
+            .put(
+                "/api/profiles/lucia/identity",
+                &json!({"display_name": "Lucía Rivera", "birth_date": birth, "sex_at_birth": "female", "country": "ES"}),
+            )
+            .await?;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::CONFLICT, "minor"),
+            "{birth} {}",
+            r.json
+        );
+    }
+    assert_eq!(person(&env2, lucia2).await?, lucia2_before);
+    assert!(changes(&env2, lucia2).await?.is_empty());
     Ok(())
 }
 
@@ -385,6 +611,36 @@ async fn a_household_named_after_its_founder_follows_the_corrected_name() -> R {
     assert_eq!(r.json["changed"], json!(["display_name"]), "{}", r.json);
     assert_eq!(login_name(&env, env.user("alex")).await?, "Alex");
     assert_eq!(household_name(&env).await?, "Alex Rivera");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_non_founder_cannot_rename_the_household() -> R {
+    let env = Env::new(true).await?;
+    let mut sam = env.as_user(env.user("sam")).await?;
+    // Sam (partner, not the household founder) sets her own display name to the household name, then
+    // renames herself again: her login follows, never the household.
+    let r = sam
+        .put(
+            "/api/profiles/sam/identity",
+            &json!({"display_name": "Rivera", "birth_date": "1981-02-02", "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!(["display_name", "account_name"]));
+    let r = sam
+        .put(
+            "/api/profiles/sam/identity",
+            &json!({"display_name": "Sam Renamed Household", "birth_date": "1981-02-02", "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!(["display_name", "account_name"]));
+    assert_eq!(household_name(&env).await?, "Rivera");
+    assert_eq!(login_name(&env, env.user("sam")).await?, "Sam Renamed Household");
+    let rows = changes(&env, env.profile("sam")).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].2.as_deref(), Some("display_name=changed;account_name=changed"));
     Ok(())
 }
 

@@ -610,13 +610,15 @@ impl Identity {
 }
 
 /// A person corrected the name of their own profile: the name of their login follows while it is still
-/// the old name, and so does the household's name (setup names the household after its founder when no
-/// household name is typed). A login or household named otherwise keeps its name. Answers the audit parts
-/// of what moved, `account_name=changed` and `household_name=changed`.
+/// the old name, and for the household founder (`is_founder`, profile relationship `self`), so does the
+/// household's name (setup names the household after its founder when no household name is typed). A
+/// login or household named otherwise keeps its name. Answers the audit parts of what moved,
+/// `account_name=changed` and `household_name=changed`.
 pub async fn follow_own_name(
     conn: &mut PgConnection,
     user_id: Uuid,
     household_id: Uuid,
+    is_founder: bool,
     old: &str,
     new: &str,
 ) -> AuthResult<Vec<(&'static str, String)>> {
@@ -633,14 +635,16 @@ pub async fn follow_own_name(
     if login.rows_affected() > 0 {
         out.push(("account_name", "account_name=changed".to_string()));
     }
-    let home = sqlx::query("update household set name = $3 where id = $1 and name = $2")
-        .bind(household_id)
-        .bind(old)
-        .bind(new)
-        .execute(&mut *conn)
-        .await?;
-    if home.rows_affected() > 0 {
-        out.push(("household_name", "household_name=changed".to_string()));
+    if is_founder {
+        let home = sqlx::query("update household set name = $3 where id = $1 and name = $2")
+            .bind(household_id)
+            .bind(old)
+            .bind(new)
+            .execute(&mut *conn)
+            .await?;
+        if home.rows_affected() > 0 {
+            out.push(("household_name", "household_name=changed".to_string()));
+        }
     }
     Ok(out)
 }
