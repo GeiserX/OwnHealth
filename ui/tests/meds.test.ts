@@ -1,7 +1,7 @@
 // The Medications screen: which medicines are current, the history grouped per medicine, and the code chips.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { codeChips, decisionOf, decisionReasonOf, supplementState, historyGroups, isCurrent, keptOnHold, pgxFor, replacedReason, supplementRows, versionState, type MedRecord } from '../src/lib/logic/meds.ts';
+import { codeChips, courseDates, decisionOf, decisionReasonOf, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
@@ -17,13 +17,13 @@ const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedReco
 
 test('a medicine is current between its start and its stop, as the server counts it', () => {
 	const today = '2026-11-10';
-	assert.equal(isCurrent(rec('a', { name: 'A', med_status: 'active', started: '2026-03-10' }), today), true);
-	assert.equal(isCurrent(rec('b', { name: 'B', med_status: 'stopped', started: '2022-06-20', stopped: '2025-12-01' }), today), false);
-	assert.equal(isCurrent(rec('c', { name: 'C', med_status: 'active', started: '2026-12-01' }), today), false, 'starts later');
-	assert.equal(isCurrent(rec('d', { name: 'D', med_status: 'on_hold', started: '2026-01-01' }), today), false);
-	assert.equal(isCurrent(rec('e', { name: 'E', med_status: 'active' }), today), true, 'no dates');
-	assert.equal(isCurrent(rec('f', { name: 'F', med_status: 'active' }, { status: 'superseded' }), today), false);
-	assert.equal(isCurrent(rec('g', { name: 'G', med_status: 'stopped', started: '2026-01-01', stopped: '2026-12-01' }), today), true, 'stops later');
+	assert.equal(medicationState(rec('a', { name: 'A', med_status: 'active', started: today }), today), 'active');
+	assert.equal(medicationState(rec('b', { name: 'B', med_status: 'stopped', started: '2022-06-20', stopped: today }), today), 'stopped');
+	assert.equal(medicationState(rec('c', { name: 'C', med_status: 'active', started: '2026-12-01' }), today), 'later');
+	assert.equal(medicationState(rec('d', { name: 'D', med_status: 'on_hold', started: '2026-01-01' }), today), 'on_hold');
+	assert.equal(medicationState(rec('e', { name: 'E', med_status: 'active' }), today), 'active', 'no dates');
+	assert.equal(medicationState(rec('f', { name: 'F', med_status: 'active' }, { status: 'superseded' }), today), 'superseded');
+	assert.equal(medicationState(rec('g', { name: 'G', med_status: 'stopped', started: '2026-01-01', stopped: '2026-12-01' }), today), 'active', 'stops later');
 });
 
 test('the history groups the pause and the restart of one medicine, newest first', () => {
@@ -70,7 +70,7 @@ test('the history and the supplements card read a kept seasonal supplement the s
 	for (const [decision, want] of [['keep', 'on_hold'], ['stop', 'stopped'], [undefined, 'stopped']] as const) {
 		const r = vitD(decision);
 		assert.equal(historyGroups([r], today)[0].state, want, `history, decision ${decision}`);
-		assert.equal(supplementState(r, today), want, `supplements card, decision ${decision}`);
+		assert.equal(medicationState(r, today), want, `supplements card, decision ${decision}`);
 	}
 	const later = rec('f', { name: 'F', kind: 'supplement', med_status: 'active', started: '2026-12-01', decision: 'keep' });
 	assert.equal(historyGroups([later], today)[0].state, 'later', 'a kept supplement that starts later still reads later');
@@ -84,16 +84,24 @@ test('each History version of a kept seasonal supplement reads on hold, like its
 	const kept = rec('d3b', { name: 'Vitamin D3', kind: 'supplement', med_status: 'stopped', started: '2025-11-01', stopped: '2026-03-31', decision: 'keep' }, { recorded_at: '2026-11-02T10:00:00Z' });
 	const [group] = historyGroups([first, kept], today);
 	assert.equal(group.state, 'on_hold');
-	assert.deepEqual(group.entries.map(versionState), ['on_hold', 'superseded'], 'the live version agrees with the group; the replaced one stays corrected');
-	assert.equal(keptOnHold(kept.detail), true);
-	assert.equal(versionState({ ...kept, status: 'provisional' }), 'on_hold');
-	assert.equal(versionState({ ...kept, status: 'retracted' }), 'retracted');
-	const ended = (detail: Record<string, unknown>) => versionState(rec('x', { name: 'X', med_status: 'stopped', started: '2025-11-01', stopped: '2026-03-31', ...detail }));
+	assert.deepEqual(group.entries.map((r) => medicationState(r, today)), ['on_hold', 'superseded'], 'the live version agrees with the group; the replaced one stays corrected');
+	assert.equal(medicationState({ ...kept, status: 'provisional' }, today), 'on_hold');
+	assert.equal(medicationState({ ...kept, status: 'retracted' }, today), 'retracted');
+	const ended = (detail: Record<string, unknown>) => medicationState(rec('x', { name: 'X', med_status: 'stopped', started: '2025-11-01', stopped: '2026-03-31', ...detail }), today);
 	assert.equal(ended({ kind: 'supplement', decision: 'stop' }), 'stopped', 'a supplement the person stopped has ended');
 	assert.equal(ended({ kind: 'supplement' }), 'stopped', 'no decision');
 	assert.equal(ended({ kind: 'medication', decision: 'keep' }), 'stopped', 'keep is a supplement decision: an ended medicine still reads ended');
-	assert.equal(versionState(rec('y', { name: 'Y', med_status: 'active', started: '2026-01-01' })), null, 'a taken version needs no word');
-	assert.equal(versionState(rec('z', { name: 'Z', med_status: 'on_hold', started: '2026-01-01' })), 'on_hold');
+});
+
+test('History versions use course dates before calling a kept supplement paused', () => {
+	const today = '2026-11-10';
+	const dates = { name: 'Synthetic supplement', kind: 'supplement', med_status: 'stopped', decision: 'keep' };
+	const taking = rec('taking', { ...dates, started: today, stopped: '2026-12-10' });
+	const later = rec('later', { ...dates, started: '2026-11-11', stopped: '2026-12-10' });
+	const paused = rec('paused', { ...dates, started: '2026-10-10', stopped: today });
+	const unknown = rec('unknown', { ...dates, started: '2026-10-10' });
+	assert.equal(courseDates(unknown).end, 'unknown');
+	assert.deepEqual([taking, later, paused, unknown].map((r) => medicationState(r, today)), ['active', 'later', 'on_hold', 'on_hold']);
 });
 
 test('PGx answers show only for the profile they were asked for, and never on a supplement', () => {
@@ -152,14 +160,14 @@ test('the supplements card lists every live supplement, taken ones first, and re
 	assert.equal(decisionReasonOf({ decision_reason: 'Upset stomach' }), 'Upset stomach');
 	assert.equal(decisionReasonOf({ decision_reason: null }), null);
 	const sup = (detail: Record<string, unknown>) => ({ id: 'x', status: 'current', title: 'X', detail: { kind: 'supplement', ...detail } }) as MedRecord;
-	assert.equal(supplementState(sup({ med_status: 'active', started: '2026-12-01' }), '2026-11-10'), 'later', 'a future start is not stopped');
-	assert.equal(supplementState(sup({ med_status: 'active', started: '2026-01-01' }), '2026-11-10'), 'active');
-	assert.equal(supplementState(sup({ med_status: 'on_hold' }), '2026-11-10'), 'on_hold');
-	assert.equal(supplementState(sup({ med_status: 'active', started: '2025-11-01', stopped: '2026-03-31' }), '2026-11-10'), 'stopped');
+	assert.equal(medicationState(sup({ med_status: 'active', started: '2026-12-01' }), '2026-11-10'), 'later', 'a future start is not stopped');
+	assert.equal(medicationState(sup({ med_status: 'active', started: '2026-01-01' }), '2026-11-10'), 'active');
+	assert.equal(medicationState(sup({ med_status: 'on_hold' }), '2026-11-10'), 'on_hold');
+	assert.equal(medicationState(sup({ med_status: 'active', started: '2025-11-01', stopped: '2026-03-31' }), '2026-11-10'), 'stopped');
 	// a stopped supplement the person decided to keep taking is paused, never ended
-	assert.equal(supplementState(sup({ med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31', decision: 'keep' }), '2026-11-10'), 'on_hold');
-	assert.equal(supplementState(sup({ med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31', decision: 'stop' }), '2026-11-10'), 'stopped');
-	assert.equal(supplementState(sup({ med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31' }), '2026-11-10'), 'stopped', 'no decision');
+	assert.equal(medicationState(sup({ med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31', decision: 'keep' }), '2026-11-10'), 'on_hold');
+	assert.equal(medicationState(sup({ med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31', decision: 'stop' }), '2026-11-10'), 'stopped');
+	assert.equal(medicationState(sup({ med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31' }), '2026-11-10'), 'stopped', 'no decision');
 	assert.equal(decisionReasonOf({ decision_reason: { trust: 'untrusted_text', origin: 'person_note', text: ' ' } }), null);
 });
 

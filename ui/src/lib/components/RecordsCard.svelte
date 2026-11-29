@@ -11,12 +11,14 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import ManualEntry, { type EntryKind } from './ManualEntry.svelte';
 	import { t } from '#lib/i18n/index.svelte';
+	import { courseDates, medicationState } from '#lib/logic/meds';
 
 	let { profile, canWrite, onchange }: { profile: string; canWrite: boolean; onchange?: () => void } = $props();
 	type RK = Exclude<EntryKind, 'observation' | 'smoking'>;
 	const KINDS: RK[] = ['medication', 'condition', 'allergy', 'immunization', 'visit', 'procedure'];
 	const kindName = (k: RK) => (k === 'visit' ? t('h1_ty_visit') : k === 'procedure' ? t('tl_ty_procedure') : t('me_k_' + k));
 	let kind = $state<RK>('medication');
+	const today = new Date().toISOString().slice(0, 10);
 	const recs = new Loader<RecordOut[]>();
 	let adding = $state(false);
 	// the record the dialog corrects
@@ -81,7 +83,13 @@
 		if (d.started) parts.push({ w: t('me_f_start'), d: d.started });
 		else if (r.kind === 'medication') parts.push({ w: t('med_start_unknown') });
 		if (d.stopped) parts.push({ w: t('me_f_stop'), d: d.stopped });
-		else if (r.kind === 'medication' && d.med_status === 'stopped') parts.push({ w: `${t('med_st_stopped')}, ${t('med_end_unknown')}` });
+		if (r.kind === 'medication') {
+			const state = medicationState(r, today);
+			if (state !== 'active') {
+				const label = t('med_st_' + state);
+				parts.push({ w: courseDates(r).end === 'unknown' ? `${label}, ${t('med_end_unknown')}` : label });
+			}
+		}
 		if (d.onset) parts.push({ d: d.onset });
 		if (d.dose_number != null && Number(d.dose_number) > 0) parts.push({ w: `${t('me_f_dosen')} ${d.dose_number}` });
 		if (d.occurred) parts.push({ d: d.occurred });
@@ -102,13 +110,14 @@
 		<NotReady error={recs.error} onretry={load} />
 	{:else}
 		{#each recs.data ?? [] as r (r.id)}
+			{@const details = sub(r)}
 			<div style="padding:5px 0;border-top:1px solid #1c2632">
 				<div class="p2row">
 					<div style="flex:1;min-width:0">
 						<b>{r.title || kindName(kind)}</b>
-						{#if sub(r).length}
+						{#if details.length}
 							<div class="dim" style="font-size:11px">
-								{#each sub(r) as x, i (i)}{i ? ' · ' : ''}{x.w ?? ''}{x.w && x.d ? ' ' : ''}{#if x.d}<span class="num" style="white-space:nowrap">{x.d}</span>{/if}{/each}
+								{#each details as x, i (i)}{i ? ' · ' : ''}{x.w ?? ''}{x.w && x.d ? ' ' : ''}{#if x.d}<span class="num" style="white-space:nowrap">{x.d}</span>{/if}{/each}
 							</div>
 						{/if}
 					</div>
