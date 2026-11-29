@@ -44,6 +44,7 @@ struct Keep {
     medications: usize,
     allergies: usize,
     conditions: usize,
+    past_conditions: usize,
     genome: usize,
     due: usize,
     family: usize,
@@ -61,6 +62,7 @@ impl Keep {
             medications: n("medications"),
             allergies: n("allergies"),
             conditions: n("conditions"),
+            past_conditions: n("past_conditions"),
             genome: n("genome"),
             due: slot(model, "due").len(),
             family: slot(model, "family").len(),
@@ -76,6 +78,7 @@ impl Keep {
             + self.medications
             + self.allergies
             + self.conditions
+            + self.past_conditions
             + self.genome
             + self.due
             + self.family
@@ -300,15 +303,21 @@ impl Sheet<'_> {
         if self.out("records") {
             return;
         }
-        self.heading("sec.conditions");
-        {
-            let all = arr(m, "conditions");
+        for (list, limit, title) in [
+            ("conditions", keep.conditions, "sec.conditions"),
+            ("past_conditions", keep.past_conditions, "sec.past_conditions"),
+        ] {
+            let all = arr(m, list);
+            if list == "past_conditions" && all.is_empty() {
+                continue;
+            }
+            self.heading(title);
             let rows: Vec<Vec<String>> = all
                 .iter()
-                .take(keep.conditions)
+                .take(limit)
                 .map(|c| {
                     vec![
-                        join(&[st(c, "name"), st(c, "verification")], " · "),
+                        join(&[st(c, "name"), st(c, "status"), st(c, "verification")], " · "),
                         st(c, "since").into(),
                         self.cite(&srcs(c)),
                     ]
@@ -789,6 +798,8 @@ pub fn render(model: &Value) -> SummaryPdf {
             keep.calculators -= 1;
         } else if keep.markers > 0 {
             keep.markers -= 1;
+        } else if keep.past_conditions > 0 {
+            keep.past_conditions -= 1;
         } else if keep.medications > 0 {
             keep.medications -= 1;
         } else if keep.allergies > 0 {

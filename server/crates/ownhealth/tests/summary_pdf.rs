@@ -22,6 +22,7 @@ use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
 use ownhealth_ingest_pdf::textcheck::assert_text_layer;
 use ownhealth_ingest_pdf::textlayer::read_pdf;
 use ownhealth_ops::summary_pdf::{MAX_PAGES, render};
+use ownhealth_ops::{ips, shl};
 use ownhealth_rules::summary::{self, LANGS, Options, SPECIALTIES};
 use ownhealth_rules::wording::{SKIP_KEYS, imperative_phrases, lint};
 use ownhealth_rules::{cited, load_pack};
@@ -535,11 +536,10 @@ async fn an_allergy_that_starts_after_the_print_date_is_left_out() -> R {
     Ok(())
 }
 
-/// A diagnosis typed by hand as resolved on a day nobody knows is no longer an active condition, and a
-/// diagnosis or an allergy nobody confirmed prints as a suspicion beside its name, never like a confirmed
-/// one; the IPS narrative says it too. The demo's own rows, all confirmed, print as before.
+/// The sheet and the shared IPS report past diagnoses apart from active conditions. Suspected
+/// diagnoses and allergies carry a label in the reader's language.
 #[tokio::test]
-async fn a_resolved_diagnosis_is_left_out_and_a_suspicion_prints_as_one() -> R {
+async fn past_diagnoses_and_suspicions_read_as_recorded_in_the_sheet_and_ips() -> R {
     let s = seeded().await?;
     let pid = s.pid("sam");
     let src = SrcRef::New(SrcIn {
@@ -560,6 +560,10 @@ async fn a_resolved_diagnosis_is_left_out_and_a_suspicion_prints_as_one() -> R {
             "allergy",
             json!({"substance": "Látex", "criticality": "low", "verification_status": "unconfirmed"}),
         ),
+        (
+            "condition",
+            json!({"text": "Sensitive test condition", "clinical_status": "resolved", "sensitivity": ["mental_health"]}),
+        ),
     ] {
         let mut body = body;
         body["profile_id"] = json!(pid);
@@ -572,7 +576,15 @@ async fn a_resolved_diagnosis_is_left_out_and_a_suspicion_prints_as_one() -> R {
         .await?;
     }
     tx.commit().await?;
-    for (lang, said) in [("en", "suspected, not confirmed"), ("es", "sospecha, sin confirmar")] {
+    for (lang, said, resolved, confirmed) in [
+        ("en", "suspected, not confirmed", "resolved, date unknown", "confirmed"),
+        (
+            "es",
+            "sospecha, sin confirmar",
+            "resuelto, fecha desconocida",
+            "confirmada",
+        ),
+    ] {
         let m = model(&s, pid, &all_scopes(), &opts("gp", lang)).await?;
         let row = |list: &str, key: &str, name: &str| -> Value {
             m[list]
@@ -596,15 +608,63 @@ async fn a_resolved_diagnosis_is_left_out_and_a_suspicion_prints_as_one() -> R {
         assert_eq!(row("allergies", "substance", "Látex")["verification"], said, "{lang}");
         assert_eq!(
             row("allergies", "substance", "Penicillin")["verification"],
-            Value::Null,
+            confirmed,
             "{lang}: a confirmed allergy"
         );
         let text = check_sheet(&m, lang).join("\n");
-        assert!(!text.contains("Bronquitis"), "{lang}: {text}");
+        assert!(text.contains(resolved), "{lang}: {text}");
+        assert!(text.contains("Bronquitis sintética"), "{lang}: {text}");
+        assert!(!text.contains("Sensitive test condition"), "{lang}: {text}");
         for name in ["Migraña sintética", "Látex"] {
             assert!(text.contains(&format!("{name} · {said}")), "{lang}: {name}: {text}");
         }
-        assert!(!text.contains(&format!("Penicillin · {said}")), "{lang}: {text}");
+        assert!(text.contains(&format!("Penicillin · {confirmed}")), "{lang}: {text}");
+        let mut tx = s.pool().begin().await?;
+        let scopes = scope_set(["read:summary", "read:records"]);
+        let shared = ips::build_link(&mut tx, pid, &scopes, lang, as_of()).await?;
+        assert_eq!(shl::sensitive_left_out(&mut tx, pid, &scopes).await?, 1);
+        let bundle = shared.bundle;
+        let sections = bundle["entry"][0]["resource"]["section"]
+            .as_array()
+            .expect("IPS sections");
+        let section = |code| {
+            sections
+                .iter()
+                .find(|s| s["code"]["coding"][0]["code"] == code)
+                .unwrap_or_else(|| panic!("{lang}: missing section {code}"))
+        };
+        let history = section("11348-0");
+        let narrative = history["text"]["div"].as_str().unwrap_or_default();
+        assert!(
+            narrative.contains("Bronquitis sintética") && narrative.contains(resolved),
+            "{lang}: {history}"
+        );
+        assert!(
+            !section("11450-4")["text"]["div"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Bronquitis"),
+            "{lang}"
+        );
+        assert!(
+            section("48765-2")["text"]["div"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(said),
+            "{lang}"
+        );
+        assert!(!bundle.to_string().contains("Sensitive test condition"), "{lang}");
+        let reference = history["entry"][0]["reference"]
+            .as_str()
+            .expect("history entry reference");
+        let resource = &bundle["entry"]
+            .as_array()
+            .expect("IPS entries")
+            .iter()
+            .find(|entry| entry["fullUrl"] == reference)
+            .expect("past Condition resource")["resource"];
+        assert_eq!(resource["clinicalStatus"]["coding"][0]["code"], "resolved");
+        assert!(resource.get("abatementDateTime").is_none());
     }
     Ok(())
 }

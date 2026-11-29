@@ -222,6 +222,17 @@ fn unconfirmed(m: &Map<String, Value>, codes: &[&str], l: &Map<String, Value>) -
     }
 }
 
+fn past_condition_status(c: &Map<String, Value>, labels: &Map<String, Value>) -> Option<String> {
+    match str_of(c, "clinical_status")? {
+        "resolved" => Some(match date_of(c, "abatement") {
+            Some(day) => fill(&label(labels, "past_condition.resolved_on"), &[("date", iso(day))]),
+            None => label(labels, "past_condition.resolved"),
+        }),
+        status @ ("inactive" | "remission") => Some(label(labels, &format!("past_condition.{status}"))),
+        _ => None,
+    }
+}
+
 fn s(m: &Map<String, Value>, k: &str) -> Value {
     m.get(k)
         .and_then(Value::as_str)
@@ -770,6 +781,7 @@ pub async fn read_for(
     });
 
     let mut conditions = Vec::new();
+    let mut past_conditions = Vec::new();
     let mut allergies = Vec::new();
     let mut medications = Vec::new();
     let mut vaccines = Vec::new();
@@ -784,6 +796,22 @@ pub async fn read_for(
                     "src": s(c, "src_id")})
             })
             .collect();
+        for c in list_records(&mut *conn, "condition", profile_id, None, false).await? {
+            if matches!(str_of(&c, "verification_status"), Some("refuted" | "entered-in-error"))
+                || ["onset", "effective_at", "abatement"]
+                    .iter()
+                    .any(|key| date_of(&c, key).is_some_and(|day| day > opts.as_of))
+            {
+                continue;
+            }
+            if let Some(status) = past_condition_status(&c, &l) {
+                past_conditions.push(json!({
+                    "id": c.get("id"), "name": s(&c, "text"), "since": s(&c, "onset"),
+                    "status": status, "verification": unconfirmed(&c, &["provisional", "unconfirmed", "differential"], &l),
+                    "src": s(&c, "src_id"),
+                }));
+            }
+        }
         for a in list_records(&mut *conn, "allergy", profile_id, None, false).await? {
             // the sheet's date: an allergy recorded as starting later is not on it yet
             let started = date_of(&a, "effective_at").is_none_or(|d| d <= opts.as_of);
@@ -796,7 +824,11 @@ pub async fn read_for(
                     "id": a.get("id"),
                     "substance": s(&a, "substance"),
                     "criticality": crit,
-                    "verification": unconfirmed(&a, &["unconfirmed"], &l),
+                    "verification": if str_of(&a, "verification_status") == Some("confirmed") {
+                        json!(label(&l, "allergy_confirmed"))
+                    } else {
+                        unconfirmed(&a, &["unconfirmed", "presumed"], &l)
+                    },
                     "reaction": s(&a, "reaction_text"),
                     "src": s(&a, "src_id"),
                 }));
@@ -920,6 +952,7 @@ pub async fn read_for(
         "state_hash": body["state_hash"],
         "person": person,
         "conditions": conditions,
+        "past_conditions": past_conditions,
         "allergies": allergies,
         "medications": medications,
         "genome": genome,

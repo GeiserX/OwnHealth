@@ -5,6 +5,7 @@
 loinc	section	long_name
 60591-5	document	Patient summary Document
 11450-4	problems	Problem list - Reported
+11348-0	past_problems	History of Past illness note
 48765-2	allergies	Allergies and adverse reactions Document
 10160-0	medications	History of Medication use Narrative
 11369-6	immunizations	History of Immunization note
