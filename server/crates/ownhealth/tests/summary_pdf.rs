@@ -535,6 +535,80 @@ async fn an_allergy_that_starts_after_the_print_date_is_left_out() -> R {
     Ok(())
 }
 
+/// A diagnosis typed by hand as resolved on a day nobody knows is no longer an active condition, and a
+/// diagnosis or an allergy nobody confirmed prints as a suspicion beside its name, never like a confirmed
+/// one; the IPS narrative says it too. The demo's own rows, all confirmed, print as before.
+#[tokio::test]
+async fn a_resolved_diagnosis_is_left_out_and_a_suspicion_prints_as_one() -> R {
+    let s = seeded().await?;
+    let pid = s.pid("sam");
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(pid),
+        ..SrcIn::manual(Some(s.user("alex")))
+    });
+    let mut tx = s.pool().begin().await?;
+    for (kind, body) in [
+        (
+            "condition",
+            json!({"text": "Bronquitis sintética", "onset": "2019-02-01", "clinical_status": "resolved", "verification_status": "confirmed"}),
+        ),
+        (
+            "condition",
+            json!({"text": "Migraña sintética", "onset": "2020-03-01", "clinical_status": "active", "verification_status": "provisional"}),
+        ),
+        (
+            "allergy",
+            json!({"substance": "Látex", "criticality": "low", "verification_status": "unconfirmed"}),
+        ),
+    ] {
+        let mut body = body;
+        body["profile_id"] = json!(pid);
+        add_record(
+            &mut tx,
+            &RecordIn::from_json(kind, body)?,
+            &src,
+            RecordOptions::new("person"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    for (lang, said) in [("en", "suspected, not confirmed"), ("es", "sospecha, sin confirmar")] {
+        let m = model(&s, pid, &all_scopes(), &opts("gp", lang)).await?;
+        let row = |list: &str, key: &str, name: &str| -> Value {
+            m[list]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r[key] == name)
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        assert_eq!(
+            row("conditions", "name", "Bronquitis sintética"),
+            Value::Null,
+            "{lang}: resolved, yet active"
+        );
+        assert_eq!(
+            row("conditions", "name", "Migraña sintética")["verification"],
+            said,
+            "{lang}"
+        );
+        assert_eq!(row("allergies", "substance", "Látex")["verification"], said, "{lang}");
+        assert_eq!(
+            row("allergies", "substance", "Penicillin")["verification"],
+            Value::Null,
+            "{lang}: a confirmed allergy"
+        );
+        let text = check_sheet(&m, lang).join("\n");
+        assert!(!text.contains("Bronquitis"), "{lang}: {text}");
+        for name in ["Migraña sintética", "Látex"] {
+            assert!(text.contains(&format!("{name} · {said}")), "{lang}: {name}: {text}");
+        }
+        assert!(!text.contains(&format!("Penicillin · {said}")), "{lang}: {text}");
+    }
+    Ok(())
+}
+
 /// The check above is not one that cannot fail: a marker printed without its src id is refused.
 #[tokio::test]
 async fn a_value_without_its_src_fails_the_check() -> R {
