@@ -26,7 +26,7 @@
 	import SourceCard from '#lib/components/inbox/SourceCard.svelte';
 	import SourceForm from '#lib/components/inbox/SourceForm.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import { PUSH_KINDS, RECIPE, RECIPES_URL, copyText, heldTotal, quarantineReason } from '#lib/logic/inbox';
+	import { PUSH_KINDS, RECIPE, RECIPES_URL, copyText, heldTotal, inboxSummary, isInbox, quarantineReason } from '#lib/logic/inbox';
 	import { mayManageConnections } from '#lib/logic/connections';
 	import { app, currentProfile } from '#lib/state/app.svelte';
 
@@ -128,11 +128,15 @@
 	const sourceName = (id: string | null) => sources.data?.find((s) => s.id === id)?.label ?? '—';
 	const mailboxOf = (id: string | null) => sources.data?.find((s) => s.id === id)?.config ?? null;
 	const doneFolder = (id: string | null) => String(sources.data?.find((s) => s.id === id)?.config.done_folder ?? 'OwnHealth/Done');
-	const failing = $derived((sources.data ?? []).filter((s) => s.enabled && s.consecutive_failures > 0).length);
+	// The tiles count inboxes a person set up, as the Inbox tile of Import & review does: the weekly ClinVar
+	// check the app adds by itself keeps its own card below and counts on no tile.
+	const summary = $derived(inboxSummary(sources.data));
+	const failing = $derived(summary?.failing ?? 0);
 	// the server's count, not the length of the first page of the list
 	const heldCount = $derived(heldTotal(sources.data));
 	const lastSync = $derived(
 		(sources.data ?? [])
+			.filter(isInbox)
 			.map((s) => s.last_success_at)
 			.filter((x): x is string => !!x)
 			.sort()
@@ -155,7 +159,7 @@
 </PageHeader>
 
 <div class="inbox">
-	<div class="ib"><div><div class="k">{t('fu_sources')}</div><div class="dim d">{t('fu_sources_d')}</div></div><span class="c" class:dim={!sources.data}>{sources.data?.length ?? '—'}</span></div>
+	<div class="ib"><div><div class="k">{t('fu_sources')}</div><div class="dim d">{t('fu_sources_d')}</div></div><span class="c" class:dim={!sources.data}>{summary?.sources ?? '—'}</span></div>
 	<div class="ib"><div><div class="k">{t('fu_failing')}</div><div class="dim d">{t('fu_failing_d')}</div></div><span class="c" style="color:{failing ? 'var(--out)' : 'var(--dim)'}">{sources.data ? failing : '—'}</span></div>
 	<div class="ib"><div><div class="k">{t('fu_quarantine')}</div><div class="dim d">{t('fu_quarantine_d')}</div></div><span class="c" style="color:{heldCount ? 'var(--watch)' : 'var(--dim)'}">{heldCount ?? '—'}</span></div>
 	<div class="ib"><div><div class="k">{t('fu_last_ok')}</div><div class="dim d">{t('fu_last_ok_d')}</div></div><span class="c num" class:dim={!lastSync} style="font-size:12.5px;font-weight:560;white-space:nowrap">{!sources.data ? '—' : lastSync ? ago(lastSync) : t('i2_never')}</span></div>
@@ -202,43 +206,47 @@ Authorization: Bearer {fresh.token.slice(0, 12)}…</pre>
 	<NotReady error={sources.error} onretry={load} />
 {:else if sources.loading && !sources.data}
 	<div class="empty">{t('loading')}</div>
-{:else if !sources.data?.length && !manager}
-	<div class="card"><div class="empty">{t('fu_none_unmanaged')}</div></div>
-{:else if !sources.data?.length}
-	<div class="card"><div class="empty">{t('fu_none')} <button class="btn sm pri" onclick={() => (form = 'new')}>{t('fu_add')}</button></div></div>
 {:else}
-	<div class="srcs">
-		{#each sources.data as s (s.id)}
-			<!-- The edit form takes the card's own place, so the person keeps the context they clicked in. -->
-			{#if form && form !== 'new' && form.id === s.id}
-				<div class="editing">
-					<SourceForm
-						{profiles}
+	<!-- No inbox yet says so, also when the ClinVar check's card is listed under it. -->
+	{#if !summary?.sources && !manager}
+		<div class="card"><div class="empty">{t('fu_none_unmanaged')}</div></div>
+	{:else if !summary?.sources}
+		<div class="card"><div class="empty">{t('fu_none')} <button class="btn sm pri" onclick={() => (form = 'new')}>{t('fu_add')}</button></div></div>
+	{/if}
+	{#if sources.data?.length}
+		<div class="srcs">
+			{#each sources.data as s (s.id)}
+				<!-- The edit form takes the card's own place, so the person keeps the context they clicked in. -->
+				{#if form && form !== 'new' && form.id === s.id}
+					<div class="editing">
+						<SourceForm
+							{profiles}
+							source={s}
+							oncancel={() => closeEdit(s.id)}
+							onsaved={() => {
+								closeEdit(s.id);
+								load();
+							}}
+						/>
+					</div>
+				{:else}
+					<SourceCard
 						source={s}
-						oncancel={() => closeEdit(s.id)}
-						onsaved={() => {
-							closeEdit(s.id);
-							load();
-						}}
+						{profiles}
+						{busy}
+						error={card?.id === s.id ? card.error : null}
+						notice={card?.id === s.id ? card.notice : null}
+						onsync={() => act(() => syncInbox(s.id), tf('fu_sync_queued', { label: s.label }), s.id)}
+						ontoggle={(on) => act(() => updateInbox(s.id, { enabled: on }), undefined, s.id)}
+						onedit={() => (form = s)}
+						ondelete={() => act(() => deleteInbox(s.id))}
+						ontoken={() => token(s)}
+						onchange={load}
 					/>
-				</div>
-			{:else}
-				<SourceCard
-					source={s}
-					{profiles}
-					{busy}
-					error={card?.id === s.id ? card.error : null}
-					notice={card?.id === s.id ? card.notice : null}
-					onsync={() => act(() => syncInbox(s.id), tf('fu_sync_queued', { label: s.label }), s.id)}
-					ontoggle={(on) => act(() => updateInbox(s.id, { enabled: on }), undefined, s.id)}
-					onedit={() => (form = s)}
-					ondelete={() => act(() => deleteInbox(s.id))}
-					ontoken={() => token(s)}
-					onchange={load}
-				/>
-			{/if}
-		{/each}
-	</div>
+				{/if}
+			{/each}
+		</div>
+	{/if}
 {/if}
 
 {#if manager}
