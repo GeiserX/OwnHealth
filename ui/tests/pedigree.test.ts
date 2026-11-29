@@ -205,6 +205,8 @@ test('a required detail that only repeats the kind name is still missing', () =>
 	assert.equal(detailMissing('cancer_other', 'cáncer (otra localización)', names), true);
 	assert.equal(detailMissing('cancer_other', '', names), true);
 	assert.equal(detailMissing('cancer_other', 'lung', names), false);
+	// typed or imported without its accents, it is still only the name
+	assert.equal(detailMissing('cancer_other', 'cancer (otra localizacion)', names), true);
 	// a kind that needs no detail never lacks one
 	assert.equal(detailMissing('cancer_breast', 'Breast cancer', ['breast cancer']), false);
 });
@@ -233,6 +235,8 @@ test('an imported text that only repeats the kind name shows the name once', () 
 	assert.equal(conditionLabel('breast cancer', 'cancer_breast', 'Breast cancer', names), 'breast cancer');
 	assert.equal(conditionLabel('cáncer de mama', 'cancer_breast', ' BREAST CANCER ', names), 'cáncer de mama');
 	assert.equal(conditionLabel('cáncer de mama', 'cancer_breast', 'triple negative', names), 'cáncer de mama: triple negative');
+	// a text with no accents repeats the name too
+	assert.equal(conditionLabel('cáncer de mama', 'cancer_breast', 'cancer de mama', names), 'cáncer de mama');
 
 	const imported = { kind: 'cancer_breast', text: 'Breast cancer', en: 'breast cancer', es: 'cáncer de mama', short_en: 'breast ca.', short_es: 'ca. mama', group: 'cancer', onset_age: 44, onset_approx: false };
 	const ped: Pedigree = { ...rivera, nodes: [node({ id: 'g', relationship: 'MTH', label: { en: 'mother', es: 'madre' }, generation: -1, slot: 35, sex_at_birth: 'female', conditions: [imported] as PedigreeNode['conditions'] })] };
