@@ -16,11 +16,11 @@ You run it yourself.
   <img src="https://raw.githubusercontent.com/GeiserX/OwnHealth/main/docs/images/screenshots/dashboard.png" alt="OwnHealth: the family dashboard in the dark theme, with synthetic data" width="800">
 </p>
 
-**Status: 1.0.0.** Upgrades from every 0.x release keep your data: see [UPGRADING.md](UPGRADING.md) for the steps, and the [changelog](CHANGELOG.md).
+**Status: 1.0.1.** Upgrades from every 0.x release keep your data: see [UPGRADING.md](UPGRADING.md) for the steps, and the [changelog](CHANGELOG.md).
 
 ## What it does
 
-In 1.0.0:
+In 1.0.1:
 
 - One dashboard for the whole family, one profile per person, with OK, Watch, Out, Stale or No data per body system
 - Lab reports read from PDFs into trendable values, each linked to its page and position on the page; anything uncertain waits in a review queue
@@ -41,7 +41,7 @@ In 1.0.0:
 - Passkeys, a hash-chained audit log, each profile's files under its own key, emergency access that opens after a delay once the owner's calendar feed has shown the request (the owner can cancel it), a full export, and restic backups with a scripted restore test
 - Dark theme, Spanish and English, and German, French, Catalan, Italian and Portuguese as beta languages
 
-Limits in 1.0.0. Lab PDFs are read with generic table rules plus one template, for the fictional LabNorte lab. Real lab layouts come later as contributed templates. The LOINC set is a curated subset of 202 codes, so a test outside it waits in review. OCR rows go to review unless a vendor template matches. Only Polar wearable data reach agents; the other vendors stay withheld until their terms allow it ([docs/connectors](docs/connectors/README.md)). No US vendor is verified live yet.
+Limits in 1.0.1. Lab PDFs are read with generic table rules plus one template, for the fictional LabNorte lab. Real lab layouts come later as contributed templates. The LOINC set is a curated subset of 202 codes, so a test outside it waits in review. OCR rows go to review unless a vendor template matches. Only Polar wearable data reach agents; the other vendors stay withheld until their terms allow it ([docs/connectors](docs/connectors/README.md)). No US vendor is verified live yet.
 
 Later: EU formats, a connector SDK and a companion app. See the [roadmap](docs/ROADMAP.md).
 
