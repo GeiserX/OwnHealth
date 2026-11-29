@@ -155,24 +155,25 @@ export function asksSex(rels: { code: string; sex: Sex | null }[], code: string,
  * A pattern's line: its relatives, then the kinds it matched, each with the details its relatives gave
  * for that kind: "mother · maternal aunt · gene variant (BRCA2)". A detail on another kind stays out,
  * so does one on a condition of that kind that does not fire the pattern (with `hits`: a father's
- * stroke at 80 beside the mother's stroke at 50), and one that only repeats the kind's name (an
+ * stroke at 80 beside his or the mother's stroke at 50), and one that only repeats the kind's name (an
  * imported "Breast cancer").
  */
 export function patternWho(
-	p: { members: string[]; rel: string[]; kinds: string[]; hits?: { member: string; kind: string }[] },
-	nodes: { id: string; conditions: { kind: string; text?: string | null }[] }[],
+	p: { members: string[]; rel: string[]; kinds: string[]; hits?: { member: string; kind: string; onset_age: number | null }[] },
+	nodes: { id: string; conditions: { kind: string; text?: string | null; onset_age?: number | null }[] }[],
 	relLabel: (code: string) => string,
 	kindLabel: (kind: string) => string
 ): string {
 	const of = nodes.filter((n) => p.members.includes(n.id));
-	// which relatives a kind fires the pattern for; without hits, every relative named
-	const fires = (id: string, k: string) => !p.hits || p.hits.some((h) => h.member === id && h.kind === k);
+	// whether a condition fires the pattern (the rules read its kind and onset age); without hits, every one
+	const fires = (id: string, c: { kind: string; onset_age?: number | null }) =>
+		!p.hits || p.hits.some((h) => h.member === id && h.kind === c.kind && h.onset_age === (c.onset_age ?? null));
 	const kinds = p.kinds.map((k) => {
 		const details = [
 			...new Set(
-				of.filter((n) => fires(n.id, k)).flatMap((n) =>
+				of.flatMap((n) =>
 					n.conditions
-						.filter((c) => c.kind === k)
+						.filter((c) => c.kind === k && fires(n.id, c))
 						.flatMap((c) => {
 							const d = conditionDetail(c.text, [kindLabel(k), ...kindNames(c)]);
 							return d ? [d] : [];

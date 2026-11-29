@@ -848,8 +848,8 @@ async fn a_family_pattern_names_the_detail_of_the_condition_it_rests_on() -> R {
 }
 
 /// A relative's detail prints only for a condition that fires the pattern: a stroke at 80 is not a
-/// young-onset stroke, so its detail stays out even when another relative's stroke puts the kind in
-/// the pattern.
+/// young-onset stroke, so its detail stays out, even when another relative's stroke puts the kind in
+/// the pattern and even beside the same relative's stroke at 52.
 #[tokio::test]
 async fn a_family_pattern_leaves_out_the_detail_of_a_condition_that_does_not_fire_it() -> R {
     let s = seeded().await?;
@@ -863,7 +863,11 @@ async fn a_family_pattern_leaves_out_the_detail_of_a_condition_that_does_not_fir
         "alex",
         "alex",
         "FTH",
-        vec![condition("mi", 50), with("stroke", 80, "lacunar")],
+        vec![
+            condition("mi", 50),
+            with("stroke", 52, "cardioembolic"),
+            with("stroke", 80, "lacunar"),
+        ],
         None,
     )
     .await?;
@@ -877,7 +881,7 @@ async fn a_family_pattern_leaves_out_the_detail_of_a_condition_that_does_not_fir
         .unwrap_or_default();
     let relatives = row["relatives"].as_str().unwrap_or_default();
     assert!(relatives.contains("mother (ischaemic)"), "{m}");
-    assert!(relatives.contains("father"), "{m}");
+    assert!(relatives.contains("father (cardioembolic)"), "{m}");
     assert!(!relatives.contains("lacunar"), "{m}");
     Ok(())
 }
