@@ -693,6 +693,14 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
                 let ws2 = after.len() - after.trim_start_matches(char::is_whitespace).len();
                 if after[ws2..].starts_with(':') {
                     end += 1 + close + 1 + ws2 + 1;
+                    // on a name label it says whose name it is: `Nombre (del titular):` is someone else's
+                    let words: Vec<&str> = r[..close]
+                        .split(|c: char| !c.is_ascii_lowercase())
+                        .filter(|w| w.len() > 1 && !CONNECTORS.contains(w))
+                        .collect();
+                    of_whom = NAME_KINDS.contains(kind)
+                        && !words.is_empty()
+                        && !PATIENT_WORDS.contains(&words.join(" ").as_str());
                 }
             }
             from = end.max(i + 1);
@@ -755,15 +763,19 @@ fn next_line_value(kind: &str, next: &str) -> Option<String> {
     }
     let ok = match kind {
         "name" | "surname" | "surname2" => {
-            // a section heading, a place or a doctor under the label is not the patient's name
+            // a section heading, a place or a doctor under the label is not the patient's name, nor a
+            // name with a staff word anywhere in it (`PEDRO SANZ GIL (Médico solicitante)`)
+            let mut words = f
+                .split(|c: char| !c.is_ascii_lowercase())
+                .filter(|w| !w.is_empty())
+                .peekable();
             !DIGIT.is_match(v)
                 && !TYPE_WORDS
                     .iter()
                     .any(|(_, ws)| ws.iter().any(|w| has_bounded(&f, w, az)))
                 && !INSTITUTION.iter().any(|w| has_bounded(&f, w, az))
-                && f.split(|c: char| !c.is_ascii_lowercase())
-                    .find(|w| !w.is_empty())
-                    .is_some_and(|w| !STAFF.contains(&w))
+                && words.peek().is_some()
+                && words.all(|w| !STAFF.contains(&w))
         }
         "birth" => parse_date(v).is_some(),
         "collected" | "reported" => parse_datetime(v).is_some(),
@@ -1225,9 +1237,22 @@ mod tests {
             &["Nombre:", "Médico: ALEX RIVERA ORTEGA"],
             &["Nombre:", "Responsable: ALEX RIVERA ORTEGA"],
             &["Nombre:", "Médico solicitante: ALEX RIVERA ORTEGA"],
+            &["Nombre:", "ALEX RIVERA ORTEGA (Médico solicitante)"],
+            &["Nombre:", "RIVERA ORTEGA, ALEX, DR"],
         ] {
             assert_eq!(page(lines).patient_name, None, "{lines:?}");
         }
+        // a doctor under a lone name label does not hide the patient's label after it
+        assert_eq!(
+            page(&[
+                "Nombre:",
+                "PEDRO SANZ GIL (Médico solicitante)",
+                "Paciente: RIVERA ORTEGA, ALEX",
+            ])
+            .patient_name
+            .as_deref(),
+            Some("RIVERA ORTEGA, ALEX")
+        );
         // a staff word or heading before a name label names the doctor
         for lines in [
             &[
@@ -1452,6 +1477,32 @@ mod tests {
                 .patient_name
                 .as_deref(),
             Some("ALEX")
+        );
+        // a qualifier in parentheses names someone else too, also with the name on the next line
+        assert_eq!(page(&["Nombre (del titular): INÉS NAVARRO PRIETO"]).patient_name, None);
+        assert_eq!(page(&["Nombre (titular): INÉS NAVARRO PRIETO"]).patient_name, None);
+        assert_eq!(
+            page(&[
+                "Nombre (del titular):",
+                "INÉS NAVARRO PRIETO",
+                "Paciente: ROSA GIL HERRERA",
+                "F. Nac: 03/09/1984",
+            ])
+            .patient_name
+            .as_deref(),
+            Some("ROSA GIL HERRERA")
+        );
+        // and the patient's own note still reads, as does a note with no word in it
+        assert_eq!(
+            page(&["Nombre (paciente): ALEX RIVERA ORTEGA"]).patient_name.as_deref(),
+            Some("ALEX RIVERA ORTEGA")
+        );
+        assert_eq!(
+            against_full_name(&[
+                "Apellidos (1º y 2º): RIVERA ORTEGA   Nombre: ALEX",
+                "F. Nac: 14/05/1979"
+            ]),
+            "matched"
         );
         // the titular's line before the patient's does not make the page Inés's
         let c = page(&[
