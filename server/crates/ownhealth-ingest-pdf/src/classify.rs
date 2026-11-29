@@ -1075,9 +1075,16 @@ fn all_dates(folded: &str) -> BTreeSet<NaiveDate> {
     out
 }
 
-/// True when any OTHER household member's full name (accent- and case-insensitive, any word order)
-/// or birth date (in any date format `parse_date` reads) appears anywhere on the page.
-pub fn other_member_on_page(lines: &[String], others: &[HouseholdMember<'_>]) -> bool {
+/// True when any OTHER household member's distinguishing full name (accent- and case-insensitive,
+/// any word order, excluding names whose tokens are a subset of the target profile's own name) or
+/// distinguishing birth date (differing from the target profile's birth date, in any date format
+/// `parse_date` reads) appears anywhere on the page.
+pub fn other_member_on_page(
+    lines: &[String],
+    profile_name: &str,
+    profile_birth: Option<NaiveDate>,
+    others: &[HouseholdMember<'_>],
+) -> bool {
     if others.is_empty() {
         return false;
     }
@@ -1088,11 +1095,14 @@ pub fn other_member_on_page(lines: &[String], others: &[HouseholdMember<'_>]) ->
         .filter(|t| t.len() > 1)
         .map(String::from)
         .collect();
+    let own_tokens = name_tokens(profile_name);
     let dates = all_dates(&blob);
     others.iter().any(|other| {
         let want = name_tokens(other.display_name);
-        let name_here = !want.is_empty() && want.is_subset(&tokens);
-        let birth_here = other.birth_date.is_some_and(|d| dates.contains(&d));
+        let name_here = !want.is_empty() && !want.is_subset(&own_tokens) && want.is_subset(&tokens);
+        let birth_here = other
+            .birth_date
+            .is_some_and(|d| Some(d) != profile_birth && dates.contains(&d));
         name_here || birth_here
     })
 }
@@ -1109,7 +1119,7 @@ pub fn identity_match_in_household(
     others: &[HouseholdMember<'_>],
 ) -> &'static str {
     let m = identity_match(page_name, page_birth, profile_name, profile_birth);
-    if m == "matched" && other_member_on_page(lines, others) {
+    if m == "matched" && other_member_on_page(lines, profile_name, profile_birth, others) {
         "hinted"
     } else {
         m
@@ -2359,6 +2369,149 @@ mod tests {
                 &alex_others
             ),
             "matched"
+        );
+    }
+
+    #[test]
+    fn twins_with_shared_birth_date_match_alone_and_hint_together() {
+        let twin_a = ("Lucía Sanz Rivera", Some(d(2015, 2, 1)));
+        let twin_b = ("Mateo Sanz Rivera", Some(d(2015, 2, 1)));
+        let parent = ("Alex Rivera Ortega", Some(d(1979, 5, 14)));
+        let twin_a_others = [
+            HouseholdMember {
+                display_name: twin_b.0,
+                birth_date: twin_b.1,
+            },
+            HouseholdMember {
+                display_name: parent.0,
+                birth_date: parent.1,
+            },
+        ];
+        let check = |lines: &[&str], who: (&str, Option<NaiveDate>), others: &[HouseholdMember<'_>]| {
+            let owned: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+            let c = classify(&owned);
+            identity_match_in_household(&owned, c.patient_name.as_deref(), c.birth_date, who.0, who.1, others)
+        };
+
+        // Single-twin page must auto-match Twin A despite Twin B sharing 2015-02-01.
+        assert_eq!(
+            check(
+                &["Apellidos: SANZ RIVERA", "Nombre: LUCÍA", "F. Nac: 01/02/2015"],
+                twin_a,
+                &twin_a_others
+            ),
+            "matched"
+        );
+
+        // Page naming both twins must downgrade to hinted.
+        assert_eq!(
+            check(
+                &[
+                    "Apellidos: SANZ RIVERA",
+                    "Nombre: LUCÍA",
+                    "F. Nac: 01/02/2015",
+                    "Hermano: MATEO SANZ RIVERA",
+                ],
+                twin_a,
+                &twin_a_others
+            ),
+            "hinted"
+        );
+
+        // Page naming the parent (different name and birth date) next to Twin A must still give hinted.
+        assert_eq!(
+            check(
+                &[
+                    "Apellidos: SANZ RIVERA",
+                    "Nombre: LUCÍA",
+                    "F. Nac: 01/02/2015",
+                    "Tutor: ALEX RIVERA ORTEGA",
+                    "F. Nac: 14/05/1979",
+                ],
+                twin_a,
+                &twin_a_others
+            ),
+            "hinted"
+        );
+        assert_eq!(
+            check(
+                &[
+                    "Apellidos: SANZ RIVERA",
+                    "Nombre: LUCÍA",
+                    "F. Nac: 01/02/2015",
+                    "14/05/1979",
+                ],
+                twin_a,
+                &twin_a_others
+            ),
+            "hinted"
+        );
+    }
+
+    #[test]
+    fn subset_name_household_member_does_not_block_single_patient_match() {
+        let target = ("Alex Rivera Ortega", Some(d(1979, 5, 14)));
+        let shorter = ("Alex Rivera", Some(d(2008, 9, 10)));
+        let target_others = [HouseholdMember {
+            display_name: shorter.0,
+            birth_date: shorter.1,
+        }];
+        let shorter_others = [HouseholdMember {
+            display_name: target.0,
+            birth_date: target.1,
+        }];
+        let check = |lines: &[&str], who: (&str, Option<NaiveDate>), others: &[HouseholdMember<'_>]| {
+            let owned: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+            let c = classify(&owned);
+            identity_match_in_household(&owned, c.patient_name.as_deref(), c.birth_date, who.0, who.1, others)
+        };
+
+        // Single-patient page for "Alex Rivera Ortega" must auto-match even though "Alex Rivera"
+        // is a subset of the target's own name tokens.
+        assert_eq!(
+            check(
+                &["Apellidos: RIVERA ORTEGA", "Nombre: ALEX", "F. Nac: 14/05/1979"],
+                target,
+                &target_others
+            ),
+            "matched"
+        );
+
+        // When the shorter-named member's distinct birth date also appears on the page, downgrade to hinted.
+        assert_eq!(
+            check(
+                &[
+                    "Apellidos: RIVERA ORTEGA",
+                    "Nombre: ALEX",
+                    "F. Nac: 14/05/1979",
+                    "10/09/2008",
+                ],
+                target,
+                &target_others
+            ),
+            "hinted"
+        );
+
+        // Reverse: single-patient page for "Alex Rivera" auto-matches; page also naming Ortega hints.
+        assert_eq!(
+            check(
+                &["Paciente: RIVERA, ALEX", "F. Nac: 10/09/2008"],
+                shorter,
+                &shorter_others
+            ),
+            "matched"
+        );
+        assert_eq!(
+            check(
+                &[
+                    "Paciente: RIVERA, ALEX",
+                    "F. Nac: 10/09/2008",
+                    "Tutor: ALEX RIVERA ORTEGA",
+                ],
+                shorter,
+                &shorter_others
+            ),
+            "hinted"
         );
     }
 
