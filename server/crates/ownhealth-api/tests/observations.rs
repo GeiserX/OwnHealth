@@ -254,6 +254,47 @@ async fn test_trend() -> R {
     Ok(())
 }
 
+/// The biomarker chart's Meds row: a medicine stopped with no stop date is not drawn as running to
+/// today; its annotation has no end and says `end_unknown`. One with a stop date carries no such key.
+#[tokio::test]
+async fn a_medicine_stopped_with_no_end_date_is_not_drawn_to_today() -> R {
+    let a = app().await?;
+    seed(&a).await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    for body in [
+        json!({"profile_id": alex, "name": "Ezetimibe", "started": "2024-05-01", "med_status": "stopped"}),
+        json!({"profile_id": alex, "name": "Rosuvastatin", "started": "2024-06-01", "stopped": "2025-01-01",
+               "med_status": "stopped"}),
+    ] {
+        let r = ownhealth_core::records::RecordIn::from_json("medication", body)?;
+        let src = SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(None)
+        });
+        ownhealth_core::records::add_record(&mut tx, &r, &src, ownhealth_core::records::RecordOptions::new("person"))
+            .await?;
+    }
+    tx.commit().await?;
+    let (s, t) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c&window=P5Y").await?;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    let marks: Vec<(Value, Value, Option<Value>)> = t["annotations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| ["Ezetimibe", "Rosuvastatin"].contains(&m["label"].as_str().unwrap_or_default()))
+        .map(|m| (m["label"].clone(), m["end"].clone(), m.get("end_unknown").cloned()))
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            (json!("Ezetimibe"), Value::Null, Some(json!(true))),
+            (json!("Rosuvastatin"), json!("2025-01-01"), None),
+        ]
+    );
+    Ok(())
+}
+
 /// One LDL printed by a lab, on a document named after that lab.
 async fn lab_row(c: &mut PgConnection, f: &Family, lab: &str, day: &str, value: &str) -> R {
     lab_row_in(c, f, lab, day, value, Some("mg/dL")).await

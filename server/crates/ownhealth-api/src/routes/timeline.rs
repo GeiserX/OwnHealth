@@ -723,10 +723,12 @@ async fn documents(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) ->
     Ok(out)
 }
 
-/// One segment of a bar: `{date, end, label, src, src_label}`.
+/// One segment of a bar: `{date, end, label, src, src_label}`, plus `end_unknown: true` for a course
+/// that ended on a day nobody recorded (its `end` is null, yet it is not running).
 struct Segment {
     date: NaiveDate,
     end: Option<NaiveDate>,
+    end_unknown: bool,
     label: String,
     src: Option<String>,
     src_label: Option<String>,
@@ -734,18 +736,24 @@ struct Segment {
 
 impl Segment {
     fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "date": py_date(&self.date),
             "end": self.end.as_ref().map(py_date),
             "label": self.label,
             "src": self.src,
             "src_label": self.src_label,
-        })
+        });
+        if self.end_unknown {
+            v["end_unknown"] = json!(true);
+        }
+        v
     }
 
-    /// Does the segment touch the window? An open segment runs to today.
+    /// Does the segment touch the window? An open segment runs to today; one whose end nobody knows is
+    /// known to run only on its start.
     fn within(&self, from: Option<NaiveDate>, to: Option<NaiveDate>) -> bool {
-        from.is_none_or(|f| self.end.is_none_or(|e| e >= f)) && to.is_none_or(|t| self.date <= t)
+        let end = self.end.or(self.end_unknown.then_some(self.date));
+        from.is_none_or(|f| end.is_none_or(|e| e >= f)) && to.is_none_or(|t| self.date <= t)
     }
 }
 
@@ -756,8 +764,9 @@ struct Span {
     segments: Vec<Segment>,
 }
 
-/// The bars lane. A condition that is resolved but has no abatement date, or a course that stopped
-/// or is on hold with no stop date, is a one-day segment: it never reads as still running.
+/// The bars lane. A condition that is resolved but has no abatement date is a one-day segment. A course
+/// that stopped or is on hold with no stop date has no end and `end_unknown`: it never reads as still
+/// running, nor as taken on its start day only.
 async fn spans(
     conn: &mut PgConnection,
     pid: Uuid,
@@ -787,6 +796,7 @@ async fn spans(
                 segments: vec![Segment {
                     date: start,
                     end: day(&r, "abatement")?.or(over.then_some(start)),
+                    end_unknown: false,
                     label,
                     src: text(&r, "src_id")?,
                     src_label: text(&r, "label")?,
@@ -812,11 +822,14 @@ async fn spans(
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            // a course on hold is not running now: with no stop date it reads like a stopped one
+            // a course on hold is not running now: with no stop date it reads like a stopped one, whose
+            // end nobody knows
             let stopped = matches!(text(&r, "med_status")?.as_deref(), Some("stopped" | "on_hold"));
+            let end = day(&r, "stopped")?;
             let seg = Segment {
                 date: start,
-                end: day(&r, "stopped")?.or(stopped.then_some(start)),
+                end,
+                end_unknown: end.is_none() && stopped,
                 label,
                 src: text(&r, "src_id")?,
                 src_label: text(&r, "label")?,

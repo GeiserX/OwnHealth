@@ -378,10 +378,12 @@
 							{/each}
 							{#if geo.bars.some((b) => !b.span)}<text x={pl - 7} y={my + 37 + extra} fill={C.axis} font-size="10.5" text-anchor="end">{t('h1_ev_row')}</text>{/if}
 							{#each geo.bars.filter((b) => !b.span) as b, i (i)}
-								<circle cx={b.x} cy={my + 33 + extra} r="4" fill="#c39bd3"><title>{b.label}</title></circle>
+								<!-- a course that ended on a day nobody knows says so, so it never reads as one day's event -->
+								{@const name = b.endUnknown ? `${b.label} · ${t('med_end_unknown')}` : b.label}
+								<circle cx={b.x} cy={my + 33 + extra} r="4" fill="#c39bd3"><title>{name}</title></circle>
 								<!-- left of the dot, unless that would print over the row's own label -->
-								{@const left = b.x - pl > b.label.length * 5.6 + 14}
-								<text x={left ? b.x - 7 : b.x + 7} y={my + 37 + extra} fill="#8a93a5" font-size="10" text-anchor={left ? 'end' : 'start'}>{b.label}</text>
+								{@const left = b.x - pl > name.length * 5.6 + 14}
+								<text x={left ? b.x - 7 : b.x + 7} y={my + 37 + extra} fill="#8a93a5" font-size="10" text-anchor={left ? 'end' : 'start'}>{name}</text>
 							{/each}
 						{/if}
 					</svg>
