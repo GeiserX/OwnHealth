@@ -270,6 +270,53 @@ for (const lang of ['en', 'es'] as const) {
 	});
 }
 
+
+for (const lang of ['en', 'es'] as const) {
+	test('medication strengths stay inside their column at 390 px (' + lang + ')', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		const fixtures = [
+			['Synthetic long strength ' + lang, 'W'.repeat(64)],
+			['Synthetic short strength ' + lang, '400 mg']
+		] as const;
+		for (const [name, strength] of fixtures) {
+			const created = await page.request.post('/api/profiles/lucia/records/medication', {
+				data: { name, strength, started: '2025-01-01' }
+			});
+			expect(created.ok()).toBe(true);
+		}
+		await page.goto('/drug-check?lang=' + lang);
+		const current = page.locator('section[aria-labelledby="med-current"]');
+		for (const [name] of fixtures) await expect(current.getByText(name, { exact: true })).toBeVisible();
+
+		const boxes = await current.evaluate(
+			(section, names) =>
+				names.map((name) => {
+					const row = [...section.querySelectorAll<HTMLElement>('.medrow')].find((el) => el.querySelector('b')?.textContent === name)!;
+					const strength = row.querySelector<HTMLElement>('.str')!.getBoundingClientRect();
+					const column = row.querySelector<HTMLElement>('.p2row > div')!.getBoundingClientRect();
+					const overlaps = [...row.querySelectorAll<HTMLElement>('.acts button')].some((button) => {
+						const action = button.getBoundingClientRect();
+						return strength.left < action.right && strength.right > action.left && strength.top < action.bottom && strength.bottom > action.top;
+					});
+					return {
+						name,
+						inside: strength.left >= column.left - 1 && strength.right <= column.right + 1,
+						overlaps,
+						strength: { left: strength.left, right: strength.right },
+						column: { left: column.left, right: column.right }
+					};
+				}),
+			fixtures.map(([name]) => name)
+		);
+		for (const box of boxes) {
+			expect(box.inside, JSON.stringify(box)).toBe(true);
+			expect(box.overlaps, JSON.stringify(box)).toBe(false);
+		}
+		expect(await page.locator('.view').evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(390);
+		expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+	});
+}
+
 test('on a phone the record dialog fits the screen', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await page.goto('/timeline?lang=es');

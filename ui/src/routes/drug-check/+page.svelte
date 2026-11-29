@@ -215,6 +215,7 @@
 	.str {
 		display: inline-block;
 		max-width: 100%;
+		overflow-wrap: anywhere;
 	}
 	.acts {
 		display: flex;
@@ -229,6 +230,7 @@
 		list-style: none;
 		margin: 4px 0 0;
 		padding: 0 0 0 10px;
+		overflow-wrap: anywhere;
 		border-left: 2px solid var(--line2);
 		font-size: 12px;
 		display: grid;
