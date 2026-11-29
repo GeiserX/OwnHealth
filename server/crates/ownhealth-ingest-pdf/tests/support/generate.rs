@@ -274,7 +274,7 @@ impl Layout {
         }
     }
 
-    /// The `layout` block of the truth (every field but analytes, changes, meta and names).
+    /// The `layout` block of the truth (every field but analytes, changes, meta, names and patient_lines).
     fn as_json(&self) -> Value {
         json!({
             "id": self.id, "lang": self.lang, "lab": self.lab, "header": self.header, "columns": self.columns,

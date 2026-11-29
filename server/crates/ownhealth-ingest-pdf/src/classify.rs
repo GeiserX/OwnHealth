@@ -404,6 +404,10 @@ const INSTITUTION: [&str; 15] = [
 /// a longer label, not a value.
 const CONNECTORS: [&str; 10] = ["de", "del", "la", "el", "y", "e", "of", "the", "and", "du"];
 
+/// The name labels that name the patient by themselves: a staff word claims one only through a connector
+/// (`Médico del paciente:`).
+const PATIENT_LABELS: [&str; 5] = ["paciente", "patient", "patient(in)", "patientin", "patient(e)"];
+
 /// The name-like kinds: the patient's name and surnames.
 const NAME_KINDS: [&str; 3] = ["name", "surname", "surname2"];
 
@@ -538,19 +542,24 @@ static ROLE: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"^\s*(?:{DE}\s+)?(?
 /// A heading line over someone else's block (`DATOS DEL TUTOR LEGAL`, `Datos de la madre:`), folded.
 static THEIR_HEADING: LazyLock<Regex> =
     LazyLock::new(|| rx(&format!(r"^datos\s+{DE}\s+(?:\d+[a-z]{{0,2}}\s+)?{ROLES}[^:]*:?$")));
-/// A line that opens the patient's own block: a heading (`Datos del paciente`, `Datos del menor`) or a line
-/// that starts with the patient label (`Paciente: ...`), folded.
+/// A heading that opens the patient's own block (`Datos del paciente`, `Datos del menor`), folded.
 static OUR_HEADING: LazyLock<Regex> = LazyLock::new(|| {
     rx(&format!(
-        r"^(?:datos\s+(?:{DE}\s+)?(?:paciente|usuari[oa]|menor|personales)\b|paciente\b)"
+        r"^datos\s+(?:{DE}\s+)?(?:paciente|usuari[oa]|menor|personales)\b"
     ))
 });
-/// A role in a birth label's note: `F. Nac. (tutor)` is someone else's, `(edad)` is a note on the date.
+/// A line that starts with the patient label (`Paciente: ...`) opens the patient's block too, when that label
+/// is the patient's (`Paciente (tutor):` is not), folded.
+static PATIENT_LINE: LazyLock<Regex> = LazyLock::new(|| rx(r"^paciente\b"));
+/// A role word names someone else: in a birth label's note (`F. Nac. (tutor):`), at the start of a birth value
+/// (`(tutor) 14/05/1979`) or before the colon of a label inside the line. `(edad)` is a note on the date.
 static ROLE_WORD: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"\b{ROLES}")));
 /// The rest of a line-start label with no colon, read as its value: it opens with `de` or a note and
 /// reaches a colon (`Apellidos de quien firma (tutor): ...`). No whose-rule above parsed it, so it is
 /// nobody's name or birth date.
 static LABEL_TAIL: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:del?\b|\()[^:]*:"));
+/// The words between a label inside the line and its colon, no digits in them (`del padre, madre o tutor:`).
+static TO_COLON: LazyLock<Regex> = LazyLock::new(|| rx(r"^[^:\d]{1,60}:"));
 /// The qualifiers of a name label that still name the patient (`Nombre del usuario:` on public health cards).
 const PATIENT_WORDS: [&str; 4] = ["paciente", "la paciente", "usuario", "usuaria"];
 
@@ -676,13 +685,19 @@ pub fn label_values(line: &str) -> Vec<(&'static str, String)> {
 /// The last word before the label, connectors skipped, is a staff word (`Médico del paciente:`,
 /// `Médico   Nombre:`). After a colon on the line the words are the previous label's value, so a title
 /// that ends it (`Medico: SANZ GIL, DR Paciente:`) is that doctor's; a role word there (`... Médico
-/// Nombre:`) still names the doctor.
-fn after_staff_word(before: &str) -> bool {
+/// Nombre:`) still names the doctor. A label that names the patient by itself is the doctor's only when a
+/// connector joins it to the staff word: `SANZ GIL, FACULTATIVO   Paciente:` is the patient's.
+fn after_staff_word(before: &str, patient_label: bool) -> bool {
     let (own, in_value) = before.rfind(':').map_or((before, false), |k| (&before[k + 1..], true));
-    own.rsplit(|c: char| !c.is_ascii_lowercase())
-        .filter(|w| !w.is_empty())
-        .find(|w| !CONNECTORS.contains(w))
-        .is_some_and(|w| STAFF.contains(&w) && !(in_value && TITLES.contains(&w)))
+    let mut joined = false;
+    for w in own.rsplit(|c: char| !c.is_ascii_lowercase()).filter(|w| !w.is_empty()) {
+        if CONNECTORS.contains(&w) {
+            joined = true;
+            continue;
+        }
+        return STAFF.contains(&w) && !(in_value && TITLES.contains(&w)) && (joined || !patient_label);
+    }
+    false
 }
 
 /// Every label on the line with its value, empty values included, in line order.
@@ -720,24 +735,37 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
                 && close <= 24
                 && !r[..close].contains([':', '('])
             {
-                // a short note after the label, before its colon or with none: `Fecha de nacimiento (edad):`.
-                // On a name label it says whose name it is (`Nombre (del titular):` is someone else's); on a
-                // birth label only a role does (`F. Nac. (tutor)`)
-                let note = &r[..close];
-                let words: Vec<&str> = note
-                    .split(|c: char| !c.is_ascii_lowercase())
-                    .filter(|w| w.len() > 1 && !CONNECTORS.contains(w))
-                    .collect();
-                of_whom = if NAME_KINDS.contains(kind) {
-                    !words.is_empty() && !PATIENT_WORDS.contains(&words.join(" ").as_str())
-                } else {
-                    *kind == "birth" && ROLE_WORD.is_match(note)
-                };
+                // a short note between the label and its colon: `Fecha de nacimiento (edad): ...`. With no colon
+                // after it the note stays in the value, where the value rules read it
                 let after = &r[close + 1..];
                 let ws2 = after.len() - after.trim_start_matches(char::is_whitespace).len();
                 if after[ws2..].starts_with(':') {
                     end += 1 + close + 1 + ws2 + 1;
+                    // on a name label it says whose name it is: `Nombre (del titular):` is someone else's; on a
+                    // birth label only a role does (`F. Nac. (tutor):`)
+                    let note = &r[..close];
+                    let words: Vec<&str> = note
+                        .split(|c: char| !c.is_ascii_lowercase())
+                        .filter(|w| w.len() > 1 && !CONNECTORS.contains(w))
+                        .collect();
+                    of_whom = if NAME_KINDS.contains(kind) {
+                        !words.is_empty() && !PATIENT_WORDS.contains(&words.join(" ").as_str())
+                    } else {
+                        *kind == "birth" && ROLE_WORD.is_match(note)
+                    };
                 }
+            }
+            // a label inside the line with no colon after it is dropped below, unless words that name someone
+            // else lead to its colon (`Nombre del padre, madre o tutor:`, `Nombre tutor:`): then it is their
+            // label, and it ends the value before it
+            if i != 0
+                && WHOSE_KINDS.contains(kind)
+                && !f[i..end].contains(':')
+                && let Some(m) = TO_COLON.find(&f[end..])
+                && ROLE_WORD.is_match(m.as_str())
+            {
+                end += m.end();
+                of_whom = true;
             }
             from = end.max(i + 1);
             let (a, b) = (char_at(&f, i), char_at(&f, end));
@@ -754,11 +782,8 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
             let role = no_colon && WHOSE_KINDS.contains(kind) && ROLE.is_match(&f[end..]);
             taken.push((a, b));
             // still taken: a doctor's name label ends the value before it, it is just never read
-            let kind = if of_whom || role || (NAME_KINDS.contains(kind) && after_staff_word(&f[..i])) {
-                &"other"
-            } else {
-                kind
-            };
+            let staff = NAME_KINDS.contains(kind) && after_staff_word(&f[..i], PATIENT_LABELS.contains(lab));
+            let kind = if of_whom || role || staff { &"other" } else { kind };
             hits.push((a, b, kind, no_colon));
         }
     }
@@ -779,11 +804,12 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
             continue;
         }
         let mut kind: &'static str = LABELS.iter().find(|(k, _)| k == kind).map_or("name", |(k, _)| k);
-        // the rest of a label read as its value, and a name that opens with a note (`Nombre: (tutor) ...`),
-        // are nobody's name or birth date
+        // the rest of a label read as its value, a name that opens with a note (`Nombre: (tutor) ...`) and a
+        // birth date that opens with a role (`F. Nac.: (tutor) ...`) are nobody's name or birth date
         let fv = fold(&value);
         if (*no_colon && WHOSE_KINDS.contains(&kind) && LABEL_TAIL.is_match(&fv))
             || (NAME_KINDS.contains(&kind) && fv.starts_with('('))
+            || (kind == "birth" && opens_with_role(&fv))
         {
             kind = "other";
         }
@@ -792,13 +818,22 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
     out
 }
 
+/// A folded value that opens with a note naming a role (`(tutor) 14/05/1979`); `(edad)` names none.
+fn opens_with_role(f: &str) -> bool {
+    f.strip_prefix('(')
+        .and_then(|r| r.find(')').map(|k| &r[..k]))
+        .is_some_and(|note| ROLE_WORD.is_match(note))
+}
+
 /// The value printed on the line after a label that stands alone at the end of its line: only a line
 /// that holds no label itself, and only when it reads as that kind of value. A name of one word comes
-/// back too; `classify` uses it only next to surnames read on the page.
+/// back too; `classify` uses it only next to surnames read on the page. A block heading (`DATOS DEL TUTOR`) is
+/// never a value.
 fn next_line_value(kind: &str, next: &str) -> Option<String> {
     let v = strip_chars(next, " :|;,\t");
     let f = fold(v);
-    if v.is_empty() || !scan(next).is_empty() || labelish(&f) {
+    if v.is_empty() || !scan(next).is_empty() || labelish(&f) || OUR_HEADING.is_match(&f) || THEIR_HEADING.is_match(&f)
+    {
         return None;
     }
     let ok = match kind {
@@ -819,7 +854,7 @@ fn next_line_value(kind: &str, next: &str) -> Option<String> {
                 && words.peek().is_some()
                 && words.all(|w| !STAFF.contains(&w))
         }
-        "birth" => parse_date(v).is_some(),
+        "birth" => parse_date(v).is_some() && !opens_with_role(&f),
         "collected" | "reported" => parse_datetime(v).is_some(),
         "sample" => v.split_whitespace().next().is_some_and(|t| DIGIT.is_match(t)),
         _ => false,
@@ -885,7 +920,9 @@ pub fn classify(lines: &[String]) -> Classification {
     let mut theirs = false;
     for (n, line) in lines.iter().enumerate() {
         let head = folded[n].trim();
-        if OUR_HEADING.is_match(head) {
+        let ours = OUR_HEADING.is_match(head)
+            || (PATIENT_LINE.is_match(head) && scan(line).first().is_some_and(|(k, _)| *k == "name"));
+        if ours {
             theirs = false;
         } else if THEIR_HEADING.is_match(head) {
             theirs = true;
@@ -1221,6 +1258,12 @@ mod tests {
                 "Medico: SANZ GIL, DR Paciente: RIVERA ORTEGA, ALEX",
                 "F. Nac: 14/05/1979",
             ],
+            // a staff word before the patient's own label, with no `del` joining them, is not that label's
+            &[
+                "Solicitante: PEDRO SANZ GIL, FACULTATIVO   Paciente: RIVERA ORTEGA, ALEX",
+                "F. nacimiento: 14/05/1979",
+            ],
+            &["Médico   Paciente: RIVERA ORTEGA, ALEX", "F. Nac: 14/05/1979"],
             // a doctor's heading before the patient's line does not hide it
             &[
                 "Médico   Nombre: PEDRO SANZ GIL",
@@ -1335,6 +1378,10 @@ mod tests {
             ],
             &[
                 "F. Nac: 14/05/1979   Médico   Nombre: PEDRO SANZ GIL",
+                "Paciente: RIVERA ORTEGA, ALEX",
+            ],
+            &[
+                "Servicio: HEMATOLOGÍA, Médico Nombre: PEDRO SANZ GIL",
                 "Paciente: RIVERA ORTEGA, ALEX",
             ],
         ] {
@@ -1613,6 +1660,7 @@ mod tests {
             "Apellidos del paciente",
             "Apellido del paciente",
             "Apellido de la paciente",
+            "Apellidos del/de la paciente",
         ] {
             assert_eq!(
                 against_full_name(&[&format!("{label}: RIVERA ORTEGA   Nombre: ALEX"), "F. Nac: 14/05/1979"]),
@@ -1699,6 +1747,32 @@ mod tests {
             assert_ne!(against_full_name(&lines), "matched", "{lines:?}");
             assert_eq!(against_child(&lines), "matched", "{lines:?}");
         }
+        // a guardian's label on the patient's line ends the patient's name, also one no whose-rule parses
+        for (line, name) in [
+            (
+                "Paciente: LUCÍA SANZ RIVERA Nombre del tutor/a: ALEX RIVERA ORTEGA",
+                "LUCÍA SANZ RIVERA",
+            ),
+            (
+                "Paciente: LUCÍA SANZ RIVERA Nombre del padre, madre o tutor: ALEX RIVERA ORTEGA",
+                "LUCÍA SANZ RIVERA",
+            ),
+            (
+                "Paciente: LUCÍA SANZ Nombre del padre, madre o tutor: ALEX RIVERA ORTEGA",
+                "LUCÍA SANZ",
+            ),
+            ("Paciente: LUCÍA SANZ Nombre tutor: ALEX RIVERA ORTEGA", "LUCÍA SANZ"),
+            (
+                "Paciente: LUCÍA SANZ Apellidos de quien firma (tutor): RIVERA ORTEGA",
+                "LUCÍA SANZ",
+            ),
+            (
+                "Paciente: LUCÍA SANZ F. Nac. (del padre, madre o tutor legal): 14/05/1979",
+                "LUCÍA SANZ",
+            ),
+        ] {
+            assert_eq!(page(&[line]).patient_name.as_deref(), Some(name), "{line}");
+        }
         // another Alex: the guardian's surnames never complete the patient's given name
         let lines = [
             "Apellidos del tutor RIVERA ORTEGA",
@@ -1772,6 +1846,35 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(against_child(&lines), "matched");
+        // a heading under a lone name label is no name, and the patient's label after it still reads
+        let lines = [
+            "Nombre:",
+            "DATOS DEL TUTOR",
+            "Nombre y apellidos: ALEX RIVERA ORTEGA",
+            "F. Nac: 14/05/1979",
+            "Paciente: LUCÍA SANZ RIVERA",
+            "F. Nac: 01/02/2015",
+        ];
+        assert_eq!(page(&lines).patient_name.as_deref(), Some("LUCÍA SANZ RIVERA"));
+        assert_eq!(against_child(&lines), "matched");
+        assert_eq!(
+            page(&["Nombre:", "DATOS DEL PACIENTE", "Nombre: LUCÍA SANZ RIVERA"])
+                .patient_name
+                .as_deref(),
+            Some("LUCÍA SANZ RIVERA")
+        );
+        // a patient label qualified for the guardian does not end the guardian's block
+        for qualified in ["Paciente (tutor):", "Paciente del tutor: SÍ", "Paciente tutor"] {
+            let lines: Vec<&str> = ["DATOS DEL TUTOR", qualified]
+                .iter()
+                .chain(&alex)
+                .chain(&["DATOS DEL PACIENTE"])
+                .chain(&lucia)
+                .copied()
+                .collect();
+            assert_ne!(against_full_name(&lines), "matched", "{lines:?}");
+            assert_eq!(against_child(&lines), "matched", "{lines:?}");
+        }
         // a heading for the patient's own data reads as usual
         let lines: Vec<&str> = ["Datos del paciente"].iter().chain(&alex).copied().collect();
         assert_eq!(against_full_name(&lines), "matched");
@@ -1789,6 +1892,8 @@ mod tests {
             "Fecha de nacimiento (tutor): 14/05/1979",
             "F. Nac. (del padre) 14/05/1979",
             "F. Nac. tutor: 14/05/1979",
+            // the note at the start of the value
+            "F. Nac.: (tutor) 14/05/1979",
             // a note too long to read as one
             "F. Nac. (del padre, madre o tutor legal): 14/05/1979",
         ] {
@@ -1804,12 +1909,21 @@ mod tests {
                 "{guardian}"
             );
         }
+        // and on the line under the label
+        assert_eq!(page(&["F. Nac.:", "(tutor) 14/05/1979"]).birth_date, None);
+        assert_eq!(
+            page(&["F. Nac.:", "(tutor) 14/05/1979", "Fecha de nacimiento: 01/02/2015"]).birth_date,
+            Some(d(2015, 2, 1))
+        );
+        assert_eq!(page(&["F. Nac.:", "(edad) 01/02/2015"]).birth_date, Some(d(2015, 2, 1)));
         // the patient's own birth labels still read, notes included
         for line in [
             "Fecha de nacimiento del paciente: 01/02/2015",
             "Fecha de nacimiento de la paciente: 01/02/2015",
+            "Fecha de nacimiento del/de la paciente: 01/02/2015",
             "F. Nac. (paciente): 01/02/2015",
             "Fecha de nacimiento (edad): 01/02/2015 (10 años)",
+            "F. Nac.: (edad) 01/02/2015",
             "Paciente: LUCÍA SANZ RIVERA Fecha de nacimiento del paciente: 01/02/2015",
         ] {
             assert_eq!(page(&[line]).birth_date, Some(d(2015, 2, 1)), "{line}");
@@ -1837,6 +1951,8 @@ mod tests {
         for guardian in [
             "Fecha de nacimiento de quien firma (tutor): 14/05/1979",
             "F. Nac. del/de la tutor/a: 14/05/1979",
+            // a note too long to read as one, that names no role
+            "Fecha de nacimiento (de quien firma el documento): 14/05/1979",
         ] {
             assert_eq!(page(&[guardian]).birth_date, None, "{guardian}");
         }
