@@ -469,6 +469,13 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
         ),
         (&json!("resolved"), &Value::Null, &json!("confirmed"))
     );
+    let (s, undated) = add(
+        "condition",
+        json!({"text": "Sinusitis sintética", "clinical_status": "resolved"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{undated}");
+    assert!(undated["detail"]["onset"].is_null());
     let (s, guess) = add(
         "condition",
         json!({"text": "Asma sintética", "onset": "2021-05-03", "clinical_status": "inactive",
@@ -514,16 +521,18 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
     let (s, out) = add("allergy", json!({"substance": "X", "criticality": "severe"})).await?;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
 
-    for (lang, resolved, suspected) in [
+    for (lang, resolved, suspected, recorded) in [
         (
             "en",
             "confirmed by a doctor · resolved, date unknown",
             "suspected, not confirmed · inactive",
+            "suspected, not confirmed · resolved, date unknown · recorded on ",
         ),
         (
             "es",
             "confirmado por un médico · resuelto, fecha desconocida",
             "sospecha, sin confirmar · inactivo",
+            "sospecha, sin confirmar · resuelto, fecha desconocida · registrado el ",
         ),
     ] {
         let (s, tl) = get(a, "alex", &format!("/profiles/lucia/timeline?lang={lang}")).await?;
@@ -538,6 +547,11 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
         };
         assert_eq!(detail("Bronquitis sintética"), Some(json!(resolved)), "{lang}: {tl}");
         assert_eq!(detail("Asma sintética"), Some(json!(suspected)), "{lang}: {tl}");
+        let undated = detail("Sinusitis sintética").expect("a diagnosis with no onset or end date still appears");
+        assert!(
+            undated.as_str().unwrap_or_default().starts_with(recorded),
+            "{lang}: {undated}"
+        );
     }
     // with the day it ended, the timeline names that day
     let oid = over["id"].as_str().unwrap_or_default();
