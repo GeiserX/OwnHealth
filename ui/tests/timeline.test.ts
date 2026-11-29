@@ -17,6 +17,16 @@ test('a resolved condition with no abatement date is a one-day dot, never an ope
 	assert.deepEqual([b.span, b.ongoing], [false, false]);
 });
 
+test('a course that ended on a day nobody knows is a dot marked end-unknown, never an open bar', () => {
+	const [b] = buildBars([{ date: '2024-03-01', end: null, end_unknown: true, label: 'Omeprazole' }], x, '2026-11-10');
+	assert.deepEqual([b.span, b.ongoing, b.endUnknown], [false, false, true]);
+	assert.equal(b.x2, b.x, 'it is not drawn to today');
+	const [open] = buildBars([{ date: '2024-03-01', end: null, label: 'Omeprazole' }], x, '2026-11-10');
+	assert.deepEqual([open.ongoing, open.endUnknown], [true, false]);
+	// on the biomarker chart, one that started before the axis is outside it: only its start is known
+	assert.deepEqual(buildBars([{ date: '2020-03-01', end: null, end_unknown: true, label: 'Omeprazole' }], x, '2026-11-10', '2021-01-01'), []);
+});
+
 test('the courses of one medicine share its row: the pause is a gap, the current course is open', () => {
 	const bars = buildBars(
 		[
@@ -92,10 +102,15 @@ test('a lane with only courses after today is no lane, and a later course never 
 import { segRange } from '../src/lib/logic/lane.ts';
 
 test('a course that starts after today reads "from <day>", never "<day> – now"', () => {
-	const w = { now: 'now', from: 'from' };
+	const w = { now: 'now', from: 'from', unknown: 'end date unknown' };
 	assert.equal(segRange({ date: '2099-03-01', end: null }, '2026-11-12', w), 'from 2099-03-01');
 	assert.equal(segRange({ date: '2026-03-10', end: null }, '2026-11-12', w), '2026-03-10 – now');
 	assert.equal(segRange({ date: '2026-11-12', end: null }, '2026-11-12', w), '2026-11-12 – now');
 	assert.equal(segRange({ date: '2099-03-01', end: '2099-04-01' }, '2026-11-12', w), '2099-03-01 – 2099-04-01');
 	assert.equal(segRange({ date: '2024-03-01', end: '2024-03-01' }, '2026-11-12', w), '2024-03-01');
+});
+
+test('a course that ended on a day nobody knows reads "<start> – end date unknown", never one day', () => {
+	const w = { now: 'now', from: 'from', unknown: 'end date unknown' };
+	assert.equal(segRange({ date: '2024-03-01', end: null, end_unknown: true }, '2026-11-12', w), '2024-03-01 – end date unknown');
 });

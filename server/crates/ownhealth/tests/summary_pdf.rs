@@ -788,6 +788,51 @@ async fn a_recorded_decision_prints_beside_its_medicine_without_its_reason() -> 
     Ok(())
 }
 
+/// A medicine or a supplement whose start nobody recorded prints the sheet's own word for an unknown
+/// start in the Since column, in every language, never an empty cell.
+#[tokio::test]
+async fn a_medicine_with_no_start_prints_start_unknown() -> R {
+    let s = seeded().await?;
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(s.pid("lucia")),
+        ..SrcIn::manual(Some(s.user("alex")))
+    });
+    let mut tx = s.pool().begin().await?;
+    for (kind, name) in [
+        ("medication", "Undated medicine 7f2a"),
+        ("supplement", "Undated supplement 7f2a"),
+    ] {
+        let r = RecordIn::from_json(
+            "medication",
+            json!({"profile_id": s.pid("lucia"), "kind": kind, "name": name, "med_status": "active"}),
+        )?;
+        add_record(&mut tx, &r, &src, RecordOptions::new("person")).await?;
+    }
+    tx.commit().await?;
+    for lang in LANGS {
+        let word = tpl(&["start_unknown"], lang);
+        assert!(!word.is_empty(), "{lang}: no start_unknown template");
+        let m = model(&s, s.pid("lucia"), &all_scopes(), &opts("gp", lang)).await?;
+        for name in ["Undated medicine 7f2a", "Undated supplement 7f2a"] {
+            let row = m["medications"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|x| x["name"] == name)
+                .ok_or_else(|| anyhow::anyhow!("{lang}: no row {name}"))?;
+            assert_eq!(row["since"], word, "{lang} {name}");
+        }
+        // the narrow column wraps the word, so it is read across the lines
+        let text = check_sheet(&m, lang).join(" ");
+        let words: Vec<&str> = text.split_whitespace().collect();
+        assert!(
+            word.split_whitespace().all(|w| words.contains(&w)),
+            "{lang}: {word:?} not printed in {text}"
+        );
+    }
+    Ok(())
+}
+
 /// A relative's condition detail (which gene, which cancer) prints beside them in the pattern that
 /// condition feeds: "mother (BRCA2 c.5946del)". A detail on a condition the pattern does not rest on
 /// stays out, a relative whose condition has none prints alone, and so does one whose text only
