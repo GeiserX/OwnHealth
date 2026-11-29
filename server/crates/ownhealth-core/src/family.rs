@@ -35,6 +35,10 @@ pub const SENSITIVITY_TAG: &str = "urn:ownhealth:sensitivity";
 /// An approximate onset age travels as `onsetString` with this prefix (`~52`): FHIR R4 Age has no
 /// "about" comparator.
 pub const APPROX: &str = "~";
+/// The catalog kind used to restore a condition from an OwnHealth export.
+pub const CONDITION_KIND_EXTENSION: &str =
+    "https://raw.githubusercontent.com/GeiserX/OwnHealth/main/data/family/fhir-condition-kind.json";
+pub const MAX_CONDITION_DETAIL_CHARS: usize = 200;
 const SEXES: [&str; 3] = ["female", "male", "unknown"];
 const MAX_CONDITIONS: usize = 40;
 
@@ -406,8 +410,13 @@ impl MemberIn {
                 return invalid(format!("conditions: unknown kind {:?}", c.kind));
             };
             c.text = c.text.take().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-            if c.text.as_ref().is_some_and(|t| t.chars().count() > 200) {
-                return invalid("conditions: text at most 200 characters".into());
+            if c.text
+                .as_ref()
+                .is_some_and(|t| t.chars().count() > MAX_CONDITION_DETAIL_CHARS)
+            {
+                return invalid(format!(
+                    "conditions: text at most {MAX_CONDITION_DETAIL_CHARS} characters"
+                ));
             }
             if kind.kind == "other" && c.text.is_none() {
                 return invalid("conditions: a condition of kind other needs its text".into());
@@ -470,14 +479,10 @@ fn age(value: i32) -> Value {
     json!({"value": value, "unit": "a", "system": UCUM, "code": "a"})
 }
 
-/// The FamilyMemberHistory we store for a version we create. The export adds `patient` and `meta`.
-pub fn fhir(m: &MemberIn) -> Result<Value> {
+/// Build the conditions of a locally generated FamilyMemberHistory from the stored projection.
+pub fn fhir_conditions(conditions: &[FamilyCondition]) -> Result<Vec<Value>> {
     let cat = catalog()?;
-    let rel = cat
-        .relationship(&m.relationship)
-        .ok_or_else(|| Error::Invalid(format!("relationship: unknown code {:?}", m.relationship)))?;
-    let conditions: Vec<Value> = m
-        .conditions
+    Ok(conditions
         .iter()
         .map(|c| {
             let label = cat.condition(&c.kind).map_or(c.kind.as_str(), ConditionKind::fhir_text);
@@ -485,8 +490,8 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
                 (Some(system), Some(code)) => vec![json!({"system": system, "code": code})],
                 _ => vec![],
             };
-            // a coded kind keeps its own name as the concept and sends the detail as a note, so a
-            // reader that shows code.text sees "cancer (other site)", not "lung"; kind other is its text
+            // Catalog conditions carry their label and an optional note. For other, the detail
+            // is the name of the condition.
             let (text, note) = match c.text.as_deref() {
                 Some(t) if c.kind == "other" => (t, None),
                 t => (label, t),
@@ -496,6 +501,10 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
             code.insert("text".into(), json!(text));
             let mut out = Map::new();
             out.insert("code".into(), drop_empty(code));
+            out.insert(
+                "extension".into(),
+                json!([{"url": CONDITION_KIND_EXTENSION, "valueString": c.kind}]),
+            );
             if let Some(n) = note {
                 out.insert("note".into(), json!([{"text": n}]));
             }
@@ -510,7 +519,15 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
             }
             Value::Object(out)
         })
-        .collect();
+        .collect())
+}
+
+/// The FamilyMemberHistory we store for a version we create. The export adds `patient` and `meta`.
+pub fn fhir(m: &MemberIn) -> Result<Value> {
+    let cat = catalog()?;
+    let rel = cat
+        .relationship(&m.relationship)
+        .ok_or_else(|| Error::Invalid(format!("relationship: unknown code {:?}", m.relationship)))?;
     let mut r = Map::new();
     r.insert("resourceType".into(), json!("FamilyMemberHistory"));
     // the sensitivity travels with the export, so an import of it stays hidden without read:sensitive.
@@ -558,7 +575,7 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
         }
         _ => {}
     }
-    r.insert("condition".into(), json!(conditions));
+    r.insert("condition".into(), json!(fhir_conditions(&m.conditions)?));
     Ok(drop_empty(r))
 }
 

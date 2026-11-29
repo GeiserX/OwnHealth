@@ -22,11 +22,13 @@ use std::io::{self, Read, Seek, Write};
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use futures::TryStreamExt;
 use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
+use ownhealth_core::family::{self, FamilyCondition};
 use ownhealth_core::pyjson::{py_date, py_isoformat_utc};
 use ownhealth_core::{Error, Result};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, PgConnection, Row};
 use tempfile::SpooledTempFile;
 use uuid::Uuid;
@@ -361,30 +363,56 @@ pub async fn export_profile<W: Write + Seek>(
     let (fhir_tables, raw_tables) = tables(conn).await?;
     let mut cites: HashMap<String, Vec<String>> = HashMap::new();
     let mut counts = Map::new();
+    type FhirRow = (
+        String,
+        Option<Value>,
+        Option<String>,
+        Option<String>,
+        Option<Json<Vec<FamilyCondition>>>,
+    );
     for table in &fhir_tables {
-        let cols = columns(conn, table).await?;
-        let status = if cols.contains("status") {
-            "status::text"
+        let q = if table == family::TABLE {
+            // An edited review item generates a fresh snapshot while keeping the import provenance.
+            // Compare against the received FHIR to preserve untouched imports, including those accepted in review.
+            "select m.id::text, m.fhir, m.status, m.src_id, case when s.kind <> 'fhir_import' or ( \
+               m.accepted_by = 'person' and exists ( \
+                 select 1 from review_item ri where ri.document_id = s.document_id and ri.profile_id = m.profile_id \
+                 and ri.kind = 'fhir_unmapped' and ri.payload->>'projection' = 'family_member' \
+                 and m.id = any(ri.result_ids) and ri.payload #> '{member,fhir}' is distinct from m.fhir \
+               ) \
+             ) then m.conditions end \
+             from family_member m join src s on s.id = m.src_id where m.profile_id = $1 order by m.id"
+                .to_string()
         } else {
-            "null::text"
+            let cols = columns(conn, table).await?;
+            let status = if cols.contains("status") {
+                "status::text"
+            } else {
+                "null::text"
+            };
+            let src = if cols.contains("src_id") {
+                "src_id::text"
+            } else {
+                "null::text"
+            };
+            format!(
+                "select id::text, fhir, {status}, {src}, null::jsonb from {} where profile_id = $1 order by id",
+                quote(table)
+            )
         };
-        let src = if cols.contains("src_id") {
-            "src_id::text"
-        } else {
-            "null::text"
-        };
-        let q = format!(
-            "select id::text, fhir, {status}, {src} from {} where profile_id = $1 order by id",
-            quote(table)
-        );
-        let mut rows = sqlx::query_as::<_, (String, Option<Value>, Option<String>, Option<String>)>(AssertSqlSafe(q))
+        let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
-        while let Some((id, fhir, status, src_id)) = rows.try_next().await? {
+        while let Some((id, fhir, status, src_id, family_conditions)) = rows.try_next().await? {
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),
             };
+            if let Some(Json(conditions)) = family_conditions
+                && !conditions.is_empty()
+            {
+                res.insert("condition".into(), json!(family::fhir_conditions(&conditions)?));
+            }
             let rtype = res
                 .get("resourceType")
                 .and_then(Value::as_str)

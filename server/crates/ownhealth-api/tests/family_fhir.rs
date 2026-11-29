@@ -291,6 +291,67 @@ async fn the_rivera_pedigree_exports_and_imports_back_with_nothing_dropped() -> 
 }
 
 #[tokio::test]
+async fn a_legacy_family_snapshot_exports_the_condition_name_and_detail() -> anyhow::Result<()> {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let f = ownhealth_core::demo::create_rivera_family(&mut c, "Legacy family snapshots").await?;
+    let alex = f.profile("alex");
+    let mut member = MemberIn::new(alex, "MTH");
+    member.conditions.push(FamilyCondition {
+        kind: "cancer_other".into(),
+        text: Some("lung".into()),
+        code_system: Some("snomed".into()),
+        code: Some("363346000".into()),
+        onset_age: Some(61),
+        onset_approx: true,
+    });
+    // OwnHealth 1.0.1 wrote the condition detail directly into code.text.
+    member.fhir = Some(serde_json::json!({
+        "resourceType": "FamilyMemberHistory",
+        "status": "completed",
+        "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "MTH"}]},
+        "condition": [{
+            "code": {"coding": [{"system": family::SNOMED, "code": "363346000"}], "text": "lung"},
+            "onsetString": "~61"
+        }]
+    }));
+    let manual = SrcRef::New(SrcIn::manual(None));
+    let local = family::add(&mut c, &member, &manual, "person", None, None).await?;
+
+    // Accepting a received FHIR resource in review also sets accepted_by to person.
+    let raw = member.fhir.as_ref().expect("snapshot").clone();
+    let mut imported = raw.clone();
+    imported["id"] = serde_json::json!("external-relative");
+    imported["patient"] = serde_json::json!({"reference": "Patient/external"});
+    member.fhir = Some(imported.clone());
+    let mut src = SrcIn::new("fhir_import");
+    src.import_ref = Some("test/FamilyMemberHistory/external-relative".into());
+    family::add(&mut c, &member, &SrcRef::New(src), "person", None, None).await?;
+    drop(c);
+
+    let (_, fmh) = export_family(&db, &blobs, alex).await?;
+    let rows = lines(&fmh)?;
+    let updated = rows.iter().find(|r| r["id"] == local.id.to_string()).expect("local");
+    assert_eq!(
+        updated["condition"][0]["code"]["text"], "cancer (other site)",
+        "{updated}"
+    );
+    assert_eq!(updated["condition"][0]["note"][0]["text"], "lung");
+    assert_eq!(updated["condition"][0]["onsetString"], "~61");
+    let external = rows.iter().find(|r| r["id"] == "external-relative").expect("external");
+    assert_eq!(external["condition"], imported["condition"]);
+
+    let stored: Value = sqlx::query_scalar("select fhir from family_member where id = $1")
+        .bind(local.id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(stored, raw);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_edit_made_in_review_is_what_the_export_carries() -> anyhow::Result<()> {
     ownhealth_ops::register();
     ownhealth_ingest_structured::register();
