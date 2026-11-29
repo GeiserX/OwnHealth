@@ -20,7 +20,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::observations::get_observation;
-use ownhealth_core::provenance::{SrcIn, SrcRef};
+use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 
 use crate::validate::pydantic_datetimes;
@@ -490,12 +490,21 @@ async fn manual_src(
     } else {
         false
     };
-    Ok(SrcRef::New(SrcIn {
+    let src = SrcIn {
         profile_id: Some(record.common().profile_id),
-        doctor_confirmed,
         label: Some("manual".into()), // a code: the UI says "entered by hand" in its language
         ..SrcIn::manual(principal.user_id)
-    }))
+    };
+    if !doctor_confirmed {
+        return Ok(SrcRef::New(src));
+    }
+    // The attestation and the record commit in the caller's write transaction.
+    let id = create_src(&mut *conn, &src).await?;
+    sqlx::query("update src set doctor_confirmed = true where id = $1")
+        .bind(&id)
+        .execute(conn)
+        .await?;
+    Ok(SrcRef::Id(id))
 }
 
 async fn owned(
