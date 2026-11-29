@@ -46,6 +46,22 @@ test('correcting a course on hold keeps it on hold, unless it is marked as no lo
 	assert.equal(recordBody('medication', fieldsOf('medication', { name: 'A', med_status: 'active' }), today).med_status, 'active');
 });
 
+test('a name correction keeps the stored medication status and its past end date', () => {
+	for (const med_status of ['on_hold', 'active', 'stopped']) {
+		const detail = { name: 'Synthetic A', med_status, stopped: '2026-01-01' };
+		const f = { ...fieldsOf('medication', detail), name: 'Synthetic B' };
+		const body = recordBody('medication', f, today, detail);
+		assert.deepEqual([body.name, body.med_status, body.stopped], ['Synthetic B', med_status, detail.stopped]);
+	}
+	const detail = { name: 'Synthetic A', med_status: 'on_hold', stopped: '2026-01-01' };
+	const f = fieldsOf('medication', detail);
+	assert.equal(recordBody('medication', { ...f, stopped: '2026-02-01' }, today, detail).med_status, 'stopped');
+	assert.equal(recordBody('medication', { ...f, no_longer: '1' }, today, detail).med_status, 'stopped');
+
+	const stopped = { ...detail, med_status: 'stopped', stopped: null };
+	assert.equal(recordBody('medication', { ...fieldsOf('medication', stopped), no_longer: '' }, today, stopped).med_status, 'active');
+});
+
 test('a medicine stopped without an end date is not current and reads "end unknown", never "ongoing"', () => {
 	const rec = (detail: Record<string, unknown>, status: MedRecord['status'] = 'current'): MedRecord => ({ id: 'x', title: 'X', detail: { name: 'X', ...detail }, status, status_reason: null, supersedes: null, recorded_at: '2026-11-01T10:00:00Z' });
 	const undated = rec({ med_status: 'stopped', started: null, stopped: null });
@@ -100,6 +116,21 @@ test('after a save, the form names the next kind that still holds something type
 	const sfresh = (): Fields => ({ date: today, code: '' });
 	assert.equal(pendingKind({ smoking: { date: today, code: '' } }, ['observation', 'smoking'], sfresh), undefined);
 	assert.equal(pendingKind({ smoking: { date: today, code: '8517006' } }, ['observation', 'smoking'], sfresh), 'smoking');
+});
+
+test('switching a freshly reset observation does not cache its saved date as a draft', () => {
+	const drafts: Partial<Record<EntryKind, Fields>> = {};
+	const kinds: EntryKind[] = ['observation', 'smoking'];
+	const savedDate = '2025-02-03';
+	const baseline = (k: EntryKind): Fields => k === 'observation' ? { date: savedDate, note: '' } : { date: today, code: '' };
+
+	const smoking = switchKind(drafts, 'observation', { ...baseline('observation'), value: '' }, 'smoking', baseline);
+	assert.deepEqual(smoking, baseline('smoking'));
+	assert.equal(drafts.observation, undefined);
+	assert.equal(pendingKind(drafts, kinds, baseline), undefined);
+
+	switchKind(drafts, 'observation', { date: '2025-02-04' }, 'smoking', baseline);
+	assert.equal(pendingKind(drafts, kinds, baseline), 'observation', 'a new date alone is an unsaved edit');
 });
 
 test('a vaccine dose typed in a number field is sent as a number', () => {
