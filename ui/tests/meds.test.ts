@@ -1,7 +1,7 @@
 // The Medications screen: which medicines are current, the history grouped per medicine, and the code chips.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { codeChips, decisionOf, decisionReasonOf, supplementState, historyGroups, isCurrent, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
+import { codeChips, decisionOf, decisionReasonOf, supplementState, historyGroups, isCurrent, keptOnHold, pgxFor, replacedReason, supplementRows, versionState, type MedRecord } from '../src/lib/logic/meds.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
@@ -76,6 +76,24 @@ test('the history and the supplements card read a kept seasonal supplement the s
 	assert.equal(historyGroups([later], today)[0].state, 'later', 'a kept supplement that starts later still reads later');
 	const drug = rec('m', { name: 'M', kind: 'medication', med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31', decision: 'keep' });
 	assert.equal(historyGroups([drug], today)[0].state, 'stopped', 'keep is a supplement decision: an ended medicine still reads ended');
+});
+
+test('each History version of a kept seasonal supplement reads on hold, like its group', () => {
+	const today = '2026-11-10';
+	const first = rec('d3a', { name: 'Vitamin D3', kind: 'supplement', med_status: 'stopped', started: '2025-11-01', stopped: '2026-03-31' }, { status: 'superseded' });
+	const kept = rec('d3b', { name: 'Vitamin D3', kind: 'supplement', med_status: 'stopped', started: '2025-11-01', stopped: '2026-03-31', decision: 'keep' }, { recorded_at: '2026-11-02T10:00:00Z' });
+	const [group] = historyGroups([first, kept], today);
+	assert.equal(group.state, 'on_hold');
+	assert.deepEqual(group.entries.map(versionState), ['on_hold', 'superseded'], 'the live version agrees with the group; the replaced one stays corrected');
+	assert.equal(keptOnHold(kept.detail), true);
+	assert.equal(versionState({ ...kept, status: 'provisional' }), 'on_hold');
+	assert.equal(versionState({ ...kept, status: 'retracted' }), 'retracted');
+	const ended = (detail: Record<string, unknown>) => versionState(rec('x', { name: 'X', med_status: 'stopped', started: '2025-11-01', stopped: '2026-03-31', ...detail }));
+	assert.equal(ended({ kind: 'supplement', decision: 'stop' }), 'stopped', 'a supplement the person stopped has ended');
+	assert.equal(ended({ kind: 'supplement' }), 'stopped', 'no decision');
+	assert.equal(ended({ kind: 'medication', decision: 'keep' }), 'stopped', 'keep is a supplement decision: an ended medicine still reads ended');
+	assert.equal(versionState(rec('y', { name: 'Y', med_status: 'active', started: '2026-01-01' })), null, 'a taken version needs no word');
+	assert.equal(versionState(rec('z', { name: 'Z', med_status: 'on_hold', started: '2026-01-01' })), 'on_hold');
 });
 
 test('PGx answers show only for the profile they were asked for, and never on a supplement', () => {
