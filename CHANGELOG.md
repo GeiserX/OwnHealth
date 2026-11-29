@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **Vaccine doses in Records.** The Records list shows a vaccine's dose number, "Dose no. 2", so two doses of one vaccine no longer look the same. A correction that keeps a dose stored outside 1 to 99, saved before the bounds or imported as it came, saves again; a new dose typed there still takes 1 to 99.
-- **Spanish lab PDFs find their person.** A lab PDF that prints `Apellidos:` and `Nombre:` apart (or `1er Apellido` / `Apellido 2`), a birth date as `F. Nac:`, `F. de nacimiento:` or `Fecha de nacimiento (edad):`, or a label with its value on the next line now matches the profile with the full name and birth date, so its values no longer all wait in review. A doctor, an institution or someone else's label on the page (`Nombre del titular:`) is never read as the patient, and a page of someone else, or with another birth date, still waits.
+- **Spanish lab PDFs find their person.** A lab PDF that prints `Apellidos:` and `Nombre:` apart (or `1er Apellido` / `Apellido 2`), a birth date as `F. Nac:`, `F. de nacimiento:` or `Fecha de nacimiento (edad):`, or a label with its value on the next line now matches the profile with the full name and birth date, so its values no longer all wait in review. A doctor, an institution, or someone else's name or birth date on the page (`Nombre del titular:`, `F. Nac. del tutor/a:`, a guardian's block before the patient's) is never read as the patient's, and a page of someone else, or with another birth date, still waits.
 
 ## 1.0.1 (2026-11-29)
 

@@ -407,6 +407,9 @@ const CONNECTORS: [&str; 10] = ["de", "del", "la", "el", "y", "e", "of", "the", 
 /// The name-like kinds: the patient's name and surnames.
 const NAME_KINDS: [&str; 3] = ["name", "surname", "surname2"];
 
+/// The kinds a label can say belong to someone else: the name-like ones and the birth date.
+const WHOSE_KINDS: [&str; 4] = ["name", "surname", "surname2", "birth"];
+
 const STATUS: [(&str, &[&str]); 2] = [
     (
         "amended",
@@ -519,12 +522,25 @@ static TIME: LazyLock<Regex> = LazyLock::new(|| rx(r"\b([01]?\d|2[0-3])[:h]([0-5
 static AZ_RUN: LazyLock<Regex> = LazyLock::new(|| rx(r"[a-z]+"));
 static TWO_LETTERS: LazyLock<Regex> = LazyLock::new(|| rx(r"[A-Za-zÀ-ÿ]{2}"));
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| rx(r"\d"));
-/// `del tutor legal:` after a name label: the label names someone else (`Nombre del titular:`), up to five
-/// words joined by single spaces, so a column gap ends it.
-static OF_WHOM: LazyLock<Regex> = LazyLock::new(|| rx(r"^\s*(?:de la|del|de)\s+([a-z]+(?: [a-z]+){0,4})\s*:"));
-/// `del 2º tutor:` after a line-start name label with no colon: up to five short words that reach a colon
-/// name someone else. Without that colon the words are a surname that starts with `de` (`DEL RÍO ORTEGA`).
-static QUALIFIER: LazyLock<Regex> = LazyLock::new(|| rx(r"^\s*(?:de la|del|de)\s+[a-z0-9]+(?: [a-z0-9]+){0,4}\s*:"));
+/// `de`, `del`, `de la`, or two of them joined by a slash (`del/de la tutor/a`), folded.
+const DE: &str = r"(?:de la|del|de)(?:\s*/\s*(?:de la|del|de))?";
+/// The people besides the patient a label can name, folded, singular or plural (`del tutor/a`, `(madre)`).
+const ROLES: &str =
+    r"(?:tutora?|titular|padre|madre|progenitora?|representante|responsable|acompanante|familiar)(?:e?s)?\b";
+/// `del tutor legal:` after a name or birth label: the label names someone else (`Nombre del titular:`,
+/// `F. Nac. del padre/madre:`), up to five words joined by single spaces, so a column gap ends it.
+/// Without the colon the words are a surname that starts with `de` (`DEL RÍO ORTEGA`).
+static OF_WHOM: LazyLock<Regex> =
+    LazyLock::new(|| rx(&format!(r"^\s*{DE}\s+([a-z0-9/-]+(?: [a-z0-9/-]+){{0,4}})\s*:")));
+/// `del tutor` after a line-start label with no colon names someone else all the same (`Apellidos del tutor
+/// RIVERA ORTEGA`), also with an ordinal (`del 2º tutor`).
+static ROLE: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"^\s*{DE}\s+(?:\d+[a-z]{{0,2}}\s+)?{ROLES}")));
+/// A role in a birth label's note: `F. Nac. (tutor)` is someone else's, `(edad)` is a note on the date.
+static ROLE_WORD: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"\b{ROLES}")));
+/// The rest of a line-start label with no colon, read as its value: it opens with `de` or a note and
+/// reaches a colon (`Apellidos de quien firma (tutor): ...`). No whose-rule above parsed it, so it is
+/// nobody's name or birth date.
+static LABEL_TAIL: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:del?\b|\()[^:]*:"));
 /// The qualifiers of a name label that still name the patient (`Nombre del usuario:` on public health cards).
 const PATIENT_WORDS: [&str; 4] = ["paciente", "la paciente", "usuario", "usuaria"];
 
@@ -663,7 +679,7 @@ fn after_staff_word(before: &str) -> bool {
 fn scan(line: &str) -> Vec<(&'static str, String)> {
     let f = fold(line);
     // (start, end) in characters of the folded line, as Python indexed it
-    let mut hits: Vec<(usize, usize, &str)> = Vec::new();
+    let mut hits: Vec<(usize, usize, &str, bool)> = Vec::new();
     let mut taken: Vec<(usize, usize)> = Vec::new();
     for (kind, lab) in ALL_LABELS.iter() {
         let mut from = 0usize;
@@ -682,10 +698,10 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
             let mut of_whom = false;
             if f[end..].starts_with(':') {
                 end += 1;
-            } else if NAME_KINDS.contains(kind)
+            } else if WHOSE_KINDS.contains(kind)
                 && let Some(m) = OF_WHOM.captures(&f[j..])
             {
-                // `Nombre del titular:`, `Apellidos de la madre:` name someone else and are never read;
+                // `Nombre del titular:`, `F. Nac. de la madre:` name someone else and are never read;
                 // `Apellidos del paciente:` is the patient's surname label
                 end = j + m.get(0).map_or(0, |g| g.end());
                 of_whom = m.get(1).is_some_and(|w| !PATIENT_WORDS.contains(&w.as_str()));
@@ -694,19 +710,23 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
                 && close <= 24
                 && !r[..close].contains([':', '('])
             {
-                // a short note between the label and its colon: `Fecha de nacimiento (edad): ...`
+                // a short note after the label, before its colon or with none: `Fecha de nacimiento (edad):`.
+                // On a name label it says whose name it is (`Nombre (del titular):` is someone else's); on a
+                // birth label only a role does (`F. Nac. (tutor)`)
+                let note = &r[..close];
+                let words: Vec<&str> = note
+                    .split(|c: char| !c.is_ascii_lowercase())
+                    .filter(|w| w.len() > 1 && !CONNECTORS.contains(w))
+                    .collect();
+                of_whom = if NAME_KINDS.contains(kind) {
+                    !words.is_empty() && !PATIENT_WORDS.contains(&words.join(" ").as_str())
+                } else {
+                    *kind == "birth" && ROLE_WORD.is_match(note)
+                };
                 let after = &r[close + 1..];
                 let ws2 = after.len() - after.trim_start_matches(char::is_whitespace).len();
                 if after[ws2..].starts_with(':') {
                     end += 1 + close + 1 + ws2 + 1;
-                    // on a name label it says whose name it is: `Nombre (del titular):` is someone else's
-                    let words: Vec<&str> = r[..close]
-                        .split(|c: char| !c.is_ascii_lowercase())
-                        .filter(|w| w.len() > 1 && !CONNECTORS.contains(w))
-                        .collect();
-                    of_whom = NAME_KINDS.contains(kind)
-                        && !words.is_empty()
-                        && !PATIENT_WORDS.contains(&words.join(" ").as_str());
                 }
             }
             from = end.max(i + 1);
@@ -719,23 +739,23 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
             if no_colon && a != 0 {
                 continue;
             }
-            // a line-start name label with no colon whose words go on with `del ...` up to a colon names
-            // someone else (`Apellidos del 2º tutor: ...`)
-            let qualified = no_colon && QUALIFIER.is_match(&f[end..]);
+            // a line-start label with no colon whose words go on with a role names someone else
+            // (`Apellidos del tutor RIVERA ORTEGA`)
+            let role = no_colon && WHOSE_KINDS.contains(kind) && ROLE.is_match(&f[end..]);
             taken.push((a, b));
             // still taken: a doctor's name label ends the value before it, it is just never read
-            let kind = if NAME_KINDS.contains(kind) && (of_whom || qualified || after_staff_word(&f[..i])) {
+            let kind = if of_whom || role || (NAME_KINDS.contains(kind) && after_staff_word(&f[..i])) {
                 &"other"
             } else {
                 kind
             };
-            hits.push((a, b, kind));
+            hits.push((a, b, kind, no_colon));
         }
     }
     hits.sort();
     let chars: Vec<char> = line.chars().collect();
     let mut out: Vec<(&'static str, String)> = Vec::new();
-    for (i, (_a, b, kind)) in hits.iter().enumerate() {
+    for (i, (_a, b, kind, no_colon)) in hits.iter().enumerate() {
         let end = if i + 1 < hits.len() { hits[i + 1].0 } else { chars.len() };
         let (b, end) = ((*b).min(chars.len()), end.min(chars.len()));
         let value: String = if b < end {
@@ -748,7 +768,15 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
         if !value.is_empty() && fold(&value).split_whitespace().all(|w| CONNECTORS.contains(&w)) {
             continue;
         }
-        let kind: &'static str = LABELS.iter().find(|(k, _)| k == kind).map_or("name", |(k, _)| k);
+        let mut kind: &'static str = LABELS.iter().find(|(k, _)| k == kind).map_or("name", |(k, _)| k);
+        // the rest of a label read as its value, and a name that opens with a note (`Nombre: (tutor) ...`),
+        // are nobody's name or birth date
+        let fv = fold(&value);
+        if (*no_colon && WHOSE_KINDS.contains(&kind) && LABEL_TAIL.is_match(&fv))
+            || (NAME_KINDS.contains(&kind) && fv.starts_with('('))
+        {
+            kind = "other";
+        }
         out.push((kind, value));
     }
     out
@@ -766,12 +794,14 @@ fn next_line_value(kind: &str, next: &str) -> Option<String> {
     let ok = match kind {
         "name" | "surname" | "surname2" => {
             // a section heading, a place or a doctor under the label is not the patient's name, nor a
-            // name with a staff word anywhere in it (`PEDRO SANZ GIL (Médico solicitante)`)
+            // name with a staff word anywhere in it (`PEDRO SANZ GIL (Médico solicitante)`), nor one that
+            // opens with a note (`(tutor) ALEX ...`)
             let mut words = f
                 .split(|c: char| !c.is_ascii_lowercase())
                 .filter(|w| !w.is_empty())
                 .peekable();
-            !DIGIT.is_match(v)
+            !f.starts_with('(')
+                && !DIGIT.is_match(v)
                 && !TYPE_WORDS
                     .iter()
                     .any(|(_, ws)| ws.iter().any(|w| has_bounded(&f, w, az)))
@@ -1473,7 +1503,7 @@ mod tests {
                 "{who}"
             );
         }
-        // a label for someone else that the qualifier rule does not catch is still not read
+        // an ordinal before the role still names someone else
         assert_eq!(
             page(&["Nombre: ALEX", "Apellidos del 2º tutor: RIVERA ORTEGA"])
                 .patient_name
@@ -1558,6 +1588,155 @@ mod tests {
                 .as_deref(),
             Some("ALEX RIVERA ORTEGA")
         );
+    }
+
+    /// A child's page that prints the guardian's block before the patient's. Alex, the guardian, is the
+    /// full-name profile born 1979-05-14; the patient is Lucía Sanz Rivera, born 2015-02-01.
+    #[test]
+    fn a_guardian_block_before_the_patient_never_matches_the_guardian() {
+        let lucia = |lines: &[&str]| {
+            let c = page(lines);
+            identity_match(
+                c.patient_name.as_deref(),
+                c.birth_date,
+                "Lucía Sanz Rivera",
+                Some(d(2015, 2, 1)),
+            )
+        };
+        let patient = ["Paciente: LUCÍA SANZ RIVERA", "Fecha de nacimiento: 01/02/2015"];
+        for guardian in [
+            // a slash in the role word
+            &[
+                "Apellidos del tutor/a: RIVERA ORTEGA",
+                "Nombre del tutor/a: ALEX",
+                "Fecha de nacimiento del tutor/a: 14/05/1979",
+            ][..],
+            &[
+                "Apellidos del padre/madre: RIVERA ORTEGA",
+                "Nombre del padre/madre: ALEX",
+                "F. Nac. del padre/madre: 14/05/1979",
+            ],
+            // one label for the whole name
+            &[
+                "Apellidos y nombre del tutor/a: RIVERA ORTEGA, ALEX",
+                "Fecha de nacimiento del tutor/a: 14/05/1979",
+            ],
+            // no colon after the role word
+            &[
+                "Apellidos del tutor RIVERA ORTEGA",
+                "Nombre del tutor ALEX",
+                "Fecha de nacimiento del tutor 14/05/1979",
+            ],
+            &[
+                "Apellidos del tutor legal RIVERA ORTEGA",
+                "Nombre del tutor legal ALEX",
+                "F. Nac. del tutor legal 14/05/1979",
+            ],
+            // the role in parentheses, with no colon
+            &[
+                "Apellidos (tutor) RIVERA ORTEGA",
+                "Nombre (tutor) ALEX",
+                "F. Nac. (tutor) 14/05/1979",
+            ],
+            // the guardian's name on the patient's own line
+            &[
+                "Paciente: LUCÍA SANZ RIVERA Nombre del tutor/a: ALEX RIVERA ORTEGA",
+                "F. Nac. del tutor/a: 14/05/1979",
+            ],
+        ] {
+            let lines: Vec<&str> = guardian.iter().chain(&patient).copied().collect();
+            assert_ne!(against_full_name(&lines), "matched", "{lines:?}");
+            assert_eq!(lucia(&lines), "matched", "{lines:?}");
+        }
+        // another Alex: the guardian's surnames never complete the patient's given name
+        let lines = [
+            "Apellidos del tutor RIVERA ORTEGA",
+            "Nombre: ALEX",
+            "Apellidos: SANZ GIL",
+            "Fecha de nacimiento: 14/05/1979",
+        ];
+        assert_eq!(page(&lines).patient_name.as_deref(), Some("SANZ GIL, ALEX"));
+        assert_eq!(against_full_name(&lines), "mismatch");
+    }
+
+    #[test]
+    fn a_birth_label_for_someone_else_is_not_the_patients_birth_date() {
+        for guardian in [
+            "Fecha de nacimiento del tutor: 14/05/1979",
+            "Fecha de nacimiento del tutor/a: 14/05/1979",
+            "Fecha de nacimiento de la madre: 14/05/1979",
+            "F. Nac. del titular: 14/05/1979",
+            "F. Nac. del 2º tutor: 14/05/1979",
+            "Fecha de nacimiento del tutor 14/05/1979",
+            "Fecha de nacimiento (tutor): 14/05/1979",
+            "F. Nac. (del padre) 14/05/1979",
+        ] {
+            assert_eq!(page(&[guardian]).birth_date, None, "{guardian}");
+            assert_eq!(
+                page(&[guardian, "Fecha de nacimiento: 01/02/2015"]).birth_date,
+                Some(d(2015, 2, 1)),
+                "{guardian}"
+            );
+            assert_eq!(
+                page(&[&format!("Paciente: LUCÍA SANZ RIVERA {guardian}"), "F. Nac: 01/02/2015"]).birth_date,
+                Some(d(2015, 2, 1)),
+                "{guardian}"
+            );
+        }
+        // the patient's own birth labels still read, notes included
+        for line in [
+            "Fecha de nacimiento del paciente: 01/02/2015",
+            "Fecha de nacimiento de la paciente: 01/02/2015",
+            "F. Nac. (paciente): 01/02/2015",
+            "Fecha de nacimiento (edad): 01/02/2015 (10 años)",
+            "Paciente: LUCÍA SANZ RIVERA Fecha de nacimiento del paciente: 01/02/2015",
+        ] {
+            assert_eq!(page(&[line]).birth_date, Some(d(2015, 2, 1)), "{line}");
+        }
+    }
+
+    /// The text layer joins a line's words with one space, so these lines are printed the way `classify`
+    /// reads them from a PDF.
+    #[test]
+    fn the_rest_of_a_label_read_as_its_value_is_nobodys_name() {
+        // a label for someone else that no whose-rule parses still ends in a colon: never the patient
+        for guardian in [
+            "Apellidos de quien firma (tutor): RIVERA ORTEGA",
+            "Apellidos de quien acompaña al menor (DNI): RIVERA ORTEGA",
+            "Apellidos del/de la tutor/a: RIVERA ORTEGA",
+            "Apellidos (tutor): RIVERA ORTEGA",
+            "Apellidos (tutor) RIVERA ORTEGA",
+        ] {
+            assert_eq!(
+                page(&[guardian, "Nombre: ALEX"]).patient_name.as_deref(),
+                Some("ALEX"),
+                "{guardian}"
+            );
+        }
+        for guardian in [
+            "Fecha de nacimiento de quien firma (tutor): 14/05/1979",
+            "F. Nac. del/de la tutor/a: 14/05/1979",
+        ] {
+            assert_eq!(page(&[guardian]).birth_date, None, "{guardian}");
+        }
+        // a value that opens with a note is no name, on the label's line or under it
+        assert_eq!(page(&["Nombre: (tutor) ALEX RIVERA ORTEGA"]).patient_name, None);
+        assert_eq!(page(&["Nombre:", "(tutor) ALEX RIVERA ORTEGA"]).patient_name, None);
+        // the patient's name followed by a label the table does not know still finds its profile
+        assert_eq!(
+            against_full_name(&[
+                "Apellidos: RIVERA ORTEGA Nombre: ALEX CIP: MURC790514",
+                "F. Nac: 14/05/1979"
+            ]),
+            "matched"
+        );
+        assert_eq!(
+            against_full_name(&["Paciente: RIVERA ORTEGA, ALEX Habitación: 204", "F. Nac: 14/05/1979"]),
+            "matched"
+        );
+        // and so does a surname that starts with `de` after a label with no colon
+        let c = page(&["Paciente DEL RÍO ORTEGA, ALEX Edad: 47", "F. Nac: 14/05/1979"]);
+        assert_eq!(c.patient_name.as_deref(), Some("DEL RÍO ORTEGA, ALEX"));
     }
 
     #[test]
