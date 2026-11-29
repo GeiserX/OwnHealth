@@ -4,7 +4,8 @@
 // relationship again; and Settings corrects a managed profile's name and birth date, keeps its slug and
 // says that documents already imported are not checked again. The edit form shows its own problems next to
 // Save (no name, a name another profile has, a minor's birth date that would lift the minor rule), and a
-// save that changes nothing shows no note. In both languages.
+// save that changes nothing shows no note. A child of age who has not taken over her profile keeps an
+// adult's birth date, and the form says why. In both languages.
 import { expect, test, type Page } from '@playwright/test';
 
 const CASES = [
@@ -27,7 +28,8 @@ const CASES = [
 		yourName: 'Tu nombre',
 		nameNeeded: 'Hace falta un nombre.',
 		sameName: 'Otro perfil tiene este nombre.',
-		minor: 'Mientras esta persona sea menor, la fecha de nacimiento no se puede quitar ni cambiar a una edad adulta',
+		minor: 'Mientras esta persona sea menor, la fecha de nacimiento no se puede quitar ni cambiar a una fecha anterior',
+		ofAge: 'Esta persona ya es mayor de edad, así que el acceso de los tutores termina cuando se haga cargo de este perfil',
 		link: 'Importar y revisar'
 	},
 	{
@@ -49,7 +51,8 @@ const CASES = [
 		yourName: 'Your name',
 		nameNeeded: 'A name is needed.',
 		sameName: 'Another profile has this name.',
-		minor: 'While this person is a minor, the birth date cannot be removed or moved to an adult age',
+		minor: 'While this person is a minor, the birth date cannot be removed or changed to an earlier date',
+		ofAge: 'This person is of age, so guardian access ends when they take over this profile',
 		link: 'Import & review'
 	}
 ] as const;
@@ -188,7 +191,7 @@ for (const c of CASES) {
 		await expect(form.getByText(c.sameName)).toBeVisible();
 		await expect(name).toHaveAccessibleDescription(new RegExp(c.sameName.replace('.', '\\.')));
 
-		// a minor's birth date cannot be cleared: the refusal is in the reader's language, in the form
+		// a minor's birth date cannot be cleared or moved earlier: the refusal is in the reader's language, in the form
 		await name.fill(kid);
 		await form.getByLabel(c.birth).fill('');
 		await save.click();
@@ -196,6 +199,10 @@ for (const c of CASES) {
 		expect(sends.length).toBe(1);
 		const me = await (await page.request.get('/api/me')).json();
 		expect(me.profiles.find((x: { slug: string }) => x.slug === slug)?.age).not.toBeNull();
+		await form.getByLabel(c.birth).fill('2018-04-08');
+		await save.click();
+		await expect.poll(() => sends.length).toBe(2);
+		await expect(alert).toContainText(c.minor);
 
 		// the same values again: the form closes with no note and the focus back on Edit
 		await form.getByLabel(c.birth).fill('2018-04-09');
@@ -205,6 +212,37 @@ for (const c of CASES) {
 		await expect(edit).toBeFocused();
 		const audit = await (await page.request.get(`/api/audit?profile=${slug}&limit=20`)).json();
 		expect(audit.items.some((e: { action: string }) => e.action === 'profile_change')).toBe(false);
+		expect(errors).toEqual([]);
+	});
+
+	test(`a child of age keeps an adult's birth date until she takes over her profile, in ${c.lang}`, async ({ page, baseURL }) => {
+		const errors: string[] = [];
+		page.on('pageerror', (e) => errors.push(e.message));
+		const stamp = Date.now().toString(36);
+		const grown = `Iria${stamp} Rivera`;
+		const r = await page.request.post('/api/household/profiles', {
+			headers: { Origin: baseURL! },
+			data: { display_name: grown, role: 'guardian', relationship: 'child', birth_date: '2000-04-09', sex_at_birth: 'female', country: 'ES' }
+		});
+		expect(r.status(), await r.text()).toBe(201);
+		const { slug } = await r.json();
+		const sends: string[] = [];
+		page.on('request', (q) => {
+			if (q.method() === 'PUT' && q.url().endsWith(`/profiles/${slug}/identity`)) sends.push(q.postData() ?? '');
+		});
+		await page.goto(`/settings?lang=${c.lang}`);
+		const card = page.locator('section.card').filter({ has: page.getByRole('heading', { name: grown }) });
+		await card.getByRole('button', { name: `${c.edit} · ${grown}` }).click();
+		const form = card.getByRole('form');
+		// clearing her birth date, or giving her a minor's, would keep her guardians once she takes it over
+		for (const [i, birth] of ['', '2018-04-09'].entries()) {
+			await form.getByLabel(c.birth).fill(birth);
+			await form.getByRole('button', { name: c.saveId, exact: true }).click();
+			await expect.poll(() => sends.length).toBe(i + 1);
+			await expect(form.getByRole('alert')).toContainText(c.ofAge);
+		}
+		const hh = await (await page.request.get('/api/household')).json();
+		expect(hh.profiles.find((x: { slug: string }) => x.slug === slug)?.birth_date).toBe('2000-04-09');
 		expect(errors).toEqual([]);
 	});
 
