@@ -1,7 +1,7 @@
 // Records typed by hand, as a person enters them: a medicine with no known start, a medicine no longer
-// taken with no known end, a procedure from the timeline, and a record form on the timeline that is wide
-// enough to read and keeps what was typed when the person switches kind. Lucía Rivera's records (the
-// demo has no medicine for her, and no other check reads them).
+// taken with no known end (on the timeline too), a procedure from the timeline, and a record form on the
+// timeline that is wide enough to read and keeps what was typed when the person switches kind or saves
+// another kind. Lucía Rivera's records (the demo has no medicine for her, and no other check reads them).
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
 type Med = { id: string; status: string; detail: { name: string; started: string | null; stopped: string | null; med_status: string } };
@@ -45,11 +45,12 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	let saved = (await meds(page)).find((m) => m.detail.name === 'Magnesio sintético')!;
 	expect([saved.detail.started, saved.detail.med_status]).toEqual([null, 'active']);
 
-	// "I no longer take this" on the current row: the end date stays empty, the reason is filled in
-	await row.getByRole('button', { name: 'Ya no lo tomo' }).click();
-	const stop = row.getByRole('form', { name: 'Ya no lo tomo' });
-	await expect(stop.getByLabel('hasta')).toHaveValue('');
-	await expect(stop.getByLabel('Motivo del cambio')).toHaveValue('Ya no lo tomo');
+	// "No longer taken" on the current row (said of the medicine, since the profile may be someone else's):
+	// the end date stays empty, the reason is filled in
+	await row.getByRole('button', { name: 'Ya no se toma' }).click();
+	const stop = row.getByRole('form', { name: 'Ya no se toma' });
+	await expect(stop.getByLabel('Fecha de fin')).toHaveValue('');
+	await expect(stop.getByLabel('Motivo del cambio')).toHaveValue('Ya no se toma');
 	await stop.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 	await expect(current.locator('.medrow', { hasText: 'Magnesio sintético' })).toHaveCount(0);
 
@@ -64,13 +65,28 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	// a new medicine can be entered as no longer taken, with no dates at all
 	await current.getByRole('button', { name: 'Añadir a mano' }).click();
 	await add.getByLabel('Medicamento o suplemento').fill('Hierro sintético');
-	await add.getByLabel('Ya no lo tomo').check();
+	await add.getByLabel('Ya no se toma').check();
 	await expect(add.getByText('Déjala vacía si no la sabes.')).toBeVisible();
 	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(history.locator('.medrow', { hasText: 'Hierro sintético' }).locator('li')).toContainText('inicio desconocido → fin desconocido');
 	await expect(current.locator('.medrow', { hasText: 'Hierro sintético' })).toHaveCount(0);
 	const iron = (await meds(page)).find((m) => m.detail.name === 'Hierro sintético')!;
 	expect([iron.detail.started, iron.detail.stopped, iron.detail.med_status]).toEqual([null, null, 'stopped']);
+
+	// with a known start and no end date, the timeline shows its start and an unknown end, never one day
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	await add.getByLabel('Medicamento o suplemento').fill('Zinc sintético');
+	await add.getByLabel('desde').fill('2024-03-01');
+	await add.getByLabel('Ya no se toma').check();
+	await add.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(history.locator('.medrow', { hasText: 'Zinc sintético' }).locator('li')).toContainText('2024-03-01 → fin desconocido');
+	await page.goto('/timeline?lang=es');
+	const course = page.getByRole('button', { name: 'Zinc sintético: 2024-03-01 – fin desconocido' });
+	await expect(course).toBeVisible();
+	await course.click();
+	const tip = page.locator('.ltip');
+	await expect(tip).toContainText('2024-03-01 – fin desconocido');
+	await expect(tip).not.toContainText('en curso');
 });
 
 for (const lang of ['es', 'en'] as const) {
@@ -122,12 +138,25 @@ test('switching kind on the timeline keeps what was typed, and a procedure saves
 	await dialog.getByRole('button', { name: 'Guardar', exact: true }).click();
 	await expect(kinds.getByRole('button', { name: 'Diagnóstico' })).toBeDisabled();
 	release();
-	await expect(dialog).toBeHidden();
 	// the list turns to procedures, and the timeline places it on its day
 	await expect(card.getByRole('button', { name: 'Procedimiento' })).toHaveAttribute('aria-pressed', 'true');
 	await expect(card).toContainText('Apendicectomía sintética');
 	await expect(card).toContainText('2019-05-04');
 	await expect(page.locator('.ev', { hasText: 'Apendicectomía sintética' })).toContainText('05-04');
+	// the other kinds still hold what was typed: the dialog stays open on the first of them, never drops it
+	await expect(dialog).toBeVisible();
+	await expect(dialog.getByText('Guardado.')).toBeVisible();
+	await expect(kinds.getByRole('button', { name: 'Medicación' })).toHaveAttribute('aria-pressed', 'true');
+	await expect(dialog.getByLabel('Medicamento o suplemento')).toHaveValue('Vitamina D sintética');
+	await dialog.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(kinds.getByRole('button', { name: 'Diagnóstico' })).toHaveAttribute('aria-pressed', 'true');
+	await expect(dialog.getByLabel('Diagnóstico')).toHaveValue('Migraña sintética');
+	await expect(card).toContainText('Vitamina D sintética');
+	// with no draft left, the last save closes it
+	await dialog.getByRole('button', { name: 'Guardar', exact: true }).click();
+	await expect(dialog).toBeHidden();
+	await expect(card.getByRole('button', { name: 'Diagnóstico' })).toHaveAttribute('aria-pressed', 'true');
+	await expect(card).toContainText('Migraña sintética');
 });
 
 test('on a phone the record dialog fits the screen', async ({ page }) => {

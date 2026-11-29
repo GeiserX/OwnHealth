@@ -112,7 +112,7 @@
 					<div class="p2row" style="align-items:flex-start;flex-wrap:nowrap">
 						<div style="flex:1;min-width:0">
 							<div>
-								<b>{s(r, 'name') ?? r.title}</b>{#if s(r, 'strength')}{' '}{s(r, 'strength')}{/if}
+								<b>{s(r, 'name') ?? r.title}</b>{#if s(r, 'strength')}{' '}<span class="nowrap">{s(r, 'strength')}</span>{/if}
 								{#if s(r, 'kind') === 'supplement'}<span class="chip" style="margin-left:4px">{t('med_supplement')}</span>{/if}
 							</div>
 							<div class="muted line">
@@ -217,6 +217,9 @@
 		gap: 5px;
 		align-items: center;
 		margin-top: 5px;
+	}
+	.nowrap {
+		white-space: nowrap;
 	}
 	.acts {
 		display: flex;
