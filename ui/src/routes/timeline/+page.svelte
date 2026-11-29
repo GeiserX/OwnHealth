@@ -92,7 +92,7 @@
 		if (pick && !tip) pick = null;
 	});
 	// a course that starts after today reads 'from <day>' in the phone list, never '<day> – now'
-	const range = (g: TimelineSegment) => segRange(g, today, { now: t('tl_now'), from: t('tl_from') });
+	const range = (g: TimelineSegment) => segRange(g, today, { now: t('tl_now'), from: t('tl_from'), unknown: t('tl_end_unknown') });
 	// two courses of one medicine at once (two strengths) stack inside its row
 	const segStyle = (b: Bar, c: string) =>
 		(b.span ? `left:${b.x}%;width:${Math.max(b.x2 - b.x, 0.8)}%;` : `left:calc(${b.x}% - 5px);`) + `top:${6 + b.row * 12}px;--c:${c}`;
@@ -184,7 +184,7 @@
 					{#if tip}
 						<i style="background:{TY[tip.span.type].c}"></i><b>{tip.g.label}</b>
 						<span class="num muted">{range(tip.g)}</span>
-						{#if tip.g.end == null}<span class="chip">{t('tl_ongoing')}</span>{/if}
+						{#if tip.g.end == null && !tip.g.end_unknown}<span class="chip">{t('tl_ongoing')}</span>{/if}
 						{#if tip.g.src}<SourceChip label={tip.g.src_label ?? tip.g.src} name={tip.g.label} src={tip.g.src} onopen={openSource} />{/if}
 					{:else}
 						<span class="dim">{t('tl_bars_hint')}</span>

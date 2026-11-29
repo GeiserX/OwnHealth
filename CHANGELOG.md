@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Planned medication dates and pauses.** Timeline labels future starts and ends as planned. Timeline, History and Records show when a paused course has no known end date.
+
 - **Kept supplements show a consistent status.** Medications and Timeline Records use course dates to show when a supplement is being taken, starts later, or is on hold. Records still shows when the end date is unknown.
 
 - **Vaccine doses in Records.** The Records list shows a vaccine's dose number, "Dose no. 2", so two doses of one vaccine no longer look the same. A correction that keeps a dose stored outside 1 to 99, saved before the bounds or imported as it came, saves again; a new dose typed there still takes 1 to 99.

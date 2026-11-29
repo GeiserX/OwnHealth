@@ -111,3 +111,49 @@ test('Timeline Records keeps the missing date when a kept supplement is on hold'
 		expect.soft(await row.innerText()).toContain(status);
 	}
 });
+
+for (const { lang, plannedStart, plannedEnd, pastStart, pause, unknownEnd, unknown, recordsHeading, ongoing } of [
+	{ lang: 'en', plannedStart: 'Planned start of', plannedEnd: 'Planned end of', pastStart: 'started', pause: 'On hold', unknownEnd: 'end date unknown', unknown: 'unknown', recordsHeading: 'Records', ongoing: 'ongoing' },
+	{ lang: 'es', plannedStart: 'Inicio previsto de', plannedEnd: 'Fin previsto de', pastStart: 'Inicio de', pause: 'En pausa', unknownEnd: 'fin desconocido', unknown: 'desconocido', recordsHeading: 'Registros', ongoing: 'en curso' }
+]) {
+	test(`Timeline and History show planned dates and an undated pause in ${lang} on a phone`, async ({ page, baseURL }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		const taking = `Synthetic course ${lang.toUpperCase()} A`;
+		const later = `Synthetic course ${lang.toUpperCase()} B`;
+		const paused = `Synthetic course ${lang.toUpperCase()} C`;
+		const started = day(-30);
+		for (const data of [
+			{ name: taking, started, stopped: day(60) },
+			{ name: later, started: day(30), stopped: day(60) },
+			{ name: paused, started, med_status: 'on_hold' }
+		]) {
+			const response = await page.request.post('/api/profiles/alex/records/medication', {
+				headers: { Origin: baseURL! },
+				data
+			});
+			expect(response.status(), await response.text()).toBe(201);
+		}
+
+		await page.goto(`/timeline?lang=${lang}`);
+		const events = page.locator('.ev .t1');
+		await expect(events.getByText(lang === 'en' ? `${taking} ${pastStart}` : `${pastStart} ${taking}`, { exact: true })).toBeVisible();
+		await expect.soft(events.getByText(`${plannedStart} ${later}`, { exact: true })).toBeVisible({ timeout: 2000 });
+		for (const name of [taking, later]) {
+			await expect.soft(events.getByText(`${plannedEnd} ${name}`, { exact: true })).toBeVisible({ timeout: 2000 });
+		}
+		const course = page.locator('.llist > li', { hasText: paused });
+		await expect(course).toBeVisible();
+		expect.soft(await course.locator('.lseg .num').innerText()).toBe(`${started} – ${unknown}`);
+		const records = page.locator('.card', { has: page.getByRole('heading', { name: recordsHeading, level: 3 }) });
+		const row = records.locator('.p2row', { hasText: paused });
+		await expect(row).toBeVisible();
+		expect.soft(await row.innerText()).toContain(`${pause}, ${unknownEnd}`);
+
+		await page.goto(`/drug-check?lang=${lang}`);
+		const version = page.locator('section[aria-labelledby="med-history"] .medrow', { hasText: paused }).locator('li');
+		await expect(version).toContainText(pause);
+		const text = await version.innerText();
+		expect.soft(text).toContain(unknownEnd);
+		expect(text).not.toContain(ongoing);
+	});
+}

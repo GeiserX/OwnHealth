@@ -92,10 +92,20 @@ test('a lane with only courses after today is no lane, and a later course never 
 import { segRange } from '../src/lib/logic/lane.ts';
 
 test('a course that starts after today reads "from <day>", never "<day> – now"', () => {
-	const w = { now: 'now', from: 'from' };
+	const w = { now: 'now', from: 'from', unknown: 'unknown' };
 	assert.equal(segRange({ date: '2099-03-01', end: null }, '2026-11-12', w), 'from 2099-03-01');
 	assert.equal(segRange({ date: '2026-03-10', end: null }, '2026-11-12', w), '2026-03-10 – now');
 	assert.equal(segRange({ date: '2026-11-12', end: null }, '2026-11-12', w), '2026-11-12 – now');
 	assert.equal(segRange({ date: '2099-03-01', end: '2099-04-01' }, '2026-11-12', w), '2099-03-01 – 2099-04-01');
 	assert.equal(segRange({ date: '2024-03-01', end: '2024-03-01' }, '2026-11-12', w), '2024-03-01');
+});
+
+test('the timeline range names an unknown end and the chart marks only the known start', () => {
+	const paused = { date: '2026-10-10', end: null, end_unknown: true, label: 'Synthetic course' };
+	const today = '2026-11-10';
+	assert.equal(segRange(paused, today, { now: 'now', from: 'from', unknown: 'unknown' }), '2026-10-10 – unknown');
+	assert.equal(segRange(paused, today, { now: 'ahora', from: 'desde', unknown: 'desconocido' }), '2026-10-10 – desconocido');
+	const [row] = laneBars([paused], x, today);
+	assert.equal(row.g, paused);
+	assert.deepEqual([row.b.x, row.b.x2, row.b.span, row.b.ongoing], [x(paused.date), x(paused.date), false, false]);
 });

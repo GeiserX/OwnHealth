@@ -34,7 +34,11 @@ const SOURCES: &[(&str, Source)] = &[
     ("check_drug", |s| Box::pin(drug_checks(s))),
     ("summary", |s| Box::pin(summaries(s))),
     ("timeline", |_| {
-        Box::pin(async { Ok(vec![ownhealth_api::routes::timeline::phrases()]) })
+        Box::pin(async {
+            let mut words = dict_words("tl_end_unknown")?;
+            words.push(ownhealth_api::routes::timeline::phrases());
+            Ok(words)
+        })
     }),
     ("wearables_left_out", |_| {
         Box::pin(async { Ok(vec![ownhealth_ingest_structured::wearables::phrases()]) })

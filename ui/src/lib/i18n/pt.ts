@@ -1676,6 +1676,7 @@ export const pt: Table = {
 	tl_bars: "Diagnósticos e medicação ao longo do tempo",
 	tl_bars_hint: "Ao selecionar uma barra veem-se as suas datas e a sua origem.",
 	tl_now: "agora",
+	tl_end_unknown: "desconhecido",
 	tl_from: "desde",
 	tl_ongoing: "em curso",
 	tl_f_day: "Dia",

@@ -1676,6 +1676,7 @@ export const ca: Table = {
 	tl_bars: "Diagnòstics i medicació en el temps",
 	tl_bars_hint: "En seleccionar una barra se'n veuen les dates i l'origen.",
 	tl_now: "ara",
+	tl_end_unknown: "desconeguda",
 	tl_from: "des de",
 	tl_ongoing: "en curs",
 	tl_f_day: "Dia",

@@ -14,9 +14,9 @@
 //!
 //! `spans` is the bars lane: one row per condition from onset to abatement, and one row per medicine
 //! (grouped by ingredient, else name) with one segment per course. A segment has the annotation shape
-//! of the biomarker chart, `{date, end, label}` (end null while it runs), plus its `src`. `as_of` is the
-//! day the caller's lane ends (default: the server's today): a medicine row is named after its latest
-//! course started by that day, so the name and the drawn bars follow one date.
+//! of the biomarker chart, `{date, end, label}`, plus its source. An undated medication end has
+//! `end: null` and `end_unknown: true`. `as_of` is the displayed day (default: the server's today).
+//! A medicine row is named after its latest course started by that day. Medication events after it are planned.
 
 use std::collections::BTreeSet;
 
@@ -71,6 +71,8 @@ struct Words {
     flagged1: &'static str,
     started: &'static str,
     stopped: &'static str,
+    planned_start: &'static str,
+    planned_end: &'static str,
     genome: &'static str,
     visit: &'static str,
     /// The title of a study whose disc names neither a description nor a modality.
@@ -89,6 +91,8 @@ const EN: Words = Words {
     flagged1: "1 flagged by the lab",
     started: "{name} started",
     stopped: "{name} stopped",
+    planned_start: "Planned start of {name}",
+    planned_end: "Planned end of {name}",
     genome: "Genome facts imported",
     visit: "Visit",
     imaging: "Imaging study",
@@ -109,6 +113,8 @@ const ES: Words = Words {
     flagged1: "1 marcado por el laboratorio",
     started: "Inicio de {name}",
     stopped: "Fin de {name}",
+    planned_start: "Inicio previsto de {name}",
+    planned_end: "Fin previsto de {name}",
     genome: "Datos genómicos importados",
     visit: "Visita médica",
     imaging: "Estudio de imagen",
@@ -142,6 +148,8 @@ const DE: Words = Words {
     flagged1: "1 vom Labor markiert",
     started: "Beginn von {name}",
     stopped: "Ende von {name}",
+    planned_start: "Geplanter Beginn von {name}",
+    planned_end: "Geplantes Ende von {name}",
     genome: "Genomdaten importiert",
     visit: "Arztbesuch",
     imaging: "Bildgebende Untersuchung",
@@ -175,6 +183,8 @@ const FR: Words = Words {
     flagged1: "1 signalé par le laboratoire",
     started: "Début de {name}",
     stopped: "Fin de {name}",
+    planned_start: "Début prévu de {name}",
+    planned_end: "Fin prévue de {name}",
     genome: "Données génomiques importées",
     visit: "Consultation médicale",
     imaging: "Examen d'imagerie",
@@ -208,6 +218,8 @@ const CA: Words = Words {
     flagged1: "1 marcat pel laboratori",
     started: "Inici de {name}",
     stopped: "Fi de {name}",
+    planned_start: "Inici previst de {name}",
+    planned_end: "Fi prevista de {name}",
     genome: "Dades genòmiques importades",
     visit: "Visita mèdica",
     imaging: "Estudi d'imatge",
@@ -241,6 +253,8 @@ const IT: Words = Words {
     flagged1: "1 segnalato dal laboratorio",
     started: "Inizio di {name}",
     stopped: "Fine di {name}",
+    planned_start: "Inizio previsto di {name}",
+    planned_end: "Fine prevista di {name}",
     genome: "Dati genomici importati",
     visit: "Visita medica",
     imaging: "Esame di diagnostica per immagini",
@@ -274,6 +288,8 @@ const PT: Words = Words {
     flagged1: "1 assinalado pelo laboratório",
     started: "Início de {name}",
     stopped: "Fim de {name}",
+    planned_start: "Início previsto de {name}",
+    planned_end: "Fim previsto de {name}",
     genome: "Dados genómicos importados",
     visit: "Visita médica",
     imaging: "Exame de imagem",
@@ -333,7 +349,18 @@ impl Words {
 pub fn phrases() -> Value {
     let one = |w: &Words| {
         let mut v = vec![
-            w.draw, w.draw1, w.flagged, w.flagged1, w.started, w.stopped, w.genome, w.visit, w.imaging, w.document,
+            w.draw,
+            w.draw1,
+            w.flagged,
+            w.flagged1,
+            w.started,
+            w.stopped,
+            w.planned_start,
+            w.planned_end,
+            w.genome,
+            w.visit,
+            w.imaging,
+            w.document,
         ];
         v.extend(w.doc_types.iter().map(|(_, t)| *t));
         v.extend(w.enums.iter().map(|(_, t)| *t));
@@ -474,6 +501,7 @@ async fn records(
     t: &Words,
     want: &BTreeSet<&str>,
     viewer: Option<&str>,
+    today: NaiveDate,
 ) -> R<Vec<Option<Event>>> {
     let mut out = Vec::new();
     if want.contains("medication") {
@@ -490,19 +518,31 @@ async fn records(
                 .collect::<Vec<_>>()
                 .join(" ");
             let (src, label) = (text(&r, "src_id")?, text(&r, "label")?);
+            let started = day(&r, "started")?;
+            let stopped = day(&r, "stopped")?;
+            let start_title = if started.is_some_and(|d| d > today) {
+                t.planned_start
+            } else {
+                t.started
+            };
+            let end_title = if stopped.is_some_and(|d| d > today) {
+                t.planned_end
+            } else {
+                t.stopped
+            };
             out.push(event(
-                day(&r, "started")?,
+                started,
                 "medication",
-                t.started.replace("{name}", &name),
+                start_title.replace("{name}", &name),
                 text(&r, "dose_text")?,
                 src.clone(),
                 label.clone(),
                 None,
             ));
             out.push(event(
-                day(&r, "stopped")?,
+                stopped,
                 "medication",
-                t.stopped.replace("{name}", &name),
+                end_title.replace("{name}", &name),
                 t.word(text(&r, "reason_text")?),
                 src,
                 label,
@@ -727,6 +767,7 @@ async fn documents(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) ->
 struct Segment {
     date: NaiveDate,
     end: Option<NaiveDate>,
+    end_unknown: bool,
     label: String,
     src: Option<String>,
     src_label: Option<String>,
@@ -734,18 +775,26 @@ struct Segment {
 
 impl Segment {
     fn json(&self) -> Value {
-        json!({
+        let mut segment = json!({
             "date": py_date(&self.date),
             "end": self.end.as_ref().map(py_date),
             "label": self.label,
             "src": self.src,
             "src_label": self.src_label,
-        })
+        });
+        if self.end_unknown {
+            segment["end_unknown"] = json!(true);
+        }
+        segment
     }
 
-    /// Does the segment touch the window? An open segment runs to today.
+    /// With an unknown end, only the start is known to touch a window.
+    fn window_end(&self) -> Option<NaiveDate> {
+        self.end.or(self.end_unknown.then_some(self.date))
+    }
+
     fn within(&self, from: Option<NaiveDate>, to: Option<NaiveDate>) -> bool {
-        from.is_none_or(|f| self.end.is_none_or(|e| e >= f)) && to.is_none_or(|t| self.date <= t)
+        from.is_none_or(|f| self.window_end().is_none_or(|e| e >= f)) && to.is_none_or(|t| self.date <= t)
     }
 }
 
@@ -756,8 +805,8 @@ struct Span {
     segments: Vec<Segment>,
 }
 
-/// The bars lane. A condition that is resolved but has no abatement date, or a course that stopped
-/// or is on hold with no stop date, is a one-day segment: it never reads as still running.
+/// The bars lane. A resolved condition with no abatement date is a one-day segment.
+/// A stopped or paused course with no stop date has an unknown end.
 async fn spans(
     conn: &mut PgConnection,
     pid: Uuid,
@@ -787,6 +836,7 @@ async fn spans(
                 segments: vec![Segment {
                     date: start,
                     end: day(&r, "abatement")?.or(over.then_some(start)),
+                    end_unknown: false,
                     label,
                     src: text(&r, "src_id")?,
                     src_label: text(&r, "label")?,
@@ -812,11 +862,13 @@ async fn spans(
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            // a course on hold is not running now: with no stop date it reads like a stopped one
-            let stopped = matches!(text(&r, "med_status")?.as_deref(), Some("stopped" | "on_hold"));
+            let end = day(&r, "stopped")?;
+            let end_unknown =
+                end.is_none() && matches!(text(&r, "med_status")?.as_deref(), Some("stopped" | "on_hold"));
             let seg = Segment {
                 date: start,
-                end: day(&r, "stopped")?.or(stopped.then_some(start)),
+                end,
+                end_unknown,
                 label,
                 src: text(&r, "src_id")?,
                 src_label: text(&r, "label")?,
@@ -843,8 +895,10 @@ async fn spans(
     }
     for s in &mut out {
         s.segments.retain(|g| g.within(window.0, window.1));
-        s.segments
-            .sort_by(|a, b| (a.date, a.end.is_none(), a.end, &a.src).cmp(&(b.date, b.end.is_none(), b.end, &b.src)));
+        s.segments.sort_by(|a, b| {
+            let (a_end, b_end) = (a.window_end(), b.window_end());
+            (a.date, a_end.is_none(), a_end, &a.src).cmp(&(b.date, b_end.is_none(), b_end, &b.src))
+        });
     }
     out.retain(|s| !s.segments.is_empty());
     let rank = |k: &str| usize::from(k != "diagnosis");
@@ -951,6 +1005,7 @@ async fn timeline(
     let t = ownhealth_core::langs::pick(WORDS, lang);
     let sens = perm.may_read_sensitive("read:records");
     let pid = perm.profile.id;
+    let today = as_of.unwrap_or_else(super::core::local_today);
 
     let mut events: Vec<Option<Event>> = Vec::new();
     if want.contains("lab") {
@@ -961,7 +1016,7 @@ async fn timeline(
         .own_scopes
         .contains("read:records")
         .then_some(perm.profile.slug.as_str());
-    events.extend(records(&mut tx, pid, sens, t, &want, viewer).await?);
+    events.extend(records(&mut tx, pid, sens, t, &want, viewer, today).await?);
     if want.contains("genome") {
         events.extend(genome(&mut tx, pid, t).await?);
     }
@@ -980,7 +1035,6 @@ async fn timeline(
             .cmp(&(&a.date, a.kind, &a.title))
             .then(a.tie.cmp(&b.tie))
     });
-    let today = as_of.unwrap_or_else(super::core::local_today);
     let spans = spans(&mut tx, pid, sens, &want, (from_day, to_day), today).await?;
 
     let mut a = AuditEvent::new(principal.actor_kind(), "ui", "read");

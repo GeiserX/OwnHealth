@@ -1676,6 +1676,7 @@ export const de: Table = {
 	tl_bars: "Diagnosen und Arzneimittel im Zeitverlauf",
 	tl_bars_hint: "Ein Balken zeigt bei Auswahl seine Daten und seine Quelle.",
 	tl_now: "jetzt",
+	tl_end_unknown: "unbekannt",
 	tl_from: "ab",
 	tl_ongoing: "laufend",
 	tl_f_day: "Tag",
