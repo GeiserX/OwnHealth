@@ -1,6 +1,8 @@
 <script lang="ts">
-	// The profile's records by kind, each with Correct (a new version with a reason) and Retract (with a
-	// reason), and a form to add one by hand. Writing needs a role that may write (not viewer).
+	// The profile's records by kind, each with Correct (a new version with a reason; a medicine's correction
+	// also says "I no longer take this") and Retract (with a reason), and a form to add one by hand. The forms
+	// open in a dialog wide enough for their fields, since this card sits in a narrow column; the add form
+	// offers every kind and keeps what was typed in each. Writing needs a role that may write (not viewer).
 	import '#lib/components/pages2/pages2.css';
 	import { listRecords, retractRecord } from '#lib/api';
 	import type { RecordOut } from '#lib/api/types';
@@ -12,16 +14,28 @@
 
 	let { profile, canWrite, onchange }: { profile: string; canWrite: boolean; onchange?: () => void } = $props();
 	type RK = Exclude<EntryKind, 'observation' | 'smoking'>;
-	const KINDS: RK[] = ['medication', 'condition', 'allergy', 'immunization', 'visit'];
-	const kindName = (k: RK) => (k === 'visit' ? t('h1_ty_visit') : t('me_k_' + k));
+	const KINDS: RK[] = ['medication', 'condition', 'allergy', 'immunization', 'visit', 'procedure'];
+	const kindName = (k: RK) => (k === 'visit' ? t('h1_ty_visit') : k === 'procedure' ? t('tl_ty_procedure') : t('me_k_' + k));
 	let kind = $state<RK>('medication');
 	const recs = new Loader<RecordOut[]>();
 	let adding = $state(false);
-	let correcting = $state<string | null>(null);
+	// the record the dialog corrects
+	let correcting = $state<RecordOut | null>(null);
 	let retracting = $state<string | null>(null);
 	let reason = $state('');
 	let error = $state<string | null>(null);
 	let busy = $state(false);
+	let dialog: HTMLDialogElement | undefined = $state();
+	const open = $derived(adding || !!correcting);
+	$effect(() => {
+		if (!dialog) return;
+		if (open && !dialog.open) dialog.showModal();
+		else if (!open && dialog.open) dialog.close();
+	});
+	function close() {
+		adding = false;
+		correcting = null;
+	}
 
 	function load() {
 		const p = profile;
@@ -29,9 +43,10 @@
 		recs.run(async () => (await listRecords(p, k)).items, `${p}/${k}`);
 	}
 	$effect(load);
-	function changed() {
-		adding = false;
-		correcting = null;
+	function changed(saved?: EntryKind) {
+		// the list turns to the kind just saved, so the new record is in sight
+		if (saved && saved !== kind && KINDS.includes(saved as RK)) kind = saved as RK;
+		close();
 		retracting = null;
 		load();
 		onchange?.();
@@ -57,15 +72,19 @@
 		reason = '';
 		error = null;
 	}
-	// The second line of a record: words, and dates that never break in the middle.
+	// The second line of a record: words, and dates that never break in the middle. A medicine says when its
+	// start or its end is not known, rather than showing no date.
 	const sub = (r: RecordOut): { w?: string; d?: string }[] => {
 		const d = r.detail as Record<string, string | null | undefined>;
 		const parts: { w?: string; d?: string }[] = [];
 		if (d.dose_text) parts.push({ w: d.dose_text });
 		if (d.started) parts.push({ w: t('me_f_start'), d: d.started });
+		else if (r.kind === 'medication') parts.push({ w: t('med_start_unknown') });
 		if (d.stopped) parts.push({ w: t('me_f_stop'), d: d.stopped });
+		else if (r.kind === 'medication' && d.med_status === 'stopped') parts.push({ w: `${t('med_st_stopped')}, ${t('med_end_unknown')}` });
 		if (d.onset) parts.push({ d: d.onset });
 		if (d.occurred) parts.push({ d: d.occurred });
+		if (d.performed) parts.push({ d: d.performed });
 		if (d.reaction_text) parts.push({ w: d.reaction_text });
 		if (d.period_start) parts.push({ d: d.period_start.slice(0, 10) });
 		if (d.provider_name && d.provider_name !== r.title) parts.push({ w: d.provider_name });
@@ -74,13 +93,10 @@
 </script>
 
 <div class="card">
-	<h3>{t('me_records')}{#if canWrite}<span class="r"><button class="btn sm" onclick={() => ((adding = !adding), (correcting = null))} aria-expanded={adding}>{t('me_add')}</button></span>{/if}</h3>
+	<h3>{t('me_records')}{#if canWrite}<span class="r"><button class="btn sm" onclick={() => ((adding = true), (correcting = null))} aria-haspopup="dialog">{t('me_add')}</button></span>{/if}</h3>
 	<div class="seg fill" role="group" aria-label={t('me_kind')} style="margin-bottom:6px">
-		{#each KINDS as k (k)}<button class:on={k === kind} aria-pressed={k === kind} onclick={() => ((kind = k), (adding = false))}>{kindName(k)}</button>{/each}
+		{#each KINDS as k (k)}<button class:on={k === kind} aria-pressed={k === kind} onclick={() => (kind = k)}>{kindName(k)}</button>{/each}
 	</div>
-	{#if adding}
-		{#key kind}<ManualEntry {profile} kinds={[kind]} onsaved={changed} oncancel={() => (adding = false)} />{/key}
-	{/if}
 	{#if recs.error}
 		<NotReady error={recs.error} onretry={load} />
 	{:else}
@@ -96,13 +112,11 @@
 						{/if}
 					</div>
 					{#if canWrite}
-						<button class="btn sm" onclick={() => ((correcting = correcting === r.id ? null : r.id), (retracting = null))} aria-expanded={correcting === r.id}>{t('me_correct')}</button>
+						<button class="btn sm" onclick={() => ((correcting = r), (adding = false), (retracting = null))} aria-haspopup="dialog">{t('me_correct')}</button>
 						<button class="btn sm no" onclick={() => openRetract(r.id)} aria-expanded={retracting === r.id}>{t('me_retract')}</button>
 					{/if}
 				</div>
-				{#if correcting === r.id}
-					<ManualEntry {profile} correcting={r} onsaved={changed} oncancel={() => (correcting = null)} />
-				{:else if retracting === r.id}
+				{#if retracting === r.id}
 					<form class="p2row" style="margin-top:4px" onsubmit={(e) => retract(e, r)} use:focusOnOpen={{ oncancel: () => (retracting = null) }}>
 						<span class="muted" style="font-size:12px;flex-basis:100%">{t('me_retract_d')}</span>
 						<input class="p2in" style="flex:1;min-width:140px" bind:value={reason} required maxlength="500" placeholder={t('me_reason')} aria-label={t('me_reason')} />
@@ -117,3 +131,24 @@
 		{/each}
 	{/if}
 </div>
+
+<!-- Escape closes it through the form's own cancel; a close by the browser ends the form the same way -->
+<dialog bind:this={dialog} class="p2dlg medlg" aria-labelledby="medlg-h" onclose={close}>
+	{#if open}
+		<div class="card">
+			<h3 id="medlg-h">{correcting ? `${t('me_correct')} · ${correcting.title || kindName(kind)}` : t('me_add')}</h3>
+			{#if correcting}
+				{#key correcting}<ManualEntry {profile} {correcting} onsaved={() => changed()} oncancel={close} />{/key}
+			{:else}
+				<ManualEntry {profile} kinds={KINDS} start={kind} onsaved={(k) => changed(k)} oncancel={close} />
+			{/if}
+		</div>
+	{/if}
+</dialog>
+
+<style>
+	/* the forms' fields side by side, each label on one line */
+	.medlg {
+		width: min(760px, 94vw);
+	}
+</style>
