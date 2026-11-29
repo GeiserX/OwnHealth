@@ -24,9 +24,12 @@
 
 	let said = $state<'copied' | 'selected' | null>(null);
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	// Counts the code sets shown: a copy that ends after new codes came says nothing about them.
+	let shown = 0;
 	// New codes replace the list in place (Settings): the answer about the old ones goes with them.
 	$effect(() => {
 		void codes;
+		shown++;
 		said = null;
 		clearTimeout(timer);
 	});
@@ -41,12 +44,15 @@
 	}
 	async function copy() {
 		clearTimeout(timer);
+		const set = shown;
 		try {
 			if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
 			await navigator.clipboard.writeText(codes.join('\n'));
+			if (set !== shown) return;
 			said = 'copied';
 			timer = setTimeout(() => (said = null), 4000);
 		} catch {
+			if (set !== shown) return;
 			selectCodes();
 			said = 'selected';
 		}
