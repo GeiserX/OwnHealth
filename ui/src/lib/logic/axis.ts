@@ -51,6 +51,18 @@ export type Annotation = { date: string; end: string | null; end_unknown?: boole
 export type Bar = { x: number; x2: number; span: boolean; ongoing: boolean; endUnknown: boolean; label: string; row: number };
 
 /**
+ * Where an event dot on the biomarker chart prints its name: left of the dot when that clears the row
+ * label at `pl`, else right of it when that ends before `right` (the chart's right edge), else nowhere,
+ * and the name goes in the list under the chart. Text is 10 units: about 5.6 per character.
+ */
+export function eventLabelSide(x: number, name: string, pl: number, right: number): 'left' | 'right' | null {
+	const w = name.length * 5.6;
+	if (x - pl > w + 14) return 'left';
+	if (x + 7 + w < right) return 'right';
+	return null;
+}
+
+/**
  * Medication courses for the biomarker chart. A course with no end is still running: it draws as a
  * bar to `asOf` on the Meds row. A one-day annotation (end equal to its date) is an event dot, and so is
  * a course that ended on a day nobody knows (`end_unknown`), marked `endUnknown` so it is drawn and
