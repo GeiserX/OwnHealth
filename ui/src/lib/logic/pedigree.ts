@@ -88,13 +88,18 @@ export function kindNames(row: object | null | undefined): string[] {
 
 /**
  * The detail a condition gives: its text, unless the text only repeats one of the kind's catalog names
- * (a portal sends "Breast cancer" with the breast cancer code). Trimmed, compared without case.
+ * (a portal sends "Breast cancer" with the breast cancer code). Trimmed, compared without case or
+ * accents, so "cancer de mama" repeats "cáncer de mama".
  */
 export function conditionDetail(text: string | null | undefined, names: readonly string[]): string | null {
 	const detail = text?.trim();
 	if (!detail) return null;
-	const key = detail.toLowerCase();
-	return names.some((n) => n.trim().toLowerCase() === key) ? null : detail;
+	const key = fold(detail);
+	return names.some((n) => fold(n) === key) ? null : detail;
+}
+
+function fold(s: string): string {
+	return s.trim().normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 }
 
 /**

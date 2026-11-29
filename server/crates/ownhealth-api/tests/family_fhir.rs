@@ -150,6 +150,15 @@ async fn the_rivera_pedigree_exports_and_imports_back_with_nothing_dropped() -> 
         onset_age: Some(45),
         onset_approx: true,
     });
+    // a coded kind with a detail: the detail is a note, the condition's name stays the kind's
+    m.conditions.push(FamilyCondition {
+        kind: "cancer_other".into(),
+        text: Some("lung".into()),
+        code_system: None,
+        code: None,
+        onset_age: Some(61),
+        onset_approx: false,
+    });
     let src = SrcRef::New(SrcIn::manual(None));
     let v2 = family::supersede(
         &mut c,
@@ -181,8 +190,11 @@ async fn the_rivera_pedigree_exports_and_imports_back_with_nothing_dropped() -> 
         .as_array()
         .map(|c| c.iter().map(|c| &c["code"]["coding"][0]["code"]).collect())
         .unwrap_or_default();
-    assert_eq!(codes, ["22298006", "38341003"]);
+    assert_eq!(codes, ["22298006", "38341003", "363346000"]);
     assert_eq!(current["condition"][1]["onsetString"], "~45");
+    let cancer = &current["condition"][2];
+    assert_eq!(cancer["code"]["text"], "cancer (other site)", "{cancer}");
+    assert_eq!(cancer["note"][0]["text"], "lung", "{cancer}");
     let old = fmh
         .iter()
         .find(|r| r["id"] == father.id.to_string())

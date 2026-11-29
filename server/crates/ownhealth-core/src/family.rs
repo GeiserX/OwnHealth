@@ -485,11 +485,20 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
                 (Some(system), Some(code)) => vec![json!({"system": system, "code": code})],
                 _ => vec![],
             };
+            // a coded kind keeps its own name as the concept and sends the detail as a note, so a
+            // reader that shows code.text sees "cancer (other site)", not "lung"; kind other is its text
+            let (text, note) = match c.text.as_deref() {
+                Some(t) if c.kind == "other" => (t, None),
+                t => (label, t),
+            };
             let mut code = Map::new();
             code.insert("coding".into(), json!(coding));
-            code.insert("text".into(), json!(c.text.as_deref().unwrap_or(label)));
+            code.insert("text".into(), json!(text));
             let mut out = Map::new();
             out.insert("code".into(), drop_empty(code));
+            if let Some(n) = note {
+                out.insert("note".into(), json!([{"text": n}]));
+            }
             match (c.onset_age, c.onset_approx) {
                 (Some(a), true) => {
                     out.insert("onsetString".into(), json!(format!("{APPROX}{a}")));
