@@ -55,7 +55,7 @@ for (const [lang, table] of Object.entries(tables)) {
 		assert.ok(parts, `${lang}: "${table.nav_imp}" is not in "${table.pid_not_rechecked}"`);
 		assert.equal(parts.join(''), table.pid_not_rechecked);
 		assert.equal(parts[1], table.nav_imp);
-		for (const k of ['pid_minor', 'pid_name_needed', 'pid_same_name', 'pid_me_stale', 'pid_account_name']) assert.ok(table[k], `${lang} ${k}`);
+		for (const k of ['pid_minor', 'pid_of_age', 'pid_name_needed', 'pid_same_name', 'pid_me_stale', 'pid_account_name']) assert.ok(table[k], `${lang} ${k}`);
 		assert.ok(!/widen|amplía|erweitert|élargit|amplia|alarga/i.test(table.i2_su_d), `${lang}: ${table.i2_su_d}`);
 	});
 }

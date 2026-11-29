@@ -218,8 +218,10 @@
 			savedEl?.focus();
 			await refreshMe();
 		} catch (err) {
-			// a minor's birth date cannot lift the minor rule: the server's own words are English only
-			const text = err instanceof ApiError && err.code === 'minor' ? t('pid_minor') : errText(err);
+			// a minor's birth date cannot lift the minor rule, and a child of age who has not claimed her
+			// profile keeps an adult's date: the server's own words are English only
+			const code = err instanceof ApiError ? err.code : '';
+			const text = code === 'minor' ? t('pid_minor') : code === 'of_age' ? t('pid_of_age') : errText(err);
 			idError = { slug, text, raw: errRaw(err) };
 		} finally {
 			busy = false;

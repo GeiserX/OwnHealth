@@ -606,8 +606,10 @@ struct IdentityIn {
 /// Correct a profile's name, birth date, sex at birth and country: a typo there sets the wrong
 /// reference ranges and makes the person's own lab reports look like someone else's. All four are
 /// replaced (absent or null clears the three optional ones); the slug stays. Whoever manages the
-/// profile, with step-up. A minor's birth date cannot be cleared or moved to an adult age: the findings
-/// withheld from minors would then show (409 `minor`). A person who corrects their own name renames
+/// profile, with step-up. A minor's birth date cannot be cleared or moved earlier: the findings withheld
+/// from minors would then show, at once or sooner than due (409 `minor`). A child of age whose profile
+/// nobody has claimed keeps an adult's birth date: her claim ends the guardians' access only while she is
+/// of age (409 `of_age`). A person who corrects their own name renames
 /// their login too, and the household while it carries the old name. Documents already imported are
 /// not matched again. The audit row names each field that changed, the codes with their old and new
 /// value; a request that changes nothing writes none.
@@ -639,16 +641,28 @@ async fn put_identity(
     let perm = manage(&mut tx, &p, &profile).await?;
     let today = ownhealth_core::access::today();
     let aom = majority(&mut tx, perm.profile.household_id).await?;
-    let minor_with = |birth_date: Option<NaiveDate>| {
+    let with = |birth_date: Option<NaiveDate>| {
         let mut who = perm.profile.clone();
         who.birth_date = birth_date;
-        who.is_minor(today, aom)
+        who
     };
-    if minor_with(born) && !minor_with(birth) {
+    // Any earlier date brings her majority closer, and repeated moves add up, so no earlier date at all.
+    if with(born).is_minor(today, aom) && born.is_some_and(|b| birth.is_none_or(|n| n < b)) {
         return Err(detail(
             StatusCode::CONFLICT,
             "minor",
-            "A minor's birth date cannot be removed or moved to an adult age: the findings withheld from minors would show.",
+            "A minor's birth date cannot be removed or moved earlier: the findings withheld from minors would show too soon.",
+        ));
+    }
+    // Her claim ends the guardians' access only while she is of age (household::claim_profile).
+    if perm.profile.user_id.is_none()
+        && household::at_majority(&with(born), aom, today)
+        && !household::at_majority(&with(birth), aom, today)
+    {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "of_age",
+            "This person is of age, so guardian access ends when they claim the profile: the birth date cannot be removed or moved to a minor's age.",
         ));
     }
     step_up(&mut tx, &p).await?;
