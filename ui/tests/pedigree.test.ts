@@ -209,6 +209,18 @@ test('a required detail that only repeats the kind name is still missing', () =>
 	assert.equal(detailMissing('cancer_breast', 'Breast cancer', ['breast cancer']), false);
 });
 
+test('a pattern names only the details of the conditions that fire it', () => {
+	// the father's stroke at 80 is not a young-onset stroke: the mother's stroke at 50 puts the kind in
+	// the pattern, and its hits say which relative each kind came from
+	const nodes = [
+		{ id: 'm', conditions: [{ kind: 'stroke', text: 'ischaemic' }] },
+		{ id: 'f', conditions: [{ kind: 'mi', text: null }, { kind: 'stroke', text: 'lacunar' }] }
+	];
+	const rel = (c: string) => ({ MTH: 'mother', FTH: 'father' })[c] ?? c;
+	const p = { members: ['f', 'm'], rel: ['FTH', 'MTH'], kinds: ['mi', 'stroke'], hits: [{ member: 'f', kind: 'mi' }, { member: 'm', kind: 'stroke' }] };
+	assert.equal(patternWho(p, nodes, rel, (k) => k), 'father · mother · mi · stroke (ischaemic)');
+});
+
 test('an imported text that only repeats the kind name shows the name once', () => {
 	// a portal sends the breast cancer code with the text "Breast cancer": the importer keeps that text
 	const names = ['breast cancer', 'cáncer de mama', 'Brustkrebs', 'breast ca.', 'ca. mama'];

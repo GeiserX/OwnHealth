@@ -610,23 +610,20 @@ fn repeats_name(kind: Option<&ownhealth_core::family::ConditionKind>, text: &str
 
 /// The family slot from a rendered ownhealth.family/v1 document built from the person's own family
 /// history (never its hints): the listed patterns, each with the relatives it names, or why it could
-/// not be checked. Each relative carries the details they gave for the kinds the pattern matched:
+/// not be checked. Each relative carries the details they gave for their kinds that fire the pattern:
 /// "mother (BRCA2)". A detail that only repeats one of the kind's catalog names (a portal's "Breast
 /// cancer" on cancer_breast) is no detail.
 fn family_rows(doc: &Value, ids: &[String], lang: &str, relatives: &[crate::family::Relative]) -> Result<Vec<Value>> {
     let cat = ownhealth_core::family::catalog()?;
+    let hits = crate::family::hits(relatives)?;
     Ok(doc["items"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|i| ids.iter().any(|id| i["rule"] == id.as_str()))
         .map(|i| {
-            let kinds: Vec<&str> = i["kinds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
+            // the kinds that fire the pattern for each relative, not the item's `kinds` of all of them
+            let fired = i["rule"].as_str().and_then(|r| hits.get(r));
             let mut rel: Vec<String> = Vec::new();
             // members and rel are in the same drawing order, one RoleCode per member
             let members: Vec<&str> = i["members"]
@@ -644,9 +641,12 @@ fn family_rows(doc: &Value, ids: &[String], lang: &str, relatives: &[crate::fami
                 let member = members
                     .get(n)
                     .and_then(|id| relatives.iter().find(|r| r.id.to_string() == *id));
-                for c in member.into_iter().flat_map(|m| &m.conditions) {
+                for (m, c) in member
+                    .into_iter()
+                    .flat_map(|m| m.conditions.iter().map(move |c| (m, c)))
+                {
                     if let Some(t) = c.text.as_deref().map(str::trim).filter(|t| !t.is_empty())
-                        && kinds.contains(&c.kind.as_str())
+                        && fired.is_some_and(|f| f.contains(&(m.id, c.kind.clone())))
                         && !repeats_name(cat.condition(&c.kind), t)
                         && !details.contains(&t)
                     {
