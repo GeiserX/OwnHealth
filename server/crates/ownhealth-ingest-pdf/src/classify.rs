@@ -522,6 +522,9 @@ static DIGIT: LazyLock<Regex> = LazyLock::new(|| rx(r"\d"));
 /// `del tutor legal:` after a name label: the label names someone else (`Nombre del titular:`), up to five
 /// words joined by single spaces, so a column gap ends it.
 static OF_WHOM: LazyLock<Regex> = LazyLock::new(|| rx(r"^\s*(?:de la|del|de)\s+([a-z]+(?: [a-z]+){0,4})\s*:"));
+/// `del 2º tutor:` after a line-start name label with no colon: up to five short words that reach a colon
+/// name someone else. Without that colon the words are a surname that starts with `de` (`DEL RÍO ORTEGA`).
+static QUALIFIER: LazyLock<Regex> = LazyLock::new(|| rx(r"^\s*(?:de la|del|de)\s+[a-z0-9]+(?: [a-z0-9]+){0,4}\s*:"));
 /// The qualifiers of a name label that still name the patient (`Nombre del usuario:` on public health cards).
 const PATIENT_WORDS: [&str; 4] = ["paciente", "la paciente", "usuario", "usuaria"];
 
@@ -716,13 +719,9 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
             if no_colon && a != 0 {
                 continue;
             }
-            // a line-start name label with no colon whose words go on with `del ...` names someone else
-            // (`Apellidos del 2º tutor: ...`)
-            let qualified = no_colon
-                && f[end..]
-                    .split(|c: char| !c.is_ascii_lowercase())
-                    .next()
-                    .is_some_and(|w| w == "de" || w == "del");
+            // a line-start name label with no colon whose words go on with `del ...` up to a colon names
+            // someone else (`Apellidos del 2º tutor: ...`)
+            let qualified = no_colon && QUALIFIER.is_match(&f[end..]);
             taken.push((a, b));
             // still taken: a doctor's name label ends the value before it, it is just never read
             let kind = if NAME_KINDS.contains(kind) && (of_whom || qualified || after_staff_word(&f[..i])) {
@@ -1480,6 +1479,24 @@ mod tests {
                 .patient_name
                 .as_deref(),
             Some("ALEX")
+        );
+        // a surname that starts with `de` or `del` after a line-start label with no colon is the patient's
+        let c = page(&["Paciente DEL RÍO ORTEGA, ALEX", "F. Nac: 14/05/1979"]);
+        assert_eq!(c.patient_name.as_deref(), Some("DEL RÍO ORTEGA, ALEX"));
+        assert_eq!(
+            identity_match(
+                c.patient_name.as_deref(),
+                c.birth_date,
+                "Alex del Río Ortega",
+                Some(d(1979, 5, 14))
+            ),
+            "matched"
+        );
+        assert_eq!(
+            page(&["Apellidos DE LA FUENTE GIL", "Nombre: ALEX"])
+                .patient_name
+                .as_deref(),
+            Some("DE LA FUENTE GIL, ALEX")
         );
         // a qualifier in parentheses names someone else too, also with the name on the next line
         assert_eq!(page(&["Nombre (del titular): INÉS NAVARRO PRIETO"]).patient_name, None);
