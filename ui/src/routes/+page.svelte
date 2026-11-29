@@ -167,7 +167,7 @@
 			<span class="med" title={m.since ? `${m.name} · ${m.since}` : m.name}>
 				<b>{m.name}</b>{#if m.strength}&nbsp;{unitLabel(m.strength)}{/if}
 				{#if m.pgx}
-					<span class="pgx" style="color:var(--watch);border-color:rgba(224,168,74,.5)" title="{m.pgx.gene} · {m.pgx.phenotype}{m.pgx.level ? ' · CPIC ' + m.pgx.level : ''} · {m.pgx.text}">{m.pgx.label}</span>
+					<span class="pgx" style="color:var(--watch);border-color:rgba(224,168,74,.5)" title={m.pgx.text}>{m.pgx.label}</span>
 				{/if}
 				{#if !medSrc}<SourceChip label="" name={m.name} src={m.src} onopen={openSource} />{/if}
 			</span>
