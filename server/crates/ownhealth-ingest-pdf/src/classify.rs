@@ -378,9 +378,6 @@ const STAFF: [&str; 12] = [
     "physician",
 ];
 
-/// Of the staff words, the titles printed after a doctor's name (`SANZ GIL, DR`).
-const TITLES: [&str; 2] = ["dr", "dra"];
-
 /// A line under a lone name label that holds one of these names a place or a department, not the patient.
 const INSTITUTION: [&str; 15] = [
     "hospital",
@@ -560,8 +557,29 @@ static ROLE_WORD: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"\b{ROLES}")))
 static LABEL_TAIL: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:del?\b|\()[^:]*:"));
 /// The words between a label inside the line and its colon, no digits in them (`del padre, madre o tutor:`).
 static TO_COLON: LazyLock<Regex> = LazyLock::new(|| rx(r"^[^:\d]{1,60}:"));
-/// The qualifiers of a name label that still name the patient (`Nombre del usuario:` on public health cards).
-const PATIENT_WORDS: [&str; 4] = ["paciente", "la paciente", "usuario", "usuaria"];
+/// The qualifiers of a name or birth label that still name the patient (`Nombre del usuario:`, `Nombre del menor:`).
+const PATIENT_WORDS: [&str; 10] = [
+    "paciente",
+    "paciente/a",
+    "la paciente",
+    "usuario",
+    "usuaria",
+    "usuario/a",
+    "menor",
+    "pila",
+    "patient",
+    "patiente",
+];
+/// Neutral date/age qualifiers allowed inside a short note on a birth label (`(edad)`, `(dd/mm/aaaa)`).
+const BIRTH_NOTE_WORDS: [&str; 10] = [
+    "edad", "age", "alter", "anos", "fecha", "dd", "mm", "aaaa", "yyyy", "aa",
+];
+
+fn is_safe_birth_note(words: &[&str]) -> bool {
+    words.is_empty()
+        || PATIENT_WORDS.contains(&words.join(" ").as_str())
+        || words.iter().all(|w| BIRTH_NOTE_WORDS.contains(w))
+}
 
 /// A folded line that opens with a label of its own (`Médico: ...`, `Visita 1: ...`), known to the table or
 /// not: up to 40 characters with a letter before its first colon, unless they open a date (`14 sep 2026 10:30`).
@@ -683,10 +701,10 @@ pub fn label_values(line: &str) -> Vec<(&'static str, String)> {
 }
 
 /// The last word before the label, connectors skipped, is a staff word (`Médico del paciente:`,
-/// `Médico   Nombre:`). After a colon on the line the words are the previous label's value, so a title
-/// that ends it (`Medico: SANZ GIL, DR Paciente:`) is that doctor's; a role word there (`... Médico
-/// Nombre:`) still names the doctor. A label that names the patient by itself is the doctor's only when a
-/// connector joins it to the staff word: `SANZ GIL, FACULTATIVO   Paciente:` is the patient's.
+/// `Médico   Nombre:`). After an earlier colon on the line the words are the previous label's value
+/// (`Cobertura: ASISTENCIA MÉDICA Nombre:`, `Solicitante: ..., FACULTATIVO Nombre:`), so a staff word
+/// there claims the next label only when a connector joins them (`Médico del paciente:`). A label that
+/// names the patient by itself (`Paciente:`) is the doctor's only when joined by a connector too.
 fn after_staff_word(before: &str, patient_label: bool) -> bool {
     let (own, in_value) = before.rfind(':').map_or((before, false), |k| (&before[k + 1..], true));
     let mut joined = false;
@@ -695,7 +713,7 @@ fn after_staff_word(before: &str, patient_label: bool) -> bool {
             joined = true;
             continue;
         }
-        return STAFF.contains(&w) && !(in_value && TITLES.contains(&w)) && (joined || !patient_label);
+        return STAFF.contains(&w) && (joined || (!in_value && !patient_label));
     }
     false
 }
@@ -742,7 +760,8 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
                 if after[ws2..].starts_with(':') {
                     end += 1 + close + 1 + ws2 + 1;
                     // on a name label it says whose name it is: `Nombre (del titular):` is someone else's; on a
-                    // birth label only a role does (`F. Nac. (tutor):`)
+                    // birth label only empty, a patient word, or a neutral date/age qualifier (`(edad)`, `(dd/mm/aaaa)`)
+                    // is the patient's
                     let note = &r[..close];
                     let words: Vec<&str> = note
                         .split(|c: char| !c.is_ascii_lowercase())
@@ -751,7 +770,7 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
                     of_whom = if NAME_KINDS.contains(kind) {
                         !words.is_empty() && !PATIENT_WORDS.contains(&words.join(" ").as_str())
                     } else {
-                        *kind == "birth" && ROLE_WORD.is_match(note)
+                        *kind == "birth" && !is_safe_birth_note(&words)
                     };
                 }
             }
@@ -818,11 +837,18 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
     out
 }
 
-/// A folded value that opens with a note naming a role (`(tutor) 14/05/1979`); `(edad)` names none.
+/// A folded birth value that opens with a note naming someone else (`(tutor) 14/05/1979`,
+/// `(firmante) 14/05/1979`); neutral date/age notes (`(edad)`) and patient words are kept.
 fn opens_with_role(f: &str) -> bool {
     f.strip_prefix('(')
         .and_then(|r| r.find(')').map(|k| &r[..k]))
-        .is_some_and(|note| ROLE_WORD.is_match(note))
+        .is_some_and(|note| {
+            let words: Vec<&str> = note
+                .split(|c: char| !c.is_ascii_lowercase())
+                .filter(|w| w.len() > 1 && !CONNECTORS.contains(w))
+                .collect();
+            !is_safe_birth_note(&words)
+        })
 }
 
 /// The value printed on the line after a label that stands alone at the end of its line: only a line
@@ -1014,6 +1040,80 @@ pub fn identity_match(
         return "matched";
     }
     "hinted"
+}
+
+/// Another profile in the same household, checked against the page text as a safety net.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HouseholdMember<'a> {
+    pub display_name: &'a str,
+    pub birth_date: Option<NaiveDate>,
+}
+
+/// Every date on the folded page in any format `parse_date` reads.
+fn all_dates(folded: &str) -> BTreeSet<NaiveDate> {
+    let mut out = BTreeSet::new();
+    for m in DATE_NUM.captures_iter(folded) {
+        let d = if m.get(4).is_some() {
+            ymd(num(&m, 4), num(&m, 5), num(&m, 6))
+        } else {
+            ymd(num(&m, 3), num(&m, 2), num(&m, 1))
+        };
+        if let Some(d) = d {
+            out.insert(d);
+        }
+    }
+    for m in DATE_WORD.captures_iter(folded) {
+        let d = if m.get(1).is_some() {
+            month(m.get(2).map_or("", |g| g.as_str())).and_then(|mon| ymd(num(&m, 3), Some(mon as i64), num(&m, 1)))
+        } else {
+            month(m.get(4).map_or("", |g| g.as_str())).and_then(|mon| ymd(num(&m, 6), Some(mon as i64), num(&m, 5)))
+        };
+        if let Some(d) = d {
+            out.insert(d);
+        }
+    }
+    out
+}
+
+/// True when any OTHER household member's full name (accent- and case-insensitive, any word order)
+/// or birth date (in any date format `parse_date` reads) appears anywhere on the page.
+pub fn other_member_on_page(lines: &[String], others: &[HouseholdMember<'_>]) -> bool {
+    if others.is_empty() {
+        return false;
+    }
+    let blob = lines.iter().map(|l| fold(l)).collect::<Vec<_>>().join("\n");
+    let tokens: BTreeSet<String> = AZ_RUN
+        .find_iter(&blob)
+        .map(|m| m.as_str())
+        .filter(|t| t.len() > 1)
+        .map(String::from)
+        .collect();
+    let dates = all_dates(&blob);
+    others.iter().any(|other| {
+        let want = name_tokens(other.display_name);
+        let name_here = !want.is_empty() && want.is_subset(&tokens);
+        let birth_here = other.birth_date.is_some_and(|d| dates.contains(&d));
+        name_here || birth_here
+    })
+}
+
+/// Page-level identity match with the household safety net: never auto-matches (`matched`)
+/// when another household member also appears on the page (downgraded to `hinted` so the
+/// person confirms in the UI).
+pub fn identity_match_in_household(
+    lines: &[String],
+    page_name: Option<&str>,
+    page_birth: Option<NaiveDate>,
+    profile_name: &str,
+    profile_birth: Option<NaiveDate>,
+    others: &[HouseholdMember<'_>],
+) -> &'static str {
+    let m = identity_match(page_name, page_birth, profile_name, profile_birth);
+    if m == "matched" && other_member_on_page(lines, others) {
+        "hinted"
+    } else {
+        m
+    }
 }
 
 /// `has_bounded` with the `[a-z0-9]` neighbour rule the templates use.
@@ -1376,14 +1476,6 @@ mod tests {
                 "Paciente: RIVERA ORTEGA, ALEX Médico del paciente: PEDRO SANZ GIL",
                 "F. Nac: 14/05/1979",
             ],
-            &[
-                "F. Nac: 14/05/1979   Médico   Nombre: PEDRO SANZ GIL",
-                "Paciente: RIVERA ORTEGA, ALEX",
-            ],
-            &[
-                "Servicio: HEMATOLOGÍA, Médico Nombre: PEDRO SANZ GIL",
-                "Paciente: RIVERA ORTEGA, ALEX",
-            ],
         ] {
             let name = page(lines).patient_name;
             assert!(
@@ -1544,6 +1636,7 @@ mod tests {
             "del padre",
             "de la madre",
             "del asegurado",
+            "del asegurado/a",
             "del tutor legal",
             "del padre o tutor",
             // a slash, a dash or an ordinal in the role, or two connectors
@@ -1894,6 +1987,16 @@ mod tests {
             "F. Nac. tutor: 14/05/1979",
             // the note at the start of the value
             "F. Nac.: (tutor) 14/05/1979",
+            // short non-patient notes on birth labels (M1)
+            "Fecha de nacimiento (de quien firma): 14/05/1979",
+            "F. Nac (de quien firma): 14/05/1979",
+            "Cobertura: PRIVADA   Fecha de nacimiento (de quien firma): 14/05/1979",
+            "F. Nac (firmante): 14/05/1979",
+            "F. Nac (asegurado): 14/05/1979",
+            "F. Nac (solicitante): 14/05/1979",
+            "F. Nac (beneficiario): 14/05/1979",
+            "F. Nac (cónyuge): 14/05/1979",
+            "F. Nac.: (firmante) 14/05/1979",
             // a note too long to read as one
             "F. Nac. (del padre, madre o tutor legal): 14/05/1979",
         ] {
@@ -1923,6 +2026,9 @@ mod tests {
             "Fecha de nacimiento del/de la paciente: 01/02/2015",
             "F. Nac. (paciente): 01/02/2015",
             "Fecha de nacimiento (edad): 01/02/2015 (10 años)",
+            "Fecha de nacimiento (dd/mm/aaaa): 01/02/2015",
+            "Fecha de nacimiento (yyyy-mm-dd): 01/02/2015",
+            "F. Nac. (menor): 01/02/2015",
             "F. Nac.: (edad) 01/02/2015",
             "Paciente: LUCÍA SANZ RIVERA Fecha de nacimiento del paciente: 01/02/2015",
         ] {
@@ -1988,6 +2094,309 @@ mod tests {
         // and a surname that starts with `de` after a label with no colon
         let c = page(&["Paciente DEL RÍO ORTEGA, ALEX Edad: 47", "F. Nac: 14/05/1979"]);
         assert_eq!(c.patient_name.as_deref(), Some("DEL RÍO ORTEGA, ALEX"));
+    }
+
+    #[test]
+    fn a_page_that_also_names_another_household_member_never_auto_matches() {
+        let alex = ("Alex Rivera Ortega", Some(d(1979, 5, 14)));
+        let lucia = ("Lucía Sanz Rivera", Some(d(2015, 2, 1)));
+        let alex_others = [HouseholdMember {
+            display_name: lucia.0,
+            birth_date: lucia.1,
+        }];
+        let lucia_others = [HouseholdMember {
+            display_name: alex.0,
+            birth_date: alex.1,
+        }];
+        let check = |lines: &[&str], who: (&str, Option<NaiveDate>), others: &[HouseholdMember<'_>]| {
+            let owned: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+            let c = classify(&owned);
+            identity_match_in_household(&owned, c.patient_name.as_deref(), c.birth_date, who.0, who.1, others)
+        };
+
+        // H1 bare / non-DATOS headings and DATOS variants
+        for heading in [
+            "TUTOR LEGAL",
+            "TUTOR:",
+            "PADRE / MADRE",
+            "TITULAR",
+            "REPRESENTANTE LEGAL",
+            "IDENTIFICACIÓN DEL TUTOR",
+            "DATOS TUTOR",
+            "DATOS DE LOS PADRES",
+            "DATOS DE LOS TUTORES",
+            "DATOS PERSONALES DEL TUTOR",
+            "DATOS DEL ASEGURADO",
+        ] {
+            let lines = [
+                heading,
+                "Apellidos: RIVERA ORTEGA",
+                "Nombre: ALEX",
+                "F. Nac: 14/05/1979",
+                "Paciente: LUCÍA SANZ RIVERA",
+                "Fecha de nacimiento: 01/02/2015",
+            ];
+            assert_ne!(check(&lines, alex, &alex_others), "matched", "H1 heading {heading}");
+        }
+
+        // H1 same-line heading, two-column heading, premature Paciente reset
+        for (tag, lines) in [
+            (
+                "H1 same-line heading",
+                &[
+                    "Datos del tutor: Apellidos: RIVERA ORTEGA Nombre: ALEX F. Nac: 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "Fecha de nacimiento: 01/02/2015",
+                ][..],
+            ),
+            (
+                "H1 two-column heading",
+                &[
+                    "DATOS DEL TUTOR: DATOS DEL PACIENTE:",
+                    "Apellidos: RIVERA ORTEGA Apellidos: SANZ RIVERA",
+                    "Nombre: ALEX Nombre: LUCÍA",
+                    "F. Nac: 14/05/1979 F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "H1 premature reset Paciente: -",
+                &[
+                    "DATOS DEL TUTOR",
+                    "Paciente: -",
+                    "Apellidos: RIVERA ORTEGA",
+                    "Nombre: ALEX",
+                    "F. Nac: 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "Fecha de nacimiento: 01/02/2015",
+                ],
+            ),
+            (
+                "H1 premature reset Paciente 1:",
+                &[
+                    "DATOS DEL TUTOR",
+                    "Paciente 1:",
+                    "Apellidos: RIVERA ORTEGA",
+                    "Nombre: ALEX",
+                    "F. Nac: 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "Fecha de nacimiento: 01/02/2015",
+                ],
+            ),
+            // H2 next-line trailing/leading role, same-line trailing role
+            (
+                "H2 next-line trailing role",
+                &[
+                    "Nombre:",
+                    "ALEX RIVERA ORTEGA (Tutor legal)",
+                    "F. Nac:",
+                    "14/05/1979 (Tutor)",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "H2 next-line leading role",
+                &[
+                    "Nombre:",
+                    "Tutor ALEX RIVERA ORTEGA",
+                    "F. Nac:",
+                    "Tutor 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "H2 same-line trailing role",
+                &[
+                    "Apellidos: RIVERA ORTEGA (tutor)",
+                    "Nombre: ALEX (tutor)",
+                    "F. Nac: 14/05/1979 (tutor)",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            // H2 no-colon role phrasing
+            (
+                "H2 de los padres no colon",
+                &[
+                    "Apellidos de los padres RIVERA ORTEGA",
+                    "Nombre de los padres ALEX",
+                    "F. Nac. de los padres 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "H2 segundo tutor no colon",
+                &[
+                    "Apellidos del segundo tutor RIVERA ORTEGA",
+                    "Nombre del segundo tutor ALEX",
+                    "F. Nac. del segundo tutor 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "H2 asegurado no colon",
+                &[
+                    "Apellidos del asegurado RIVERA ORTEGA",
+                    "Nombre del asegurado ALEX",
+                    "F. Nac. del asegurado 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "H2 firmante no colon",
+                &[
+                    "Apellidos del firmante RIVERA ORTEGA",
+                    "Nombre del firmante ALEX",
+                    "F. Nac. del firmante 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "H2 solicitante no colon",
+                &[
+                    "Apellidos del solicitante RIVERA ORTEGA",
+                    "Nombre del solicitante ALEX",
+                    "F. Nac. del solicitante 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            // H2 missing role labels in LABELS["other"] and mid-line ordinal+comma
+            (
+                "H2 inline Tutor: delimiter",
+                &[
+                    "Apellidos: SANZ Tutor: RIVERA ORTEGA Nombre: ALEX",
+                    "F. Nac: 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "H2 inline Padre: delimiter",
+                &[
+                    "Apellidos: SANZ Padre: ALEX RIVERA ORTEGA Nombre: LUCÍA",
+                    "F. Nac: 14/05/1979",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "H2 mid-line ordinal+comma",
+                &[
+                    "Paciente: LUCÍA SANZ Nombre del 2º tutor, madre o padre: ALEX RIVERA ORTEGA",
+                    "F. Nac: 14/05/1979",
+                ],
+            ),
+            // M1 short birth notes next to Alex's name on Lucía's page
+            (
+                "M1 de quien firma",
+                &[
+                    "Apellidos: RIVERA ORTEGA Nombre: ALEX",
+                    "F. Nac (de quien firma): 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "M1 firmante",
+                &[
+                    "Apellidos: RIVERA ORTEGA Nombre: ALEX",
+                    "F. Nac (firmante): 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+            (
+                "M1 asegurado",
+                &[
+                    "Apellidos: RIVERA ORTEGA Nombre: ALEX",
+                    "F. Nac (asegurado): 14/05/1979",
+                    "Paciente: LUCÍA SANZ RIVERA",
+                    "F. Nac: 01/02/2015",
+                ],
+            ),
+        ] {
+            assert_ne!(check(lines, alex, &alex_others), "matched", "{tag}");
+        }
+
+        // Another member's name alone (accent/case-insensitive, any word order) downgrades matched -> hinted
+        for variant in ["Sanz Rivera, Lucia", "LUCIA RIVERA SANZ", "rivera, lucía sanz"] {
+            let lines = ["Paciente: RIVERA ORTEGA, ALEX", "F. Nac: 14/05/1979", variant];
+            assert_eq!(check(&lines, alex, &alex_others), "hinted", "name variant {variant}");
+        }
+
+        // Another member's birth date alone in any supported date format downgrades matched -> hinted
+        for date_str in [
+            "01/02/2015",
+            "01.02.2015",
+            "01-02-2015",
+            "2015-02-01",
+            "1 feb 2015",
+            "1 febrero 2015",
+            "Feb 1, 2015",
+        ] {
+            let lines = ["Paciente: RIVERA ORTEGA, ALEX", "F. Nac: 14/05/1979", date_str];
+            assert_eq!(check(&lines, alex, &alex_others), "hinted", "date format {date_str}");
+        }
+
+        // Positive controls: a page naming ONLY Lucía still matches Lucía; naming ONLY Alex still matches Alex
+        assert_eq!(
+            check(
+                &["Apellidos: SANZ RIVERA", "Nombre: LUCÍA", "F. Nac: 01/02/2015"],
+                lucia,
+                &lucia_others
+            ),
+            "matched"
+        );
+        assert_eq!(
+            check(
+                &["Apellidos: RIVERA ORTEGA", "Nombre: ALEX", "F. Nac: 14/05/1979"],
+                alex,
+                &alex_others
+            ),
+            "matched"
+        );
+    }
+
+    #[test]
+    fn main_patient_labels_and_clinic_values_keep_matching() {
+        for lines in [
+            &[
+                "Cobertura: ASISTENCIA MÉDICA Nombre: ALEX RIVERA ORTEGA",
+                "F. nacimiento: 14/05/1979",
+            ][..],
+            &[
+                "Servicio: ATENCIÓN MÉDICA Nombre: ALEX RIVERA ORTEGA",
+                "F. nacimiento: 14/05/1979",
+            ],
+            &[
+                "Solicitante: PEDRO SANZ GIL, FACULTATIVO Nombre: ALEX RIVERA ORTEGA",
+                "F. nacimiento: 14/05/1979",
+            ],
+            &[
+                "Centro: CENTRO MÉDICO   Apellidos: RIVERA ORTEGA   Nombre: ALEX",
+                "F. Nac: 14/05/1979",
+            ],
+            &["Nombre del usuario/a: ALEX RIVERA ORTEGA", "F. nacimiento: 14/05/1979"],
+            &["Nombre de pila: ALEX RIVERA ORTEGA", "F. nacimiento: 14/05/1979"],
+            &[
+                "Nom de la patiente: RIVERA ORTEGA, ALEX",
+                "Date de naissance: 14/05/1979",
+            ],
+        ] {
+            assert_eq!(against_full_name(lines), "matched", "{lines:?}");
+        }
+        assert_eq!(
+            against_child(&[
+                "Nombre del menor: LUCÍA SANZ RIVERA",
+                "Fecha de nacimiento del menor: 01/02/2015",
+            ]),
+            "matched"
+        );
     }
 
     #[test]

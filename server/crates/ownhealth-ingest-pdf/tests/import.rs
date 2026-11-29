@@ -805,7 +805,7 @@ fn es_identity_slip(patient_lines: &[&'static str]) -> Vec<u8> {
 #[tokio::test]
 async fn spanish_identity_layouts_find_the_full_name_profile() -> R {
     fake_normalizer();
-    let cases: [(&str, &[&'static str], &str); 13] = [
+    let cases: &[(&str, &[&'static str], &str)] = &[
         // public health lab: surnames and given name on one line
         (
             "apellidos-one-line",
@@ -920,8 +920,21 @@ async fn spanish_identity_layouts_find_the_full_name_profile() -> R {
             ],
             "mismatch",
         ),
+        // unrecognised guardian heading with another household member on the page: safety net downgrades to hinted
+        (
+            "guardian-unrecognised-heading-safety-net",
+            &[
+                "TUTOR LEGAL",
+                "Apellidos: RIVERA ORTEGA",
+                "Nombre: ALEX",
+                "F. Nac: 14/05/1979",
+                "Paciente: LUCÍA RIVERA",
+                "F. Nac: 21/06/2017",
+            ],
+            "hinted",
+        ),
     ];
-    for (case, lines, want) in cases {
+    for &(case, lines, want) in cases {
         let e = env().await?;
         let mut c = e.conn().await?;
         sqlx::query("update profile set display_name = 'Alex Rivera Ortega' where id = $1")
