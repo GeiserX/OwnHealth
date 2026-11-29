@@ -215,7 +215,7 @@
 			<h3>{t('i2_rc')}<span class="r">{codesLeft != null ? tf('i2_rc_left', { n: codesLeft }) : ''}</span></h3>
 			<div class="muted" style="font-size:12px">{t('i2_rc_d')}</div>
 			{#if codes}
-				<div class="rc"><RecoveryCodes {codes} name={app.me?.household.name || app.me?.user.display_name || ''} bind:el={codesEl} /></div>
+				<div class="rc"><RecoveryCodes {codes} person={app.me?.user.display_name ?? ''} household={app.me?.household.name} bind:el={codesEl} /></div>
 			{/if}
 			<div class="p2row" style="margin-top:8px">
 				<!-- With no code left there is nothing to replace, so the first set needs no warning. -->

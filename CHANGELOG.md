@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **First screens speak to people.** Recovery codes get a Copy button and a Download .txt button, on first setup, on an invite and in Settings. No screen shows roadmap chips such as `v0.1` any more. The dashboard and Family keep rule files, rule ids and the snapshot hashes one hover or one click away (Source, Technical details), and a Due row says what its rule asks for, for example `never measured · once from age 18`. The rule pack's words changed, so its hash moves; no `state_hash` moves.
+- **Due screens speak to people too.** The Due list, its Next draw tab and the drug check's phenoconversion card no longer print rule ids, and the Due footers fold their hash and rule files under Technical details. The rule stays one hover away. An invited member's recovery-code file and its header now name that member, not the household's owner. After new codes in Settings, the copy note of the old codes goes away. The recovery-code words also fit a password sign-in and a phone.
 
 ## 1.0.0 (2026-11-26)
 
