@@ -518,6 +518,39 @@ async fn a_second_export_behind_many_other_xml_files_is_still_found() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_second_export_whose_root_comes_late_is_still_found() -> R {
+    // a long comment before <HealthData> hides the root from the first 4 KB the scan reads; the
+    // importer must not take that as "no export" and import export.xml alone
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let records = rec(
+        "HKQuantityTypeIdentifierStepCount",
+        "2026-11-06 10:00:00 +0100",
+        "2026-11-06 10:05:00 +0100",
+        "420",
+        "count",
+        "iPhone",
+    );
+    let xml = handmade_xml(&records, "1979-05-14");
+    let late = xml.replacen("<HealthData", &format!("<!-- {} -->\n<HealthData", "x".repeat(5000)), 1);
+    let zip = unflagged_zip(&[
+        ("apple_health_export/export.xml", &xml),
+        ("apple_health_export/exportar.xml", &late),
+    ])?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &zip, "late.zip", ZIP).await?;
+    match import_apple_health(&mut tx, &env.blobs, doc).await {
+        Err(Error::Upload(m)) => assert_eq!(
+            m,
+            "the zip holds 2 Apple Health exports (apple_health_export/export.xml, \
+             apple_health_export/exportar.xml): import each export on its own"
+        ),
+        other => panic!("expected the two-exports refusal, got {other:?}"),
+    }
+    Ok(())
+}
+
 /// The streaming parser keeps one event in a reused buffer: ten times more records do not grow it.
 /// (Python measured this with tracemalloc; the process-level measurement is `examples/measure_memory.rs`.)
 #[test]

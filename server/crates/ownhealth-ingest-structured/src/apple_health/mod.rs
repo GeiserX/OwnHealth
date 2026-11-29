@@ -78,8 +78,9 @@ fn members(path: &Path) -> Result<Members> {
             "the zip holds more than {MAX_MEMBERS} files: not an Apple Health export"
         )));
     }
-    // every XML member, so a second export is never skipped (the zip's size was checked above)
-    let exports = ownhealth_core::documents::apple_health_exports(&mut z, usize::MAX);
+    // every XML member, so a second export is never skipped (the member count was checked above)
+    let exports =
+        ownhealth_core::documents::apple_health_exports(&mut z, ownhealth_core::documents::ExportScan::Import);
     let export = match exports.as_slice() {
         [export] => *export,
         [] => return Err(Error::Upload("no export.xml in the zip".into())),

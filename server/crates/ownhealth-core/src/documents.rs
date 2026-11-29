@@ -154,21 +154,31 @@ pub async fn lock_exports(conn: &mut PgConnection, profile_id: Uuid, flag: &str)
 
 /// How much of an XML member is unpacked to read its root element.
 const APPLE_HEALTH_SNIFF_BYTES: u64 = 4096;
-/// How many XML members of one zip are opened to read their root element.
+/// How many XML members of one zip the upload sniffer opens to read their root element.
 const APPLE_HEALTH_SNIFF_MEMBERS: usize = 16;
+
+/// Who asks `apple_health_exports`, and so how far it looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportScan {
+    /// The upload sniffer: at most `APPLE_HEALTH_SNIFF_MEMBERS` XML members, its bound on what a
+    /// request makes the server unpack. It needs one export, so a member it cannot decide on is none.
+    Upload,
+    /// The importer, a job that runs after the zip's member count is checked: every XML member. A
+    /// member it cannot decide on (a read error, or no root element in the first 4 KB) counts as an
+    /// export, so a zip it is unsure about is refused instead of imported in part.
+    Import,
+}
 
 /// The members of a zip that are the main file of an Apple Health export, by index. iOS names that
 /// file in the phone's language: `export.xml`, `exportar.xml` in Portuguese, `exportación.xml` in
 /// Spanish (decomposed, and without the zip's UTF-8 flag), and some iOS versions write `Export.xml`.
 /// So a member counts when its file name is `export.xml` in any case, or when it is another XML file
-/// whose root element is `HealthData`; that test does not depend on how the name was decoded. At most
-/// `max_opened` XML members are opened. The upload sniffer passes `APPLE_HEALTH_SNIFF_MEMBERS`, its
-/// bound on what a request makes the server unpack, and needs only one export. The importer passes
-/// `usize::MAX`, so a second export is found wherever it sits and the zip is refused. The
+/// whose root element is `HealthData`; that test does not depend on how the name was decoded. How
+/// many members are opened, and what an undecided one counts as, depends on `scan`. The
 /// clinical-document twin (`export_cda.xml`, `exportación_cda.xml`) is never opened: its root is
-/// `ClinicalDocument`, so skipping it only saves a read and a place under that bound. The importer
-/// needs exactly one.
-pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, max_opened: usize) -> Vec<usize> {
+/// `ClinicalDocument`, so skipping it only saves a read and a place under the upload bound. The
+/// importer needs exactly one.
+pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, scan: ExportScan) -> Vec<usize> {
     let mut found = Vec::new();
     let mut sniffed = 0;
     for index in 0..archive.len() {
@@ -180,7 +190,10 @@ pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, ma
             found.push(index);
             continue;
         }
-        if !base.ends_with(".xml") || base.ends_with("_cda.xml") || sniffed == max_opened {
+        if !base.ends_with(".xml") || base.ends_with("_cda.xml") {
+            continue;
+        }
+        if scan == ExportScan::Upload && sniffed == APPLE_HEALTH_SNIFF_MEMBERS {
             continue;
         }
         sniffed += 1;
@@ -189,13 +202,16 @@ pub fn apple_health_exports<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, ma
             .by_index(index)
             .map_err(std::io::Error::other)
             .and_then(|member| member.take(APPLE_HEALTH_SNIFF_BYTES).read_to_end(&mut head));
-        match read {
-            Ok(_) if is_health_data(&head) => found.push(index),
-            Ok(_) => {}
-            // the zip then classifies as something else, so say why in the log
+        let health_data = match read {
+            // a member shorter than the head that names no root element has none
+            Ok(_) => health_data_root(&head).or((head.len() < APPLE_HEALTH_SNIFF_BYTES as usize).then_some(false)),
             Err(error) => {
-                tracing::debug!(member = index, %error, "a zip member could not be read for its root element")
+                tracing::debug!(member = index, %error, "a zip member could not be read for its root element");
+                None
             }
+        };
+        if health_data.unwrap_or(scan == ExportScan::Import) {
+            found.push(index);
         }
     }
     found
@@ -211,7 +227,7 @@ fn classify_zip(reader: impl Read + Seek) -> UploadKind {
         Err(_) => return "broken_zip",
     };
     // Apple Health takes precedence over the other exports.
-    if !apple_health_exports(&mut archive, APPLE_HEALTH_SNIFF_MEMBERS).is_empty() {
+    if !apple_health_exports(&mut archive, ExportScan::Upload).is_empty() {
         return "apple_health_zip";
     }
     let mut kind = "unknown";
@@ -390,19 +406,21 @@ fn is_clinical_document(head: &[u8]) -> bool {
 }
 
 /// Whether `head` is XML whose root element is `HealthData`, the main file of an Apple Health export:
-/// the name its DOCTYPE declares, or the first element when it has none.
-fn is_health_data(head: &[u8]) -> bool {
-    let Some(rest) = xml_after_prolog(head) else {
-        return false;
-    };
+/// the name its DOCTYPE declares, or the first element when it has none. None when `head` ends before
+/// that name does.
+fn health_data_root(head: &[u8]) -> Option<bool> {
+    let rest = xml_after_prolog(head)?;
+    if rest.is_empty() {
+        return None;
+    }
     let tag = match rest.strip_prefix(b"<!DOCTYPE") {
         Some(doctype) => trim_xml_space(doctype),
         None => match rest.strip_prefix(b"<") {
             Some(tag) => tag,
-            None => return false,
+            None => return Some(false),
         },
     };
-    xml_name(tag) == Some(b"HealthData".as_slice())
+    Some(xml_name(tag)? == b"HealthData")
 }
 
 /// `head` from its first markup that is not a byte order mark, the XML declaration, a processing
@@ -1560,7 +1578,7 @@ mod tests {
     /// The main export's name, as the sniffer and the importer find it.
     fn exports_in(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-        let found = apple_health_exports(&mut archive, APPLE_HEALTH_SNIFF_MEMBERS);
+        let found = apple_health_exports(&mut archive, ExportScan::Upload);
         found
             .into_iter()
             .map(|i| {
@@ -1652,12 +1670,37 @@ mod tests {
         // the importer opens them all
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes))?;
         assert_eq!(
-            apple_health_exports(&mut archive, usize::MAX),
+            apple_health_exports(&mut archive, ExportScan::Import),
             [APPLE_HEALTH_SNIFF_MEMBERS]
         );
         // one fewer and it is, also with the clinical twin before it
         let fewer = [&others[1..], &[cda, main]].concat();
         assert_eq!(exports_in(&zip_of(&fewer, true)?)?, [main.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_member_whose_root_the_head_does_not_reach_counts_only_for_the_importer() -> anyhow::Result<()> {
+        // no DOCTYPE, whose name would decide the root before the comment
+        let late = format!(
+            "<?xml version=\"1.0\"?>\n<!-- {} -->\n<HealthData/>\n",
+            "x".repeat(5000)
+        );
+        let unclosed = format!("<!-- {}", "x".repeat(5000));
+        let bytes = zip_of(
+            &[
+                ("apple_health_export/export.xml", HEALTH_DATA),
+                ("apple_health_export/exportar.xml", &late),
+                ("notes/unclosed.xml", &unclosed),
+                // a whole file that never reaches a root element has none
+                ("notes/short.xml", "<!-- never closed"),
+                ("notes/blank.xml", "  \n"),
+            ],
+            true,
+        )?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes))?;
+        assert_eq!(apple_health_exports(&mut archive, ExportScan::Upload), [0]);
+        assert_eq!(apple_health_exports(&mut archive, ExportScan::Import), [0, 1, 2]);
         Ok(())
     }
 
