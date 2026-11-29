@@ -8,6 +8,8 @@
 mod support;
 
 use axum::http::{Method, StatusCode};
+use chrono::{Days, Months};
+use ownhealth_auth::household;
 use ownhealth_auth::tokens::{self, TokenIn, create_token};
 use serde_json::{Value, json};
 use support::Env;
@@ -131,17 +133,17 @@ async fn codes_go_to_the_audit_row_as_they_are_and_blanks_clear() -> R {
     let env = Env::new(true).await?;
     let lucia = env.profile("lucia");
     let mut c = env.as_user(env.user("sam")).await?;
-    // Sam is Lucía's guardian too: a guardian of an unclaimed profile manages it. A date that keeps her a
-    // minor is a plain correction.
+    // Sam is Lucía's guardian too: a guardian of an unclaimed profile manages it. A later date keeps her a
+    // minor: a plain correction.
     let body =
-        json!({"display_name": "Lucía Rivera", "birth_date": "2017-06-12", "sex_at_birth": "unknown", "country": "PT"});
+        json!({"display_name": "Lucía Rivera", "birth_date": "2017-06-30", "sex_at_birth": "unknown", "country": "PT"});
     let r = c.put("/api/profiles/lucia/identity", &body).await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     assert_eq!(r.json["changed"], json!(["birth_date", "sex_at_birth", "country"]));
     let now = person(&env, lucia).await?;
     assert_eq!(
         (now.birth_date, now.sex_at_birth.as_deref(), now.country.as_deref()),
-        (date("2017-06-12"), Some("unknown"), Some("PT"))
+        (date("2017-06-30"), Some("unknown"), Some("PT"))
     );
     let rows = changes(&env, lucia).await?;
     assert_eq!(rows.len(), 1);
@@ -172,14 +174,27 @@ async fn codes_go_to_the_audit_row_as_they_are_and_blanks_clear() -> R {
 }
 
 #[tokio::test]
-async fn a_minors_birth_date_cannot_be_cleared_or_moved_to_an_adult_age() -> R {
+async fn a_minors_birth_date_cannot_be_cleared_or_moved_earlier() -> R {
     let env = Env::new(true).await?;
     let lucia = env.profile("lucia");
     let before = person(&env, lucia).await?;
+    // a date that makes her an adult tomorrow keeps her a minor today, yet the findings withheld from
+    // minors would show from tomorrow on; any earlier date, one move or many, gets there in the end
+    let today = ownhealth_core::access::today();
+    let adult_tomorrow = today
+        .checked_sub_months(Months::new(18 * 12))
+        .and_then(|d| d.checked_add_days(Days::new(1)))
+        .map(|d| d.to_string());
     // Sam and Alex are both her guardians; neither may lift the minor rule through her birth date
     for who in ["sam", "alex"] {
         let mut c = env.as_user(env.user(who)).await?;
-        for birth in [json!(null), json!("2000-01-01"), json!("2008-06-21")] {
+        for birth in [
+            json!(null),
+            json!("2000-01-01"),
+            json!("2008-06-21"),
+            json!(adult_tomorrow),
+            json!("2017-06-20"),
+        ] {
             let body =
                 json!({"display_name": "Lucía Rivera", "birth_date": birth, "sex_at_birth": "female", "country": "ES"});
             let r = c.put("/api/profiles/lucia/identity", &body).await?;
@@ -207,6 +222,15 @@ async fn a_minors_birth_date_cannot_be_cleared_or_moved_to_an_adult_age() -> R {
     let mut c = env.as_user(env.user("sam")).await?;
     let r = c.put("/api/profiles/lucia/sensitive", &json!({"ui": true})).await?;
     assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "minor"), "{}", r.json);
+    // a later date keeps her a minor for longer: a plain correction
+    let r = c
+        .put(
+            "/api/profiles/lucia/identity",
+            &json!({"display_name": "Lucía Rivera", "birth_date": "2017-06-30", "sex_at_birth": "female", "country": "ES"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!(["birth_date"]));
     // an adult may be given a minor's date (that only withholds more), and a date with no age yet
     // cannot lift a rule that does not apply
     let mut alex = env.as_user(env.user("alex")).await?;
@@ -217,6 +241,102 @@ async fn a_minors_birth_date_cannot_be_cleared_or_moved_to_an_adult_age() -> R {
         )
         .await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    Ok(())
+}
+
+/// The grants on one profile: (user, role), owners first.
+async fn grants(env: &Env, profile: Uuid) -> anyhow::Result<Vec<(Uuid, String)>> {
+    Ok(
+        sqlx::query_as("select user_id, role from profile_grant where profile_id = $1 order by role desc, user_id")
+            .bind(profile)
+            .fetch_all(env.pool())
+            .await?,
+    )
+}
+
+#[tokio::test]
+async fn a_child_of_age_keeps_her_birth_date_until_she_claims_her_profile() -> R {
+    let env = Env::new(true).await?;
+    let lucia = env.profile("lucia");
+    // Lucía is of age and nobody has claimed her profile yet: her claim ends both guardians' access.
+    // A date that takes her age away, or makes her a minor again, would let them keep it.
+    sqlx::query(
+        "update profile set birth_date = '2006-01-01', genome_sensitive_ui = true, genome_sensitive_agents = true \
+         where id = $1",
+    )
+    .bind(lucia)
+    .execute(env.pool())
+    .await?;
+    let before = person(&env, lucia).await?;
+    let today = ownhealth_core::access::today();
+    let minor_today = today.checked_sub_months(Months::new(17 * 12)).map(|d| d.to_string());
+    for who in ["sam", "alex"] {
+        let mut c = env.as_user(env.user(who)).await?;
+        for birth in [json!(null), json!("2015-01-01"), json!(minor_today)] {
+            let body =
+                json!({"display_name": "Lucía Rivera", "birth_date": birth, "sex_at_birth": "female", "country": "ES"});
+            let r = c.put("/api/profiles/lucia/identity", &body).await?;
+            assert_eq!(
+                (r.status, r.code()),
+                (StatusCode::CONFLICT, "of_age"),
+                "{who} {birth} {}",
+                r.json
+            );
+        }
+        // left out is the same as null
+        let r = c
+            .put("/api/profiles/lucia/identity", &json!({"display_name": "Lucía Rivera"}))
+            .await?;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::CONFLICT, "of_age"),
+            "{who} {}",
+            r.json
+        );
+    }
+    assert_eq!(person(&env, lucia).await?, before);
+    assert!(changes(&env, lucia).await?.is_empty());
+    // another date that keeps her of age is a plain correction
+    let mut sam = env.as_user(env.user("sam")).await?;
+    let body =
+        json!({"display_name": "Lucía Rivera", "birth_date": "2006-10-01", "sex_at_birth": "female", "country": "ES"});
+    let r = sam.put("/api/profiles/lucia/identity", &body).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!(["birth_date"]));
+    // her claim then ends both guardians' access, writes each to her audit log and turns both switches off
+    let mut tx = env.pool().begin().await?;
+    let (her, _) = household::invite_member(
+        &mut tx,
+        env.fam().household_id,
+        env.user("alex"),
+        "Lucía Rivera",
+        "es",
+        Some(lucia),
+    )
+    .await?;
+    household::claim_profile(&mut tx, lucia, her, Some(env.user("alex")), today).await?;
+    tx.commit().await?;
+    assert_eq!(grants(&env, lucia).await?, vec![(her, "owner".to_string())]);
+    let switches: (bool, bool) =
+        sqlx::query_as("select genome_sensitive_ui, genome_sensitive_agents from profile where id = $1")
+            .bind(lucia)
+            .fetch_one(env.pool())
+            .await?;
+    assert_eq!(switches, (false, false));
+    let ended = env
+        .scalar_i64(&format!(
+            "select count(*) from audit_event where profile_id = '{lucia}' and action = 'grant_change' \
+             and args_summary like 'majority;%'"
+        ))
+        .await?;
+    assert_eq!(ended, 2);
+    // once the profile is hers, no guardian is left to keep: she may clear her own birth date
+    let mut own = env.as_user(her).await?;
+    let r = own
+        .put("/api/profiles/lucia/identity", &json!({"display_name": "Lucía Rivera"}))
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(person(&env, lucia).await?.birth_date, None);
     Ok(())
 }
 
@@ -273,13 +393,13 @@ async fn a_guardian_corrects_a_childs_profile() -> R {
     let env = Env::new(true).await?;
     let lucia = env.profile("lucia");
     let mut c = env.as_user(env.user("alex")).await?;
-    let body = json!({"display_name": "Lucía Rivera Ortega", "birth_date": "2017-06-12", "sex_at_birth": "female", "country": "ES"});
+    let body = json!({"display_name": "Lucía Rivera Ortega", "birth_date": "2017-06-30", "sex_at_birth": "female", "country": "ES"});
     let r = c.put("/api/profiles/lucia/identity", &body).await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     let now = person(&env, lucia).await?;
     assert_eq!(
         (now.slug.as_str(), now.display_name.as_str(), now.birth_date),
-        ("lucia", "Lucía Rivera Ortega", date("2017-06-12"))
+        ("lucia", "Lucía Rivera Ortega", date("2017-06-30"))
     );
     assert_eq!(changes(&env, lucia).await?.len(), 1);
     // the profile list answers the new name and the age from the new date
@@ -485,7 +605,7 @@ async fn a_claim_that_lands_while_a_guardian_waits_ends_the_correction() -> R {
         .await?;
     let mut sam = env.as_user(env.user("sam")).await?;
     let body =
-        json!({"display_name": "Lucía Typo", "birth_date": "2017-06-12", "sex_at_birth": "female", "country": "ES"});
+        json!({"display_name": "Lucía Typo", "birth_date": "2017-06-30", "sex_at_birth": "female", "country": "ES"});
     let put = tokio::spawn(async move { sam.put("/api/profiles/lucia/identity", &body).await });
     assert!(lock_wait(&env).await?, "the correction never waited on the profile row");
     claim.commit().await?;
