@@ -175,30 +175,36 @@ async fn a_lang_outside_the_registry_is_refused_and_an_empty_one_reads_the_defau
     Ok(())
 }
 
-/// Complete Alex's synthetic lab draw and record the two vital inputs for risk calculations.
+/// Add a synthetic lipid draw and the two vital inputs for risk calculations.
 async fn seed_risk_inputs(s: &common::Seeded) -> R {
-    let alex = s.pid("alex");
-    let (document, src): (Option<Uuid>, String) =
-        sqlx::query_as("select document_id, src_id from observation where profile_id = $1 limit 1")
-            .bind(alex)
-            .fetch_one(s.pool())
-            .await?;
-    sqlx::query(
-        "insert into observation (profile_id, category, document_id, source_kind, printed_name, printed_value, \
-         printed_unit, value_num, value_code, alias_group, unit_ucum, derivation_version, effective_at, src_id, accepted_by, fhir) \
-         select $1, 'vital-signs', $2, 'clinical', group_name, printed, unit, num, code, group_name, unit, \
-         'test', '2026-09-14T08:00:00Z', $3, 'import', '{}' from (values \
-           ('total_cholesterol', '212', 'mg/dL', 212::numeric, null::text), \
-           ('hdl_c', '52', 'mg/dL', 52, null), \
-           ('bp_systolic', '131', 'mm[Hg]', 131, null), \
-           ('smoking_status', 'Never smoked', null, null, '266919005') \
-         ) as inputs(group_name, printed, unit, num, code)",
-    )
-    .bind(alex)
-    .bind(document)
-    .bind(src)
-    .execute(s.pool())
-    .await?;
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let mut tx = s.pool().begin().await?;
+    let src = SrcRef::New(SrcIn::manual(None));
+    for (group, category, printed, unit, code) in [
+        ("total_cholesterol", "laboratory", "212", Some("mg/dL"), None),
+        ("hdl_c", "laboratory", "52", Some("mg/dL"), None),
+        ("bp_systolic", "vital-signs", "131", Some("mm[Hg]"), None),
+        ("smoking_status", "survey", "Never smoked", None, Some("266919005")),
+    ] {
+        let observation: ObservationIn = serde_json::from_value(json!({
+            "profile_id": s.pid("alex"),
+            "category": category,
+            "printed_name": group,
+            "printed_value": printed,
+            "printed_unit": unit,
+            "value_num": unit.map(|_| printed),
+            "value_code": code,
+            "alias_group": group,
+            "unit_ucum": unit,
+            "derivation_version": "test",
+            "effective_at": "2026-09-14T08:00:00Z",
+            "report_key": (category == "laboratory").then_some("synthetic-risk-lipids")
+        }))?;
+        commit_observation(&mut tx, &observation, &src, CommitOptions::new("person")).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -264,6 +270,119 @@ async fn cardiovascular_regression_diabetes_in_remission_still_changes_risk() ->
     assert_eq!(score2["reason_code"], "outside_score2_scope", "{score2}");
     assert_eq!(score2["reason"]["condition"], "diabetes");
     assert!(score2.get("value").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cardiovascular_regression_diabetes_history_across_fhir_statuses() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, retract_record};
+    use ownhealth_ingest_structured::fhir::mapping::{Mapped, condition};
+
+    let (s, _dir, _rt, app) = env().await?;
+    seed_risk_inputs(&s).await?;
+    let url = "/api/profiles/alex/calculators?as_of=2026-11-07&lang=en";
+    let (status, baseline) = get(&app, url).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(risk(&baseline, "score2")["status"], "ok");
+
+    let profile = s.pid("alex");
+    let mut conn = s.pool().acquire().await?;
+    for clinical in ["remission", "resolved", "inactive", "active", "recurrence", "relapse"] {
+        for verification in [
+            None,
+            Some("unconfirmed"),
+            Some("provisional"),
+            Some("differential"),
+            Some("confirmed"),
+            Some("refuted"),
+            Some("entered-in-error"),
+        ] {
+            let case = format!("{clinical}, verification {verification:?}");
+            let mut fhir = json!({
+                "resourceType": "Condition",
+                "id": "synthetic-diabetes",
+                "subject": {"reference": "Patient/synthetic-alex"},
+                "asserter": {"reference": "Practitioner/synthetic-clinician"},
+                "code": {"text": "Type 2 diabetes"},
+                "clinicalStatus": {"coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/condition-clinical",
+                    "code": clinical
+                }]},
+                "onsetDateTime": "2020-01-01"
+            });
+            if let Some(code) = verification {
+                fhir["verificationStatus"] = json!({"coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/condition-ver-status",
+                    "code": code
+                }]});
+            }
+
+            let src = SrcRef::New(SrcIn {
+                import_ref: Some("synthetic-diabetes".into()),
+                ..SrcIn::new("fhir_import")
+            });
+            let imported = condition(&fhir, profile);
+            let record = if verification == Some("entered-in-error") {
+                // FHIR skips this status. Also exercise the collector on one already stored.
+                assert_eq!(imported, Mapped::Skip("status_entered-in-error".into()));
+                RecordIn::from_json(
+                    "condition",
+                    json!({"profile_id": profile, "text": "Type 2 diabetes", "onset": "2020-01-01",
+                           "clinical_status": clinical, "verification_status": verification}),
+                )?
+            } else {
+                let Mapped::Record { record, .. } = imported else {
+                    panic!("{case}: expected a mapped condition, got {imported:?}");
+                };
+                *record
+            };
+            let id = add_record(&mut conn, &record, &src, RecordOptions::new("import"))
+                .await?
+                .id;
+            let (status, result) = get(&app, url).await?;
+            assert_eq!(status, StatusCode::OK, "{case}");
+            retract_record(&mut conn, "condition", id, "next synthetic test case").await?;
+
+            let excluded = matches!(verification, Some("refuted" | "entered-in-error"));
+            let score2 = risk(&result, "score2");
+            if excluded {
+                assert_eq!(score2["status"], "ok", "{case}");
+                assert_eq!(score2["value"], risk(&baseline, "score2")["value"], "{case}");
+            } else {
+                assert_eq!(score2["reason_code"], "outside_score2_scope", "{case}");
+                assert_eq!(score2["reason"]["condition"], "diabetes", "{case}");
+                assert!(score2.get("value").is_none(), "{case}");
+            }
+            for id in ["prevent_cvd", "prevent_ascvd"] {
+                let item = risk(&result, id);
+                let before = risk(&baseline, id);
+                assert_eq!(item["status"], "ok", "{id}: {case}");
+                let value = |item: &Value| -> anyhow::Result<f64> {
+                    let score = item["value"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("{case}: missing {id} value in {item}"))?;
+                    Ok(score.parse()?)
+                };
+                if excluded {
+                    assert_eq!(item["value"], before["value"], "{id}: {case}");
+                } else {
+                    assert!(value(&item)? > value(&before)?, "{id}: {case}");
+                }
+            }
+            let expected = match verification {
+                Some("refuted" | "entered-in-error") => ("not_recorded", "no diabetes recorded"),
+                Some("confirmed") => ("recorded", "diabetes recorded"),
+                _ => ("recorded_unverified", "diabetes recorded, diagnosis not confirmed"),
+            };
+            for id in ["score2", "prevent_cvd", "prevent_ascvd"] {
+                let item = risk(&result, id);
+                let diabetes = risk_input(&item, "diabetes");
+                assert_eq!(diabetes["value"], expected.0, "{id}: {case}");
+                assert_eq!(diabetes["text"], expected.1, "{id}: {case}");
+            }
+        }
+    }
     Ok(())
 }
 

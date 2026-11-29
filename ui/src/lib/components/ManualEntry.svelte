@@ -86,7 +86,13 @@
 		error = null;
 	}
 	const val = (k: string) => fieldText(f[k]);
-	const body = () => recordBody(kind, f, today, correcting?.detail);
+	// A doctor's confirmation applies to the diagnosis or substance shown when it was selected.
+	const identity = $derived(correcting?.kind === 'condition' ? val('text') : correcting?.kind === 'allergy' ? val('substance') : null);
+	let doctorConfirmedFor = $state(untrack(() => identity));
+	const verificationChoice = $derived(
+		f.verification_choice === 'doctor-confirmed' && doctorConfirmedFor !== identity ? 'confirmed' : f.verification_choice
+	);
+	const body = () => recordBody(kind, { ...f, verification_choice: verificationChoice }, today, correcting?.detail);
 	// Marking a medicine as no longer taken asks only for the day it ended, which may stay empty.
 	const shown = $derived(FIELDS[kind].filter(([k]) => {
 		if (stopping) return k === 'stopped';
@@ -102,6 +108,7 @@
 	// A choice that may stay unsaid (an allergy's severity) is cleared by pressing its button again.
 	function choose(field: string, value: string, optional = false) {
 		f[field] = optional && f[field] === value ? '' : value;
+		if (field === 'verification_choice' && value === 'doctor-confirmed') doctorConfirmedFor = identity;
 		if (field === 'clinical_status' && value === 'active') f.abatement = '';
 	}
 	// A day that cannot be in the future: a value's day, a visit's day, and the end of a medicine no longer taken.
@@ -217,10 +224,11 @@
 		>
 	{/if}
 	{#each CHOICES[kind] ?? [] as c (c.field)}
+		{@const selected = c.field === 'verification_choice' ? verificationChoice : f[c.field]}
 		<div class="mechoice">
 			<span aria-hidden="true">{t(c.label)}</span>
 			<div class="seg" role="group" aria-label={t(c.label)}>
-				{#each c.options as [v, key] (v)}<button type="button" class:on={f[c.field] === v} aria-pressed={f[c.field] === v} disabled={busy} onclick={() => choose(c.field, v, c.optional)}>{t(key)}</button>{/each}
+				{#each c.options as [v, key] (v)}<button type="button" class:on={selected === v} aria-pressed={selected === v} disabled={busy} onclick={() => choose(c.field, v, c.optional)}>{t(key)}</button>{/each}
 			</div>
 		</div>
 	{/each}
