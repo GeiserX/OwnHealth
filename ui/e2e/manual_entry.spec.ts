@@ -4,7 +4,7 @@
 // another kind. Lucía Rivera's records (the demo has no medicine for her, and no other check reads them).
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
-type Med = { id: string; status: string; detail: { name: string; started: string | null; stopped: string | null; med_status: string } };
+type Med = { id: string; status: string; supersedes: string | null; detail: { name: string; started: string | null; stopped: string | null; med_status: string } };
 
 async function meds(page: Page, history = false): Promise<Med[]> {
 	const res = await page.request.get(`/api/profiles/lucia/records/medication${history ? '?history=true' : ''}`);
@@ -236,7 +236,7 @@ test('two same-day courses with unknown ends have separate readable names below 
 	await expect(fallback).toBeVisible();
 	for (const label of labels) {
 		await expect(fallback).toContainText(label);
-		await expect(page.locator('svg text').filter({ hasText: label })).toHaveCount(0);
+		await expect(page.locator('svg text:visible').filter({ hasText: label })).toHaveCount(0);
 	}
 });
 
@@ -250,4 +250,118 @@ test('on a phone the record dialog fits the screen', async ({ page }) => {
 	expect(box.x + box.width).toBeLessThanOrEqual(390);
 	await page.keyboard.press('Escape');
 	await expect(page.getByRole('dialog')).toBeHidden();
+});
+
+
+for (const lang of ['en', 'es'] as const) {
+	test('a value date edited during a pending save stays in the draft (' + lang + ')', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.goto('/biomarkers?lang=' + lang);
+		const es = lang === 'es';
+		await page.getByRole('button', { name: es ? 'Añadir un valor' : 'Add a value' }).click();
+		const form = page.getByRole('form', { name: es ? 'Añadir a mano' : 'Add by hand' });
+		const kinds = form.getByRole('group', { name: es ? 'Qué añadir' : 'What to add' });
+		const name = form.getByLabel(es ? 'Nombre tal como aparece' : 'Name as printed');
+		const value = form.getByLabel(es ? 'Valor' : 'Value', { exact: true });
+		const date = form.getByLabel(es ? 'Fecha' : 'Date');
+		const save = form.getByRole('button', { name: es ? 'Guardar' : 'Save', exact: true });
+		await name.fill('Synthetic pending result ' + lang);
+		await value.fill('2');
+		await date.fill('2025-02-03');
+
+		const endpoint = '**/api/profiles/lucia/manual-observations';
+		let release = () => {};
+		const held = new Promise<void>((resolve) => (release = resolve));
+		await page.route(endpoint, async (route) => {
+			await held;
+			await route.continue();
+		});
+		const sent = page.waitForRequest(endpoint);
+		const done = page.waitForResponse(endpoint);
+		try {
+			await save.click();
+			expect((await sent).postDataJSON()).toMatchObject({ effective_at: '2025-02-03T12:00:00Z' });
+			await expect(save).toBeDisabled();
+			await date.fill('2025-02-04');
+		} finally {
+			release();
+		}
+
+		expect((await done).ok()).toBe(true);
+		await expect(save).toBeEnabled();
+		await expect(date).toHaveValue('2025-02-04');
+		await expect(name).toHaveValue('');
+		await expect(value).toHaveValue('');
+		await kinds.getByRole('button', { name: es ? 'Tabaquismo' : 'Smoking status' }).click();
+		await kinds.getByRole('button', { name: es ? 'Valor' : 'Value' }).click();
+		await expect(date).toHaveValue('2025-02-04');
+	});
+}
+
+for (const [lang, width] of [['en', 390], ['es', 390], ['en', 1920]] as const) {
+	test('wide event labels that collide move below the chart (' + lang + ', ' + width + ' px)', async ({ page }) => {
+		await page.setViewportSize({ width, height: width === 390 ? 844 : 1080 });
+		await page.clock.setFixedTime(new Date('2026-11-29T12:00:00Z'));
+		const observation = await page.request.post('/api/profiles/lucia/manual-observations', {
+			data: { name: 'LDL cholesterol', loinc: '13457-7', unit: 'mg/dL', value: '101', effective_at: '2024-01-04T12:00:00Z' }
+		});
+		expect(observation.ok()).toBe(true);
+		// Fix the annotations so labels from other tests cannot collide with this pair.
+		const labels = ['Synthetic A', 'WWWWWWWWWW', 'Event B'];
+		const dates = ['2025-03-01', width === 390 ? '2026-03-01' : '2025-06-18', '2026-11-01'];
+		await page.route('**/api/profiles/lucia/trend?**', async (route) => {
+			const response = await route.fetch();
+			if (!response.ok()) {
+				await route.fulfill({ response });
+				return;
+			}
+			const annotations = dates.map((date, i) => ({ date, end: date, label: labels[i], src: 'synthetic-event-' + i }));
+			await route.fulfill({ response, json: { ...(await response.json()), annotations } });
+		});
+		await page.goto('/biomarkers?code=ldl_c&lang=' + lang);
+		const fallback = page.getByText(lang === 'es' ? /^Eventos: / : /^Events: /);
+		const chartText = page.locator('svg text:visible');
+
+		for (const label of labels) {
+			await expect(page.locator('svg circle title').filter({ hasText: label })).toHaveCount(1);
+		}
+		await expect(fallback).toBeVisible();
+		for (const label of labels.slice(0, 2)) {
+			await expect(fallback).toContainText(label);
+			await expect(chartText.filter({ hasText: label })).toHaveCount(0);
+		}
+		await expect(chartText.filter({ hasText: labels[2] })).toBeVisible();
+	});
+}
+
+test('correcting a medication in the Spanish Timeline keeps its on-hold status on a phone', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const before = 'Curso en pausa sintético';
+	const after = 'Curso en pausa corregido';
+	const end = '2025-02-03';
+	const created = await page.request.post('/api/profiles/lucia/records/medication', {
+		data: { name: before, started: '2025-01-01', stopped: end, med_status: 'on_hold' }
+	});
+	expect(created.ok()).toBe(true);
+	const original = (await created.json()) as Med;
+	await page.goto('/timeline?lang=es');
+	const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
+	await card.locator('.p2row', { hasText: before }).getByRole('button', { name: 'Corregir' }).click();
+
+	const dialog = page.getByRole('dialog');
+	await expect(dialog.getByLabel('hasta')).toHaveValue(end);
+	await expect(dialog.getByLabel('Ya no se toma')).not.toBeChecked();
+	await dialog.getByLabel('Medicamento o suplemento').fill(after);
+	await dialog.getByLabel('Motivo del cambio').fill('Corrección del nombre');
+	await dialog.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(dialog).toBeHidden();
+	await expect(card.getByText(after, { exact: true })).toBeVisible();
+
+	const versions = await meds(page, true);
+	expect(versions.find((med) => med.detail.name === after)).toMatchObject({
+		status: 'current', supersedes: original.id, detail: { stopped: end, med_status: 'on_hold' }
+	});
+	expect(versions.find((med) => med.id === original.id)).toMatchObject({
+		status: 'superseded', detail: { name: before, stopped: end, med_status: 'on_hold' }
+	});
 });
