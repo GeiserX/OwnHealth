@@ -59,6 +59,12 @@
   "profiles": {
     "[]": {
       "age": "int",
+      "birth_date": {
+        "|": [
+          "date",
+          "null"
+        ]
+      },
       "break_glass": "bool",
       "can_manage": "bool",
       "claimed": "bool",

@@ -578,8 +578,9 @@ export interface Household {
 		own_profile?: string | null; // slug of the profile this login claimed
 		is_me?: boolean;
 	}[];
-	// profiles carry, beyond ProfileSummary: claimed, locks, genome_sensitive_agents
-	profiles: (ProfileSummary & { claimed?: boolean; locks?: Scope[]; genome_sensitive_agents?: boolean })[];
+	// profiles carry, beyond ProfileSummary: claimed, locks, genome_sensitive_agents, and the birth date of
+	// the profiles the caller manages (null on the others)
+	profiles: (ProfileSummary & { claimed?: boolean; locks?: Scope[]; genome_sensitive_agents?: boolean; birth_date?: IsoDate | null })[];
 	grants: { user_id: Uuid; profile: string; role: Role; categories: Scope[]; expires_at: IsoDateTime | null; granted_at?: IsoDateTime }[];
 	// the household's age of majority in force (its own setting, else the server's)
 	age_of_majority?: number;

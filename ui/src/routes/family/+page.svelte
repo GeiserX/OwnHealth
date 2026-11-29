@@ -12,7 +12,7 @@
 	import { Loader, cap, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { copyText } from '#lib/logic/inbox';
-	import { foreignOrigin, matrixHeads, matrixRowLabel, nameTaken, todayIso } from '#lib/logic/people';
+	import { RELATIONSHIPS, foreignOrigin, matrixHeads, matrixRowLabel, nameTaken, todayIso } from '#lib/logic/people';
 	import Pedigree from '#lib/components/Pedigree.svelte';
 	import GedcomImport from '#lib/components/GedcomImport.svelte';
 	import FamilyConsent from '#lib/components/FamilyConsent.svelte';
@@ -35,7 +35,7 @@
 	}
 	$effect(load);
 
-	const REL = ['self', 'partner', 'child', 'parent'];
+	const REL = ['self', 'partner', 'child', 'parent', 'sibling'];
 	// `relationship` is relative to the household's founder, so 'self' on someone else's profile is not "you".
 	const rel = (p: ProfileSummary) =>
 		t('h1_rel_' + (p.is_self ? 'self' : p.relationship !== 'self' && REL.includes(p.relationship ?? '') ? p.relationship : 'other'));
@@ -51,7 +51,9 @@
 	let busy = $state(false);
 	// The error shows in the form that failed: 'relative' or 'invite'.
 	let error = $state<{ where: string; text: string; raw: string } | null>(null);
-	let nr = $state({ display_name: '', relationship: 'child', role: 'guardian', birth_date: '', sex_at_birth: '', country: 'ES' });
+	// The person fields start empty for each new relative; the relationship starts at its default again too.
+	const blankRelative = { display_name: '', relationship: 'child', birth_date: '', sex_at_birth: '' };
+	let nr = $state({ ...blankRelative, role: 'guardian', country: 'ES' });
 	let inv = $state({ display_name: '', locale: i18n.lang, claim_profile: '' });
 	let invited = $state<{ name: string; url: string; code: string; days: number } | null>(null);
 	// null: not tried yet; false: the browser refused the clipboard and the link is selected instead.
@@ -87,7 +89,7 @@
 			setProfile(made.slug);
 			load();
 			form = '';
-			nr = { ...nr, display_name: '', birth_date: '', sex_at_birth: '' };
+			nr = { ...nr, ...blankRelative };
 		});
 	}
 	function sendInvite(e: SubmitEvent) {
@@ -169,11 +171,16 @@
 {#if form === 'relative'}
 	<form class="card p2form" style="margin-bottom:12px" onsubmit={saveRelative} aria-labelledby="fm-rel-h" use:focusOnOpen={{ oncancel: closeForm }}>
 		<h3 id="fm-rel-h">{t('fm_add')}<span class="r">{t('fm_add_d')}</span></h3>
-		<div class="p2row">
-			<label style="flex:1;min-width:180px">{t('fm_name')}<input class="p2in" bind:value={nr.display_name} required maxlength="80" aria-describedby={sameName ? 'fm-same' : undefined} /></label>
+		<!-- the name and its hints stay one column, so they stay together when the row wraps on a narrow screen -->
+		<div class="p2row" style="align-items:flex-start">
+			<div style="flex:1;min-width:180px;display:grid;gap:4px">
+				<label>{t('fm_name')}<input class="p2in" bind:value={nr.display_name} required maxlength="80" aria-describedby={sameName ? 'fm-name-d fm-same' : 'fm-name-d'} /></label>
+				<div class="note" id="fm-name-d">{t('pid_hint_rel')}</div>
+				{#if sameName}<div class="note" id="fm-same" style="color:var(--watch)">{t('fm_same_name')}</div>{/if}
+			</div>
 			<label>{t('fm_rel')}
 				<select class="p2in" bind:value={nr.relationship}>
-					{#each ['child', 'parent', 'partner', 'other'] as r (r)}<option value={r}>{cap(t('h1_rel_' + r))}</option>{/each}
+					{#each RELATIONSHIPS as r (r)}<option value={r}>{cap(t('h1_rel_' + r))}</option>{/each}
 				</select>
 			</label>
 			<label>{t('fm_your_role')}
@@ -183,7 +190,6 @@
 				</select>
 			</label>
 		</div>
-		{#if sameName}<div class="note" id="fm-same" style="color:var(--watch)">{t('fm_same_name')}</div>{/if}
 		<div class="p2row">
 			<label>{t('i2_birth')}<input class="p2in" type="date" min="1900-01-01" max={today} bind:value={nr.birth_date} /></label>
 			<label>{t('i2_sex')}
