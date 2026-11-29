@@ -17,6 +17,7 @@
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { phenotypeText } from '#lib/logic/genome';
 	import { isActionable, withheldBy } from '#lib/logic/health';
+	import { statusParts } from '#lib/logic/manual_entry';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -204,7 +205,10 @@
 				{#if allergies.error}
 					<NotReady error={allergies.error} />
 				{:else if allergyItems.length}
-					{#each allergyItems as a (a.id)}<div><b>{a.title}</b> <SourceChip label="" name={a.title} src={a.src} onopen={openSource} /></div>{/each}
+					{#each allergyItems as a (a.id)}<div>
+							<b>{a.title}</b>
+							{#each statusParts('allergy', a.detail) as p (p.k)}{#if p.mark}<span class="chip">{t(p.k)}</span>{:else}<span class="dim">{t(p.k)}</span>{/if}{' '}{/each}<SourceChip label="" name={a.title} src={a.src} onopen={openSource} />
+						</div>{/each}
 				{:else if allergies.data}
 					<div class="muted">{t('i2_no_allergy')}</div>
 				{/if}

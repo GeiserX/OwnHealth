@@ -183,12 +183,18 @@ fn columns(list: &str, row: &Value) -> Vec<(&'static str, String)> {
     let src = || ("col.src", st(row, "src").to_string());
     match list {
         "conditions" => vec![
-            ("col.condition", st(row, "name").into()),
+            (
+                "col.condition",
+                join(&[st(row, "name"), st(row, "verification")], " · "),
+            ),
             ("col.since", st(row, "since").into()),
             src(),
         ],
         "allergies" => vec![
-            ("col.substance", st(row, "substance").into()),
+            (
+                "col.substance",
+                join(&[st(row, "substance"), st(row, "verification")], " · "),
+            ),
             ("col.criticality", st(row, "criticality").into()),
             ("col.reaction", st(row, "reaction").into()),
             src(),
@@ -912,6 +918,25 @@ mod tests {
             "fhir": {"resourceType": "MedicationStatement", "effectiveDateTime": "2026-01-01",
                      "medicationCodeableConcept": {"text": "Enalapril 10 mg"}}}));
         assert!(dated.get("effectivePeriod").is_none(), "{dated}");
+    }
+
+    /// The narrative of a diagnosis or an allergy nobody confirmed says so beside its name.
+    #[test]
+    fn a_suspected_row_says_so_in_the_narrative() {
+        let cell = |list: &str, row: Value| columns(list, &row)[0].1.clone();
+        let said = "suspected, not confirmed";
+        assert_eq!(
+            cell("allergies", json!({"substance": "Latex", "verification": said})),
+            "Latex · suspected, not confirmed"
+        );
+        assert_eq!(
+            cell("allergies", json!({"substance": "Penicillin", "verification": null})),
+            "Penicillin"
+        );
+        assert_eq!(
+            cell("conditions", json!({"name": "Migraine", "verification": said})),
+            "Migraine · suspected, not confirmed"
+        );
     }
 
     /// IPS requires Condition.clinicalStatus (1..1): an imported Condition without one gets the row's.
