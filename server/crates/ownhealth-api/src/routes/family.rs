@@ -629,12 +629,14 @@ async fn put_identity(
     .done()?;
     person_fields(birth, body.country.as_deref())?;
     let mut tx = rt.pool.begin().await?;
-    let perm = manage(&mut tx, &p, &profile).await?;
+    let found = manage(&mut tx, &p, &profile).await?;
     // the birth date as it is now, under the row lock that set_identity takes again
     let born: Option<NaiveDate> = sqlx::query_scalar("select birth_date from profile where id = $1 for update")
-        .bind(perm.profile.id)
+        .bind(found.profile.id)
         .fetch_one(&mut *tx)
         .await?;
+    // a claim that committed while this waited on the lock ends a guardian's right: ask again
+    let perm = manage(&mut tx, &p, &profile).await?;
     let today = ownhealth_core::access::today();
     let aom = majority(&mut tx, perm.profile.household_id).await?;
     let minor_with = |birth_date: Option<NaiveDate>| {
