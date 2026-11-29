@@ -459,7 +459,7 @@
 			{#if job && (job.name || job.when)}
 				<div class="ibs dim job" title={[job.name, job.when].filter(Boolean).join(' · ')}>{#if job.name}<span class="nm">{job.name}</span>{/if}{#if job.name && job.when}<span class="dt">&nbsp;·&nbsp;</span>{/if}{#if job.when}<span class="dt">{job.when}</span>{/if}</div>
 			{:else}
-				<div class="ibs dim wrap">{b.sub ?? (ready ? t('i2_in_none') : '')}&nbsp;</div>
+				<div class="ibs dim wrap">{b.sub ?? (ready ? t(b.k === 'i2_in_fhir' ? 'i2_in_fhir_none' : 'i2_in_none') : '')}&nbsp;</div>
 			{/if}
 		</div>
 	{/each}
@@ -478,6 +478,10 @@
 		</a>
 	{/if}
 </div>
+
+{#if ready && !queue.data?.openByKind}
+	<p class="note" role="status">{t('i2_count_unavailable_note')}</p>
+{/if}
 
 {#if actionError}<div class="p2err" role="alert" style="margin-bottom:8px" title={actionError.raw}>{actionError.text}</div>{/if}
 {#if notice}<div class="p2ok" role="status" style="margin-bottom:8px;font-size:12px">{notice}</div>{/if}
