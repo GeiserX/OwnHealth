@@ -54,7 +54,7 @@ Open http://localhost:8080. The first visit asks for your name and language and 
 3. Everything else waits in the review queue. The page is on the left with each value boxed, the extracted rows on the right. Accept, fix or reject each row. "Accept all" takes only the rows that passed every check.
 4. Open **Health at a glance**. Each body system shows OK, Watch, Out, Stale or No data, with the date of the newest value.
 
-Other sources work the same way: a FHIR or IPS bundle, the Apple Health `export.zip`, and the `genome-facts.json` that [OwnGenome](https://github.com/GeiserX/OwnGenome) writes.
+Other sources work the same way: a FHIR or IPS bundle, the Apple Health export (a ZIP), and the `genome-facts.json` that [OwnGenome](https://github.com/GeiserX/OwnGenome) writes.
 
 To have reports arrive without an upload, open **Inbox** and add a mailbox, the watched folder, Paperless-ngx or a phone. The [recipes](recipes/README.md) walk through each one. Mail from a sender you have not allowed waits in quarantine, unread, until you release it.
 
