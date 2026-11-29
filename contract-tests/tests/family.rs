@@ -509,7 +509,7 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
     let hh = c.get("/api/household").await?.expect(200)?.json;
     let hp = profile(&hh["profiles"], &slug).context("household profile")?;
     assert_eq!(hp["birth_date"], "1984-02-03");
-    // a minor's birth date cannot be cleared or moved to an adult age: the minor rule would lift
+    // a minor's birth date cannot be cleared or moved earlier: the minor rule would lift, at once or later
     let r = c
         .post(
             "/api/household/profiles",
@@ -519,7 +519,7 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
         .await?
         .expect(201)?;
     let child = r.json["slug"].as_str().context("child slug")?.to_string();
-    for birth in [json!(null), json!("2000-04-09")] {
+    for birth in [json!(null), json!("2000-04-09"), json!("2018-04-08")] {
         let r = c
             .put(
                 &format!("/api/profiles/{child}/identity"),
@@ -528,6 +528,33 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
             .await?;
         assert_eq!((r.status, r.code()), (409, Some("minor")), "{birth}");
     }
+    // a child of age who has not claimed her profile keeps an adult's birth date: her claim ends the
+    // guardians' access only while she is of age
+    let r = c
+        .post(
+            "/api/household/profiles",
+            &json!({"display_name": format!("Iria{u} Rivera"), "role": "guardian", "relationship": "child",
+                    "birth_date": "2000-04-09"}),
+        )
+        .await?
+        .expect(201)?;
+    let grown = r.json["slug"]
+        .as_str()
+        .context("grown child slug")?
+        .to_string();
+    for birth in [json!(null), json!("2018-04-09")] {
+        let r = c
+            .put(
+                &format!("/api/profiles/{grown}/identity"),
+                &json!({"display_name": format!("Iria{u} Rivera"), "birth_date": birth}),
+            )
+            .await?;
+        assert_eq!((r.status, r.code()), (409, Some("of_age")), "{birth}");
+    }
+    // she would wait in the household's transfer_pending, which the shapes golden has empty
+    c.delete(&format!("/api/profiles/{grown}?confirm={grown}"))
+        .await?
+        .expect(200)?;
     // a relationship outside the list is refused
     let r = c
         .post(
