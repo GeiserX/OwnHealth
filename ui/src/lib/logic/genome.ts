@@ -26,7 +26,7 @@ export function phenotypeText(term: string | null | undefined, t: T): string | n
 		const s = t(key);
 		return s === key ? null : s;
 	};
-	const whole = own(words.join('_').toLowerCase());
+	const whole = own(words.join('_').toLowerCase().replace(/-/g, '_'));
 	if (whole) return whole;
 	const last = words.length > 1 ? words[words.length - 1].toLowerCase() : '';
 	const end = last === 'positive' || last === 'negative' ? own(last) : null;

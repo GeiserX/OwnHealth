@@ -23,7 +23,7 @@ use crate::engine::{Finding, casefold, drug_key, evaluate, iso, med_drug, str_of
 use crate::genome;
 use crate::num::{self, dec, num};
 use crate::pack::{P, Pack, cpic_snapshot, load_pack, text};
-use crate::phenotype::{words, words_opt};
+use crate::phenotype::words;
 use crate::rendering::capitalize;
 
 /// CPIC looks these genes up by activity score.
@@ -459,8 +459,14 @@ pub async fn check_drug(
                             ("strength", P::from(&strength_txt)),
                             ("score", P::from(num(&score))),
                             ("score_functional", P::from(score_key(&fscore))),
-                            ("functional_phenotype", P::from(words_opt(fphen.as_deref(), lang))),
-                            ("phenotype", P::from(words_opt(f.phenotype.as_deref(), lang))),
+                            (
+                                "functional_phenotype",
+                                P::from(words(fphen.as_deref().unwrap_or(NO_RESULT), lang))
+                            ),
+                            (
+                                "phenotype",
+                                P::from(words(f.phenotype.as_deref().unwrap_or(NO_RESULT), lang))
+                            ),
                         ],
                     )?),
                 );
@@ -630,7 +636,10 @@ pub async fn check_drug(
                         "drug.na.no_rec",
                         &[
                             ("gene", P::from(gene)),
-                            ("phenotype", P::from(words_opt(f.phenotype.as_deref(), lang))),
+                            (
+                                "phenotype",
+                                P::from(words(f.phenotype.as_deref().unwrap_or(NO_RESULT), lang)),
+                            ),
                         ],
                     )?);
                 }

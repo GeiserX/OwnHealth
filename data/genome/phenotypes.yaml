@@ -1,7 +1,7 @@
 # The phenotype terms a genome fact carries (CPIC's standard terms, as PharmCAT and OwnGenome write
-# them, and the older, allele-function and G6PD terms they also write), in the reader's language. Screens and texts for a person show these words; the facts, the
+# them, and the older, allele-function, G6PD and carrier terms they also write), in the reader's language. Screens and texts for a person show these words; the facts, the
 # API fields, MCP and every export keep the term as written. A term with no row here shows as written.
-# Keys are the term in lower case with spaces as underscores. `positive` and `negative` are the last
+# Keys are the term in lower case with spaces and hyphens as underscores. `positive` and `negative` are the last
 # word of an allele result ("HLA-B*58:01 negative"); the allele stays as written. The UI holds the
 # same words as `pgx_ph_<key>` (ui/src/lib/i18n), and a test keeps the two equal.
 version: "phenotypes 0.1.0"
@@ -26,6 +26,10 @@ templates:
   uncertain_function: {en: Uncertain Function, es: Función incierta, de: Unklare Funktion, fr: Fonction incertaine, ca: Funció incerta, it: Funzione incerta, pt: Função incerta}
   unknown_function: {en: Unknown Function, es: Función desconocida, de: Unbekannte Funktion, fr: Fonction inconnue, ca: Funció desconeguda, it: Funzione sconosciuta, pt: Função desconhecida}
   no_function: {en: No Function, es: Sin función, de: Keine Funktion, fr: Fonction nulle, ca: Sense funció, it: Nessuna funzione, pt: Sem função}
+  normal: {en: Normal, es: Actividad normal, de: Normale Aktivität, fr: Activité normale, ca: Activitat normal, it: Attività normale, pt: Atividade normal}
+  variable: {en: Variable, es: Actividad variable, de: Variable Aktivität, fr: Activité variable, ca: Activitat variable, it: Attività variabile, pt: Atividade variável}
+  carrier: {en: Carrier, es: Portador, de: Träger, fr: Porteur, ca: Portador, it: Portatore, pt: Portador}
+  non_carrier: {en: Non-carrier, es: No portador, de: Nicht-Träger, fr: Non porteur, ca: No portador, it: Non portatore, pt: Não portador}
   deficient: {en: Deficient, es: Deficiente, de: Defizient, fr: Déficitaire, ca: Deficitari, it: Carente, pt: Deficiente}
   positive: {en: positive, es: positivo, de: positiv, fr: positif, ca: positiu, it: positivo, pt: positivo}
   negative: {en: negative, es: negativo, de: negativ, fr: négatif, ca: negatiu, it: negativo, pt: negativo}
