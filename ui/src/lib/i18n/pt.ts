@@ -827,7 +827,7 @@ export const pt: Table = {
 	pid_saved: "Guardado.",
 	pid_slug: "O nome curto {slug} não muda.",
 	pid_minor: "Enquanto esta pessoa for menor, a data de nascimento não pode ser removida nem mudada para uma idade adulta: apareceriam os achados ocultos aos menores.",
-	pid_name_needed: "É preciso um nome.",
+	pid_name_needed: "Falta o nome.",
 	pid_same_name: "Outro perfil tem este nome. Se a data de nascimento também for a mesma, um relatório de análises não pode ser associado a nenhum dos dois e fica em Importar e rever.",
 	pid_me_stale: "Guardado, mas esta página não conseguiu recarregar a lista de perfis.",
 	pid_account_name: "Nome da conta",
