@@ -826,7 +826,7 @@ export const pt: Table = {
 	pid_not_rechecked: "Os documentos já importados não voltam a ser verificados. Um relatório retido porque o nome ou a data de nascimento não coincidiam fica em Importar e rever.",
 	pid_saved: "Guardado.",
 	pid_slug: "O nome curto {slug} não muda.",
-	pid_minor: "Quando um perfil tem dados genómicos, a data de nascimento de um menor não pode ser alterada, e a de um adulto não pode ser removida nem definida para uma idade de menor: os achados genómicos dependem dela.",
+	pid_minor: "Quando um perfil tem dados genómicos ou partilha familiar, a data de nascimento de um menor não pode ser alterada, e a de um adulto não pode ser removida nem definida para uma idade de menor: os achados genómicos e os avisos familiares dependem dela.",
 	pid_of_age: "Esta pessoa já é maior de idade, por isso o acesso dos tutores termina quando assumir este perfil: a data de nascimento não pode ser removida nem mudada para uma idade de menor.",
 	pid_name_needed: "Falta o nome.",
 	pid_same_name: "Outro perfil tem este nome. Se a data de nascimento também for a mesma, um relatório de análises não pode ser associado a nenhum dos dois e fica em Importar e rever.",
