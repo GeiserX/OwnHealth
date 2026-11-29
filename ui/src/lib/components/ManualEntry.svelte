@@ -14,7 +14,7 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
-	import { FIELDS, fieldsOf, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { FIELDS, fieldText, fieldsOf, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -87,7 +87,7 @@
 		kind = k;
 		error = null;
 	}
-	const val = (k: string) => (f[k] ?? '').trim() || null;
+	const val = (k: string) => fieldText(f[k]);
 	const body = () => recordBody(kind, f, today, correcting?.detail);
 	// Marking a medicine as no longer taken asks only for the day it ended, which may stay empty; alone,
 	// that field is named as an end date, not as the "until" that pairs with "since".
@@ -112,7 +112,7 @@
 			error = t('calc_smk_pick');
 			return;
 		}
-		if (kind === 'observation' && !correcting && decimalText(f.value ?? '') == null) {
+		if (kind === 'observation' && !correcting && decimalText(fieldText(f.value) ?? '') == null) {
 			error = t('err_decimal');
 			return;
 		}
@@ -137,7 +137,7 @@
 			} else if (kind === 'observation') {
 				id = (await addManualObservation(profile, {
 					name: val('name')!,
-					value: decimalText(f.value ?? '')!,
+					value: decimalText(fieldText(f.value) ?? '')!,
 					unit: val('unit'),
 					effective_at: `${val('date') ?? today}T12:00:00Z`,
 					note: val('note')
@@ -194,7 +194,7 @@
 							bind:value={f[k]}
 							required={req}
 							oninput={checkValue}
-						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} max={maxToday(k) ? today : undefined} aria-describedby={hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} min={type === 'number' ? 1 : undefined} max={type === 'number' ? 99 : maxToday(k) ? today : undefined} aria-describedby={hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
 				{#if hint(k)}<div class="dim mehint" id="{uid}-{k}">{hint(k)}</div>{/if}
 			</div>

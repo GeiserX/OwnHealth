@@ -833,6 +833,104 @@ async fn a_medicine_with_no_start_prints_start_unknown() -> R {
     Ok(())
 }
 
+/// A relative's condition detail (which gene, which cancer) prints beside them in the pattern that
+/// condition feeds: "mother (BRCA2 c.5946del)". A detail on a condition the pattern does not rest on
+/// stays out, a relative whose condition has none prints alone, and so does one whose text only
+/// repeats the kind's name (a portal's "Breast cancer" on cancer_breast).
+#[tokio::test]
+async fn a_family_pattern_names_the_detail_of_the_condition_it_rests_on() -> R {
+    let s = seeded().await?;
+    let with = |kind: &str, onset: i32, text: &str| FamilyCondition {
+        text: Some(text.into()),
+        ..condition(kind, onset)
+    };
+    relative(
+        &s,
+        "alex",
+        "alex",
+        "MTH",
+        vec![
+            with("hereditary_variant", 40, "BRCA2 c.5946del"),
+            with("cancer_breast", 44, "Breast cancer"),
+        ],
+        None,
+    )
+    .await?;
+    relative(
+        &s,
+        "alex",
+        "alex",
+        "FTH",
+        vec![condition("mi", 50), with("t2d", 60, "LADA")],
+        None,
+    )
+    .await?;
+    for (lang, mother, father) in [
+        ("en", "mother (BRCA2 c.5946del)", "father"),
+        ("es", "madre (BRCA2 c.5946del)", "padre"),
+    ] {
+        let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", lang)).await?;
+        let row = |rule: &str| {
+            m["slots"]["family"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r["rule"] == rule)
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(row("fam.variant")["relatives"], mother, "{lang}: {m}");
+        assert_eq!(row("fam.ascvd")["relatives"], father, "{lang}: {m}");
+        let alone = mother.split(' ').next().unwrap_or_default();
+        assert_eq!(row("fam.hboc")["relatives"], alone, "{lang}: {m}");
+        let lines = check_sheet(&m, lang);
+        // the cell wraps, so its words are read across the lines
+        let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+        assert!(words.contains(&"c.5946del)"), "{lang}: {lines:#?}");
+        assert!(!words.iter().any(|w| w.contains("LADA")), "{lang}: {lines:#?}");
+    }
+    Ok(())
+}
+
+/// A relative's detail prints only for a condition that fires the pattern: a stroke at 80 is not a
+/// young-onset stroke, so its detail stays out, even when another relative's stroke puts the kind in
+/// the pattern and even beside the same relative's stroke at 52.
+#[tokio::test]
+async fn a_family_pattern_leaves_out_the_detail_of_a_condition_that_does_not_fire_it() -> R {
+    let s = seeded().await?;
+    let with = |kind: &str, onset: i32, text: &str| FamilyCondition {
+        text: Some(text.into()),
+        ..condition(kind, onset)
+    };
+    relative(&s, "alex", "alex", "MTH", vec![with("stroke", 50, "ischaemic")], None).await?;
+    relative(
+        &s,
+        "alex",
+        "alex",
+        "FTH",
+        vec![
+            condition("mi", 50),
+            with("stroke", 52, "cardioembolic"),
+            with("stroke", 80, "lacunar"),
+        ],
+        None,
+    )
+    .await?;
+    let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", "en")).await?;
+    let row = m["slots"]["family"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["rule"] == "fam.ascvd")
+        .cloned()
+        .unwrap_or_default();
+    let relatives = row["relatives"].as_str().unwrap_or_default();
+    assert!(relatives.contains("mother (ischaemic)"), "{m}");
+    assert!(relatives.contains("father (cardioembolic)"), "{m}");
+    assert!(!relatives.contains("lacunar"), "{m}");
+    Ok(())
+}
+
 /// A family pattern on the sheet counts only the relatives the viewer may read, as on the Family
 /// screen: Lucía's father is linked to Alex's profile, which Sam may not read beyond its summary. A
 /// build with no viewer prints no family slot.

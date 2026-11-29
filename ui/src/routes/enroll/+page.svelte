@@ -60,7 +60,7 @@
 		<section class="card p2form" aria-labelledby="rc-h">
 			<h1 id="rc-h">{t('i2_rc_t')}</h1>
 			<div class="muted">{t('i2_rc_setup')}</div>
-			<RecoveryCodes {codes} name={s.household || s.display_name} />
+			<RecoveryCodes {codes} person={s.display_name} household={s.household} />
 			<a class="btn pri" href="/">{t('i2_continue')}</a>
 		</section>
 	{:else}

@@ -2,7 +2,7 @@
 // end date, a procedure has its own form, and a half-typed form survives a switch of kind.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FIELDS, fieldsOf, medStatus, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { FIELDS, fieldText, fieldsOf, medStatus, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, isCurrent, type MedRecord } from '../src/lib/logic/meds.ts';
 
 const today = '2026-11-10';
@@ -107,4 +107,12 @@ test('a vaccine dose typed in a number field is sent as a number', () => {
 	const f = { vaccine: 'Tetanus', occurred: '', dose_number: 2 } as unknown as Fields;
 	assert.deepEqual(recordBody('immunization', f, today), { vaccine: 'Tetanus', occurred: null, dose_number: 2 });
 	assert.equal(recordBody('immunization', { vaccine: 'Tetanus', dose_number: null } as unknown as Fields, today).dose_number, null);
+});
+
+test('a field is read as text whatever the input bound: a number, 0, null or blank', () => {
+	assert.equal(fieldText(2), '2');
+	assert.equal(fieldText(0), '0', '0 is a value, not an empty field');
+	assert.equal(fieldText('  Tetanus '), 'Tetanus');
+	for (const v of [null, undefined, '', '   ']) assert.equal(fieldText(v), null);
+	assert.equal(recordBody('immunization', { vaccine: 'Tetanus', dose_number: 0 }, today).dose_number, 0);
 });

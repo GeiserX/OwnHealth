@@ -1,0 +1,162 @@
+// The family-history drawer on the Family screen: it asks the sex at birth only when the relationship
+// does not say it (a cousin, a sibling), sends the sex the relationship says (a grandfather is male),
+// and gives every condition a detail box, required where the kind means nothing without it (which
+// cancer, which gene). The detail then shows in the list and on the patterns card. Synthetic data: the
+// demo's Alex Rivera, with relatives added here and removed at the end.
+import { expect, test, type Page } from '@playwright/test';
+
+const CASES = [
+	{
+		lang: 'en',
+		add: 'Add to family history',
+		rel: 'Relationship',
+		sex: 'Sex at birth',
+		condAdd: 'Add condition',
+		save: 'Save',
+		list: 'Family members',
+		optional: 'Detail (optional)',
+		cancer: 'Which cancer (for example, lung)',
+		gene: 'Which gene or variant (for example, BRCA2)',
+		lung: 'lung',
+		nameOnly: ' Cancer ',
+		nameOnlyError: "The detail repeats the condition's name; it needs to say which cancer, gene or condition.",
+		cousin: 'Paternal cousin · cancer (other site): lung',
+		grandfather: 'Paternal grandfather · known hereditary gene variant: BRCA2',
+		pattern: 'Paternal grandfather · gene variant (BRCA2)',
+		remove: 'Remove from family history',
+		removeOk: 'Remove'
+	},
+	{
+		lang: 'es',
+		add: 'Añadir al historial',
+		rel: 'Parentesco',
+		sex: 'Sexo al nacer',
+		condAdd: 'Añadir enfermedad',
+		save: 'Guardar',
+		list: 'Familiares',
+		optional: 'Detalle (opcional)',
+		cancer: 'Qué cáncer (por ejemplo, pulmón)',
+		gene: 'Qué gen o variante (por ejemplo, BRCA2)',
+		lung: 'pulmón',
+		nameOnly: 'cáncer (otra localización)',
+		nameOnlyError: 'El detalle repite el nombre de la enfermedad; tiene que decir qué cáncer, gen o enfermedad.',
+		cousin: 'Primo o prima por parte de padre · cáncer (otra localización): pulmón',
+		grandfather: 'Abuelo paterno · variante genética hereditaria conocida: BRCA2',
+		pattern: 'Abuelo paterno · variante gen. (BRCA2)',
+		remove: 'Quitar del historial familiar',
+		removeOk: 'Quitar'
+	}
+] as const;
+
+type Case = (typeof CASES)[number];
+
+/** The body of the next family-history POST the page sends. */
+function nextAdd(page: Page) {
+	return page.waitForRequest((r) => r.method() === 'POST' && /\/api\/profiles\/alex\/family$/.test(r.url())).then((r) => r.postDataJSON());
+}
+
+async function removeRelative(page: Page, c: Case, line: string) {
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: line }).click();
+	const form = page.locator('form.drawer');
+	await form.getByRole('button', { name: c.remove }).click();
+	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
+	await expect(page.getByRole('list', { name: c.list }).getByText(line)).toHaveCount(0);
+}
+
+for (const c of CASES) {
+	test(`the drawer asks the sex only when the relationship does not say it, and records which condition, in ${c.lang}`, async ({ page }) => {
+		const errors: string[] = [];
+		page.on('pageerror', (e) => errors.push(e.message));
+		await page.goto(`/family?lang=${c.lang}`);
+		await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+		await page.getByRole('button', { name: c.add, exact: true }).click();
+		const form = page.locator('form.drawer');
+		const rel = form.getByLabel(c.rel);
+		const sex = form.getByLabel(c.sex);
+		// a new relative starts as a father: the relationship says the sex, so nothing asks it
+		await expect(rel).toHaveValue('FTH');
+		await expect(sex).toHaveCount(0);
+		// a sibling can be either: the question shows; a sister says it again; back to sibling, unanswered
+		await rel.selectOption('SIB');
+		await expect(sex).toHaveValue('');
+		await sex.selectOption('female');
+		await rel.selectOption('SIS');
+		await expect(sex).toHaveCount(0);
+		await rel.selectOption('SIB');
+		await expect(sex).toHaveValue('');
+
+		// a cousin with a cancer at another site: the detail box is optional until the kind needs it
+		await rel.selectOption('PCOUSN');
+		await sex.selectOption('female');
+		await form.getByRole('button', { name: c.condAdd }).click();
+		const detail = form.locator('.cond input.detail');
+		await expect(detail).toHaveAttribute('placeholder', c.optional);
+		expect(await detail.evaluate((e: HTMLInputElement) => e.required)).toBe(false);
+		await form.locator('.cond select').selectOption('cancer_other');
+		await expect(detail).toHaveAttribute('placeholder', c.cancer);
+		expect(await detail.evaluate((e: HTMLInputElement) => e.required)).toBe(true);
+		// at desktop widths the onset, approximate and remove controls wrap as one: the ✕ never sits alone
+		// on a line of its own, just above the next row
+		for (const width of [1280, 1440]) {
+			await page.setViewportSize({ width, height: 900 });
+			// each control's vertical middle, read in one frame (a resize may scroll the page between reads):
+			// controls on one line share it
+			const [onset, approx, remove] = await form
+				.locator('.cond')
+				.first()
+				.evaluate((row) =>
+					['label.inline', 'label.check', 'button'].map((sel) => {
+						const b = row.querySelector(sel)!.getBoundingClientRect();
+						return b.top + b.height / 2;
+					})
+				);
+			expect(Math.abs(remove - approx), `${width}px ✕ beside approximate`).toBeLessThan(6);
+			expect(Math.abs(approx - onset), `${width}px approximate beside onset`).toBeLessThan(6);
+		}
+		await page.setViewportSize({ width: 1280, height: 720 });
+		// the browser holds the form until the detail is there
+		let sent = 0;
+		const count = (r: { method(): string; url(): string }) => {
+			if (r.method() === 'POST' && r.url().endsWith('/api/profiles/alex/family')) sent++;
+		};
+		page.on('request', count);
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		expect(await detail.evaluate((e: HTMLInputElement) => e.validity.valueMissing)).toBe(true);
+		// a detail that only repeats the condition's name says nothing: the form says so and sends nothing
+		await detail.fill(c.nameOnly);
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		await expect(form.getByRole('alert')).toHaveText(c.nameOnlyError);
+		await expect(detail).toBeFocused();
+		expect(sent).toBe(0);
+		page.off('request', count);
+		await detail.fill(c.lung);
+		const cousin = nextAdd(page);
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		const body = await cousin;
+		expect(body.relationship).toBe('PCOUSN');
+		expect(body.sex_at_birth).toBe('female');
+		expect(body.conditions).toEqual([expect.objectContaining({ kind: 'cancer_other', text: c.lung })]);
+		await expect(page.getByRole('list', { name: c.list }).getByText(c.cousin, { exact: true })).toBeVisible();
+
+		// a paternal grandfather with a known gene variant: sent as male, never asked
+		await page.getByRole('button', { name: c.add, exact: true }).click();
+		await rel.selectOption('PGRFTH');
+		await expect(sex).toHaveCount(0);
+		await form.getByRole('button', { name: c.condAdd }).click();
+		await form.locator('.cond select').selectOption('hereditary_variant');
+		await expect(detail).toHaveAttribute('placeholder', c.gene);
+		await detail.fill('BRCA2');
+		const grandfather = nextAdd(page);
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		const gb = await grandfather;
+		expect(gb.sex_at_birth).toBe('male');
+		expect(gb.conditions).toEqual([expect.objectContaining({ kind: 'hereditary_variant', text: 'BRCA2' })]);
+		await expect(page.getByRole('list', { name: c.list }).getByText(c.grandfather, { exact: true })).toBeVisible();
+		// the pattern the variant makes names the gene beside the relative
+		await expect(page.locator('#fam-pat-h').locator('..').getByText(c.pattern, { exact: true })).toBeVisible();
+
+		await removeRelative(page, c, c.cousin);
+		await removeRelative(page, c, c.grandfather);
+		expect(errors).toEqual([]);
+	});
+}
