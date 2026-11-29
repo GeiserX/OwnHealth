@@ -35,6 +35,56 @@ export const FIELDS: Record<EntryKind, Field[]> = {
 	smoking: [['date', 'me_f_date', 'date', true]]
 };
 
+/**
+ * The choices a condition or an allergy form offers besides its fields: each a field and its options as
+ * [stored value, dict key]. A diagnosis is active, resolved or inactive, and confirmed by a doctor or only suspected; an allergy is
+ * confirmed or suspected, and its severity is low, high or not known (or not said: no button pressed).
+ */
+export const CHOICES: Partial<Record<EntryKind, { field: string; label: string; options: [string, string][]; optional?: boolean }[]>> = {
+	condition: [
+		{ field: 'clinical_status', label: 'me_f_cstatus', options: [['active', 'me_cs_active'], ['resolved', 'me_cs_resolved'], ['inactive', 'me_cs_inactive']] },
+		{ field: 'verification_status', label: 'me_f_verif', options: [['confirmed', 'me_vs_cond_confirmed'], ['provisional', 'me_vs_suspected']] }
+	],
+	allergy: [
+		{ field: 'verification_status', label: 'me_f_verif', options: [['confirmed', 'me_vs_allergy_confirmed'], ['unconfirmed', 'me_vs_suspected']] },
+		{ field: 'criticality', label: 'me_f_crit', options: [['low', 'me_crit_low'], ['high', 'me_crit_high'], ['unable-to-assess', 'me_crit_unknown']], optional: true }
+	]
+};
+/** What a new form starts with: a diagnosis typed from a report is active and was made by a doctor. */
+export const FRESH_CHOICES: Partial<Record<EntryKind, Fields>> = {
+	condition: { clinical_status: 'active', verification_status: 'confirmed' },
+	allergy: { verification_status: 'confirmed' }
+};
+// FHIR condition-clinical: the states that are still going on, and the ones that are over for now
+const ONGOING = ['active', 'recurrence', 'relapse'];
+const OVER = ['resolved', 'inactive', 'remission'];
+
+/**
+ * The status words of a stored condition or allergy for the line under its name, as dict keys with an
+ * optional date: a condition that is over with no end date says the date is unknown, and a diagnosis or an
+ * allergy nobody confirmed says so (`mark`: shown apart, so it never reads like a confirmed one).
+ */
+export function statusParts(kind: string, d: Record<string, unknown>): { k: string; d?: string; mark?: boolean }[] {
+	const s = (k: string) => (typeof d[k] === 'string' && d[k] ? (d[k] as string) : null);
+	const out: { k: string; d?: string; mark?: boolean }[] = [];
+	const verification = s('verification_status');
+	if (kind === 'condition') {
+		const status = s('clinical_status');
+		const end = s('abatement');
+		if (end) out.push({ k: 'me_f_abate', d: end });
+		else if (status && OVER.includes(status)) out.push({ k: `me_l_${status}` });
+		if (verification && ['provisional', 'unconfirmed', 'differential'].includes(verification)) out.push({ k: 'me_l_suspected', mark: true });
+	}
+	if (kind === 'allergy') {
+		const crit = s('criticality');
+		if (crit && ['low', 'high', 'unable-to-assess'].includes(crit)) out.push({ k: crit === 'unable-to-assess' ? 'me_l_crit_unknown' : `me_l_crit_${crit}` });
+		if (verification === 'unconfirmed') out.push({ k: 'me_l_suspected', mark: true });
+	}
+	if (verification === 'refuted') out.push({ k: 'me_l_refuted', mark: true });
+	if (verification === 'entered-in-error') out.push({ k: 'me_l_error', mark: true });
+	return out;
+}
+
 /** A field as trimmed text, or null when it is empty. A number is read as text first, so 0 is "0". */
 export const fieldText = (v: FieldValue) => String(v ?? '').trim() || null;
 const val = (f: Fields, k: string) => fieldText(f[k]);
@@ -50,7 +100,8 @@ export function medStatus(f: Fields, today: string): 'active' | 'stopped' {
 
 /**
  * The body a record form sends: every field of its kind, an empty one as null. A medicine adds its status
- * and its type; a condition its clinical status; a visit its period (a correction on the same day keeps the
+ * and its type; a condition its clinical status and whether a doctor confirmed it; an allergy whether it is
+ * confirmed and how severe it is; a visit its period (a correction on the same day keeps the
  * stored start, visitPeriod).
  */
 export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: Record<string, unknown>): Record<string, unknown> {
@@ -60,7 +111,17 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 		out.med_status = medStatus(f, today);
 		out.kind = f.kind === 'supplement' ? 'supplement' : 'medication';
 	}
-	if (kind === 'condition') out.clinical_status = val(f, 'abatement') ? 'resolved' : 'active';
+	if (kind === 'condition') {
+		// the status the person chose; a day it ended makes an active one resolved
+		const status = val(f, 'clinical_status') ?? 'active';
+		out.clinical_status = val(f, 'abatement') && ONGOING.includes(status) ? 'resolved' : status;
+	}
+	if (kind === 'condition' || kind === 'allergy') {
+		// a stored status the form does not offer is kept as it was (a correction merges the stored record)
+		const verification = val(f, 'verification_status');
+		if (verification) out.verification_status = verification;
+	}
+	if (kind === 'allergy') out.criticality = val(f, 'criticality');
 	if (kind === 'visit') Object.assign(out, visitPeriod(val(f, 'period_start'), stored));
 	return out;
 }
@@ -75,6 +136,7 @@ export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fiel
 		out.kind = String(detail.kind ?? 'medication');
 		out.no_longer = detail.med_status === 'stopped' ? '1' : '';
 	}
+	for (const { field } of CHOICES[kind] ?? []) out[field] = detail[field] == null ? '' : String(detail[field]);
 	return out;
 }
 

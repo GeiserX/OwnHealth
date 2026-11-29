@@ -442,3 +442,125 @@ async fn a_coded_answer_without_category_is_a_survey_answer() -> R {
     assert!(all.to_string().contains("smoking_status"), "{all}");
     Ok(())
 }
+
+/// What the record form sends for a diagnosis or an allergy typed by hand: a diagnosis resolved on a day
+/// nobody knows, one only suspected, and an allergy nobody confirmed with its severity. Each is stored as
+/// sent, a correction keeps what it does not change, and the timeline says the same words the form chose.
+#[tokio::test]
+async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_says_it() -> R {
+    let app = app().await?;
+    let a = &app;
+    let add = |kind: &str, body: Value| {
+        let uri = format!("/profiles/lucia/records/{kind}");
+        async move { post(a, "alex", &uri, body).await }
+    };
+    let (s, over) = add(
+        "condition",
+        json!({"text": "Bronquitis sintética", "onset": "2019-02-01", "abatement": null,
+               "clinical_status": "resolved", "verification_status": "confirmed"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{over}");
+    assert_eq!(
+        (
+            &over["detail"]["clinical_status"],
+            &over["detail"]["abatement"],
+            &over["detail"]["verification_status"]
+        ),
+        (&json!("resolved"), &Value::Null, &json!("confirmed"))
+    );
+    let (s, guess) = add(
+        "condition",
+        json!({"text": "Asma sintética", "onset": "2021-05-03", "clinical_status": "inactive",
+               "verification_status": "provisional"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{guess}");
+    let (s, allergy) = add(
+        "allergy",
+        json!({"substance": "Amoxicilina sintética", "reaction_text": null, "verification_status": "unconfirmed",
+               "criticality": "unable-to-assess"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{allergy}");
+    assert_eq!(
+        (
+            &allergy["detail"]["verification_status"],
+            &allergy["detail"]["criticality"]
+        ),
+        (&json!("unconfirmed"), &json!("unable-to-assess"))
+    );
+    // a correction that only confirms the allergy keeps its severity
+    let aid = allergy["id"].as_str().unwrap_or_default();
+    let (s, fixed) = post(
+        a,
+        "alex",
+        &format!("/profiles/lucia/records/allergy/{aid}/correct"),
+        merge(
+            &allergy["detail"],
+            json!({"verification_status": "confirmed", "reason": "allergist confirmed it"}),
+        ),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{fixed}");
+    assert_eq!(
+        (&fixed["detail"]["verification_status"], &fixed["detail"]["criticality"]),
+        (&json!("confirmed"), &json!("unable-to-assess"))
+    );
+    // a value outside FHIR's list is still refused for a diagnosis
+    let (s, out) = add("condition", json!({"text": "X", "verification_status": "diagnosed"})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    // and a severity outside FHIR's list for an allergy
+    let (s, out) = add("allergy", json!({"substance": "X", "criticality": "severe"})).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+
+    for (lang, resolved, suspected) in [
+        (
+            "en",
+            "confirmed by a doctor · resolved, date unknown",
+            "suspected, not confirmed · inactive",
+        ),
+        (
+            "es",
+            "confirmado por un médico · resuelto, fecha desconocida",
+            "sospecha, sin confirmar · inactivo",
+        ),
+    ] {
+        let (s, tl) = get(a, "alex", &format!("/profiles/lucia/timeline?lang={lang}")).await?;
+        assert_eq!(s, StatusCode::OK, "{tl}");
+        let detail = |title: &str| {
+            tl["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|e| e["type"] == "diagnosis" && e["title"] == title)
+                .map(|e| e["detail"].clone())
+        };
+        assert_eq!(detail("Bronquitis sintética"), Some(json!(resolved)), "{lang}: {tl}");
+        assert_eq!(detail("Asma sintética"), Some(json!(suspected)), "{lang}: {tl}");
+    }
+    // with the day it ended, the timeline names that day
+    let oid = over["id"].as_str().unwrap_or_default();
+    let (s, dated) = post(
+        a,
+        "alex",
+        &format!("/profiles/lucia/records/condition/{oid}/correct"),
+        merge(
+            &over["detail"],
+            json!({"abatement": "2019-04-10", "reason": "found the report"}),
+        ),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{dated}");
+    let (_, tl) = get(a, "alex", "/profiles/lucia/timeline?lang=en").await?;
+    assert!(
+        tl["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["title"] == "Bronquitis sintética"
+                && e["detail"] == "confirmed by a doctor · resolved on 2019-04-10"),
+        "{tl}"
+    );
+    Ok(())
+}

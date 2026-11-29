@@ -130,7 +130,7 @@ async fn test_timeline_groups_draws_and_dates_records() -> R {
         .find(|e| e["title"] == "Hypercholesterolaemia")
         .cloned()
         .unwrap_or_default();
-    assert_eq!(hyper["detail"], "ICD10 E78.0 · provisional");
+    assert_eq!(hyper["detail"], "ICD10 E78.0 · suspected, not confirmed");
     let vaccines: Vec<String> = ev
         .iter()
         .filter(|e| e["type"] == "vaccine")

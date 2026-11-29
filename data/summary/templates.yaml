@@ -78,6 +78,8 @@ templates:
   more: {en: "And {n} more in the record.", es: "Y {n} más en el registro.", de: "Und {n} weitere in der Akte.", fr: "Et {n} de plus dans le dossier.", ca: "I {n} més al registre.", it: "E altri {n} nella cartella.", pt: "E mais {n} no registo."}
   supplement: {en: supplement, es: suplemento, de: "Nahrungsergänzungsmittel", fr: "complément", ca: "suplement", it: "integratore", pt: "suplemento"}
   never: {en: none on record, es: sin registro, de: "nichts erfasst", fr: "aucun enregistrement", ca: "sense registre", it: "nessuna registrazione", pt: "sem registo"}
+  # a diagnosis or an allergy nobody confirmed, printed beside its name
+  unconfirmed: {en: "suspected, not confirmed", es: "sospecha, sin confirmar", de: "vermutet, nicht bestätigt", fr: "soupçon, non confirmé", ca: "sospita, sense confirmar", it: "sospetto, non confermato", pt: "suspeita, sem confirmação"}
   # the person's own recorded choice, said as a fact about them (the lint reads a bare "keep" or
   # "stop" as advice)
   decision:

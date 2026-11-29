@@ -11,6 +11,7 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import ManualEntry, { type EntryKind } from './ManualEntry.svelte';
 	import { t } from '#lib/i18n/index.svelte';
+	import { statusParts } from '#lib/logic/manual_entry';
 
 	let { profile, canWrite, onchange }: { profile: string; canWrite: boolean; onchange?: () => void } = $props();
 	type RK = Exclude<EntryKind, 'observation' | 'smoking'>;
@@ -73,10 +74,11 @@
 		error = null;
 	}
 	// The second line of a record: words, and dates that never break in the middle. A medicine says when its
-	// start or its end is not known, rather than showing no date.
-	const sub = (r: RecordOut): { w?: string; d?: string }[] => {
+	// start or its end is not known, rather than showing no date; a diagnosis or an allergy says when it is
+	// over or only suspected (a mark, set apart from the rest).
+	const sub = (r: RecordOut): { w?: string; d?: string; mark?: boolean }[] => {
 		const d = r.detail as Record<string, string | null | undefined>;
-		const parts: { w?: string; d?: string }[] = [];
+		const parts: { w?: string; d?: string; mark?: boolean }[] = [];
 		if (d.dose_text) parts.push({ w: d.dose_text });
 		if (d.started) parts.push({ w: t('me_f_start'), d: d.started });
 		else if (r.kind === 'medication') parts.push({ w: t('med_start_unknown') });
@@ -89,6 +91,7 @@
 		if (d.reaction_text) parts.push({ w: d.reaction_text });
 		if (d.period_start) parts.push({ d: d.period_start.slice(0, 10) });
 		if (d.provider_name && d.provider_name !== r.title) parts.push({ w: d.provider_name });
+		for (const p of statusParts(r.kind, r.detail)) parts.push({ w: t(p.k), d: p.d, mark: p.mark });
 		return parts;
 	};
 </script>
@@ -108,7 +111,7 @@
 						<b>{r.title || kindName(kind)}</b>
 						{#if sub(r).length}
 							<div class="dim" style="font-size:11px">
-								{#each sub(r) as x, i (i)}{i ? ' · ' : ''}{x.w ?? ''}{x.w && x.d ? ' ' : ''}{#if x.d}<span class="num" style="white-space:nowrap">{x.d}</span>{/if}{/each}
+								{#each sub(r) as x, i (i)}{i ? ' · ' : ''}{#if x.mark}<span class="chip">{x.w}</span>{:else}{x.w ?? ''}{x.w && x.d ? ' ' : ''}{#if x.d}<span class="num" style="white-space:nowrap">{x.d}</span>{/if}{/if}{/each}
 							</div>
 						{/if}
 					</div>

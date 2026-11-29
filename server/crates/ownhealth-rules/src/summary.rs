@@ -213,6 +213,15 @@ fn label(l: &Map<String, Value>, key: &str) -> String {
     l.get(key).and_then(Value::as_str).unwrap_or(key).to_string()
 }
 
+/// "suspected, not confirmed" for a diagnosis or an allergy whose verification is one of `codes`, so a
+/// sheet never prints a suspicion like a confirmed one; null otherwise.
+fn unconfirmed(m: &Map<String, Value>, codes: &[&str], l: &Map<String, Value>) -> Value {
+    match str_of(m, "verification_status") {
+        Some(v) if codes.contains(&v) => json!(label(l, "unconfirmed")),
+        _ => Value::Null,
+    }
+}
+
 fn s(m: &Map<String, Value>, k: &str) -> Value {
     m.get(k)
         .and_then(Value::as_str)
@@ -765,7 +774,11 @@ pub async fn read_for(
         conditions = ev
             .conditions
             .iter()
-            .map(|c| json!({"id": c.get("id"), "name": s(c, "text"), "since": s(c, "onset"), "src": s(c, "src_id")}))
+            .map(|c| {
+                json!({"id": c.get("id"), "name": s(c, "text"), "since": s(c, "onset"),
+                    "verification": unconfirmed(c, &["provisional", "unconfirmed", "differential"], &l),
+                    "src": s(c, "src_id")})
+            })
             .collect();
         for a in list_records(&mut *conn, "allergy", profile_id, None, false).await? {
             // the sheet's date: an allergy recorded as starting later is not on it yet
@@ -779,6 +792,7 @@ pub async fn read_for(
                     "id": a.get("id"),
                     "substance": s(&a, "substance"),
                     "criticality": crit,
+                    "verification": unconfirmed(&a, &["unconfirmed"], &l),
                     "reaction": s(&a, "reaction_text"),
                     "src": s(&a, "src_id"),
                 }));
