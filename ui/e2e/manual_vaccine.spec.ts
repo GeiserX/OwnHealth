@@ -1,6 +1,7 @@
 // A vaccine entered by hand with its dose number (Cronología > Registros > Vacuna > Añadir a mano).
 // The dose is a number input, and Svelte binds a number to it, not text: the form must read it as a
-// number when it saves, and again when a correction changes it. A dose number starts at 1.
+// number when it saves, and again when a correction changes it. A dose number starts at 1. The
+// Records list names the dose, so two doses of one vaccine read apart.
 import { expect, test } from '@playwright/test';
 
 test('a vaccine with a dose number saves by hand, and a correction changes the dose', async ({ page }) => {
@@ -31,6 +32,7 @@ test('a vaccine with a dose number saves by hand, and a correction changes the d
 	await expect(dialog).toBeHidden();
 	const row = card.locator('div', { has: page.getByText(vaccine, { exact: true }) }).filter({ has: page.getByRole('button', { name: 'Corregir' }) }).last();
 	await expect(row).toContainText('2024-05-02');
+	await expect(row).toContainText('N.º de dosis 1');
 
 	// The correction form pre-fills the dose as text; changing it binds a number again.
 	await row.getByRole('button', { name: 'Corregir' }).click();
@@ -44,8 +46,41 @@ test('a vaccine with a dose number saves by hand, and a correction changes the d
 	await fix.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 	await expect(dialog).toBeHidden();
 	await expect(card.locator('[data-e2e-old]')).toHaveCount(0);
+	await expect(row).toContainText('N.º de dosis 2');
 	await row.getByRole('button', { name: 'Corregir' }).click();
 	await expect(fix.getByLabel('N.º de dosis')).toHaveValue('2');
 	await expect(page.getByRole('alert')).toHaveCount(0);
 	expect(errors).toEqual([]);
+});
+
+// A dose outside 1 to 99 can already be stored (saved before the form had bounds, or imported as it
+// came): a correction that leaves that dose as it is must still save. Alex's records.
+test('a correction that keeps a stored dose outside 1 to 99 saves', async ({ page }) => {
+	const vaccine = `Gripe e2e ${Date.now()}`;
+	await page.addInitScript(() => localStorage.setItem('oh.profile', 'alex'));
+	const made = await page.request.post('/api/profiles/alex/records/immunization', { data: { vaccine, occurred: '2023-10-01', dose_number: 0 } });
+	expect(made.ok()).toBe(true);
+	await page.goto('/timeline?lang=es');
+	const card = page.locator('.card').filter({ has: page.getByRole('heading', { name: /^Registros/ }) });
+	await card.getByRole('group', { name: 'Qué añadir' }).getByRole('button', { name: 'Vacuna', exact: true }).click();
+	const row = card.locator('div', { has: page.getByText(vaccine, { exact: true }) }).filter({ has: page.getByRole('button', { name: 'Corregir' }) }).last();
+	await row.getByRole('button', { name: 'Corregir' }).click();
+	const dialog = page.getByRole('dialog');
+	const fix = dialog.getByRole('form', { name: 'Corregir' });
+	const dose = fix.getByLabel('N.º de dosis');
+	await expect(dose).toHaveValue('0');
+	await fix.getByLabel('Fecha', { exact: true }).fill('2023-10-02');
+	await fix.getByLabel('Motivo del cambio').fill('Fecha mal puesta');
+	await row.evaluate((el) => el.setAttribute('data-e2e-old', ''));
+	await fix.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(dialog).toBeHidden();
+	await expect(card.locator('[data-e2e-old]')).toHaveCount(0);
+	await expect(row).toContainText('2023-10-02');
+	// a dose the person types in a correction is still held to 1 to 99
+	await row.getByRole('button', { name: 'Corregir' }).click();
+	await dose.fill('100');
+	await fix.getByLabel('Motivo del cambio').fill('Dosis');
+	await fix.getByRole('button', { name: 'Guardar como versión nueva' }).click();
+	await expect(fix).toBeVisible();
+	expect(await dose.evaluate((el: HTMLInputElement) => el.validity.valid)).toBe(false);
 });
