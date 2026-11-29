@@ -6,6 +6,7 @@
 
 - **Vaccine doses in Records.** The Records list shows a vaccine's dose number, "Dose no. 2", so two doses of one vaccine no longer look the same. A correction that keeps a dose stored outside 1 to 99, saved before the bounds or imported as it came, saves again; a new dose typed there still takes 1 to 99.
 - FHIR exports keep the condition name and detail for relatives saved before or after the upgrade. New OwnHealth exports restore the exact condition kind, including coded "other" conditions. Backups from OwnHealth 1.0.1 keep their original restore behavior. Long notes from other systems stay in the original FHIR while the relative's coded condition is imported. A detail typed without accents, such as "cancer de mama", no longer shows the name twice.
+- **Records typed by hand, follow-up.** A medicine that stopped with no end date reads "end date unknown" on the timeline and the biomarker chart, never as a single day or as a course still running. The doctor summary prints "unknown start" for a medicine with no start date, instead of a blank cell. "I no longer take this" now reads "No longer taken", since the profile may be someone else's. After a save, the timeline's Add dialog stays open on the next kind that still holds a draft. A correction of a medicine on hold keeps it on hold.
 
 ## 1.0.1 (2026-11-29)
 

@@ -40,12 +40,14 @@ export const fieldText = (v: FieldValue) => String(v ?? '').trim() || null;
 const val = (f: Fields, k: string) => fieldText(f[k]);
 
 /**
- * A medicine is stopped when the person says they no longer take it (`no_longer`, with or without an end
- * date) or when its end date has passed; otherwise it is active.
+ * A medicine is stopped when the person says it is no longer taken (`no_longer`, with or without an end
+ * date) or when its end date has passed. A stored course on hold (`held`) stays on hold; otherwise it is
+ * active.
  */
-export function medStatus(f: Fields, today: string): 'active' | 'stopped' {
+export function medStatus(f: Fields, today: string): 'active' | 'stopped' | 'on_hold' {
 	const stopped = val(f, 'stopped');
-	return f.no_longer === '1' || (stopped != null && stopped <= today) ? 'stopped' : 'active';
+	if (f.no_longer === '1' || (stopped != null && stopped <= today)) return 'stopped';
+	return f.held === '1' ? 'on_hold' : 'active';
 }
 
 /**
@@ -65,7 +67,7 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 	return out;
 }
 
-/** A form's fields from a stored record: its values as text, and for a medicine its type and whether it is stopped. */
+/** A form's fields from a stored record: its values as text, and for a medicine its type and whether it is stopped or on hold. */
 export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fields {
 	const out: Fields = Object.fromEntries(
 		// a visit's day is the date part of its start
@@ -74,8 +76,22 @@ export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fiel
 	if (kind === 'medication') {
 		out.kind = String(detail.kind ?? 'medication');
 		out.no_longer = detail.med_status === 'stopped' ? '1' : '';
+		out.held = detail.med_status === 'on_hold' ? '1' : '';
 	}
 	return out;
+}
+
+/**
+ * The first kind of `kinds` whose kept draft differs from a fresh form in anything the person set (a
+ * field, a note, the smoking answer, the medicine type or the "no longer taken" box), so a save does not
+ * drop it; undefined when none does.
+ */
+export function pendingKind(drafts: Partial<Record<EntryKind, Fields>>, kinds: EntryKind[], fresh: (k: EntryKind) => Fields): EntryKind | undefined {
+	return kinds.find((k) => {
+		const d = drafts[k];
+		const blank = fresh(k);
+		return !!d && Object.keys({ ...blank, ...d }).some((key) => val(d, key) !== val(blank, key));
+	});
 }
 
 /**
