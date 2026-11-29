@@ -1,7 +1,7 @@
 <script lang="ts">
 	// The recovery codes, shown once (first-run setup, an invite, Settings): the list, a Copy button
-	// with a visible answer, and a .txt download named after the household and the day. When the
-	// browser refuses the clipboard, Copy selects the codes so the person can copy them by hand.
+	// with a visible answer, and a .txt download named after the household, the person and the day.
+	// When the browser refuses the clipboard, Copy selects the codes so the person can copy them by hand.
 	import { tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { todayIso } from '#lib/logic/people';
@@ -9,18 +9,27 @@
 
 	let {
 		codes,
-		name,
+		person,
+		household = '',
 		el = $bindable()
 	}: {
 		codes: string[];
-		/** The household (else the person) the codes belong to: it names the file. */
-		name: string;
+		/** The person the codes sign in: the file's header names them. */
+		person: string;
+		/** The household, so the file tells installs apart. */
+		household?: string;
 		/** The list itself, so a page can move focus to it. */
 		el?: HTMLElement;
 	} = $props();
 
 	let said = $state<'copied' | 'selected' | null>(null);
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	// New codes replace the list in place (Settings): the answer about the old ones goes with them.
+	$effect(() => {
+		void codes;
+		said = null;
+		clearTimeout(timer);
+	});
 
 	function selectCodes() {
 		const sel = window.getSelection();
@@ -44,11 +53,11 @@
 	}
 	function download() {
 		const day = todayIso();
-		const blob = new Blob([recoveryFileText(codes, tf('i2_rc_file_head', { name, day }))], { type: 'text/plain;charset=utf-8' });
+		const blob = new Blob([recoveryFileText(codes, tf('i2_rc_file_head', { name: person, day }))], { type: 'text/plain;charset=utf-8' });
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
 		a.href = url;
-		a.download = recoveryFileName(name, day);
+		a.download = recoveryFileName(household, person, day);
 		document.body.append(a);
 		a.click();
 		a.remove();

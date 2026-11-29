@@ -7,15 +7,31 @@ import { join, relative } from 'node:path';
 import { recoveryFileName, recoveryFileText } from '../src/lib/logic/recovery.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
-test('the recovery code file is named after the household and the day, with one code per line', () => {
-	assert.equal(recoveryFileName('Rivera household', '2026-11-28'), 'ownhealth-recovery-codes-rivera-household-2026-11-28.txt');
+test('the recovery code file is named after the household, the person and the day, with one code per line', () => {
+	assert.equal(recoveryFileName('Rivera household', 'Luis', '2026-11-28'), 'ownhealth-recovery-codes-rivera-household-luis-2026-11-28.txt');
+	// a household named after its owner (the default) names the owner once
+	assert.equal(recoveryFileName('Ana García', 'Ana García', '2026-11-28'), 'ownhealth-recovery-codes-ana-garcia-2026-11-28.txt');
+	// and a member of that household gets a file of their own, not one that looks like the owner's
+	assert.equal(recoveryFileName('Ana García', 'Luis', '2026-11-28'), 'ownhealth-recovery-codes-ana-garcia-luis-2026-11-28.txt');
 	// accents and symbols become plain letters and hyphens, so every system saves the name as it is
-	assert.equal(recoveryFileName('  Hogar de Lucía & Ana ', '2026-01-02'), 'ownhealth-recovery-codes-hogar-de-lucia-ana-2026-01-02.txt');
-	// nothing usable in the name: the file still has one
-	assert.equal(recoveryFileName('', '2026-01-02'), 'ownhealth-recovery-codes-2026-01-02.txt');
-	assert.equal(recoveryFileName('你好', '2026-01-02'), 'ownhealth-recovery-codes-2026-01-02.txt');
-	assert.equal(recoveryFileName('x'.repeat(200), '2026-01-02'), `ownhealth-recovery-codes-${'x'.repeat(40)}-2026-01-02.txt`);
+	assert.equal(recoveryFileName('  Hogar de Lucía & Ana ', '', '2026-01-02'), 'ownhealth-recovery-codes-hogar-de-lucia-ana-2026-01-02.txt');
+	assert.equal(recoveryFileName('', 'Lucía', '2026-01-02'), 'ownhealth-recovery-codes-lucia-2026-01-02.txt');
+	// nothing usable in the names: the file still has one
+	assert.equal(recoveryFileName('', '', '2026-01-02'), 'ownhealth-recovery-codes-2026-01-02.txt');
+	assert.equal(recoveryFileName('你好', '你好', '2026-01-02'), 'ownhealth-recovery-codes-2026-01-02.txt');
+	assert.equal(recoveryFileName('x'.repeat(200), 'y'.repeat(200), '2026-01-02'), `ownhealth-recovery-codes-${'x'.repeat(40)}-${'y'.repeat(40)}-2026-01-02.txt`);
 	assert.equal(recoveryFileText(['aaaa-bbbb', 'cccc-dddd'], 'OwnHealth recovery codes'), 'OwnHealth recovery codes\naaaa-bbbb\ncccc-dddd\n');
+});
+
+test('the recovery code words fit a password sign-in and a phone, in every language', () => {
+	for (const l of LANGS) {
+		const tb = l.table as Record<string, string>;
+		// the codes stand in for a lost passkey or a forgotten password, so the words name the password too
+		const pw = tb.i2_pw.toLowerCase();
+		for (const k of ['i2_rc_d', 'i2_rc_setup', 'i2_rc_file_head']) assert.ok(tb[k].toLowerCase().includes(pw), `${l.code} ${k}: ${tb[k]}`);
+		// a phone has no Ctrl key: the copy fallback also names the browser's menu and the .txt download
+		assert.ok(tb.i2_rc_selected.includes(tb.i2_rc_download), `${l.code} i2_rc_selected: ${tb.i2_rc_selected}`);
+	}
 });
 
 function sources(dir: string): string[] {
@@ -48,4 +64,9 @@ test('a Due card row keeps its rule id for the tooltip, out of its words', async
 	const [row] = dueCard([glance], []);
 	assert.equal(row.rule, 'infect.hcv.once_adult');
 	assert.ok(!('phase' in row));
+});
+
+test('the words and styles of the removed stub screen and phase chip are gone', () => {
+	for (const l of LANGS) assert.ok(!('stub' in (l.table as Record<string, string>)), `${l.code} stub`);
+	assert.doesNotMatch(readFileSync(join(SRC, 'lib/styles/app.css'), 'utf8'), /(^|[}\s])\.phase\s*\{/);
 });

@@ -9,6 +9,7 @@
 - **Apple Health in any language.** iOS names the main file of a Health export in the phone's language (`exportación.xml` in Spanish, `exportar.xml` in Portuguese), and some iOS versions write `Export.xml`. OwnHealth refused those zips as an unknown file. It now finds that file by its content, whatever its name. A zip that holds two exports is refused, and the import says why in the reader's language. When the export's birth date is not the profile's, that refusal is in the reader's language too, and the upload screens no longer name the file `export.zip`.
 
 - A vaccine dose number typed by hand takes 1 to 99. Before, 0 and negative doses saved, and a very large one came back as an untranslated error. Fields that hold a number are typed as such, so the form cannot call text methods on them again.
+- **Due screens speak to people too.** The Due list, its Next draw tab and the drug check's phenoconversion card no longer print rule ids, and the Due footers fold their hash and rule files under Technical details. The rule stays one hover away. An invited member's recovery-code file and its header now name that member, not the household's owner. After new codes in Settings, the copy note of the old codes goes away. The recovery-code words also fit a password sign-in and a phone.
 
 ## 1.0.0 (2026-11-26)
 

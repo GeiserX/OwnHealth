@@ -250,11 +250,15 @@
 	{/if}
 	{#if prof}<div style="margin-bottom:12px"><DueAnswers profile={prof.slug} {canWrite} onchange={load} /></div>{/if}
 	<div class="note">{t('due_info')}</div>
-	<div class="foot-hash">
-		{#if d.prevention_hash}<span>prevention_hash <span class="mono" title={d.prevention_hash}>{shortHash(d.prevention_hash)}</span></span>{/if}
-		{#if d.rules}<span>{t('due_rules')} <span class="mono">{d.rules}</span></span>{/if}
-		<span>{t('due_asof')} <span class="num">{d.as_of}</span></span>
-	</div>
+	<!-- Which rule files made the list, and their hash: kept for whoever checks, folded away for everyone else. -->
+	<details class="foot-hash tech">
+		<summary>{t('h1_tech')}</summary>
+		<div class="tech-row">
+			{#if d.prevention_hash}<span>prevention_hash <span class="mono" title={d.prevention_hash}>{shortHash(d.prevention_hash)}</span></span>{/if}
+			{#if d.rules}<span>{t('due_rules')} <span class="mono">{d.rules}</span></span>{/if}
+			<span>{t('due_asof')} <span class="num">{d.as_of}</span></span>
+		</div>
+	</details>
 {/if}
 
 {#snippet row(i: DueItem, isHidden: boolean)}
@@ -262,7 +266,8 @@
 		<div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true">{@html ICON[i.area] ?? ICON.lab}</svg></div>
 		<div class="w">
 			<div><b>{i.title ?? i.key}</b></div>
-			<div>{i.reason ?? i.why}</div>
+			<!-- the rule behind the row is one hover away, out of its words -->
+			<div title={i.rule && i.area !== 'lab' ? tf('h1_src_rule', { rule: i.rule }) : undefined}>{i.reason ?? i.why}</div>
 			<div class="meta">
 				{#if i.area === 'document'}
 					<!-- a document gap: the letter that asks for the copy, and the gap on the timeline -->
@@ -277,7 +282,6 @@
 				{#if i.cite}<a class="chip" href={i.cite} target="_blank" rel="noopener" title={t('due_cite_t')}>{i.source ?? t('due_pack')}</a>{/if}
 				{#if i.area === 'lab' && i.group}<a href="/biomarkers?code={encodeURIComponent(i.group)}">{t('due_lab_link')}</a>{/if}
 				{#if i.answer && prof}<a href="#due-answers-{prof.slug}">{t('due_ans_link')}</a>{/if}
-				{#if i.area !== 'lab'}<span class="mono dim" style="font-size:10px">{i.rule}</span>{/if}
 			</div>
 			{#if i.decision}
 				<div class="meta dec">
