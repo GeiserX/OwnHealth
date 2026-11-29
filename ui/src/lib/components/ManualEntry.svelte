@@ -14,7 +14,7 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
-	import { FIELDS, fieldText, fieldsOf, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { FIELDS, fieldText, fieldsOf, recordBody, switchKind, type EntryKind, type FieldValue, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -94,6 +94,9 @@
 	// A day that cannot be in the future: a value's day, a visit's day, and the end of a medicine no longer taken.
 	const maxToday = (k: string) =>
 		((kind === 'observation' || kind === 'smoking') && k === 'date') || (kind === 'visit' && k === 'period_start') || (kind === 'medication' && k === 'stopped' && f.no_longer === '1');
+	// A dose number is held to 1 to 99, except a stored dose that a correction leaves as it is (saved before
+	// the bounds, or imported as it came), so a correction of the name or the day still saves.
+	const bounded = (k: string) => !correcting || val(k) !== fieldText(correcting.detail?.[k] as FieldValue);
 	const uid = $props.id();
 	// The value of an observation is a number: say so in the reader's language before anything is sent.
 	const isValue = (k: string) => kind === 'observation' && k === 'value';
@@ -185,7 +188,7 @@
 							bind:value={f[k]}
 							required={req}
 							oninput={checkValue}
-						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} min={type === 'number' ? 1 : undefined} max={type === 'number' ? 99 : maxToday(k) ? today : undefined} aria-describedby={hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxToday(k) ? today : undefined} aria-describedby={hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
 				{#if hint(k)}<div class="dim mehint" id="{uid}-{k}">{hint(k)}</div>{/if}
 			</div>

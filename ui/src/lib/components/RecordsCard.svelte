@@ -83,6 +83,7 @@
 		if (d.stopped) parts.push({ w: t('me_f_stop'), d: d.stopped });
 		else if (r.kind === 'medication' && d.med_status === 'stopped') parts.push({ w: `${t('med_st_stopped')}, ${t('med_end_unknown')}` });
 		if (d.onset) parts.push({ d: d.onset });
+		if (d.dose_number != null && Number(d.dose_number) > 0) parts.push({ w: `${t('me_f_dosen')} ${d.dose_number}` });
 		if (d.occurred) parts.push({ d: d.occurred });
 		if (d.performed) parts.push({ d: d.performed });
 		if (d.reaction_text) parts.push({ w: d.reaction_text });
