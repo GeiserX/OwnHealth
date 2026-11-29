@@ -1,7 +1,7 @@
 // Unit tests for the pure UI helpers: `pnpm test` (node --test, no extra dependencies).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { axisTicks, buildBars, eventLabelSide } from '../src/lib/logic/axis.ts';
+import { axisTicks, buildBars, eventLabelSide, layoutEventLabels } from '../src/lib/logic/axis.ts';
 import { searchTarget } from '../src/lib/logic/search.ts';
 import { filenameFromDisposition } from '../src/lib/logic/download.ts';
 import { roleCell } from '../src/lib/logic/grants.ts';
@@ -69,6 +69,16 @@ test('an event name that fits on neither side of its dot goes under the chart, n
 	assert.equal(eventLabelSide(170, 'Omeprazole 20 mg · end date unknown', 60, 280), null);
 	assert.equal(eventLabelSide(170, 'Flu shot', 60, 280), 'left');
 	assert.equal(eventLabelSide(80, 'Omeprazole 20 mg', 60, 280), 'right');
+});
+
+test('colliding event names go under the chart and a separate name stays next to its dot', () => {
+	const events = [
+		{ x: 440, label: 'Synthetic A · end date unknown' },
+		{ x: 430, label: 'Synthetic B · end date unknown' },
+		{ x: 430, label: 'Synthetic C · end date unknown' },
+		{ x: 680, label: 'Flu shot' }
+	];
+	assert.deepEqual(layoutEventLabels(events, 60, 840).map(({ side }) => side), [null, null, null, 'left']);
 });
 
 test('search passes the typed term on', () => {

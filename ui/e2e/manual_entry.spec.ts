@@ -184,6 +184,62 @@ test('a saved value never comes back as a draft: the form stays on the kind stil
 	await expect(kinds.getByRole('button', { name: 'Valor' })).toHaveAttribute('aria-pressed', 'false');
 });
 
+test('saving a custom-dated value first leaves no draft when smoking is saved later', async ({ page }) => {
+	await page.goto('/biomarkers?lang=es');
+	await page.getByRole('button', { name: 'Añadir un valor' }).click();
+	const form = page.getByRole('form', { name: 'Añadir a mano' });
+	const kinds = form.getByRole('group', { name: 'Qué añadir' });
+	const value = kinds.getByRole('button', { name: 'Valor' });
+	const smoking = kinds.getByRole('button', { name: 'Tabaquismo' });
+	const save = form.getByRole('button', { name: 'Guardar', exact: true });
+	const post = (r: import('@playwright/test').Response) => r.url().includes('/manual-observations') && r.request().method() === 'POST';
+
+	await form.getByLabel('Nombre tal como aparece').fill('Lactato sintético');
+	await form.getByLabel('Valor', { exact: true }).fill('2');
+	await form.getByLabel('Fecha').fill('2025-02-03');
+	let done = page.waitForResponse(post);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+	await expect(form.getByLabel('Nombre tal como aparece')).toHaveValue('');
+	await expect(form.getByLabel('Fecha')).toHaveValue('2025-02-03');
+
+	await smoking.click();
+	await form.getByRole('button', { name: 'Nunca ha fumado' }).click();
+	done = page.waitForResponse(post);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+	await expect(save).toBeEnabled();
+	await expect(smoking).toHaveAttribute('aria-pressed', 'true');
+	await expect(value).toHaveAttribute('aria-pressed', 'false');
+});
+
+test('two same-day courses with unknown ends have separate readable names below the chart', async ({ page }) => {
+	await page.setViewportSize({ width: 1920, height: 1080 });
+	const observation = await page.request.post('/api/profiles/lucia/manual-observations', {
+		data: { name: 'LDL cholesterol', loinc: '13457-7', unit: 'mg/dL', value: '100', effective_at: '2024-01-04T12:00:00Z' }
+	});
+	expect(observation.ok()).toBe(true);
+	const names = ['Synthetic course A', 'Synthetic course B'];
+	for (const name of names) {
+		const med = await page.request.post('/api/profiles/lucia/records/medication', {
+			data: { name, started: '2025-12-01', med_status: 'stopped' }
+		});
+		expect(med.ok()).toBe(true);
+	}
+
+	await page.goto('/biomarkers?code=ldl_c&lang=en');
+	const labels = names.map((name) => `${name} · end date unknown`);
+	const fallback = page.getByText(/^Events: /);
+	for (const label of labels) {
+		await expect(page.locator('svg circle title').filter({ hasText: label })).toHaveCount(1);
+	}
+	await expect(fallback).toBeVisible();
+	for (const label of labels) {
+		await expect(fallback).toContainText(label);
+		await expect(page.locator('svg text').filter({ hasText: label })).toHaveCount(0);
+	}
+});
+
 test('on a phone the record dialog fits the screen', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await page.goto('/timeline?lang=es');
