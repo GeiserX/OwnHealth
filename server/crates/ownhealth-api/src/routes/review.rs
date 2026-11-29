@@ -27,7 +27,8 @@ use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
-    SOURCE_GAP, Scan, gap_review_profiles, imaging_review_profiles, opens_document, shows_household_items, visible,
+    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document, shows_household_items,
+    visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -316,7 +317,9 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         }
     }
     let household = principal.household_id.unwrap_or_default();
-    let open = count_shown(&mut tx, household, &counted).await?;
+    // per kind for the Import & review cards, which would otherwise count only this page
+    let open_by_kind = count_shown_by_kind(&mut tx, household, &counted).await?;
+    let open: i64 = open_by_kind.values().sum();
     let mut audit = review_audit(principal, "read");
     if let [profile_id] = pids.as_slice() {
         audit.profile_id = Some(*profile_id);
@@ -337,6 +340,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     Ok(Json(json!({
         "items": out,
         "open": open,
+        "open_by_kind": open_by_kind,
     })))
 }
 

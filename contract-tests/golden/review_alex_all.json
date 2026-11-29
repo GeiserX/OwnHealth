@@ -301,5 +301,10 @@
       "status": "=open"
     }
   },
-  "open": "int"
+  "open": "int",
+  "open_by_kind": {
+    "agent_proposal": "int",
+    "candidate_row": "int",
+    "rederive_diff": "int"
+  }
 }
