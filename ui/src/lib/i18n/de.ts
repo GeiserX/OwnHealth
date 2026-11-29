@@ -369,7 +369,7 @@ export const de: Table = {
 	i2_in_fhir_none: "Noch kein eigenständiger FHIR-Import",
 	i2_tile_review: "zu prüfen",
 	i2_count_unavailable: "Anzahl zu prüfender Einträge nicht verfügbar",
-	i2_count_unavailable_note: "Anzahlen nicht verfügbar: der Server hat sie nicht gemeldet",
+	i2_count_unavailable_note: "Anzahlen nicht verfügbar: Der Server hat sie nicht gemeldet",
 	i2_cv_failing: "ClinVar-Prüfung schlägt fehl",
 	i2_in_held: "in Quarantäne",
 	i2_queue_empty: "Für dieses Profil wartet nichts auf Prüfung.",
