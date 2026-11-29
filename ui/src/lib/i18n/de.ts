@@ -882,6 +882,7 @@ export const de: Table = {
 	me_l_inactive: "inaktiv",
 	me_l_remission: "in Remission",
 	me_l_suspected: "vermutet, nicht bestätigt",
+	me_l_allergy_confirmed: "bestätigt",
 	me_l_refuted: "ausgeschlossen",
 	me_l_error: "irrtümlich erfasst",
 	me_l_crit_low: "geringer Schweregrad",

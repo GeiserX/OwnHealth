@@ -63,7 +63,7 @@ struct Section {
     no_info: Option<(&'static str, &'static str)>,
 }
 
-const SECTIONS: [Section; 6] = [
+const SECTIONS: [Section; 7] = [
     Section {
         key: "problems",
         list: "conditions",
@@ -71,6 +71,14 @@ const SECTIONS: [Section; 6] = [
         title: "sec.conditions",
         domain: "records",
         no_info: Some(("no-problem-info", "No information about problems")),
+    },
+    Section {
+        key: "past_problems",
+        list: "past_conditions",
+        table: "condition",
+        title: "sec.past_conditions",
+        domain: "records",
+        no_info: None,
     },
     Section {
         key: "allergies",
@@ -182,10 +190,10 @@ fn uuid_of(bytes: &[u8]) -> Uuid {
 fn columns(list: &str, row: &Value) -> Vec<(&'static str, String)> {
     let src = || ("col.src", st(row, "src").to_string());
     match list {
-        "conditions" => vec![
+        "conditions" | "past_conditions" => vec![
             (
                 "col.condition",
-                join(&[st(row, "name"), st(row, "verification")], " · "),
+                join(&[st(row, "name"), st(row, "status"), st(row, "verification")], " · "),
             ),
             ("col.since", st(row, "since").into()),
             src(),
@@ -511,7 +519,10 @@ fn patient(id: Uuid, name: &str, birth: Option<NaiveDate>, sex: Option<&str>) ->
 
 /// (table, domain) of each section: what a link would carry under that domain's scope.
 pub fn section_tables() -> impl Iterator<Item = (&'static str, &'static str)> {
-    SECTIONS.iter().map(|s| (s.table, s.domain))
+    SECTIONS
+        .iter()
+        .filter(|s| s.list != "past_conditions") // the active and past sections share one table
+        .map(|s| (s.table, s.domain))
 }
 
 /// The IPS Bundle of one profile as the caller may read it, on `as_of`, in `lang` (es or en).
