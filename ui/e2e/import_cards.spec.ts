@@ -45,8 +45,8 @@ async function openAs(page: Page, path: string, lang: string) {
 }
 
 const WORDS = {
-	en: { counted: ['Lab reports', 'FHIR / IPS', 'OwnGenome', 'Agent proposals'], apple: 'Apple Health', genome: 'OwnGenome', agent: 'Agent proposals', agentSub: 'sent by agents over MCP', review: 'to review', held: 'in quarantine', cvFailing: 'ClinVar check failing' },
-	es: { counted: ['Informes de laboratorio', 'FHIR / IPS', 'OwnGenome', 'Propuestas de agentes'], apple: 'Apple Health', genome: 'OwnGenome', agent: 'Propuestas de agentes', agentSub: 'enviadas por agentes vía MCP', review: 'por revisar', held: 'en cuarentena', cvFailing: 'la revisión de ClinVar falla' }
+	en: { counted: ['Lab reports', 'FHIR / IPS', 'OwnGenome', 'Agent proposals'], apple: 'Apple Health', genome: 'OwnGenome', agent: 'Agent proposals', agentSub: 'sent by agents over MCP', review: 'to review', held: 'in quarantine', cvFailing: 'ClinVar check failing', unavailable: 'Counts unavailable: the server did not report them', fhirNone: 'No standalone FHIR import yet' },
+	es: { counted: ['Informes de laboratorio', 'FHIR / IPS', 'OwnGenome', 'Propuestas de agentes'], apple: 'Apple Health', genome: 'OwnGenome', agent: 'Propuestas de agentes', agentSub: 'enviadas por agentes vía MCP', review: 'por revisar', held: 'en cuarentena', cvFailing: 'la revisión de ClinVar falla', unavailable: 'Recuentos no disponibles: el servidor no los proporcionó', fhirNone: 'Aún no hay ninguna importación FHIR independiente' }
 } as const;
 
 const card = (page: Page, title: string) => page.locator('.inbox .ib').filter({ has: page.getByText(title, { exact: true }) });
@@ -135,22 +135,53 @@ test('with only the ClinVar check, Import & review and the Inbox screen both ask
 	expect(errors).toEqual([]);
 });
 
-test('review counts are unavailable when the server omits the breakdown', async ({ page }) => {
+for (const lang of ['en', 'es'] as const) {
+	test(`a phone explains unavailable review counts without hover (${lang})`, async ({ page }) => {
+		const errors = collectPageErrors(page);
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.route((u) => u.pathname === '/api/review', async (route) => {
+			const res = await route.fetch();
+			const { items, open } = await res.json();
+			expect(open).toBeGreaterThan(0);
+			await route.fulfill({ response: res, json: { items, open } });
+		});
+		await openAs(page, '/import-review', lang);
+		await expect(page.locator('.inbox a.ib[href="/inbox"] .c')).toHaveText(/^\d+$/);
+		const status = page.getByRole('status').filter({ hasText: WORDS[lang].unavailable });
+		await expect(status).toHaveText(WORDS[lang].unavailable);
+		await expect(status).toBeVisible();
+		for (const title of WORDS[lang].counted) {
+			const count = card(page, title).locator('.c');
+			await expect(count).toHaveText(/—/);
+			await expect(count).toHaveAttribute('title', lang === 'en' ? 'Review count unavailable' : 'Recuento de revisión no disponible');
+			await expect(count.locator('.sr-only')).toHaveText(lang === 'en' ? 'Review count unavailable' : 'Recuento de revisión no disponible');
+		}
+		await expect(card(page, WORDS[lang].apple).locator('.c')).toHaveCount(0);
+		expect(errors).toEqual([]);
+	});
+}
+
+// Apple Health clinical records wait as fhir_unmapped, but latest=fhir excludes the export that made
+// them. With no standalone FHIR job or document, the card must not call that state "nothing imported".
+test('the FHIR card distinguishes Apple Health review items from a standalone FHIR import', async ({ page }) => {
 	const errors = collectPageErrors(page);
 	await page.route((u) => u.pathname === '/api/review', async (route) => {
 		const res = await route.fetch();
-		const { items, open } = await res.json();
-		expect(open).toBeGreaterThan(0);
-		await route.fulfill({ response: res, json: { items, open } });
+		const body = await res.json();
+		await route.fulfill({ response: res, json: { ...body, open_by_kind: { ...body.open_by_kind, fhir_unmapped: 1, fhir_unmapped_summary: 0 } } });
 	});
-	await openAs(page, '/import-review', 'en');
-	await expect(page.locator('.inbox a.ib[href="/inbox"] .c')).toHaveText(/^\d+$/);
-	for (const title of WORDS.en.counted) {
-		const count = card(page, title).locator('.c');
-		await expect(count).toHaveText(/—/);
-		await expect(count).toHaveAttribute('title', 'Review count unavailable');
+	await page.route((u) => u.pathname === '/api/profiles/alex/documents' && u.searchParams.get('latest') === 'fhir', (route) => route.fulfill({ json: { items: [] } }));
+	await page.route((u) => u.pathname === '/api/jobs', async (route) => {
+		const res = await route.fetch();
+		const body = await res.json();
+		await route.fulfill({ response: res, json: { ...body, jobs: body.jobs.filter((j: { kind: string }) => j.kind !== 'import.fhir_bundle') } });
+	});
+	for (const lang of ['en', 'es'] as const) {
+		await openAs(page, '/import-review', lang);
+		const tile = card(page, 'FHIR / IPS');
+		await expect(tile.locator('.c')).toHaveText('1');
+		await expect(tile.locator('.ibs')).toHaveText(WORDS[lang].fhirNone);
 	}
-	await expect(card(page, WORDS.en.apple).locator('.c')).toHaveCount(0);
 	expect(errors).toEqual([]);
 });
 
