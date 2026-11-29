@@ -14,7 +14,7 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
-	import { FIELDS, fieldText, fieldsOf, recordBody, switchKind, type EntryKind, type FieldValue, type Fields } from '#lib/logic/manual_entry';
+	import { FIELDS, fieldText, fieldsOf, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -96,7 +96,7 @@
 		((kind === 'observation' || kind === 'smoking') && k === 'date') || (kind === 'visit' && k === 'period_start') || (kind === 'medication' && k === 'stopped' && f.no_longer === '1');
 	// A dose number is held to 1 to 99, except a stored dose that a correction leaves as it is (saved before
 	// the bounds, or imported as it came), so a correction of the name or the day still saves.
-	const bounded = (k: string) => !correcting || val(k) !== fieldText(correcting.detail?.[k] as FieldValue);
+	const bounded = (k: string) => !correcting || val(k) !== fieldText(correcting.detail?.[k] as string | number | null);
 	const uid = $props.id();
 	// The value of an observation is a number: say so in the reader's language before anything is sent.
 	const isValue = (k: string) => kind === 'observation' && k === 'value';
