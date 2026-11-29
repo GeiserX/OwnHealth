@@ -1171,27 +1171,21 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             .filter(|e| e.get("url").and_then(Value::as_str) == Some(family::CONDITION_KIND_EXTENSION))
             .filter_map(|e| e.get("valueString").and_then(Value::as_str))
             .find_map(|kind| cat.condition(kind));
-        let known = declared_kind
-            .or_else(|| match (code_system.as_deref(), code.as_deref()) {
-                (Some("snomed"), Some(code)) => cat.kind_for_code(code),
-                _ => None,
-            })
-            .or_else(|| {
-                // Older OwnHealth exports used the catalog name for non-SNOMED codings.
-                code.as_ref()?;
-                cat.conditions
-                    .iter()
-                    .find(|k| k.kind != "other" && text.as_deref() == Some(k.fhir_text()))
-            });
+        let known = declared_kind.or_else(|| match (code_system.as_deref(), code.as_deref()) {
+            (Some("snomed"), Some(code)) => cat.kind_for_code(code),
+            _ => None,
+        });
         if known.is_some_and(|k| k.kind != "other" && text.as_deref() == Some(k.fhir_text())) {
-            // The condition's label already comes from the catalog. Oversized notes stay in the
-            // received FHIR and the relative can still be recorded.
-            text = list(Some(c), "note")
-                .iter()
-                .filter_map(|n| n.get("text").and_then(Value::as_str))
-                .map(str::trim)
-                .find(|t| !t.is_empty() && t.chars().count() <= family::MAX_CONDITION_DETAIL_CHARS)
-                .map(String::from);
+            // Only marked exports encode local detail in a note. Earlier archives and external
+            // resources use the original code and concept text mapping and keep notes in raw FHIR.
+            text = declared_kind.and_then(|_| {
+                list(Some(c), "note")
+                    .iter()
+                    .filter_map(|n| n.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .find(|t| !t.is_empty() && t.chars().count() <= family::MAX_CONDITION_DETAIL_CHARS)
+                    .map(String::from)
+            });
         }
         let kind = known.map_or("other", |k| k.kind.as_str());
         if kind == "other" && text.is_none() {
@@ -1413,7 +1407,9 @@ mod tests {
             (c.kind.clone(), c.text.clone())
         };
         let coding = json!([{"system": SNOMED, "code": "363346000"}]);
-        let ours = json!({"code": {"coding": coding, "text": "cancer (other site)"}, "note": [{"text": "lung"}]});
+        let marker = json!([{"url": family::CONDITION_KIND_EXTENSION, "valueString": "cancer_other"}]);
+        let ours = json!({"code": {"coding": coding, "text": "cancer (other site)"},
+                          "extension": marker, "note": [{"text": "lung"}]});
         assert_eq!(cond(ours), ("cancer_other".into(), Some("lung".into())));
         let older = json!({"code": {"coding": coding, "text": "lung"}});
         assert_eq!(cond(older), ("cancer_other".into(), Some("lung".into())));
@@ -1421,12 +1417,23 @@ mod tests {
         assert_eq!(cond(plain), ("cancer_other".into(), None));
         // a blank note is skipped, not taken as the detail
         let blank = json!({"code": {"coding": coding, "text": "cancer (other site)"},
-                           "note": [{"text": "   "}, {"text": "lung"}]});
+                           "extension": marker, "note": [{"text": "   "}, {"text": "lung"}]});
         assert_eq!(cond(blank), ("cancer_other".into(), Some("lung".into())));
-        // a coded kind we exported with another code system is still found by its name
-        let icd = json!({"code": {"coding": [{"system": "http://hl7.org/fhir/sid/icd-10", "code": "C34.9"}],
-                                  "text": "cancer (other site)"}, "note": [{"text": "lung"}]});
-        assert_eq!(cond(icd), ("cancer_other".into(), Some("lung".into())));
+        // A marked export keeps its kind even when the clinical code is from another system.
+        let mut relative = MemberIn::new(Uuid::nil(), "MTH");
+        relative.conditions.push(FamilyCondition {
+            kind: "cancer_other".into(),
+            text: Some("lung".into()),
+            code_system: Some("icd10".into()),
+            code: Some("C34.9".into()),
+            onset_age: None,
+            onset_approx: false,
+        });
+        let exported = family::fhir(&relative).expect("exported");
+        assert_eq!(
+            cond(exported["condition"][0].clone()),
+            ("cancer_other".into(), Some("lung".into()))
+        );
         // an exported other carries no code, so a text that is a catalog name stays other with that text
         let other = json!({"code": {"text": "asthma"}});
         assert_eq!(cond(other), ("other".into(), Some("asthma".into())));
@@ -1471,6 +1478,54 @@ mod tests {
         assert_eq!(condition.code.as_deref(), Some("195967001"));
         assert_eq!(condition.text, None);
         assert_eq!(member.fhir, Some(r));
+    }
+
+    #[test]
+    fn an_external_bundle_keeps_its_clinical_codings_and_annotations() {
+        let relative = json!({
+            "resourceType": "FamilyMemberHistory",
+            "status": "completed",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "MTH"}]},
+            "condition": [
+                {
+                    "code": {"coding": [{"system": "http://hl7.org/fhir/sid/icd-10", "code": "J45.9"}],
+                             "text": "asthma"},
+                    "note": [{"text": "Diagnosed in childhood"}]
+                },
+                {
+                    "code": {"coding": [{"system": SNOMED, "code": "195967001"}], "text": "asthma"},
+                    "note": [{"text": "é".repeat(221)}]
+                }
+            ]
+        });
+        let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [{"resource": relative}]});
+        let bytes = serde_json::to_vec(&bundle).expect("serialize the external bundle");
+        let (_, entries) = super::super::read_entries(&bytes, false).expect("read the external bundle");
+        let Mapped::Family { member, .. } = family_member_history(&entries[0].resource, Uuid::nil()) else {
+            panic!("not mapped");
+        };
+        let [icd, snomed] = member.conditions.as_slice() else {
+            panic!("expected both conditions");
+        };
+        assert_eq!(
+            (
+                icd.kind.as_str(),
+                icd.text.as_deref(),
+                icd.code_system.as_deref(),
+                icd.code.as_deref()
+            ),
+            ("other", Some("asthma"), Some("icd10"), Some("J45.9"))
+        );
+        assert_eq!(
+            (
+                snomed.kind.as_str(),
+                snomed.text.as_deref(),
+                snomed.code_system.as_deref(),
+                snomed.code.as_deref()
+            ),
+            ("asthma", None, Some("snomed"), Some("195967001"))
+        );
+        assert_eq!(member.fhir, Some(relative));
     }
 
     #[test]
