@@ -455,6 +455,20 @@ fn required_elements(rtype: &str, res: &mut Map<String, Value>, row: &Map<String
         {
             res.insert("status".into(), json!("final"));
         }
+        "AllergyIntolerance" => {
+            // Earlier manual entries stored the symptom as a description-only reaction.
+            if let Some(symptom) = row
+                .get("reaction_text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                && let Some(reactions) = res.get_mut("reaction").and_then(Value::as_array_mut)
+                && let [Value::Object(reaction)] = reactions.as_mut_slice()
+                && reaction.len() == 1
+                && reaction.get("description").and_then(Value::as_str) == Some(symptom)
+            {
+                reaction.insert("manifestation".into(), json!([{"text": symptom}]));
+            }
+        }
         "Condition" if !res.contains_key("clinicalStatus") => {
             let status = row.get("clinical_status").and_then(Value::as_str).unwrap_or("active");
             if ["active", "recurrence", "relapse", "inactive", "remission", "resolved"].contains(&status) {
