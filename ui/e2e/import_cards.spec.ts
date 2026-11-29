@@ -24,11 +24,11 @@ function collectPageErrors(page: Page): string[] {
 
 /**
  * Runs `fn` with a ClinVar check on the demo household: switched on, its last two runs failed. Its last
- * run is now and it reads a local file that is not there, so the scheduler never downloads ClinVar.
+ * run is now, with a successful run the day before. The source points at a missing local file.
  */
 async function withFailingClinvar(fn: () => Promise<void>) {
 	const id = sql(
-		`insert into source (household_id, kind, label, config, poll_seconds, enabled, consecutive_failures, last_run_at) select household_id, 'clinvar', 'ClinVar', '{"path": "/nonexistent/clinvar.vcf.gz"}', 604800, true, 2, now() from profile where slug = 'alex' returning id`
+		`insert into source (household_id, kind, label, config, poll_seconds, enabled, consecutive_failures, last_run_at, last_success_at) select household_id, 'clinvar', 'ClinVar', '{"path": "/nonexistent/clinvar.vcf.gz"}', 604800, true, 2, now(), now() - interval '1 day' from profile where slug = 'alex' returning id`
 	);
 	expect(id).toMatch(/^[0-9a-f-]{36}$/);
 	try {
@@ -82,6 +82,20 @@ for (const lang of ['en', 'es'] as const) {
 			await expect(inbox.locator('.cw')).toHaveText(w.held);
 			// the check's failure shows with what it finds
 			await expect(card(page, w.genome).locator('.ibw')).toHaveText(w.cvFailing);
+			for (const width of [1280, 1440]) {
+				await page.setViewportSize({ width, height: 900 });
+				const { genomeBottom, neighborBottoms } = await page.locator('.inbox .ib').evaluateAll((cards) => {
+					const genome = cards.find((c) => c.querySelector('.ibw'))!;
+					const top = genome.getBoundingClientRect().top;
+					const subtitleBottom = (c: Element) => c.querySelector('.ibs')!.getBoundingClientRect().bottom;
+					const neighbors = cards.filter((c) => c !== genome && Math.abs(c.getBoundingClientRect().top - top) < 1);
+					return { genomeBottom: subtitleBottom(genome), neighborBottoms: neighbors.map(subtitleBottom) };
+				});
+				expect(neighborBottoms.length, `cards share a row at ${width}px`).toBeGreaterThan(0);
+				for (const bottom of neighborBottoms) {
+					expect(Math.abs(bottom - genomeBottom), `subtitles line up at ${width}px`).toBeLessThan(1);
+				}
+			}
 			await expect(page.locator('body')).not.toContainText(/i2_\w+|fu_\w+/);
 		});
 		expect(errors).toEqual([]);
@@ -118,6 +132,25 @@ test('with only the ClinVar check, Import & review and the Inbox screen both ask
 		await expect(card(page, 'OwnGenome').locator('.ibw')).toHaveText('ClinVar check failing');
 	});
 	await page.unroute(inboxList);
+	expect(errors).toEqual([]);
+});
+
+test('review counts are unavailable when the server omits the breakdown', async ({ page }) => {
+	const errors = collectPageErrors(page);
+	await page.route((u) => u.pathname === '/api/review', async (route) => {
+		const res = await route.fetch();
+		const { items, open } = await res.json();
+		expect(open).toBeGreaterThan(0);
+		await route.fulfill({ response: res, json: { items, open } });
+	});
+	await openAs(page, '/import-review', 'en');
+	await expect(page.locator('.inbox a.ib[href="/inbox"] .c')).toHaveText(/^\d+$/);
+	for (const title of WORDS.en.counted) {
+		const count = card(page, title).locator('.c');
+		await expect(count).toHaveText(/—/);
+		await expect(count).toHaveAttribute('title', 'Review count unavailable');
+	}
+	await expect(card(page, WORDS.en.apple).locator('.c')).toHaveCount(0);
 	expect(errors).toEqual([]);
 });
 
@@ -162,18 +195,20 @@ test('the newest-import line keeps its day when the file name is long, on a phon
 		const job = { id: 999999, kind: 'import.genome_facts', state: 'done', attempts: 1, max_attempts: 3, last_error: null, result: {}, created_at: '2026-11-20T10:00:00Z', finished_at: '2026-11-20T10:00:05Z', profile_id: alex, filename: name, document_id: null };
 		await route.fulfill({ response: res, json: { ...body, jobs: [job, ...body.jobs] } });
 	});
-	await openAs(page, '/import-review', 'en');
-	const line = card(page, 'OwnGenome').locator('.ibs');
-	await expect(line.locator('.nm')).toHaveText(name);
-	const box = await card(page, 'OwnGenome').boundingBox();
-	const day = line.locator('.dt').last();
-	await expect(day).toHaveText(/2026/);
-	const d = await day.boundingBox();
-	expect(box && d && d.x + d.width <= box.x + box.width, 'the day is inside the card').toBe(true);
-	const cut = await line.locator('.nm').evaluate((e) => e.scrollWidth > e.clientWidth);
-	expect(cut, 'the long name is the part cut').toBe(true);
-	const agent = card(page, 'Agent proposals').locator('.ibs');
-	expect(await agent.evaluate((e) => e.scrollWidth <= e.clientWidth), 'the agent sentence is not cut').toBe(true);
+	for (const lang of ['en', 'es'] as const) {
+		await openAs(page, '/import-review', lang);
+		const line = card(page, 'OwnGenome').locator('.ibs');
+		await expect(line.locator('.nm')).toHaveText(name);
+		const box = await card(page, 'OwnGenome').boundingBox();
+		const day = line.locator('.dt').last();
+		await expect(day).toHaveText(/2026/);
+		const d = await day.boundingBox();
+		expect(box && d && d.x + d.width <= box.x + box.width, 'the day is inside the card').toBe(true);
+		const cut = await line.locator('.nm').evaluate((e) => e.scrollWidth > e.clientWidth);
+		expect(cut, 'the long name is the part cut').toBe(true);
+		const agent = card(page, WORDS[lang].agent).locator('.ibs');
+		expect(await agent.evaluate((e) => e.scrollWidth <= e.clientWidth), 'the agent sentence is not cut').toBe(true);
+	}
 	await page.unroute(jobs);
 	expect(errors).toEqual([]);
 });
