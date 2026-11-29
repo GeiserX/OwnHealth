@@ -830,7 +830,7 @@ export const it: Table = {
 	pid_not_rechecked: "I documenti già importati non vengono controllati di nuovo. Un referto trattenuto perché il nome o la data di nascita non corrispondevano resta in Importa e rivedi.",
 	pid_saved: "Salvato.",
 	pid_slug: "Il nome breve {slug} non cambia.",
-	pid_minor: "Quando un profilo ha dati genomici, la data di nascita di un minorenne non si può cambiare, e quella di un maggiorenne non si può togliere né impostare a un'età da minorenne: i risultati genomici dipendono da essa.",
+	pid_minor: "Quando un profilo ha dati genomici o una condivisione familiare, la data di nascita di un minorenne non si può cambiare, e quella di un maggiorenne non si può togliere né impostare a un'età da minorenne: i risultati genomici e gli avvisi familiari dipendono da essa.",
 	pid_of_age: "Questa persona è maggiorenne, quindi l'accesso dei tutori termina quando prende in carico questo profilo: la data di nascita non si può togliere né spostare a un'età da minorenne.",
 	pid_name_needed: "Serve un nome.",
 	pid_same_name: "Un altro profilo ha questo nome. Se coincide anche la data di nascita, un referto di laboratorio non si può associare a nessuno dei due e resta in Importa e rivedi.",

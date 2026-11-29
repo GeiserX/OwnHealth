@@ -876,3 +876,94 @@ async fn a_claim_that_lands_while_a_guardian_waits_ends_the_correction() -> R {
     assert_eq!(changes(&env, lucia).await?, vec![]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_cascade_share_waits_for_a_birth_date_change_on_the_target() -> R {
+    let env = Env::new(true).await?;
+    let alex_id = env.profile("alex");
+    let sam_id = env.profile("sam");
+    // Sam has no genome data and no protected shares; Alex already shares `labs` with Sam
+    // (the ON CONFLICT DO UPDATE path does not take an FK lock on `target_profile_id`).
+    sqlx::query("delete from genome_dataset where profile_id = $1")
+        .bind(sam_id)
+        .execute(env.pool())
+        .await?;
+    sqlx::query("delete from family_share where source_profile_id = $1 or target_profile_id = $1")
+        .bind(sam_id)
+        .execute(env.pool())
+        .await?;
+    sqlx::query("insert into family_share (source_profile_id, target_profile_id, categories) values ($1, $2, $3)")
+        .bind(alex_id)
+        .bind(sam_id)
+        .bind(&["labs"][..])
+        .execute(env.pool())
+        .await?;
+
+    // 1. put_identity holds FOR UPDATE on Sam while moving Sam to a minor's birth date.
+    //    A concurrent PUT /api/profiles/alex/family-shares adding `cascade` for Sam must wait
+    //    on Sam's row lock, re-read Sam after commit, and refuse with 409 minor_target.
+    let mut id_tx = env.pool().begin().await?;
+    sqlx::query("select birth_date from profile where id = $1 for update")
+        .bind(sam_id)
+        .execute(&mut *id_tx)
+        .await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let share_body = json!({"target": "sam", "categories": ["labs", "cascade"]});
+    let put_share = tokio::spawn(async move { alex.put("/api/profiles/alex/family-shares", &share_body).await });
+    assert!(
+        lock_wait(&env).await?,
+        "put_share with cascade never waited on the target profile row lock"
+    );
+    sqlx::query("update profile set birth_date = '2017-06-21' where id = $1")
+        .bind(sam_id)
+        .execute(&mut *id_tx)
+        .await?;
+    id_tx.commit().await?;
+    let r = put_share.await??;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::CONFLICT, "minor_target"),
+        "{}",
+        r.json
+    );
+    let cats: Vec<String> = sqlx::query_scalar(
+        "select categories from family_share where source_profile_id = $1 and target_profile_id = $2",
+    )
+    .bind(alex_id)
+    .bind(sam_id)
+    .fetch_one(env.pool())
+    .await?;
+    assert_eq!(cats, vec!["labs"]);
+
+    // 2. Reverse order: restore Sam to an adult, hold FOR SHARE on Sam while adding `cascade`,
+    //    and verify a concurrent PUT /api/profiles/sam/identity moving Sam to a minor waits and
+    //    then refuses with 409 minor once the cascade share commits.
+    sqlx::query("update profile set birth_date = '1981-04-12' where id = $1")
+        .bind(sam_id)
+        .execute(env.pool())
+        .await?;
+    let mut share_tx = env.pool().begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for share")
+        .bind(sam_id)
+        .execute(&mut *share_tx)
+        .await?;
+    sqlx::query("update family_share set categories = $3 where source_profile_id = $1 and target_profile_id = $2")
+        .bind(alex_id)
+        .bind(sam_id)
+        .bind(&["labs", "cascade"][..])
+        .execute(&mut *share_tx)
+        .await?;
+    let mut sam = env.as_user(env.user("sam")).await?;
+    let id_body =
+        json!({"display_name": "Sam Rivera", "birth_date": "2017-06-21", "sex_at_birth": "female", "country": "ES"});
+    let put_id = tokio::spawn(async move { sam.put("/api/profiles/sam/identity", &id_body).await });
+    assert!(
+        lock_wait(&env).await?,
+        "put_identity never waited on the target profile row lock"
+    );
+    share_tx.commit().await?;
+    let r = put_id.await??;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "minor"), "{}", r.json);
+    assert_eq!(person(&env, sam_id).await?.birth_date, date("1981-04-12"));
+    Ok(())
+}

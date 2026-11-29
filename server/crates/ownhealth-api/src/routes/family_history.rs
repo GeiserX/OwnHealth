@@ -723,6 +723,43 @@ async fn share_writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Resu
     share_manager(conn, caller, p).await
 }
 
+/// Like [`share_writer`], and also locks the target profile row `FOR SHARE` in ascending id order
+/// so a `cascade` share and `put_identity` (`FOR UPDATE`) serialize around the target's minor gate,
+/// and two opposite `cascade` shares (`A -> B`, `B -> A`) never deadlock.
+async fn share_writer_with_target(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    p: &str,
+    target_ref: &str,
+) -> Result<(Permission, ownhealth_core::access::Profile), ApiError> {
+    let source = share_manager(&mut *conn, caller, p).await?;
+    let target = share_target(&mut *conn, &source, target_ref).await?;
+    let (src_id, tgt_id) = (source.profile.id, target.id);
+    if src_id < tgt_id {
+        sqlx::query("select 1 from profile where id = $1 for no key update")
+            .bind(src_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("select 1 from profile where id = $1 for share")
+            .bind(tgt_id)
+            .execute(&mut *conn)
+            .await?;
+    } else {
+        sqlx::query("select 1 from profile where id = $1 for share")
+            .bind(tgt_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("select 1 from profile where id = $1 for no key update")
+            .bind(src_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    // Re-read both rows after locking so any concurrent claim or birth-date edit is visible.
+    let perm = share_manager(&mut *conn, caller, p).await?;
+    let target = share_target(conn, &perm, target_ref).await?;
+    Ok((perm, target))
+}
+
 async fn is_minor(conn: &mut PgConnection, profile: &ownhealth_core::access::Profile) -> Result<bool, ApiError> {
     let aom = ownhealth_core::access::majority(&mut *conn, profile.household_id).await?;
     Ok(profile.is_minor(ownhealth_core::access::today(), aom))
@@ -915,8 +952,13 @@ async fn put_share(
         .and_then(Value::as_str)
         .ok_or_else(|| bad_input("target: the slug or id of another profile of this household."))?;
     let mut tx = rt.pool.begin().await?;
-    let perm = share_writer(&mut tx, &caller, &p).await?;
-    let target = share_target(&mut tx, &perm, target).await?;
+    let (perm, target) = if categories.iter().any(|c| c == "cascade") {
+        share_writer_with_target(&mut tx, &caller, &p, target).await?
+    } else {
+        let perm = share_writer(&mut tx, &caller, &p).await?;
+        let target = share_target(&mut tx, &perm, target).await?;
+        (perm, target)
+    };
     if !categories.is_empty() && is_minor(&mut tx, &perm.profile).await? {
         return Err(ApiError::new(
             StatusCode::CONFLICT,

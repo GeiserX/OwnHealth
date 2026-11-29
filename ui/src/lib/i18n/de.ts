@@ -830,7 +830,7 @@ export const de: Table = {
 	pid_not_rechecked: "Bereits importierte Dokumente werden nicht erneut geprüft. Ein Befund, der wegen eines abweichenden Namens oder Geburtsdatums zurückgehalten wurde, bleibt unter Import & Prüfung.",
 	pid_saved: "Gespeichert.",
 	pid_slug: "Der Kurzname {slug} bleibt gleich.",
-	pid_minor: "Sobald ein Profil Genomdaten enthält, lässt sich das Geburtsdatum einer minderjährigen Person nicht ändern und das einer volljährigen Person weder entfernen noch auf ein minderjähriges Alter setzen: Die Genombefunde hängen davon ab.",
+	pid_minor: "Sobald ein Profil Genomdaten oder eine Familienfreigabe hat, lässt sich das Geburtsdatum einer minderjährigen Person nicht ändern und das einer volljährigen Person weder entfernen noch auf ein minderjähriges Alter setzen: Genombefunde und Familienhinweise hängen davon ab.",
 	pid_of_age: "Diese Person ist volljährig, daher endet der Zugriff der Vormünder, sobald sie dieses Profil übernimmt: Das Geburtsdatum lässt sich weder entfernen noch auf ein minderjähriges Alter ändern.",
 	pid_name_needed: "Ein Name ist nötig.",
 	pid_same_name: "Ein anderes Profil hat diesen Namen. Stimmt auch das Geburtsdatum überein, lässt sich ein Laborbefund keinem der beiden zuordnen und wartet unter Import & Prüfung.",
