@@ -8,6 +8,8 @@ import { expect, test, type Page } from '@playwright/test';
 /** A fresh set of recovery codes on Settings (the demo user may hold none yet, or a set to replace). */
 async function newCodes(page: Page): Promise<string[]> {
 	await page.goto('/settings?lang=en');
+	// the page loads the account after its first frame and draws the card again: click after that
+	await page.waitForLoadState('networkidle');
 	await page.getByRole('button', { name: /^(Create recovery codes|New recovery codes)$/ }).click();
 	const confirm = page.getByRole('button', { name: 'Make new codes' });
 	const box = page.getByTestId('recovery-codes');
@@ -73,6 +75,24 @@ test('when the browser refuses the clipboard, Copy selects the codes and says ho
 	await page.getByRole('button', { name: 'Make new codes' }).click();
 	await expect(page.getByTestId('recovery-codes').locator('div').first()).not.toHaveText(codes[0]);
 	await expect(status).toHaveText('');
+});
+
+test('a copy that ends after new codes came does not say Copied beside them', async ({ page }) => {
+	// a clipboard that takes 3 s to answer, so new codes arrive while the copy of the old ones runs
+	await page.addInitScript(() => {
+		Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => new Promise<void>((ok) => setTimeout(ok, 3000)) } });
+	});
+	const codes = await newCodes(page);
+	await page.getByRole('button', { name: 'Copy', exact: true }).click();
+	const copied = Date.now();
+	await page.getByRole('button', { name: 'New recovery codes' }).click();
+	await page.getByRole('button', { name: 'Make new codes' }).click();
+	await expect(page.getByTestId('recovery-codes').locator('div').first()).not.toHaveText(codes[0]);
+	expect(Date.now() - copied, 'the new codes came before the copy ended').toBeLessThan(3000);
+	// read once, after the old copy ended and before an old "Copied" would fade (4 s): no retry hides it
+	await page.waitForTimeout(3500 - (Date.now() - copied));
+	const status = page.getByTestId('recovery-codes').locator('xpath=following-sibling::div[1]').getByRole('status');
+	expect(await status.textContent()).toBe('');
 });
 
 const INTERNAL = [/\bv\d+\.\d+\b/, /\.yaml\b/, /\b(?:rule|regla) [a-z]+\.[a-z_.]+/];
