@@ -186,6 +186,15 @@ function hasEdits(fields: Fields, baseline: Fields): boolean {
 	return Object.keys({ ...baseline, ...fields }).some((key) => val(fields, key) !== val(baseline, key));
 }
 
+/** Keep fields edited during the request on top of the baseline for the next entry. */
+export function draftAfterSave(submitted: Fields, typed: Fields, baseline: Fields): Fields | undefined {
+	const draft = { ...baseline };
+	for (const key of Object.keys({ ...submitted, ...typed })) {
+		if (val(typed, key) !== val(submitted, key)) draft[key] = typed[key];
+	}
+	return hasEdits(draft, baseline) ? draft : undefined;
+}
+
 /** The first kind with edits relative to its initial or post-save fields, if any. */
 export function pendingKind(drafts: Partial<Record<EntryKind, Fields>>, kinds: EntryKind[], baseline: (k: EntryKind) => Fields): EntryKind | undefined {
 	return kinds.find((k) => {

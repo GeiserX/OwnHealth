@@ -2,7 +2,7 @@
 // end date, a procedure has its own form, and a half-typed form survives a switch of kind.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, fieldText, fieldsOf, medStatus, pendingKind, recordBody, statusParts, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, draftAfterSave, fieldText, fieldsOf, medStatus, pendingKind, recordBody, statusParts, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 const today = '2026-11-10';
@@ -131,6 +131,17 @@ test('switching a freshly reset observation does not cache its saved date as a d
 
 	switchKind(drafts, 'observation', { date: '2025-02-04' }, 'smoking', baseline);
 	assert.equal(pendingKind(drafts, kinds, baseline), 'observation', 'a new date alone is an unsaved edit');
+});
+
+test('a save keeps only edits made after submission as a new draft', () => {
+	const baseline = { date: '2025-02-03', note: 'From document' };
+	const submitted = { ...baseline, name: 'Synthetic value', value: '2' };
+	assert.equal(draftAfterSave(submitted, submitted, baseline), undefined);
+	assert.deepEqual(
+		draftAfterSave(submitted, { ...submitted, date: '2025-02-04', note: '' }, baseline),
+		{ date: '2025-02-04', note: '' }
+	);
+	assert.equal(draftAfterSave({ ...submitted, note: 'Fasting' }, submitted, baseline), undefined);
 });
 
 test('a vaccine dose typed in a number field is sent as a number', () => {

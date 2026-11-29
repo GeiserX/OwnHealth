@@ -181,14 +181,29 @@
 			: []
 	);
 	// A course with an unknown end says so next to its dot or in the list below the chart.
-	const events = $derived.by(() => {
+	const eventDots = $derived.by(() => {
 		const dots = geo?.bars.filter((b) => !b.span) ?? [];
-		const labels = dots.map(({ x, label, endUnknown }) => ({
+		return dots.map(({ x, label, endUnknown }) => ({
 			x,
 			label: endUnknown ? `${label} · ${t('med_end_unknown')}` : label
 		}));
-		return layoutEventLabels(labels, pl, W - pr);
 	});
+	let eventRow: SVGGElement | undefined = $state();
+	let eventWidths = $state(new Map<string, number>());
+	$effect(() => {
+		const row = eventRow;
+		if (!row || !eventDots.length) return;
+		// Measure the SVG text itself, including hidden labels and any browser font fallback.
+		const measure = () => {
+			eventWidths = new Map(Array.from(row.querySelectorAll('text'), (node) => [node.textContent ?? '', node.getComputedTextLength()]));
+		};
+		measure();
+		document.fonts.addEventListener('loadingdone', measure);
+		return () => document.fonts.removeEventListener('loadingdone', measure);
+	});
+	const events = $derived(layoutEventLabels(eventDots.map((event) => ({
+		...event, width: eventWidths.get(event.label) || Infinity
+	})), pl, W - pr));
 	const unlabelledEvents = $derived([...new Set(events.filter((event) => !event.side).map((event) => event.label))]);
 	// Extra Meds rows when courses overlap: each adds 14 px below the chart.
 	const extra = $derived(geo ? Math.max(0, ...geo.bars.filter((b) => b.span).map((b) => b.row)) * 14 : 0);
@@ -387,10 +402,12 @@
 								{:else if after}<text x={b.x2 + (b.ongoing ? 9 : 4)} y={my + b.row * 14 + 9.5} fill="#8a93a5" font-size="10">{b.label}</text>{/if}
 							{/each}
 							{#if events.length}<text x={pl - 7} y={my + 37 + extra} fill={C.axis} font-size="10.5" text-anchor="end">{t('h1_ev_row')}</text>{/if}
-							{#each events as { x, label, side, tx }, i (i)}
-								<circle cx={x} cy={my + 33 + extra} r="4" fill="#c39bd3"><title>{label}</title></circle>
-								{#if side}<text x={tx} y={my + 37 + extra} fill="#8a93a5" font-size="10" text-anchor={side === 'left' ? 'end' : 'start'}>{label}</text>{/if}
-							{/each}
+							<g bind:this={eventRow}>
+								{#each events as { x, label, side, tx }, i (i)}
+									<circle cx={x} cy={my + 33 + extra} r="4" fill="#c39bd3"><title>{label}</title></circle>
+									<text x={tx} y={my + 37 + extra} fill="#8a93a5" font-size="10" text-anchor={side === 'left' ? 'end' : 'start'} visibility={side ? 'visible' : 'hidden'} aria-hidden={!side}>{label}</text>
+								{/each}
+							</g>
 						{/if}
 					</svg>
 					</div>
@@ -517,9 +534,12 @@
 								<div class="dim" style="font-size:11px;overflow-wrap:anywhere">{it.version} · <a href={it.cite} target="_blank" rel="noopener noreferrer">{it.cite}</a></div>
 							</div>
 						{/each}
-						{#if profile && profile.role !== 'viewer' && calcShown.some((c) => c.latest.reason?.groups?.includes('smoking_status') || c.latest.reason_code === 'smoking_status_not_coded')}
+						{#if profile && profile.role !== 'viewer' && (smoking || calcShown.some((c) => c.latest.reason?.groups?.includes('smoking_status') || c.latest.reason_code === 'smoking_status_not_coded'))}
 							{#if smoking}
-								{#key profile.slug}<ManualEntry profile={profile.slug} kinds={['smoking']} onsaved={() => ((smoking = false), load())} oncancel={() => (smoking = false)} />{/key}
+								{#key profile.slug}<ManualEntry profile={profile.slug} kinds={['smoking']} onsaved={(_kind, _id, more) => {
+									if (!more) smoking = false;
+									load();
+								}} oncancel={() => (smoking = false)} />{/key}
 							{:else}
 								<button class="btn sm" style="margin-top:6px" onclick={() => (smoking = true)}>{t('calc_smk_add')}</button>
 							{/if}
