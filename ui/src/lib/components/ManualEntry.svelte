@@ -59,8 +59,13 @@
 	}
 	const kindName = (k: EntryKind) => (k === 'visit' ? t('h1_ty_visit') : k === 'smoking' ? t('calc_smoking') : k === 'procedure' ? t('tl_ty_procedure') : t('me_k_' + k));
 	const today = todayIso();
-	const fresh = (k: EntryKind): Fields =>
-		k === 'observation' ? { date: date ?? today, note } : k === 'medication' ? { kind: 'medication' } : k === 'smoking' ? { date: today, code: '' } : {};
+	// A saved date stays available for the next entry of that kind and is part of its baseline.
+	const savedDates: Partial<Record<'observation' | 'smoking', string>> = {};
+	const baseline = (k: EntryKind): Fields => {
+		if (k === 'observation') return { date: savedDates[k] ?? date ?? today, note };
+		if (k === 'smoking') return { date: savedDates[k] ?? today, code: '' };
+		return k === 'medication' ? { kind: 'medication' } : {};
+	};
 
 	// The form starts from the props once; a parent that needs a fresh form remounts it ({#key}).
 	const first = untrack(() => {
@@ -69,7 +74,7 @@
 			return { kind: k, f: { ...fieldsOf(k, correcting.detail), ...(stopping ? { no_longer: '1' } : {}) } };
 		}
 		const k = startKind && kinds.includes(startKind) ? startKind : kinds[0];
-		return { kind: k, f: fresh(k) };
+		return { kind: k, f: baseline(k) };
 	});
 	let kind = $state<EntryKind>(first.kind);
 	let f = $state<Fields>(first.f);
@@ -83,7 +88,7 @@
 
 	function pick(k: EntryKind) {
 		if (k === kind) return;
-		f = switchKind(drafts, kind, f, k, fresh);
+		f = switchKind(drafts, kind, f, k, baseline);
 		kind = k;
 		error = null;
 	}
@@ -122,6 +127,7 @@
 		busy = true;
 		// the kind being saved: the answer may come back after the person has switched to another one
 		const k = kind;
+		const submittedDate = val('date') ?? today;
 		let id: string | undefined;
 		try {
 			if (correcting) {
@@ -135,14 +141,14 @@
 					loinc: '72166-2',
 					value_code: answer[0],
 					category: 'survey',
-					effective_at: `${val('date') ?? today}T12:00:00Z`
+					effective_at: `${submittedDate}T12:00:00Z`
 				})).id;
 			} else if (kind === 'observation') {
 				id = (await addManualObservation(profile, {
 					name: val('name')!,
 					value: decimalText(fieldText(f.value) ?? '')!,
 					unit: val('unit'),
-					effective_at: `${val('date') ?? today}T12:00:00Z`,
+					effective_at: `${submittedDate}T12:00:00Z`,
 					note: val('note')
 				})).id;
 			} else {
@@ -150,13 +156,12 @@
 			}
 			saved++;
 			delete drafts[k];
-			if (!correcting && kind === k) f = { ...fresh(k), ...(k === 'observation' || k === 'smoking' ? { date: f.date } : {}) };
-			const next = correcting ? undefined : pendingKind(drafts, kinds, fresh);
-			if (next && kind === k) {
-				pick(next);
-				// the kind just saved holds nothing to keep: it opens fresh, and never counts as a draft
-				delete drafts[k];
+			if (!correcting) {
+				if (k === 'observation' || k === 'smoking') savedDates[k] = submittedDate;
+				if (kind === k) f = baseline(k);
 			}
+			const next = correcting ? undefined : pendingKind(drafts, kinds, baseline);
+			if (next && kind === k) pick(next);
 			onsaved(k, id, !!next);
 		} catch (err) {
 			error = errText(err);

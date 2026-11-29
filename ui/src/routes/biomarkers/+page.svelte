@@ -17,7 +17,7 @@
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
-	import { buildBars, eventLabelSide, labsOf, layoutMarks, measKey, niceStep, type Bar } from '#lib/logic/axis';
+	import { buildBars, labsOf, layoutEventLabels, layoutMarks, measKey, niceStep } from '#lib/logic/axis';
 	import { calcUnit, forGroup, rowsForCard } from '#lib/logic/calc';
 	import { refRange, sourceLabel } from '#lib/logic/format';
 	import { currentProfile } from '#lib/state/app.svelte';
@@ -180,12 +180,16 @@
 			? [...new Set(geo.bars.filter((b) => b.span && !(b.x2 - b.x > b.label.length * 5.6 + 12) && !(b.x2 + 6 + b.label.length * 5.6 < W - pr)).map((b) => b.label))]
 			: []
 	);
-	// An event dot's name; a course that ended on a day nobody knows says so, so it never reads as one day's event.
-	const eventName = (b: Bar) => (b.endUnknown ? `${b.label} · ${t('med_end_unknown')}` : b.label);
-	// Event names that fit on neither side of their dot: they go under the chart, never clipped at its edge.
-	const unlabelledEvents = $derived(
-		geo ? [...new Set(geo.bars.filter((b) => !b.span && !eventLabelSide(b.x, eventName(b), pl, W - pr)).map(eventName))] : []
-	);
+	// A course with an unknown end says so next to its dot or in the list below the chart.
+	const events = $derived.by(() => {
+		const dots = geo?.bars.filter((b) => !b.span) ?? [];
+		const labels = dots.map(({ x, label, endUnknown }) => ({
+			x,
+			label: endUnknown ? `${label} · ${t('med_end_unknown')}` : label
+		}));
+		return layoutEventLabels(labels, pl, W - pr);
+	});
+	const unlabelledEvents = $derived([...new Set(events.filter((event) => !event.side).map((event) => event.label))]);
 	// Extra Meds rows when courses overlap: each adds 14 px below the chart.
 	const extra = $derived(geo ? Math.max(0, ...geo.bars.filter((b) => b.span).map((b) => b.row)) * 14 : 0);
 	// Hover: the printed string and its provenance.
@@ -382,13 +386,10 @@
 								{#if wide}<text x={b.x + 6} y={my + b.row * 14 + 9.5} fill="#0f1e2e" font-size="10" font-weight="600">{b.label}</text>
 								{:else if after}<text x={b.x2 + (b.ongoing ? 9 : 4)} y={my + b.row * 14 + 9.5} fill="#8a93a5" font-size="10">{b.label}</text>{/if}
 							{/each}
-							{#if geo.bars.some((b) => !b.span)}<text x={pl - 7} y={my + 37 + extra} fill={C.axis} font-size="10.5" text-anchor="end">{t('h1_ev_row')}</text>{/if}
-							{#each geo.bars.filter((b) => !b.span) as b, i (i)}
-								{@const name = eventName(b)}
-								<circle cx={b.x} cy={my + 33 + extra} r="4" fill="#c39bd3"><title>{name}</title></circle>
-								<!-- left of the dot unless that would print over the row's own label, else right, else under the chart -->
-								{@const side = eventLabelSide(b.x, name, pl, W - pr)}
-								{#if side}<text x={side === 'left' ? b.x - 7 : b.x + 7} y={my + 37 + extra} fill="#8a93a5" font-size="10" text-anchor={side === 'left' ? 'end' : 'start'}>{name}</text>{/if}
+							{#if events.length}<text x={pl - 7} y={my + 37 + extra} fill={C.axis} font-size="10.5" text-anchor="end">{t('h1_ev_row')}</text>{/if}
+							{#each events as { x, label, side, tx }, i (i)}
+								<circle cx={x} cy={my + 33 + extra} r="4" fill="#c39bd3"><title>{label}</title></circle>
+								{#if side}<text x={tx} y={my + 37 + extra} fill="#8a93a5" font-size="10" text-anchor={side === 'left' ? 'end' : 'start'}>{label}</text>{/if}
 							{/each}
 						{/if}
 					</svg>

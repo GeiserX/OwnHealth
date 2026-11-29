@@ -40,13 +40,19 @@ export const fieldText = (v: FieldValue) => String(v ?? '').trim() || null;
 const val = (f: Fields, k: string) => fieldText(f[k]);
 
 /**
- * A medicine is stopped when the person says it is no longer taken (`no_longer`, with or without an end
- * date) or when its end date has passed. A stored course on hold (`held`) stays on hold; otherwise it is
- * active.
+ * A correction keeps the stored status if the checkbox and end date are unchanged. Otherwise, a
+ * checked box or a past end date means stopped. A remaining hold stays on hold.
  */
-export function medStatus(f: Fields, today: string): 'active' | 'stopped' | 'on_hold' {
+export function medStatus(f: Fields, today: string, stored?: Record<string, unknown>): 'active' | 'stopped' | 'on_hold' {
 	const stopped = val(f, 'stopped');
-	if (f.no_longer === '1' || (stopped != null && stopped <= today)) return 'stopped';
+	const noLonger = f.no_longer === '1';
+	const status = stored?.med_status;
+	if (
+		(status === 'active' || status === 'stopped' || status === 'on_hold') &&
+		noLonger === (status === 'stopped') &&
+		stopped === (stored?.stopped ?? null)
+	) return status;
+	if (noLonger || (stopped != null && stopped <= today)) return 'stopped';
 	return f.held === '1' ? 'on_hold' : 'active';
 }
 
@@ -59,7 +65,7 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 	const out: Record<string, unknown> = {};
 	for (const [k, , type] of FIELDS[kind]) out[k] = type === 'number' ? (val(f, k) ? Number(val(f, k)) : null) : val(f, k);
 	if (kind === 'medication') {
-		out.med_status = medStatus(f, today);
+		out.med_status = medStatus(f, today, stored);
 		out.kind = f.kind === 'supplement' ? 'supplement' : 'medication';
 	}
 	if (kind === 'condition') out.clinical_status = val(f, 'abatement') ? 'resolved' : 'active';
@@ -81,24 +87,21 @@ export function fieldsOf(kind: EntryKind, detail: Record<string, unknown>): Fiel
 	return out;
 }
 
-/**
- * The first kind of `kinds` whose kept draft differs from a fresh form in anything the person set (a
- * field, a note, the smoking answer, the medicine type or the "no longer taken" box), so a save does not
- * drop it; undefined when none does.
- */
-export function pendingKind(drafts: Partial<Record<EntryKind, Fields>>, kinds: EntryKind[], fresh: (k: EntryKind) => Fields): EntryKind | undefined {
+function hasEdits(fields: Fields, baseline: Fields): boolean {
+	return Object.keys({ ...baseline, ...fields }).some((key) => val(fields, key) !== val(baseline, key));
+}
+
+/** The first kind with edits relative to its initial or post-save fields, if any. */
+export function pendingKind(drafts: Partial<Record<EntryKind, Fields>>, kinds: EntryKind[], baseline: (k: EntryKind) => Fields): EntryKind | undefined {
 	return kinds.find((k) => {
-		const d = drafts[k];
-		const blank = fresh(k);
-		return !!d && Object.keys({ ...blank, ...d }).some((key) => val(d, key) !== val(blank, key));
+		const draft = drafts[k];
+		return draft && hasEdits(draft, baseline(k));
 	});
 }
 
-/**
- * Switch a form from one kind to another: what was typed in `from` is kept in `drafts`, and `to` comes back
- * as it was left, or fresh when it was never opened. Returns the fields to show.
- */
-export function switchKind(drafts: Partial<Record<EntryKind, Fields>>, from: EntryKind, typed: Fields, to: EntryKind, fresh: (k: EntryKind) => Fields): Fields {
-	drafts[from] = typed;
-	return drafts[to] ?? fresh(to);
+/** Keep unsaved edits for the kind being left, then restore the next kind's draft or baseline fields. */
+export function switchKind(drafts: Partial<Record<EntryKind, Fields>>, from: EntryKind, typed: Fields, to: EntryKind, baseline: (k: EntryKind) => Fields): Fields {
+	if (hasEdits(typed, baseline(from))) drafts[from] = typed;
+	else delete drafts[from];
+	return drafts[to] ?? baseline(to);
 }
