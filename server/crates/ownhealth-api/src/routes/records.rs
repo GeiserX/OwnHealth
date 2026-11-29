@@ -485,7 +485,7 @@ async fn manual_src(
     } else if let Some(id) = previous.and_then(|r| r.get("src_id")).and_then(Value::as_str) {
         sqlx::query_scalar("select doctor_confirmed from src where id = $1")
             .bind(id)
-            .fetch_one(conn)
+            .fetch_one(&mut *conn)
             .await?
     } else {
         false
