@@ -208,6 +208,38 @@ for (const c of CASES) {
 		expect(errors).toEqual([]);
 	});
 
+	test(`Edit opens again only once the corrected values are back, in ${c.lang}`, async ({ page, baseURL }) => {
+		const stamp = Date.now().toString(36);
+		const who = `Iker${stamp} Rivera`;
+		const r = await page.request.post('/api/household/profiles', {
+			headers: { Origin: baseURL! },
+			data: { display_name: who, role: 'guardian', relationship: 'sibling', birth_date: '1990-01-05', sex_at_birth: 'male', country: 'ES' }
+		});
+		expect(r.status(), await r.text()).toBe(201);
+		// the household reload after the save is held until the test lets it go
+		let release = () => {};
+		const held = new Promise<void>((done) => (release = done));
+		let hold = false;
+		await page.route('**/api/household', async (route) => {
+			if (hold && route.request().method() === 'GET') await held;
+			await route.continue();
+		});
+		await page.goto(`/settings?lang=${c.lang}`);
+		const card = page.locator('section.card').filter({ has: page.getByRole('heading', { name: who }) });
+		const edit = card.getByRole('button', { name: `${c.edit} · ${who}` });
+		await edit.click();
+		const form = card.getByRole('form');
+		await form.getByLabel(c.birth).fill('1990-05-01');
+		hold = true;
+		await form.getByRole('button', { name: c.saveId, exact: true }).click();
+		await expect(card.getByRole('status')).toContainText(c.saved);
+		// the card still shows the old birth date: Edit would open the form with it
+		await expect(edit).toBeDisabled();
+		release();
+		await expect(card).toContainText('1990-05-01');
+		await expect(edit).toBeEnabled();
+	});
+
 	test(`the name hint on Add relative stays under the name on a narrow screen, in ${c.lang}`, async ({ page }) => {
 		await page.setViewportSize({ width: 390, height: 844 });
 		await page.goto(`/family?lang=${c.lang}`);
