@@ -1171,7 +1171,13 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
         };
         let mut text = concept_text(c.get("code")).filter(|t| !t.is_empty());
         if known.is_some_and(|k| text.as_deref() == Some(k.fhir_text())) {
-            text = None; // the name we write ourselves, not a received one
+            // the name we write ourselves, not a received one: our export sends the detail as a note
+            text = list(Some(c), "note")
+                .iter()
+                .find_map(|n| n.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(String::from);
         }
         let kind = known.map_or("other", |k| k.kind.as_str());
         if kind == "other" && text.is_none() {
@@ -1372,6 +1378,33 @@ mod tests {
             panic!("not mapped");
         };
         assert_eq!((member.deceased, member.death_age), (true, None));
+    }
+
+    /// A coded condition's detail comes from its note when the text is the kind's own name (our
+    /// export), and from the text when that says more (an older export, another system).
+    #[test]
+    fn a_coded_condition_keeps_its_detail_from_the_note_or_the_text() {
+        let cond = |code: Value| {
+            let mut r = json!({
+                "resourceType": "FamilyMemberHistory",
+                "status": "completed",
+                "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "MTH"}]},
+                "condition": [{"code": {"coding": [{"system": SNOMED, "code": "363346000"}]}}]
+            });
+            r["condition"][0] = code;
+            let Mapped::Family { member, .. } = family_member_history(&r, Uuid::nil()) else {
+                panic!("not mapped");
+            };
+            let c = &member.conditions[0];
+            (c.kind.clone(), c.text.clone())
+        };
+        let coding = json!([{"system": SNOMED, "code": "363346000"}]);
+        let ours = json!({"code": {"coding": coding, "text": "cancer (other site)"}, "note": [{"text": "lung"}]});
+        assert_eq!(cond(ours), ("cancer_other".into(), Some("lung".into())));
+        let older = json!({"code": {"coding": coding, "text": "lung"}});
+        assert_eq!(cond(older), ("cancer_other".into(), Some("lung".into())));
+        let plain = json!({"code": {"coding": coding, "text": "cancer (other site)"}});
+        assert_eq!(cond(plain), ("cancer_other".into(), None));
     }
 
     #[test]

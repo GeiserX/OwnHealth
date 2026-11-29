@@ -609,15 +609,19 @@ fn due_rows(doc: &Value, areas: &[String], l: &Map<String, Value>, pack: &str) -
 }
 
 /// Whether `text` is only one of the kind's catalog names, short names included, in any language:
-/// trimmed, compared without case.
+/// trimmed, compared without case or accents ("cancer de mama" repeats "cáncer de mama").
 fn repeats_name(kind: Option<&ownhealth_core::family::ConditionKind>, text: &str) -> bool {
-    let text = text.trim().to_lowercase();
-    kind.is_some_and(|k| {
-        k.names()
-            .into_iter()
-            .chain(k.shorts())
-            .any(|(_, n)| n.trim().to_lowercase() == text)
-    })
+    fn fold(s: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        use unicode_normalization::char::is_combining_mark;
+        s.trim()
+            .nfd()
+            .filter(|c| !is_combining_mark(*c))
+            .collect::<String>()
+            .to_lowercase()
+    }
+    let text = fold(text);
+    kind.is_some_and(|k| k.names().into_iter().chain(k.shorts()).any(|(_, n)| fold(n) == text))
 }
 
 /// The family slot from a rendered ownhealth.family/v1 document built from the person's own family
@@ -959,6 +963,15 @@ mod tests {
             genome_rows(&findings, &l, "en")[0]["title"],
             "CYP2C19 *1/*17 Rapid Metabolizer"
         );
+    }
+
+    #[test]
+    fn a_detail_that_repeats_the_name_without_its_accents_is_no_detail() {
+        let cat = ownhealth_core::family::catalog().expect("catalog");
+        let breast = cat.condition("cancer_breast");
+        assert!(repeats_name(breast, "cancer de mama"));
+        assert!(repeats_name(breast, " CÁNCER DE MAMA "));
+        assert!(!repeats_name(breast, "triple negative"));
     }
 
     #[test]

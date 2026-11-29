@@ -11,6 +11,7 @@
 
 - A vaccine dose number typed by hand takes 1 to 99. Before, 0 and negative doses saved, and a very large one came back as an untranslated error. Fields that hold a number are typed as such, so the form cannot call text methods on them again.
 - **Due screens speak to people too.** The Due list, its Next draw tab and the drug check's phenoconversion card no longer print rule ids, and the Due footers fold their hash and rule files under Technical details. The rule stays one hover away. An invited member's recovery-code file and its header now name that member, not the household's owner. After new codes in Settings, the copy note of the old codes goes away. The recovery-code words also fit a password sign-in and a phone.
+- A relative's condition keeps its name in the FHIR export. A cancer at another site with the detail "lung" goes out as "cancer (other site)" with "lung" as a note, and an import reads the note back as the detail. A detail typed without accents, such as "cancer de mama", no longer shows the name twice.
 
 ## 1.0.0 (2026-11-26)
 
