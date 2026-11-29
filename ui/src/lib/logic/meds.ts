@@ -63,8 +63,8 @@ function notTaken(entries: MedRecord[], today: string): MedGroup['state'] {
 	if (str(live.detail.med_status) === 'on_hold') return 'on_hold';
 	const started = str(live.detail.started);
 	if (started && started > today) return 'later';
-	// a stopped row the person decided to keep taking (a seasonal vitamin) has not ended
-	return decisionOf(live.detail) === 'keep' ? 'on_hold' : 'stopped';
+	// a stopped supplement the person decided to keep taking (a seasonal vitamin) has not ended
+	return live.detail.kind === 'supplement' && decisionOf(live.detail) === 'keep' ? 'on_hold' : 'stopped';
 }
 
 /**
