@@ -532,9 +532,19 @@ const ROLES: &str =
 /// Without the colon the words are a surname that starts with `de` (`DEL RÍO ORTEGA`).
 static OF_WHOM: LazyLock<Regex> =
     LazyLock::new(|| rx(&format!(r"^\s*{DE}\s+([a-z0-9/-]+(?: [a-z0-9/-]+){{0,4}})\s*:")));
-/// `del tutor` after a line-start label with no colon names someone else all the same (`Apellidos del tutor
-/// RIVERA ORTEGA`), also with an ordinal (`del 2º tutor`).
-static ROLE: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"^\s*{DE}\s+(?:\d+[a-z]{{0,2}}\s+)?{ROLES}")));
+/// `del tutor`, or `tutor` alone, after a line-start label with no colon names someone else all the same
+/// (`Apellidos del tutor RIVERA ORTEGA`, `Nombre tutor: ...`), also with an ordinal (`del 2º tutor`).
+static ROLE: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"^\s*(?:{DE}\s+)?(?:\d+[a-z]{{0,2}}\s+)?{ROLES}")));
+/// A heading line over someone else's block (`DATOS DEL TUTOR LEGAL`, `Datos de la madre:`), folded.
+static THEIR_HEADING: LazyLock<Regex> =
+    LazyLock::new(|| rx(&format!(r"^datos\s+{DE}\s+(?:\d+[a-z]{{0,2}}\s+)?{ROLES}[^:]*:?$")));
+/// A line that opens the patient's own block: a heading (`Datos del paciente`, `Datos del menor`) or a line
+/// that starts with the patient label (`Paciente: ...`), folded.
+static OUR_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    rx(&format!(
+        r"^(?:datos\s+(?:{DE}\s+)?(?:paciente|usuari[oa]|menor|personales)\b|paciente\b)"
+    ))
+});
 /// A role in a birth label's note: `F. Nac. (tutor)` is someone else's, `(edad)` is a note on the date.
 static ROLE_WORD: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"\b{ROLES}")));
 /// The rest of a line-start label with no colon, read as its value: it opens with `de` or a note and
@@ -870,11 +880,22 @@ pub fn classify(lines: &[String]) -> Classification {
     // one word under a lone name label: the given name only when surnames are on the page too
     let mut given_one_word: Option<String> = None;
     let mut surnames: [Option<String>; 2] = [None, None];
+    // under a heading for someone else (`DATOS DEL TUTOR`) the names and birth date are theirs, up to the
+    // patient's own heading or `Paciente` line
+    let mut theirs = false;
     for (n, line) in lines.iter().enumerate() {
+        let head = folded[n].trim();
+        if OUR_HEADING.is_match(head) {
+            theirs = false;
+        } else if THEIR_HEADING.is_match(head) {
+            theirs = true;
+        }
         let mut found = label_values(line);
+        found.retain(|(k, _)| !(theirs && WHOSE_KINDS.contains(k)));
         // `Nombre:` alone at the end of its line, the value on the next one
         if let Some((kind, v)) = scan(line).last()
             && v.is_empty()
+            && !(theirs && WHOSE_KINDS.contains(kind))
             && !found.iter().any(|(k, _)| k == kind)
             && let Some(v) = lines.get(n + 1).and_then(|next| next_line_value(kind, next))
         {
@@ -1092,6 +1113,17 @@ mod tests {
             c.birth_date,
             "Alex Rivera Ortega",
             Some(d(1979, 5, 14)),
+        )
+    }
+
+    /// The page against the child's profile: Lucía Sanz Rivera, born 2015-02-01.
+    fn against_child(lines: &[&str]) -> &'static str {
+        let c = page(lines);
+        identity_match(
+            c.patient_name.as_deref(),
+            c.birth_date,
+            "Lucía Sanz Rivera",
+            Some(d(2015, 2, 1)),
         )
     }
 
@@ -1467,6 +1499,12 @@ mod tests {
             "del asegurado",
             "del tutor legal",
             "del padre o tutor",
+            // a slash, a dash or an ordinal in the role, or two connectors
+            "del tutor/a",
+            "del padre/madre",
+            "del tutor-a",
+            "del 2º tutor",
+            "del/de la tutor/a",
         ] {
             assert_eq!(p(&[format!("Nombre {who}: INÉS NAVARRO PRIETO")]), None, "{who}");
             assert_eq!(
@@ -1594,15 +1632,6 @@ mod tests {
     /// full-name profile born 1979-05-14; the patient is Lucía Sanz Rivera, born 2015-02-01.
     #[test]
     fn a_guardian_block_before_the_patient_never_matches_the_guardian() {
-        let lucia = |lines: &[&str]| {
-            let c = page(lines);
-            identity_match(
-                c.patient_name.as_deref(),
-                c.birth_date,
-                "Lucía Sanz Rivera",
-                Some(d(2015, 2, 1)),
-            )
-        };
         let patient = ["Paciente: LUCÍA SANZ RIVERA", "Fecha de nacimiento: 01/02/2015"];
         for guardian in [
             // a slash in the role word
@@ -1632,6 +1661,11 @@ mod tests {
                 "Nombre del tutor legal ALEX",
                 "F. Nac. del tutor legal 14/05/1979",
             ],
+            &[
+                "Apellidos del 2º tutor RIVERA ORTEGA",
+                "Nombre del 2º tutor ALEX",
+                "F. Nac. del 2º tutor 14/05/1979",
+            ],
             // the role in parentheses, with no colon
             &[
                 "Apellidos (tutor) RIVERA ORTEGA",
@@ -1643,10 +1677,27 @@ mod tests {
                 "Paciente: LUCÍA SANZ RIVERA Nombre del tutor/a: ALEX RIVERA ORTEGA",
                 "F. Nac. del tutor/a: 14/05/1979",
             ],
+            &[
+                "Paciente: LUCÍA SANZ RIVERA Nombre del padre, madre o tutor: ALEX RIVERA ORTEGA",
+                "F. Nac. del padre, madre o tutor: 14/05/1979",
+            ],
+            // more than five words between the label and its colon
+            &[
+                "Apellidos del tutor o representante legal del menor: RIVERA ORTEGA",
+                "Nombre del tutor o representante legal del menor: ALEX",
+                "F. Nac. del tutor o representante legal del menor: 14/05/1979",
+            ],
+            // the role with no `de` before it
+            &["Nombre tutor: ALEX RIVERA ORTEGA", "F. Nac. tutor: 14/05/1979"],
+            &[
+                "Apellidos tutor RIVERA ORTEGA",
+                "Nombre tutor ALEX",
+                "F. Nac. tutor 14/05/1979",
+            ],
         ] {
             let lines: Vec<&str> = guardian.iter().chain(&patient).copied().collect();
             assert_ne!(against_full_name(&lines), "matched", "{lines:?}");
-            assert_eq!(lucia(&lines), "matched", "{lines:?}");
+            assert_eq!(against_child(&lines), "matched", "{lines:?}");
         }
         // another Alex: the guardian's surnames never complete the patient's given name
         let lines = [
@@ -1657,6 +1708,73 @@ mod tests {
         ];
         assert_eq!(page(&lines).patient_name.as_deref(), Some("SANZ GIL, ALEX"));
         assert_eq!(against_full_name(&lines), "mismatch");
+    }
+
+    /// A heading line over the guardian's block makes the plain labels under it the guardian's.
+    #[test]
+    fn a_block_headed_for_someone_else_is_not_the_patients() {
+        let alex = ["Apellidos: RIVERA ORTEGA", "Nombre: ALEX", "F. Nac: 14/05/1979"];
+        let lucia = ["Apellidos: SANZ RIVERA", "Nombre: LUCÍA", "F. Nac: 01/02/2015"];
+        for (theirs, ours) in [
+            ("DATOS DEL TUTOR", "DATOS DEL PACIENTE"),
+            ("DATOS DEL 2º TUTOR", "DATOS DEL PACIENTE"),
+            ("Datos del padre/madre o tutor legal:", "Datos del menor:"),
+            ("DATOS DE LA MADRE", "Paciente"),
+            ("Datos del representante legal", "Datos del usuario"),
+        ] {
+            let lines: Vec<&str> = [theirs]
+                .iter()
+                .chain(&alex)
+                .chain(&[ours])
+                .chain(&lucia)
+                .copied()
+                .collect();
+            assert_ne!(against_full_name(&lines), "matched", "{lines:?}");
+            assert_eq!(against_child(&lines), "matched", "{lines:?}");
+        }
+        // a `Paciente:` line opens the patient's block too
+        let lines = [
+            "DATOS DEL TUTOR",
+            "Nombre y apellidos: ALEX RIVERA ORTEGA",
+            "F. Nac: 14/05/1979",
+            "Paciente: LUCÍA SANZ RIVERA",
+            "F. Nac: 01/02/2015",
+        ];
+        assert_ne!(against_full_name(&lines), "matched");
+        assert_eq!(against_child(&lines), "matched");
+        // values on the line under their labels follow their heading too
+        let lines = [
+            "DATOS DEL TUTOR",
+            "Nombre:",
+            "ALEX RIVERA ORTEGA",
+            "Apellidos: RIVERA ORTEGA",
+            "Nombre:",
+            "ALEX",
+            "F. Nac:",
+            "14/05/1979",
+            "DATOS DEL PACIENTE",
+            "Nombre:",
+            "LUCÍA SANZ RIVERA",
+            "F. Nac:",
+            "01/02/2015",
+        ];
+        assert_ne!(against_full_name(&lines), "matched");
+        assert_eq!(against_child(&lines), "matched");
+        // with no patient heading after it, nothing under the guardian's heading is read
+        let c = page(&lines[..3]);
+        assert_eq!((c.patient_name, c.birth_date), (None, None));
+        // the patient's block first, then the guardian's: the patient's
+        let lines: Vec<&str> = ["DATOS DEL PACIENTE"]
+            .iter()
+            .chain(&lucia)
+            .chain(&["DATOS DEL TUTOR"])
+            .chain(&alex)
+            .copied()
+            .collect();
+        assert_eq!(against_child(&lines), "matched");
+        // a heading for the patient's own data reads as usual
+        let lines: Vec<&str> = ["Datos del paciente"].iter().chain(&alex).copied().collect();
+        assert_eq!(against_full_name(&lines), "matched");
     }
 
     #[test]
@@ -1670,6 +1788,9 @@ mod tests {
             "Fecha de nacimiento del tutor 14/05/1979",
             "Fecha de nacimiento (tutor): 14/05/1979",
             "F. Nac. (del padre) 14/05/1979",
+            "F. Nac. tutor: 14/05/1979",
+            // a note too long to read as one
+            "F. Nac. (del padre, madre o tutor legal): 14/05/1979",
         ] {
             assert_eq!(page(&[guardian]).birth_date, None, "{guardian}");
             assert_eq!(
@@ -1734,7 +1855,21 @@ mod tests {
             against_full_name(&["Paciente: RIVERA ORTEGA, ALEX Habitación: 204", "F. Nac: 14/05/1979"]),
             "matched"
         );
-        // and so does a surname that starts with `de` after a label with no colon
+        // and so does a surname that starts with `de` before a label the table does not know
+        let c = page(&[
+            "Apellidos: DE LA FUENTE GIL CIP: MURC790514 Nombre: ALEX",
+            "F. Nac: 14/05/1979",
+        ]);
+        assert_eq!(
+            identity_match(
+                c.patient_name.as_deref(),
+                c.birth_date,
+                "Alex de la Fuente Gil",
+                Some(d(1979, 5, 14))
+            ),
+            "matched"
+        );
+        // and a surname that starts with `de` after a label with no colon
         let c = page(&["Paciente DEL RÍO ORTEGA, ALEX Edad: 47", "F. Nac: 14/05/1979"]);
         assert_eq!(c.patient_name.as_deref(), Some("DEL RÍO ORTEGA, ALEX"));
     }
