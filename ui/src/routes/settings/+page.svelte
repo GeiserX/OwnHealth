@@ -205,9 +205,9 @@
 			);
 			editing = null;
 			// the Edit button that takes the focus back is disabled while busy; after a change it stays
-			// disabled until the household reloads, so a second edit never starts from the old values
-			busy = false;
+			// disabled until both the household and /me reload, so a second save cannot overlap
 			if (!r.changed.length) {
+				busy = false;
 				await tick();
 				document.getElementById(`pid-edit-${slug}`)?.focus();
 				return;

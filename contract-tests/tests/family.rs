@@ -509,7 +509,7 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
     let hh = c.get("/api/household").await?.expect(200)?.json;
     let hp = profile(&hh["profiles"], &slug).context("household profile")?;
     assert_eq!(hp["birth_date"], "1984-02-03");
-    // a minor's birth date cannot be cleared or moved earlier: the minor rule would lift, at once or later
+    // a minor without genome data can have her birth date corrected earlier, later, or cleared
     let r = c
         .post(
             "/api/household/profiles",
@@ -519,14 +519,38 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
         .await?
         .expect(201)?;
     let child = r.json["slug"].as_str().context("child slug")?.to_string();
-    for birth in [json!(null), json!("2000-04-09"), json!("2018-04-08")] {
+    for birth in [json!("2018-04-08"), json!("2018-04-12"), json!(null)] {
+        c.put(
+            &format!("/api/profiles/{child}/identity"),
+            &json!({"display_name": format!("Nora{u} Rivera"), "birth_date": birth}),
+        )
+        .await?
+        .expect(200)?;
+    }
+    // once a profile has genome data (demo lucia and alex), a minor's birth date is frozen both ways
+    // and an adult's cannot be cleared or set to a minor's age
+    for birth in [
+        json!(null),
+        json!("2000-04-09"),
+        json!("2017-06-20"),
+        json!("2017-06-30"),
+    ] {
         let r = c
             .put(
-                &format!("/api/profiles/{child}/identity"),
-                &json!({"display_name": format!("Nora{u} Rivera"), "birth_date": birth}),
+                "/api/profiles/lucia/identity",
+                &json!({"display_name": "Lucía Rivera", "birth_date": birth, "sex_at_birth": "female", "country": "ES"}),
             )
             .await?;
-        assert_eq!((r.status, r.code()), (409, Some("minor")), "{birth}");
+        assert_eq!((r.status, r.code()), (409, Some("minor")), "lucia {birth}");
+    }
+    for birth in [json!(null), json!("2015-01-01")] {
+        let r = c
+            .put(
+                "/api/profiles/alex/identity",
+                &json!({"display_name": "Alex Rivera", "birth_date": birth, "sex_at_birth": "male", "country": "ES"}),
+            )
+            .await?;
+        assert_eq!((r.status, r.code()), (409, Some("minor")), "alex {birth}");
     }
     // a child of age who has not claimed her profile keeps an adult's birth date: her claim ends the
     // guardians' access only while she is of age

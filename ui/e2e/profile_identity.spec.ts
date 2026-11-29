@@ -28,7 +28,7 @@ const CASES = [
 		yourName: 'Tu nombre',
 		nameNeeded: 'Hace falta un nombre.',
 		sameName: 'Otro perfil tiene este nombre.',
-		minor: 'Mientras esta persona sea menor, la fecha de nacimiento no se puede quitar ni cambiar a una fecha anterior',
+		minor: 'Cuando un perfil tiene datos genómicos, la fecha de nacimiento de un menor no se puede cambiar',
 		ofAge: 'Esta persona ya es mayor de edad, así que el acceso de los tutores termina cuando se haga cargo de este perfil',
 		link: 'Importar y revisar'
 	},
@@ -51,7 +51,7 @@ const CASES = [
 		yourName: 'Your name',
 		nameNeeded: 'A name is needed.',
 		sameName: 'Another profile has this name.',
-		minor: 'While this person is a minor, the birth date cannot be removed or changed to an earlier date',
+		minor: "Once a profile has genome data, a minor's birth date cannot be changed",
 		ofAge: 'This person is of age, so guardian access ends when they take over this profile',
 		link: 'Import & review'
 	}
@@ -191,27 +191,59 @@ for (const c of CASES) {
 		await expect(form.getByText(c.sameName)).toBeVisible();
 		await expect(name).toHaveAccessibleDescription(new RegExp(c.sameName.replace('.', '\\.')));
 
-		// a minor's birth date cannot be cleared or moved earlier: the refusal is in the reader's language, in the form
-		await name.fill(kid);
-		await form.getByLabel(c.birth).fill('');
-		await save.click();
-		await expect(alert).toContainText(c.minor);
-		expect(sends.length).toBe(1);
-		const me = await (await page.request.get('/api/me')).json();
-		expect(me.profiles.find((x: { slug: string }) => x.slug === slug)?.age).not.toBeNull();
-		await form.getByLabel(c.birth).fill('2018-04-08');
-		await save.click();
-		await expect.poll(() => sends.length).toBe(2);
-		await expect(alert).toContainText(c.minor);
-
 		// the same values again: the form closes with no note and the focus back on Edit
-		await form.getByLabel(c.birth).fill('2018-04-09');
+		await name.fill(kid);
 		await save.click();
 		await expect(form).toBeHidden();
 		await expect(card.getByRole('status')).toHaveCount(0);
 		await expect(edit).toBeFocused();
 		const audit = await (await page.request.get(`/api/audit?profile=${slug}&limit=20`)).json();
 		expect(audit.items.some((e: { action: string }) => e.action === 'profile_change')).toBe(false);
+
+		// without genome data, a minor's birth date can be corrected earlier
+		await edit.click();
+		const noraForm = card.getByRole('form');
+		await noraForm.getByLabel(c.birth).fill('2018-04-08');
+		await noraForm.getByRole('button', { name: c.saveId, exact: true }).click();
+		await expect(card.getByRole('status')).toContainText(c.saved);
+		await expect(card).toContainText('2018-04-08');
+
+		// with genome data (demo Lucía), a minor's birth date is frozen both ways and cannot be cleared
+		const luciaSends: string[] = [];
+		page.on('request', (q) => {
+			if (q.method() === 'PUT' && q.url().endsWith('/profiles/lucia/identity')) luciaSends.push(q.postData() ?? '');
+		});
+		const luciaCard = page.locator('section.card').filter({ has: page.getByRole('heading', { name: 'Lucía Rivera' }) });
+		await luciaCard.getByRole('button', { name: `${c.edit} · Lucía Rivera` }).click();
+		const luciaForm = luciaCard.getByRole('form');
+		const luciaSave = luciaForm.getByRole('button', { name: c.saveId, exact: true });
+		for (const [i, birth] of ['', '2017-06-20', '2017-06-30'].entries()) {
+			await luciaForm.getByLabel(c.birth).fill(birth);
+			await luciaSave.click();
+			await expect.poll(() => luciaSends.length).toBe(i + 1);
+			await expect(luciaForm.getByRole('alert')).toContainText(c.minor);
+		}
+		await luciaForm.getByRole('button', { name: /Cancelar|Cancel/ }).click();
+		const hh = await (await page.request.get('/api/household')).json();
+		expect(hh.profiles.find((x: { slug: string }) => x.slug === 'lucia')?.birth_date).toBe('2017-06-21');
+
+		// with genome data (demo Alex), an adult's birth date cannot be cleared or set to a minor's age
+		const alexSends: string[] = [];
+		page.on('request', (q) => {
+			if (q.method() === 'PUT' && q.url().endsWith('/profiles/alex/identity')) alexSends.push(q.postData() ?? '');
+		});
+		const alexCard = page.locator('section.card').filter({ has: page.getByRole('heading', { name: 'Alex Rivera' }) });
+		await alexCard.getByRole('button', { name: `${c.edit} · Alex Rivera` }).click();
+		const alexForm = alexCard.getByRole('form');
+		const alexSave = alexForm.getByRole('button', { name: c.saveId, exact: true });
+		for (const [i, birth] of ['2019-05-14', ''].entries()) {
+			await alexForm.getByLabel(c.birth).fill(birth);
+			await alexSave.click();
+			await expect.poll(() => alexSends.length).toBe(i + 1);
+			await expect(alexForm.getByRole('alert')).toContainText(c.minor);
+		}
+		const hh2 = await (await page.request.get('/api/household')).json();
+		expect(hh2.profiles.find((x: { slug: string }) => x.slug === 'alex')?.birth_date).toBe('1979-05-14');
 		expect(errors).toEqual([]);
 	});
 
@@ -275,6 +307,43 @@ for (const c of CASES) {
 		await expect(edit).toBeDisabled();
 		release();
 		await expect(card).toContainText('1990-05-01');
+		await expect(edit).toBeEnabled();
+	});
+
+	test(`Edit stays disabled while /api/me is still reloading after a save, in ${c.lang}`, async ({ page, baseURL }) => {
+		const stamp = Date.now().toString(36);
+		const who = `Nerea${stamp} Rivera`;
+		const r = await page.request.post('/api/household/profiles', {
+			headers: { Origin: baseURL! },
+			data: { display_name: who, role: 'guardian', relationship: 'sibling', birth_date: '1991-02-06', sex_at_birth: 'female', country: 'ES' }
+		});
+		expect(r.status(), await r.text()).toBe(201);
+		let releaseMe = () => {};
+		const meHeld = new Promise<void>((done) => (releaseMe = done));
+		let markMeStarted = () => {};
+		const meStarted = new Promise<void>((done) => (markMeStarted = done));
+		let holdMe = false;
+		await page.route('**/api/me', async (route) => {
+			if (holdMe && route.request().method() === 'GET') {
+				markMeStarted();
+				await meHeld;
+			}
+			await route.continue();
+		});
+		await page.goto(`/settings?lang=${c.lang}`);
+		const card = page.locator('section.card').filter({ has: page.getByRole('heading', { name: who }) });
+		const edit = card.getByRole('button', { name: `${c.edit} · ${who}` });
+		await edit.click();
+		const form = card.getByRole('form');
+		await form.getByLabel(c.birth).fill('1991-06-02');
+		holdMe = true;
+		await form.getByRole('button', { name: c.saveId, exact: true }).click();
+		await expect(card.getByRole('status')).toContainText(c.saved);
+		// /api/household finishes first while /api/me is still held: Edit must stay disabled so a second save cannot overlap
+		await expect(card).toContainText('1991-06-02');
+		await meStarted;
+		await expect(edit).toBeDisabled();
+		releaseMe();
 		await expect(edit).toBeEnabled();
 	});
 
