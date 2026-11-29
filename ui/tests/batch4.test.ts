@@ -117,6 +117,13 @@ test('inbox summary tile: counts sources, failing and held mail; nothing while n
 	});
 });
 
+test('inbox summary tile: the weekly ClinVar check the app adds by itself is not an inbox a person set up', () => {
+	const s = (o: object) => ({ kind: 'email', enabled: true, consecutive_failures: 0, quarantined: 0, ...o });
+	// a fresh install after a genome import: only the automatic check, so the tile still says "set up in Inbox"
+	assert.deepEqual(inboxSummary([s({ kind: 'clinvar', consecutive_failures: 2, quarantined: undefined })]), { sources: 0, failing: 0, held: 0 });
+	assert.deepEqual(inboxSummary([s({ kind: 'clinvar', consecutive_failures: 1 }), s({ kind: 'folder', consecutive_failures: 1 })]), { sources: 1, failing: 1, held: 0 });
+});
+
 test('share: only PDFs and images are sent', () => {
 	assert.equal(shareAccepts({ name: 'a.pdf', type: 'application/pdf' }), true);
 	assert.equal(shareAccepts({ name: 'scan.JPG', type: '' }), true);
