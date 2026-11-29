@@ -14,7 +14,7 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
-	import { FIELDS, fieldText, fieldsOf, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { FIELDS, draftAfterSave, fieldText, fieldsOf, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -38,7 +38,7 @@
 		note?: string;
 		/** The day an observation starts on; '' leaves it empty (required), null means today. */
 		date?: string | null;
-		/** `more`: another kind of this form still holds a draft, and the form has turned to it. */
+		/** `more`: the form still holds an unsaved draft. */
 		onsaved: (kind: EntryKind, id?: string, more?: boolean) => void;
 		oncancel?: () => void;
 	} = $props();
@@ -114,6 +114,7 @@
 	}
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		if (busy) return;
 		error = null;
 		// no answer is chosen for the person: the block waits for one
 		if (kind === 'smoking' && !SMOKING.some(([c]) => c === f.code)) {
@@ -125,8 +126,9 @@
 			return;
 		}
 		busy = true;
-		// the kind being saved: the answer may come back after the person has switched to another one
 		const k = kind;
+		const dated = k === 'observation' || k === 'smoking';
+		const submitted = dated ? { ...f } : undefined;
 		const submittedDate = val('date') ?? today;
 		let id: string | undefined;
 		try {
@@ -156,13 +158,16 @@
 			}
 			saved++;
 			delete drafts[k];
+			let lateDraft: Fields | undefined;
 			if (!correcting) {
-				if (k === 'observation' || k === 'smoking') savedDates[k] = submittedDate;
-				if (kind === k) f = baseline(k);
+				if (dated) savedDates[k] = submittedDate;
+				const fresh = baseline(k);
+				if (submitted) lateDraft = draftAfterSave(submitted, f, fresh);
+				f = lateDraft ?? fresh;
 			}
 			const next = correcting ? undefined : pendingKind(drafts, kinds, baseline);
-			if (next && kind === k) pick(next);
-			onsaved(k, id, !!next);
+			if (!lateDraft && next) pick(next);
+			onsaved(k, id, !!(lateDraft || next));
 		} catch (err) {
 			error = errText(err);
 		} finally {

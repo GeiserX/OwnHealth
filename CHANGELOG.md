@@ -8,7 +8,7 @@
 - FHIR exports keep the condition name and detail for relatives saved before or after the upgrade. New OwnHealth exports restore the exact condition kind, including coded "other" conditions. Backups from OwnHealth 1.0.1 keep their original restore behavior. Long notes from other systems stay in the original FHIR while the relative's coded condition is imported. A detail typed without accents, such as "cancer de mama", no longer shows the name twice.
 - **Records typed by hand, follow-up.** A medicine that stopped with no end date reads "end date unknown" on the timeline and the biomarker chart, never as a single day or as a course still running. The doctor summary prints "unknown start" for a medicine with no start date, instead of a blank cell. "I no longer take this" now reads "No longer taken", since the profile may be someone else's. After a save, the timeline's Add dialog stays open on the next kind that still holds a draft. A correction of a medicine on hold keeps it on hold.
 
-- A medicine keeps its recorded status when you correct its name and leave the end date and status control alone. After you save a biomarker value, its date stays ready for another value. Only new edits become drafts. If event labels would overlap on the biomarker chart, their names appear below it.
+- A medicine keeps its recorded status when you correct its name and leave the end date and status control alone. After you save a biomarker value, its date stays ready for another value. Edits made while the value is saving stay in the draft. Event names that would overlap on the chart appear below it.
 
 ## 1.0.1 (2026-11-29)
 
