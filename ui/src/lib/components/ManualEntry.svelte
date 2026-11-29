@@ -14,7 +14,7 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
-	import { FIELDS, fieldText, fieldsOf, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, fieldText, fieldsOf, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -59,7 +59,7 @@
 	const kindName = (k: EntryKind) => (k === 'visit' ? t('h1_ty_visit') : k === 'smoking' ? t('calc_smoking') : k === 'procedure' ? t('tl_ty_procedure') : t('me_k_' + k));
 	const today = todayIso();
 	const fresh = (k: EntryKind): Fields =>
-		k === 'observation' ? { date: date ?? today, note } : k === 'medication' ? { kind: 'medication' } : k === 'smoking' ? { date: today, code: '' } : {};
+		k === 'observation' ? { date: date ?? today, note } : k === 'medication' ? { kind: 'medication' } : k === 'smoking' ? { date: today, code: '' } : { ...FRESH_CHOICES[k] };
 
 	// The form starts from the props once; a parent that needs a fresh form remounts it ({#key}).
 	const first = untrack(() => {
@@ -90,10 +90,22 @@
 	// Marking a medicine as no longer taken asks only for the day it ended, which may stay empty.
 	const shown = $derived(stopping ? FIELDS[kind].filter(([k]) => k === 'stopped') : FIELDS[kind]);
 	// The line under a date that may stay empty when nobody knows it.
-	const hint = (k: string) => (kind === 'medication' && k === 'started' ? t('me_start_why') : kind === 'medication' && k === 'stopped' && f.no_longer === '1' ? t('me_stop_why') : null);
+	const hint = (k: string) =>
+		kind === 'medication' && k === 'started'
+			? t('me_start_why')
+			: (kind === 'medication' && k === 'stopped' && f.no_longer === '1') || (kind === 'condition' && k === 'abatement' && (f.clinical_status === 'resolved' || f.clinical_status === 'inactive'))
+				? t('me_stop_why')
+				: null;
+	// A choice that may stay unsaid (an allergy's severity) is cleared by pressing its button again.
+	function choose(field: string, value: string, optional = false) {
+		f[field] = optional && f[field] === value ? '' : value;
+	}
 	// A day that cannot be in the future: a value's day, a visit's day, and the end of a medicine no longer taken.
 	const maxToday = (k: string) =>
-		((kind === 'observation' || kind === 'smoking') && k === 'date') || (kind === 'visit' && k === 'period_start') || (kind === 'medication' && k === 'stopped' && f.no_longer === '1');
+		((kind === 'observation' || kind === 'smoking') && k === 'date') ||
+		(kind === 'visit' && k === 'period_start') ||
+		(kind === 'medication' && k === 'stopped' && f.no_longer === '1') ||
+		(kind === 'condition' && k === 'abatement');
 	const uid = $props.id();
 	// The value of an observation is a number: say so in the reader's language before anything is sent.
 	const isValue = (k: string) => kind === 'observation' && k === 'value';
@@ -196,6 +208,14 @@
 			><input type="checkbox" checked={f.no_longer === '1'} onchange={(e) => (f.no_longer = e.currentTarget.checked ? '1' : '')} />{t('me_no_longer')}</label
 		>
 	{/if}
+	{#each CHOICES[kind] ?? [] as c (c.field)}
+		<div class="mechoice">
+			<span aria-hidden="true">{t(c.label)}</span>
+			<div class="seg" role="group" aria-label={t(c.label)}>
+				{#each c.options as [v, key] (v)}<button type="button" class:on={f[c.field] === v} aria-pressed={f[c.field] === v} disabled={busy} onclick={() => choose(c.field, v, c.optional)}>{t(key)}</button>{/each}
+			</div>
+		</div>
+	{/each}
 	{#if kind === 'observation' && !correcting}
 		<label>{t('me_f_note')}<input class="p2in" bind:value={f.note} maxlength="4000" /></label>
 	{/if}
@@ -226,6 +246,12 @@
 	.mehint {
 		font-size: 11px;
 		margin-top: 3px;
+	}
+	.mechoice {
+		display: grid;
+		gap: 3px;
+		font-size: 11.5px;
+		color: var(--muted);
 	}
 	.mecheck {
 		display: flex;

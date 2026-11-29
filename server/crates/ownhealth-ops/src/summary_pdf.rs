@@ -306,7 +306,13 @@ impl Sheet<'_> {
             let rows: Vec<Vec<String>> = all
                 .iter()
                 .take(keep.conditions)
-                .map(|c| vec![st(c, "name").into(), st(c, "since").into(), self.cite(&srcs(c))])
+                .map(|c| {
+                    vec![
+                        join(&[st(c, "name"), st(c, "verification")], " · "),
+                        st(c, "since").into(),
+                        self.cite(&srcs(c)),
+                    ]
+                })
                 .collect();
             let n = rows.len();
             if n > 0 {
@@ -322,7 +328,7 @@ impl Sheet<'_> {
                 .take(keep.allergies)
                 .map(|a| {
                     vec![
-                        st(a, "substance").into(),
+                        join(&[st(a, "substance"), st(a, "verification")], " · "),
                         st(a, "criticality").into(),
                         st(a, "reaction").into(),
                         self.cite(&srcs(a)),
