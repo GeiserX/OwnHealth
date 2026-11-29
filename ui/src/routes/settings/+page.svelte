@@ -204,6 +204,8 @@
 				})
 			);
 			editing = null;
+			// the Edit button that takes the focus back is disabled while busy
+			busy = false;
 			if (!r.changed.length) {
 				await tick();
 				document.getElementById(`pid-edit-${slug}`)?.focus();
