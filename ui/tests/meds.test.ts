@@ -123,6 +123,10 @@ test('the supplements card lists every live supplement, taken ones first, and re
 	assert.equal(supplementState(sup({ med_status: 'active', started: '2026-01-01' }), '2026-11-10'), 'active');
 	assert.equal(supplementState(sup({ med_status: 'on_hold' }), '2026-11-10'), 'on_hold');
 	assert.equal(supplementState(sup({ med_status: 'active', started: '2025-11-01', stopped: '2026-03-31' }), '2026-11-10'), 'stopped');
+	// a stopped supplement the person decided to keep taking is paused, never ended
+	assert.equal(supplementState(sup({ med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31', decision: 'keep' }), '2026-11-10'), 'on_hold');
+	assert.equal(supplementState(sup({ med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31', decision: 'stop' }), '2026-11-10'), 'stopped');
+	assert.equal(supplementState(sup({ med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31' }), '2026-11-10'), 'stopped', 'no decision');
 	assert.equal(decisionReasonOf({ decision_reason: { trust: 'untrusted_text', origin: 'person_note', text: ' ' } }), null);
 });
 
