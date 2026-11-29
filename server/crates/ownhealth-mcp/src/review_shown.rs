@@ -1,8 +1,8 @@
 //! Which open review items a reader is shown: the one rule behind REST `GET /api/review`, its `open`
-//! total, `review_open` on `/api/me` and the dashboard, a document's `open_review`, and MCP
+//! total and `open_by_kind`, `review_open` on `/api/me` and the dashboard, a document's `open_review`, and MCP
 //! get_health_status `review_open`, so no count holds an item the list hides.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::Result;
@@ -290,9 +290,20 @@ pub fn shows_household_items<'a>(perms: impl IntoIterator<Item = &'a Permission>
 }
 
 /// How many open items the list shows the caller, ordinary and emergency alike: the list's `open` and
-/// `review_open` on `/api/me`. `perms` are the caller's permissions on the profiles to count. It reads
-/// the queue a [`Scan`] batch at a time, so a large backlog never sits in memory whole.
+/// `review_open` on `/api/me`. `perms` are the caller's permissions on the profiles to count.
 pub async fn count_shown(conn: &mut PgConnection, household: Uuid, perms: &[&Permission]) -> Result<i64> {
+    Ok(count_shown_by_kind(conn, household, perms).await?.values().sum())
+}
+
+/// [`count_shown`] per review kind: the list's `open_by_kind`, so a screen that counts one kind (the
+/// Import & review cards) counts the whole queue, not the first page of it. A kind with no item shown
+/// has no key. It reads the queue a [`Scan`] batch at a time, so a large backlog never sits in memory
+/// whole.
+pub async fn count_shown_by_kind(
+    conn: &mut PgConnection,
+    household: Uuid,
+    perms: &[&Permission],
+) -> Result<BTreeMap<String, i64>> {
     let household_items = shows_household_items(perms.iter().copied());
     let by_profile: HashMap<Uuid, &Permission> = perms.iter().map(|p| (p.profile.id, *p)).collect();
     // the list's own query: a held study or a sync alert counts only where the list shows it
@@ -312,19 +323,21 @@ pub async fn count_shown(conn: &mut PgConnection, household: Uuid, perms: &[&Per
         &kinds,
     );
     let mut decided = Opens::new();
-    let mut shown = 0;
+    let mut shown = BTreeMap::new();
     loop {
         let batch = scan.next(&mut *conn).await?;
         if batch.is_empty() {
             break;
         }
-        for i in &batch {
+        for i in batch {
             let show = match i.profile_id.map(|pid| by_profile.get(&pid)) {
                 None => household_items,
-                Some(Some(p)) => shown_on(&mut *conn, i, p, &mut decided).await?,
+                Some(Some(p)) => shown_on(&mut *conn, &i, p, &mut decided).await?,
                 Some(None) => false,
             };
-            shown += i64::from(show);
+            if show {
+                *shown.entry(i.kind).or_insert(0) += 1;
+            }
         }
     }
     Ok(shown)

@@ -1565,3 +1565,49 @@ async fn test_a_failed_wearables_or_pdf_import_shows_on_the_terms_of_its_job() -
     assert_eq!(dashboard().await?, with, "the dashboard and the list agree");
     Ok(())
 }
+
+/// The Import & review cards count each kind from `open_by_kind`, not from the list's page. With 120
+/// older lab rows, more than the default page of 100, and one newer genome item, the first page holds
+/// no genome item, and `open_by_kind` still counts it and every lab row.
+#[tokio::test]
+async fn test_open_by_kind_counts_the_whole_queue_past_the_first_page() -> R {
+    let a = app().await?;
+    let row = item(&a, "alex", "candidate_row", None, json!({})).await?;
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, payload, reasons, created_at) \
+         select household_id, profile_id, kind, payload, reasons, created_at - make_interval(secs => g) \
+         from review_item, generate_series(1, 119) g where id = $1",
+    )
+    .bind(row)
+    .execute(&a.rt.pool)
+    .await?;
+    let genome = item(
+        &a,
+        "alex",
+        "genome_reinterpretation",
+        Some(json!({"gene": "TEST1"})),
+        json!({}),
+    )
+    .await?;
+    let (s, v) = a.get("alex", "/review?profile=alex").await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let page = v["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(page.len(), 100);
+    assert!(
+        page.iter().all(|i| i["id"] != json!(genome)),
+        "the genome item is past the page"
+    );
+    assert_eq!(
+        v["open_by_kind"],
+        json!({"candidate_row": 120, "genome_reinterpretation": 1})
+    );
+    assert_eq!(v["open"], json!(121));
+    // a kind filter narrows the page, never the counts the cards read
+    let (s, v) = a
+        .get("alex", "/review?profile=alex&kind=genome_reinterpretation")
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(v["open_by_kind"]["candidate_row"], json!(120));
+    Ok(())
+}
