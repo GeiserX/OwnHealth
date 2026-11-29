@@ -3,7 +3,9 @@
 import { visitPeriod } from './visit.ts';
 
 export type EntryKind = 'observation' | 'medication' | 'condition' | 'allergy' | 'immunization' | 'visit' | 'procedure' | 'smoking';
-export type Fields = Record<string, string>;
+// a number input binds a number, or null when it is empty, so a field is not always text
+export type FieldValue = string | number | null | undefined;
+export type Fields = Record<string, FieldValue>;
 /** One field of a form: [field, dict key, input type, required]. */
 export type Field = [string, string, string, boolean];
 
@@ -33,8 +35,9 @@ export const FIELDS: Record<EntryKind, Field[]> = {
 	smoking: [['date', 'me_f_date', 'date', true]]
 };
 
-// a number input binds a number, not text, so every value is read as text first
-const val = (f: Fields, k: string) => String(f[k] ?? '').trim() || null;
+/** A field as trimmed text, or null when it is empty. A number is read as text first, so 0 is "0". */
+export const fieldText = (v: FieldValue) => String(v ?? '').trim() || null;
+const val = (f: Fields, k: string) => fieldText(f[k]);
 
 /**
  * A medicine is stopped when the person says they no longer take it (`no_longer`, with or without an end
