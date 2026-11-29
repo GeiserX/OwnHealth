@@ -14,7 +14,7 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
-	import { CHOICES, FIELDS, FRESH_CHOICES, fieldText, fieldsOf, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, fieldText, fieldsOf, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -105,11 +105,12 @@
 		if (field === 'clinical_status' && value === 'active') f.abatement = '';
 	}
 	// A day that cannot be in the future: a value's day, a visit's day, and the end of a medicine no longer taken.
-	const maxToday = (k: string) =>
-		((kind === 'observation' || kind === 'smoking') && k === 'date') ||
-		(kind === 'visit' && k === 'period_start') ||
-		(kind === 'medication' && k === 'stopped' && f.no_longer === '1') ||
-		(kind === 'condition' && k === 'abatement');
+	const maxDate = (k: string) => {
+		if (kind === 'condition' && k === 'abatement') return conditionEndMax(f.abatement, today, correcting?.detail.abatement);
+		if (((kind === 'observation' || kind === 'smoking') && k === 'date') ||
+			(kind === 'visit' && k === 'period_start') ||
+			(kind === 'medication' && k === 'stopped' && f.no_longer === '1')) return today;
+	};
 	// A dose number is held to 1 to 99, except a stored dose that a correction leaves as it is (saved before
 	// the bounds, or imported as it came), so a correction of the name or the day still saves.
 	const bounded = (k: string) => !correcting || val(k) !== fieldText(correcting.detail?.[k] as string | number | null);
@@ -204,7 +205,7 @@
 							bind:value={f[k]}
 							required={req}
 							oninput={checkValue}
-						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxToday(k) ? today : undefined} aria-describedby={hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-describedby={hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
 				{#if hint(k)}<div class="dim mehint" id="{uid}-{k}">{hint(k)}</div>{/if}
 			</div>

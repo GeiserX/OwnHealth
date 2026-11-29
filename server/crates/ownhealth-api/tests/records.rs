@@ -644,7 +644,7 @@ async fn manual_status_codes_are_checked_and_legacy_codes_can_be_kept() -> R {
     let old = RecordIn::from_json(
         "allergy",
         json!({"profile_id": a.family.profile("lucia"), "substance": "Synthetic latex",
-               "clinical_status": "legacy", "verification_status": "legacy"}),
+               "clinical_status": "legacy", "verification_status": "doctor-confirmed"}),
     )?;
     let mut conn = a.rt.pool.acquire().await?;
     let id = add_record(
@@ -669,11 +669,12 @@ async fn manual_status_codes_are_checked_and_legacy_codes_can_be_kept() -> R {
         &a,
         "alex",
         &url,
-        json!({"substance": "Synthetic latex corrected", "verification_status": "legacy"}),
+        json!({"substance": "Synthetic latex corrected", "verification_status": "doctor-confirmed"}),
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED, "{saved}");
-    assert_eq!(saved["detail"]["verification_status"], "legacy");
+    assert_eq!(saved["detail"]["verification_status"], "doctor-confirmed");
+    assert_eq!(saved["detail"]["doctor_confirmed"], Value::Null);
     assert_eq!(saved["detail"]["clinical_status"], "legacy");
     Ok(())
 }
