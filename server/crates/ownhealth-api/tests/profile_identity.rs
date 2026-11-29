@@ -445,3 +445,58 @@ async fn a_sister_or_brother_is_a_relationship_of_its_own() -> R {
     assert_eq!(order, vec!["self", "partner", "child", "parent", "sibling", "other"]);
     Ok(())
 }
+
+/// True once another session of this database waits on a lock (bounded at 10 s).
+async fn lock_wait(env: &Env) -> anyhow::Result<bool> {
+    for _ in 0..200 {
+        let waiting = env
+            .scalar_i64(
+                "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
+            )
+            .await?;
+        if waiting > 0 {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(false)
+}
+
+#[tokio::test]
+async fn a_claim_that_lands_while_a_guardian_waits_ends_the_correction() -> R {
+    let env = Env::new(true).await?;
+    let lucia = env.profile("lucia");
+    let before = person(&env, lucia).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .post(
+            "/api/household/invites",
+            &json!({"display_name": "Lucía Rivera", "claim_profile": "lucia"}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let her: Uuid = r.json["user_id"].as_str().unwrap_or_default().parse()?;
+    // Lucía's claim holds her row while Sam, her guardian, sends a correction
+    let mut claim = env.pool().begin().await?;
+    sqlx::query("update profile set user_id = $1 where id = $2 and user_id is null")
+        .bind(her)
+        .bind(lucia)
+        .execute(&mut *claim)
+        .await?;
+    let mut sam = env.as_user(env.user("sam")).await?;
+    let body =
+        json!({"display_name": "Lucía Typo", "birth_date": "2017-06-12", "sex_at_birth": "female", "country": "ES"});
+    let put = tokio::spawn(async move { sam.put("/api/profiles/lucia/identity", &body).await });
+    assert!(lock_wait(&env).await?, "the correction never waited on the profile row");
+    claim.commit().await?;
+    // once she has claimed it, a guardian no longer manages her profile
+    let r = put.await??;
+    assert_eq!((r.status, r.code()), (StatusCode::FORBIDDEN, "forbidden"), "{}", r.json);
+    let after = person(&env, lucia).await?;
+    assert_eq!(
+        (after.display_name, after.birth_date),
+        (before.display_name, before.birth_date)
+    );
+    assert_eq!(changes(&env, lucia).await?, vec![]);
+    Ok(())
+}
