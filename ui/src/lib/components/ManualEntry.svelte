@@ -14,7 +14,7 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
-	import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, fieldText, fieldsOf, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, fieldText, fieldsOf, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -38,7 +38,8 @@
 		note?: string;
 		/** The day an observation starts on; '' leaves it empty (required), null means today. */
 		date?: string | null;
-		onsaved: (kind: EntryKind, id?: string) => void;
+		/** `more`: another kind of this form still holds a draft, and the form has turned to it. */
+		onsaved: (kind: EntryKind, id?: string, more?: boolean) => void;
 		oncancel?: () => void;
 	} = $props();
 
@@ -72,7 +73,8 @@
 	});
 	let kind = $state<EntryKind>(first.kind);
 	let f = $state<Fields>(first.f);
-	// what was typed in the other kinds of this form, kept until it is saved or the form closes
+	// what was typed in the other kinds of this form, kept until it is saved or the form closes; a save
+	// turns the form to the next kind still holding a draft, so closing never drops one unseen
 	const drafts: Partial<Record<EntryKind, Fields>> = {};
 	let reason = $state(untrack(() => (stopping ? t('me_no_longer') : '')));
 	let busy = $state(false);
@@ -93,11 +95,13 @@
 		f.verification_choice === 'doctor-confirmed' && doctorConfirmedFor !== identity ? 'confirmed' : f.verification_choice
 	);
 	const body = () => recordBody(kind, { ...f, verification_choice: verificationChoice }, today, correcting?.detail);
-	// Marking a medicine as no longer taken asks only for the day it ended, which may stay empty.
-	const shown = $derived(FIELDS[kind].filter(([k]) => {
-		if (stopping) return k === 'stopped';
-		return k !== 'abatement' || f.clinical_status !== 'active' || Boolean(f.abatement);
-	}));
+	// Marking a medicine as no longer taken asks only for the day it ended, which may stay empty; alone,
+	// that field is named as an end date, not as the "until" that pairs with "since".
+	const shown = $derived(
+		stopping
+			? FIELDS[kind].filter(([k]) => k === 'stopped').map(([k, , ty, req]): typeof FIELDS[EntryKind][number] => [k, 'me_f_end', ty, req])
+			: FIELDS[kind].filter(([k]) => k !== 'abatement' || f.clinical_status !== 'active' || Boolean(f.abatement))
+	);
 	// The line under a date that may stay empty when nobody knows it.
 	const hint = (k: string) =>
 		kind === 'medication' && k === 'started'
@@ -172,7 +176,13 @@
 			saved++;
 			delete drafts[k];
 			if (!correcting && kind === k) f = { ...fresh(k), ...(k === 'observation' || k === 'smoking' ? { date: f.date } : {}) };
-			onsaved(k, id);
+			const next = correcting ? undefined : pendingKind(drafts, kinds, fresh);
+			if (next && kind === k) {
+				pick(next);
+				// the kind just saved holds nothing to keep: it opens fresh, and never counts as a draft
+				delete drafts[k];
+			}
+			onsaved(k, id, !!next);
 		} catch (err) {
 			error = errText(err);
 		} finally {

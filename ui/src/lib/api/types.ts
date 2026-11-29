@@ -263,7 +263,7 @@ export interface Trend {
 	unit: string;
 	unit_options: string[];
 	points: TrendPoint[];
-	annotations: { date: IsoDate; end: IsoDate | null; label: string; src: string }[];
+	annotations: { date: IsoDate; end: IsoDate | null; end_unknown?: true; label: string; src: string }[];
 	stats: {
 		n: number;
 		last_vs_previous_pct: number | null;
@@ -436,7 +436,7 @@ export interface ImagingImport {
 /** One course of a medicine or the run of a condition: the biomarker chart's annotation shape plus its src. */
 export interface TimelineSegment {
 	date: IsoDate;
-	end: IsoDate | null;
+	end: IsoDate | null; // null while it runs, or when it ended on a day nobody knows (end_unknown)
 	end_unknown?: true; // with a null end, the stop date is unknown
 	label: string;
 	src: string | null;

@@ -2,7 +2,7 @@
 // end date, a procedure has its own form, and a half-typed form survives a switch of kind.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, fieldText, fieldsOf, medStatus, recordBody, statusParts, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, fieldText, fieldsOf, medStatus, pendingKind, recordBody, statusParts, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 const today = '2026-11-10';
@@ -37,6 +37,15 @@ test('a stored medicine opens with its box ticked only when it is stopped, so un
 	assert.equal(recordBody('medication', { ...fieldsOf('medication', { name: 'A', med_status: 'stopped' }), no_longer: '' }, today).med_status, 'active');
 });
 
+test('correcting a course on hold keeps it on hold, unless it is marked as no longer taken', () => {
+	const f = fieldsOf('medication', { name: 'Metformin', med_status: 'on_hold', started: '2025-01-15' });
+	assert.equal(f.no_longer, '', 'the box is not ticked for a pause');
+	assert.equal(recordBody('medication', f, today).med_status, 'on_hold', 'an untouched box keeps the pause');
+	assert.equal(recordBody('medication', { ...f, no_longer: '1' }, today).med_status, 'stopped');
+	assert.equal(recordBody('medication', { ...f, stopped: '2026-01-01' }, today).med_status, 'stopped', 'an end date that has passed');
+	assert.equal(recordBody('medication', fieldsOf('medication', { name: 'A', med_status: 'active' }), today).med_status, 'active');
+});
+
 test('a medicine stopped without an end date is not current and reads "end unknown", never "ongoing"', () => {
 	const rec = (detail: Record<string, unknown>, status: MedRecord['status'] = 'current'): MedRecord => ({ id: 'x', title: 'X', detail: { name: 'X', ...detail }, status, status_reason: null, supersedes: null, recorded_at: '2026-11-01T10:00:00Z' });
 	const undated = rec({ med_status: 'stopped', started: null, stopped: null });
@@ -47,6 +56,7 @@ test('a medicine stopped without an end date is not current and reads "end unkno
 	assert.equal(medicationState(rec({ med_status: 'active' }), today), 'active');
 	assert.deepEqual(courseDates(rec({ med_status: 'stopped', started: '2022-06-20', stopped: '2025-12-01' })), { start: '2022-06-20', end: '2025-12-01' });
 	assert.deepEqual(courseDates(rec({ med_status: 'active', started: '2025-01-01' }, 'superseded')), { start: '2025-01-01', end: null });
+	assert.deepEqual(courseDates(rec({ med_status: 'on_hold', started: '2025-01-15' })), { start: '2025-01-15', end: 'unknown' }, 'a pause is not ongoing');
 });
 
 test('a procedure has its own form: what was done is required, the day is optional', () => {
@@ -72,6 +82,24 @@ test('switching kind keeps what was typed, and coming back brings it again', () 
 	assert.deepEqual(f, { kind: 'supplement', name: 'Magnesium', dose_text: '1 capsule' });
 	f = switchKind(drafts, 'medication', f, 'condition', fresh);
 	assert.deepEqual(f, { text: 'Migraine' });
+});
+
+test('after a save, the form names the next kind that still holds something typed', () => {
+	const kinds: EntryKind[] = ['medication', 'condition', 'allergy', 'procedure'];
+	const fresh = (k: EntryKind): Fields => (k === 'medication' ? { kind: 'medication' } : {});
+	assert.equal(pendingKind({}, kinds, fresh), undefined);
+	// a kind opened and left as it started holds nothing to keep
+	assert.equal(pendingKind({ medication: { kind: 'medication', name: ' ' }, allergy: {} }, kinds, fresh), undefined);
+	// what the person set outside the fields counts too: the medicine type, the box, a note
+	assert.equal(pendingKind({ medication: { kind: 'supplement' } }, kinds, fresh), 'medication');
+	assert.equal(pendingKind({ medication: { kind: 'medication', no_longer: '1' } }, kinds, fresh), 'medication');
+	const ofresh = (): Fields => ({ date: today, note: '' });
+	assert.equal(pendingKind({ observation: { date: today, note: 'fasting' } }, ['observation'], ofresh), 'observation');
+	assert.equal(pendingKind({ allergy: { substance: 'Penicillin' }, medication: { kind: 'medication', name: 'Vitamin D' } }, kinds, fresh), 'medication', 'in the order of the kinds');
+	// the smoking answer is a code, kept like a field
+	const sfresh = (): Fields => ({ date: today, code: '' });
+	assert.equal(pendingKind({ smoking: { date: today, code: '' } }, ['observation', 'smoking'], sfresh), undefined);
+	assert.equal(pendingKind({ smoking: { date: today, code: '8517006' } }, ['observation', 'smoking'], sfresh), 'smoking');
 });
 
 test('a vaccine dose typed in a number field is sent as a number', () => {

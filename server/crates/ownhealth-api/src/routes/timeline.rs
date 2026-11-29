@@ -859,7 +859,8 @@ async fn documents(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) ->
     Ok(out)
 }
 
-/// One segment of a bar: `{date, end, label, src, src_label}`.
+/// One segment of a bar: `{date, end, label, src, src_label}`, plus `end_unknown: true` for a course
+/// that ended on a day nobody recorded (its `end` is null, yet it is not running).
 struct Segment {
     date: NaiveDate,
     end: Option<NaiveDate>,
@@ -902,7 +903,7 @@ struct Span {
 }
 
 /// The bars lane. A resolved condition with no abatement date is a one-day segment.
-/// A stopped or paused course with no stop date has an unknown end.
+/// A stopped or paused course with no stop date has no end and `end_unknown`.
 async fn spans(
     conn: &mut PgConnection,
     pid: Uuid,

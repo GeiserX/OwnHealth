@@ -77,6 +77,7 @@ templates:
   none: {en: None on record., es: Nada registrado., de: "Nichts erfasst.", fr: "Rien d'enregistré.", ca: "Res registrat.", it: "Niente di registrato.", pt: "Nada registado."}
   not_measured: {en: not measured, es: no medido, de: "nie gemessen", fr: "non mesuré", ca: "no mesurat", it: "non misurato", pt: "não medido"}
   more: {en: "And {n} more in the record.", es: "Y {n} más en el registro.", de: "Und {n} weitere in der Akte.", fr: "Et {n} de plus dans le dossier.", ca: "I {n} més al registre.", it: "E altri {n} nella cartella.", pt: "E mais {n} no registo."}
+  start_unknown: {en: unknown start, es: inicio desconocido, de: "Beginn unbekannt", fr: "début inconnu", ca: "inici desconegut", it: "inizio sconosciuto", pt: "início desconhecido"}
   supplement: {en: supplement, es: suplemento, de: "Nahrungsergänzungsmittel", fr: "complément", ca: "suplement", it: "integratore", pt: "suplemento"}
   never: {en: none on record, es: sin registro, de: "nichts erfasst", fr: "aucun enregistrement", ca: "sense registre", it: "nessuna registrazione", pt: "sem registo"}
   # a diagnosis or an allergy nobody confirmed, printed beside its name

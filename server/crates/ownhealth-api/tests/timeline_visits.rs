@@ -385,6 +385,56 @@ async fn a_medicine_row_has_one_name_when_two_courses_start_together() -> R {
     Ok(())
 }
 
+/// A course stopped or on hold with no stop date is not running now, and nobody knows its last day: its
+/// segment has no end and says `end_unknown`, so it never reads as ongoing nor as taken on its start
+/// day only. A course with a stop date carries no such key.
+#[tokio::test]
+async fn a_course_stopped_with_no_end_date_has_an_unknown_end() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    for body in [
+        json!({"profile_id": alex, "name": "Metformin", "started": "2025-01-15", "med_status": "on_hold"}),
+        json!({"profile_id": alex, "name": "Omeprazole", "started": "2025-01-20", "med_status": "stopped"}),
+        json!({"profile_id": alex, "name": "Ramipril", "started": "2025-02-01", "stopped": "2025-03-01",
+               "med_status": "stopped"}),
+    ] {
+        record(&mut tx, "medication", body).await?;
+    }
+    tx.commit().await?;
+    let segs = |out: &Value| -> Vec<(Value, Value, Value, Option<Value>)> {
+        out["spans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s["segments"].as_array().cloned().unwrap_or_default())
+            .map(|g| {
+                (
+                    g["label"].clone(),
+                    g["date"].clone(),
+                    g["end"].clone(),
+                    g.get("end_unknown").cloned(),
+                )
+            })
+            .collect()
+    };
+    let (_, out) = a.get("alex", "/profiles/alex/timeline?types=medication").await?;
+    assert_eq!(
+        segs(&out),
+        [
+            (json!("Metformin"), json!("2025-01-15"), Value::Null, Some(json!(true))),
+            (json!("Omeprazole"), json!("2025-01-20"), Value::Null, Some(json!(true))),
+            (json!("Ramipril"), json!("2025-02-01"), json!("2025-03-01"), None),
+        ]
+    );
+    // a window after the start day leaves it out: only its start is known, so it is never drawn as
+    // running through the window
+    let (_, w) = a
+        .get("alex", "/profiles/alex/timeline?types=medication&from=2025-06-01")
+        .await?;
+    assert_eq!(segs(&w), Vec::new());
+    Ok(())
+}
 /// A window that leaves out the latest course of a medicine: the row is named after a course the
 /// answer still shows, never the one the window removed.
 #[tokio::test]
