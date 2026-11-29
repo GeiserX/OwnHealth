@@ -74,6 +74,8 @@ test('the history and the supplements card read a kept seasonal supplement the s
 	}
 	const later = rec('f', { name: 'F', kind: 'supplement', med_status: 'active', started: '2026-12-01', decision: 'keep' });
 	assert.equal(historyGroups([later], today)[0].state, 'later', 'a kept supplement that starts later still reads later');
+	const drug = rec('m', { name: 'M', kind: 'medication', med_status: 'stopped', started: '2025-10-01', stopped: '2026-03-31', decision: 'keep' });
+	assert.equal(historyGroups([drug], today)[0].state, 'stopped', 'keep is a supplement decision: an ended medicine still reads ended');
 });
 
 test('PGx answers show only for the profile they were asked for, and never on a supplement', () => {
