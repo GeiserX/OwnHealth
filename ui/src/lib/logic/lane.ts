@@ -2,15 +2,19 @@
 // drawn, it would sit at today's edge as if it ran now. The phone list still shows it with its date.
 import { buildBars, type Annotation, type Bar } from './axis.ts';
 
-export function laneBars<G extends Annotation>(segments: G[], x: (d: string) => number, today: string): { b: Bar; g: G }[] {
+type LaneSegment = Annotation & { end_unknown?: boolean };
+
+export function laneBars<G extends LaneSegment>(segments: G[], x: (d: string) => number, today: string): { b: Bar; g: G }[] {
 	const started = segments.filter((g) => g.date <= today);
-	return buildBars(started, x, today).map((b, i) => ({ b, g: started[i] }));
+	// A course with an unknown end has only one known point to plot.
+	const marks = started.map((g) => g.end_unknown ? { ...g, end: g.date } : g);
+	return buildBars(marks, x, today).map((b, i) => ({ b, g: started[i] }));
 }
 
 /** The whole lane: x in percent of the time from Jan 1 of the first year drawn to today, the year ticks and
  * one row per span with a course started by today. The axis is built from the drawn courses only, so a
  * profile whose courses all start later gets no lane (null), as one with no spans. */
-export function buildLane<S extends { segments: Annotation[] }>(spans: S[], today: string) {
+export function buildLane<S extends { segments: LaneSegment[] }>(spans: S[], today: string) {
 	const dates = spans.flatMap((s) => s.segments.map((g) => g.date)).filter((d) => d <= today);
 	if (!dates.length) return null;
 	const y0 = Number(dates.reduce((a, b) => (a < b ? a : b)).slice(0, 4));
@@ -26,8 +30,9 @@ export function buildLane<S extends { segments: Annotation[] }>(spans: S[], toda
 }
 
 /** A course's dates as text: one day, `start – end`, `start – now` while it runs, and `from start` for a
- * course that starts after today, which is not running now. */
-export function segRange(g: { date: string; end: string | null }, today: string, w: { now: string; from: string }): string {
+ * course that starts after today. An undated end reads as unknown. */
+export function segRange(g: Omit<LaneSegment, 'label'>, today: string, w: { now: string; from: string; unknown: string }): string {
+	if (g.end_unknown) return `${g.date} – ${w.unknown}`;
 	if (g.end === g.date) return g.date;
 	if (g.end == null && g.date > today) return `${w.from} ${g.date}`;
 	return `${g.date} – ${g.end ?? w.now}`;

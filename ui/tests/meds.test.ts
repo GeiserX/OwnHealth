@@ -176,3 +176,11 @@ test('a course that ended reads as ended, never as suspended, in every language'
 	const ended: Record<string, string> = { es: 'Terminado', en: 'Ended', de: 'Beendet', fr: 'Terminé', ca: 'Acabat', it: 'Terminato', pt: 'Terminado' };
 	for (const l of LANGS) assert.equal((l.table as Record<string, string>).med_st_stopped, ended[l.code], l.code);
 });
+
+test('History has an unknown end for an explicit pause without a stop date', () => {
+	const started = '2026-10-10';
+	const paused = rec('pause', { started, med_status: 'on_hold' });
+	assert.deepEqual(courseDates(paused), { start: started, end: 'unknown' });
+	assert.deepEqual(courseDates({ ...paused, detail: { ...paused.detail, stopped: '2026-11-10' } }), { start: started, end: '2026-11-10' });
+	assert.deepEqual(courseDates({ ...paused, status: 'retracted' }), { start: started, end: null });
+});

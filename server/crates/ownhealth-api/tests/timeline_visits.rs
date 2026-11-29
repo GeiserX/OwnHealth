@@ -385,30 +385,6 @@ async fn a_medicine_row_has_one_name_when_two_courses_start_together() -> R {
     Ok(())
 }
 
-/// A course on hold with no stop date is not running now: it never reads as ongoing.
-#[tokio::test]
-async fn a_course_on_hold_is_not_ongoing() -> R {
-    let a = app().await?;
-    let alex = a.family.profile("alex");
-    let mut tx = a.rt.pool.begin().await?;
-    record(
-        &mut tx,
-        "medication",
-        json!({"profile_id": alex, "name": "Metformin", "started": "2025-01-15", "med_status": "on_hold"}),
-    )
-    .await?;
-    tx.commit().await?;
-    let (_, out) = a.get("alex", "/profiles/alex/timeline?types=medication").await?;
-    assert_eq!(
-        spans(&out, "medication"),
-        [(
-            "Metformin".to_string(),
-            vec![(json!("2025-01-15"), json!("2025-01-15"))]
-        )]
-    );
-    Ok(())
-}
-
 /// A window that leaves out the latest course of a medicine: the row is named after a course the
 /// answer still shows, never the one the window removed.
 #[tokio::test]
@@ -504,5 +480,101 @@ async fn a_medicine_row_is_named_on_the_day_the_caller_draws() -> R {
     assert_eq!(names(&out), ["Atorvastatin", "Neobrufen"]);
     let (code, _) = a.get("alex", "/profiles/alex/timeline?as_of=soon").await?;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
+#[tokio::test]
+async fn medication_event_titles_follow_the_displayed_day() -> R {
+    let a = app().await?;
+    let (status, body) = a
+        .post(
+            "alex",
+            "/profiles/alex/records/medication",
+            Some(json!({"name": "Synthetic course", "started": "2026-11-12", "stopped": "2026-11-13"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for (lang, as_of, titles) in [
+        (
+            "en",
+            "2026-11-11",
+            ["Planned end of Synthetic course", "Planned start of Synthetic course"],
+        ),
+        (
+            "en",
+            "2026-11-12",
+            ["Planned end of Synthetic course", "Synthetic course started"],
+        ),
+        (
+            "en",
+            "2026-11-13",
+            ["Synthetic course stopped", "Synthetic course started"],
+        ),
+        (
+            "es",
+            "2026-11-11",
+            [
+                "Fin previsto de Synthetic course",
+                "Inicio previsto de Synthetic course",
+            ],
+        ),
+        (
+            "es",
+            "2026-11-13",
+            ["Fin de Synthetic course", "Inicio de Synthetic course"],
+        ),
+    ] {
+        let path = format!("/profiles/alex/timeline?types=medication&lang={lang}&as_of={as_of}");
+        let (status, body) = a.get("alex", &path).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let events = of_type(&body, "medication");
+        let actual: Vec<_> = events.iter().filter_map(|e| e["title"].as_str()).collect();
+        assert_eq!(actual, titles, "{lang} on {as_of}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_undated_medication_end_is_distinct_from_an_open_or_one_day_course() -> R {
+    let a = app().await?;
+    for (name, status, stopped) in [
+        ("Synthetic pause", "on_hold", None),
+        ("Synthetic end", "stopped", None),
+        ("Synthetic open", "active", None),
+        ("Synthetic one-day", "stopped", Some("2026-10-31")),
+        ("Synthetic dated pause", "on_hold", Some("2026-11-01")),
+    ] {
+        let (status, body) = a
+            .post(
+                "alex",
+                "/profiles/alex/records/medication",
+                Some(json!({"name": name, "med_status": status, "started": "2026-10-31", "stopped": stopped})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, body) = a.get("alex", "/profiles/alex/timeline?types=medication").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["spans"].as_array().expect("the spans");
+    for (name, end, unknown) in [
+        ("Synthetic pause", Value::Null, Some(&Value::Bool(true))),
+        ("Synthetic end", Value::Null, Some(&Value::Bool(true))),
+        ("Synthetic open", Value::Null, None),
+        ("Synthetic one-day", json!("2026-10-31"), None),
+        ("Synthetic dated pause", json!("2026-11-01"), None),
+    ] {
+        let row = rows.iter().find(|r| r["label"] == name).expect(name);
+        let g = &row["segments"][0];
+        assert_eq!(g["date"], "2026-10-31", "{name}");
+        assert_eq!(g["end"], end, "{name}");
+        assert_eq!(g.get("end_unknown"), unknown, "{name}");
+    }
+    assert_eq!(of_type(&body, "medication").len(), 7, "only recorded dates make events");
+    let (status, body) = a
+        .get("alex", "/profiles/alex/timeline?types=medication&from=2026-11-01")
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names: Vec<_> = spans(&body, "medication").into_iter().map(|(label, _)| label).collect();
+    assert_eq!(names, ["Synthetic dated pause", "Synthetic open"]);
     Ok(())
 }

@@ -436,7 +436,8 @@ export interface ImagingImport {
 /** One course of a medicine or the run of a condition: the biomarker chart's annotation shape plus its src. */
 export interface TimelineSegment {
 	date: IsoDate;
-	end: IsoDate | null; // null while it runs
+	end: IsoDate | null;
+	end_unknown?: true; // with a null end, the stop date is unknown
 	label: string;
 	src: string | null;
 	src_label: string | null; // 'Rx · 2022-06-20'
