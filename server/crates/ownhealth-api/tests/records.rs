@@ -524,13 +524,13 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
     for (lang, resolved, suspected, recorded) in [
         (
             "en",
-            "confirmed by a doctor · resolved, date unknown",
+            "confirmed · resolved, date unknown",
             "suspected, not confirmed · inactive",
             "suspected, not confirmed · resolved, date unknown · recorded on ",
         ),
         (
             "es",
-            "confirmado por un médico · resuelto, fecha desconocida",
+            "confirmado · resuelto, fecha desconocida",
             "sospecha, sin confirmar · inactivo",
             "sospecha, sin confirmar · resuelto, fecha desconocida · registrado el ",
         ),
@@ -568,12 +568,9 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
     assert_eq!(s, StatusCode::CREATED, "{dated}");
     let (_, tl) = get(a, "alex", "/profiles/lucia/timeline?lang=en").await?;
     assert!(
-        tl["events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|e| e["title"] == "Bronquitis sintética"
-                && e["detail"] == "confirmed by a doctor · resolved on 2019-04-10"),
+        tl["events"].as_array().into_iter().flatten().any(
+            |e| e["title"] == "Bronquitis sintética" && e["detail"] == "confirmed · resolved · ended on 2019-04-10"
+        ),
         "{tl}"
     );
     Ok(())
@@ -616,6 +613,9 @@ async fn doctor_confirmation_requires_an_explicit_attestation() -> R {
 
 #[tokio::test]
 async fn manual_status_codes_are_checked_and_legacy_codes_can_be_kept() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+
     let a = app().await?;
     let condition = "/profiles/lucia/records/condition";
     let allergy = "/profiles/lucia/records/allergy";
@@ -638,16 +638,24 @@ async fn manual_status_codes_are_checked_and_legacy_codes_can_be_kept() -> R {
         ),
     ] {
         let (status, out) = post(&a, "alex", url, body).await?;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
     }
 
-    let (status, item) = post(&a, "alex", allergy, json!({"substance": "Synthetic latex"})).await?;
-    assert_eq!(status, StatusCode::CREATED, "{item}");
-    let id: Uuid = item["id"].as_str().unwrap_or_default().parse()?;
-    sqlx::query("update allergy set clinical_status = 'legacy', verification_status = 'legacy' where id = $1")
-        .bind(id)
-        .execute(&a.rt.pool)
-        .await?;
+    let old = RecordIn::from_json(
+        "allergy",
+        json!({"profile_id": a.family.profile("lucia"), "substance": "Synthetic latex",
+               "clinical_status": "legacy", "verification_status": "legacy"}),
+    )?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let id = add_record(
+        &mut conn,
+        &old,
+        &SrcRef::New(SrcIn::manual(None)),
+        RecordOptions::new("person"),
+    )
+    .await?
+    .id;
+    drop(conn);
     let url = format!("{allergy}/{id}/correct");
     let (status, refused) = post(
         &a,
@@ -656,7 +664,7 @@ async fn manual_status_codes_are_checked_and_legacy_codes_can_be_kept() -> R {
         json!({"substance": "Synthetic latex", "verification_status": "another-legacy"}),
     )
     .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     let (status, saved) = post(
         &a,
         "alex",
