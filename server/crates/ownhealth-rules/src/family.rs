@@ -270,11 +270,16 @@ pub struct Relative {
     pub src: String,
 }
 
-/// One relative a clause matched, with the kinds that matched.
+/// One relative a clause matched, with the kind and the onset age of the condition that matched.
 struct Hit<'a> {
     rel: &'a Relative,
     kind: &'a str,
+    onset: Option<i32>,
 }
+
+/// A condition that fires a pattern: its relative's id, its kind and its onset age. The rules read
+/// nothing else of a condition, so two conditions of one relative that share all three fire alike.
+pub type Fired = (Uuid, String, Option<i32>);
 
 /// The onset age a relative's condition must be below: by their sex, the lower one when unknown.
 fn limit(before: (i32, i32), sex: Option<&str>) -> i32 {
@@ -288,7 +293,7 @@ fn limit(before: (i32, i32), sex: Option<&str>) -> i32 {
 /// What one clause matched: (relative id, kind) pairs that fire it, and the relatives with a
 /// matching kind but no onset age.
 struct Run {
-    fired: BTreeSet<(Uuid, String)>,
+    fired: BTreeSet<Fired>,
     undated: BTreeSet<Uuid>,
 }
 
@@ -317,8 +322,16 @@ fn run(c: &Clause, cat: &Catalog, relatives: &[Relative]) -> Run {
                 continue;
             }
             match (c.before, cond.onset_age) {
-                (None, _) => hits.push(Hit { rel: r, kind }),
-                (Some(b), Some(age)) if age < limit(b, r.sex.as_deref()) => hits.push(Hit { rel: r, kind }),
+                (None, _) => hits.push(Hit {
+                    rel: r,
+                    kind,
+                    onset: cond.onset_age,
+                }),
+                (Some(b), Some(age)) if age < limit(b, r.sex.as_deref()) => hits.push(Hit {
+                    rel: r,
+                    kind,
+                    onset: cond.onset_age,
+                }),
                 (Some(_), Some(_)) => {}
                 (Some(_), None) => {
                     undated.insert(r.id);
@@ -327,7 +340,7 @@ fn run(c: &Clause, cat: &Catalog, relatives: &[Relative]) -> Run {
         }
     }
     // the groups a count is reached in: one per (kind with same_kind) x (side with same_side)
-    let mut groups: BTreeMap<(String, String), BTreeSet<(Uuid, String)>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String), BTreeSet<Fired>> = BTreeMap::new();
     for h in &hits {
         let kind = if c.same_kind { h.kind } else { "" };
         let side = cat.relationship(&h.rel.relationship).map_or("", |r| r.side.as_str());
@@ -339,15 +352,16 @@ fn run(c: &Clause, cat: &Catalog, relatives: &[Relative]) -> Run {
             (true, s) => vec![s],
         };
         for s in sides {
-            groups
-                .entry((kind.to_string(), s.to_string()))
-                .or_default()
-                .insert((h.rel.id, h.kind.to_string()));
+            groups.entry((kind.to_string(), s.to_string())).or_default().insert((
+                h.rel.id,
+                h.kind.to_string(),
+                h.onset,
+            ));
         }
     }
     let fired = groups
         .into_values()
-        .filter(|g| g.iter().map(|(id, _)| id).collect::<BTreeSet<_>>().len() >= c.count)
+        .filter(|g| g.iter().map(|(id, _, _)| id).collect::<BTreeSet<_>>().len() >= c.count)
         .flatten()
         .collect();
     Run { fired, undated }
@@ -366,21 +380,45 @@ fn drop_nulls(v: Value) -> Value {
     }
 }
 
+/// Every clause of `rule` over the relatives together: the conditions that fire it, and the
+/// relatives it could not check.
+fn fire(rule: &Rule, cat: &Catalog, relatives: &[Relative]) -> Run {
+    let mut all = Run {
+        fired: BTreeSet::new(),
+        undated: BTreeSet::new(),
+    };
+    for c in &rule.any {
+        let r = run(c, cat, relatives);
+        all.fired.extend(r.fired);
+        all.undated.extend(r.undated);
+    }
+    all
+}
+
+/// Each present pattern's firing conditions, by rule id. An item's `kinds` joins every relative's:
+/// a father named for a heart attack at 50 may also have a stroke at 80 that fires nothing while
+/// the mother's stroke at 50 does, so a screen that prints a relative's details reads which of
+/// their conditions count from here.
+pub fn hits(relatives: &[Relative]) -> Result<BTreeMap<String, BTreeSet<Fired>>> {
+    let pat = load()?;
+    let cat = ownhealth_core::family::catalog()?;
+    Ok(pat
+        .rules
+        .iter()
+        .map(|r| (r.id.clone(), fire(r, cat, relatives).fired))
+        .filter(|(_, f)| !f.is_empty())
+        .collect())
+}
+
 /// One rule over the relatives: a pattern that is present, one that cannot be checked because an
 /// onset age is missing, or nothing.
 fn item(rule: &Rule, cat: &Catalog, relatives: &[Relative]) -> Option<Value> {
-    let mut fired: BTreeSet<(Uuid, String)> = BTreeSet::new();
-    let mut undated: BTreeSet<Uuid> = BTreeSet::new();
-    for c in &rule.any {
-        let r = run(c, cat, relatives);
-        fired.extend(r.fired);
-        undated.extend(r.undated);
-    }
-    let mut kinds: Vec<&str> = fired.iter().map(|(_, k)| k.as_str()).collect();
+    let Run { fired, undated } = fire(rule, cat, relatives);
+    let mut kinds: Vec<&str> = fired.iter().map(|(_, k, _)| k.as_str()).collect();
     kinds.sort_unstable();
     kinds.dedup();
     let (status, ids, reason) = if !fired.is_empty() {
-        ("present", fired.iter().map(|(id, _)| *id).collect(), None)
+        ("present", fired.iter().map(|(id, _, _)| *id).collect(), None)
     } else if !undated.is_empty() {
         ("not_assessed", undated, Some("no_onset_age"))
     } else {
@@ -532,6 +570,47 @@ pub async fn build_document(
     perm: &ownhealth_core::access::Permission,
     as_of: NaiveDate,
 ) -> Result<Value> {
+    Ok(build(conn, principal, perm, as_of).await?.0)
+}
+
+/// `build_document` rendered for the Family screen: every present item also carries `hits`, the
+/// conditions that fire it (`{member, kind, onset_age}`), so the patterns card prints a relative's
+/// detail only for those. The hits are outside the hashed document: `family_hash` stays.
+pub async fn build_rendered(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &ownhealth_core::access::Permission,
+    as_of: NaiveDate,
+) -> Result<Value> {
+    let (doc, rel) = build(conn, principal, perm, as_of).await?;
+    let hits = hits(&rel)?;
+    let mut out = render(&doc)?;
+    for it in out["items"].as_array_mut().into_iter().flatten() {
+        let Some(pairs) = it["rule"]
+            .as_str()
+            .filter(|_| it["status"] == "present")
+            .and_then(|r| hits.get(r))
+        else {
+            continue;
+        };
+        let list: Vec<Value> = pairs
+            .iter()
+            .map(|(id, kind, onset)| json!({"member": id, "kind": kind, "onset_age": onset}))
+            .collect();
+        if let Some(m) = it.as_object_mut() {
+            m.insert("hits".into(), Value::Array(list));
+        }
+    }
+    Ok(out)
+}
+
+/// The document and the relatives it was built from.
+async fn build(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &ownhealth_core::access::Permission,
+    as_of: NaiveDate,
+) -> Result<(Value, Vec<Relative>)> {
     let profile = &perm.profile;
     let rel = if perm.has("read:records") {
         perm.record_read(&["read:records"]);
@@ -542,7 +621,7 @@ pub async fn build_document(
     };
     let doc = document(&profile.slug, as_of, &rel)?;
     let hints = hints(conn, principal, perm, as_of).await?;
-    with_hints(doc, hints)
+    Ok((with_hints(doc, hints)?, rel))
 }
 
 /// The words of one template in every registry language, as the pedigree's labels are.

@@ -23,6 +23,7 @@ pub mod glance;
 pub mod next_draw;
 pub mod num;
 pub mod pack;
+pub mod phenotype;
 pub mod prevention;
 pub mod rendering;
 pub mod summary;

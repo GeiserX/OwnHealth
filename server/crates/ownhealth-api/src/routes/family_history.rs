@@ -458,7 +458,7 @@ async fn pedigree(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Strin
     let ids: Vec<String> = rows.iter().map(|r| r.member.id.to_string()).collect();
     let today = ownhealth_core::access::today_utc();
     // the guideline patterns of these same relatives (ownhealth.family/v1), for the patterns card
-    let patterns = ownhealth_rules::family::build_document(&mut tx, &caller.0, &perm, today).await?;
+    let patterns = ownhealth_rules::family::build_rendered(&mut tx, &caller.0, &perm, today).await?;
     tx.commit().await?;
     // the audit chain links a row at commit, which a repeatable read snapshot cannot do, so the row
     // goes in its own transaction, stamped with the start of the read
@@ -533,7 +533,7 @@ async fn pedigree(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Strin
             "as_of": today.to_string(),
             "rules": cat.version,
             "nodes": nodes,
-            "patterns": ownhealth_rules::family::render(&patterns)?,
+            "patterns": patterns,
         })),
     ))
 }
