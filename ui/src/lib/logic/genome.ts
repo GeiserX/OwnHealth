@@ -12,6 +12,27 @@ export interface GridRow {
 
 type T = (key: string) => string;
 
+/**
+ * A genome fact's phenotype term in the reader's language ("Rapid Metabolizer" -> "Metabolizador rápido"),
+ * from the `pgx_ph_<term>` strings (the words of data/genome/phenotypes.yaml). An allele result keeps its
+ * allele ("HLA-B*58:01 negative" -> "HLA-B*58:01 negativo"); a term with no words shows as written. The
+ * fact, the API and the exports keep the CPIC term: this is for the screen only.
+ */
+export function phenotypeText(term: string | null | undefined, t: T): string | null {
+	if (term == null) return null;
+	const words = term.trim().split(/\s+/);
+	const own = (k: string) => {
+		const key = 'pgx_ph_' + k;
+		const s = t(key);
+		return s === key ? null : s;
+	};
+	const whole = own(words.join('_').toLowerCase());
+	if (whole) return whole;
+	const last = words.length > 1 ? words[words.length - 1].toLowerCase() : '';
+	const end = last === 'positive' || last === 'negative' ? own(last) : null;
+	return end ? `${words.slice(0, -1).join(' ')} ${end}` : term;
+}
+
 /** The coverage reasons OwnGenome writes (genomics.md, genome-facts coverage[].reason). */
 export const COVERAGE_REASONS = [
 	'not_on_array',
@@ -56,7 +77,7 @@ export function gridCall(r: GridRow, t: T): string {
 	if (r.markers.length && !r.phenotype) {
 		return r.markers.map((m) => `${m.marker.replace(/^HLA-/, '')} ${markerWord(m.present, t)}`).join(' · ');
 	}
-	return [r.diplotype, r.phenotype].filter(Boolean).join(' · ') || '—';
+	return [r.diplotype, phenotypeText(r.phenotype, t)].filter(Boolean).join(' · ') || '—';
 }
 
 /** The gene's structural variants when they were not fully assessed (CYP2D6 from a chip or without a BAM). */
@@ -83,7 +104,7 @@ type TF = (key: string, vars: Record<string, string>) => string;
 export function resultCell(f: ResultRow, t: T, tf: TF): string {
 	const v = (k: string) => f.value?.[k] as string | number | boolean | string[] | undefined;
 	if (f.category === 'prs' && f.prs?.status === 'not_interpretable') return t('gen_prs_ni');
-	if (f.diplotype || f.phenotype) return [f.diplotype, f.phenotype].filter(Boolean).join(' · ');
+	if (f.diplotype || f.phenotype) return [f.diplotype, phenotypeText(f.phenotype, t)].filter(Boolean).join(' · ');
 	if (f.category === 'prs') return tf('i2_prs_pct', { p: String(v('percentile') ?? '—'), pop: String(v('most_similar_pop') ?? '') });
 	if (f.category === 'hla') return `${(v('alleles') as string[] | undefined)?.join(' · ') ?? ''} · ${v('marker')} ${markerWord(v('present'), t)}`;
 	if (f.category === 'trait') return `${v('trait') ?? ''} ${v('call') ?? ''}`.trim();

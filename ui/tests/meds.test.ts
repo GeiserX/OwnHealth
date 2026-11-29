@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { codeChips, decisionOf, decisionReasonOf, supplementState, historyGroups, isCurrent, pgxFor, replacedReason, supplementRows, type MedRecord } from '../src/lib/logic/meds.ts';
+import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
 	id,
@@ -123,4 +124,10 @@ test('the supplements card lists every live supplement, taken ones first, and re
 	assert.equal(supplementState(sup({ med_status: 'on_hold' }), '2026-11-10'), 'on_hold');
 	assert.equal(supplementState(sup({ med_status: 'active', started: '2025-11-01', stopped: '2026-03-31' }), '2026-11-10'), 'stopped');
 	assert.equal(decisionReasonOf({ decision_reason: { trust: 'untrusted_text', origin: 'person_note', text: ' ' } }), null);
+});
+
+// med_status stopped cannot tell a finished course from one stopped early, so it names neither: it ended.
+test('a course that ended reads as ended, never as suspended, in every language', () => {
+	const ended: Record<string, string> = { es: 'Terminado', en: 'Ended', de: 'Beendet', fr: 'Terminé', ca: 'Acabat', it: 'Terminato', pt: 'Terminado' };
+	for (const l of LANGS) assert.equal((l.table as Record<string, string>).med_st_stopped, ended[l.code], l.code);
 });

@@ -1,0 +1,31 @@
+# The phenotype terms a genome fact carries (CPIC's standard terms, as PharmCAT and OwnGenome write
+# them, and the older, allele-function and G6PD terms they also write), in the reader's language. Screens and texts for a person show these words; the facts, the
+# API fields, MCP and every export keep the term as written. A term with no row here shows as written.
+# Keys are the term in lower case with spaces as underscores. `positive` and `negative` are the last
+# word of an allele result ("HLA-B*58:01 negative"); the allele stays as written. The UI holds the
+# same words as `pgx_ph_<key>` (ui/src/lib/i18n), and a test keeps the two equal.
+version: "phenotypes 0.1.0"
+templates:
+  ultrarapid_metabolizer: {en: Ultrarapid Metabolizer, es: Metabolizador ultrarrápido, de: Ultraschneller Metabolisierer, fr: Métaboliseur ultrarapide, ca: Metabolitzador ultraràpid, it: Metabolizzatore ultrarapido, pt: Metabolizador ultrarrápido}
+  rapid_metabolizer: {en: Rapid Metabolizer, es: Metabolizador rápido, de: Schneller Metabolisierer, fr: Métaboliseur rapide, ca: Metabolitzador ràpid, it: Metabolizzatore rapido, pt: Metabolizador rápido}
+  normal_metabolizer: {en: Normal Metabolizer, es: Metabolizador normal, de: Normaler Metabolisierer, fr: Métaboliseur normal, ca: Metabolitzador normal, it: Metabolizzatore normale, pt: Metabolizador normal}
+  intermediate_metabolizer: {en: Intermediate Metabolizer, es: Metabolizador intermedio, de: Intermediärer Metabolisierer, fr: Métaboliseur intermédiaire, ca: Metabolitzador intermedi, it: Metabolizzatore intermedio, pt: Metabolizador intermédio}
+  likely_intermediate_metabolizer: {en: Likely Intermediate Metabolizer, es: Probable metabolizador intermedio, de: Wahrscheinlich intermediärer Metabolisierer, fr: Métaboliseur intermédiaire probable, ca: Probable metabolitzador intermedi, it: Probabile metabolizzatore intermedio, pt: Provável metabolizador intermédio}
+  possible_intermediate_metabolizer: {en: Possible Intermediate Metabolizer, es: Posible metabolizador intermedio, de: Möglicherweise intermediärer Metabolisierer, fr: Métaboliseur intermédiaire possible, ca: Possible metabolitzador intermedi, it: Possibile metabolizzatore intermedio, pt: Possível metabolizador intermédio}
+  poor_metabolizer: {en: Poor Metabolizer, es: Metabolizador lento, de: Langsamer Metabolisierer, fr: Métaboliseur lent, ca: Metabolitzador lent, it: Metabolizzatore lento, pt: Metabolizador lento}
+  likely_poor_metabolizer: {en: Likely Poor Metabolizer, es: Probable metabolizador lento, de: Wahrscheinlich langsamer Metabolisierer, fr: Métaboliseur lent probable, ca: Probable metabolitzador lent, it: Probabile metabolizzatore lento, pt: Provável metabolizador lento}
+  increased_function: {en: Increased Function, es: Función aumentada, de: Erhöhte Funktion, fr: Fonction augmentée, ca: Funció augmentada, it: Funzione aumentata, pt: Função aumentada}
+  normal_function: {en: Normal Function, es: Función normal, de: Normale Funktion, fr: Fonction normale, ca: Funció normal, it: Funzione normale, pt: Função normal}
+  decreased_function: {en: Decreased Function, es: Función disminuida, de: Verminderte Funktion, fr: Fonction diminuée, ca: Funció disminuïda, it: Funzione ridotta, pt: Função diminuída}
+  possible_decreased_function: {en: Possible Decreased Function, es: Posible función disminuida, de: Möglicherweise verminderte Funktion, fr: Fonction diminuée possible, ca: Possible funció disminuïda, it: Possibile funzione ridotta, pt: Possível função diminuída}
+  poor_function: {en: Poor Function, es: Función deficiente, de: Geringe Funktion, fr: Fonction faible, ca: Funció deficient, it: Funzione scarsa, pt: Função deficiente}
+  indeterminate: {en: Indeterminate, es: Indeterminado, de: Unbestimmt, fr: Indéterminé, ca: Indeterminat, it: Indeterminato, pt: Indeterminado}
+  no_result: {en: No Result, es: Sin resultado, de: Kein Ergebnis, fr: Aucun résultat, ca: Sense resultat, it: Nessun risultato, pt: Sem resultado}
+  extensive_metabolizer: {en: Extensive Metabolizer, es: Metabolizador extenso, de: Extensiver Metabolisierer, fr: Métaboliseur extensif, ca: Metabolitzador extensiu, it: Metabolizzatore estensivo, pt: Metabolizador extensivo}
+  reduced_function: {en: Reduced Function, es: Función reducida, de: Reduzierte Funktion, fr: Fonction réduite, ca: Funció reduïda, it: Funzione diminuita, pt: Função reduzida}
+  uncertain_function: {en: Uncertain Function, es: Función incierta, de: Unklare Funktion, fr: Fonction incertaine, ca: Funció incerta, it: Funzione incerta, pt: Função incerta}
+  unknown_function: {en: Unknown Function, es: Función desconocida, de: Unbekannte Funktion, fr: Fonction inconnue, ca: Funció desconeguda, it: Funzione sconosciuta, pt: Função desconhecida}
+  no_function: {en: No Function, es: Sin función, de: Keine Funktion, fr: Fonction nulle, ca: Sense funció, it: Nessuna funzione, pt: Sem função}
+  deficient: {en: Deficient, es: Deficiente, de: Defizient, fr: Déficitaire, ca: Deficitari, it: Carente, pt: Deficiente}
+  positive: {en: positive, es: positivo, de: positiv, fr: positif, ca: positiu, it: positivo, pt: positivo}
+  negative: {en: negative, es: negativo, de: negativ, fr: négatif, ca: negatiu, it: negativo, pt: negativo}

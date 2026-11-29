@@ -367,8 +367,9 @@ fn decision(m: &Map<String, Value>, l: &Map<String, Value>, as_of: NaiveDate) ->
     }
 }
 
-/// Genome rows: actionable PGx, and sensitive findings when the gate let them through.
-fn genome_rows(findings: &Value, l: &Map<String, Value>) -> Vec<Value> {
+/// Genome rows: actionable PGx, and sensitive findings when the gate let them through. The title
+/// names the phenotype in the reader's language (`phenotype::words`); the finding keeps the term.
+fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Value> {
     findings
         .get("findings")
         .and_then(Value::as_array)
@@ -388,6 +389,17 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>) -> Vec<Value> {
                     .collect::<Vec<_>>()
                     .join(" ")
             });
+            // a finding's title ends with its phenotype (ownhealth_genome::findings::title)
+            let title = match str_of(f, "phenotype").filter(|p| !p.is_empty()) {
+                Some(p) if title.ends_with(p) => {
+                    format!(
+                        "{}{}",
+                        &title[..title.len() - p.len()],
+                        crate::phenotype::words(p, lang)
+                    )
+                }
+                _ => title,
+            };
             let drugs: Vec<String> = f
                 .get("drugs")
                 .and_then(Value::as_array)
@@ -824,7 +836,7 @@ pub async fn read_for(
         } else {
             crate::genome::list_findings(&mut *conn, profile_id, ev.minor, opts.as_of).await?
         };
-        genome = genome_rows(&findings, &l);
+        genome = genome_rows(&findings, &l, lang);
         w_sensitive = findings["withheld_sensitive"].as_i64().unwrap_or(0);
         w_minor = findings["withheld_minor"].as_i64().unwrap_or(0);
     }
@@ -930,6 +942,23 @@ mod tests {
 
     fn map(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_genome_row_names_its_phenotype_in_the_reader_language() {
+        let findings = json!({"findings": [{
+            "category": "pgx", "gene": "CYP2C19", "diplotype": "*1/*17", "phenotype": "Rapid Metabolizer",
+            "title": "CYP2C19 *1/*17 Rapid Metabolizer", "src": "src_g1",
+        }]});
+        let l = Map::new();
+        assert_eq!(
+            genome_rows(&findings, &l, "es")[0]["title"],
+            "CYP2C19 *1/*17 Metabolizador rápido"
+        );
+        assert_eq!(
+            genome_rows(&findings, &l, "en")[0]["title"],
+            "CYP2C19 *1/*17 Rapid Metabolizer"
+        );
     }
 
     #[test]
