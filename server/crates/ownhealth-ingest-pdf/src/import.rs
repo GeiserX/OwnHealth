@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use crate::classify::{fold, identity_match, name_tokens};
+use crate::classify::{HouseholdMember, fold, identity_match_in_household, name_tokens};
 use crate::extract::{Extraction, extract, extract_model};
 use crate::pages::page_phashes;
 use crate::tables::Row;
@@ -273,14 +273,38 @@ async fn import_inner(
     store_pages(&mut *conn, blobs, owner, document_id, &ext, ocr_in).await?;
     let near = near_duplicate(&mut *conn, blobs, &doc).await?;
     let cls = &ext.cls;
-    let identity = identity_match(
+    let household_rows = sqlx::query("select id, display_name, birth_date from profile where household_id = $1")
+        .bind(profile.household_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let members: Vec<(Uuid, String, Option<chrono::NaiveDate>)> = household_rows
+        .into_iter()
+        .map(|r| Ok((r.try_get("id")?, r.try_get("display_name")?, r.try_get("birth_date")?)))
+        .collect::<sqlx::Result<_>>()?;
+    let others: Vec<HouseholdMember<'_>> = members
+        .iter()
+        .filter(|(id, _, _)| *id != profile.id)
+        .map(|(_, name, birth)| HouseholdMember {
+            display_name: name,
+            birth_date: *birth,
+        })
+        .collect();
+    let page_lines: Vec<String> = ext
+        .pdf
+        .pages
+        .iter()
+        .flat_map(|p| p.text(true).lines().map(String::from).collect::<Vec<_>>())
+        .collect();
+    let identity = identity_match_in_household(
+        &page_lines,
         cls.patient_name.as_deref(),
         cls.birth_date,
         &profile.display_name,
         profile.birth_date,
+        &others,
     );
     let guess = if identity != "matched" {
-        guess_profile(&mut *conn, profile.household_id, &ext).await?
+        guess_profile(&members, &page_lines, &ext)
     } else {
         None
     };
@@ -775,24 +799,38 @@ async fn update_document(
     Ok(())
 }
 
-async fn guess_profile(conn: &mut PgConnection, household_id: Uuid, ext: &Extraction) -> Result<Option<Uuid>> {
-    let rows = sqlx::query("select id, display_name, birth_date from profile where household_id = $1")
-        .bind(household_id)
-        .fetch_all(conn)
-        .await?;
+fn guess_profile(
+    members: &[(Uuid, String, Option<chrono::NaiveDate>)],
+    page_lines: &[String],
+    ext: &Extraction,
+) -> Option<Uuid> {
     let mut matched = Vec::new();
-    for r in rows {
-        let name: String = r.try_get("display_name")?;
-        let birth: Option<chrono::NaiveDate> = r.try_get("birth_date")?;
-        if identity_match(ext.cls.patient_name.as_deref(), ext.cls.birth_date, &name, birth) == "matched" {
-            matched.push(r.try_get::<Uuid, _>("id")?);
+    for (id, name, birth) in members {
+        let others: Vec<HouseholdMember<'_>> = members
+            .iter()
+            .filter(|(other_id, _, _)| other_id != id)
+            .map(|(_, n, b)| HouseholdMember {
+                display_name: n,
+                birth_date: *b,
+            })
+            .collect();
+        if identity_match_in_household(
+            page_lines,
+            ext.cls.patient_name.as_deref(),
+            ext.cls.birth_date,
+            name,
+            *birth,
+            &others,
+        ) == "matched"
+        {
+            matched.push(*id);
         }
     }
-    Ok(if matched.len() == 1 {
+    if matched.len() == 1 {
         matched.first().copied()
     } else {
         None
-    })
+    }
 }
 
 // ------------------------------------------------------------- review items ----
