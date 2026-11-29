@@ -1409,13 +1409,14 @@ fn the_newest_lipids_count_by_their_own_date_not_by_their_report() {
 #[tokio::test]
 async fn past_diabetes_is_not_a_current_input_but_prior_ascvd_is_still_an_exclusion() -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
-    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
 
     let seed = seeded().await?;
     let pid = seed.pid("alex");
     let mut conn = seed.db.pool.acquire().await?;
     let scopes = scope_set(all_scopes());
-    let mut diabetes_ids = Vec::new();
+    let src = SrcRef::New(SrcIn::manual(None));
+    let mut resolved_diabetes = None;
     for (text, status, end) in [
         ("Type 2 diabetes", "resolved", None),
         ("Type 2 diabetes", "inactive", Some("2025-01-01")),
@@ -1429,16 +1430,11 @@ async fn past_diabetes_is_not_a_current_input_but_prior_ascvd_is_still_an_exclus
                 "profile_id": pid, "text": text, "clinical_status": status, "onset": "2020-01-01", "abatement": end
             }),
         )?;
-        let id = add_record(
-            &mut conn,
-            &record,
-            &SrcRef::New(SrcIn::manual(None)),
-            RecordOptions::new("person"),
-        )
-        .await?
-        .id;
-        if text == "Type 2 diabetes" {
-            diabetes_ids.push(id);
+        let id = add_record(&mut conn, &record, &src, RecordOptions::new("person"))
+            .await?
+            .id;
+        if text == "Type 2 diabetes" && status == "resolved" {
+            resolved_diabetes = Some(id);
         }
     }
     let past = cardio::facts(&mut conn, cv(), pid, Some("ES"), day(ON), &scopes).await?;
@@ -1446,10 +1442,19 @@ async fn past_diabetes_is_not_a_current_input_but_prior_ascvd_is_still_an_exclus
     assert!(!past.conditions.contains_key("ckd"));
     assert!(past.conditions.contains_key("ascvd"));
 
-    sqlx::query("update condition set clinical_status = 'relapse' where id = $1")
-        .bind(diabetes_ids[0])
-        .execute(&mut *conn)
-        .await?;
+    let relapse = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": pid, "text": "Type 2 diabetes", "clinical_status": "relapse", "onset": "2020-01-01"}),
+    )?;
+    supersede_record(
+        &mut conn,
+        resolved_diabetes.expect("resolved diabetes fixture"),
+        &relapse,
+        &src,
+        "person",
+        "synthetic relapse",
+    )
+    .await?;
     let current = cardio::facts(&mut conn, cv(), pid, Some("ES"), day(ON), &scopes).await?;
     assert!(current.conditions.contains_key("diabetes"));
     Ok(())
