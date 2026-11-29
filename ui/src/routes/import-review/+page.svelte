@@ -322,13 +322,14 @@
 	const count = (...kinds: string[]) => items.filter((i) => kinds.includes(i.kind)).length;
 	// A connector pull runs no import job: the tile then names the newest FHIR document itself.
 	const fhir = $derived(fhirTileSource(latest('import.fhir_bundle'), queue.data?.fhirDoc ?? null));
-	const tiles = $derived([
+	// Each count says what it counts ("3 to review"): a bare 0 under a finished import read as "nothing happened".
+	const tiles = $derived<{ k: string; d: JobInfo | null; doc?: DocumentSummary | null; n: number | null; sub?: string }[]>([
 		{ k: 'i2_in_lab', d: latest('import.pdf'), doc: latestDoc('lab_report'), n: count('candidate_row', 'document_identity', 'amended_report', 'pending_document') },
-		// An Apple Health export goes straight in; nothing from it waits for review.
-		{ k: 'i2_in_apple', d: latest('import.apple_health'), doc: (queue.data?.docs ?? []).find((x) => x.flags?.apple_health) ?? null, n: 0 },
+		// An Apple Health export goes straight in; nothing from it waits for review, so the tile has no count.
+		{ k: 'i2_in_apple', d: latest('import.apple_health'), doc: (queue.data?.docs ?? []).find((x) => x.flags?.apple_health) ?? null, n: null },
 		{ k: 'i2_in_fhir', d: fhir.job, doc: fhir.doc, n: count(...FHIR_ITEM_KINDS) },
 		{ k: 'i2_in_genome', d: latest('import.genome_facts'), doc: latestDoc('genomics'), n: count('genome_reinterpretation') },
-		{ k: 'i2_in_agent', d: null, n: count('agent_proposal'), sub: 'write:propose' },
+		{ k: 'i2_in_agent', d: null, n: count('agent_proposal'), sub: t('i2_in_agent_d') },
 	]);
 	// v0.2: one Inbox tile, as the mockup draws it: how many sources, how many failing, and the held mail
 	// (the server's count). The per-source detail lives on the Inbox screen. No inbox yet: a setup tile.
@@ -433,30 +434,25 @@
 
 <div class="inbox">
 	{#each tiles as b (b.k)}
+		{@const sub = b.sub ?? (ready ? jobLine(b.d, b.doc) : '')}
 		<div class="ib">
-			<div style="min-width:0">
-				<div style="font-weight:600;font-size:12.5px">{t(b.k)}</div>
-				<div class="dim" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{b.sub ?? (ready ? jobLine(b.d, b.doc) : '')}&nbsp;</div>
-			</div>
-			{#if !ready}<span class="c dim" aria-label={t('loading')}>—</span>{:else if b.n != null}<span class="c" style="color:{b.n ? 'var(--watch)' : 'var(--dim)'}" aria-label="{b.n} {t('i2_open_items')}">{b.n}</span>{/if}
+			<div class="ibt">{t(b.k)}</div>
+			{#if !ready}<span class="c dim" aria-label={t('loading')}>—</span>{:else if b.n != null}<span class="cnt"><span class="c" style="color:{b.n ? 'var(--watch)' : 'var(--dim)'}">{b.n}</span> <span class="cw">{t('i2_tile_review')}</span></span>{/if}
+			<div class="ibs dim" title={sub || undefined}>{sub}&nbsp;</div>
 		</div>
 	{/each}
 	{#if ready && inbox && !inbox.sources}
 		<a class="ib lnkt" href="/inbox">
-			<div style="min-width:0">
-				<div style="font-weight:600;font-size:12.5px">{t('i2_inbox_tile')}</div>
-				<div class="dim" style="font-size:11px">{t('fu_tile_setup')}</div>
-			</div>
+			<div class="ibt">{t('i2_inbox_tile')}</div>
+			<div class="ibs dim" style="white-space:normal">{t('fu_tile_setup')}</div>
 		</a>
 	{:else}
 		<a class="ib lnkt" href="/inbox">
-			<div style="min-width:0">
-				<div style="font-weight:600;font-size:12.5px">{t('i2_inbox_tile')}</div>
-				<div class="dim" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
-					{#if inbox}{tp('fu_tile_sources', inbox.sources)}{#if inbox.failing}{' · '}<span style="color:var(--out)">{tf('fu_tile_failing', { n: inbox.failing })}</span>{/if}{/if}&nbsp;
-				</div>
+			<div class="ibt">{t('i2_inbox_tile')}</div>
+			{#if inbox}<span class="cnt"><span class="c" style="color:{inbox.held ? 'var(--watch)' : 'var(--dim)'}">{inbox.held}</span> <span class="cw">{t('i2_in_held')}</span></span>{:else}<span class="c dim" aria-label={t('loading')}>—</span>{/if}
+			<div class="ibs dim">
+				{#if inbox}{tp('fu_tile_sources', inbox.sources)}{#if inbox.failing}{' · '}<span style="color:var(--out)">{tf('fu_tile_failing', { n: inbox.failing })}</span>{/if}{/if}&nbsp;
 			</div>
-			{#if inbox}<span class="c" style="color:{inbox.held ? 'var(--watch)' : 'var(--dim)'}" title={t('fu_quarantine')} aria-label="{inbox.held} {t('fu_quarantine')}">{inbox.held}</span>{:else}<span class="c dim" aria-label={t('loading')}>—</span>{/if}
 		</a>
 	{/if}
 </div>
@@ -785,6 +781,43 @@
 	.inbox .ib {
 		flex: 1 1 170px;
 		min-width: 0;
+	}
+	/* Title and count on the first line; the newest import under them, across the whole tile, so the word
+	   under the count never takes the file name's room. */
+	.inbox .ib {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		column-gap: 9px;
+		row-gap: 1px;
+		align-content: center;
+	}
+	.inbox .ibt {
+		font-weight: 600;
+		font-size: 12.5px;
+		align-self: center;
+	}
+	.inbox .ibs {
+		grid-column: 1 / -1;
+		font-size: 11px;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.inbox .ib > .c {
+		margin-left: 0;
+		align-self: center;
+	}
+	.inbox .cnt {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		align-self: center;
+		line-height: 1.15;
+	}
+	.inbox .cw {
+		font-size: 10px;
+		color: var(--dim);
+		white-space: nowrap;
 	}
 	@media (max-width: 1100px) {
 		.imp {
