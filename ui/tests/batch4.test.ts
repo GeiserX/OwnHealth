@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import {
 	conflictValue,
 	inboxSummary,
+	isInbox,
+	clinvarFailing,
 	manageable,
 	othersGrouped,
 	proposalDefaultKeep,
@@ -122,6 +124,17 @@ test('inbox summary tile: the weekly ClinVar check the app adds by itself is not
 	// a fresh install after a genome import: only the automatic check, so the tile still says "set up in Inbox"
 	assert.deepEqual(inboxSummary([s({ kind: 'clinvar', consecutive_failures: 2, quarantined: undefined })]), { sources: 0, failing: 0, held: 0 });
 	assert.deepEqual(inboxSummary([s({ kind: 'clinvar', consecutive_failures: 1 }), s({ kind: 'folder', consecutive_failures: 1 })]), { sources: 1, failing: 1, held: 0 });
+});
+
+test('the ClinVar check is no inbox, and only a check that is on and failing reads as failing', () => {
+	const s = (o: object) => ({ kind: 'clinvar', enabled: true, consecutive_failures: 0, ...o });
+	assert.equal(isInbox({ kind: 'clinvar' }), false);
+	assert.equal(isInbox({ kind: 'email' }), true);
+	assert.equal(clinvarFailing(null), false);
+	assert.equal(clinvarFailing([s({})]), false);
+	assert.equal(clinvarFailing([s({ consecutive_failures: 2 })]), true);
+	assert.equal(clinvarFailing([s({ consecutive_failures: 2, enabled: false })]), false, 'switched off');
+	assert.equal(clinvarFailing([s({ kind: 'email', consecutive_failures: 2 })]), false, 'an inbox failing is the Inbox tile');
 });
 
 test('share: only PDFs and images are sent', () => {

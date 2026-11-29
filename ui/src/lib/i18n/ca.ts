@@ -368,6 +368,7 @@ export const ca: Table = {
 	i2_in_later_d: "també Paperless-ngx",
 	i2_in_none: "encara no s'ha importat res",
 	i2_tile_review: "per revisar",
+	i2_cv_failing: "la revisió de ClinVar falla",
 	i2_in_held: "en quarantena",
 	i2_queue_empty: "No hi ha res pendent de revisar en aquest perfil.",
 	i2_no_doc_rows: "Cap fila de document no espera revisió; els altres elements oberts són a sota.",

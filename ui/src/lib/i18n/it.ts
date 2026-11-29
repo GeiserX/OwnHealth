@@ -368,6 +368,7 @@ export const it: Table = {
 	i2_in_later_d: "anche Paperless-ngx",
 	i2_in_none: "ancora niente importato",
 	i2_tile_review: "da rivedere",
+	i2_cv_failing: "il controllo ClinVar non riesce",
 	i2_in_held: "in quarantena",
 	i2_queue_empty: "Niente da rivedere per questo profilo.",
 	i2_no_doc_rows: "Nessuna riga di documento in attesa di revisione; gli altri elementi aperti sono sotto.",

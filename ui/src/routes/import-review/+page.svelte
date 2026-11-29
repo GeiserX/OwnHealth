@@ -24,7 +24,7 @@
 	import type { InboxSource } from '#lib/api/inbox';
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
-	import { FHIR_ITEM_KINDS, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
+	import { FHIR_ITEM_KINDS, clinvarFailing, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -51,7 +51,7 @@
 	const THRESHOLD = 0.95;
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
-	const queue = new Loader<{ items: ReviewItem[]; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
+	const queue = new Loader<{ items: ReviewItem[]; openByKind: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
@@ -96,7 +96,7 @@
 				// failure leaves the tile at '—' rather than claiming there is no inbox.
 				listInboxes().catch((e) => (e instanceof ApiError && e.status === 403 ? { items: [] as InboxSource[] } : { items: null }))
 			]);
-			return { items: r.items, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
+			return { items: r.items, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
 		}, slug);
 	}
 	$effect(() => {
@@ -319,27 +319,33 @@
 	// this profile's newest job of a kind: the jobs list holds every profile the caller may read
 	const latest = (kind: string) => latestJob(queue.data?.jobs ?? [], kind, prof?.id);
 	const latestDoc = (type: string) => (queue.data?.docs ?? []).find((d) => d.doc_type === type) ?? null;
-	const count = (...kinds: string[]) => items.filter((i) => kinds.includes(i.kind)).length;
+	// the server's count per kind: `items` is one page of the queue (the oldest 100), so a long lab
+	// import would push every newer genome item or proposal out of it and its tile would read 0
+	const count = (...kinds: string[]) => kinds.reduce((n, k) => n + (queue.data?.openByKind?.[k] ?? 0), 0);
 	// A connector pull runs no import job: the tile then names the newest FHIR document itself.
 	const fhir = $derived(fhirTileSource(latest('import.fhir_bundle'), queue.data?.fhirDoc ?? null));
 	// Each count says what it counts ("3 to review"): a bare 0 under a finished import read as "nothing happened".
-	const tiles = $derived<{ k: string; d: JobInfo | null; doc?: DocumentSummary | null; n: number | null; sub?: string }[]>([
+	const tiles = $derived<{ k: string; d: JobInfo | null; doc?: DocumentSummary | null; n: number | null; sub?: string; warn?: string }[]>([
 		{ k: 'i2_in_lab', d: latest('import.pdf'), doc: latestDoc('lab_report'), n: count('candidate_row', 'document_identity', 'amended_report', 'pending_document') },
-		// An Apple Health export goes straight in; nothing from it waits for review, so the tile has no count.
+		// An Apple Health export's own records go straight in. Its clinical records (clinical-records/*.json)
+		// are FHIR: the ones that need a look wait as fhir_unmapped and count on the FHIR / IPS tile, so this
+		// tile has no count of its own.
 		{ k: 'i2_in_apple', d: latest('import.apple_health'), doc: (queue.data?.docs ?? []).find((x) => x.flags?.apple_health) ?? null, n: null },
 		{ k: 'i2_in_fhir', d: fhir.job, doc: fhir.doc, n: count(...FHIR_ITEM_KINDS) },
-		{ k: 'i2_in_genome', d: latest('import.genome_facts'), doc: latestDoc('genomics'), n: count('genome_reinterpretation') },
+		// the weekly ClinVar check is no inbox, so its failure shows here, with what it finds
+		{ k: 'i2_in_genome', d: latest('import.genome_facts'), doc: latestDoc('genomics'), n: count('genome_reinterpretation'), warn: clinvarFailing(queue.data?.sources) ? t('i2_cv_failing') : undefined },
 		{ k: 'i2_in_agent', d: null, n: count('agent_proposal'), sub: t('i2_in_agent_d') },
 	]);
 	// v0.2: one Inbox tile, as the mockup draws it: how many sources, how many failing, and the held mail
 	// (the server's count). The per-source detail lives on the Inbox screen. No inbox yet: a setup tile.
 	const ready = $derived(!!queue.data);
 	const inbox = $derived(queue.data ? inboxSummary(queue.data.sources) : null);
-	function jobLine(j: JobInfo | null, d?: DocumentSummary | null): string {
+	// The newest import's file name and day, apart: a long name gives way, the day always shows.
+	function jobParts(j: JobInfo | null, d?: DocumentSummary | null): { name: string | null; when: string | null } {
 		const doc = j?.document_id ? (queue.data?.docs ?? []).find((x) => x.id === j.document_id) : d;
 		const name = j?.filename ?? (doc ? plain(doc.filename) : null);
 		const when = j ? day(j.finished_at ?? j.created_at) : doc?.collected_at ? day(doc.collected_at) : null;
-		return name || when ? [name, when].filter(Boolean).join(' · ') : t('i2_in_none');
+		return { name: name || null, when };
 	}
 
 	const docLabel = (d: DocumentSummary) => `${plain(d.filename) || d.provider_name || d.id.slice(0, 8)}`;
@@ -434,17 +440,22 @@
 
 <div class="inbox">
 	{#each tiles as b (b.k)}
-		{@const sub = b.sub ?? (ready ? jobLine(b.d, b.doc) : '')}
+		{@const job = b.sub == null && ready ? jobParts(b.d, b.doc) : null}
 		<div class="ib">
 			<div class="ibt">{t(b.k)}</div>
 			{#if !ready}<span class="c dim" aria-label={t('loading')}>—</span>{:else if b.n != null}<span class="cnt"><span class="c" style="color:{b.n ? 'var(--watch)' : 'var(--dim)'}">{b.n}</span> <span class="cw">{t('i2_tile_review')}</span></span>{/if}
-			<div class="ibs dim" title={sub || undefined}>{sub}&nbsp;</div>
+			{#if job && (job.name || job.when)}
+				<div class="ibs dim job" title={[job.name, job.when].filter(Boolean).join(' · ')}>{#if job.name}<span class="nm">{job.name}</span>{/if}{#if job.name && job.when}<span class="dt">&nbsp;·&nbsp;</span>{/if}{#if job.when}<span class="dt">{job.when}</span>{/if}</div>
+			{:else}
+				<div class="ibs dim wrap">{b.sub ?? (ready ? t('i2_in_none') : '')}&nbsp;</div>
+			{/if}
+			{#if b.warn}<div class="ibw">{b.warn}</div>{/if}
 		</div>
 	{/each}
 	{#if ready && inbox && !inbox.sources}
 		<a class="ib lnkt" href="/inbox">
 			<div class="ibt">{t('i2_inbox_tile')}</div>
-			<div class="ibs dim" style="white-space:normal">{t('fu_tile_setup')}</div>
+			<div class="ibs dim wrap">{t('fu_tile_setup')}</div>
 		</a>
 	{:else}
 		<a class="ib lnkt" href="/inbox">
@@ -783,13 +794,14 @@
 		min-width: 0;
 	}
 	/* Title and count on the first line; the newest import under them, across the whole tile, so the word
-	   under the count never takes the file name's room. */
+	   under the count never takes the file name's room. The tiles of one row share a height, and the
+	   newest-import lines sit at its bottom, so they line up when a long title wraps onto two lines. */
 	.inbox .ib {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr) auto;
 		column-gap: 9px;
 		row-gap: 1px;
-		align-content: center;
+		align-content: space-between;
 	}
 	.inbox .ibt {
 		font-weight: 600;
@@ -799,9 +811,30 @@
 	.inbox .ibs {
 		grid-column: 1 / -1;
 		font-size: 11px;
+		min-width: 0;
+	}
+	/* a file name gives way to the day, which a phone (no hover for the title) must still show */
+	.inbox .ibs.job {
+		display: flex;
 		white-space: nowrap;
+	}
+	.inbox .ibs.job .nm {
+		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+	.inbox .ibs.job .dt {
+		flex-shrink: 0;
+	}
+	/* a sentence (the agent channel, set up in Inbox) wraps onto a second line instead of losing its end */
+	.inbox .ibs.wrap {
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+	.inbox .ibw {
+		grid-column: 1 / -1;
+		font-size: 11px;
+		color: var(--out);
 	}
 	.inbox .ib > .c {
 		margin-left: 0;
