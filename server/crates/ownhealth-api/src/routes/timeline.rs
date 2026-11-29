@@ -80,8 +80,11 @@ struct Words {
     /// A document type (`document.doc_type`) as a title; any other type is `document`.
     doc_types: &'static [(&'static str, &'static str)],
     document: &'static str,
-    /// Stored status words (condition verification, medication status) in this language.
+    /// Stored status words (condition verification and clinical status, medication status) in this language.
     enums: &'static [(&'static str, &'static str)],
+    /// A diagnosis with the day it ended, and one recorded as resolved on a day nobody knows.
+    resolved_on: &'static str,
+    resolved_undated: &'static str,
 }
 
 const EN: Words = Words {
@@ -103,7 +106,16 @@ const EN: Words = Words {
         ("ecg", "ECG"),
     ],
     document: "Document",
-    enums: &[("on-hold", "paused"), ("entered-in-error", "entered in error")],
+    enums: &[
+        ("confirmed", "confirmed by a doctor"),
+        ("provisional", "suspected, not confirmed"),
+        ("unconfirmed", "suspected, not confirmed"),
+        ("on-hold", "paused"),
+        ("entered-in-error", "entered in error"),
+        ("remission", "in remission"),
+    ],
+    resolved_on: "resolved on {date}",
+    resolved_undated: "resolved, date unknown",
 };
 
 const ES: Words = Words {
@@ -126,9 +138,9 @@ const ES: Words = Words {
     ],
     document: "Documento",
     enums: &[
-        ("confirmed", "confirmado"),
-        ("provisional", "provisional"),
-        ("unconfirmed", "sin confirmar"),
+        ("confirmed", "confirmado por un médico"),
+        ("provisional", "sospecha, sin confirmar"),
+        ("unconfirmed", "sospecha, sin confirmar"),
         ("differential", "diferencial"),
         ("refuted", "descartado"),
         ("entered-in-error", "registrado por error"),
@@ -138,7 +150,11 @@ const ES: Words = Words {
         ("stopped", "terminado"),
         ("completed", "completado"),
         ("intended", "previsto"),
+        ("inactive", "inactivo"),
+        ("remission", "en remisión"),
     ],
+    resolved_on: "resuelto el {date}",
+    resolved_undated: "resuelto, fecha desconocida",
 };
 
 const DE: Words = Words {
@@ -161,9 +177,9 @@ const DE: Words = Words {
     ],
     document: "Dokument",
     enums: &[
-        ("confirmed", "bestätigt"),
-        ("provisional", "vorläufig"),
-        ("unconfirmed", "unbestätigt"),
+        ("confirmed", "ärztlich bestätigt"),
+        ("provisional", "vermutet, nicht bestätigt"),
+        ("unconfirmed", "vermutet, nicht bestätigt"),
         ("differential", "Differenzialdiagnose"),
         ("refuted", "ausgeschlossen"),
         ("entered-in-error", "irrtümlich erfasst"),
@@ -173,7 +189,11 @@ const DE: Words = Words {
         ("stopped", "beendet"),
         ("completed", "abgeschlossen"),
         ("intended", "geplant"),
+        ("inactive", "inaktiv"),
+        ("remission", "in Remission"),
     ],
+    resolved_on: "abgeklungen am {date}",
+    resolved_undated: "abgeklungen, Datum unbekannt",
 };
 
 const FR: Words = Words {
@@ -196,9 +216,9 @@ const FR: Words = Words {
     ],
     document: "Document",
     enums: &[
-        ("confirmed", "confirmé"),
-        ("provisional", "provisoire"),
-        ("unconfirmed", "non confirmé"),
+        ("confirmed", "confirmé par un médecin"),
+        ("provisional", "soupçon, non confirmé"),
+        ("unconfirmed", "soupçon, non confirmé"),
         ("differential", "différentiel"),
         ("refuted", "écarté"),
         ("entered-in-error", "saisi par erreur"),
@@ -208,7 +228,11 @@ const FR: Words = Words {
         ("stopped", "terminé"),
         ("completed", "terminé"),
         ("intended", "prévu"),
+        ("inactive", "inactif"),
+        ("remission", "en rémission"),
     ],
+    resolved_on: "résolu le {date}",
+    resolved_undated: "résolu, date inconnue",
 };
 
 const CA: Words = Words {
@@ -231,9 +255,9 @@ const CA: Words = Words {
     ],
     document: "Document",
     enums: &[
-        ("confirmed", "confirmat"),
-        ("provisional", "provisional"),
-        ("unconfirmed", "sense confirmar"),
+        ("confirmed", "confirmat per un metge"),
+        ("provisional", "sospita, sense confirmar"),
+        ("unconfirmed", "sospita, sense confirmar"),
         ("differential", "diferencial"),
         ("refuted", "descartat"),
         ("entered-in-error", "registrat per error"),
@@ -243,7 +267,11 @@ const CA: Words = Words {
         ("stopped", "acabat"),
         ("completed", "completat"),
         ("intended", "previst"),
+        ("inactive", "inactiu"),
+        ("remission", "en remissió"),
     ],
+    resolved_on: "resolt el {date}",
+    resolved_undated: "resolt, data desconeguda",
 };
 
 const IT: Words = Words {
@@ -266,9 +294,9 @@ const IT: Words = Words {
     ],
     document: "Documento",
     enums: &[
-        ("confirmed", "confermato"),
-        ("provisional", "provvisorio"),
-        ("unconfirmed", "non confermato"),
+        ("confirmed", "confermato da un medico"),
+        ("provisional", "sospetto, non confermato"),
+        ("unconfirmed", "sospetto, non confermato"),
         ("differential", "differenziale"),
         ("refuted", "escluso"),
         ("entered-in-error", "inserito per errore"),
@@ -278,7 +306,11 @@ const IT: Words = Words {
         ("stopped", "terminato"),
         ("completed", "completato"),
         ("intended", "previsto"),
+        ("inactive", "inattivo"),
+        ("remission", "in remissione"),
     ],
+    resolved_on: "risolto il {date}",
+    resolved_undated: "risolto, data sconosciuta",
 };
 
 const PT: Words = Words {
@@ -301,9 +333,9 @@ const PT: Words = Words {
     ],
     document: "Documento",
     enums: &[
-        ("confirmed", "confirmado"),
-        ("provisional", "provisório"),
-        ("unconfirmed", "não confirmado"),
+        ("confirmed", "confirmado por um médico"),
+        ("provisional", "suspeita, sem confirmação"),
+        ("unconfirmed", "suspeita, sem confirmação"),
         ("differential", "diferencial"),
         ("refuted", "excluído"),
         ("entered-in-error", "registado por erro"),
@@ -313,7 +345,11 @@ const PT: Words = Words {
         ("stopped", "terminado"),
         ("completed", "concluído"),
         ("intended", "previsto"),
+        ("inactive", "inativo"),
+        ("remission", "em remissão"),
     ],
+    resolved_on: "resolvido em {date}",
+    resolved_undated: "resolvido, data desconhecida",
 };
 
 /// The words of every registry language, read with `langs::pick`.
@@ -361,6 +397,8 @@ pub fn phrases() -> Value {
             w.visit,
             w.imaging,
             w.document,
+            w.resolved_on,
+            w.resolved_undated,
         ];
         v.extend(w.doc_types.iter().map(|(_, t)| *t));
         v.extend(w.enums.iter().map(|(_, t)| *t));
@@ -553,12 +591,20 @@ async fn records(
     if want.contains("diagnosis") {
         let sql = format!(
             "select c.text, c.code_system, c.code, coalesce(c.onset, c.effective_at::date) as day, \
-             c.verification_status, c.src_id, s.label from condition c join src s on s.id = c.src_id \
-             where c.profile_id = $1 and {}",
+             c.verification_status, c.clinical_status, c.abatement, c.src_id, s.label from condition c \
+             join src s on s.id = c.src_id where c.profile_id = $1 and {}",
             live("c", sens)
         );
         for r in rows(conn, &sql, pid).await? {
-            let detail = joined(&[coded(&r)?, t.word(text(&r, "verification_status")?)]);
+            // a diagnosis that is over says so, and says when the day it ended is not known
+            let status = text(&r, "clinical_status")?;
+            let over = match (day(&r, "abatement")?, status.as_deref()) {
+                (Some(end), _) => Some(t.resolved_on.replace("{date}", &py_date(&end))),
+                (None, Some("resolved")) => Some(t.resolved_undated.to_string()),
+                (None, Some("inactive" | "remission")) => t.word(status),
+                _ => None,
+            };
+            let detail = joined(&[coded(&r)?, t.word(text(&r, "verification_status")?), over]);
             out.push(event(
                 day(&r, "day")?,
                 "diagnosis",
