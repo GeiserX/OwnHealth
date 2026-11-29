@@ -578,3 +578,94 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn doctor_confirmation_requires_an_explicit_attestation() -> R {
+    let a = app().await?;
+    let url = "/profiles/lucia/records/allergy";
+    let (status, old) = post(&a, "alex", url, json!({"substance": "Synthetic latex"})).await?;
+    assert_eq!(status, StatusCode::CREATED, "{old}");
+    assert_eq!(old["detail"]["verification_status"], "confirmed");
+    assert_eq!(old["detail"]["doctor_confirmed"], Value::Null);
+
+    let correct_url = format!("{url}/{}/correct", old["id"].as_str().unwrap_or_default());
+    let (status, corrected) = post(
+        &a,
+        "alex",
+        &correct_url,
+        json!({"substance": "Synthetic latex", "verification_status": "confirmed", "doctor_confirmed": true}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{corrected}");
+    assert_eq!(corrected["detail"]["doctor_confirmed"], true);
+    let (_, listed) = get(&a, "alex", url).await?;
+    assert_eq!(listed["items"][0]["detail"]["doctor_confirmed"], true);
+
+    let next = format!("{url}/{}/correct", corrected["id"].as_str().unwrap_or_default());
+    let (status, suspected) = post(
+        &a,
+        "alex",
+        &next,
+        json!({"substance": "Synthetic latex", "verification_status": "unconfirmed"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{suspected}");
+    assert_eq!(suspected["detail"]["doctor_confirmed"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_status_codes_are_checked_and_legacy_codes_can_be_kept() -> R {
+    let a = app().await?;
+    let condition = "/profiles/lucia/records/condition";
+    let allergy = "/profiles/lucia/records/allergy";
+    for (url, body) in [
+        (
+            condition,
+            json!({"text": "Synthetic eczema", "clinical_status": "legacy"}),
+        ),
+        (
+            condition,
+            json!({"text": "Synthetic eczema", "verification_status": "legacy"}),
+        ),
+        (
+            allergy,
+            json!({"substance": "Synthetic latex", "clinical_status": "legacy"}),
+        ),
+        (
+            allergy,
+            json!({"substance": "Synthetic latex", "verification_status": "legacy"}),
+        ),
+    ] {
+        let (status, out) = post(&a, "alex", url, body).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
+    }
+
+    let (status, item) = post(&a, "alex", allergy, json!({"substance": "Synthetic latex"})).await?;
+    assert_eq!(status, StatusCode::CREATED, "{item}");
+    let id: Uuid = item["id"].as_str().unwrap_or_default().parse()?;
+    sqlx::query("update allergy set clinical_status = 'legacy', verification_status = 'legacy' where id = $1")
+        .bind(id)
+        .execute(&a.rt.pool)
+        .await?;
+    let url = format!("{allergy}/{id}/correct");
+    let (status, refused) = post(
+        &a,
+        "alex",
+        &url,
+        json!({"substance": "Synthetic latex", "verification_status": "another-legacy"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, saved) = post(
+        &a,
+        "alex",
+        &url,
+        json!({"substance": "Synthetic latex corrected", "verification_status": "legacy"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(saved["detail"]["verification_status"], "legacy");
+    assert_eq!(saved["detail"]["clinical_status"], "legacy");
+    Ok(())
+}

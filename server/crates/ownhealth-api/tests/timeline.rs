@@ -695,3 +695,65 @@ async fn a_study_names_only_a_report_its_reader_may_see_on_its_record() -> R {
     assert_eq!(document_ids(&out), [kept.to_string()], "{out}");
     Ok(())
 }
+
+#[tokio::test]
+async fn dated_diagnoses_keep_their_stored_status() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    for status in ["resolved", "inactive", "remission"] {
+        record(
+            &mut tx,
+            "condition",
+            json!({"profile_id": alex, "text": status, "clinical_status": status,
+                   "onset": "2021-11-09", "abatement": "2022-05-07"}),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    for (lang, labels, end) in [
+        ("en", ["resolved", "inactive", "in remission"], "ended on 2022-05-07"),
+        ("es", ["resuelto", "inactivo", "en remisión"], "finalizó el 2022-05-07"),
+    ] {
+        let (status, out) = a
+            .get("alex", &format!("/profiles/alex/timeline?types=diagnosis&lang={lang}"))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let ev = events(&out);
+        for (title, label) in ["resolved", "inactive", "remission"].into_iter().zip(labels) {
+            let item = ev.iter().find(|event| event["title"] == title).expect(title);
+            assert!(strs(item, "detail").ends_with(&format!("{label} · {end}")), "{item}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmation_without_a_known_confirmer_is_generic() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let r = RecordIn::from_json(
+        "condition",
+        json!({"profile_id": alex, "text": "Synthetic FHIR diagnosis", "verification_status": "confirmed",
+               "onset": "2021-11-09"}),
+    )?;
+    let src = SrcIn {
+        import_ref: Some("Condition/synthetic-confirmation".into()),
+        ..SrcIn::new("fhir_import")
+    };
+    add_record(&mut tx, &r, &SrcRef::New(src), RecordOptions::new("person")).await?;
+    tx.commit().await?;
+    for (lang, label) in [("en", "confirmed"), ("es", "confirmado")] {
+        let (_, out) = a
+            .get("alex", &format!("/profiles/alex/timeline?types=diagnosis&lang={lang}"))
+            .await?;
+        let ev = events(&out);
+        let item = ev
+            .iter()
+            .find(|event| event["title"] == "Synthetic FHIR diagnosis")
+            .expect("import");
+        assert_eq!(item["detail"], label);
+    }
+    Ok(())
+}

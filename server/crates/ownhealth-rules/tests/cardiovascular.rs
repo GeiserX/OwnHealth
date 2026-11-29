@@ -1405,3 +1405,52 @@ fn the_newest_lipids_count_by_their_own_date_not_by_their_report() {
     let items = run("score2", &[newer, old], &born(1971, Sex::Male), &facts(), &[]);
     assert_eq!(reason(&items).0, "marked_risk_factor", "{items:?}");
 }
+
+#[tokio::test]
+async fn past_diabetes_is_not_a_current_input_but_prior_ascvd_is_still_an_exclusion() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+
+    let seed = seeded().await?;
+    let pid = seed.pid("alex");
+    let mut conn = seed.db.pool.acquire().await?;
+    let scopes = scope_set(all_scopes());
+    let mut diabetes_ids = Vec::new();
+    for (text, status, end) in [
+        ("Type 2 diabetes", "resolved", None),
+        ("Type 2 diabetes", "inactive", Some("2025-01-01")),
+        ("Type 2 diabetes", "remission", None),
+        ("Chronic kidney disease", "resolved", Some("2025-01-01")),
+        ("Myocardial infarction", "resolved", Some("2025-01-01")),
+    ] {
+        let record = RecordIn::from_json(
+            "condition",
+            json!({
+                "profile_id": pid, "text": text, "clinical_status": status, "onset": "2020-01-01", "abatement": end
+            }),
+        )?;
+        let id = add_record(
+            &mut conn,
+            &record,
+            &SrcRef::New(SrcIn::manual(None)),
+            RecordOptions::new("person"),
+        )
+        .await?
+        .id;
+        if text == "Type 2 diabetes" {
+            diabetes_ids.push(id);
+        }
+    }
+    let past = cardio::facts(&mut conn, cv(), pid, Some("ES"), day(ON), &scopes).await?;
+    assert!(!past.conditions.contains_key("diabetes"));
+    assert!(!past.conditions.contains_key("ckd"));
+    assert!(past.conditions.contains_key("ascvd"));
+
+    sqlx::query("update condition set clinical_status = 'relapse' where id = $1")
+        .bind(diabetes_ids[0])
+        .execute(&mut *conn)
+        .await?;
+    let current = cardio::facts(&mut conn, cv(), pid, Some("ES"), day(ON), &scopes).await?;
+    assert!(current.conditions.contains_key("diabetes"));
+    Ok(())
+}
