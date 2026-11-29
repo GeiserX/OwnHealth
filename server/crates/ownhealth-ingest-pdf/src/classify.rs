@@ -233,6 +233,9 @@ const LABELS: [(&str, &[&str]); 8] = [
             "1er apellido",
             "1o apellido",
             "apellido 1",
+            // longer than the `paciente` inside them, so the surname label is read first
+            "apellido del paciente",
+            "apellido de la paciente",
         ],
     ),
     ("surname2", &["segundo apellido", "2o apellido", "apellido 2"]),
@@ -1521,13 +1524,17 @@ mod tests {
             "mismatch"
         );
         // the patient's own long label still reads, and names the kind of its value
-        assert_eq!(
-            against_full_name(&[
-                "Apellidos del paciente: RIVERA ORTEGA   Nombre: ALEX",
-                "F. Nac: 14/05/1979"
-            ]),
-            "matched"
-        );
+        for label in [
+            "Apellidos del paciente",
+            "Apellido del paciente",
+            "Apellido de la paciente",
+        ] {
+            assert_eq!(
+                against_full_name(&[&format!("{label}: RIVERA ORTEGA   Nombre: ALEX"), "F. Nac: 14/05/1979"]),
+                "matched",
+                "{label}"
+            );
+        }
         assert_eq!(
             page(&["Nombre del paciente: ALEX RIVERA ORTEGA"])
                 .patient_name
