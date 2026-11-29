@@ -176,6 +176,9 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
                     "genome_sensitive_agents".into(),
                     json!(perm.profile.genome_sensitive_agents),
                 );
+                // the form that corrects a profile shows its birth date; only to those who may correct it
+                let birth = perm.profile.birth_date.filter(|_| household::can_manage(perm));
+                obj.insert("birth_date".into(), json!(birth));
             }
             row
         })
@@ -289,11 +292,7 @@ async fn add_relative(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
     let mut c = Check::body();
     c.len("display_name", Some(&body.display_name), 1, 80)
         .literal("role", Some(&body.role), &["guardian", "caregiver"])
-        .literal(
-            "relationship",
-            body.relationship.as_deref(),
-            &["partner", "child", "parent", "other"],
-        );
+        .literal("relationship", body.relationship.as_deref(), &household::RELATIONSHIPS);
     let birth = date_field(&mut c, "birth_date", body.birth_date.as_deref());
     c.literal(
         "sex_at_birth",
@@ -589,6 +588,110 @@ async fn delete_grant(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
     .await?;
     tx.commit().await?;
     ok(json!({"ok": true}))
+}
+
+// ------------------------------------------------------------- the person ----
+
+#[derive(Debug, Deserialize)]
+struct IdentityIn {
+    display_name: String,
+    #[serde(default)]
+    birth_date: Option<String>,
+    #[serde(default)]
+    sex_at_birth: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+}
+
+/// Correct a profile's name, birth date, sex at birth and country: a typo there sets the wrong
+/// reference ranges and makes the person's own lab reports look like someone else's. All four are
+/// replaced (absent or null clears the three optional ones); the slug stays. Whoever manages the
+/// profile, with step-up. A minor's birth date cannot be cleared or moved to an adult age: the findings
+/// withheld from minors would then show (409 `minor`). A person who corrects their own name renames
+/// their login too, and the household while it carries the old name. Documents already imported are
+/// not matched again. The audit row names each field that changed, the codes with their old and new
+/// value; a request that changes nothing writes none.
+async fn put_identity(
+    State(rt): State<Runtime>,
+    SessionCaller(p): SessionCaller,
+    Path(profile): Path<String>,
+    Body(body): Body<IdentityIn>,
+) -> R {
+    let mut c = Check::body();
+    c.len("display_name", Some(&body.display_name), 1, 80);
+    let birth = date_field(&mut c, "birth_date", body.birth_date.as_deref());
+    c.literal(
+        "sex_at_birth",
+        body.sex_at_birth.as_deref(),
+        &["female", "male", "unknown"],
+    )
+    .len("country", body.country.as_deref(), 2, 2)
+    .done()?;
+    person_fields(birth, body.country.as_deref())?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = manage(&mut tx, &p, &profile).await?;
+    // the birth date as it is now, under the row lock that set_identity takes again
+    let born: Option<NaiveDate> = sqlx::query_scalar("select birth_date from profile where id = $1 for update")
+        .bind(perm.profile.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let today = ownhealth_core::access::today();
+    let aom = majority(&mut tx, perm.profile.household_id).await?;
+    let minor_with = |birth_date: Option<NaiveDate>| {
+        let mut who = perm.profile.clone();
+        who.birth_date = birth_date;
+        who.is_minor(today, aom)
+    };
+    if minor_with(born) && !minor_with(birth) {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "minor",
+            "A minor's birth date cannot be removed or moved to an adult age: the findings withheld from minors would show.",
+        ));
+    }
+    step_up(&mut tx, &p).await?;
+    let (before, after) = household::set_identity(
+        &mut tx,
+        perm.profile.id,
+        &household::Identity {
+            display_name: body.display_name,
+            birth_date: birth,
+            sex_at_birth: body.sex_at_birth,
+            country: body.country.map(|c| c.to_ascii_uppercase()),
+        },
+    )
+    .await
+    .map_err(fail)?;
+    let mut changes = after.changes(&before);
+    if let (Some(me), Some(own)) = (p.user_id, perm.profile.user_id)
+        && me == own
+    {
+        let follows = household::follow_own_name(
+            &mut tx,
+            me,
+            perm.profile.household_id,
+            &before.display_name,
+            &after.display_name,
+        )
+        .await
+        .map_err(fail)?;
+        changes.extend(follows);
+    }
+    if !changes.is_empty() {
+        let summary: Vec<&str> = changes.iter().map(|(_, part)| part.as_str()).collect();
+        audit(
+            &mut tx,
+            &p,
+            Audit {
+                args_summary: Some(summary.join(";")),
+                ..Audit::new("profile_change", "PUT /api/profiles/identity", Some(perm.profile.id))
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    let changed: Vec<&str> = changes.iter().map(|(k, _)| *k).collect();
+    ok(json!({"ok": true, "slug": perm.profile.slug, "changed": changed}))
 }
 
 // ------------------------------------------------------ locks, sensitive switches ----
@@ -1009,6 +1112,7 @@ pub fn router() -> Router<Runtime> {
         .route("/grants", put(put_grant).delete(delete_grant))
         .route("/profiles/{p}/locks", put(put_locks))
         .route("/profiles/{p}/sensitive", put(put_sensitive))
+        .route("/profiles/{p}/identity", put(put_identity))
         .route("/profiles/{p}", delete(delete_profile))
         .route("/account", delete(delete_my_account))
 }
