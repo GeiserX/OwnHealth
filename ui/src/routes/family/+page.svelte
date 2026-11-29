@@ -171,8 +171,13 @@
 {#if form === 'relative'}
 	<form class="card p2form" style="margin-bottom:12px" onsubmit={saveRelative} aria-labelledby="fm-rel-h" use:focusOnOpen={{ oncancel: closeForm }}>
 		<h3 id="fm-rel-h">{t('fm_add')}<span class="r">{t('fm_add_d')}</span></h3>
-		<div class="p2row">
-			<label style="flex:1;min-width:180px">{t('fm_name')}<input class="p2in" bind:value={nr.display_name} required maxlength="80" aria-describedby={sameName ? 'fm-name-d fm-same' : 'fm-name-d'} /></label>
+		<!-- the name and its hints stay one column, so they stay together when the row wraps on a narrow screen -->
+		<div class="p2row" style="align-items:flex-start">
+			<div style="flex:1;min-width:180px;display:grid;gap:4px">
+				<label>{t('fm_name')}<input class="p2in" bind:value={nr.display_name} required maxlength="80" aria-describedby={sameName ? 'fm-name-d fm-same' : 'fm-name-d'} /></label>
+				<div class="note" id="fm-name-d">{t('pid_hint_rel')}</div>
+				{#if sameName}<div class="note" id="fm-same" style="color:var(--watch)">{t('fm_same_name')}</div>{/if}
+			</div>
 			<label>{t('fm_rel')}
 				<select class="p2in" bind:value={nr.relationship}>
 					{#each RELATIONSHIPS as r (r)}<option value={r}>{cap(t('h1_rel_' + r))}</option>{/each}
@@ -185,8 +190,6 @@
 				</select>
 			</label>
 		</div>
-		<div class="note" id="fm-name-d">{t('pid_hint_rel')}</div>
-		{#if sameName}<div class="note" id="fm-same" style="color:var(--watch)">{t('fm_same_name')}</div>{/if}
 		<div class="p2row">
 			<label>{t('i2_birth')}<input class="p2in" type="date" min="1900-01-01" max={today} bind:value={nr.birth_date} /></label>
 			<label>{t('i2_sex')}

@@ -2,7 +2,9 @@
 // the Add relative form say under the name that reports are matched by the name and the birth date; a
 // sister or brother is a relationship of its own; the form starts each new relative at the default
 // relationship again; and Settings corrects a managed profile's name and birth date, keeps its slug and
-// says that documents already imported are not checked again. In both languages.
+// says that documents already imported are not checked again. The edit form shows its own problems next to
+// Save (no name, a name another profile has, a minor's birth date that would lift the minor rule), and a
+// save that changes nothing shows no note. In both languages.
 import { expect, test, type Page } from '@playwright/test';
 
 const CASES = [
@@ -22,7 +24,11 @@ const CASES = [
 		saveId: 'Guardar',
 		saved: 'Guardado. Los documentos ya importados no se vuelven a comprobar.',
 		slug: (s: string) => `El nombre corto ${s} no cambia.`,
-		yourName: 'Tu nombre'
+		yourName: 'Tu nombre',
+		nameNeeded: 'Hace falta un nombre.',
+		sameName: 'Otro perfil tiene este nombre.',
+		minor: 'Mientras esta persona sea menor, la fecha de nacimiento no se puede quitar ni cambiar a una edad adulta',
+		link: 'Importar y revisar'
 	},
 	{
 		lang: 'en',
@@ -40,7 +46,11 @@ const CASES = [
 		saveId: 'Save',
 		saved: 'Saved. Documents already imported are not checked again.',
 		slug: (s: string) => `The short name ${s} stays the same.`,
-		yourName: 'Your name'
+		yourName: 'Your name',
+		nameNeeded: 'A name is needed.',
+		sameName: 'Another profile has this name.',
+		minor: 'While this person is a minor, the birth date cannot be removed or moved to an adult age',
+		link: 'Import & review'
 	}
 ] as const;
 
@@ -133,10 +143,84 @@ for (const c of CASES) {
 		const audit = await (await page.request.get(`/api/audit?profile=${slug}&limit=20`)).json();
 		expect(audit.items.some((e: { action: string }) => e.action === 'profile_change')).toBe(true);
 		// the link to Import & review opens the corrected profile's queue, not the active one's
+		await expect(done.getByRole('status').getByRole('link')).toHaveText(c.link);
 		await done.getByRole('status').getByRole('link').click();
 		await expect(page).toHaveURL(/\/import-review/);
 		expect(await page.evaluate(() => localStorage.getItem('oh.profile'))).toBe(slug);
 		expect(errors).toEqual([]);
+	});
+
+	test(`the edit form keeps its problems next to Save and a save that changes nothing says nothing, in ${c.lang}`, async ({ page, baseURL }) => {
+		const errors: string[] = [];
+		page.on('pageerror', (e) => errors.push(e.message));
+		const stamp = Date.now().toString(36);
+		const kid = `Nora${stamp} Rivera`;
+		const r = await page.request.post('/api/household/profiles', {
+			headers: { Origin: baseURL! },
+			data: { display_name: kid, role: 'guardian', relationship: 'child', birth_date: '2018-04-09', sex_at_birth: 'female', country: 'ES' }
+		});
+		expect(r.status(), await r.text()).toBe(201);
+		const { slug } = await r.json();
+		const sends: string[] = [];
+		page.on('request', (q) => {
+			if (q.method() === 'PUT' && q.url().endsWith(`/profiles/${slug}/identity`)) sends.push(q.postData() ?? '');
+		});
+		await page.goto(`/settings?lang=${c.lang}`);
+		const card = page.locator('section.card').filter({ has: page.getByRole('heading', { name: kid }) });
+		const edit = card.getByRole('button', { name: `${c.edit} · ${kid}` });
+		await edit.click();
+		const form = card.getByRole('form');
+		const name = form.getByRole('textbox', { name: c.name, exact: true });
+		const save = form.getByRole('button', { name: c.saveId, exact: true });
+
+		// a name of spaces only: the form says so next to Save and sends nothing
+		await name.fill('   ');
+		await save.click();
+		const alert = form.getByRole('alert');
+		await expect(alert).toHaveText(c.nameNeeded);
+		const [a, b] = [await alert.boundingBox(), await save.boundingBox()];
+		expect(a && b && b.y - (a.y + a.height)).toBeLessThan(40);
+		expect(sends).toEqual([]);
+
+		// the name of another profile is pointed out
+		const other = (await (await page.request.get('/api/me')).json()).profiles.find((x: { slug: string }) => x.slug !== slug);
+		await name.fill(other.display_name);
+		await expect(form.getByText(c.sameName)).toBeVisible();
+		await expect(name).toHaveAccessibleDescription(new RegExp(c.sameName.replace('.', '\\.')));
+
+		// a minor's birth date cannot be cleared: the refusal is in the reader's language, in the form
+		await name.fill(kid);
+		await form.getByLabel(c.birth).fill('');
+		await save.click();
+		await expect(alert).toContainText(c.minor);
+		expect(sends.length).toBe(1);
+		const me = await (await page.request.get('/api/me')).json();
+		expect(me.profiles.find((x: { slug: string }) => x.slug === slug)?.age).not.toBeNull();
+
+		// the same values again: the form closes with no note and the focus back on Edit
+		await form.getByLabel(c.birth).fill('2018-04-09');
+		await save.click();
+		await expect(form).toBeHidden();
+		await expect(card.getByRole('status')).toHaveCount(0);
+		await expect(edit).toBeFocused();
+		const audit = await (await page.request.get(`/api/audit?profile=${slug}&limit=20`)).json();
+		expect(audit.items.some((e: { action: string }) => e.action === 'profile_change')).toBe(false);
+		expect(errors).toEqual([]);
+	});
+
+	test(`the name hint on Add relative stays under the name on a narrow screen, in ${c.lang}`, async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.goto(`/family?lang=${c.lang}`);
+		await page.getByRole('button', { name: c.add, exact: true }).click();
+		const form = relativeForm(page, c);
+		const name = await form.getByRole('textbox', { name: c.name, exact: true }).boundingBox();
+		const hint = await form.getByText(c.hintRel, { exact: true }).boundingBox();
+		expect(name && hint).toBeTruthy();
+		if (!name || !hint) return;
+		// right under the name field, not under the selects that wrap below it
+		expect(hint.y).toBeGreaterThan(name.y);
+		expect(hint.y - (name.y + name.height)).toBeLessThan(16);
+		expect(Math.abs(hint.x - name.x)).toBeLessThan(4);
 	});
 
 	test(`the first-run setup form explains the name, in ${c.lang}`, async ({ page }) => {

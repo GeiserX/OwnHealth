@@ -91,11 +91,12 @@ export type RelativeIn = {
 };
 export const addRelative = (body: RelativeIn) => post<{ id: Uuid; slug: string }>('/household/profiles', body);
 // A profile's name, birth date, sex at birth and country: what a lab report is matched against. All four
-// are replaced (null clears); the slug stays. Owner or guardian, fresh step-up; `changed` lists the fields
-// that moved (an empty list writes no audit row).
+// are replaced (null clears); the slug stays. Owner or guardian, fresh step-up; 409 `minor` when the date
+// would lift the minor rule. `changed` lists the fields that moved (an empty list writes no audit row);
+// correcting your own name renames your login and a household named after you too.
 export type IdentityIn = { display_name: string; birth_date: string | null; sex_at_birth: 'female' | 'male' | 'unknown' | null; country: string | null };
 export const putIdentity = (profile: string, body: IdentityIn) =>
-	put<{ ok: true; slug: string; changed: (keyof IdentityIn)[] }>(`${p(profile)}/identity`, body);
+	put<{ ok: true; slug: string; changed: (keyof IdentityIn | 'account_name' | 'household_name')[] }>(`${p(profile)}/identity`, body);
 export const inviteMember = (body: { display_name: string; locale: Lang; claim_profile?: string | null }) =>
 	post<{ user_id: Uuid; code: string; url: string; expires_in_days: number }>('/household/invites', body);
 /** Needs a fresh step-up; `confirm` repeats the slug. */

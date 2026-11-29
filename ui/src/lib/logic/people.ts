@@ -230,17 +230,24 @@ export function auditDetail(
 			if (s) return s;
 		}
 	}
-	// A corrected profile: 'display_name=h:…>h:…;sex_at_birth=female>unknown;country=ES>-'. The name and
-	// the birth date travel only as hashes, so they show as the field alone; the codes show as they changed.
+	// A corrected profile: 'display_name=changed;sex_at_birth=female>unknown;country=ES>-'. The row never
+	// holds a name or a date, so those show as the field alone; the codes show as they changed.
 	if (a.action === 'profile_change') {
-		const label: Record<string, string> = { display_name: 'fm_name', birth_date: 'i2_birth', sex_at_birth: 'i2_sex', country: 'i2_country' };
+		const label: Record<string, string> = {
+			display_name: 'fm_name',
+			birth_date: 'i2_birth',
+			sex_at_birth: 'i2_sex',
+			country: 'i2_country',
+			account_name: 'pid_account_name',
+			household_name: 'i2_hh_name'
+		};
 		const sex: Record<string, string> = { female: 'i2_sex_f', male: 'i2_sex_m', unknown: 'i2_sex_u' };
 		const value = (field: string, v: string) => (v === '-' ? '—' : field === 'sex_at_birth' && sex[v] ? w.t(sex[v]).toLocaleLowerCase() : v);
 		const parts = args.split(';').flatMap((part) => {
-			const m = /^([a-z_]+)=([^>]*)>(.*)$/.exec(part);
+			const m = /^([a-z_]+)=(?:changed|([^>]*)>(.*))$/.exec(part);
 			if (!m || !label[m[1]]) return [];
 			const [, field, before, after] = m;
-			if (before.startsWith('h:') || after.startsWith('h:')) return [w.t(label[field])];
+			if (before === undefined) return [w.t(label[field])];
 			return [`${w.t(label[field])}: ${value(field, before)} → ${value(field, after)}`];
 		});
 		if (parts.length) return parts.join(' · ');
@@ -314,3 +321,15 @@ export function tokenProblem(label: string, profiles: string[], scopes: string[]
 /** What a new relative can be to the household's founder, in the order the 'Add a relative' form lists them. */
 export const RELATIONSHIPS = ['child', 'parent', 'partner', 'sibling', 'other'] as const;
 export type Relationship = (typeof RELATIONSHIPS)[number];
+
+/** What the personal-details form says before it sends: a name of spaces only is no name. */
+export function identityNameProblem(name: string): 'pid_name_needed' | null {
+	return name.trim() ? null : 'pid_name_needed';
+}
+
+/** A sentence cut around the first place it says `words` (before, the words, after), so the words can be a
+ * link; null when the sentence does not say them. */
+export function around(sentence: string, words: string): [string, string, string] | null {
+	const i = words ? sentence.indexOf(words) : -1;
+	return i < 0 ? null : [sentence.slice(0, i), words, sentence.slice(i + words.length)];
+}
