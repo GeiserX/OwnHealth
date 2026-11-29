@@ -212,13 +212,19 @@ test('a required detail that only repeats the kind name is still missing', () =>
 test('a pattern names only the details of the conditions that fire it', () => {
 	// the father's stroke at 80 is not a young-onset stroke: the mother's stroke at 50 puts the kind in
 	// the pattern, and its hits say which relative each kind came from
+	// and the father's own stroke at 52 fires it beside his stroke at 80
 	const nodes = [
-		{ id: 'm', conditions: [{ kind: 'stroke', text: 'ischaemic' }] },
-		{ id: 'f', conditions: [{ kind: 'mi', text: null }, { kind: 'stroke', text: 'lacunar' }] }
+		{ id: 'm', conditions: [{ kind: 'stroke', text: 'ischaemic', onset_age: 50 }] },
+		{ id: 'f', conditions: [{ kind: 'mi', text: null, onset_age: 50 }, { kind: 'stroke', text: 'cardioembolic', onset_age: 52 }, { kind: 'stroke', text: 'lacunar', onset_age: 80 }] }
 	];
 	const rel = (c: string) => ({ MTH: 'mother', FTH: 'father' })[c] ?? c;
-	const p = { members: ['f', 'm'], rel: ['FTH', 'MTH'], kinds: ['mi', 'stroke'], hits: [{ member: 'f', kind: 'mi' }, { member: 'm', kind: 'stroke' }] };
-	assert.equal(patternWho(p, nodes, rel, (k) => k), 'father · mother · mi · stroke (ischaemic)');
+	const hits = [
+		{ member: 'f', kind: 'mi', onset_age: 50 },
+		{ member: 'f', kind: 'stroke', onset_age: 52 },
+		{ member: 'm', kind: 'stroke', onset_age: 50 }
+	];
+	const p = { members: ['f', 'm'], rel: ['FTH', 'MTH'], kinds: ['mi', 'stroke'], hits };
+	assert.equal(patternWho(p, nodes, rel, (k) => k), 'father · mother · mi · stroke (ischaemic, cardioembolic)');
 });
 
 test('an imported text that only repeats the kind name shows the name once', () => {

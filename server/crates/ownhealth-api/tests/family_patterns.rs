@@ -95,7 +95,11 @@ async fn the_pedigree_lists_the_patterns_of_the_relatives_the_caller_can_read() 
     assert_eq!(item["members"], json!([mother]));
     assert_eq!(item["rel"], json!(["MTH"]));
     // which kind fires the pattern for which relative, so the card prints only those details
-    assert_eq!(item["hits"], json!([{"member": mother, "kind": "mi"}]), "{item}");
+    assert_eq!(
+        item["hits"],
+        json!([{"member": mother, "kind": "mi", "onset_age": 60}]),
+        "{item}"
+    );
     assert!(item["cite"].as_str().unwrap_or_default().starts_with("https://"));
     assert!(item["title"]["es"].as_str().is_some_and(|t| !t.is_empty()), "{item}");
     assert!(item["why"]["en"].as_str().is_some_and(|t| !t.is_empty()), "{item}");

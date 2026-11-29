@@ -610,7 +610,7 @@ fn repeats_name(kind: Option<&ownhealth_core::family::ConditionKind>, text: &str
 
 /// The family slot from a rendered ownhealth.family/v1 document built from the person's own family
 /// history (never its hints): the listed patterns, each with the relatives it names, or why it could
-/// not be checked. Each relative carries the details they gave for their kinds that fire the pattern:
+/// not be checked. Each relative carries the details of their conditions that fire the pattern:
 /// "mother (BRCA2)". A detail that only repeats one of the kind's catalog names (a portal's "Breast
 /// cancer" on cancer_breast) is no detail.
 fn family_rows(doc: &Value, ids: &[String], lang: &str, relatives: &[crate::family::Relative]) -> Result<Vec<Value>> {
@@ -622,7 +622,7 @@ fn family_rows(doc: &Value, ids: &[String], lang: &str, relatives: &[crate::fami
         .flatten()
         .filter(|i| ids.iter().any(|id| i["rule"] == id.as_str()))
         .map(|i| {
-            // the kinds that fire the pattern for each relative, not the item's `kinds` of all of them
+            // the conditions that fire the pattern, not every condition of the item's `kinds`
             let fired = i["rule"].as_str().and_then(|r| hits.get(r));
             let mut rel: Vec<String> = Vec::new();
             // members and rel are in the same drawing order, one RoleCode per member
@@ -646,7 +646,7 @@ fn family_rows(doc: &Value, ids: &[String], lang: &str, relatives: &[crate::fami
                     .flat_map(|m| m.conditions.iter().map(move |c| (m, c)))
                 {
                     if let Some(t) = c.text.as_deref().map(str::trim).filter(|t| !t.is_empty())
-                        && fired.is_some_and(|f| f.contains(&(m.id, c.kind.clone())))
+                        && fired.is_some_and(|f| f.contains(&(m.id, c.kind.clone(), c.onset_age)))
                         && !repeats_name(cat.condition(&c.kind), t)
                         && !details.contains(&t)
                     {

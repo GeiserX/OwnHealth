@@ -99,8 +99,8 @@ export interface FamilyPattern {
 	members: Uuid[];
 	rel: string[];
 	kinds: string[];
-	/** Each relative with a kind that fires the pattern (present patterns): `kinds` joins them all. */
-	hits?: { member: Uuid; kind: string }[];
+	/** The conditions that fire the pattern (present patterns), by relative, kind and onset age: `kinds` joins them all. */
+	hits?: { member: Uuid; kind: string; onset_age: number | null }[];
 	src: string[];
 	title: Localized;
 	why: Localized;
