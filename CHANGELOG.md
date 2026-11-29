@@ -5,7 +5,7 @@
 - **Vaccine doses in Records.** The Records list shows a vaccine's dose number, "Dose no. 2", so two doses of one vaccine no longer look the same. A correction that keeps a dose stored outside 1 to 99, saved before the bounds or imported as it came, saves again; a new dose typed there still takes 1 to 99.
 - **Records typed by hand, follow-up.** A medicine that stopped with no end date reads "end date unknown" on the timeline and the biomarker chart, never as a single day or as a course still running. The doctor summary prints "unknown start" for a medicine with no start date, instead of a blank cell. "I no longer take this" now reads "No longer taken", since the profile may be someone else's. After a save, the timeline's Add dialog stays open on the next kind that still holds a draft. A correction of a medicine on hold keeps it on hold.
 
-- A medicine keeps its recorded status when you correct its name and leave the end date and status control alone. After you save a biomarker value, its date stays ready for another value. Only new edits become drafts. If event labels would overlap on the biomarker chart, their names appear below it.
+- A medicine keeps its recorded status when you correct its name and leave the end date and status control alone. After you save a biomarker value, its date stays ready for another value. Edits made while the value is saving stay in the draft. Event names that would overlap on the chart appear below it.
 
 ## 1.0.1 (2026-11-29)
 

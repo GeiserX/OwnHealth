@@ -53,27 +53,27 @@ export type Bar = { x: number; x2: number; span: boolean; ongoing: boolean; endU
 /**
  * Where an event dot on the biomarker chart prints its name: left of the dot when that clears the row
  * label at `pl`, else right of it when that ends before `right` (the chart's right edge), else nowhere,
- * and the name goes in the list under the chart. Text is 10 units: about 5.6 per character.
+ * and the name goes in the list under the chart. Width is the rendered text length in SVG units.
  */
-export function eventLabelSide(x: number, name: string, pl: number, right: number): 'left' | 'right' | null {
-	const w = name.length * 5.6;
-	if (x - pl > w + 14) return 'left';
-	if (x + 7 + w < right) return 'right';
+export function eventLabelSide(x: number, width: number, pl: number, right: number): 'left' | 'right' | null {
+	if (x - pl > width + 14) return 'left';
+	if (x + 7 + width < right) return 'right';
 	return null;
 }
 
-type EventLabel = Mark & { side: 'left' | 'right' | null; tx: number };
+type MeasuredEvent = Mark & { width: number };
+type EventLabel = MeasuredEvent & { side: 'left' | 'right' | null; tx: number };
 
 /** Use the list below the chart for every name whose text would overlap another name on the Events row. */
-export function layoutEventLabels(events: Mark[], pl: number, right: number): EventLabel[] {
+export function layoutEventLabels(events: MeasuredEvent[], pl: number, right: number): EventLabel[] {
 	const labels = events.map((event) => {
-		const side = eventLabelSide(event.x, event.label, pl, right);
+		const side = eventLabelSide(event.x, event.width, pl, right);
 		return { ...event, side, tx: event.x + (side === 'left' ? -7 : 7) };
 	});
 	const bounds = labels.flatMap((event) => {
 		if (!event.side) return [];
-		const width = event.label.length * 5.6;
-		const [left, right] = event.side === 'left' ? [event.tx - width, event.tx] : [event.tx, event.tx + width];
+		const { tx, width } = event;
+		const [left, right] = event.side === 'left' ? [tx - width, tx] : [tx, tx + width];
 		return [{ left, right, event }];
 	}).sort((a, b) => a.left - b.left);
 	// Compare with the label that reaches furthest right so a long label can cover several shorter ones.

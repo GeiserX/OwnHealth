@@ -66,19 +66,28 @@ test('two current medications that overlap go on separate rows', () => {
 
 test('an event name that fits on neither side of its dot goes under the chart, never clipped', () => {
 	// A 300-wide chart (pl 60, pr 20): the unknown-end wording makes the name too long for either side.
-	assert.equal(eventLabelSide(170, 'Omeprazole 20 mg · end date unknown', 60, 280), null);
-	assert.equal(eventLabelSide(170, 'Flu shot', 60, 280), 'left');
-	assert.equal(eventLabelSide(80, 'Omeprazole 20 mg', 60, 280), 'right');
+	assert.equal(eventLabelSide(170, 186, 60, 280), null);
+	assert.equal(eventLabelSide(170, 36, 60, 280), 'left');
+	assert.equal(eventLabelSide(80, 86, 60, 280), 'right');
 });
 
 test('colliding event names go under the chart and a separate name stays next to its dot', () => {
 	const events = [
-		{ x: 440, label: 'Synthetic A · end date unknown' },
-		{ x: 430, label: 'Synthetic B · end date unknown' },
-		{ x: 430, label: 'Synthetic C · end date unknown' },
-		{ x: 680, label: 'Flu shot' }
+		{ x: 440, label: 'Synthetic A · end date unknown', width: 168 },
+		{ x: 430, label: 'Synthetic B · end date unknown', width: 168 },
+		{ x: 430, label: 'Synthetic C · end date unknown', width: 168 },
+		{ x: 680, label: 'Flu shot', width: 45 }
 	];
 	assert.deepEqual(layoutEventLabels(events, 60, 840).map(({ side }) => side), [null, null, null, 'left']);
+});
+
+test('event labels with wide glyphs wrap to the list when their measured bounds overlap', () => {
+	const events = [
+		{ x: 145, label: 'Synthetic A', width: 53 },
+		{ x: 218, label: 'WWWWWWWWWW', width: 99 },
+		{ x: 266, label: 'B', width: 7 }
+	];
+	assert.deepEqual(layoutEventLabels(events, 60, 280).map(({ side }) => side), [null, null, 'left']);
 });
 
 test('search passes the typed term on', () => {
