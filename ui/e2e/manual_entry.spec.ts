@@ -55,7 +55,7 @@ test('a medicine saves with no start, and stops without an end date, keeping the
 	await expect(current.locator('.medrow', { hasText: 'Magnesio sintético' })).toHaveCount(0);
 
 	const group = history.locator('.medrow', { hasText: 'Magnesio sintético' });
-	await expect(group.locator('.pill')).toHaveText('Suspendido');
+	await expect(group.locator('.pill')).toHaveText('Terminado');
 	await expect(group.locator('li').first()).toContainText('inicio desconocido → fin desconocido');
 	await expect(group.locator('li').nth(1)).toContainText('Corregido');
 	saved = (await meds(page)).find((m) => m.detail.name === 'Magnesio sintético')!;
