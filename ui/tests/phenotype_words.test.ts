@@ -24,6 +24,15 @@ test('a CPIC phenotype reads in Spanish and the gene symbol stays as is', () => 
 	assert.equal(phenotypeText('Rapid Metabolizer', en), 'Rapid Metabolizer');
 });
 
+test('G6PD calls and a carrier result read in Spanish, a hyphen joining words like a space', () => {
+	assert.equal(phenotypeText('Normal', es), 'Actividad normal');
+	assert.equal(phenotypeText('Deficient', es), 'Deficiente');
+	assert.equal(phenotypeText('Variable', es), 'Actividad variable');
+	assert.equal(phenotypeText('Carrier', es), 'Portador');
+	assert.equal(phenotypeText('Non-carrier', es), 'No portador');
+	assert.equal(phenotypeText('Non-carrier', en), 'Non-carrier');
+});
+
 test('an allele result keeps its allele, and a term with no words shows as written', () => {
 	assert.equal(phenotypeText('HLA-B*58:01 negative', es), 'HLA-B*58:01 negativo');
 	assert.equal(phenotypeText('VKORC1 -1639 G/A', es), 'VKORC1 -1639 G/A');

@@ -20,14 +20,19 @@ type R = anyhow::Result<()>;
 const UI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n");
 
 /// Terms the genome facts carry beyond CPIC's snapshot: the older and allele-function terms
-/// PharmCAT and OwnGenome write, and G6PD's. The genome-facts validator accepts each of them.
-const OTHER_TERMS: [&str; 6] = [
+/// PharmCAT and OwnGenome write, G6PD's (Normal, Deficient, Variable) and a carrier result. The
+/// genome-facts validator accepts each of them.
+const OTHER_TERMS: [&str; 10] = [
     "Extensive Metabolizer",
     "Reduced Function",
     "Uncertain Function",
     "Unknown Function",
     "No Function",
+    "Normal",
     "Deficient",
+    "Variable",
+    "Carrier",
+    "Non-carrier",
 ];
 
 /// Every phenotype a text can name: the CPIC snapshot's, the phenoconversion bands', the "No
@@ -278,5 +283,30 @@ async fn a_finding_without_a_phenotype_never_reads_none() -> R {
         .filter_map(|g| g["applies_to"].as_str())
         .collect();
     assert_eq!(dpwg, ["CYP2C19 Sin resultado (genotipo)"], "{out}");
+    // CPIC has no row for a gene with no phenotype: the not-assessed line names no "None" either
+    let na = out["not_assessed"].to_string();
+    assert!(na.contains("CYP2C19") && !na.contains("None"), "{na}");
+    // a phenoconversion of a finding with an activity score and no phenotype
+    let pid = s.pid("sam");
+    let m: MedicationIn = serde_json::from_value(json!({
+        "profile_id": pid, "name": "Paroxetine", "ingredient": "paroxetine", "strength": "20 mg", "started": "2026-04-01",
+    }))?;
+    add_record(
+        &mut tx,
+        &RecordIn::Medication(m),
+        &SrcRef::New(SrcIn::new("manual")),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    s.set_findings(
+        "sam",
+        vec![
+            json!({"category": "pgx", "gene": "CYP2D6", "diplotype": "*1/*41", "activity_score": "1.5",
+                    "call_state": "alt", "evidence": "E1", "src": "src_g71"}),
+        ],
+    );
+    let out = check_drug(&mut tx, pid, "codeína", &all_scopes(), "es", Some(as_of())).await?;
+    let pc = out["phenoconversion"].to_string();
+    assert!(pc.contains("CYP2D6") && !pc.contains("None"), "{pc}");
     Ok(())
 }

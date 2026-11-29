@@ -37,10 +37,10 @@ pub fn shipped() -> Result<&'static CitedFile, &'static CitedError> {
         .as_ref()
 }
 
-/// The row key of a term: lower case, words joined by `_`.
+/// The row key of a term: lower case, words joined by `_` ("Non-carrier" -> `non_carrier`).
 pub fn key(term: &str) -> String {
     term.split_whitespace()
-        .map(str::to_lowercase)
+        .map(|w| w.to_lowercase().replace('-', "_"))
         .collect::<Vec<_>>()
         .join("_")
 }
@@ -73,14 +73,15 @@ pub fn words(term: &str, lang: &str) -> String {
     term.to_string()
 }
 
-/// The short form of a term on a chip: CPIC's initials ("Likely Poor Metabolizer" -> "PM") while the
-/// reader's words are CPIC's own, else the words in full, because the initials are English.
+/// The short form of a term on a chip: CPIC's initials ("Likely Poor Metabolizer" -> "PM") for a term
+/// with a row while the reader's words are CPIC's own, else the words in full, because the initials
+/// are English and a term with no row has none to stand for.
 pub fn short(term: Option<&str>, lang: &str) -> String {
     let Some(term) = term else {
         return String::new();
     };
     let w = words(term, lang);
-    if w != words(term, CPIC_LANG) {
+    if row_text(&key(term), CPIC_LANG).is_none() || w != words(term, CPIC_LANG) {
         return w;
     }
     term.split_whitespace()
@@ -107,6 +108,12 @@ mod tests {
         assert_eq!(words("No Result", "fr"), "Aucun résultat");
         assert_eq!(words("Rapid Metabolizer", "en"), "Rapid Metabolizer");
         assert_eq!(words("intermediate metabolizer", "en"), "Intermediate Metabolizer");
+        // G6PD's calls and a carrier result; a hyphen joins words like a space does
+        assert_eq!(words("Normal", "es"), "Actividad normal");
+        assert_eq!(words("Variable", "de"), "Variable Aktivität");
+        assert_eq!(words("Non-carrier", "es"), "No portador");
+        assert_eq!(words("non carrier", "fr"), "Non porteur");
+        assert_eq!(words("Carrier", "it"), "Portatore");
     }
 
     #[test]
@@ -116,6 +123,10 @@ mod tests {
         assert_eq!(short(Some("Decreased Function"), "es"), "Función disminuida");
         assert_eq!(short(Some("Decreased Function"), "de"), "Verminderte Funktion");
         assert_eq!(short(None, "es"), "");
+        // a term with no row keeps its words in every language, never made-up initials
+        assert_eq!(short(Some("VKORC1 -1639 G/A"), "es"), "VKORC1 -1639 G/A");
+        assert_eq!(short(Some("VKORC1 -1639 G/A"), "en"), "VKORC1 -1639 G/A");
+        assert_eq!(short(Some("HLA-B*58:01 positive"), "en"), "HLA-B*58:01 positive");
     }
 
     #[test]
