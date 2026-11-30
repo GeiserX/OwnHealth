@@ -443,7 +443,8 @@ async fn genomes_imported_after_first_poll_are_backfilled_on_next_tick() -> R {
     jobs::drain(&f.ctx, "core", 10, None).await?;
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(
-        f.scalar("select count(*) from genome_dataset where clinvar_compared = '2026-10-05'").await?,
+        f.scalar("select count(*) from genome_dataset where clinvar_compared = '2026-10-05'")
+            .await?,
         1
     );
 
@@ -457,9 +458,14 @@ async fn genomes_imported_after_first_poll_are_backfilled_on_next_tick() -> R {
     // The very next scheduler tick must enqueue a backfill poll (not wait a week).
     sources::scheduler_tick(&f.ctx).await?;
     jobs::drain(&f.ctx, "core", 10, None).await?;
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "backfill poll should have fetched the release");
     assert_eq!(
-        f.scalar("select count(*) from genome_dataset where clinvar_compared = '2026-10-05'").await?,
+        hits.load(Ordering::SeqCst),
+        2,
+        "backfill poll should have fetched the release"
+    );
+    assert_eq!(
+        f.scalar("select count(*) from genome_dataset where clinvar_compared = '2026-10-05'")
+            .await?,
         3,
         "all three imported genomes should be compared"
     );
@@ -467,7 +473,11 @@ async fn genomes_imported_after_first_poll_are_backfilled_on_next_tick() -> R {
     // Once all three are compared, another tick must not re-fetch.
     sources::scheduler_tick(&f.ctx).await?;
     jobs::drain(&f.ctx, "core", 10, None).await?;
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "no redundant poll once all datasets are compared");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "no redundant poll once all datasets are compared"
+    );
     Ok(())
 }
 
@@ -518,6 +528,10 @@ async fn backfill_does_not_loop_on_unsupported_or_older_release_datasets() -> R 
     // A second tick must not re-fetch the same 2026-10-05 release.
     sources::scheduler_tick(&f.ctx).await?;
     jobs::drain(&f.ctx, "core", 10, None).await?;
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "must not loop on unsupported or older-release datasets");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "must not loop on unsupported or older-release datasets"
+    );
     Ok(())
 }
