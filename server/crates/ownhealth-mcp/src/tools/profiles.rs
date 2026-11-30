@@ -151,11 +151,11 @@ fn date_value(call: &Call<'_>, date: NaiveDate) -> Value {
 
 pub async fn list_profiles(call: &mut Call<'_>) -> ToolResult<Answer> {
     let secret = call.rt.settings.secret_key.clone();
-    let after = call
-        .inner_cursor
-        .as_ref()
-        .map(|key| key.as_str().ok_or_else(v2_contract::bad_cursor))
-        .transpose()?;
+    let after = match call.inner_cursor.as_ref() {
+        Some(Value::String(key)) => Some(key.as_str()),
+        None => None,
+        Some(_) => return Err(v2_contract::bad_cursor().into()),
+    };
     let mut profiles: Vec<_> = access::accessible_profiles(&mut *call.conn, call.principal)
         .await?
         .into_iter()
@@ -211,7 +211,7 @@ pub async fn resolve_source(call: &mut Call<'_>, id: &str) -> ToolResult<Answer>
         .await?
         .into_iter()
         .filter(|p| p.has_ordinary_grant && p.own_scopes.contains("read:summary"))
-        .find(|p| v2_contract::profile_source(&secret, call.principal, p.profile.id) == id)
+        .find(|p| v2_contract::profile_source(secret, call.principal, p.profile.id) == id)
         .ok_or_else(source::unknown)?;
 
     let printed = identity(call, &perm)?;
@@ -222,7 +222,7 @@ pub async fn resolve_source(call: &mut Call<'_>, id: &str) -> ToolResult<Answer>
         ("printed".into(), Value::Object(printed)),
     ]);
     let mut answer = Answer::new(data);
-    answer.profile_slug = Some(v2_contract::profile_handle(&secret, call.principal, &perm));
+    answer.profile_slug = Some(v2_contract::profile_handle(secret, call.principal, &perm));
     answer.audit_profile_id = Some(perm.profile.id);
     answer.audit_resources = Some(("profile", vec![perm.profile.id.to_string()]));
     answer.prune = false;

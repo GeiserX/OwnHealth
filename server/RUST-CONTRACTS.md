@@ -623,3 +623,18 @@ they finished; `grep -rn NotImplemented server/crates` is empty at the end of th
   Gadgetbridge and Nightscout carry their provenance in `wearable_source.source_id`.
 - HEIC images arriving through an inbox are stored as `image/heic` and not read (no decoder);
   the Shortcut recipe converts photos to JPEG first.
+
+## MCP v2 read tools
+
+`ownhealth_mcp::v2_contract` defines the shared ID, source, and revision schemas.
+Profile-bound tools receive an own-grant `Permission` through `Call::perm`. Apply the tool’s
+category, sensitivity, and provider rules before filtering, sorting, or counting rows.
+For collections, use `collection_properties` and `collection_limit`, resume after
+`Call::inner_cursor`, and keep rows at or before `Call::as_of`. Set `Answer::keyset` with the
+stable sort key of a returned row. The pipeline encrypts that key and the read cutoff in the
+cursor. It binds the cursor to the token, tool, resolved profile, and normalized filters.
+
+`list_profiles` emits a token-bound source handle for each identity. `get_source` resolves it
+against the token’s current summary grant. For redacted tokens, the profile handle resolves
+through `v2_contract::require_profile`. A profile list writes one unbound audit event with the
+IDs of the profiles in the returned page.
