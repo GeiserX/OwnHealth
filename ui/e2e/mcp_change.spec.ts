@@ -43,7 +43,7 @@ test('an MCP procedure proposal is visible and applies only after acceptance', a
 	await page.goto('/import-review?lang=en&item=' + proposal_id);
 	const row = page.getByRole('row').filter({ hasText: marker });
 	await expect(row).toContainText('Agent record change');
-	await expect(row).toContainText('Add Procedure');
+	await expect(row).toContainText('New Procedure');
 	await expect(row).toContainText('2026-08-18');
 	await page.screenshot({ path: testInfo.outputPath('reviewed-change.png') });
 	await row.getByRole('button', { name: 'Accept', exact: true }).click();
