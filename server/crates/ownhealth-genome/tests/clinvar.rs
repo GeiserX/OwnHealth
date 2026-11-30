@@ -1597,8 +1597,14 @@ async fn mixed_assays_and_bases_record_compared_state() -> R {
 
     let after = clinvar::list_dataset_comparisons(&mut c, e.profile("alex")).await?;
     assert_eq!(after.len(), 2, "{after:?}");
-    let wgs = after.iter().find(|d| d.assay == "wgs").ok_or_else(|| anyhow::anyhow!("missing wgs"))?;
-    let chip = after.iter().find(|d| d.assay == "chip").ok_or_else(|| anyhow::anyhow!("missing chip"))?;
+    let wgs = after
+        .iter()
+        .find(|d| d.assay == "wgs")
+        .ok_or_else(|| anyhow::anyhow!("missing wgs"))?;
+    let chip = after
+        .iter()
+        .find(|d| d.assay == "chip")
+        .ok_or_else(|| anyhow::anyhow!("missing chip"))?;
     assert_eq!(wgs.state, "compared");
     assert_eq!(wgs.basis.as_deref(), Some("vcf"));
     assert_eq!(wgs.last_compared_release, NaiveDate::from_ymd_opt(2026, 10, 5));
@@ -1648,20 +1654,26 @@ async fn superseded_dataset_contributes_history_without_duplicating_alerts_and_r
     assert_eq!(superseded.last_compared_release, NaiveDate::from_ymd_opt(2026, 10, 12));
 
     // Superseded dataset emitted history events with alerted=false and created no duplicate review items.
-    let sup_events: Vec<(i64, bool)> = sqlx::query_as(
-        "select variation_id, alerted from genome_event where dataset_id = $1 order by variation_id",
-    )
-    .bind(superseded.id)
-    .fetch_all(&mut *c)
-    .await?;
-    assert!(!sup_events.is_empty(), "superseded dataset should record ClinVar history");
+    let sup_events: Vec<(i64, bool)> =
+        sqlx::query_as("select variation_id, alerted from genome_event where dataset_id = $1 order by variation_id")
+            .bind(superseded.id)
+            .fetch_all(&mut *c)
+            .await?;
+    assert!(
+        !sup_events.is_empty(),
+        "superseded dataset should record ClinVar history"
+    );
     assert!(
         sup_events.iter().all(|(_, alerted)| !alerted),
         "superseded events must not alert: {sup_events:?}"
     );
 
     let items = alert_for(&mut c, e.profile("alex"), "upgraded_to_plp").await?;
-    assert_eq!(items.len(), 1, "only the current dataset should raise a review alert: {items:?}");
+    assert_eq!(
+        items.len(),
+        1,
+        "only the current dataset should raise a review alert: {items:?}"
+    );
     Ok(())
 }
 
@@ -1687,7 +1699,10 @@ async fn per_dataset_failure_retains_last_successful_release_and_unsupported_bui
 
     let alex_before = clinvar::list_dataset_comparisons(&mut c, e.profile("alex")).await?;
     assert_eq!(alex_before[0].state, "compared");
-    assert_eq!(alex_before[0].last_compared_release, NaiveDate::from_ymd_opt(2026, 10, 5));
+    assert_eq!(
+        alex_before[0].last_compared_release,
+        NaiveDate::from_ymd_opt(2026, 10, 5)
+    );
 
     // Break Alex's calls VCF before the second release: Alex becomes failed but retains 2026-10-05;
     // Sam still advances to 2026-10-12.
@@ -1705,6 +1720,9 @@ async fn per_dataset_failure_retains_last_successful_release_and_unsupported_bui
 
     let sam_after = clinvar::list_dataset_comparisons(&mut c, e.profile("sam")).await?;
     assert_eq!(sam_after[0].state, "compared");
-    assert_eq!(sam_after[0].last_compared_release, NaiveDate::from_ymd_opt(2026, 10, 12));
+    assert_eq!(
+        sam_after[0].last_compared_release,
+        NaiveDate::from_ymd_opt(2026, 10, 12)
+    );
     Ok(())
 }
