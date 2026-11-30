@@ -606,5 +606,28 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
     let args = row["args_summary"].as_str().unwrap_or_default();
     // the name and the date only as the fields that changed, never their values, not even hashed
     assert_eq!(args, "display_name=changed;birth_date=changed");
+
+    // A manager can mark a profile deceased and clear it without affecting access; omitting leaves it unchanged.
+    let r = c
+        .put(
+            &format!("/api/profiles/{slug}/identity"),
+            &json!({"display_name": fixed, "birth_date": "1984-02-03", "sex_at_birth": "female", "country": "ES", "deceased": true}),
+        )
+        .await?
+        .expect(200)?;
+    assert_eq!(r.json["changed"], json!(["deceased"]));
+    let hh = c.get("/api/household").await?.expect(200)?.json;
+    assert_eq!(
+        profile(&hh["profiles"], &slug).map(|p| &p["deceased"]),
+        Some(&json!(true))
+    );
+    let r = c
+        .put(
+            &format!("/api/profiles/{slug}/identity"),
+            &json!({"display_name": fixed, "birth_date": "1984-02-03", "sex_at_birth": "female", "country": "ES", "deceased": false}),
+        )
+        .await?
+        .expect(200)?;
+    assert_eq!(r.json["changed"], json!(["deceased"]));
     Ok(())
 }

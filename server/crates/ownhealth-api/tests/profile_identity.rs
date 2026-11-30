@@ -967,3 +967,104 @@ async fn a_cascade_share_waits_for_a_birth_date_change_on_the_target() -> R {
     assert_eq!(person(&env, sam_id).await?.birth_date, date("1981-04-12"));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_manager_can_mark_a_profile_deceased_without_changing_access_or_family_history() -> R {
+    let env = Env::new(true).await?;
+    let sam_id = env.profile("sam");
+    let alex_id = env.profile("alex");
+    let alex_user = env.user("alex");
+    let sam_user = env.user("sam");
+
+    // Seed a family_member row in Alex's history linked to Sam (deceased = false) and a family_share.
+    let mut tx = env.pool().begin().await?;
+    let mut mem = ownhealth_core::family::MemberIn::new(alex_id, "SPS");
+    mem.display_name = Some("Sam Rivera".into());
+    let src = SrcRef::New(SrcIn::manual(Some(alex_user)));
+    let fm = ownhealth_core::family::add(&mut tx, &mem, &src, "person", None, Some(sam_id)).await?;
+    tx.commit().await?;
+    seed_family_share(&env, sam_id, alex_id, &["labs"]).await?;
+
+    let grants_before = grants(&env, sam_id).await?;
+    // Alex is a caregiver for Carmen and a viewer for Sam: cannot mark either deceased.
+    let mut alex = env.as_user(alex_user).await?;
+    for (slug, name) in [("carmen", "Carmen Ortega"), ("sam", "Sam Rivera")] {
+        let r = alex
+            .put(
+                &format!("/api/profiles/{slug}/identity"),
+                &json!({"display_name": name, "deceased": true}),
+            )
+            .await?;
+        assert_eq!((r.status, r.code()), (StatusCode::FORBIDDEN, "forbidden"), "{}", r.json);
+    }
+
+    // Sam (owner, with fresh step-up) marks Sam deceased.
+    let cur = person(&env, sam_id).await?;
+    let base = |deceased: Option<bool>| {
+        let mut obj = json!({
+            "display_name": cur.display_name,
+            "birth_date": cur.birth_date.map(|d| d.to_string()),
+            "sex_at_birth": cur.sex_at_birth,
+            "country": cur.country,
+        });
+        if let Some(d) = deceased {
+            obj["deceased"] = json!(d);
+        }
+        obj
+    };
+    let mut sam = env.as_user(sam_user).await?;
+    let body = base(Some(true));
+    let r = sam.put("/api/profiles/sam/identity", &body).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!(["deceased"]));
+
+    // Household response exposes deceased = true.
+    let hh = sam.get("/api/household").await?;
+    assert_eq!(hh.status, StatusCode::OK);
+    assert_eq!(household_profile(&hh.json, "sam")["deceased"], json!(true));
+
+    // Omitting deceased leaves it true and writes no extra audit row when nothing else changed.
+    let omit = base(None);
+    let r = sam.put("/api/profiles/sam/identity", &omit).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!([]));
+    let db_deceased: bool = sqlx::query_scalar("select deceased from profile where id = $1")
+        .bind(sam_id)
+        .fetch_one(env.pool())
+        .await?;
+    assert!(db_deceased);
+
+    // Login, grants, family_share consent, and the linked family_member flag are untouched.
+    let disabled: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select disabled_at from app_user where id = $1")
+            .bind(sam_user)
+            .fetch_one(env.pool())
+            .await?;
+    assert!(disabled.is_none());
+    assert_eq!(grants(&env, sam_id).await?, grants_before);
+    let share_cats: Vec<String> = sqlx::query_scalar(
+        "select categories from family_share where source_profile_id = $1 and target_profile_id = $2",
+    )
+    .bind(sam_id)
+    .bind(alex_id)
+    .fetch_one(env.pool())
+    .await?;
+    assert_eq!(share_cats, vec!["labs".to_string()]);
+    let fm_deceased: bool = sqlx::query_scalar("select deceased from family_member where id = $1")
+        .bind(fm.id)
+        .fetch_one(env.pool())
+        .await?;
+    assert!(!fm_deceased);
+
+    // Clearing deceased works and is audited.
+    let clear = base(Some(false));
+    let r = sam.put("/api/profiles/sam/identity", &clear).await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed"], json!(["deceased"]));
+
+    let rows = changes(&env, sam_id).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].2.as_deref(), Some("deceased=false>true"));
+    assert_eq!(rows[1].2.as_deref(), Some("deceased=true>false"));
+    Ok(())
+}

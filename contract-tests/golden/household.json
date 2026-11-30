@@ -69,6 +69,7 @@
       "can_manage": "bool",
       "claimed": "bool",
       "country": "string",
+      "deceased": "bool",
       "display_name": "string",
       "genome_sensitive_agents": "bool",
       "genome_sensitive_ui": "bool",
