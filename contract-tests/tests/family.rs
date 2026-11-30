@@ -611,7 +611,7 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
     let r = c
         .put(
             &format!("/api/profiles/{slug}/identity"),
-            &json!({"display_name": format!("Nadia{u} Rivera"), "birth_date": "1955-08-20", "deceased": true}),
+            &json!({"display_name": fixed, "birth_date": "1984-02-03", "sex_at_birth": "female", "country": "ES", "deceased": true}),
         )
         .await?
         .expect(200)?;
@@ -621,7 +621,7 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
     let r = c
         .put(
             &format!("/api/profiles/{slug}/identity"),
-            &json!({"display_name": format!("Nadia{u} Rivera"), "birth_date": "1955-08-20", "deceased": false}),
+            &json!({"display_name": fixed, "birth_date": "1984-02-03", "sex_at_birth": "female", "country": "ES", "deceased": false}),
         )
         .await?
         .expect(200)?;
