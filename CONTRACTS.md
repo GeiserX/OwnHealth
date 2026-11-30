@@ -188,6 +188,7 @@ summary every lane builds against.
 | `check_drug` | any of `read:genome`, `read:records`, `read:labs` (missing parts in `withheld.by_scope`) | `drug` | `drug`, `pgx[]`, `phenoconversion[]`, `current_medications_relevant[]`, `relevant_labs[]`, `guidance[]`, `not_assessed[]` | 2k, max 4k | E `check_drug`, D `pgx_for_drug` |
 | `get_source` | scope of the underlying fact; text needs `read:documents_text` | `src_id`, `include_text` | `src_id, status, document, location, printed, derived, extraction, crop_url, text` | 800, 4k with text | core `resolve_src`, B `page_words` |
 | `propose` | `write:propose` + read on the profile | `kind` (`observations`, `note`, `finding_status`, `medication`), `payload`, `based_on[]` | `proposal_id, status: queued_for_review, kind, rows[]/..., review_url` | 1k | core `create_item` (kind `agent_proposal`), A, B `ground_value` |
+| `propose_change` | `write:propose`, the record category, and the role action on its own grant | `request_id, record_kind, op, target?, reason?, fields?, based_on?` | `status: queued_for_review, record_kind, op, checks, proposal_id, review_url` | 4k | typed review items and the domain writer |
 
 Rules every tool follows (mcp.md 3, 9):
 
@@ -198,8 +199,8 @@ Rules every tool follows (mcp.md 3, 9):
   provider that `data/connectors/providers.yaml` withholds. The field is absent when no days were
   withheld for vendor terms. An empty `search_observations` result means not measured in the requested
   window only if `withheld.vendor_terms` is absent.
-- `tools/list` shows only tools whose scope the token holds. All tools: `openWorldHint: false`; all but
-  `propose` are `readOnlyHint: true, idempotentHint: true`.
+- `tools/list` shows only tools whose scope the token holds. Every tool has `openWorldHint: false` and `idempotentHint: true`. Reads have
+  `readOnlyHint: true`.
 - Every fact carries `src`. Ids are stable and resolve through `get_source`.
 - Free text is `{"trust": "untrusted_text", "origin": <pdf_text_layer|ocr|email_subject|fhir_note|
   agent_note|person_note>, "text": ...}` via `core::text::untrusted`.

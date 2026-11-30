@@ -32,7 +32,7 @@ use ownhealth_mcp::review_shown::{
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::Caller;
@@ -401,6 +401,32 @@ async fn accept(
         }
     }
     let item = check(&mut tx, principal, found, true).await?;
+    if item.kind == review::MCP_CHANGE_KIND {
+        let mut apply = (*tx).begin().await?;
+        let result =
+            ownhealth_mcp::tools::change::accept_queued(&mut apply, &rt, principal, item_id, edits.as_ref()).await;
+        let created = match result {
+            Ok(ids) => {
+                apply.commit().await?;
+                ids
+            }
+            Err(error) => {
+                apply.rollback().await?;
+                let mut event = review_audit(principal, "mcp_change_accept_conflict");
+                event.profile_id = item.profile_id;
+                event.resource_type = Some("proposal".into());
+                event.resource_ids = Some(vec![item_id.to_string()]);
+                event.result_kind = Some("denied".into());
+                write_audit(&mut tx, &event).await?;
+                tx.commit().await?;
+                return Err(change_error(error));
+            }
+        };
+        tx.commit().await?;
+        return Ok(Json(
+            json!({"id": item_id, "status": "accepted", "result_ids": created}),
+        ));
+    }
     if item.kind != "document_identity"
         && let Some(d) = item.document_id
     {
@@ -436,6 +462,20 @@ async fn accept(
     Ok(Json(
         json!({"id": item_id, "status": "accepted", "result_ids": created}),
     ))
+}
+
+fn change_error(error: ownhealth_mcp::tools::Fail) -> Fail {
+    match error {
+        ownhealth_mcp::tools::Fail::Tool(error) => {
+            let status = if error.code == "bad_input" {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::CONFLICT
+            };
+            ApiError::new(status, &error.code, error.message).into()
+        }
+        ownhealth_mcp::tools::Fail::Core(error) => error.into(),
+    }
 }
 
 async fn reject(

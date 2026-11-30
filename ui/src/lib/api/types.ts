@@ -96,11 +96,25 @@ export interface Check {
 	detail: string | null;
 }
 
+export interface McpChangeReview extends Record<string, unknown> {
+	draft: {
+		record_kind: string;
+		op: 'add' | 'correct' | 'retract';
+		target?: { id: string; version: string } | null;
+		reason?: string | null;
+		fields?: Record<string, unknown> | null;
+		based_on: string[];
+	};
+	previous_fields: Record<string, unknown>;
+	checks: { code: string; severity: string }[];
+}
+
 export interface ReviewItem {
 	id: Uuid;
 	kind:
 		| 'candidate_row'
 		| 'agent_proposal'
+		| 'mcp_change'
 		| 'fhir_unmapped'
 		| 'document_identity'
 		| 'amended_report'

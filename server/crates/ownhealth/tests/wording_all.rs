@@ -80,6 +80,14 @@ const SOURCES: &[(&str, Source)] = &[
     ("session_report", |_| Box::pin(async { session_report_words() })),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
+    ("mcp_v2_review", |_| {
+        Box::pin(async {
+            let mut words = dict_words("i2_mc_")?;
+            let tool = &ownhealth_mcp::tools::change::SPEC;
+            words.push(json!({"title": tool.title, "description": tool.description}));
+            Ok(words)
+        })
+    }),
     ("mcp_v2_profiles", |_| {
         Box::pin(async {
             let tool = &ownhealth_mcp::tools::profiles::SPEC;

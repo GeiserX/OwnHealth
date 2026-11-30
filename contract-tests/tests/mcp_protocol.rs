@@ -229,6 +229,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             "list_profiles",
             "lookup_variant",
             "propose",
+            "propose_change",
             "search_observations"
         ]
     );
@@ -236,7 +237,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
         assert_eq!(t["annotations"]["openWorldHint"], false);
         assert_eq!(
             t["annotations"]["readOnlyHint"],
-            json!(t["name"] != "propose")
+            json!(t["name"] != "propose" && t["name"] != "propose_change")
         );
         assert_eq!(t["outputSchema"]["type"], "object");
         let blob = format!("{}{}", t["name"], t["inputSchema"]).to_lowercase();
@@ -248,7 +249,12 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
     }
     let v2: Vec<_> = tools
         .into_iter()
-        .filter(|tool| tool["name"] == "list_profiles")
+        .filter(|tool| {
+            matches!(
+                tool["name"].as_str(),
+                Some("list_profiles" | "propose_change")
+            )
+        })
         .collect();
     assert_exact("mcp_v2_tools", &json!(v2))?;
     Ok(())
@@ -324,6 +330,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
                 "get_source",
                 "list_pending_documents",
                 "propose",
+                "propose_change",
             ],
         ),
         // v0.2: reading a page needs both document text and propose

@@ -14,7 +14,7 @@ use std::sync::{LazyLock, RwLock};
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -26,7 +26,7 @@ use crate::observations::{CommitOptions, ObservationIn, commit_observation, supe
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
 
-pub const REVIEW_KINDS: [&str; 16] = [
+pub const REVIEW_KINDS: [&str; 17] = [
     "candidate_row",
     "agent_proposal",
     "fhir_unmapped",
@@ -43,6 +43,7 @@ pub const REVIEW_KINDS: [&str; 16] = [
     "fhir_unmapped_summary",
     "family_proposal",
     "imaging_study",
+    MCP_CHANGE_KIND,
 ];
 
 /// Edits correct what was read; they never move a fact to another profile, household, document or
@@ -829,4 +830,110 @@ pub async fn count_open(conn: &mut PgConnection, household_id: Uuid, profile_ids
     .bind(profile_ids)
     .fetch_one(conn)
     .await?)
+}
+
+pub const MCP_CHANGE_KIND: &str = "mcp_change";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeOp {
+    Add,
+    Correct,
+    Retract,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeTarget {
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeDraft {
+    pub record_kind: String,
+    pub op: ChangeOp,
+    pub target: Option<ChangeTarget>,
+    pub reason: Option<String>,
+    pub fields: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub based_on: Vec<String>,
+}
+
+impl ChangeDraft {
+    pub fn validate_shape(&self) -> bool {
+        let patch_present = self.fields.as_ref().is_some_and(|f| !f.is_empty());
+        let reason_present = self
+            .reason
+            .as_ref()
+            .is_some_and(|r| !r.trim().is_empty() && r.chars().count() <= 500);
+        match self.op {
+            ChangeOp::Add => self.target.is_none() && patch_present && (self.reason.is_none() || reason_present),
+            ChangeOp::Correct => self.target.is_some() && patch_present && reason_present,
+            ChangeOp::Retract => self.target.is_some() && self.fields.is_none() && reason_present,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeCheck {
+    pub code: String,
+    pub severity: String,
+}
+
+/// The stored proposal contains the validated patch and only the prior values it would change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpChange {
+    pub draft: ChangeDraft,
+    pub category: String,
+    pub sensitive: bool,
+    pub manage: bool,
+    pub checks: Vec<ChangeCheck>,
+    pub previous_fields: Map<String, Value>,
+}
+
+pub fn shows_mcp_change(item: &ReviewItem, perm: &crate::access::Permission) -> bool {
+    if item.kind != MCP_CHANGE_KIND || item.profile_id != Some(perm.profile.id) {
+        return false;
+    }
+    let Ok(change) = serde_json::from_value::<McpChange>(item.payload.clone()) else {
+        return false;
+    };
+    let own = perm.own_only();
+    own.has(&change.category)
+        && (!change.sensitive || own.may_read_sensitive(&change.category))
+        && (!change.manage || (own.role == "owner" || (own.role == "guardian" && own.profile.user_id.is_none())))
+}
+
+pub async fn lock_mcp_change(conn: &mut PgConnection, id: Uuid) -> Result<ReviewItem> {
+    sqlx::query_as("select * from review_item where id = $1 and kind = $2 for update")
+        .bind(id)
+        .bind(MCP_CHANGE_KIND)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| Error::NotFound("No such proposal.".into()))
+}
+
+pub async fn mark_mcp_change_accepted(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    result: &[Uuid],
+) -> Result<()> {
+    let n = sqlx::query(
+        "update review_item set status = 'accepted', decided_by = $1, decided_at = now(), result_ids = $2 \
+         where id = $3 and kind = $4 and status = 'open'",
+    )
+    .bind(user_id)
+    .bind(result)
+    .bind(item.id)
+    .bind(MCP_CHANGE_KIND)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    if n != 1 {
+        return Err(Error::Review("This proposal is no longer open.".into()));
+    }
+    Ok(())
 }
