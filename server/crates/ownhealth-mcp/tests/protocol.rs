@@ -127,8 +127,7 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
         .collect();
     reg.sort();
     assert_eq!(names, reg);
-    // the eight tools of 0.2.0 and the two of v0.2 agent extraction
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 11);
     assert!(!names.contains(&"ping".to_string()));
     for t in &tools {
         assert_eq!(t["annotations"]["openWorldHint"], json!(false));
@@ -145,12 +144,13 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
 async fn tools_list_follows_scopes() -> R {
     let w = world().await?;
     let cases: [(&[&str], &[&str]); 6] = [
-        (&["read:summary"], &["get_health_status", "get_source"]),
+        (&["read:summary"], &["get_health_status", "get_source", "list_profiles"]),
         (
             &["read:summary", "read:labs", "read:vitals"],
             &[
                 "get_health_status",
                 "get_source",
+                "list_profiles",
                 "search_observations",
                 "get_trend",
                 "check_drug",
@@ -192,7 +192,7 @@ async fn tools_list_follows_the_grant_not_only_the_token() -> R {
     let names = c.tool_names().await?;
     assert_eq!(
         names,
-        ["get_health_status", "get_source"]
+        ["get_health_status", "get_source", "list_profiles"]
             .iter()
             .map(|x| x.to_string())
             .collect()

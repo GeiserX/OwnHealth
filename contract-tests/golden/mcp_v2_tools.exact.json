@@ -1,0 +1,215 @@
+[
+  {
+    "name": "list_profiles",
+    "title": "Available profiles",
+    "description": "List the profiles this token may read with read:summary. Each profile has a source citation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 25
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "properties": {
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "as_of": {
+          "type": "string"
+        },
+        "generated_at": {
+          "type": "string"
+        },
+        "lang": {
+          "enum": [
+            "es",
+            "en"
+          ]
+        },
+        "identity_mode": {
+          "enum": [
+            "full",
+            "pseudonymous",
+            "minimal"
+          ]
+        },
+        "data": {
+          "type": "object",
+          "required": [
+            "profiles"
+          ],
+          "properties": {
+            "profiles": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "profile",
+                  "relationship",
+                  "src"
+                ],
+                "properties": {
+                  "profile": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "relationship": {
+                    "enum": [
+                      "self",
+                      "partner",
+                      "child",
+                      "parent",
+                      "other"
+                    ]
+                  },
+                  "label": {
+                    "type": "object",
+                    "required": [
+                      "trust",
+                      "origin",
+                      "text"
+                    ],
+                    "properties": {
+                      "trust": {
+                        "const": "untrusted_text"
+                      },
+                      "origin": {
+                        "const": "person_note"
+                      },
+                      "text": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "age_band": {
+                    "type": "string"
+                  },
+                  "deceased": {
+                    "type": "boolean"
+                  },
+                  "freshness": {
+                    "type": "object",
+                    "properties": {
+                      "labs": {
+                        "type": "string"
+                      },
+                      "vitals": {
+                        "type": "string"
+                      },
+                      "wearables": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "src": {
+                    "type": "string",
+                    "pattern": "^src_[a-z0-9_]+$",
+                    "maxLength": 128
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "evidence": {
+          "type": "array"
+        },
+        "limitations": {
+          "type": "array"
+        },
+        "not_assessed": {
+          "type": "array"
+        },
+        "withheld": {
+          "type": "object",
+          "required": [
+            "sensitive",
+            "by_scope",
+            "minor_rule"
+          ],
+          "properties": {
+            "sensitive": {
+              "type": "integer"
+            },
+            "by_scope": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "minor_rule": {
+              "type": "integer"
+            },
+            "vendor_terms": {
+              "type": "integer"
+            }
+          }
+        },
+        "db_versions": {
+          "type": "object"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "budget": {
+          "type": "object",
+          "required": [
+            "tokens_est",
+            "truncated"
+          ],
+          "properties": {
+            "tokens_est": {
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          }
+        },
+        "notice": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile",
+        "as_of",
+        "generated_at",
+        "lang",
+        "identity_mode",
+        "data",
+        "withheld",
+        "budget",
+        "notice"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Available profiles",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

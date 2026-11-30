@@ -179,6 +179,7 @@ summary every lane builds against.
 
 | Tool | Scope | Input (beyond `profile`) | Output `data` | Budget | Backed by |
 |---|---|---|---|---|---|
+| `list_profiles` | `read:summary` on each returned profile | `limit?` (1 to 100, default 25), `cursor?`. No profile parameter. | `profiles[]` with `profile, relationship, label?, age_band?, deceased?, freshness?, src`. The label is wrapped text in full mode. | 4k | effective profile grants and profile identity citations |
 | `get_health_status` | `read:summary` (+ domain scopes widen sections) | `as_of` | `rules_version`, `state_hash`, `flags[]`, `medications[]`, `supplements[]`, `active_conditions[]`, `never_measured[]`, `stale[]`, `pending[]`, `corrections[]`, `notes[]`, `data_freshness{}` | < 2 KB | E `build_state` + `render` |
 | `search_observations` | `read:labs` / `read:vitals` / `read:wearables` by category | `query` or `loinc`, `category`, `from`, `to`, `flagged_only`, `group_by`, `detail`, `cursor`, `as_of` | `results[]` `{name, code, value, unit, canonical, range, flag, date, lab, draw_id, src}`, `resolved` | 4k, max 15k | core `list_observations`, A |
 | `get_trend` | as above | `code`, `window` (`P\d+[DMY]`/`all`), `resolution`, `as_of` | `name, codes, canonical_unit, resolution, coverage_pct, points[], stats, annotations[]` | 2k, max 6k | A, C rollups |
