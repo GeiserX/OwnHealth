@@ -1042,8 +1042,9 @@ async fn observation_timing_distinguishes_date_only_exact_and_unspecified() -> R
     use chrono::{DateTime, NaiveDate};
     use ownhealth_core::observations::{EffectivePrecision, supersede_observation_with_precision};
 
-    let mut c = db().await?;
-    let f = common::family(&mut c).await?;
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
     let p = f.profile("alex");
 
     // 1. Exact time crossing UTC midnight retains local date and UTC offset.
