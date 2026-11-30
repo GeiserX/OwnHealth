@@ -1036,3 +1036,122 @@ async fn a_correction_falls_back_to_a_new_fact_only_when_the_old_one_was_retract
     assert_eq!(n, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn observation_timing_distinguishes_date_only_exact_and_unspecified() -> R {
+    use chrono::{DateTime, NaiveDate};
+    use ownhealth_core::observations::{EffectivePrecision, supersede_observation_with_precision};
+
+    let mut c = db().await?;
+    let f = common::seed_family(&mut c).await?;
+    let p = f.profile("alex");
+
+    // 1. Exact time crossing UTC midnight retains local date and UTC offset.
+    let mut exact = obs(p, "92");
+    exact.effective_at = DateTime::parse_from_rfc3339("2026-11-10T00:30:00+02:00")?;
+    let exact_id = commit_observation(
+        &mut c,
+        &exact,
+        &manual_src().into(),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Exact,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?
+    .id;
+    let exact_row = get_observation(&mut c, exact_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing exact row"))?;
+    assert_eq!(exact_row.precision(), EffectivePrecision::Exact);
+    assert_eq!(exact_row.effective_date, NaiveDate::from_ymd_opt(2026, 11, 10));
+    assert_eq!(Some(exact_row.local_date()), NaiveDate::from_ymd_opt(2026, 11, 10));
+    assert_eq!(exact_row.effective_offset_minutes, Some(120));
+    assert_eq!(exact_row.effective_at_with_offset(), Some(exact.effective_at));
+
+    // 2. Date-only observation keeps its calendar date and has no offset.
+    let mut dated = obs(p, "92");
+    dated.effective_at = DateTime::parse_from_rfc3339("2026-11-10T12:00:00Z")?;
+    let dated_id = commit_observation(
+        &mut c,
+        &dated,
+        &manual_src().into(),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?
+    .id;
+    let dated_row = get_observation(&mut c, dated_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing dated row"))?;
+    assert_eq!(dated_row.precision(), EffectivePrecision::Date);
+    assert_eq!(dated_row.effective_date, NaiveDate::from_ymd_opt(2026, 11, 10));
+    assert_eq!(dated_row.effective_offset_minutes, None);
+    assert_eq!(dated_row.effective_at_with_offset(), None);
+    assert_eq!(dated_row.dedup_key(), "date:2026-11-10");
+
+    // 3. Exact observation at 12:00:00Z on the same day has a distinct deduplication key.
+    let mut noon_exact = obs(p, "92");
+    noon_exact.effective_at = DateTime::parse_from_rfc3339("2026-11-10T12:00:00Z")?;
+    let noon_id = commit_observation(
+        &mut c,
+        &noon_exact,
+        &manual_src().into(),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Exact,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?
+    .id;
+    let noon_row = get_observation(&mut c, noon_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing noon row"))?;
+    assert_ne!(dated_row.dedup_key(), noon_row.dedup_key());
+    assert!(noon_row.dedup_key().starts_with("exact:"));
+
+    // 4. Legacy midnight observation of unknown precision keeps its date and stays unspecified until corrected.
+    let mut legacy = obs(p, "92");
+    legacy.effective_at = DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z")?;
+    let legacy_id = commit_observation(&mut c, &legacy, &manual_src().into(), CommitOptions::new("person"))
+        .await?
+        .id;
+    let legacy_row = get_observation(&mut c, legacy_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing legacy row"))?;
+    assert_eq!(legacy_row.precision(), EffectivePrecision::Unspecified);
+    assert_eq!(legacy_row.effective_date, None);
+    assert_eq!(Some(legacy_row.local_date()), NaiveDate::from_ymd_opt(2026, 11, 10));
+    assert_ne!(legacy_row.dedup_key(), dated_row.dedup_key());
+    assert_ne!(legacy_row.dedup_key(), noon_row.dedup_key());
+
+    // Correcting the legacy row with an exact time produces an exact current row and leaves the old row unspecified.
+    let mut corrected = obs(p, "92");
+    corrected.effective_at = DateTime::parse_from_rfc3339("2026-11-10T08:15:00+01:00")?;
+    let fixed_id = supersede_observation_with_precision(
+        &mut c,
+        legacy_id,
+        &corrected,
+        &manual_src().into(),
+        "person",
+        "added exact time",
+        None,
+        EffectivePrecision::Exact,
+    )
+    .await?
+    .id;
+    let old_after = get_observation(&mut c, legacy_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing superseded row"))?;
+    let fixed_row = get_observation(&mut c, fixed_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing fixed row"))?;
+    assert_eq!(old_after.status, "superseded");
+    assert_eq!(old_after.precision(), EffectivePrecision::Unspecified);
+    assert_eq!(fixed_row.precision(), EffectivePrecision::Exact);
+    assert_eq!(fixed_row.effective_offset_minutes, Some(60));
+    assert_eq!(fixed_row.effective_at_with_offset(), Some(corrected.effective_at));
+    Ok(())
+}

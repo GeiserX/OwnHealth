@@ -12,7 +12,7 @@ export type Field = [string, string, string, boolean];
 // The fields each kind asks for, in order. Only what names the record is required: a person who does not
 // know a date leaves it empty, so no date is ever made up.
 export const FIELDS: Record<EntryKind, Field[]> = {
-	observation: [['name', 'me_f_name', 'text', true], ['value', 'me_f_value', 'text', true], ['unit', 'me_f_unit', 'text', false], ['date', 'me_f_date', 'date', true]],
+	observation: [['name', 'me_f_name', 'text', true], ['value', 'me_f_value', 'text', true], ['unit', 'me_f_unit', 'text', false], ['date', 'me_f_date', 'date', true], ['time', 'i2_a_time', 'time', false]],
 	// medication (slice 3): what, how much, when it is taken, since when, who prescribed it and why
 	medication: [
 		['name', 'med_f_name', 'text', true],
@@ -208,4 +208,29 @@ export function switchKind(drafts: Partial<Record<EntryKind, Fields>>, from: Ent
 	if (hasEdits(typed, baseline(from))) drafts[from] = typed;
 	else delete drafts[from];
 	return drafts[to] ?? baseline(to);
+}
+
+/**
+ * Build the `effective_at` string a manual observation sends: a plain ISO calendar date when no
+ * time of day was entered (date-only), or an RFC 3339 timestamp with the entered local date, time
+ * and UTC offset when a time of day was entered.
+ */
+export function observationEffectiveAt(date: string, time: string | null | undefined, offsetMinutes?: number): string {
+	const t = time?.trim() ?? '';
+	if (!t) return date;
+	const parts = t.split(':');
+	const hh = (parts[0] ?? '00').padStart(2, '0');
+	const mm = (parts[1] ?? '00').padStart(2, '0');
+	const ss = (parts[2] ?? '00').slice(0, 2).padStart(2, '0');
+	let mins = offsetMinutes;
+	if (mins === undefined) {
+		const [y, m, d] = date.split('-').map(Number);
+		const local = new Date(y, (m || 1) - 1, d || 1, Number(hh), Number(mm), Number(ss));
+		mins = -local.getTimezoneOffset();
+	}
+	const sign = mins < 0 ? '-' : '+';
+	const abs = Math.abs(Math.trunc(mins));
+	const oh = String(Math.floor(abs / 60)).padStart(2, '0');
+	const om = String(abs % 60).padStart(2, '0');
+	return `${date}T${hh}:${mm}:${ss}${sign}${oh}:${om}`;
 }

@@ -4,7 +4,7 @@
 //! truth layer and never change; the derived fields (loinc, unit_ucum, value_canonical,
 //! interpretation) come from the normalizer (lane A) and carry `derivation_version`.
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -23,6 +23,37 @@ pub const ACCEPTED_BY: [&str; 3] = ["auto", "person", "import"];
 pub const SENSITIVITY: [&str; 3] = ["mental_health", "reproductive", "sexual_health"];
 pub const COMPARATORS: [&str; 4] = ["<", "<=", ">", ">="];
 pub const INTERPRETATIONS: [&str; 6] = ["L", "N", "H", "LL", "HH", "A"];
+pub const EFFECTIVE_PRECISIONS: [&str; 3] = ["date", "exact", "unspecified"];
+
+/// Whether an observation's effective time carries an exact clock time with offset, a calendar
+/// date only, or legacy unspecified precision (rows stored before migration 1310).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectivePrecision {
+    Date,
+    Exact,
+    #[default]
+    Unspecified,
+}
+
+impl EffectivePrecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Date => "date",
+            Self::Exact => "exact",
+            Self::Unspecified => "unspecified",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "date" => Some(Self::Date),
+            "exact" => Some(Self::Exact),
+            "unspecified" => Some(Self::Unspecified),
+            _ => None,
+        }
+    }
+}
 
 fn laboratory() -> String {
     "laboratory".into()
@@ -175,6 +206,10 @@ pub struct Observation {
     pub derivation_version: String,
     #[serde(serialize_with = "row::ts")]
     pub effective_at: DateTime<Utc>,
+    pub effective_precision: String,
+    pub effective_date: Option<NaiveDate>,
+    pub effective_offset_minutes: Option<i16>,
+    pub effective_dedup_key: String,
     #[serde(serialize_with = "row::ts")]
     pub recorded_at: DateTime<Utc>,
     pub src_id: String,
@@ -192,6 +227,34 @@ pub struct Observation {
     pub fhir: Value,
 }
 
+impl Observation {
+    pub fn precision(&self) -> EffectivePrecision {
+        EffectivePrecision::parse(&self.effective_precision).unwrap_or(EffectivePrecision::Unspecified)
+    }
+
+    /// The entered local calendar date when known, falling back to the UTC date of `effective_at`
+    /// for legacy rows of unspecified precision.
+    pub fn local_date(&self) -> NaiveDate {
+        self.effective_date.unwrap_or_else(|| self.effective_at.date_naive())
+    }
+
+    /// Reconstruct the entered instant with its original UTC offset when `effective_precision` is
+    /// `exact`.
+    pub fn effective_at_with_offset(&self) -> Option<DateTime<FixedOffset>> {
+        if self.precision() != EffectivePrecision::Exact {
+            return None;
+        }
+        let mins = i32::from(self.effective_offset_minutes?);
+        let offset = FixedOffset::east_opt(mins.checked_mul(60)?)?;
+        Some(self.effective_at.with_timezone(&offset))
+    }
+
+    /// Distinct deduplication key separating date-only, exact-time, and unspecified records.
+    pub fn dedup_key(&self) -> &str {
+        &self.effective_dedup_key
+    }
+}
+
 /// How a fact was accepted: `auto` (the auto-accept rule), `person` (a click or manual entry), `import`.
 /// `status`: `current` or `provisional`.
 pub struct CommitOptions<'a> {
@@ -199,6 +262,7 @@ pub struct CommitOptions<'a> {
     pub status: &'a str,
     pub reviewed_by: Option<Uuid>,
     pub supersedes: Option<Uuid>,
+    pub effective_precision: EffectivePrecision,
 }
 
 impl<'a> CommitOptions<'a> {
@@ -208,6 +272,7 @@ impl<'a> CommitOptions<'a> {
             status: "current",
             reviewed_by: None,
             supersedes: None,
+            effective_precision: EffectivePrecision::Unspecified,
         }
     }
 }
@@ -241,14 +306,30 @@ pub async fn commit_observation(
         .fhir
         .clone()
         .unwrap_or_else(|| crate::fhir::observation(obs, opts.status));
+    let (effective_date, effective_offset_minutes) = match opts.effective_precision {
+        EffectivePrecision::Date => (Some(obs.effective_at.date_naive()), None),
+        EffectivePrecision::Exact => {
+            let offset_secs = obs.effective_at.offset().local_minus_utc();
+            if offset_secs % 60 != 0 {
+                return Err(Error::Invalid(
+                    "effective_at offset must be a whole number of minutes".into(),
+                ));
+            }
+            let mins = i16::try_from(offset_secs / 60)
+                .map_err(|_| Error::Invalid("effective_at offset out of range".into()))?;
+            (Some(obs.effective_at.date_naive()), Some(mins))
+        }
+        EffectivePrecision::Unspecified => (None, None),
+    };
     let id: Uuid = sqlx::query_scalar(
         "insert into observation (profile_id, category, source_kind, printed_name, printed_value, printed_unit, \
          printed_ref_range, printed_flag, value_num, value_cmp, value_text, value_code, method, ref_low, ref_high, \
          ref_applies, specimen, loinc, alias_group, unit_ucum, value_canonical, unit_canonical, interpretation, \
-         derivation_version, effective_at, document_id, candidate_row_id, report_key, sensitivity, src_id, \
+         derivation_version, effective_at, effective_precision, effective_date, effective_offset_minutes, \
+         document_id, candidate_row_id, report_key, sensitivity, src_id, \
          accepted_by, status, reviewed_by, supersedes, fhir, reviewed_at) values ($1, $2, $3, $4, $5, $6, $7, $8, \
          $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, \
-         $30, $31, $32, $33, $34, $35, case when $33::uuid is null then null else now() end) returning id",
+         $30, $31, $32, $33, $34, $35, $36, $37, $38, case when $36::uuid is null then null else now() end) returning id",
     )
     .bind(obs.profile_id)
     .bind(&obs.category)
@@ -275,6 +356,9 @@ pub async fn commit_observation(
     .bind(&obs.interpretation)
     .bind(&obs.derivation_version)
     .bind(obs.effective_at)
+    .bind(opts.effective_precision.as_str())
+    .bind(effective_date)
+    .bind(effective_offset_minutes)
     .bind(obs.document_id)
     .bind(obs.candidate_row_id)
     .bind(&obs.report_key)
@@ -300,6 +384,32 @@ pub async fn supersede_observation(
     reason: &str,
     reviewed_by: Option<Uuid>,
 ) -> Result<Committed> {
+    supersede_observation_with_precision(
+        conn,
+        old_id,
+        new,
+        src,
+        accepted_by,
+        reason,
+        reviewed_by,
+        EffectivePrecision::Unspecified,
+    )
+    .await
+}
+
+/// Same as [`supersede_observation`], recording explicit date-only or exact-time precision on the
+/// new version while leaving the superseded row unchanged.
+#[allow(clippy::too_many_arguments)]
+pub async fn supersede_observation_with_precision(
+    conn: &mut PgConnection,
+    old_id: Uuid,
+    new: &ObservationIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    reason: &str,
+    reviewed_by: Option<Uuid>,
+    effective_precision: EffectivePrecision,
+) -> Result<Committed> {
     // One transaction (a savepoint inside the caller's): a failed insert must not leave the old
     // row superseded with nothing replacing it, and the row lock must hold until the update.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
@@ -319,6 +429,7 @@ pub async fn supersede_observation(
             status: "current",
             reviewed_by,
             supersedes: Some(old_id),
+            effective_precision,
         },
     )
     .await?;

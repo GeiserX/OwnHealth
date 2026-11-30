@@ -15,19 +15,20 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::observations::get_observation;
+use ownhealth_core::observations::{
+    CommitOptions, EffectivePrecision, commit_observation, get_observation, supersede_observation_with_precision,
+};
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 
 use crate::validate::pydantic_datetimes;
 use ownhealth_core::records::{self as rec, RecordIn, RecordOptions};
-use ownhealth_ingest_structured::manual::{
-    ManualObservation, add_manual_observation, future as manual_future, refusal as manual_refusal,
-};
+use ownhealth_ingest_structured::manual::{future as manual_future, refusal as manual_refusal};
+use ownhealth_normalize as normalize;
 use ownhealth_rules::calc::cardio::{SMOKING, SMOKING_LOINC};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -874,6 +875,7 @@ struct ManualIn {
     value: String,
     unit: Option<String>,
     effective_at: Option<DateTime<FixedOffset>>,
+    effective_precision: EffectivePrecision,
     note: Option<String>,
     category: Option<String>,
     loinc: Option<String>,
@@ -896,17 +898,36 @@ fn loinc_shape(s: &str) -> bool {
     }
 }
 
-/// Parse a datetime as pydantic does: `None` when it is valid but naive (no offset).
-fn datetime_field(s: &str) -> Result<Option<DateTime<FixedOffset>>, ()> {
-    if let Ok(dt) = ownhealth_core::pyjson::parse_datetime(s) {
-        return Ok(Some(dt));
+/// Parsed timing from `effective_at`: an aware instant, a calendar date only, or a naive datetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedEffective {
+    Exact(DateTime<FixedOffset>),
+    DateOnly(NaiveDate),
+    NaiveDateTime,
+}
+
+fn date_only_instant(date: NaiveDate) -> DateTime<FixedOffset> {
+    let noon = NaiveTime::from_hms_opt(12, 0, 0).expect("12:00:00 is valid");
+    FixedOffset::east_opt(0)
+        .expect("UTC offset is valid")
+        .from_utc_datetime(&date.and_time(noon))
+}
+
+/// Parse an `effective_at` string: aware RFC 3339 datetime, ISO calendar date (`YYYY-MM-DD`),
+/// or a valid-but-naive datetime (no offset).
+fn parse_effective_field(s: &str) -> Result<ParsedEffective, ()> {
+    let trimmed = s.trim();
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Ok(ParsedEffective::DateOnly(date));
     }
-    let t = s.trim().replacen(' ', "T", 1);
+    if let Ok(dt) = ownhealth_core::pyjson::parse_datetime(trimmed) {
+        return Ok(ParsedEffective::Exact(dt));
+    }
+    let t = trimmed.replacen(' ', "T", 1);
     if NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
         || NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M").is_ok()
-        || NaiveDate::parse_from_str(&t, "%Y-%m-%d").is_ok()
     {
-        return Ok(None);
+        return Ok(ParsedEffective::NaiveDateTime);
     }
     Err(())
 }
@@ -963,31 +984,114 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
     let loinc = text("loinc", false, 0, usize::MAX, false);
     let value_code = text("value_code", true, 1, 40, false);
     let corrects = text("corrects", false, 0, usize::MAX, false);
-    let effective = match body.get("effective_at") {
-        None => {
-            err("missing", "effective_at", "Field required", Value::Object(body.clone()));
+    let precision_raw = text("effective_precision", true, 1, 20, false);
+    let requested_precision = match precision_raw.as_deref() {
+        None => None,
+        Some("date") => Some(EffectivePrecision::Date),
+        Some("exact") => Some(EffectivePrecision::Exact),
+        Some(other) => {
+            err(
+                "literal_error",
+                "effective_precision",
+                "Input should be 'date' or 'exact'",
+                json!(other),
+            );
             None
         }
-        Some(Value::String(s)) => match datetime_field(s) {
-            Ok(dt) => Some(dt),
-            Err(()) => {
+    };
+    let date_field = match body.get("date") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
+            Ok(d) => Some(d),
+            Err(_) => {
                 err(
-                    "datetime_from_date_parsing",
-                    "effective_at",
-                    "Input should be a valid datetime or date, invalid character in year",
+                    "date_from_datetime_parsing",
+                    "date",
+                    "Input should be a valid date",
                     json!(s),
                 );
                 None
             }
         },
         Some(other) => {
+            err("date_type", "date", "Input should be a valid date", other.clone());
+            None
+        }
+    };
+    let effective_present = body.get("effective_at").is_some_and(|v| !v.is_null());
+    let date_present = body.get("date").is_some_and(|v| !v.is_null());
+    let mut effective_precision = EffectivePrecision::Exact;
+    let effective = if effective_present && date_present {
+        err(
+            "value_error",
+            "effective_at",
+            "Value error, send either effective_at or date, not both",
+            Value::Object(body.clone()),
+        );
+        None
+    } else if date_present {
+        if requested_precision == Some(EffectivePrecision::Exact) {
             err(
-                "datetime_type",
-                "effective_at",
-                "Input should be a valid datetime",
-                other.clone(),
+                "value_error",
+                "effective_precision",
+                "Value error, exact precision requires effective_at with a UTC offset",
+                json!("exact"),
             );
             None
+        } else {
+            effective_precision = EffectivePrecision::Date;
+            date_field.map(|d| Some(date_only_instant(d)))
+        }
+    } else {
+        match body.get("effective_at") {
+            None | Some(Value::Null) => {
+                err("missing", "effective_at", "Field required", Value::Object(body.clone()));
+                None
+            }
+            Some(Value::String(s)) => match parse_effective_field(s) {
+                Ok(ParsedEffective::Exact(dt)) => {
+                    if requested_precision == Some(EffectivePrecision::Date) {
+                        effective_precision = EffectivePrecision::Date;
+                        Some(Some(date_only_instant(dt.date_naive())))
+                    } else {
+                        effective_precision = EffectivePrecision::Exact;
+                        Some(Some(dt))
+                    }
+                }
+                Ok(ParsedEffective::DateOnly(d)) => {
+                    if requested_precision == Some(EffectivePrecision::Exact) {
+                        err(
+                            "value_error",
+                            "effective_precision",
+                            "Value error, exact precision requires a time of day and UTC offset",
+                            json!("exact"),
+                        );
+                        None
+                    } else {
+                        effective_precision = EffectivePrecision::Date;
+                        Some(Some(date_only_instant(d)))
+                    }
+                }
+                Ok(ParsedEffective::NaiveDateTime) => Some(None),
+                Err(()) => {
+                    err(
+                        "datetime_from_date_parsing",
+                        "effective_at",
+                        "Input should be a valid datetime or date, invalid character in year",
+                        json!(s),
+                    );
+                    None
+                }
+            },
+            Some(other) => {
+                err(
+                    "datetime_type",
+                    "effective_at",
+                    "Input should be a valid datetime",
+                    other.clone(),
+                );
+                None
+            }
         }
     };
     if let Some(c) = &category
@@ -1056,6 +1160,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         value,
         unit,
         effective_at,
+        effective_precision,
         note,
         category,
         loinc,
@@ -1094,24 +1199,98 @@ async fn manual_observation(
         return Err(ApiError::unauthenticated().into());
     };
     let unit = body.unit.as_deref().map(str::trim).filter(|u| !u.is_empty());
-    let committed = add_manual_observation(
-        &mut tx,
-        &ManualObservation {
+    let lang: Option<String> = sqlx::query_scalar("select locale from app_user where id = $1")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+    let lang = lang.filter(|l| !l.is_empty()).unwrap_or_else(|| "es".into());
+    let mut obs = normalize::normalize_row(
+        &mut *tx,
+        &normalize::RowIn {
             profile_id: perm.profile.id,
-            user_id,
-            name: body.name.trim(),
-            value: body.value.trim(),
-            unit,
+            printed_name: body.name.trim(),
+            printed_value: body.value.trim(),
+            printed_unit: unit,
+            printed_range: None,
+            printed_flag: None,
             effective_at,
-            note: body.note.as_deref(),
-            category: body.category.as_deref(),
+            lang: &lang,
+            specimen: None,
+            provider: None,
             loinc: body.loinc.as_deref(),
-            value_code: body.value_code.as_deref(),
-            corrects: body.corrects,
-            reason: body.reason.as_deref(),
+            method: None,
+            document_id: None,
         },
     )
-    .await?;
+    .await?
+    .observation;
+    obs.source_kind = "self_reported".into();
+    obs.document_id = None;
+    obs.candidate_row_id = None;
+    if let Some(c) = body.category.as_deref().filter(|c| !c.is_empty()) {
+        obs.category = c.into();
+    }
+    if let Some(l) = body.loinc.as_deref().filter(|l| !l.is_empty()) {
+        obs.loinc = Some(l.into());
+    }
+    if let Some(code) = body.value_code.as_deref() {
+        obs.value_code = Some(code.into());
+        obs.value_num = None;
+        obs.value_cmp = None;
+        obs.value_canonical = None;
+        obs.unit_canonical = None;
+        obs.interpretation = None;
+    }
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(perm.profile.id),
+        label: Some("manual".into()),
+        ..SrcIn::manual(Some(user_id))
+    });
+    let committed = match body.corrects {
+        Some(old_id) => {
+            let reason = body.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("corrected");
+            supersede_observation_with_precision(
+                &mut *tx,
+                old_id,
+                &obs,
+                &src,
+                "person",
+                reason,
+                Some(user_id),
+                body.effective_precision,
+            )
+            .await?
+        }
+        None => {
+            commit_observation(
+                &mut *tx,
+                &obs,
+                &src,
+                CommitOptions {
+                    reviewed_by: Some(user_id),
+                    effective_precision: body.effective_precision,
+                    ..CommitOptions::new("person")
+                },
+            )
+            .await?
+        }
+    };
+    if let Some(note) = body.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        let text: String = note.chars().take(4000).collect();
+        sqlx::query(
+            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id) \
+             values ($1, 'journal', 'person', $2, $3, $4, $5, $6, $4)",
+        )
+        .bind(perm.profile.id)
+        .bind(user_id)
+        .bind(&lang)
+        .bind(&committed.src_id)
+        .bind(text)
+        .bind(effective_at)
+        .execute(&mut *tx)
+        .await?;
+    }
     audit(
         &mut tx,
         &caller.0,
@@ -1152,9 +1331,21 @@ mod tests {
     }
 
     #[test]
-    fn naive_and_aware_datetimes() {
-        assert!(matches!(datetime_field("2026-11-06T08:00:00+01:00"), Ok(Some(_))));
-        assert!(matches!(datetime_field("2026-11-06T08:00:00"), Ok(None)));
-        assert!(datetime_field("yesterday").is_err());
+    fn naive_aware_and_date_only_effective_times() {
+        assert!(matches!(
+            parse_effective_field("2026-11-06T08:00:00+01:00"),
+            Ok(ParsedEffective::Exact(_))
+        ));
+        assert_eq!(
+            parse_effective_field("2026-11-06"),
+            Ok(ParsedEffective::DateOnly(
+                NaiveDate::from_ymd_opt(2026, 11, 6).expect("valid date")
+            ))
+        );
+        assert_eq!(
+            parse_effective_field("2026-11-06T08:00:00"),
+            Ok(ParsedEffective::NaiveDateTime)
+        );
+        assert!(parse_effective_field("yesterday").is_err());
     }
 }

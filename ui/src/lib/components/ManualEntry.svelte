@@ -14,7 +14,7 @@
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { decimalText } from '#lib/logic/format';
-	import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, draftAfterSave, fieldText, fieldsOf, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, draftAfterSave, fieldText, fieldsOf, observationEffectiveAt, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -62,7 +62,7 @@
 	// A saved date stays available for the next entry of that kind and is part of its baseline.
 	const savedDates: Partial<Record<'observation' | 'smoking', string>> = {};
 	const baseline = (k: EntryKind): Fields => {
-		if (k === 'observation') return { date: savedDates[k] ?? date ?? today, note };
+		if (k === 'observation') return { date: savedDates[k] ?? date ?? today, time: '', note };
 		if (k === 'smoking') return { date: savedDates[k] ?? today, code: '' };
 		return k === 'medication' ? { kind: 'medication' } : { ...FRESH_CHOICES[k] };
 	};
@@ -168,14 +168,14 @@
 					loinc: '72166-2',
 					value_code: answer[0],
 					category: 'survey',
-					effective_at: `${submittedDate}T12:00:00Z`
+					effective_at: submittedDate
 				})).id;
 			} else if (kind === 'observation') {
 				id = (await addManualObservation(profile, {
 					name: val('name')!,
 					value: decimalText(fieldText(f.value) ?? '')!,
 					unit: val('unit'),
-					effective_at: `${submittedDate}T12:00:00Z`,
+					effective_at: observationEffectiveAt(submittedDate, val('time')),
 					note: val('note')
 				})).id;
 			} else {
