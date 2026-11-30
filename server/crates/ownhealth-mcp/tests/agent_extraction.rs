@@ -155,6 +155,12 @@ async fn an_agent_extracts_a_scanned_page_using_only_mcp() -> R {
     assert!(png.starts_with(b"\x89PNG"));
     assert!(r.sc["data"]["image"]["width"].as_u64().unwrap_or(0) <= 1600);
 
+    let latched: bool = sqlx::query_scalar("select exists(select 1 from mcp_document_read where token_id = $1)")
+        .bind(w.token_id(&tok).await?)
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert!(latched, "returning only document pixels sets the latch");
+
     // a proposal that names no document still shows the page the agent read just before (audit log)
     let r = c
         .call(
