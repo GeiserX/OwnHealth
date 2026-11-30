@@ -357,7 +357,7 @@ for (const lang of ['en', 'es'] as const) {
 		const done = page.waitForResponse(endpoint);
 		try {
 			await save.click();
-			expect((await sent).postDataJSON()).toMatchObject({ effective_at: '2025-02-03T12:00:00Z' });
+			expect((await sent).postDataJSON()).toMatchObject({ effective_at: '2025-02-03' });
 			await expect(save).toBeDisabled();
 			await date.fill('2025-02-04');
 		} finally {
