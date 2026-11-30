@@ -19,6 +19,8 @@
 
 - A medicine keeps its recorded status when you correct its name and leave the end date and status control alone. After you save a biomarker value, its date stays ready for another value. Edits made while the value is saving stay in the draft. Event names that would overlap on the chart appear below it.
 
+- MCP records whether a token has read document text or images.
+
 ## 1.0.1 (2026-11-29)
 
 Onboarding fixes: the first screens of a new household, records typed by hand, the family history form, medicines and gene results in the reader's language, the Import & review cards, and Apple Health exports from iPhones in other languages. Upgrade in place. From 1.0.0, take a backup, then set `admin` and `app` to `drumsergio/ownhealth:1.0.1` and `ocr` to `drumsergio/ownhealth:1.0.1-ocr` ([UPGRADING.md](UPGRADING.md#every-upgrade)). From 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) first, with these tags: 1.0 needs the secrets key and the keyring folder before it starts. No new migrations. The rule pack's words changed, so its hash moves, but no profile's `state_hash` moves. Passwords, passkeys, access tokens and OAuth connections keep working.

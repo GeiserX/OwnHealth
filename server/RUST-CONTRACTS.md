@@ -341,6 +341,19 @@ failed attempt (`RuntimeError: handler panicked: ...`), never a dead worker.
 | JSON numbers | Decimal columns print as FastAPI did (`pyjson::decimal_json`: integer when the scale is 0, else float); real (float4) columns with the shortest repr |
 | JSON datetimes | as the Python route sent them, field by field: a datetime object returned from a route annotated `-> dict` went through pydantic's JSON mode, `Z` for UTC (`pyjson::pydantic_datetime`, `validate::pydantic_datetimes`); one from an unannotated route, or a string Python built with `isoformat()`, is `+00:00` (`pyjson::py_isoformat`). Micros only when non-zero. The contract goldens record which field is which |
 
+### MCP write receipts and document reads
+
+MCP writers use `ownhealth_core::mcp_receipts::lock_token` after identifying the caller.
+Authorize the current grant before looking up a receipt with the tool, resolved profile,
+request UUID, and normalized request fingerprint. Commit the mutation, receipt, and audit in
+one transaction. A repeated key yields the stored result when its fingerprint matches.
+
+The same lock protects the lifetime document-read latch. The MCP envelope path sets it before
+releasing document text or image blocks, in the transaction that writes the read audit.
+New tools that return document excerpts set `Answer::document_text` to inspect the finished
+data. A new token starts with a clear latch. Migration 1300 adds both tables to the database
+backup. Receipt rows follow profile deletion, and state follows token deletion.
+
 ## 8. Tests
 
 - Unit tests next to the code; database tests in `crates/<crate>/tests/` with

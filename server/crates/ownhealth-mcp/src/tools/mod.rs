@@ -25,6 +25,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use ownhealth_core::access::{self, Permission, Principal, ProfileRef, Scopes};
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
+use ownhealth_core::mcp_receipts::lock_token;
 use ownhealth_core::pyjson::py_isoformat;
 use ownhealth_core::{Error, Runtime};
 use regex::Regex;
@@ -223,6 +224,8 @@ pub struct Answer {
     /// Content blocks after the text block (`get_document_page`: the page image). Not counted in the
     /// byte budget: the page cap limits them.
     pub extra_content: Vec<Value>,
+    /// Whether the finished data contains document text. Set this for new tools returning quotes.
+    pub document_text: Option<fn(&Value) -> bool>,
 }
 
 impl Answer {
@@ -246,6 +249,7 @@ impl Answer {
             prune: true,
             audit_resources: None,
             extra_content: Vec::new(),
+            document_text: None,
         }
     }
 }
@@ -962,7 +966,7 @@ async fn run(
 }
 
 /// Prune, redact, cut to the budget, sign the cursor, render the text block.
-pub async fn finish(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret: &str) -> ToolResult<(Value, String)> {
+async fn finish_envelope(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret: &str) -> ToolResult<(Value, String)> {
     let mut data = Value::Object(std::mem::take(&mut answer.data));
     let mut withheld = Withheld::default();
     withheld.merge(answer.withheld.as_ref());
@@ -1087,6 +1091,26 @@ pub async fn finish(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret
         }
     }
     Ok((best.0, best.1))
+}
+
+/// Finish the envelope and record any document content before the read can commit.
+pub async fn finish(call: &mut Call<'_>, answer: Answer, qhash: &str, secret: &str) -> ToolResult<(Value, String)> {
+    let document_text = answer.document_text;
+    let has_image = answer.extra_content.iter().any(|block| block["type"] == "image");
+    let (env, body_text) = finish_envelope(call, answer, qhash, secret).await?;
+    let data = &env["data"];
+    let has_document_text = match call.tool.as_str() {
+        "get_document_page" => envelope::is_untrusted(&data["words"]),
+        "get_source" => envelope::is_untrusted(&data["text"]),
+        _ => document_text.is_some_and(|has_text| has_text(data)),
+    };
+    if (has_document_text || has_image)
+        && let Some(token_id) = call.principal.token_id
+    {
+        let lock = lock_token(&mut *call.conn, token_id).await?;
+        lock.mark_document_read(&mut *call.conn).await?;
+    }
+    Ok((env, body_text))
 }
 
 #[cfg(test)]
