@@ -276,7 +276,8 @@ async fn v2_profile_audit_keeps_only_returned_ids_and_hashed_arguments() -> R {
             && !e.to_string().contains("SYNTHETIC-AUDIT")
     }));
     assert_eq!(events[0]["resource_ids"], json!([w.pid("alex")]));
-    assert_eq!(events[0]["src_ids"], json!([env["data"]["profiles"][0]["src"]]));
+    assert!(events[0]["src_ids"].is_null());
+    assert_eq!(env["data"]["profiles"][0]["profile"], "alex");
     assert_eq!(events[0]["result_kind"], "ok");
     assert_eq!(events[1]["result_kind"], "error");
     assert!(events[1]["resource_ids"].is_null());

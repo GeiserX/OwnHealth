@@ -1067,7 +1067,7 @@ async fn run(
     {
         srcs.push(id.into());
     }
-    e.src_ids = (!srcs.is_empty()).then_some(srcs);
+    e.src_ids = (spec.name != profiles::SPEC.name && !srcs.is_empty()).then_some(srcs);
     e.withheld = env.get("withheld").cloned();
     if spec.name == profiles::SPEC.name {
         e.resource_type = Some("profile".into());
@@ -1134,7 +1134,15 @@ async fn finish_envelope(
         data = gate::prune(data, &hidden, &mut withheld);
     }
     let names = if call.mode != "full" {
-        household_names(&mut *call.conn, call.principal.household_id).await?
+        let household = if v2 {
+            call.perm
+                .as_ref()
+                .map(|p| p.profile.household_id)
+                .or(call.principal.household_id)
+        } else {
+            call.principal.household_id
+        };
+        household_names(&mut *call.conn, household).await?
     } else {
         Vec::new()
     };
