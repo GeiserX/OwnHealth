@@ -211,5 +211,310 @@
       "idempotentHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "propose_change",
+    "title": "Propose a record change",
+    "description": "Queue a new record, correction, or retraction for a person to review in OwnHealth.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "record_kind": {
+          "enum": [
+            "procedure"
+          ]
+        },
+        "op": {
+          "enum": [
+            "add",
+            "correct",
+            "retract"
+          ]
+        },
+        "target": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "version"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "fields": {
+          "type": "object"
+        },
+        "based_on": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^src_[a-z0-9_]+$",
+            "maxLength": 128
+          },
+          "maxItems": 20,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "request_id",
+        "record_kind",
+        "op"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "procedure"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "code_system": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "code": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "performed": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date"
+                  },
+                  "effective_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date-time"
+                  },
+                  "sensitivity": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "mental_health",
+                        "reproductive",
+                        "sexual_health"
+                      ]
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "outputSchema": {
+      "properties": {
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "as_of": {
+          "type": "string"
+        },
+        "generated_at": {
+          "type": "string"
+        },
+        "lang": {
+          "enum": [
+            "es",
+            "en"
+          ]
+        },
+        "identity_mode": {
+          "enum": [
+            "full",
+            "pseudonymous",
+            "minimal"
+          ]
+        },
+        "data": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "queued_for_review"
+            },
+            "record_kind": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "add",
+                "correct",
+                "retract"
+              ]
+            },
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "code",
+                  "severity"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "severity": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "proposal_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "review_url": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "record_kind",
+            "op",
+            "checks",
+            "proposal_id",
+            "review_url"
+          ]
+        },
+        "evidence": {
+          "type": "array"
+        },
+        "limitations": {
+          "type": "array"
+        },
+        "not_assessed": {
+          "type": "array"
+        },
+        "withheld": {
+          "type": "object",
+          "required": [
+            "sensitive",
+            "by_scope",
+            "minor_rule"
+          ],
+          "properties": {
+            "sensitive": {
+              "type": "integer"
+            },
+            "by_scope": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "minor_rule": {
+              "type": "integer"
+            },
+            "vendor_terms": {
+              "type": "integer"
+            }
+          }
+        },
+        "db_versions": {
+          "type": "object"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "budget": {
+          "type": "object",
+          "required": [
+            "tokens_est",
+            "truncated"
+          ],
+          "properties": {
+            "tokens_est": {
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          }
+        },
+        "notice": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile",
+        "as_of",
+        "generated_at",
+        "lang",
+        "identity_mode",
+        "data",
+        "withheld",
+        "budget",
+        "notice"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Propose a record change",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
   }
 ]

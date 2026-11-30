@@ -76,6 +76,9 @@ fn is_truthy(v: Option<&Value>) -> bool {
 /// only to who manages the profile and its connections, as the Connections screen does. A FHIR
 /// resource a file import held unmapped carries the whole resource ([`resource_shows`]).
 pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
+    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
+        return ownhealth_core::review::shows_mcp_change(item, perm);
+    }
     if item.kind == SOURCE_GAP && !can_manage(perm) {
         return false;
     }
@@ -155,6 +158,10 @@ fn resource_shows(resource: &Value, perm: &Permission) -> bool {
 /// whoever can open that bundle, so its link never answers 403.
 pub async fn opens_document(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<bool> {
     match (item.kind.as_str(), item.document_id) {
+        (ownhealth_core::review::MCP_CHANGE_KIND, _) => {
+            let sources = item.context_src_ids.as_deref().unwrap_or_default();
+            crate::tools::change::review_sources_visible(conn, &perm.own_only(), sources).await
+        }
         ("fhir_unmapped_summary", Some(doc)) => ownhealth_core::documents::file_opens(conn, perm, doc).await,
         _ => Ok(true),
     }
@@ -170,6 +177,9 @@ async fn opens_document_once(
     perm: &Permission,
     decided: &mut Opens,
 ) -> Result<bool> {
+    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
+        return opens_document(conn, item, perm).await;
+    }
     let Some(doc) = item.document_id.filter(|_| item.kind == "fhir_unmapped_summary") else {
         return Ok(true);
     };

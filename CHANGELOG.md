@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- MCP clients can propose procedure changes for a person to review in Import & review.
+
 - **Mark a profile deceased.** An owner or guardian can now mark or clear a profile's deceased status in Settings under Personal details, after step-up, without changing logins, grants, consent or family-history member flags.
 - MCP clients can list the profiles their token may read. Profile names follow the token’s identity setting.
 - **MCP v2 design.** Documents the tools and app review steps for managing health records, importing documents, and preparing doctor summaries through OwnHealth.

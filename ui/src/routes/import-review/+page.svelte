@@ -20,7 +20,7 @@
 		rejectReview,
 		retractDocument
 	} from '#lib/api';
-	import type { DocumentDetail, DocumentSummary, JobInfo, ReviewItem } from '#lib/api/types';
+	import type { DocumentDetail, DocumentSummary, JobInfo, McpChangeReview, ReviewItem } from '#lib/api/types';
 	import type { InboxSource } from '#lib/api/inbox';
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
@@ -337,7 +337,7 @@
 		{ k: 'i2_in_fhir', d: fhir.job, doc: fhir.doc, n: count(...FHIR_ITEM_KINDS) },
 		// the weekly ClinVar check is no inbox, so its failure shows here, with what it finds
 		{ k: 'i2_in_genome', d: latest('import.genome_facts'), doc: latestDoc('genomics'), n: count('genome_reinterpretation'), warn: clinvarFailing(queue.data?.sources) ? t('i2_cv_failing') : undefined },
-		{ k: 'i2_in_agent', d: null, n: count('agent_proposal'), sub: t('i2_in_agent_d') },
+		{ k: 'i2_in_agent', d: null, n: count('agent_proposal', 'mcp_change'), sub: t('i2_in_agent_d') },
 	]);
 	// v0.2: one Inbox tile, as the mockup draws it: how many sources, how many failing, and the held mail
 	// (the server's count). The per-source detail lives on the Inbox screen. No inbox yet: a setup tile.
@@ -353,8 +353,20 @@
 
 	const docLabel = (d: DocumentSummary) => `${plain(d.filename) || d.provider_name || d.id.slice(0, 8)}`;
 	const kindWord = (prefix: string, v: string) => (t(prefix + v) !== prefix + v ? t(prefix + v) : v);
+	function mcpChange(i: ReviewItem): McpChangeReview | null {
+		return i.kind === 'mcp_change' ? i.payload as McpChangeReview : null;
+	}
+
+	function changeValue(value: unknown): string {
+		if (value === null || (Array.isArray(value) && value.length === 0)) return t('i2_mc_empty');
+		if (Array.isArray(value)) return value.map(changeValue).join(', ');
+		return typeof value === 'object' ? (JSON.stringify(value) ?? '') : String(value);
+	}
+
 	function otherTitle(i: ReviewItem): string {
 		const p = i.payload as Record<string, unknown>;
+		const change = mcpChange(i);
+		if (change) return tf('i2_mc_' + change.draft.op, { kind: kindWord('tl_ty_', change.draft.record_kind) });
 		if (i.kind === 'agent_proposal') return tf('i2_ag_t', { kind: kindWord('i2_pk_', String(p.kind ?? '')), token: String(p.token_label ?? '—') });
 		// A failed job's payload may carry no file name; its document has one. Never show the job kind as a name.
 		if (i.kind === 'job_failed') {
@@ -644,7 +656,8 @@
 				{#each others as line (line.item.id)}
 					{@const it = line.item}
 					{@const prows = proposalRows(it)}
-					<tr class:agent={it.kind === 'agent_proposal'} id="oi-{it.id.slice(0, 8)}" data-row={it.id}>
+					{@const change = mcpChange(it)}
+					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
 							{#if line.rows}
@@ -659,6 +672,22 @@
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
 									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
+								{:else if change}
+									<dl class="mcp-change-fields">
+										{#each Object.entries(change.draft.fields ?? change.previous_fields) as [field, value] (field)}
+											<dt>{kindWord('i2_mc_', field)}</dt>
+											<dd>
+												{#if field in change.previous_fields && change.draft.fields}
+													<span class="dim">{t('i2_mc_before')} · {changeValue(change.previous_fields[field])}</span>
+												{/if}
+												<span>{changeValue(value)}</span>
+											</dd>
+										{/each}
+									</dl>
+									{#if change.draft.reason}<div class="dim">{t('i2_mc_reason')} · {change.draft.reason}</div>{/if}
+									{#each change.checks as check (check.code)}
+										<div class="dim">{kindWord('i2_mc_check_', check.code)}</div>
+									{/each}
 								{:else if otherText(it)}<pre class="p2untrusted" style="margin-top:4px">{otherText(it)}</pre>{/if}
 								{#if it.kind === 'agent_proposal'}<AgentContext item={it} docName={docNameOf} />{:else if it.context_src_ids?.length}<div class="dim mono" style="font-size:10.5px">{t('i2_based_on')} {it.context_src_ids.join(', ')}</div>{/if}
 							{/if}
@@ -680,7 +709,7 @@
 								<!-- the pulled bundle, through the document route that checks this profile like the queue does -->
 								{#if it.document_id}<a class="btn sm" href={documentFileUrl(it.document_id)} target="_blank" rel="noopener">{t(unmappedKeys(unmappedSummary(it) ?? {}).open)}</a>{/if}
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
-							{:else if (it.kind === 'agent_proposal' && !prows) || it.kind === 'fhir_unmapped'}
+							{:else if (it.kind === 'agent_proposal' && !prows) || it.kind === 'fhir_unmapped' || !!change}
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if it.kind === 'source_gap'}
@@ -731,6 +760,10 @@
 {/if}
 
 <style>
+	.mcp-change-fields { display: grid; grid-template-columns: fit-content(9rem) minmax(0, 1fr); gap: 3px 10px; margin: 6px 0; font-size: 0.9em; }
+	.mcp-change-fields dt { color: var(--dim); }
+	.mcp-change-fields dd { margin: 0; overflow-wrap: anywhere; }
+	.mcp-change-fields dd span { display: block; white-space: pre-wrap; }
 	.seg button {
 		white-space: nowrap;
 	}

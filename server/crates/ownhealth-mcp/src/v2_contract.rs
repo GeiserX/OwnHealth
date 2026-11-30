@@ -133,6 +133,9 @@ pub fn collection_limit(args: &Map<String, Value>) -> usize {
 
 /// One eligible profile must independently satisfy every requirement of a v2 tool.
 pub fn can_discover(spec: &ToolSpec, profiles: &[Permission], legacy_scopes: &Scopes) -> bool {
+    if spec.name == crate::tools::change::SPEC.name {
+        return profiles.iter().any(crate::tools::change::available_on);
+    }
     if spec.is_v2() {
         profiles
             .iter()
@@ -152,6 +155,18 @@ pub fn profile_handle(secret: &str, principal: &Principal, perm: &Permission) ->
 
 pub fn profile_source(secret: &str, principal: &Principal, profile: Uuid) -> String {
     handle(secret, principal, "src_profile", profile)
+}
+
+pub fn record_handle(secret: &str, principal: &Principal, kind: &str, id: Uuid) -> String {
+    if principal.identity_mode == "full" {
+        id.to_string()
+    } else {
+        handle(secret, principal, &format!("record_{kind}"), id)
+    }
+}
+
+pub fn record_version(secret: &str, principal: &Principal, kind: &str, revision: Uuid) -> String {
+    handle(secret, principal, &format!("version_{kind}"), revision)
 }
 
 fn handle(secret: &str, principal: &Principal, kind: &str, id: Uuid) -> String {

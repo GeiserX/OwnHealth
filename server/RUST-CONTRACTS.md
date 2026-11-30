@@ -651,3 +651,16 @@ cursor. It binds the cursor to the token, tool, resolved profile, and normalized
 against the token’s current summary grant. The token can pass its redacted profile handle to any profile-bound tool.
 The server resolves it through `v2_contract::require_profile`. A profile list writes one unbound audit event with the
 IDs of the profiles in the returned page.
+
+### Reviewed changes
+
+A domain registers its `ChangeDomain` with `ownhealth_mcp::tools::change::register_domain` before the router starts.
+The domain supplies its field schema, discovery predicate, write action, authorization,
+validation, and apply functions. Domain functions receive the open transaction and current
+permissions. Use the same domain writer as the equivalent browser action.
+
+The authorization function rechecks target visibility even on receipt replay. The prepare
+function validates a new submission and returns the pending values and the prior values
+needed for review. During approval, the apply function locks the target and checks its
+current version before writing. `record_handle` and `record_version` produce the companion
+values in v2 read tools. The first registered domain is `procedure`.

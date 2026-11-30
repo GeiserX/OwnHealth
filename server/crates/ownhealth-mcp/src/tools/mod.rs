@@ -9,6 +9,7 @@
 //! Tools never check permissions themselves beyond their own extra rules: the pipeline resolves the
 //! profile through `core::access::require` and drops any cited fact the caller cannot read.
 
+pub mod change;
 pub mod drug;
 pub mod genome;
 pub mod observations;
@@ -294,6 +295,8 @@ impl ToolSpec {
         let mut output = output_schema();
         if self.name == profiles::SPEC.name {
             output["properties"]["data"] = profiles::data_schema();
+        } else if self.name == change::SPEC.name {
+            output["properties"]["data"] = change::data_schema();
         }
         json!({
             "name": self.name,
@@ -313,7 +316,7 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 11] = [
+pub static REGISTRY: [&ToolSpec; 12] = [
     &drug::SPEC,
     &page::SPEC,
     &genome::FINDINGS_SPEC,
@@ -324,10 +327,11 @@ pub static REGISTRY: [&ToolSpec; 11] = [
     &profiles::SPEC,
     &genome::LOOKUP_SPEC,
     &propose::SPEC,
+    &change::SPEC,
     &observations::SEARCH_SPEC,
 ];
 
-const V2_REGISTRY: &[&ToolSpec] = &[&profiles::SPEC];
+const V2_REGISTRY: &[&ToolSpec] = &[&profiles::SPEC, &change::SPEC];
 
 pub fn spec(name: &str) -> Option<&'static ToolSpec> {
     REGISTRY.iter().copied().find(|s| s.name == name)
@@ -359,6 +363,7 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
         "list_profiles" => profiles::list_profiles(call).await,
         "lookup_variant" => genome::lookup_variant(call).await,
         "propose" => propose::propose(call).await,
+        "propose_change" => change::propose_change(call).await,
         "search_observations" => observations::search_observations(call).await,
         other => Err(ToolError::fix(
             "bad_input",
@@ -970,6 +975,12 @@ async fn run(
     }
 
     let token_id = principal.token_id.unwrap_or_default();
+    if spec.name == propose::SPEC.name
+        && let Some(token_id) = principal.token_id
+    {
+        // Legacy and v2 proposals share the same daily counter.
+        lock_token(&mut *conn, token_id).await?;
+    }
     let usage = limits::usage(&mut *conn, token_id, day).await?;
     let mode = redact::stricter(&principal.identity_mode, None);
     let lang: String = ownhealth_core::langs::mcp_lang(&principal.lang).into();

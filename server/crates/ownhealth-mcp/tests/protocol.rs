@@ -127,11 +127,14 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
         .collect();
     reg.sort();
     assert_eq!(names, reg);
-    assert_eq!(names.len(), 11);
+    assert_eq!(names.len(), 12);
     assert!(!names.contains(&"ping".to_string()));
     for t in &tools {
         assert_eq!(t["annotations"]["openWorldHint"], json!(false));
-        assert_eq!(t["annotations"]["readOnlyHint"], json!(t["name"] != "propose"));
+        assert_eq!(
+            t["annotations"]["readOnlyHint"],
+            json!(t["name"] != "propose" && t["name"] != "propose_change")
+        );
         let blob = format!("{}{}", t["name"].as_str().unwrap_or_default(), dumps(&t["inputSchema"])).to_lowercase();
         assert!(!FORBIDDEN_WORDS.iter().any(|w| blob.contains(w)), "{}", t["name"]);
         assert_eq!(t["outputSchema"]["type"], "object");
@@ -163,7 +166,13 @@ async fn tools_list_follows_scopes() -> R {
         ),
         (
             &["read:records", "write:propose"],
-            &["check_drug", "get_source", "list_pending_documents", "propose"],
+            &[
+                "check_drug",
+                "get_source",
+                "list_pending_documents",
+                "propose",
+                "propose_change",
+            ],
         ),
         (
             &["read:documents_text", "write:propose"],

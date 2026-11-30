@@ -594,6 +594,76 @@ pub async fn require(
     Ok(perm)
 }
 
+/// Re-read a proposing token and its OAuth consent before accepting a queued change.
+pub async fn live_mcp_principal(conn: &mut PgConnection, token_id: Uuid) -> Result<Option<Principal>> {
+    #[derive(sqlx::FromRow)]
+    struct LiveToken {
+        user_id: Uuid,
+        household_id: Uuid,
+        scopes: Vec<String>,
+        profile_ids: Vec<Uuid>,
+        default_profile: Option<Uuid>,
+        identity_mode: String,
+        lang: String,
+        units: String,
+    }
+    let row = sqlx::query_as::<_, LiveToken>(
+        "select t.user_id, u.household_id, t.scopes, t.profile_ids, t.default_profile, t.identity_mode, t.lang, t.units \
+         from api_token t join app_user u on u.id = t.user_id \
+         where t.id = $1 and t.revoked_at is null and t.expires_at > now() and u.disabled_at is null \
+           and (t.kind = 'pat' or exists(select 1 from oauth_consent c where c.id = t.consent_id \
+               and c.revoked_at is null and c.expires_at > now())) \
+         for share of t, u",
+    )
+    .bind(token_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|t| Principal {
+        kind: PrincipalKind::Token,
+        user_id: Some(t.user_id),
+        household_id: Some(t.household_id),
+        scopes: t.scopes.into_iter().collect(),
+        token_id: Some(token_id),
+        token_label: None,
+        profile_ids: Some(t.profile_ids.into_iter().collect()),
+        default_profile: t.default_profile,
+        identity_mode: t.identity_mode,
+        lang: t.lang,
+        units: t.units,
+        session_id: None,
+    }))
+}
+
+/// Hold the grant and profile rows while validating and applying a reviewed change.
+pub async fn lock_own_permission(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    profile_id: Uuid,
+) -> Result<Permission> {
+    let found: Option<Uuid> = sqlx::query_scalar(
+        "select p.id from profile p join profile_grant g on g.profile_id = p.id \
+         where p.id = $1 and g.user_id = $2 for share of p, g",
+    )
+    .bind(profile_id)
+    .bind(principal.user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if found.is_none() {
+        return Err(Error::access_denied(
+            "profile_not_granted",
+            "This profile is unavailable.",
+        ));
+    }
+    let permission = effective_permission(conn, principal, profile_id).await?;
+    if !permission.has_ordinary_grant {
+        return Err(Error::access_denied(
+            "profile_not_granted",
+            "This profile is unavailable.",
+        ));
+    }
+    Ok(permission.own_only())
+}
+
 // ------------------------------------------------------------------- writes ----
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
