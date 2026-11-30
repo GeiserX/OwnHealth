@@ -308,7 +308,8 @@ impl ToolSpec {
     }
 }
 
-const SHIPPED_TOOLS: [&ToolSpec; 10] = [
+/// Every tool, sorted by name (tools/list order).
+pub static REGISTRY: [&ToolSpec; 11] = [
     &drug::SPEC,
     &page::SPEC,
     &genome::FINDINGS_SPEC,
@@ -316,19 +317,13 @@ const SHIPPED_TOOLS: [&ToolSpec; 10] = [
     &source::SPEC,
     &observations::TREND_SPEC,
     &pending::SPEC,
+    &profiles::SPEC,
     &genome::LOOKUP_SPEC,
     &propose::SPEC,
     &observations::SEARCH_SPEC,
 ];
 
 const V2_REGISTRY: &[&ToolSpec] = &[&profiles::SPEC];
-
-/// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: LazyLock<Vec<&ToolSpec>> = LazyLock::new(|| {
-    let mut tools: Vec<_> = SHIPPED_TOOLS.into_iter().chain(V2_REGISTRY.iter().copied()).collect();
-    tools.sort_unstable_by_key(|spec| spec.name);
-    tools
-});
 
 pub fn spec(name: &str) -> Option<&'static ToolSpec> {
     REGISTRY.iter().copied().find(|s| s.name == name)
@@ -1215,7 +1210,7 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted);
-        assert_eq!(VALIDATORS.len(), SHIPPED_TOOLS.len() + V2_REGISTRY.len());
+        assert_eq!(VALIDATORS.len(), REGISTRY.len());
     }
 
     #[test]
