@@ -273,3 +273,59 @@ async fn v2_profile_audit_keeps_only_returned_ids_and_hashed_arguments() -> R {
     assert!(events[1]["resource_ids"].is_null());
     Ok(())
 }
+
+#[tokio::test]
+async fn redacted_profile_handles_work_on_shipped_tools() -> R {
+    let w = world().await?;
+    let settings = || Tok {
+        scopes: scopes(&["read:summary"]),
+        identity_mode: "minimal",
+        ..Tok::default()
+    };
+    let token = w.token(settings()).await?;
+    let other = w.token(settings()).await?;
+    for mode in ["legacy", "2026-07-28"] {
+        let mcp = Client::connect(w.app(), Some(&token), mode).await?;
+        let profiles = mcp.call("list_profiles", json!({})).await?.ok();
+        let handle = &profiles["data"]["profiles"][0]["profile"];
+        assert!(handle.as_str().is_some_and(|s| s.starts_with("profile_")));
+        let result = mcp.call("get_health_status", json!({"profile": handle})).await?.ok();
+        assert_eq!(result["profile"], *handle);
+        let denied = Client::connect(w.app(), Some(&other), mode)
+            .await?
+            .call("get_health_status", json!({"profile": handle}))
+            .await?
+            .err();
+        assert_eq!(denied["code"], "profile_not_granted");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn redacted_profile_source_resources_keep_the_profile_in_the_audit() -> R {
+    let w = world().await?;
+    let token = w
+        .token(Tok {
+            scopes: scopes(&["read:summary"]),
+            identity_mode: "minimal",
+            ..Tok::default()
+        })
+        .await?;
+    let mcp = w.connect(&token).await?;
+    let profiles = mcp.call("list_profiles", json!({})).await?.ok();
+    let row = &profiles["data"]["profiles"][0];
+    let src = row["src"].as_str().unwrap_or_default();
+    let text = mcp.read_text(&format!("ownhealth://source/{src}")).await?;
+    let source: Value = serde_json::from_str(&text)?;
+    assert_eq!(source["profile"], row["profile"]);
+    let (profile, client, sources): (Option<uuid::Uuid>, Option<String>, Option<Vec<String>>) = sqlx::query_as(
+        "select profile_id, client, src_ids from audit_event where token_id = $1 and action = 'resources/read'",
+    )
+    .bind(w.token_id(&token).await?)
+    .fetch_one(&w.db.pool)
+    .await?;
+    assert_eq!(profile, Some(w.pid("alex")));
+    assert_eq!(client, None);
+    assert_eq!(sources, Some(vec![src.to_string()]));
+    Ok(())
+}

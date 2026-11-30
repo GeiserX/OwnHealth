@@ -673,6 +673,11 @@ fn schema_args(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> Map<String
 fn v2_call(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> bool {
     spec.is_some_and(|s| {
         s.is_v2()
+            || (s.profile_bound
+                && args
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .is_some_and(v2_contract::is_profile_handle))
             || (s.name == "get_source"
                 && args
                     .get("src_id")
@@ -785,7 +790,8 @@ pub async fn execute(
             );
             e.rows_out = Some(0);
             e.bytes_out = Some(0);
-            if spec.is_some_and(|s| s.is_v2() && s.profile_bound)
+            if v2_call(spec, &args)
+                && spec.is_some_and(|s| s.profile_bound)
                 && let Some(profile) = args.get("profile").and_then(Value::as_str)
                 && let Ok(perm) =
                     v2_contract::require_profile(&mut tx, principal, &rt.settings.secret_key, profile).await
@@ -858,7 +864,8 @@ async fn run(
     let mut perm = None;
     if spec.profile_bound {
         let name = args.get("profile").and_then(Value::as_str);
-        let p = if v2 {
+        let opaque = name.is_some_and(v2_contract::is_profile_handle);
+        let p = if v2 || opaque {
             let name = name
                 .filter(|name| !name.is_empty())
                 .ok_or_else(v2_contract::bad_input)?;
@@ -869,7 +876,7 @@ async fn run(
                 .map_err(access_error)?
         };
         if !spec.visible(&p.scopes) {
-            if v2 {
+            if v2 || opaque {
                 return Err(v2_contract::scope_missing().into());
             }
             let missing: Vec<&str> = spec
@@ -1105,7 +1112,7 @@ pub async fn finish(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret
     };
     let pin_s = py_isoformat(&pin);
     let profile = match call.perm.as_ref() {
-        Some(p) if answer.keyset.is_some() || spec(&call.tool).is_some_and(ToolSpec::is_v2) => {
+        Some(p) if answer.keyset.is_some() || v2_call(spec(&call.tool), &call.args) => {
             json!(v2_contract::profile_handle(secret, call.principal, p))
         }
         Some(p) => json!(p.profile.slug),

@@ -164,6 +164,15 @@ fn handle(secret: &str, principal: &Principal, kind: &str, id: Uuid) -> String {
     format!("{kind}_{}", hex::encode(&mac.finalize().into_bytes()[..16]))
 }
 
+pub(crate) fn is_profile_handle(name: &str) -> bool {
+    name.strip_prefix("profile_").is_some_and(|digest| {
+        digest.len() == 32
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
 /// A revoked handle, missing profile, and foreign profile have the same response.
 pub async fn require_profile(
     conn: &mut PgConnection,
@@ -171,7 +180,7 @@ pub async fn require_profile(
     secret: &str,
     name: &str,
 ) -> ToolResult<Permission> {
-    if name.starts_with("profile_") {
+    if is_profile_handle(name) {
         return access::accessible_profiles(conn, principal)
             .await?
             .into_iter()
