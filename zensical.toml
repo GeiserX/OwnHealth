@@ -114,6 +114,7 @@ nav = [
     { "Ingestion and normalization" = "design/ingestion.md" },
     { "Connectors: where the data comes from" = "design/connectors.md" },
     { "MCP server design" = "design/mcp.md" },
+    { "MCP v2 design" = "design/mcp-v2.md" },
     { "Genome data in OwnHealth" = "design/genomics.md" },
     { "Security, privacy and regulation" = "design/security-privacy.md" },
   ] },
