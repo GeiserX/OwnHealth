@@ -245,8 +245,40 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             assert!(!blob.contains(w), "{} mentions {w}", t["name"]);
         }
     }
-    // names, titles, descriptions, input and output schemas and annotations, byte for byte
     assert_exact("mcp_tools_list_all_scopes", &json!(tools))?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn shipped_tool_descriptors_are_identical_on_both_protocols() -> anyhow::Result<()> {
+    let c = Client::new()?;
+    let (_, plain) = c
+        .token(json!({"scopes": ALL_SCOPES, "profiles": ["alex"]}))
+        .await?;
+    let legacy = Mcp::new(&plain)?;
+    let modern = Mcp::new(&plain)?.modern();
+    let shipped: Vec<Value> = serde_json::from_str(include_str!(
+        "../golden/mcp_tools_list_all_scopes.exact.json"
+    ))?;
+    let expected = names(&shipped);
+
+    let mut encoded = Vec::new();
+    for mcp in [&legacy, &modern] {
+        let tools: Vec<_> = mcp
+            .list_tools()
+            .await?
+            .into_iter()
+            .filter(|tool| {
+                tool["name"]
+                    .as_str()
+                    .is_some_and(|name| expected.iter().any(|v| v == name))
+            })
+            .collect();
+        assert_eq!(tools, shipped);
+        encoded.push(serde_json::to_vec(&tools)?);
+    }
+    assert_eq!(encoded[0], encoded[1]);
     Ok(())
 }
 
