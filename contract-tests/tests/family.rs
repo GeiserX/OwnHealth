@@ -617,7 +617,10 @@ async fn a_relatives_name_and_birth_date_are_corrected_and_the_slug_stays() -> a
         .expect(200)?;
     assert_eq!(r.json["changed"], json!(["deceased"]));
     let hh = c.get("/api/household").await?.expect(200)?.json;
-    assert_eq!(profile(&hh["profiles"], &slug).map(|p| &p["deceased"]), Some(&json!(true)));
+    assert_eq!(
+        profile(&hh["profiles"], &slug).map(|p| &p["deceased"]),
+        Some(&json!(true))
+    );
     let r = c
         .put(
             &format!("/api/profiles/{slug}/identity"),
