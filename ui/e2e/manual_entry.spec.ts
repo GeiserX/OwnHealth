@@ -442,3 +442,35 @@ test('correcting a medication in the Spanish Timeline keeps its on-hold status o
 		status: 'superseded', detail: { name: before, stopped: end, med_status: 'on_hold' }
 	});
 });
+
+test('a manual observation sends an exact timestamp when Time is filled and a date-only value when left empty', async ({ page }) => {
+	await page.goto('/biomarkers?lang=es');
+	await page.getByRole('button', { name: 'Añadir un valor' }).click();
+	const form = page.getByRole('form', { name: 'Añadir a mano' });
+	const save = form.getByRole('button', { name: 'Guardar', exact: true });
+	const isManual = (r: import('@playwright/test').Response) => r.url().includes('/manual-observations') && r.request().method() === 'POST';
+
+	// Timed reading: fill Date and Time -> sends RFC 3339 with offset, then resets Time while keeping Date.
+	await form.getByLabel('Nombre tal como aparece').fill('Glucosa sintética horaria');
+	await form.getByLabel('Valor', { exact: true }).fill('96');
+	await form.getByLabel('Fecha').fill('2025-02-04');
+	await form.getByLabel('Hora').fill('08:30');
+	let done = page.waitForResponse(isManual);
+	await save.click();
+	const timedRes = await done;
+	expect(timedRes.ok()).toBe(true);
+	const timedPayload = timedRes.request().postDataJSON() as { effective_at: string };
+	expect(timedPayload.effective_at).toMatch(/^2025-02-04T08:30:00[+-]\d{2}:\d{2}$/);
+	await expect(form.getByLabel('Fecha')).toHaveValue('2025-02-04');
+	await expect(form.getByLabel('Hora')).toHaveValue('');
+
+	// Date-only reading: leave Time blank -> sends plain YYYY-MM-DD.
+	await form.getByLabel('Nombre tal como aparece').fill('Glucosa sintética diaria');
+	await form.getByLabel('Valor', { exact: true }).fill('93');
+	done = page.waitForResponse(isManual);
+	await save.click();
+	const datedRes = await done;
+	expect(datedRes.ok()).toBe(true);
+	const datedPayload = datedRes.request().postDataJSON() as { effective_at: string };
+	expect(datedPayload.effective_at).toBe('2025-02-04');
+});

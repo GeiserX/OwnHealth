@@ -4,6 +4,7 @@
 
 - MCP clients can list the profiles their token may read. Profile names follow the token’s identity setting.
 - **MCP v2 design.** Documents the tools and app review steps for managing health records, importing documents, and preparing doctor summaries through OwnHealth.
+- **Exact time of day for manual observations.** Add an optional time-of-day field when entering a manual observation, keeping the entered local date and UTC offset for timed readings while storing date-only entries separately with distinct deduplication keys.
 
 ## 1.0.2 (2026-11-30)
 
