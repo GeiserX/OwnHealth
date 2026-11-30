@@ -84,12 +84,12 @@ impl Drop for Downloaded {
     }
 }
 
-/// Current genome datasets of the household whose file stands: what a run would compare.
+/// Retained genome datasets of the household whose file stands: what a run would compare.
 async fn genomes(ctx: &JobContext, household: Uuid) -> Result<i64, JobError> {
     let mut conn = ctx.pool.acquire().await?;
     Ok(sqlx::query_scalar(
         "select count(*) from genome_dataset d join profile p on p.id = d.profile_id \
-         where p.household_id = $1 and d.status = 'current' and not exists \
+         where p.household_id = $1 and d.status in ('current', 'superseded') and not exists \
          (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted')",
     )
     .bind(household)
@@ -177,27 +177,60 @@ pub async fn has_source(conn: &mut PgConnection, household: Uuid) -> ownhealth_c
     )
 }
 
-/// The default: a ClinVar source, on and weekly, for each household with a current genome dataset and
-/// no ClinVar source. Never in the demo. Returns the rows added.
+/// The default: a ClinVar source, on and weekly, for each household with a retained genome dataset
+/// and no ClinVar source (never in the demo). Also enqueues a backfill poll for any enabled ClinVar
+/// source that has already run once and still has a retained dataset awaiting comparison for the
+/// latest known release, so newly imported genomes are compared on the next scheduler tick rather
+/// than waiting a week. Returns the default-source rows added.
 pub async fn add_default_sources(ctx: JobContext) -> ownhealth_core::Result<u64> {
-    if ctx.settings.demo {
-        return Ok(0);
-    }
-    let mut tx = ctx.pool.begin().await?;
-    lock_new_sources(&mut tx).await?;
-    let added = sqlx::query(
-        "insert into source (household_id, kind, label, poll_seconds) \
-         select distinct p.household_id, $1, $2, $3::int from genome_dataset d join profile p on p.id = d.profile_id \
-         where d.status = 'current' and not exists \
-         (select 1 from source s where s.household_id = p.household_id and s.kind = $1)",
+    let added = if ctx.settings.demo {
+        0
+    } else {
+        let mut tx = ctx.pool.begin().await?;
+        lock_new_sources(&mut tx).await?;
+        let added = sqlx::query(
+            "insert into source (household_id, kind, label, poll_seconds) \
+             select distinct p.household_id, $1, $2, $3::int from genome_dataset d join profile p on p.id = d.profile_id \
+             where d.status in ('current', 'superseded') and not exists \
+             (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
+             and not exists \
+             (select 1 from source s where s.household_id = p.household_id and s.kind = $1)",
+        )
+        .bind(KIND)
+        .bind(LABEL)
+        .bind(POLL_SECONDS)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        added
+    };
+    let mut conn = ctx.pool.acquire().await?;
+    let backfill: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct s.id from source s \
+         join profile p on p.household_id = s.household_id \
+         join genome_dataset d on d.profile_id = p.id \
+         where s.kind = $1 and s.enabled and s.poll_seconds is not null \
+           and s.last_run_at is not null and s.consecutive_failures = 0 \
+           and d.status in ('current', 'superseded') \
+           and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
+           and d.clinvar_state = 'awaiting_comparison' \
+           and ( \
+             d.clinvar_checked_release is null \
+             or ( \
+               s.cursor ? 'release' \
+               and (s.cursor ->> 'release') ~ '^\\d{4}-\\d{2}-\\d{2}$' \
+               and d.clinvar_checked_release < (s.cursor ->> 'release')::date \
+             ) \
+           ) \
+         order by s.id",
     )
     .bind(KIND)
-    .bind(LABEL)
-    .bind(POLL_SECONDS)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    tx.commit().await?;
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in backfill {
+        let _ = ownhealth_core::sources::enqueue_poll(&mut conn, id).await?;
+    }
     Ok(added)
 }
 

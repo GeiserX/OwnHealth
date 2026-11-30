@@ -6,6 +6,7 @@
 - MCP clients can list the profiles their token may read. Profile names follow the token’s identity setting.
 - **MCP v2 design.** Documents the tools and app review steps for managing health records, importing documents, and preparing doctor summaries through OwnHealth.
 - **Exact time of day for manual observations.** Add an optional time-of-day field when entering a manual observation, keeping the entered local date and UTC offset for timed readings while storing date-only entries separately with distinct deduplication keys.
+- **ClinVar status and backfill for every imported genome.** Every retained genome dataset, including older superseded imports, now tracks its own ClinVar comparison state (`awaiting_comparison`, `compared`, `failed`, or `unsupported`), basis (`vcf` or `facts_only`), and last successful release. Genomes imported after a weekly check ran are now backfilled on the next scheduler pass instead of waiting a week, and a per-dataset failure retains the last successful release.
 
 ## 1.0.2 (2026-11-30)
 
