@@ -233,3 +233,43 @@ async fn result_type_follows_the_protocol_version() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn v2_profile_audit_keeps_only_returned_ids_and_hashed_arguments() -> R {
+    let w = world().await?;
+    let token = w
+        .token(Tok {
+            label: "SYNTHETIC-AUDIT-LABEL",
+            ..Tok::default()
+        })
+        .await?;
+    let token_id = w.token_id(&token).await?;
+    let c = w.connect(&token).await?;
+
+    let env = c.call("list_profiles", json!({})).await?.ok();
+    let refused = c
+        .call("list_profiles", json!({"cursor": "SYNTHETIC-AUDIT-CURSOR"}))
+        .await?
+        .err();
+    assert_eq!(refused["code"], "bad_input");
+    let events: Vec<Value> = sqlx::query_scalar(
+        "select to_jsonb(a) from audit_event a where token_id = $1 and tool = 'list_profiles' order by id",
+    )
+    .bind(token_id)
+    .fetch_all(&w.db.pool)
+    .await?;
+
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| {
+        e["profile_id"].is_null()
+            && e["client"].is_null()
+            && e["user_agent"].is_null()
+            && !e.to_string().contains("SYNTHETIC-AUDIT")
+    }));
+    assert_eq!(events[0]["resource_ids"], json!([w.pid("alex")]));
+    assert_eq!(events[0]["src_ids"], json!([env["data"]["profiles"][0]["src"]]));
+    assert_eq!(events[0]["result_kind"], "ok");
+    assert_eq!(events[1]["result_kind"], "error");
+    assert!(events[1]["resource_ids"].is_null());
+    Ok(())
+}
