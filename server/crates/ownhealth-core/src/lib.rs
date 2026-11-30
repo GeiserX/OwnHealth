@@ -28,6 +28,7 @@ pub mod keyfile;
 pub mod keys;
 pub mod langs;
 pub mod lifecycle;
+pub mod mcp_receipts;
 pub mod migrate;
 pub mod net;
 pub mod observations;

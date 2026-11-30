@@ -26,6 +26,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use ownhealth_core::access::{self, Permission, Principal, ProfileRef, Scopes};
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
+use ownhealth_core::mcp_receipts::lock_token;
 use ownhealth_core::pyjson::py_isoformat;
 use ownhealth_core::{Error, Runtime};
 use regex::Regex;
@@ -234,6 +235,8 @@ pub struct Answer {
     /// Content blocks after the text block (`get_document_page`: the page image). Not counted in the
     /// byte budget: the page cap limits them.
     pub extra_content: Vec<Value>,
+    /// Whether the finished data contains document text. Set this for new tools returning quotes.
+    pub document_text: Option<fn(&Value) -> bool>,
 }
 
 impl Answer {
@@ -259,6 +262,7 @@ impl Answer {
             prune: true,
             audit_resources: None,
             extra_content: Vec::new(),
+            document_text: None,
         }
     }
 }
@@ -1176,27 +1180,38 @@ pub async fn finish(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret
         Ok((env, body_text, fits))
     };
 
-    let (env, body_text, fits) = build(items.len())?;
-    if fits || items.is_empty() {
-        return Ok((env, body_text));
-    }
-    // always return at least one item, so paging moves forward
-    let (mut lo, mut hi) = (1usize, items.len() - 1);
-    let mut best = build(1)?;
-    while lo <= hi {
-        let mid = (lo + hi) / 2;
-        let attempt = build(mid)?;
-        if attempt.2 {
-            best = attempt;
-            lo = mid + 1;
-        } else {
-            if mid == 0 {
-                break;
+    let (mut env, mut body_text, fits) = build(items.len())?;
+    if !fits && !items.is_empty() {
+        // Always return at least one item so paging moves forward.
+        let (mut lo, mut hi) = (1usize, items.len() - 1);
+        let mut best = build(1)?;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let attempt = build(mid)?;
+            if attempt.2 {
+                best = attempt;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
             }
-            hi = mid - 1;
         }
+        (env, body_text) = (best.0, best.1);
     }
-    Ok((best.0, best.1))
+
+    let data = &env["data"];
+    let has_document_text = match call.tool.as_str() {
+        "get_document_page" => envelope::is_untrusted(&data["words"]),
+        "get_source" => envelope::is_untrusted(&data["text"]),
+        _ => answer.document_text.is_some_and(|has_text| has_text(data)),
+    };
+    let has_image = answer.extra_content.iter().any(|block| block["type"] == "image");
+    if (has_document_text || has_image)
+        && let Some(token_id) = call.principal.token_id
+    {
+        let lock = lock_token(&mut *call.conn, token_id).await?;
+        lock.mark_document_read(&mut *call.conn).await?;
+    }
+    Ok((env, body_text))
 }
 
 #[cfg(test)]

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- MCP records whether a token has read document text or images.
+
 - MCP clients can list the profiles their token may read. Profile names follow the token’s identity setting.
 
 - Compatibility tests pin the ten shipped MCP tool descriptors on both supported protocol versions.

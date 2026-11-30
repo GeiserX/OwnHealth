@@ -638,3 +638,16 @@ cursor. It binds the cursor to the token, tool, resolved profile, and normalized
 against the token’s current summary grant. For redacted tokens, the profile handle resolves
 through `v2_contract::require_profile`. A profile list writes one unbound audit event with the
 IDs of the profiles in the returned page.
+
+### Write receipts and document reads
+
+MCP writers use `ownhealth_core::mcp_receipts::lock_token` after identifying the caller.
+Authorize the current grant before looking up a receipt with the tool, resolved profile,
+request UUID, and normalized request fingerprint. Commit the mutation, receipt, and audit in
+one transaction. A repeated key yields the stored result when its fingerprint matches.
+
+The same lock protects the lifetime document-read latch. The MCP envelope path sets it before
+releasing document text or image blocks, in the transaction that writes the read audit.
+New tools that return document excerpts set `Answer::document_text` to inspect the finished
+data. A new token starts with a clear latch. Migration 1300 adds both tables to the database
+backup. Receipt rows follow profile deletion, and state follows token deletion.
