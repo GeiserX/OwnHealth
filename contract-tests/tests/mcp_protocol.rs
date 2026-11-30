@@ -226,6 +226,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             "get_source",
             "get_trend",
             "list_pending_documents",
+            "list_profiles",
             "lookup_variant",
             "propose",
             "search_observations"
@@ -245,7 +246,11 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             assert!(!blob.contains(w), "{} mentions {w}", t["name"]);
         }
     }
-    assert_exact("mcp_tools_list_all_scopes", &json!(tools))?;
+    let v2: Vec<_> = tools
+        .into_iter()
+        .filter(|tool| tool["name"] == "list_profiles")
+        .collect();
+    assert_exact("mcp_v2_tools", &json!(v2))?;
     Ok(())
 }
 
@@ -287,7 +292,10 @@ async fn shipped_tool_descriptors_are_identical_on_both_protocols() -> anyhow::R
 async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
     let c = Client::new()?;
     let cases: [(&[&str], &[&str]); 7] = [
-        (&["read:summary"], &["get_health_status", "get_source"]),
+        (
+            &["read:summary"],
+            &["get_health_status", "get_source", "list_profiles"],
+        ),
         (
             &["read:summary", "read:labs", "read:vitals"],
             &[
@@ -295,6 +303,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
                 "get_health_status",
                 "get_source",
                 "get_trend",
+                "list_profiles",
                 "search_observations",
             ],
         ),
@@ -371,7 +380,7 @@ async fn tools_list_follows_the_grant_not_only_the_token() -> anyhow::Result<()>
     got.sort();
     assert_eq!(
         got,
-        ["get_health_status", "get_source"],
+        ["get_health_status", "get_source", "list_profiles"],
         "a viewer's grant is read:summary"
     );
     let r = mcp

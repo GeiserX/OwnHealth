@@ -20,6 +20,7 @@ pub mod review_shown;
 pub mod services;
 pub mod text;
 pub mod tools;
+pub mod v2_contract;
 
 use std::sync::Arc;
 
@@ -171,10 +172,14 @@ impl ServerHandler for OwnHealthMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let principal = principal_of(&context)?;
-        let scopes = self.scopes(&principal).await?;
+        let mut conn = self.rt.pool.acquire().await.map_err(internal)?;
+        let profiles = ownhealth_core::access::accessible_profiles(&mut conn, &principal)
+            .await
+            .map_err(internal)?;
+        let scopes = profiles.iter().flat_map(|p| p.scopes.iter().cloned()).collect();
         let items: Vec<Value> = tools::REGISTRY
             .iter()
-            .filter(|s| s.visible(&scopes))
+            .filter(|s| v2_contract::can_discover(s, &profiles, &scopes))
             .map(|s| s.as_mcp())
             .collect();
         listed("tools", items, &context)

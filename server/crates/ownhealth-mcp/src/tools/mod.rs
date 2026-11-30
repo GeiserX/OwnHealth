@@ -14,6 +14,7 @@ pub mod genome;
 pub mod observations;
 pub mod page;
 pub mod pending;
+pub mod profiles;
 pub mod propose;
 pub mod pyschema;
 pub mod source;
@@ -40,6 +41,7 @@ use crate::gate::{self, GenomeGate, Withheld};
 use crate::limits::{self, Limits, Usage};
 use crate::redact;
 use crate::services::Services;
+use crate::v2_contract;
 
 pub const DEFAULT_BUDGET: usize = 4000;
 pub const MAX_BUDGET: usize = 15000;
@@ -192,11 +194,20 @@ impl Call<'_> {
     }
 }
 
+/// State for a page of already visible rows in domain sort order.
+pub struct Keyset {
+    pub more: bool,
+    pub key: fn(&Value) -> Value,
+}
+
 /// What a tool returns; the pipeline turns it into the envelope.
 pub struct Answer {
     pub data: Map<String, Value>,
     /// Key in data of the list the budget may cut and the cursor resumes.
     pub pageable: Option<&'static str>,
+    /// V2 resumes from the last visible sort key, including when the budget cuts a page.
+    pub keyset: Option<Keyset>,
+    pub audit_profile_handles: Vec<(String, Uuid)>,
     /// Tokens for structuredContent plus the text block.
     pub budget: usize,
     /// get_health_status: the whole structuredContent under 2 KB.
@@ -230,6 +241,8 @@ impl Answer {
         Answer {
             data,
             pageable: None,
+            keyset: None,
+            audit_profile_handles: Vec::new(),
             budget: DEFAULT_BUDGET,
             max_bytes: None,
             limitations: Vec::new(),
@@ -268,14 +281,22 @@ impl ToolSpec {
         self.any_scope.iter().any(|s| scopes.contains(*s)) && self.all_scopes.iter().all(|s| scopes.contains(*s))
     }
 
+    pub fn is_v2(&self) -> bool {
+        V2_REGISTRY.iter().any(|s| s.name == self.name)
+    }
+
     /// The tools/list entry.
     pub fn as_mcp(&self) -> Value {
+        let mut output = output_schema();
+        if self.name == profiles::SPEC.name {
+            output["properties"]["data"] = profiles::data_schema();
+        }
         json!({
             "name": self.name,
             "title": self.title,
             "description": self.description,
             "inputSchema": (self.input_schema)(),
-            "outputSchema": output_schema(),
+            "outputSchema": output,
             "annotations": {
                 "title": self.title,
                 "readOnlyHint": self.read_only,
@@ -287,8 +308,7 @@ impl ToolSpec {
     }
 }
 
-/// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 10] = [
+const SHIPPED_TOOLS: [&ToolSpec; 10] = [
     &drug::SPEC,
     &page::SPEC,
     &genome::FINDINGS_SPEC,
@@ -300,6 +320,15 @@ pub static REGISTRY: [&ToolSpec; 10] = [
     &propose::SPEC,
     &observations::SEARCH_SPEC,
 ];
+
+const V2_REGISTRY: &[&ToolSpec] = &[&profiles::SPEC];
+
+/// Every tool, sorted by name (tools/list order).
+pub static REGISTRY: LazyLock<Vec<&ToolSpec>> = LazyLock::new(|| {
+    let mut tools: Vec<_> = SHIPPED_TOOLS.into_iter().chain(V2_REGISTRY.iter().copied()).collect();
+    tools.sort_unstable_by_key(|spec| spec.name);
+    tools
+});
 
 pub fn spec(name: &str) -> Option<&'static ToolSpec> {
     REGISTRY.iter().copied().find(|s| s.name == name)
@@ -328,6 +357,7 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
         "get_source" => source::get_source(call).await,
         "get_trend" => observations::get_trend(call).await,
         "list_pending_documents" => pending::list_pending_documents(call).await,
+        "list_profiles" => profiles::list_profiles(call).await,
         "lookup_variant" => genome::lookup_variant(call).await,
         "propose" => propose::propose(call).await,
         "search_observations" => observations::search_observations(call).await,
@@ -645,6 +675,17 @@ fn schema_args(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> Map<String
         .collect()
 }
 
+fn v2_call(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> bool {
+    spec.is_some_and(|s| {
+        s.is_v2()
+            || (s.name == "get_source"
+                && args
+                    .get("src_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(source::is_profile_source))
+    })
+}
+
 async fn write_tool_audit(
     conn: &mut PgConnection,
     mut event: AuditEvent,
@@ -653,9 +694,17 @@ async fn write_tool_audit(
     args: &Map<String, Value>,
     not_assessed: usize,
 ) -> Result<(), Error> {
-    if session_report_enabled(conn, principal.household_id).await? {
+    let report = session_report_enabled(conn, principal.household_id).await?;
+    if report {
         event.not_assessed_n = Some(i32::try_from(not_assessed).unwrap_or(i32::MAX));
         event.arg_bytes = Some(i32::try_from(serde_json::to_vec(args)?.len()).unwrap_or(i32::MAX));
+    }
+    if v2_call(spec, args) {
+        event.client = None;
+        event.user_agent = None;
+        let known = v2_contract::canonical(Value::Object(schema_args(spec, args)));
+        event.args_summary = Some(hash_arg(&dumps(&known)));
+    } else if report {
         // Opted-in rows keep the audit detail (codes and ids, free text hashed), so the log still
         // says which profile a refused call named. A key the tool's schema does not name is caller
         // text, and so is the user agent: both stay out. The client is the token's own label.
@@ -741,6 +790,13 @@ pub async fn execute(
             );
             e.rows_out = Some(0);
             e.bytes_out = Some(0);
+            if spec.is_some_and(|s| s.is_v2() && s.profile_bound)
+                && let Some(profile) = args.get("profile").and_then(Value::as_str)
+                && let Ok(perm) =
+                    v2_contract::require_profile(&mut tx, principal, &rt.settings.secret_key, profile).await
+            {
+                e.profile_id = Some(perm.profile.id);
+            }
             write_tool_audit(&mut tx, e, principal, spec, &args, 0).await?;
             tx.commit().await?;
             Ok(error_result(&err))
@@ -760,7 +816,13 @@ async fn run(
     lim: Limits,
     day: NaiveDate,
 ) -> ToolResult<Value> {
-    if !spec.visible(&union_scopes(&mut *conn, principal).await?) {
+    let v2 = spec.is_v2();
+    if v2 && !spec.profile_bound {
+        let profiles = access::accessible_profiles(&mut *conn, principal).await?;
+        if !v2_contract::can_discover(spec, &profiles, &Scopes::new()) {
+            return Err(v2_contract::scope_missing().into());
+        }
+    } else if !v2 && !spec.visible(&union_scopes(&mut *conn, principal).await?) {
         return Err(ToolError::fix(
             "scope_missing",
             format!("This token cannot use {}.", spec.name),
@@ -771,6 +833,9 @@ async fn run(
     if let Some(v) = VALIDATORS.get(spec.name) {
         let instance = Value::Object(args.clone());
         if let Some(e) = v.iter_errors(&instance).next() {
+            if v2 {
+                return Err(v2_contract::bad_input().into());
+            }
             let (place, message) = pyschema::python_error(args, &(spec.input_schema)()).unwrap_or_else(|| {
                 let segs: Vec<String> = e
                     .instance_path()
@@ -797,11 +862,21 @@ async fn run(
 
     let mut perm = None;
     if spec.profile_bound {
-        let pref = ProfileRef::from(args.get("profile").and_then(Value::as_str));
-        let p = access::require(&mut *conn, principal, pref, None, None)
-            .await
-            .map_err(access_error)?;
+        let name = args.get("profile").and_then(Value::as_str);
+        let p = if v2 {
+            let name = name
+                .filter(|name| !name.is_empty())
+                .ok_or_else(v2_contract::bad_input)?;
+            v2_contract::require_profile(&mut *conn, principal, &rt.settings.secret_key, name).await?
+        } else {
+            access::require(&mut *conn, principal, ProfileRef::from(name), None, None)
+                .await
+                .map_err(access_error)?
+        };
         if !spec.visible(&p.scopes) {
+            if v2 {
+                return Err(v2_contract::scope_missing().into());
+            }
             let missing: Vec<&str> = spec
                 .all_scopes
                 .iter()
@@ -840,7 +915,11 @@ async fn run(
         ),
         perm.as_ref()
             .map_or(Value::Null, |p: &Permission| json!(p.profile.id.to_string())),
-        Value::Object(rest),
+        if v2 {
+            v2_contract::filter_args(spec, args)
+        } else {
+            Value::Object(rest)
+        },
     ]);
     let mut offset = 0usize;
     let mut inner = None;
@@ -850,7 +929,13 @@ async fn run(
         as_of.at = Some(db_now(&mut *conn).await?);
     }
     let secret = rt.settings.secret_key.clone();
-    if let Some(cursor) = args.get("cursor").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+    if v2 && let Some(cursor) = args.get("cursor").and_then(Value::as_str) {
+        let page = v2_contract::decode_page(&secret, &qhash, cursor)?;
+        as_of.day = page.cutoff.date_naive();
+        as_of.label = as_of.day.to_string();
+        as_of.at = Some(page.cutoff);
+        inner = Some(page.after);
+    } else if let Some(cursor) = args.get("cursor").and_then(Value::as_str).filter(|c| !c.is_empty()) {
         let (cur_as_of, key) = decode_cursor(&secret, cursor, &qhash).map_err(|e| {
             ToolError::fix(
                 "bad_input",
@@ -905,6 +990,7 @@ async fn run(
     let counters = answer.counters;
     let audit_profile = answer.audit_profile_id;
     let audit_resources = answer.audit_resources.clone();
+    let audit_profile_handles = answer.audit_profile_handles.clone();
     let extra_content = answer.extra_content.clone();
     let (env, body_text) = finish(&mut call, answer, &qhash, &secret).await?;
     let profile_id = if spec.profile_bound {
@@ -943,10 +1029,18 @@ async fn run(
     e.result_kind = Some(if truncated { "budget_cut" } else { "ok" }.into());
     e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
     e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
-    let srcs: Vec<String> = collect_src_ids(&data).into_iter().take(500).collect();
+    let mut srcs: Vec<String> = collect_src_ids(&data).into_iter().take(500).collect();
+    if v2_call(Some(spec), args)
+        && let Some(id) = data.get("src_id").and_then(Value::as_str)
+    {
+        srcs.push(id.into());
+    }
     e.src_ids = (!srcs.is_empty()).then_some(srcs);
     e.withheld = env.get("withheld").cloned();
-    if let Some((kind, ids)) = audit_resources {
+    if spec.name == profiles::SPEC.name {
+        e.resource_type = Some("profile".into());
+        e.resource_ids = Some(v2_contract::returned_ids(&data, "profiles", &audit_profile_handles));
+    } else if let Some((kind, ids)) = audit_resources {
         e.resource_type = Some(kind.into());
         e.resource_ids = Some(ids);
     }
@@ -1016,18 +1110,21 @@ pub async fn finish(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret
     };
     let pin_s = py_isoformat(&pin);
     let profile = match call.perm.as_ref() {
+        Some(p) if answer.keyset.is_some() || spec(&call.tool).is_some_and(ToolSpec::is_v2) => {
+            json!(v2_contract::profile_handle(secret, call.principal, p))
+        }
         Some(p) => json!(p.profile.slug),
         None => json!(answer.profile_slug),
     };
 
-    let build = |n: usize| -> (Value, String, bool) {
+    let build = |n: usize| -> ToolResult<(Value, String, bool)> {
         let mut d = data.clone();
         let mut more = false;
         let mut cursor_key = None;
         if let Some(k) = key {
             d.insert(k.to_string(), Value::Array(items[..n.min(items.len())].to_vec()));
             more = n < items.len();
-            if more {
+            if answer.keyset.is_none() && more {
                 cursor_key = Some(json!({"off": call.offset + n}));
             }
         }
@@ -1036,6 +1133,24 @@ pub async fn finish(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret
         {
             cursor_key = Some(json!({"inner": inner}));
         }
+        let next_cursor = if let Some(page) = &answer.keyset {
+            if (page.more || more)
+                && let Some(last) = n.checked_sub(1).and_then(|i| items.get(i))
+            {
+                Some(v2_contract::encode_page(
+                    secret,
+                    qhash,
+                    &v2_contract::Cursor {
+                        cutoff: pin,
+                        after: (page.key)(last),
+                    },
+                )?)
+            } else {
+                None
+            }
+        } else {
+            cursor_key.map(|k| encode_cursor(secret, qhash, &pin_s, &k))
+        };
         if let Some(f) = answer.finalize {
             d = f(d);
         }
@@ -1051,7 +1166,7 @@ pub async fn finish(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret
                 not_assessed: not_assessed.clone(),
                 withheld: Some(withheld.as_map()),
                 db_versions: answer.db_versions.clone(),
-                next_cursor: cursor_key.map(|k| encode_cursor(secret, qhash, &pin_s, &k)),
+                next_cursor,
                 budget: Some(json!({"tokens_est": 0, "truncated": key.is_some() && n < items.len()})),
                 notice: answer.notice.clone(),
                 ..Fields::default()
@@ -1063,19 +1178,19 @@ pub async fn finish(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret
             b.insert("tokens_est".into(), json!(tokens));
         }
         let fits = tokens <= budget && answer.max_bytes.is_none_or(|m| dumps(&env).len() < m);
-        (env, body_text, fits)
+        Ok((env, body_text, fits))
     };
 
-    let (env, body_text, fits) = build(items.len());
+    let (env, body_text, fits) = build(items.len())?;
     if fits || items.is_empty() {
         return Ok((env, body_text));
     }
     // always return at least one item, so paging moves forward
     let (mut lo, mut hi) = (1usize, items.len() - 1);
-    let mut best = build(1);
+    let mut best = build(1)?;
     while lo <= hi {
         let mid = (lo + hi) / 2;
-        let attempt = build(mid);
+        let attempt = build(mid)?;
         if attempt.2 {
             best = attempt;
             lo = mid + 1;
@@ -1100,7 +1215,7 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted);
-        assert_eq!(VALIDATORS.len(), 10);
+        assert_eq!(VALIDATORS.len(), SHIPPED_TOOLS.len() + V2_REGISTRY.len());
     }
 
     #[test]
