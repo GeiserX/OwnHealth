@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Mark a profile deceased.** An owner or guardian can now mark or clear a profile's deceased status in Settings under Personal details, after step-up, without changing logins, grants, consent or family-history member flags.
 - MCP clients can list the profiles their token may read. Profile names follow the token’s identity setting.
 
 ## 1.0.2 (2026-11-30)

@@ -179,6 +179,7 @@ async fn get_household(State(rt): State<Runtime>, SessionCaller(p): SessionCalle
                 // the form that corrects a profile shows its birth date; only to those who may correct it
                 let birth = perm.profile.birth_date.filter(|_| household::can_manage(perm));
                 obj.insert("birth_date".into(), json!(birth));
+                obj.insert("deceased".into(), json!(perm.profile.deceased));
             }
             row
         })
@@ -601,6 +602,8 @@ struct IdentityIn {
     sex_at_birth: Option<String>,
     #[serde(default)]
     country: Option<String>,
+    #[serde(default)]
+    deceased: Option<bool>,
 }
 
 /// Whether `profile_id` has a non-retracted genome dataset (whose uploaded facts document is also
@@ -649,11 +652,12 @@ async fn put_identity(
     person_fields(birth, body.country.as_deref())?;
     let mut tx = rt.pool.begin().await?;
     let found = manage(&mut tx, &p, &profile).await?;
-    // the birth date as it is now, under the row lock that set_identity takes again
-    let born: Option<NaiveDate> = sqlx::query_scalar("select birth_date from profile where id = $1 for update")
-        .bind(found.profile.id)
-        .fetch_one(&mut *tx)
-        .await?;
+    // the birth date and deceased flag as they are now, under the row lock that set_identity takes again
+    let (born, was_deceased): (Option<NaiveDate>, bool) =
+        sqlx::query_as("select birth_date, deceased from profile where id = $1 for update")
+            .bind(found.profile.id)
+            .fetch_one(&mut *tx)
+            .await?;
     // a claim that committed while this waited on the lock ends a guardian's right: ask again
     let perm = manage(&mut tx, &p, &profile).await?;
     let today = ownhealth_core::access::today();
@@ -700,6 +704,16 @@ async fn put_identity(
     .await
     .map_err(fail)?;
     let mut changes = after.changes(&before);
+    if let Some(deceased) = body.deceased
+        && deceased != was_deceased
+    {
+        sqlx::query("update profile set deceased = $2 where id = $1")
+            .bind(perm.profile.id)
+            .bind(deceased)
+            .execute(&mut *tx)
+            .await?;
+        changes.push(("deceased", format!("deceased={was_deceased}>{deceased}")));
+    }
     if let (Some(me), Some(own)) = (p.user_id, perm.profile.user_id)
         && me == own
     {
