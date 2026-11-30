@@ -267,9 +267,37 @@ pub async fn hidden_reasons(
     Ok(out)
 }
 
-fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>) -> Option<&'h Why> {
-    let src = node.as_object()?.get("src")?;
-    src_values(src).iter().find_map(|s| hidden.get(s))
+pub(crate) async fn hidden_v2_reasons(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: GenomeGate,
+    src_ids: &[String],
+    profile_source: Option<&str>,
+) -> Result<HashMap<String, Why>> {
+    let mut hidden = hidden_reasons(&mut *conn, perm, policy, src_ids).await?;
+    if !src_ids.is_empty() {
+        let found: std::collections::HashSet<String> = sqlx::query_scalar("select id from src where id = any($1)")
+            .bind(src_ids)
+            .fetch_all(conn)
+            .await?
+            .into_iter()
+            .collect();
+        for id in src_ids {
+            if !found.contains(id) && profile_source != Some(id.as_str()) {
+                hidden.insert(id.clone(), Why::Foreign);
+            }
+        }
+    }
+    Ok(hidden)
+}
+
+fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option<&'h Why> {
+    let node = node.as_object()?;
+    let cited = |field| {
+        node.get(field)
+            .and_then(|refs| src_values(refs).into_iter().find_map(|id| hidden.get(&id)))
+    };
+    cited("src").or_else(|| if v2 { cited("based_on") } else { None })
 }
 
 fn count(why: &Why, withheld: &mut Withheld) {
@@ -284,16 +312,16 @@ fn count(why: &Why, withheld: &mut Withheld) {
     }
 }
 
-fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
+fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: bool) -> Value {
     match node {
         Value::Array(items) => {
             let mut out = Vec::new();
             for item in items {
-                if let Some(why) = cites(item, hidden) {
+                if let Some(why) = cites(item, hidden, v2) {
                     count(why, withheld);
                     continue;
                 }
-                out.push(go(item, hidden, withheld));
+                out.push(go(item, hidden, withheld, v2));
             }
             Value::Array(out)
         }
@@ -301,13 +329,13 @@ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> V
             let mut out = Map::new();
             for (k, v) in m {
                 if !v.is_array()
-                    && let Some(why) = cites(v, hidden)
+                    && let Some(why) = cites(v, hidden, v2)
                 {
                     count(why, withheld);
                     out.insert(k.clone(), Value::Null);
                     continue;
                 }
-                out.insert(k.clone(), go(v, hidden, withheld));
+                out.insert(k.clone(), go(v, hidden, withheld, v2));
             }
             Value::Object(out)
         }
@@ -321,7 +349,14 @@ pub fn prune(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld)
     if hidden.is_empty() {
         return obj;
     }
-    go(&obj, hidden, withheld)
+    go(&obj, hidden, withheld, false)
+}
+
+pub(crate) fn prune_v2(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
+    if hidden.is_empty() {
+        return obj;
+    }
+    go(&obj, hidden, withheld, true)
 }
 
 /// The page still waits for extraction: an open pending_document item lists it (or lists no pages).

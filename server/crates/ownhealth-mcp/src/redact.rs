@@ -275,7 +275,17 @@ pub fn age_band(age: Option<i32>) -> Option<String> {
     Some(format!("{lo}-{}", lo + 9))
 }
 
-fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
+fn v2_date_key(key: &str) -> bool {
+    key.ends_with("_at")
+        || key.ends_with("_date")
+        || key.ends_with("_on")
+        || matches!(
+            key,
+            "period_start" | "period_end" | "from" | "to" | "onset" | "abatement" | "occurred" | "performed"
+        )
+}
+
+fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[String], v2: bool) -> Value {
     if is_untrusted(node) {
         if mode == "minimal" {
             return Value::Null;
@@ -291,7 +301,7 @@ fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[St
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                if DROP_KEYS_PSEUDO.contains(&k.as_str()) {
+                if DROP_KEYS_PSEUDO.contains(&k.as_str()) || (v2 && matches!(k.as_str(), "birth_date" | "country")) {
                     continue;
                 }
                 if PROVIDER_KEYS.contains(&k.as_str())
@@ -305,13 +315,15 @@ fn go(node: &Value, key: Option<&str>, mode: &str, as_of: NaiveDate, names: &[St
                     out.insert(k.clone(), Value::String(role.into()));
                     continue;
                 }
-                out.insert(k.clone(), go(v, Some(k), mode, as_of, names));
+                out.insert(k.clone(), go(v, Some(k), mode, as_of, names, v2));
             }
             Value::Object(out)
         }
-        Value::Array(a) => Value::Array(a.iter().map(|v| go(v, key, mode, as_of, names)).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(|v| go(v, key, mode, as_of, names, v2)).collect()),
         Value::String(s)
-            if mode == "minimal" && key.is_some_and(|k| DATE_KEYS.contains(&k)) && ISO_DATE.is_match(s) =>
+            if mode == "minimal"
+                && key.is_some_and(|k| DATE_KEYS.contains(&k) || (v2 && v2_date_key(k)))
+                && ISO_DATE.is_match(s) =>
         {
             Value::String(relative(s, as_of))
         }
@@ -324,7 +336,14 @@ pub fn apply(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Val
     if mode == "full" {
         return data;
     }
-    go(&data, None, mode, as_of, names)
+    go(&data, None, mode, as_of, names, false)
+}
+
+pub(crate) fn apply_v2(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
+    if mode == "full" {
+        return data;
+    }
+    go(&data, None, mode, as_of, names, true)
 }
 
 #[cfg(test)]

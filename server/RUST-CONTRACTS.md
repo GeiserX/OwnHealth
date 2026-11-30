@@ -642,10 +642,11 @@ they finished; `grep -rn NotImplemented server/crates` is empty at the end of th
 `ownhealth_mcp::v2_contract` defines the shared ID, source, and revision schemas.
 Profile-bound tools receive an own-grant `Permission` through `Call::perm`. Apply the tool’s
 category, sensitivity, and provider rules before filtering, sorting, or counting rows.
+Use `visible_v2_rows` for citation visibility, including `based_on` sources.
 For collections, use `collection_properties` and `collection_limit`, resume after
 `Call::inner_cursor`, and keep rows at or before `Call::as_of`. Set `Answer::keyset` with the
-stable sort key of a returned row. The pipeline encrypts that key and the read cutoff in the
-cursor. It binds the cursor to the token, tool, resolved profile, and normalized filters.
+stable sort key of a returned row. The pipeline takes that key before redaction and encrypts it
+with the read cutoff in the cursor. It binds the cursor to the token, tool, resolved profile, and normalized filters.
 
 `list_profiles` emits a token-bound source handle for each identity. `get_source` resolves it
 against the token’s current summary grant. The token can pass its redacted profile handle to any profile-bound tool.

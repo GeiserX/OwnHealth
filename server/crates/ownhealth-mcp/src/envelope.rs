@@ -386,13 +386,21 @@ fn walk(v: &Value, f: &mut dyn FnMut(&Value)) {
 
 /// Every src id cited anywhere in `v`, in first-seen order.
 pub fn collect_src_ids(v: &Value) -> Vec<String> {
-    let mut seen: Vec<String> = Vec::new();
+    collect_sources(v, &["src"])
+}
+
+pub(crate) fn collect_v2_src_ids(v: &Value) -> Vec<String> {
+    collect_sources(v, &["src", "based_on"])
+}
+
+fn collect_sources(v: &Value, keys: &[&str]) -> Vec<String> {
+    let mut seen = Vec::new();
     let mut set = std::collections::HashSet::new();
     walk(v, &mut |node| {
-        if let Some(src) = node.as_object().and_then(|m| m.get("src")) {
-            for s in src_values(src) {
-                if set.insert(s.clone()) {
-                    seen.push(s);
+        if let Some(node) = node.as_object() {
+            for id in keys.iter().filter_map(|key| node.get(*key)).flat_map(src_values) {
+                if set.insert(id.clone()) {
+                    seen.push(id);
                 }
             }
         }
