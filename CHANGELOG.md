@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Compatibility tests pin the ten shipped MCP tool descriptors on both supported protocol versions.
+- **MCP v2 design.** Documents the tools and app review steps for managing health records, importing documents, and preparing doctor summaries through OwnHealth.
 
 - **Planned medication dates and pauses.** Timeline labels future starts and ends as planned. Timeline, History and Records show when a paused course has no known end date.
 
