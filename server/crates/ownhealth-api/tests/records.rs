@@ -734,3 +734,89 @@ async fn manual_status_codes_are_checked_and_legacy_codes_can_be_kept() -> R {
     assert_eq!(saved["detail"]["clinical_status"], "legacy");
     Ok(())
 }
+
+#[tokio::test]
+async fn manual_observation_retains_exact_time_offset_and_distinguishes_date_only() -> R {
+    use chrono::NaiveDate;
+    use ownhealth_core::observations::{EffectivePrecision, get_observation};
+
+    let a = app().await?;
+    // Exact time with offset crossing UTC midnight keeps the entered local date and offset.
+    let (s, timed) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Glucosa",
+            "value": "94",
+            "unit": "mg/dL",
+            "effective_at": "2026-11-06T00:30:00+02:00",
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{timed}");
+    let timed_id = Uuid::parse_str(timed["id"].as_str().unwrap_or_default())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let timed_row = get_observation(&mut tx, timed_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing timed row"))?;
+    tx.commit().await?;
+    assert_eq!(timed_row.precision(), EffectivePrecision::Exact);
+    assert_eq!(timed_row.effective_date, NaiveDate::from_ymd_opt(2026, 11, 6));
+    assert_eq!(timed_row.effective_offset_minutes, Some(120));
+    assert_eq!(
+        timed_row.effective_at_with_offset().map(|dt| dt.to_rfc3339()),
+        Some("2026-11-06T00:30:00+02:00".to_string())
+    );
+
+    // Date-only observation via YYYY-MM-DD stores date precision and a distinct dedup key.
+    let (s, dated) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Glucosa",
+            "value": "94",
+            "unit": "mg/dL",
+            "effective_at": "2026-11-06",
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{dated}");
+    let dated_id = Uuid::parse_str(dated["id"].as_str().unwrap_or_default())?;
+    let mut tx = a.rt.pool.begin().await?;
+    let dated_row = get_observation(&mut tx, dated_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing dated row"))?;
+    tx.commit().await?;
+    assert_eq!(dated_row.precision(), EffectivePrecision::Date);
+    assert_eq!(dated_row.effective_date, NaiveDate::from_ymd_opt(2026, 11, 6));
+    assert_eq!(dated_row.effective_offset_minutes, None);
+    assert_eq!(dated_row.dedup_key(), "date:2026-11-06");
+    assert_ne!(dated_row.dedup_key(), timed_row.dedup_key());
+
+    // Date-only via explicit `date` field also works, while combining `date` and `effective_at` or
+    // asking for `exact` precision on a date-only string is refused.
+    let (s, by_date) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Glucosa",
+            "value": "95",
+            "unit": "mg/dL",
+            "date": "2026-11-07",
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{by_date}");
+    for bad in [
+        json!({"name": "Glucosa", "value": "95", "date": "2026-11-07", "effective_at": "2026-11-07T08:00:00+01:00"}),
+        json!({"name": "Glucosa", "value": "95", "effective_at": "2026-11-07", "effective_precision": "exact"}),
+        json!({"name": "Glucosa", "value": "95", "date": "2026-11-07", "effective_precision": "exact"}),
+    ] {
+        let (s, out) = post(&a, "alex", "/profiles/alex/manual-observations", bad.clone()).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad} {out}");
+    }
+    Ok(())
+}

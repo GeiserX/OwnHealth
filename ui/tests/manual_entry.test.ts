@@ -2,7 +2,7 @@
 // end date, a procedure has its own form, and a half-typed form survives a switch of kind.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, draftAfterSave, fieldText, fieldsOf, medStatus, pendingKind, recordBody, statusParts, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, draftAfterSave, fieldText, fieldsOf, medStatus, observationEffectiveAt, pendingKind, recordBody, statusParts, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 const today = '2026-11-10';
@@ -256,4 +256,16 @@ test('the diagnosis end date limit accepts a stored future date only when it is 
 	assert.equal(conditionEndMax('2099-01-02', today, stored), today);
 	assert.equal(conditionEndMax(stored, today), today);
 	assert.equal(conditionEndMax('2025-01-01', today, '2025-01-01'), today);
+});
+
+test('manual observations offer an optional time of day and distinguish date-only from exact times', () => {
+	const timeField = FIELDS.observation.find(([name]) => name === 'time');
+	assert.deepEqual(timeField, ['time', 'i2_a_time', 'time', false]);
+	assert.equal(observationEffectiveAt('2026-11-10', ''), '2026-11-10');
+	assert.equal(observationEffectiveAt('2026-11-10', null), '2026-11-10');
+	assert.equal(observationEffectiveAt('2026-11-10', '  '), '2026-11-10');
+	assert.equal(observationEffectiveAt('2026-11-10', '08:30', 60), '2026-11-10T08:30:00+01:00');
+	assert.equal(observationEffectiveAt('2026-11-10', '00:30', 120), '2026-11-10T00:30:00+02:00');
+	assert.equal(observationEffectiveAt('2026-11-10', '23:45', -300), '2026-11-10T23:45:00-05:00');
+	assert.equal(observationEffectiveAt('2026-11-10', '12:00:15', 0), '2026-11-10T12:00:15+00:00');
 });
