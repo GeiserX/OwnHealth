@@ -934,7 +934,17 @@ async fn run(
     ]);
     let mut offset = 0usize;
     let mut inner = None;
-    let mut as_of = parse_as_of(args.get("as_of").and_then(Value::as_str))?;
+    let requested_as_of = args.get("as_of").and_then(Value::as_str);
+    let mut as_of = if v2 && let Some(value) = requested_as_of {
+        let day = v2_contract::date(value).ok_or_else(v2_contract::bad_input)?;
+        AsOf {
+            day,
+            at: Some(end_of_day(day)),
+            label: day.to_string(),
+        }
+    } else {
+        parse_as_of(requested_as_of)?
+    };
     if as_of.at.is_none() {
         // pin "now", so every page of a paginated answer sees the same store
         as_of.at = Some(db_now(&mut *conn).await?);
@@ -1046,7 +1056,12 @@ async fn run(
     e.result_kind = Some(if truncated { "budget_cut" } else { "ok" }.into());
     e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
     e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
-    let mut srcs: Vec<String> = collect_src_ids(&data).into_iter().take(500).collect();
+    let ids = if v2_call(Some(spec), args) {
+        envelope::collect_v2_src_ids(&env)
+    } else {
+        collect_src_ids(&data)
+    };
+    let mut srcs: Vec<String> = ids.into_iter().take(500).collect();
     if v2_call(Some(spec), args)
         && let Some(id) = data.get("src_id").and_then(Value::as_str)
     {
@@ -1072,6 +1087,28 @@ async fn run(
     }))
 }
 
+/// Call before filtering, counting, sorting or limiting a domain collection.
+pub async fn visible_v2_rows(call: &mut Call<'_>, rows: Vec<Value>) -> ToolResult<(Vec<Value>, Withheld)> {
+    let mut withheld = Withheld::default();
+    let data = prune_v2(call, Value::Array(rows), &mut withheld).await?;
+    let rows = match data {
+        Value::Array(rows) => rows,
+        _ => Vec::new(),
+    };
+    Ok((rows, withheld))
+}
+
+async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> ToolResult<Value> {
+    let perm = call.perm()?.clone();
+    let policy = call.gate()?;
+    let profile_source = perm
+        .has("read:summary")
+        .then(|| v2_contract::profile_source(&call.rt.settings.secret_key, call.principal, perm.profile.id));
+    let ids = envelope::collect_v2_src_ids(&data);
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, profile_source.as_deref()).await?;
+    Ok(gate::prune_v2(data, &hidden, withheld))
+}
+
 /// Prune, redact, cut to the budget, sign the cursor, render the text block.
 async fn finish_envelope(
     call: &mut Call<'_>,
@@ -1080,9 +1117,15 @@ async fn finish_envelope(
     secret: &str,
 ) -> ToolResult<(Value, String)> {
     let mut data = Value::Object(std::mem::take(&mut answer.data));
+    let v2 = v2_call(spec(&call.tool), &call.args);
+    let mut evidence = Value::Array(std::mem::take(&mut answer.evidence));
     let mut withheld = Withheld::default();
     withheld.merge(answer.withheld.as_ref());
-    if let Some(perm) = call.perm.as_ref()
+    if v2 && call.perm.is_some() && answer.prune {
+        let mut gated = prune_v2(call, json!({"data": data, "evidence": evidence}), &mut withheld).await?;
+        data = gated["data"].take();
+        evidence = gated["evidence"].take();
+    } else if let Some(perm) = call.perm.as_ref()
         && answer.prune
     {
         let g = gate::genome_gate(perm, access::today(), call.majority);
@@ -1095,15 +1138,30 @@ async fn finish_envelope(
     } else {
         Vec::new()
     };
+    let page_keys: Option<Vec<_>> = answer.keyset.as_ref().map(|page| {
+        answer
+            .pageable
+            .and_then(|key| data.get(key))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .skip(call.offset)
+            .map(page.key)
+            .collect()
+    });
     let day = call.as_of.day;
-    let data = redact::apply(data, &call.mode, day, &names);
-    let limitations = redact::apply(
+    let redact_view = if v2 { redact::apply_v2 } else { redact::apply };
+    let data = redact_view(data, &call.mode, day, &names);
+    if v2 {
+        evidence = redact_view(evidence, &call.mode, day, &names);
+    }
+    let limitations = redact_view(
         Value::Array(std::mem::take(&mut answer.limitations)),
         &call.mode,
         day,
         &names,
     );
-    let not_assessed = redact::apply(
+    let not_assessed = redact_view(
         Value::Array(std::mem::take(&mut answer.not_assessed)),
         &call.mode,
         day,
@@ -1113,6 +1171,7 @@ async fn finish_envelope(
         Value::Array(a) => a,
         _ => Vec::new(),
     };
+    let evidence = as_vec(evidence);
     let limitations = as_vec(limitations);
     let not_assessed = as_vec(not_assessed);
     let data = match data {
@@ -1132,7 +1191,7 @@ async fn finish_envelope(
     };
     let pin_s = py_isoformat(&pin);
     let profile = match call.perm.as_ref() {
-        Some(p) if answer.keyset.is_some() || v2_call(spec(&call.tool), &call.args) => {
+        Some(p) if answer.keyset.is_some() || v2 => {
             json!(v2_contract::profile_handle(secret, call.principal, p))
         }
         Some(p) => json!(p.profile.slug),
@@ -1157,14 +1216,16 @@ async fn finish_envelope(
         }
         let next_cursor = if let Some(page) = &answer.keyset {
             if (page.more || more)
-                && let Some(last) = n.checked_sub(1).and_then(|i| items.get(i))
+                && let Some(last) = page_keys
+                    .as_ref()
+                    .and_then(|keys| n.checked_sub(1).and_then(|i| keys.get(i)))
             {
                 Some(v2_contract::encode_page(
                     secret,
                     qhash,
                     &v2_contract::Cursor {
                         cutoff: pin,
-                        after: (page.key)(last),
+                        after: last.clone(),
                     },
                 )?)
             } else {
@@ -1183,7 +1244,7 @@ async fn finish_envelope(
             &call.mode,
             Value::Object(d),
             Fields {
-                evidence: answer.evidence.clone(),
+                evidence: evidence.clone(),
                 limitations: limitations.clone(),
                 not_assessed: not_assessed.clone(),
                 withheld: Some(withheld.as_map()),
