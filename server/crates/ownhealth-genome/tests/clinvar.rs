@@ -6,6 +6,7 @@ mod common;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use chrono::NaiveDate;
 use common::{Env, R, env};
 use noodles::bgzf;
 use ownhealth_genome::clinvar::{
@@ -1574,5 +1575,136 @@ fn household_of_four_genomes_against_a_3m_record_release() -> R {
     eprintln!("4 genomes x 3M records: {took:?}, {total} carried, peak RSS {rss_mb} MB");
     assert!(took < Duration::from_secs(300), "{took:?}");
     assert!(rss_mb < 500, "{rss_mb} MB");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_assays_and_bases_record_compared_state() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_alex(&e, &mut c).await?;
+    e.seed(&mut c, "alex", &alex_chip(), &[]).await?;
+    let before = clinvar::list_dataset_comparisons(&mut c, e.profile("alex")).await?;
+    assert_eq!(before.len(), 2, "{before:?}");
+    assert!(
+        before
+            .iter()
+            .all(|d| d.state == "awaiting_comparison" && d.basis.is_none() && d.last_compared_release.is_none())
+    );
+
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+
+    let after = clinvar::list_dataset_comparisons(&mut c, e.profile("alex")).await?;
+    assert_eq!(after.len(), 2, "{after:?}");
+    let wgs = after.iter().find(|d| d.assay == "wgs").ok_or_else(|| anyhow::anyhow!("missing wgs"))?;
+    let chip = after.iter().find(|d| d.assay == "chip").ok_or_else(|| anyhow::anyhow!("missing chip"))?;
+    assert_eq!(wgs.state, "compared");
+    assert_eq!(wgs.basis.as_deref(), Some("vcf"));
+    assert_eq!(wgs.last_compared_release, NaiveDate::from_ymd_opt(2026, 10, 5));
+    assert_eq!(chip.state, "compared");
+    assert_eq!(chip.basis.as_deref(), Some("facts_only"));
+    assert_eq!(chip.last_compared_release, NaiveDate::from_ymd_opt(2026, 10, 5));
+    Ok(())
+}
+
+#[tokio::test]
+async fn superseded_dataset_contributes_history_without_duplicating_alerts_and_retracted_is_excluded() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    // Seed v1 then v2 of the same sample so v1 becomes superseded and v2 is current.
+    let v1 = alex_chip();
+    e.seed(&mut c, "alex", &v1, &[]).await?;
+    let mut v2 = alex_chip();
+    v2["provenance"]["version"] = json!("1.5.0");
+    e.seed(&mut c, "alex", &v2, &[]).await?;
+    // Seed a third sample and retract it.
+    let mut v3 = alex_chip();
+    v3["subject"]["sample_id"] = json!("AR-CHIP-RET");
+    v3["provenance"]["version"] = json!("1.6.0");
+    let (ret_doc, _) = e.seed(&mut c, "alex", &v3, &[]).await?;
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(ret_doc)
+        .execute(&mut *c)
+        .await?;
+
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+
+    let datasets = clinvar::list_dataset_comparisons(&mut c, e.profile("alex")).await?;
+    assert_eq!(datasets.len(), 2, "retracted dataset must be excluded: {datasets:?}");
+    let current = datasets
+        .iter()
+        .find(|d| d.lifecycle == "current")
+        .ok_or_else(|| anyhow::anyhow!("missing current"))?;
+    let superseded = datasets
+        .iter()
+        .find(|d| d.lifecycle == "superseded")
+        .ok_or_else(|| anyhow::anyhow!("missing superseded"))?;
+    assert_eq!(current.state, "compared");
+    assert_eq!(superseded.state, "compared");
+    assert_eq!(superseded.last_compared_release, NaiveDate::from_ymd_opt(2026, 10, 12));
+
+    // Superseded dataset emitted history events with alerted=false and created no duplicate review items.
+    let sup_events: Vec<(i64, bool)> = sqlx::query_as(
+        "select variation_id, alerted from genome_event where dataset_id = $1 order by variation_id",
+    )
+    .bind(superseded.id)
+    .fetch_all(&mut *c)
+    .await?;
+    assert!(!sup_events.is_empty(), "superseded dataset should record ClinVar history");
+    assert!(
+        sup_events.iter().all(|(_, alerted)| !alerted),
+        "superseded events must not alert: {sup_events:?}"
+    );
+
+    let items = alert_for(&mut c, e.profile("alex"), "upgraded_to_plp").await?;
+    assert_eq!(items.len(), 1, "only the current dataset should raise a review alert: {items:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn per_dataset_failure_retains_last_successful_release_and_unsupported_build_is_marked() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    seed_family(&e, &mut c).await?;
+    // Mark Lucia's dataset as GRCh37 (unsupported by the GRCh38 ClinVar VCF).
+    sqlx::query("update genome_dataset set build = 'GRCh37' where profile_id = $1")
+        .bind(e.profile("lucia"))
+        .execute(&mut *c)
+        .await?;
+
+    let one = write_release(e.dir.path(), "one.vcf", "20261005", &release_one(), false)?;
+    let two = write_release(e.dir.path(), "two.vcf", "20261012", &release_two(), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
+
+    let lucia = clinvar::list_dataset_comparisons(&mut c, e.profile("lucia")).await?;
+    assert_eq!(lucia[0].state, "unsupported");
+    assert_eq!(lucia[0].basis, None);
+    assert_eq!(lucia[0].last_compared_release, None);
+
+    let alex_before = clinvar::list_dataset_comparisons(&mut c, e.profile("alex")).await?;
+    assert_eq!(alex_before[0].state, "compared");
+    assert_eq!(alex_before[0].last_compared_release, NaiveDate::from_ymd_opt(2026, 10, 5));
+
+    // Break Alex's calls VCF before the second release: Alex becomes failed but retains 2026-10-05;
+    // Sam still advances to 2026-10-12.
+    unsort_alex_calls(&e, &mut c).await?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &two).await?;
+
+    let alex_after = clinvar::list_dataset_comparisons(&mut c, e.profile("alex")).await?;
+    assert_eq!(alex_after[0].state, "failed");
+    assert_eq!(alex_after[0].basis.as_deref(), Some("vcf"));
+    assert_eq!(
+        alex_after[0].last_compared_release,
+        NaiveDate::from_ymd_opt(2026, 10, 5),
+        "last successful release must be retained when a later release fails"
+    );
+
+    let sam_after = clinvar::list_dataset_comparisons(&mut c, e.profile("sam")).await?;
+    assert_eq!(sam_after[0].state, "compared");
+    assert_eq!(sam_after[0].last_compared_release, NaiveDate::from_ymd_opt(2026, 10, 12));
     Ok(())
 }

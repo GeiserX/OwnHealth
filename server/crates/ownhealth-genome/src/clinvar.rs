@@ -23,7 +23,7 @@ use std::io::{self, BufRead, Read};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::{get_profile, majority, today};
 use ownhealth_core::blobs::{BlobOwner, BlobReader, BlobStore};
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -609,7 +609,7 @@ struct FactSite {
 async fn fact_sites(conn: &mut PgConnection, dataset_id: Uuid) -> Result<Vec<FactSite>> {
     let rows: Vec<(String, String, bool, bool, bool, sqlx::types::Json<Value>)> = sqlx::query_as(
         "select fact_id, category, sensitive, adult_onset, carrier, fact from genome_finding \
-         where dataset_id = $1 and status = 'current' order by fact_id",
+         where dataset_id = $1 and status in ('current', 'superseded') order by fact_id",
     )
     .bind(dataset_id)
     .fetch_all(conn)
@@ -648,6 +648,39 @@ async fn fact_sites(conn: &mut PgConnection, dataset_id: Uuid) -> Result<Vec<Fac
         }
     }
     Ok(out)
+}
+
+/// Per-dataset ClinVar comparison status for one retained genome dataset (current or superseded,
+/// excluding retracted datasets).
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct DatasetComparison {
+    pub id: Uuid,
+    pub assay: String,
+    pub imported_at: DateTime<Utc>,
+    pub lifecycle: String,
+    pub facts_release: Option<String>,
+    pub last_compared_release: Option<NaiveDate>,
+    pub state: String,
+    pub basis: Option<String>,
+    pub src: String,
+}
+
+/// Every retained genome dataset of `profile_id` with its ClinVar comparison state, newest first.
+/// Retracted datasets and datasets whose backing document was retracted are excluded.
+pub async fn list_dataset_comparisons(conn: &mut PgConnection, profile_id: Uuid) -> Result<Vec<DatasetComparison>> {
+    Ok(sqlx::query_as(
+        "select d.id, d.assay, d.imported_at, d.status as lifecycle, \
+         nullif(btrim(d.db_versions ->> 'clinvar'), '') as facts_release, \
+         d.clinvar_compared as last_compared_release, \
+         d.clinvar_state as state, d.clinvar_basis as basis, d.src_id as src \
+         from genome_dataset d \
+         where d.profile_id = $1 and d.status in ('current', 'superseded') \
+         and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
+         order by d.imported_at desc, d.id desc",
+    )
+    .bind(profile_id)
+    .fetch_all(conn)
+    .await?)
 }
 
 /// One dataset's outcome.
@@ -715,10 +748,10 @@ pub async fn diff_release_in(
     let mut conn = pool.acquire().await?;
     let datasets: Vec<DatasetRow> = sqlx::query_as(
         "select d.id, d.profile_id, p.household_id, p.slug, d.document_id, d.assay, d.db_versions, encode(d.vcf_blob, 'hex') as vcf \
-         from genome_dataset d join profile p on p.id = d.profile_id where d.status = 'current' and not exists \
+         from genome_dataset d join profile p on p.id = d.profile_id where d.status in ('current', 'superseded') and not exists \
          (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
          and ($1::uuid is null or p.household_id = $1) \
-         order by d.assay in ('chip', 'chip_imputed'), d.imported_at, d.id",
+         order by d.status <> 'current', d.assay in ('chip', 'chip_imputed'), d.imported_at, d.id",
     )
     .bind(household)
     .fetch_all(&mut *conn)
@@ -769,16 +802,33 @@ async fn diff_dataset(
     };
     // One run at a time per dataset: a second run waits here, then reads the release the first one
     // compared, so two runs never compare the same release twice.
-    let locked: Option<(bool, Option<NaiveDate>)> =
-        sqlx::query_as("select status = 'current', clinvar_compared from genome_dataset where id = $1 for update")
+    let locked: Option<(String, String, Option<NaiveDate>)> =
+        sqlx::query_as("select status, build, clinvar_compared from genome_dataset where id = $1 for update")
             .bind(ds.id)
             .fetch_optional(&mut *tx)
             .await?;
-    let current = locked.map(|(c, _)| c);
-    // The last release compared, even one in which the person carried nothing.
-    let prev_date = locked.and_then(|(_, d)| d);
-    if current != Some(true) || retracted {
+    let Some((status, build, prev_date)) = locked else {
         report.skipped = Some("no_longer_current");
+        return Ok(report);
+    };
+    let is_current = status == "current";
+    let is_retained = is_current || status == "superseded";
+    if !is_retained || retracted {
+        report.skipped = Some("no_longer_current");
+        return Ok(report);
+    }
+    if build != "GRCh38" {
+        sqlx::query(
+            "update genome_dataset set clinvar_state = 'unsupported', clinvar_basis = null, \
+             clinvar_checked_release = greatest(coalesce(clinvar_checked_release, $2), $2), \
+             clinvar_error = null where id = $1",
+        )
+        .bind(ds.id)
+        .bind(date)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        report.skipped = Some("unsupported");
         return Ok(report);
     }
     let facts_release = ds
@@ -792,9 +842,19 @@ async fn diff_dataset(
         return Ok(report);
     }
     if prev_date.is_none() && facts_release.as_deref().and_then(parse_date).is_some_and(|f| f > date) {
+        sqlx::query(
+            "update genome_dataset set clinvar_checked_release = greatest(coalesce(clinvar_checked_release, $2), $2) \
+             where id = $1",
+        )
+        .bind(ds.id)
+        .bind(date)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         report.skipped = Some("older_than_genome_file");
         return Ok(report);
     }
+    let basis = if ds.vcf.is_some() { "vcf" } else { "facts_only" };
     let sites = fact_sites(&mut tx, ds.id).await?;
     let label = format!("the calls VCF of dataset {}", ds.id);
     let (store, vcf, owner) = (blobs.clone(), ds.vcf.clone(), BlobOwner::Profile(ds.profile_id));
@@ -842,10 +902,25 @@ async fn diff_dataset(
     .await?;
     let carried = match read {
         Ok(carried) => carried,
-        // Nothing was written yet, and the transaction rolls back when dropped.
+        // Retain any earlier successful clinvar_compared release and carried snapshot, but record
+        // that this dataset failed against this release so the status is visible and backfill does
+        // not loop on the same release.
         Err(e) => {
+            let msg = e.to_string();
+            sqlx::query(
+                "update genome_dataset set clinvar_state = 'failed', clinvar_basis = $2, \
+                 clinvar_checked_release = greatest(coalesce(clinvar_checked_release, $3), $3), \
+                 clinvar_error = left($4, 500) where id = $1",
+            )
+            .bind(ds.id)
+            .bind(basis)
+            .bind(date)
+            .bind(&msg)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
             report.skipped = Some("unreadable");
-            report.error = Some(e.to_string());
+            report.error = Some(msg);
             return Ok(report);
         }
     };
@@ -923,7 +998,7 @@ async fn diff_dataset(
             Some(f) if f.plp => !f.hidden && !minor_gated,
             _ => old.as_ref().and_then(|o| o.stars).unwrap_or(0) >= ALERT_MIN_STARS && !minor_gated,
         };
-        let alerted = alerts(kind, old.as_ref(), c.stars, is_sf_gene(gene), shown_plp);
+        let alerted = is_current && alerts(kind, old.as_ref(), c.stars, is_sf_gene(gene), shown_plp);
         let old_json = match &old {
             None if first_run => json!({}),
             None => json!({"in_previous_release": false}),
@@ -1045,11 +1120,16 @@ async fn diff_dataset(
     .bind(&stars)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("update genome_dataset set clinvar_compared = $2 where id = $1")
-        .bind(ds.id)
-        .bind(date)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "update genome_dataset set clinvar_compared = $2, clinvar_state = 'compared', clinvar_basis = $3, \
+         clinvar_checked_release = greatest(coalesce(clinvar_checked_release, $2), $2), \
+         clinvar_error = null where id = $1",
+    )
+    .bind(ds.id)
+    .bind(date)
+    .bind(basis)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(report)
 }
