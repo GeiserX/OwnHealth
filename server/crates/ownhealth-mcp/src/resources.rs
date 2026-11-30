@@ -142,6 +142,11 @@ pub fn list_templates() -> Vec<Value> {
     ]
 }
 
+fn profile_source_uri(uri: &str) -> Option<&str> {
+    uri.strip_prefix("ownhealth://source/")
+        .filter(|id| crate::tools::source::is_profile_source(id))
+}
+
 /// An MCP error of a resource read: (code, message).
 pub type ReadError = (i32, String);
 
@@ -353,7 +358,11 @@ pub async fn read(
         } else {
             None
         };
-        e.resource_ids = Some(vec![uri.chars().take(200).collect()]);
+        if profile_source_uri(uri).is_some() {
+            e.client = None;
+        } else {
+            e.resource_ids = Some(vec![uri.chars().take(200).collect()]);
+        }
         e.result_kind = Some("denied".into());
         write_audit(&mut tx, &e).await?;
         tx.commit().await?;
@@ -416,8 +425,9 @@ async fn read_in(
         args.insert("src_id".into(), json!(src_id));
         let mut call = make_call(&mut *conn, rt, svc, principal, None, args, "get_source", usage, lim).await?;
         let answer = crate::tools::source::source_data(&mut call, &src_id, false).await?;
+        let resolved_profile = answer.audit_profile_id;
         let (env, _) = finish(&mut call, answer, &qhash(), &secret).await?;
-        profile_id = call.perm.as_ref().map(|p| p.profile.id);
+        profile_id = resolved_profile.or_else(|| call.perm.as_ref().map(|p| p.profile.id));
         body = dumps(&env);
         content = env;
         ttl = DAY;
@@ -498,8 +508,13 @@ async fn read_in(
     e.resource_type = resource_type(uri);
     e.resource_ids = Some(vec![uri.chars().take(200).collect()]);
     e.profile_id = profile_id;
-    let srcs: Vec<String> = collect_src_ids(&content).into_iter().take(500).collect();
-    e.src_ids = (!srcs.is_empty()).then_some(srcs);
+    if let Some(src_id) = profile_source_uri(uri) {
+        e.client = None;
+        e.src_ids = Some(vec![src_id.into()]);
+    } else {
+        let srcs: Vec<String> = collect_src_ids(&content).into_iter().take(500).collect();
+        e.src_ids = (!srcs.is_empty()).then_some(srcs);
+    }
     e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
     e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
     write_audit(&mut *conn, &e).await?;

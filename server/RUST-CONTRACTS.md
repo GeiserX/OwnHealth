@@ -635,6 +635,6 @@ stable sort key of a returned row. The pipeline encrypts that key and the read c
 cursor. It binds the cursor to the token, tool, resolved profile, and normalized filters.
 
 `list_profiles` emits a token-bound source handle for each identity. `get_source` resolves it
-against the token’s current summary grant. For redacted tokens, the profile handle resolves
-through `v2_contract::require_profile`. A profile list writes one unbound audit event with the
+against the token’s current summary grant. The token can pass its redacted profile handle to any profile-bound tool.
+The server resolves it through `v2_contract::require_profile`. A profile list writes one unbound audit event with the
 IDs of the profiles in the returned page.
