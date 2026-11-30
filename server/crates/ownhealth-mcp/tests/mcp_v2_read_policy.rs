@@ -3,7 +3,7 @@ mod common;
 use anyhow::Context;
 use common::*;
 use ownhealth_core::access::{effective_permission, scope_set};
-use ownhealth_mcp::tools::{Answer, Call, Keyset, finish, parse_as_of};
+use ownhealth_mcp::tools::{Answer, Call, Keyset, finish, parse_as_of, visible_v2_rows};
 use serde_json::{Map, json};
 
 #[tokio::test]
@@ -44,7 +44,13 @@ async fn v2_output_gates_derivations_and_redacts_exact_times_before_release() ->
         {"id": "hidden", "src": w.s("ldl_latest"), "based_on": ["src_no_such_evidence"]},
         {"id": "visible", "src": w.s("vitd"), "effective_at": marker, "country": "ES"}
     ]);
+    let (visible, _) = visible_v2_rows(&mut call, rows.as_array().context("fixture rows")?.clone())
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["id"], "visible");
     let mut answer = Answer::new(Map::from_iter([("rows".into(), rows)]));
+    answer.evidence = vec![json!({"id": "src_hidden_evidence", "based_on": ["src_no_such_evidence"]})];
     answer.pageable = Some("rows");
     answer.keyset = Some(Keyset {
         more: true,
@@ -59,6 +65,7 @@ async fn v2_output_gates_derivations_and_redacts_exact_times_before_release() ->
     assert_eq!(rows[0]["effective_at"], "10 days before as_of");
     assert!(rows[0].get("country").is_none());
     assert!(!text.contains(marker));
+    assert_eq!(env["evidence"], json!([]));
     assert!(!text.contains("src_no_such_evidence"));
     assert!(env["next_cursor"].as_str().is_some_and(|c| !c.is_empty()));
     Ok(())
