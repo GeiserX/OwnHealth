@@ -480,7 +480,7 @@ export const dict = {
 		i2_kind_candidate_row: "Extracted row",
 		i2_kind_agent_proposal: "Agent proposal",
 		i2_kind_mcp_change: "Agent record change",
-		i2_mc_add: "Add {kind}",
+		i2_mc_add: "New {kind}",
 		i2_mc_correct: "Correct {kind}",
 		i2_mc_retract: "Retract {kind}",
 		i2_mc_text: "Description",
