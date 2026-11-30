@@ -8,6 +8,7 @@
 	import {
 		acceptReview,
 		getMe,
+		getReviewItem,
 		addAlias,
 		bulkAccept,
 		dismissReview,
@@ -46,7 +47,7 @@
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
-	import { app, currentProfile } from '#lib/state/app.svelte';
+	import { app, currentProfile, setProfile } from '#lib/state/app.svelte';
 
 	const THRESHOLD = 0.95;
 	const prof = $derived(currentProfile());
@@ -113,6 +114,39 @@
 	});
 	// Links from MCP: get_source.crop_url (?doc=&page=&src=) and propose.review_url (?item=).
 	const itemParam = $derived(page.url.searchParams.get('item'));
+
+	let linkedChange = $state<ReviewItem | null>(null);
+	let revealedChange: string | null = null;
+	$effect(() => {
+		const id = itemParam;
+		linkedChange = null;
+		revealedChange = null;
+		if (!id) return;
+		let active = true;
+		void getReviewItem(id).then((item) => {
+			if (active && item.kind === 'mcp_change' && item.status === 'open') linkedChange = item;
+		}, () => {});
+		return () => { active = false; };
+	});
+	$effect(() => {
+		const item = linkedChange;
+		if (!item || item.id === revealedChange) return;
+		const profile = app.me?.profiles.find((p) => p.id === item.profile_id);
+		if (!profile) return;
+		if (profile.slug !== prof?.slug) {
+			setProfile(profile.slug);
+			return;
+		}
+		if (!items.some((row) => row.id === item.id)) return;
+		revealedChange = item.id;
+		void tick().then(() => {
+			if (item.id !== itemParam) return;
+			const row = document.querySelector<HTMLElement>(`[data-row="${CSS.escape(item.id)}"]`);
+			row?.scrollIntoView({ block: 'center' });
+			row?.focus({ preventScroll: true });
+		});
+	});
+
 	// An item link opens its document when the item is one of its rows; any other item (a scan waiting
 	// for values, a proposal with no document) opens in 'Other items' and the first document with rows shows.
 	const itemDoc = $derived.by(() => {
@@ -657,7 +691,7 @@
 					{@const it = line.item}
 					{@const prows = proposalRows(it)}
 					{@const change = mcpChange(it)}
-					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id}>
+					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
 							{#if line.rows}
