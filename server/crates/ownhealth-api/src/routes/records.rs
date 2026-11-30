@@ -1206,7 +1206,7 @@ async fn manual_observation(
         .flatten();
     let lang = lang.filter(|l| !l.is_empty()).unwrap_or_else(|| "es".into());
     let mut obs = normalize::normalize_row(
-        &mut *tx,
+        &mut tx,
         &normalize::RowIn {
             profile_id: perm.profile.id,
             printed_name: body.name.trim(),
@@ -1251,7 +1251,7 @@ async fn manual_observation(
         Some(old_id) => {
             let reason = body.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("corrected");
             supersede_observation_with_precision(
-                &mut *tx,
+                &mut tx,
                 old_id,
                 &obs,
                 &src,
@@ -1264,7 +1264,7 @@ async fn manual_observation(
         }
         None => {
             commit_observation(
-                &mut *tx,
+                &mut tx,
                 &obs,
                 &src,
                 CommitOptions {
