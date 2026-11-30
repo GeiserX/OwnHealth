@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **MCP v2 design.** Documents the tools and app review steps for managing health records, importing documents, and preparing doctor summaries through OwnHealth.
+
 - **Planned medication dates and pauses.** Timeline labels future starts and ends as planned. Timeline, History and Records show when a paused course has no known end date.
 
 - **Kept supplements show a consistent status.** Medications and Timeline Records use course dates to show when a supplement is being taken, starts later, or is on hold. Records still shows when the end date is unknown.
