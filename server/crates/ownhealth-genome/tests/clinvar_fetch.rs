@@ -490,7 +490,7 @@ async fn backfill_does_not_loop_on_unsupported_or_older_release_datasets() -> R 
             .execute(&mut *c)
             .await?;
         let mut newer = synthetic::lucia_facts();
-        newer["db_versions"]["clinvar"] = json!("2026-10-19");
+        newer["provenance"]["db_versions"]["clinvar"] = json!("2026-10-19");
         f.e.seed(&mut c, "lucia", &newer, &[]).await?;
     }
 
@@ -498,6 +498,22 @@ async fn backfill_does_not_loop_on_unsupported_or_older_release_datasets() -> R 
     sources::scheduler_tick(&f.ctx).await?;
     jobs::drain(&f.ctx, "core", 10, None).await?;
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        f.scalar(&format!(
+            "select count(*) from genome_dataset where profile_id = '{}'              and clinvar_state = 'unsupported' and clinvar_compared is null              and clinvar_checked_release = '2026-10-05'",
+            f.e.profile("sam")
+        ))
+        .await?,
+        1
+    );
+    assert_eq!(
+        f.scalar(&format!(
+            "select count(*) from genome_dataset where profile_id = '{}'              and clinvar_state = 'awaiting_comparison' and clinvar_compared is null              and clinvar_checked_release = '2026-10-05'",
+            f.e.profile("lucia")
+        ))
+        .await?,
+        1
+    );
 
     // A second tick must not re-fetch the same 2026-10-05 release.
     sources::scheduler_tick(&f.ctx).await?;
