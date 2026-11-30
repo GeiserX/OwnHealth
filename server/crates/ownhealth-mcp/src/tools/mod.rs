@@ -966,7 +966,12 @@ async fn run(
 }
 
 /// Prune, redact, cut to the budget, sign the cursor, render the text block.
-async fn finish_envelope(call: &mut Call<'_>, mut answer: Answer, qhash: &str, secret: &str) -> ToolResult<(Value, String)> {
+async fn finish_envelope(
+    call: &mut Call<'_>,
+    mut answer: Answer,
+    qhash: &str,
+    secret: &str,
+) -> ToolResult<(Value, String)> {
     let mut data = Value::Object(std::mem::take(&mut answer.data));
     let mut withheld = Withheld::default();
     withheld.merge(answer.withheld.as_ref());
