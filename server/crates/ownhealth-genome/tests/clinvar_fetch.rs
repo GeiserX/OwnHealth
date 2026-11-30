@@ -428,3 +428,80 @@ async fn the_check_is_on_by_default_once_a_household_has_a_genome_but_never_in_t
     assert_eq!(sources::add_default_sources(&demo.ctx).await?, 0);
     Ok(())
 }
+
+/// Regression for the live three-genomes-in-five-minutes bug: the weekly ClinVar poll ran right
+/// after the first import, so two more genomes imported minutes later were never compared until a
+/// week later. The next scheduler tick must backfill every retained dataset not yet compared.
+#[tokio::test]
+async fn genomes_imported_after_first_poll_are_backfilled_on_next_tick() -> R {
+    let f = fx(false).await?;
+    let (url, hits) = serve(200, bgzipped(RELEASE)?).await?;
+    // First genome arrives and the weekly source is configured and polled immediately.
+    f.alex_genome().await?;
+    let _s = f.source(json!({"url": url, "allow_private": true}), true).await?;
+    sources::scheduler_tick(&f.ctx).await?;
+    jobs::drain(&f.ctx, "core", 10, None).await?;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.scalar("select count(*) from genome_dataset where clinvar_compared = '2026-10-05'").await?,
+        1
+    );
+
+    // Two more genomes arrive minutes later, well inside the 7-day poll interval.
+    {
+        let mut c = f.e.conn().await?;
+        f.e.seed(&mut c, "sam", &synthetic::sam_facts(), &[]).await?;
+        f.e.seed(&mut c, "lucia", &synthetic::lucia_facts(), &[]).await?;
+    }
+
+    // The very next scheduler tick must enqueue a backfill poll (not wait a week).
+    sources::scheduler_tick(&f.ctx).await?;
+    jobs::drain(&f.ctx, "core", 10, None).await?;
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "backfill poll should have fetched the release");
+    assert_eq!(
+        f.scalar("select count(*) from genome_dataset where clinvar_compared = '2026-10-05'").await?,
+        3,
+        "all three imported genomes should be compared"
+    );
+
+    // Once all three are compared, another tick must not re-fetch.
+    sources::scheduler_tick(&f.ctx).await?;
+    jobs::drain(&f.ctx, "core", 10, None).await?;
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "no redundant poll once all datasets are compared");
+    Ok(())
+}
+
+#[tokio::test]
+async fn backfill_does_not_loop_on_unsupported_or_older_release_datasets() -> R {
+    let f = fx(false).await?;
+    let (url, hits) = serve(200, bgzipped(RELEASE)?).await?;
+    f.alex_genome().await?;
+    let _s = f.source(json!({"url": url, "allow_private": true}), true).await?;
+    sources::scheduler_tick(&f.ctx).await?;
+    jobs::drain(&f.ctx, "core", 10, None).await?;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Import an unsupported (GRCh37) dataset and a dataset annotated with a newer ClinVar release.
+    {
+        let mut c = f.e.conn().await?;
+        f.e.seed(&mut c, "sam", &synthetic::sam_facts(), &[]).await?;
+        sqlx::query("update genome_dataset set build = 'GRCh37' where profile_id = $1")
+            .bind(f.e.profile("sam"))
+            .execute(&mut *c)
+            .await?;
+        let mut newer = synthetic::lucia_facts();
+        newer["db_versions"]["clinvar"] = json!("2026-10-19");
+        f.e.seed(&mut c, "lucia", &newer, &[]).await?;
+    }
+
+    // One backfill pass checks both datasets against 2026-10-05.
+    sources::scheduler_tick(&f.ctx).await?;
+    jobs::drain(&f.ctx, "core", 10, None).await?;
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // A second tick must not re-fetch the same 2026-10-05 release.
+    sources::scheduler_tick(&f.ctx).await?;
+    jobs::drain(&f.ctx, "core", 10, None).await?;
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "must not loop on unsupported or older-release datasets");
+    Ok(())
+}

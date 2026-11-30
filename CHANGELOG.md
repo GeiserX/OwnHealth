@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **ClinVar status and backfill for every imported genome.** Every retained genome dataset, including older superseded imports, now tracks its own ClinVar comparison state (`awaiting_comparison`, `compared`, `failed`, or `unsupported`), basis (`vcf` or `facts_only`), and last successful release. Genomes imported after a weekly check ran are now backfilled on the next scheduler pass instead of waiting a week, and a per-dataset failure retains the last successful release.
+
 ## 1.0.2 (2026-11-30)
 
 Record-entry fixes: profile name and birth-date editing, diagnosis and allergy status with doctor confirmation, Spanish lab PDF patient matching, manual-entry drafts and phone layout, planned medication dates and supplement status, vaccine doses in Records, family history FHIR exports, Import & review counts, and a dependency security update. Upgrade in place. From 1.0.0 or 1.0.1, take a backup, then set `admin` and `app` to `drumsergio/ownhealth:1.0.2` and `ocr` to `drumsergio/ownhealth:1.0.2-ocr` ([UPGRADING.md](UPGRADING.md#every-upgrade)). From 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) first, with these tags: 1.0 needs the secrets key and the keyring folder before it starts. One additive migration (`1102_manual_doctor_confirmation`) runs automatically on start in the `admin` service. Passwords, passkeys, access tokens and OAuth connections keep working.
