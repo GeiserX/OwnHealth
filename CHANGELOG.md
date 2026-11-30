@@ -3,6 +3,7 @@
 ## Unreleased
 
 - MCP clients can list the profiles their token may read. Profile names follow the token’s identity setting.
+- **MCP v2 design.** Documents the tools and app review steps for managing health records, importing documents, and preparing doctor summaries through OwnHealth.
 
 ## 1.0.2 (2026-11-30)
 
