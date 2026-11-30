@@ -134,7 +134,15 @@ fn integral(v: Option<&Value>) -> Value {
     }
 }
 
+pub(crate) fn is_profile_source(id: &str) -> bool {
+    id.strip_prefix("src_profile_")
+        .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) -> ToolResult<Answer> {
+    if is_profile_source(src_id) {
+        return super::profiles::resolve_source(call, src_id).await;
+    }
     let Some(resolved) = resolve_src(&mut *call.conn, src_id).await? else {
         return Err(unknown().into());
     };

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- MCP clients can list the profiles their token may read. Profile names follow the token’s identity setting.
+
 - Compatibility tests pin the ten shipped MCP tool descriptors on both supported protocol versions.
 
 - **Planned medication dates and pauses.** Timeline labels future starts and ends as planned. Timeline, History and Records show when a paused course has no known end date.
