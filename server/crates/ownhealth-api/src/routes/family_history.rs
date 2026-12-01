@@ -280,17 +280,8 @@ async fn linked_once(
     link: Uuid,
     except: Option<Uuid>,
 ) -> Result<(), ApiError> {
-    let taken: Option<i32> = sqlx::query_scalar(
-        "select 1 from family_member m join family_member_link l on l.family_member_id = m.id \
-         where m.profile_id = $1 and m.status = 'current' and l.linked_profile_id = $2 \
-         and m.id is distinct from $3 limit 1",
-    )
-    .bind(profile_id)
-    .bind(link)
-    .bind(except)
-    .fetch_optional(conn)
-    .await?;
-    if taken.is_some() {
+    lock_profile(&mut *conn, profile_id).await?;
+    if family::link_is_taken(conn, profile_id, link, except).await? {
         return Err(bad_input(
             "linked_profile: this profile is already linked to another relative.",
         ));
