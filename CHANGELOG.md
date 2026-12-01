@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Ancestors beyond grandparents in Family History.** Relatives can now be linked with directed `parent_of` edges (`family_edge`, migration `1330_family_edges`), deriving generation, degree, and branch from the visible pedigree graph and rendering deeper generations without exposing hidden branches or changing existing flat pedigrees.
 - **Mark a profile deceased.** An owner or guardian can now mark or clear a profile's deceased status in Settings under Personal details, after step-up, without changing logins, grants, consent or family-history member flags.
 - MCP clients can list the profiles their token may read. Profile names follow the token’s identity setting.
 

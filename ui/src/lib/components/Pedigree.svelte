@@ -22,14 +22,17 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, patternWho, sexOnRelChange, type Box } from '#lib/logic/pedigree';
+	import { del, p as profilePath, post, put } from '#lib/api/core';
+	import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, patternWho, sexOnRelChange, type Box, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
 	let { profile, profiles }: { profile: ProfileSummary; profiles: ProfileSummary[] } = $props();
 
-	const ped = new Loader<Pedigree>();
-	const fam = new Loader<{ items: FamilyMember[]; catalog: FamilyCatalog }>();
+	type PedigreeWithEdges = Pedigree & { edges?: PedigreeEdge[] };
+	type FamilyMemberWithGen = FamilyMember & { generation?: number; degree?: number; side?: string };
+	const ped = new Loader<PedigreeWithEdges>();
+	const fam = new Loader<{ items: FamilyMemberWithGen[]; edges?: PedigreeEdge[]; catalog: FamilyCatalog }>();
 	function load() {
 		const slug = profile.slug;
 		ped.run(() => getPedigree(slug), slug);
@@ -59,7 +62,8 @@
 	const linkable = $derived(readable.filter((p) => p.slug !== profile.slug));
 	const gen = (code: string) => fam.data?.catalog.relationships.find((r) => r.code === code)?.generation ?? 0;
 	// oldest generation first, as the drawing reads
-	const items = $derived([...(fam.data?.items ?? [])].sort((a, b) => gen(a.relationship) - gen(b.relationship)));
+	const edges = $derived(fam.data?.edges ?? []);
+	const items = $derived([...(fam.data?.items ?? [])].sort((a, b) => (a.generation ?? gen(a.relationship)) - (b.generation ?? gen(b.relationship))));
 	const catalog = $derived(fam.data?.catalog ?? null);
 	const relLabel = (code: string) => {
 		const r = catalog?.relationships.find((x) => x.code === code);
@@ -85,6 +89,7 @@
 		deceased: boolean;
 		death_age: number | null;
 		linked_profile: string;
+		parent_of: string;
 		conditions: FamilyCondition[];
 		sensitivity: string[];
 	}
@@ -95,7 +100,7 @@
 	let confirming = $state(false);
 	const rels = $derived(catalog?.relationships ?? []);
 	// a new relative starts as a father, so the sex the relationship says is filled before anyone answers
-	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', conditions: [], sensitivity: [] });
+	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', conditions: [], sensitivity: [] });
 	// The relationship says the sex of a father, a sister or a son: the form asks it only for one that
 	// does not (a sibling, a cousin), or when a stored value differs from what the relationship says.
 	// what the row being edited holds, when it keeps its relationship: a stored value the relationship
@@ -133,6 +138,10 @@
 			deceased: m.deceased,
 			death_age: m.death_age,
 			linked_profile: m.linked_profile?.slug ?? '',
+			parent_of: (() => {
+				const e = edges.find((x) => x.from_id === m.id && x.relationship === 'parent_of');
+				return e ? (e.to_id ?? '__self__') : '';
+			})(),
 			conditions: m.conditions.map((c) => ({ ...c })),
 			sensitivity: [...m.sensitivity]
 		};
@@ -185,7 +194,25 @@
 		};
 		const slug = profile.slug;
 		const m = editing;
-		act(() => (m ? updateFamilyMember(slug, m.id, body) : addFamilyMember(slug, body)));
+		const existingEdge = m ? edges.find((x) => x.from_id === m.id && x.relationship === 'parent_of') : undefined;
+		const wantParentOf = d.parent_of;
+		act(async () => {
+			const saved = m ? await updateFamilyMember(slug, m.id, body) : await addFamilyMember(slug, body);
+			const prevTarget = existingEdge ? (existingEdge.to_id ?? '__self__') : '';
+			if (wantParentOf === prevTarget) return;
+			if (!wantParentOf && existingEdge) {
+				const cur = m ? ((await listFamily(slug)) as { edges?: PedigreeEdge[] }).edges?.find((x) => x.from_id === saved.id && x.relationship === 'parent_of') : existingEdge;
+				if (cur) await del(`${profilePath(slug)}/family/edges/${cur.id}?reason=edited`);
+			} else if (wantParentOf) {
+				const to_id = wantParentOf === '__self__' ? null : wantParentOf;
+				const cur = m && existingEdge ? ((await listFamily(slug)) as { edges?: PedigreeEdge[] }).edges?.find((x) => x.from_id === saved.id && x.relationship === 'parent_of') : undefined;
+				if (cur) {
+					await put(`${profilePath(slug)}/family/edges/${cur.id}`, { from_id: saved.id, to_id, relationship: 'parent_of' });
+				} else {
+					await post(`${profilePath(slug)}/family/edges`, { from_id: saved.id, to_id, relationship: 'parent_of' });
+				}
+			}
+		});
 	}
 	function remove() {
 		const m = editing;
@@ -361,6 +388,15 @@
 						{#each linkable as p (p.slug)}<option value={p.slug}>{p.display_name}</option>{/each}
 					</select>
 				</label>
+				{#if items.some((x) => x.id !== editing?.id)}
+					<label>{t('fam_rel')} →
+						<select class="p2in" bind:value={draft.parent_of}>
+							<option value="">—</option>
+							<option value="__self__">{hideNames ? t('fam_proband') : profile.display_name}</option>
+							{#each items.filter((x) => x.id !== editing?.id) as other (other.id)}<option value={other.id}>{cap(relLabel(other.relationship))}{!hideNames && other.name ? ` · ${other.name}` : ''}</option>{/each}
+						</select>
+					</label>
+				{/if}
 			</div>
 			<fieldset>
 				<legend>{t('fam_conds')}</legend>
