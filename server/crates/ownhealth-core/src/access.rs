@@ -594,8 +594,17 @@ pub async fn require(
     Ok(perm)
 }
 
-/// Re-read a proposing token and its OAuth consent before accepting a queued change.
+/// Re-read a live token and its OAuth consent before submitting a change.
 pub async fn live_mcp_principal(conn: &mut PgConnection, token_id: Uuid) -> Result<Option<Principal>> {
+    mcp_principal(conn, token_id, false).await
+}
+
+/// Review depends on OAuth consent, while a PAT must still be unexpired.
+pub async fn review_mcp_principal(conn: &mut PgConnection, token_id: Uuid) -> Result<Option<Principal>> {
+    mcp_principal(conn, token_id, true).await
+}
+
+async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool) -> Result<Option<Principal>> {
     #[derive(sqlx::FromRow)]
     struct LiveToken {
         user_id: Uuid,
@@ -607,15 +616,23 @@ pub async fn live_mcp_principal(conn: &mut PgConnection, token_id: Uuid) -> Resu
         lang: String,
         units: String,
     }
+    // Lock consent before the token, in the same order as OAuth refresh and revocation.
     let row = sqlx::query_as::<_, LiveToken>(
-        "select t.user_id, u.household_id, t.scopes, t.profile_ids, t.default_profile, t.identity_mode, t.lang, t.units \
+        "with live_consent as materialized ( \
+             select c.id from oauth_consent c join api_token t on t.consent_id = c.id and t.user_id = c.user_id \
+             where t.id = $1 and t.kind = 'oauth' and c.revoked_at is null and c.expires_at > now() \
+             for share of c \
+         ) \
+         select t.user_id, u.household_id, t.scopes, t.profile_ids, t.default_profile, t.identity_mode, t.lang, t.units \
          from api_token t join app_user u on u.id = t.user_id \
-         where t.id = $1 and t.revoked_at is null and t.expires_at > now() and u.disabled_at is null \
-           and (t.kind = 'pat' or exists(select 1 from oauth_consent c where c.id = t.consent_id \
-               and c.revoked_at is null and c.expires_at > now())) \
+         left join live_consent c on c.id = t.consent_id \
+         where t.id = $1 and t.revoked_at is null and u.disabled_at is null \
+           and (t.expires_at > now() or ($2 and t.kind = 'oauth')) \
+           and (t.kind = 'pat' or c.id is not null) \
          for share of t, u",
     )
     .bind(token_id)
+    .bind(for_review)
     .fetch_optional(conn)
     .await?;
     Ok(row.map(|t| Principal {
