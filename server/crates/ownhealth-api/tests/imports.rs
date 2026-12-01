@@ -2514,3 +2514,370 @@ async fn reviewed_transfer_rejects_checksum_kind_and_expiry_before_queueing() ->
     assert_eq!(a.count("select count(*) from review_item").await?, 0);
     Ok(())
 }
+
+async fn stage_document(
+    a: &App,
+    token: uuid::Uuid,
+    filename: &str,
+    bytes: &[u8],
+) -> anyhow::Result<ownhealth_core::documents::import_transfer::QueuedImport> {
+    use ownhealth_core::documents::import_transfer::{BeginImport, ImportKind, TransferAccess, append, begin, queue};
+    use sha2::{Digest, Sha256};
+
+    let sha = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut tx = a.rt.pool.begin().await?;
+    let access = TransferAccess::for_token(&mut tx, token, a.family.profile("alex")).await?;
+    let staged = begin(
+        &mut tx,
+        &a.rt.blobs,
+        &access,
+        BeginImport {
+            kind: ImportKind::Document,
+            filename,
+            bytes: bytes.len() as i64,
+            sha256: &sha,
+            timezone: None,
+        },
+    )
+    .await?;
+    append(&mut tx, &a.rt.blobs, &access, staged.upload_id, 0, bytes).await?;
+    let queued = queue(&mut tx, &a.rt.blobs, &access, staged.upload_id).await?;
+    tx.commit().await?;
+    Ok(queued)
+}
+
+#[tokio::test]
+async fn reviewed_approval_dispatches_once_and_keeps_pdf_candidates_in_review() -> R {
+    use ownhealth_core::jobs::{JobContext, run_one};
+
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let pdf = glucose_pdf("LN-APPROVED");
+    let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
+    let accept = format!("/review/{}/accept", queued.proposal_id);
+    let (first, second) = tokio::join!(
+        a.post("alex", &accept, Some(json!({}))),
+        a.post("alex", &accept, Some(json!({})))
+    );
+    let (code, response) = first?;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert_eq!(second?, (code, response.clone()));
+    assert_eq!(response["result_ids"], json!([]));
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 0);
+    assert_eq!(a.count("select count(*) from job where kind = 'import.pdf'").await?, 1);
+    let (doc_id, job_id, metadata): (uuid::Uuid, i64, Vec<u8>) =
+        sqlx::query_as("select document_id, job_id, metadata from import_transfer where id = $1")
+            .bind(queued.upload_id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert!(metadata.is_empty());
+    let ctx = JobContext::new(a.rt.pool.clone(), a.rt.settings.clone(), a.rt.blobs.clone());
+    assert_eq!(
+        run_one(&ctx, "core", Some(&["import.pdf".into()]))
+            .await?
+            .expect("approval queued the import job")
+            .id,
+        job_id
+    );
+    let (state, result): (String, serde_json::Value) = sqlx::query_as("select state, result from job where id = $1")
+        .bind(job_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done");
+    assert_eq!(result["accepted"], 0, "{result}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from review_item where document_id = $1 and status = 'open' and kind = 'candidate_row'",
+        )
+        .bind(doc_id)
+        .fetch_one(&a.rt.pool)
+        .await?,
+        1
+    );
+    assert_eq!(a.count("select count(*) from observation").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_approval_rechecks_the_proposer_before_consuming_staging() -> R {
+    let a = app().await?;
+    let token = transfer_token(&a).await?;
+    let queued = stage_document(&a, token, "synthetic.pdf", &glucose_pdf("LN-GRANTS")).await?;
+    let accept = format!("/review/{}/accept", queued.proposal_id);
+    sqlx::query("update api_token set scopes = array['write:propose'] where id = $1")
+        .bind(token)
+        .execute(&a.rt.pool)
+        .await?;
+    let (code, lost_scope) = a.post("alex", &accept, Some(json!({}))).await?;
+    assert_eq!(code, StatusCode::CONFLICT, "{lost_scope}");
+    sqlx::query("update api_token set scopes = array['write:propose', 'read:labs'], revoked_at = now() where id = $1")
+        .bind(token)
+        .execute(&a.rt.pool)
+        .await?;
+    assert_eq!(a.post("alex", &accept, Some(json!({}))).await?, (code, lost_scope));
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 1);
+    assert_eq!(a.count("select count(*) from document").await?, 0);
+    assert_eq!(a.count("select count(*) from job where kind = 'import.pdf'").await?, 0);
+    assert_eq!(
+        a.count("select count(*) from review_item where status = 'open'")
+            .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_approval_hides_the_proposal_from_reviewers_without_its_category() -> R {
+    let a = app().await?;
+    let queued = stage_document(
+        &a,
+        transfer_token(&a).await?,
+        "synthetic.pdf",
+        &glucose_pdf("LN-HIDDEN"),
+    )
+    .await?;
+    sqlx::query(
+        "update profile_grant set role = 'caregiver', categories = array['read:records']
+         where profile_id = $1 and user_id = $2",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(a.family.user("sam"))
+    .execute(&a.rt.pool)
+    .await?;
+    let missing = a
+        .post("sam", &format!("/review/{}/accept", uuid::Uuid::nil()), Some(json!({})))
+        .await?;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    let hidden = a
+        .post(
+            "sam",
+            &format!("/review/{}/accept", queued.proposal_id),
+            Some(json!({})),
+        )
+        .await?;
+    assert_eq!(hidden, missing);
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 1);
+    assert_eq!(a.count("select count(*) from job where kind = 'import.pdf'").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_approval_does_not_reactivate_a_duplicate_hidden_from_the_proposer() -> R {
+    let a = app().await?;
+    let pdf = glucose_pdf("LN-HIDDEN-DUPLICATE");
+    let (code, upload) = a
+        .upload("alex", &[("profile", "alex")], &[("synthetic.pdf", &pdf)])
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{upload}");
+    sqlx::query("update document set doc_type = 'lab_report', status = 'retracted', flags = '{\"sensitive\": 1}'")
+        .execute(&a.rt.pool)
+        .await?;
+    let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
+    let (code, result) = a
+        .post(
+            "alex",
+            &format!("/review/{}/accept", queued.proposal_id),
+            Some(json!({})),
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{result}");
+    assert_eq!(result["result_ids"], json!([]));
+    assert_eq!(
+        a.count("select count(*) from document where status = 'active'").await?,
+        0
+    );
+    assert_eq!(a.count("select count(*) from job where kind = 'import.pdf'").await?, 1);
+    assert_eq!(
+        a.count("select count(*) from import_transfer where document_id is not null")
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_periodic_staging_cleanup_keeps_open_proposals() -> R {
+    use ownhealth_core::documents::import_transfer::clear_expired;
+
+    let a = app().await?;
+    let queued = stage_document(
+        &a,
+        transfer_token(&a).await?,
+        "synthetic.pdf",
+        &glucose_pdf("LN-EXPIRY"),
+    )
+    .await?;
+    // One submitted transfer and one abandoned transfer, both past their original expiry.
+    let abandoned: uuid::Uuid = sqlx::query_scalar(
+        "insert into import_transfer (id, profile_id, household_id, token_id, kind, metadata, expected_bytes, expires_at)
+         select gen_random_uuid(), profile_id, household_id, token_id, kind, metadata, expected_bytes, '2000-01-01'
+         from import_transfer where id = $1 returning id",
+    )
+    .bind(queued.upload_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    sqlx::query(
+        "insert into import_transfer_chunk (transfer_id, byte_offset, ciphertext)
+         select $1, byte_offset, ciphertext from import_transfer_chunk where transfer_id = $2",
+    )
+    .bind(abandoned)
+    .bind(queued.upload_id)
+    .execute(&a.rt.pool)
+    .await?;
+    sqlx::query("update import_transfer set expires_at = '2000-01-01'")
+        .execute(&a.rt.pool)
+        .await?;
+    clear_expired(&mut *a.conn().await?, None).await?;
+    let remaining: Vec<uuid::Uuid> = sqlx::query_scalar("select transfer_id from import_transfer_chunk")
+        .fetch_all(&a.rt.pool)
+        .await?;
+    assert_eq!(remaining, [queued.upload_id]);
+    assert_eq!(
+        a.count("select count(*) from import_transfer where octet_length(metadata) > 0")
+            .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_approval_rolls_back_the_document_and_claim_when_enqueue_fails() -> R {
+    let a = app().await?;
+    let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &glucose_pdf("LN-RETRY")).await?;
+    sqlx::raw_sql(
+        "create function refuse_test_job() returns trigger language plpgsql as $$
+         begin raise exception 'synthetic enqueue failure'; end;
+         $$;
+         create trigger refuse_test_job before insert on job for each row execute function refuse_test_job();",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    let accept = format!("/review/{}/accept", queued.proposal_id);
+    assert_eq!(
+        a.post("alex", &accept, Some(json!({}))).await?.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(a.count("select count(*) from document").await?, 0);
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 1);
+    assert_eq!(
+        a.count("select count(*) from review_item where status = 'open'")
+            .await?,
+        1
+    );
+    sqlx::query("drop trigger refuse_test_job on job")
+        .execute(&a.rt.pool)
+        .await?;
+    assert_eq!(a.post("alex", &accept, Some(json!({}))).await?.0, StatusCode::OK);
+    assert_eq!(a.count("select count(*) from job where kind = 'import.pdf'").await?, 1);
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_pdf_candidate_does_not_disclose_a_prior_sensitive_value() -> R {
+    use ownhealth_core::jobs::{JobContext, run_one};
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let previous = lane_i::obs(
+        a.family.profile("alex"),
+        "92",
+        json!({
+            "printed_name": "Glucosa", "alias_group": "glucose", "loinc": "2345-7",
+            "sensitivity": ["mental_health"],
+        }),
+    );
+    let mut tx = a.rt.pool.begin().await?;
+    let hidden_id = commit_observation(
+        &mut tx,
+        &previous,
+        &SrcRef::New(lane_i::manual_src()),
+        CommitOptions::new("person"),
+    )
+    .await?
+    .id;
+    tx.commit().await?;
+    let ctx = JobContext::new(a.rt.pool.clone(), a.rt.settings.clone(), a.rt.blobs.clone());
+    let kinds = ["import.pdf".into()];
+    let file = glucose_pdf("LN-NEW-SYNTHETIC");
+    let queued = stage_document(&a, transfer_token(&a).await?, "later.pdf", &file).await?;
+    assert_eq!(
+        a.post(
+            "alex",
+            &format!("/review/{}/accept", queued.proposal_id),
+            Some(json!({}))
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert!(run_one(&ctx, "core", Some(&kinds)).await?.is_some());
+    let id: uuid::Uuid =
+        sqlx::query_scalar("select id from review_item where kind = 'candidate_row' and status = 'open'")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    sqlx::query(
+        "update profile_grant set role = 'caregiver', categories = array['read:labs']
+         where profile_id = $1 and user_id = $2",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(a.family.user("sam"))
+    .execute(&a.rt.pool)
+    .await?;
+    let (code, item) = a.get("sam", &format!("/review/{id}")).await?;
+    assert_eq!(code, StatusCode::OK, "{item}");
+    assert!(!item.to_string().contains(&hidden_id.to_string()), "{item}");
+    assert_eq!(
+        a.count("select count(*) from document where supersedes_document is not null or near_duplicate_of is not null")
+            .await?,
+        0
+    );
+    assert_eq!(
+        a.count("select count(*) from observation where status = 'current'")
+            .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_approval_carries_intake_policy_into_the_fhir_job() -> R {
+    use ownhealth_core::jobs::{JobContext, run_one};
+
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let token = transfer_token(&a).await?;
+    sqlx::query("update api_token set scopes = scopes || array['read:records'] where id = $1")
+        .bind(token)
+        .execute(&a.rt.pool)
+        .await?;
+    let fixture = include_bytes!("../../../../fixtures/fhir/ips-alex.json");
+    let queued = stage_document(&a, token, "synthetic-fhir.json", fixture).await?;
+    let (code, response) = a
+        .post(
+            "alex",
+            &format!("/review/{}/accept", queued.proposal_id),
+            Some(json!({})),
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    let ctx = JobContext::new(a.rt.pool.clone(), a.rt.settings.clone(), a.rt.blobs.clone());
+    let job = run_one(&ctx, "core", Some(&["import.fhir_bundle".into()]))
+        .await?
+        .expect("approval queued the import job");
+    let (state, result): (String, serde_json::Value) = sqlx::query_as("select state, result from job where id = $1")
+        .bind(job.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done");
+    assert_eq!(result["accepted"], 0, "{result}");
+    assert_eq!(result["queued"], 11, "{result}");
+    assert_eq!(a.count("select count(*) from condition").await?, 0);
+    assert_eq!(a.count("select count(*) from observation").await?, 0);
+    Ok(())
+}
