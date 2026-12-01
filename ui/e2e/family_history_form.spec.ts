@@ -222,8 +222,13 @@ test('the parent selector disables while Save is pending and retries finish an i
 	expect(deleteAttempts).toBe(1);
 
 	// Retry Save: must NOT resubmit member PUT, must retry DELETE, and close cleanly.
+	// Wait for the post-close listFamily reload so cleanup clicks the successor member ID, not the superseded one.
+	const familyRefreshed = page.waitForResponse(
+		(r) => deleteAttempts >= 2 && r.request().method() === 'GET' && /\/api\/profiles\/alex\/family$/.test(r.url()) && r.ok()
+	);
 	await form.getByRole('button', { name: c.save, exact: true }).click();
 	await expect(form).toHaveCount(0);
+	await familyRefreshed;
 	expect(putCount).toBe(1);
 	expect(deleteAttempts).toBe(2);
 
@@ -232,6 +237,7 @@ test('the parent selector disables while Save is pending and retries finish an i
 	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /^Parent/ }).first().click();
 	await form.getByRole('button', { name: c.remove }).click();
 	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
+	await expect(form).toHaveCount(0);
 });
 
 test('callers without read:sensitive do not get the parent-link control and can still save members', async ({ page }) => {
@@ -267,7 +273,9 @@ test('callers without read:sensitive do not get the parent-link control and can 
 	expect(edgeWrites).toBe(0);
 
 	await page.unrouteAll({ behavior: 'ignoreErrors' });
+	await page.getByLabel('Hide names').uncheck();
 	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /NoSensTest/ }).first().click();
 	await form.getByRole('button', { name: c.remove }).click();
 	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
+	await expect(form).toHaveCount(0);
 });
