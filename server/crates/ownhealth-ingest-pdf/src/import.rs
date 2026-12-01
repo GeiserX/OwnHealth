@@ -514,7 +514,9 @@ async fn import_inner(
         // not stored twice; a maybe-same fact goes to a person. Only a row that passes every check on a
         // document of this person is cited as one more source; any other waits with the rest. The
         // normalizer's own `duplicate` flag is this very match, so it does not count against it.
-        let clean = identity == "matched" && cand.checks.iter().filter(|c| c.name != "duplicate").all(|c| c.ok);
+        let clean = identity == "matched"
+            && cand.row_conf >= threshold
+            && cand.checks.iter().filter(|c| c.name != "duplicate").all(|c| c.ok);
         match match_observation(&mut *conn, &cand.observation, provider.as_deref(), time_known).await? {
             ObservationMatch::Same { .. } if !clean => cand.checks.push(Check {
                 name: "duplicate".into(),

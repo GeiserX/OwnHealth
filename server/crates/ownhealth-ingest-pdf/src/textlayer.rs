@@ -108,6 +108,10 @@ impl PWord {
         }
     }
 
+    pub(crate) fn has_unmapped(&self) -> bool {
+        self.text.contains("(cid:") || self.text.chars().any(in_private_use_area)
+    }
+
     pub fn bbox(&self) -> [f64; 4] {
         [self.x0, self.top, self.x1, self.bottom]
     }
@@ -186,6 +190,7 @@ struct FilledRect {
     x1: f64,
     bottom: f64,
     luma: f64,
+    alpha: f64,
 }
 
 /// Luminance behind a point: the last filled rectangle drawn there, else white paper.
@@ -193,7 +198,7 @@ fn background(rects: &[FilledRect], x: f64, y: f64) -> f64 {
     let mut bg = 1.0;
     for r in rects {
         if r.x0 <= x && x <= r.x1 && r.top <= y && y <= r.bottom {
-            bg = r.luma;
+            bg = r.luma * r.alpha + bg * (1.0 - r.alpha);
         }
     }
     bg
@@ -232,22 +237,28 @@ pub fn wordlike_share(words: &[&str]) -> f64 {
     hits as f64 / tokens.len() as f64
 }
 
-/// ingestion.md 6: >= 150 chars, >= 50% word-like tokens, no (cid:NN) runs, < 5% Private Use Area.
+fn in_private_use_area(c: char) -> bool {
+    ('\u{E000}'..='\u{F8FF}').contains(&c)
+}
+
+/// A few unmapped glyphs (such as symbols in a table) can be reviewed row by row.
+/// An unreadable run or an unusable page still goes to the scan path.
 pub fn usable(words: &[PWord]) -> (bool, Value) {
     let joined: String = words.iter().map(|w| w.text.as_str()).collect();
     let n = joined.chars().count();
     let pua = if n > 0 {
-        joined.chars().filter(|c| ('\u{E000}'..='\u{F8FF}').contains(c)).count() as f64 / n as f64
+        joined.chars().filter(|&c| in_private_use_area(c)).count() as f64 / n as f64
     } else {
         0.0
     };
-    let cid = joined.contains("(cid:");
+    let cid_count = joined.matches("(cid:").count();
+    let unreadable = cid_count * 100 > n || words.iter().any(|w| w.text.matches("(cid:").count() > 1);
     let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
     let share = wordlike_share(&texts);
-    let ok = n >= MIN_CHARS && share >= MIN_WORDLIKE && !cid && pua < MAX_PUA;
+    let ok = n >= MIN_CHARS && share >= MIN_WORDLIKE && !unreadable && pua < MAX_PUA;
     (
         ok,
-        json!({"chars": n, "wordlike": py_round3(share), "cid": cid, "pua": py_round3(pua)}),
+        json!({"chars": n, "wordlike": py_round3(share), "cid": cid_count > 0, "pua": py_round3(pua)}),
     )
 }
 
@@ -478,13 +489,25 @@ fn filled_rects(page: &PdfPage<'_>, height: f64) -> Vec<FilledRect> {
             b.top().value as f64,
         );
         // pdfplumber's rects are the rectangle paths ("re", or four axis-aligned corners)
+        // PDFium gives the path vertices in object coordinates and bounds in page coordinates.
+        let (Ok(matrix), Ok(color)) = (path.matrix(), path.fill_color()) else {
+            continue;
+        };
+        let mut corners = [false; 4];
         let segs = path.segments();
         let corners_only = segs.len() <= 6
             && segs.iter().all(|s| {
-                let (x, y) = (s.x().value as f64, s.y().value as f64);
-                ((x - l).abs() < 0.01 || (x - r).abs() < 0.01) && ((y - bt).abs() < 0.01 || (y - t).abs() < 0.01)
+                let (x, y) = matrix.apply_to_points(s.x(), s.y());
+                let near = |p: PdfPoints, q: f64| (f64::from(p.value) - q).abs() < 0.01;
+                for (i, (cx, cy)) in [(l, bt), (l, t), (r, bt), (r, t)].into_iter().enumerate() {
+                    if near(x, cx) && near(y, cy) {
+                        corners[i] = true;
+                        return true;
+                    }
+                }
+                false
             });
-        if !corners_only {
+        if !corners_only || !corners.into_iter().all(|corner| corner) {
             continue;
         }
         out.push(FilledRect {
@@ -492,8 +515,24 @@ fn filled_rects(page: &PdfPage<'_>, height: f64) -> Vec<FilledRect> {
             top: height - t,
             x1: r,
             bottom: height - bt,
-            luma: path.fill_color().map(|c| luma(rgb(c))).unwrap_or(0.0),
+            luma: luma(rgb(color)),
+            alpha: f64::from(color.alpha()) / 255.0,
         });
+    }
+    // PDFium can return a nominal black fill for a page-sized pattern. Check the
+    // render before treating such a fill as the background of ordinary dark text.
+    let page_area = f64::from(page.width().value) * height;
+    let dark_page_fill = |r: &FilledRect| r.luma < 0.2 && (r.x1 - r.x0) * (r.bottom - r.top) > 0.75 * page_area;
+    if out.iter().any(dark_page_fill) {
+        let config = PdfRenderConfig::new().set_target_width(128).set_target_height(128);
+        if let Ok(bitmap) = page.render_with_config(&config) {
+            let rgba = bitmap.as_rgba_bytes();
+            let pixels = rgba.as_chunks::<4>().0;
+            let light = pixels.iter().filter(|p| luma([p[0], p[1], p[2]]) > 0.85).count();
+            if light * 4 > pixels.len() * 3 {
+                out.retain(|r| !dark_page_fill(r));
+            }
+        }
     }
     out
 }

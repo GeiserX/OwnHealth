@@ -30,6 +30,18 @@ re!(
 );
 re!(ENTRY_SPLIT, r"[;\n|]");
 
+// A titre is a literal result, including any printed comparator. Treat an optional
+// qualitative label plus titre as one result so different titres don't share a value code.
+re!(TITRE, r"^(?:[<>≤≥=]{1,2}\s*)?\d+\s*[/:]\s*\d+$");
+re!(
+    LABELLED_TITRE,
+    r"^(?:negativ[oa]|positiv[oa]|negative|positive|negatif|positif|negativ|positiv)\s*[: ]?\s*\(?\s*(?:[<>≤≥=]{1,2}\s*)?\d+\s*[/:]\s*\d+\s*\)?$"
+);
+
+fn is_titre(text: &str) -> bool {
+    TITRE.is_match(text) || LABELLED_TITRE.is_match(text)
+}
+
 /// folded prefix -> comparator, longest first where they overlap
 const COMPARATORS: [(&str, &str); 20] = [
     ("<=", "<="),
