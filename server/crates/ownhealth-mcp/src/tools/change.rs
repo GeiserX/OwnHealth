@@ -50,14 +50,14 @@ pub struct ChangeDomain {
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, RwLock};
 
-use serde_json::{Map, json};
+use serde_json::json;
 
 static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> = LazyLock::new(|| {
-    RwLock::new(BTreeMap::from([
-        ("family_edge", &super::family_records::EDGE_DOMAIN),
-        ("family_member", &super::family_records::MEMBER_DOMAIN),
-        ("procedure", &PROCEDURE),
-    ]))
+    let mut domains: BTreeMap<&'static str, &'static ChangeDomain> =
+        super::records::DOMAINS.iter().map(|domain| (domain.kind, *domain)).collect();
+    domains.insert("family_edge", &super::family_records::EDGE_DOMAIN);
+    domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
+    RwLock::new(domains)
 });
 
 pub fn register_domain(domain: &'static ChangeDomain) {
@@ -340,7 +340,7 @@ pub async fn review_sources_visible(
     }
     let majority = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
     let gate = crate::gate::genome_gate(perm, ownhealth_core::access::today(), majority);
-    if !crate::gate::hidden_reasons(&mut *conn, perm, gate, ids)
+    if !crate::gate::hidden_reasons_for(&mut *conn, perm, gate, ids, true)
         .await?
         .is_empty()
     {
@@ -359,227 +359,8 @@ pub async fn review_sources_visible(
         if source.profile_id != Some(perm.profile.id) {
             return Ok(false);
         }
-        let doc = source
-            .document
-            .as_ref()
-            .and_then(|doc| doc.get("id"))
-            .and_then(Value::as_str);
-        if let Some(doc_id) = doc.and_then(|id| Uuid::parse_str(id).ok())
-            && !ownhealth_core::documents::file_opens(&mut *conn, perm, doc_id).await?
-        {
-            return Ok(false);
-        }
     }
-    Ok(true)
-}
-
-static PROCEDURE: ChangeDomain = ChangeDomain {
-    kind: "procedure",
-    available: |perm| perm.has("read:records") && perm.can("write"),
-    action: |_| "write",
-    fields_schema: procedure_schema,
-    authorize: |conn, ctx, draft| Box::pin(async move { procedure_permission(conn, ctx, draft).await }),
-    prepare: |conn, ctx, draft| {
-        Box::pin(async move {
-            let candidate = prepare_procedure(conn, ctx, &draft).await?;
-            Ok(McpChange {
-                draft,
-                category: "read:records".into(),
-                sensitive: candidate.sensitive,
-                manage: false,
-                checks: Vec::new(),
-                previous_fields: candidate.before,
-            })
-        })
-    },
-    apply: |conn, ctx, change| Box::pin(async move { apply_procedure(conn, ctx, change).await }),
-};
-
-const PROCEDURE_FIELDS: &[&str] = &[
-    "text",
-    "code_system",
-    "code",
-    "performed",
-    "effective_at",
-    "sensitivity",
-];
-
-fn procedure_schema() -> Value {
-    let optional_text = json!({"type": ["string", "null"], "minLength": 1, "maxLength": 500});
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-            "text": {"type": "string", "minLength": 1, "maxLength": 500},
-            "code_system": optional_text,
-            "code": optional_text,
-            "performed": {"type": ["string", "null"], "format": "date"},
-            "effective_at": {"type": ["string", "null"], "format": "date-time"},
-            "sensitivity": {
-                "type": "array",
-                "uniqueItems": true,
-                "items": {"enum": ["mental_health", "reproductive", "sexual_health"]},
-            },
-        }
-    })
-}
-
-async fn procedure_target(
-    conn: &mut PgConnection,
-    ctx: &ChangeContext<'_>,
-    draft: &ChangeDraft,
-) -> ToolResult<Option<(Uuid, Map<String, Value>)>> {
-    let Some(target) = &draft.target else { return Ok(None) };
-    let profile_id = ctx.permission.profile.id;
-    let id = if ctx.principal.identity_mode == "full" {
-        Uuid::parse_str(&target.id).ok()
-    } else {
-        let ids: Vec<Uuid> = sqlx::query_scalar("select id from procedure where profile_id = $1")
-            .bind(profile_id)
-            .fetch_all(&mut *conn)
-            .await?;
-        ids.into_iter().find(|id| {
-            crate::v2_contract::record_handle(&ctx.runtime.settings.secret_key, ctx.principal, "procedure", *id)
-                == target.id
-        })
-    }
-    .ok_or_else(unknown)?;
-    let row = ownhealth_core::records::get_record(conn, "procedure", id)
-        .await?
-        .filter(|r| r["profile_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(profile_id))
-        .filter(|r| !sensitive(r.get("sensitivity")) || ctx.permission.may_read_sensitive("read:records"))
-        .ok_or_else(unknown)?;
-    Ok(Some((id, row)))
-}
-
-fn sensitive(value: Option<&Value>) -> bool {
-    value.and_then(Value::as_array).is_some_and(|labels| !labels.is_empty())
-}
-
-async fn procedure_permission(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<()> {
-    if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
-        return Err(crate::v2_contract::scope_missing().into());
-    }
-    let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
-    if sensitive(new_labels) && !ctx.permission.may_read_sensitive("read:records") {
-        return Err(crate::v2_contract::scope_missing().into());
-    }
-    procedure_target(conn, ctx, draft).await?;
-    Ok(())
-}
-
-struct ProcedureChange {
-    target: Option<Uuid>,
-    record: Option<ownhealth_core::records::RecordIn>,
-    before: Map<String, Value>,
-    sensitive: bool,
-}
-
-async fn prepare_procedure(
-    conn: &mut PgConnection,
-    ctx: &ChangeContext<'_>,
-    draft: &ChangeDraft,
-) -> ToolResult<ProcedureChange> {
-    use crate::v2_contract as v2;
-    use ownhealth_core::records::RecordIn;
-    let old = procedure_target(&mut *conn, ctx, draft).await?;
-    let mut before = Map::new();
-    if let Some((id, row)) = &old
-        && let Some(target) = &draft.target
-    {
-        if row["status"] != "current"
-            || target.version != v2::record_version(&ctx.runtime.settings.secret_key, ctx.principal, "procedure", *id)
-        {
-            return Err(v2::stale_version().into());
-        }
-        for name in PROCEDURE_FIELDS {
-            if let Some(value) = row.get(*name) {
-                before.insert((*name).into(), value.clone());
-            }
-        }
-    }
-    let was_sensitive = sensitive(before.get("sensitivity"));
-    let mut model = before.clone();
-    if let Some(patch) = &draft.fields {
-        for (key, value) in patch {
-            if !PROCEDURE_FIELDS.contains(&key.as_str()) {
-                return Err(v2::bad_input().into());
-            }
-            if let Some(text) = value.as_str() {
-                let valid = match key.as_str() {
-                    "performed" => v2::date(text).is_some(),
-                    "effective_at" => v2::instant(text).is_some(),
-                    _ => !text.trim().is_empty() && text.chars().count() <= 500,
-                };
-                if !valid {
-                    return Err(v2::bad_input().into());
-                }
-            }
-            model.insert(key.clone(), value.clone());
-        }
-        before.retain(|key, _| patch.contains_key(key) || matches!(key.as_str(), "text" | "performed"));
-    }
-    let is_sensitive = was_sensitive || sensitive(model.get("sensitivity"));
-    let record = if draft.op == ownhealth_core::review::ChangeOp::Retract {
-        None
-    } else {
-        model.insert("profile_id".into(), json!(ctx.permission.profile.id));
-        Some(RecordIn::from_json("procedure", Value::Object(model)).map_err(|_| v2::bad_input())?)
-    };
-    Ok(ProcedureChange {
-        target: old.map(|(id, _)| id),
-        record,
-        before,
-        sensitive: is_sensitive,
-    })
-}
-
-async fn apply_procedure(
-    conn: &mut PgConnection,
-    ctx: &ReviewContext<'_>,
-    change: &McpChange,
-) -> ToolResult<AppliedChange> {
-    use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
-    use ownhealth_core::records::{RecordOptions, add_record, retract_record, supersede_record};
-
-    if let Some((id, _)) = procedure_target(&mut *conn, &ctx.proposer, &change.draft).await? {
-        // Recheck after taking the same row lock as the UI correction writer.
-        sqlx::query("select id from procedure where id = $1 for update")
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
-    }
-    let candidate = prepare_procedure(&mut *conn, &ctx.proposer, &change.draft).await?;
-    if candidate.sensitive && !ctx.reviewer_permission.may_read_sensitive("read:records") {
-        return Err(crate::v2_contract::scope_missing().into());
-    }
-    let reason = change.draft.reason.as_deref().unwrap_or_default();
-    let source = SrcIn {
-        actor_kind: "token".into(),
-        actor_id: ctx.proposer.principal.user_id,
-        profile_id: Some(ctx.proposer.permission.profile.id),
-        import_ref: Some(format!("proposal#{}", ctx.proposal_id)),
-        ..SrcIn::new("agent_proposal")
-    };
-    let (id, src) = match (candidate.target, candidate.record) {
-        (None, Some(record)) => {
-            let result = add_record(conn, &record, &SrcRef::New(source), RecordOptions::new("person")).await?;
-            (result.id, result.src_id)
-        }
-        (Some(id), Some(record)) => {
-            let result = supersede_record(conn, id, &record, &SrcRef::New(source), "person", reason).await?;
-            (result.id, result.src_id)
-        }
-        (Some(id), None) => {
-            retract_record(&mut *conn, "procedure", id, reason).await?;
-            (id, create_src(conn, &source).await?)
-        }
-        (None, None) => return Err(crate::v2_contract::bad_input().into()),
-    };
-    Ok(AppliedChange {
-        ids: vec![id],
-        src_ids: vec![src],
-    })
+    super::records::providers_allow_sources(conn, perm, ids).await
 }
 
 pub async fn accept_queued(

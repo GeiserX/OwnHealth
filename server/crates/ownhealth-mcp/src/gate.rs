@@ -155,6 +155,16 @@ pub async fn hidden_reasons(
     gate: GenomeGate,
     src_ids: &[String],
 ) -> Result<HashMap<String, Why>> {
+    hidden_reasons_for(conn, perm, gate, src_ids, false).await
+}
+
+pub(crate) async fn hidden_reasons_for(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: GenomeGate,
+    src_ids: &[String],
+    v2: bool,
+) -> Result<HashMap<String, Why>> {
     let mut out: HashMap<String, Why> = HashMap::new();
     if src_ids.is_empty() {
         return Ok(out);
@@ -231,11 +241,17 @@ pub async fn hidden_reasons(
         }
     }
 
-    let rows: Vec<(String, Uuid, Vec<String>)> =
-        sqlx::query_as("select src_id, profile_id, sensitivity from note where src_id = any($1)")
-            .bind(&ids)
-            .fetch_all(&mut *conn)
-            .await?;
+    // A manual observation and its optional journal note can share the observation's source.
+    // get_source resolves that ID to the observation, so the attachment's scope is separate.
+    let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
+        "select n.src_id, n.profile_id, n.sensitivity from note n where n.src_id = any($1) \
+         and (not $2 or n.attach_to is distinct from n.src_id or not exists \
+              (select 1 from observation o where o.src_id = n.src_id and o.profile_id = n.profile_id))",
+    )
+    .bind(&ids)
+    .bind(v2)
+    .fetch_all(&mut *conn)
+    .await?;
     for (sid, profile_id, sensitivity) in rows {
         if profile_id != pid {
             hide(&mut out, &sid, Why::Foreign);
@@ -317,7 +333,7 @@ pub(crate) async fn hidden_v2_reasons(
     src_ids: &[String],
     profile_source: Option<&str>,
 ) -> Result<HashMap<String, Why>> {
-    let mut hidden = hidden_reasons(&mut *conn, perm, policy, src_ids).await?;
+    let mut hidden = hidden_reasons_for(&mut *conn, perm, policy, src_ids, true).await?;
     if !src_ids.is_empty() {
         let found: std::collections::HashSet<String> = sqlx::query_scalar("select id from src where id = any($1)")
             .bind(src_ids)
