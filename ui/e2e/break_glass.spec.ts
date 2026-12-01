@@ -430,13 +430,13 @@ test('a first notices load that fails opens them at the next refresh, with the r
 	});
 	const readAll = panel.getByRole('button', { name: 'Mark all as read' });
 	await readAll.click();
-	const es = page.locator('button[lang="es"]').first();
-	await es.focus();
+	const elsewhere = page.locator('button.lbtn').first();
+	await elsewhere.focus();
 	release();
 	await expect.poll(() => reads).toBe(3);
 	await expect(readAll).toBeEnabled();
 	await page.waitForTimeout(300);
-	await expect(es).toBeFocused();
+	await expect(elsewhere).toBeFocused();
 	await expect(panel).toBeVisible();
 	expect(errors).toEqual([]);
 	await ctx.close();
