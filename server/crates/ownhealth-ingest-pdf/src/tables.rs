@@ -11,10 +11,11 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+use ownhealth_core::acceptance::MIN_THRESHOLD;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::classify::fold;
+use crate::classify::{fold, label_values, parse_date};
 use crate::py::{az, has_bounded, py_isupper, py_round, py_round3, strip, strip_chars};
 use crate::textlayer::{PWord, PageModel, group_lines, union};
 
@@ -127,7 +128,7 @@ pub const GENERIC_HEADERS: [(&str, &[&str]); 6] = [
         "flag",
         &[
             "indicador",
-            "a",
+            "A",
             "marca",
             "flag",
             "flags",
@@ -266,6 +267,8 @@ const STRADDLE_PT: f64 = 2.0;
 const FLAG_GAP: f64 = 12.0;
 /// A gap under this share of the line height joins a line to its neighbour.
 const TIGHT: f64 = 0.45;
+/// Confidence is rounded to three places before routing.
+const INFERRED_MAX_CONF: f64 = MIN_THRESHOLD - 0.001;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableSpec {
@@ -438,9 +441,12 @@ fn phrase_hits(words: &[PWord], phrases: &[String]) -> Vec<(usize, usize)> {
             continue;
         }
         for i in 0..=(folded.len() - n) {
-            if folded[i..i + n].iter().map(String::as_str).eq(toks.iter().copied())
-                && !spans.iter().any(|(a, b)| i < *b && *a < i + n)
-            {
+            let matches = if phrase == "A" {
+                words[i].text == "A"
+            } else {
+                folded[i..i + n].iter().map(String::as_str).eq(toks.iter().copied())
+            };
+            if matches && !spans.iter().any(|(a, b)| i < *b && *a < i + n) {
                 spans.push((i, i + n));
             }
         }
@@ -817,6 +823,19 @@ impl RowAlignment {
 static NUMERIC_CELL: LazyLock<Regex> = LazyLock::new(|| rx(r"^[<>≤≥=]{0,2}\s*[-+]?\d+(?:[.,']\d+)*\*{0,2}$"));
 static RANGE_START: LazyLock<Regex> =
     LazyLock::new(|| rx(r"^\(?\s*(?:[<>≤≥=]{1,2}\s*[-+]?\d|[-+]?\d[\d.,]*\s*(?:[-–—]|\ba\b)\s*[-+]?\d)"));
+static REPORT_FOOTER: LazyLock<Regex> = LazyLock::new(|| {
+    rx(
+        r"(?:^|[\s(])www\.|\b(?:certificado|firma digital|laboratory director|director del laboratorio|direccion tecnica|accredited clinical laboratory|laboratorio acreditado)\b|\bcontacto?\b.*https?://",
+    )
+});
+
+fn is_metadata(text: &str) -> bool {
+    // A protocol URL alone can be an in-table row flagged for injection review.
+    REPORT_FOOTER.is_match(&fold(text))
+        || parse_date(text).is_some()
+        || (text.contains('/') && parse_date(&text.replace(" /", "/").replace("/ ", "/")).is_some())
+        || label_values(text).iter().any(|(kind, _)| *kind != "other")
+}
 
 fn row_alignment(i: usize, line: &[PWord]) -> Option<RowAlignment> {
     for start in 1..line.len() {
@@ -845,12 +864,28 @@ fn row_alignment(i: usize, line: &[PWord]) -> Option<RowAlignment> {
                 name_x: line[0].x0,
                 value_x: value[0].x0,
                 value_right: head[count - 1].x1,
-                unit_x: unit.map(|ws| ws[0].x0),
+                unit_x: unit
+                    .filter(|ws| ws[0].x0 - head[count - 1].x1 >= COL_MARGIN)
+                    .map(|ws| ws[0].x0),
                 range_x: range.map(|j| value[j].x0),
             });
         }
     }
     None
+}
+
+fn numeric_result_unit(words: &[PWord], cols: &Region, spec: &TableSpec) -> Option<String> {
+    let parts = assign(words, cols);
+    let (value, inline_unit, _, _) = split_value(part(&parts, "value"), spec);
+    if !NUMERIC_CELL.is_match(&text_of(&value)) {
+        return None;
+    }
+    let unit = text_of(if has_part(&parts, "unit") {
+        part(&parts, "unit")
+    } else {
+        &inline_unit
+    });
+    ownhealth_normalize::to_ucum(&unit).map(|_| unit)
 }
 
 pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64>) -> Option<Vec<Row>> {
@@ -867,7 +902,7 @@ pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64
     let seeds: Vec<RowAlignment> = lines
         .iter()
         .enumerate()
-        .filter_map(|(i, line)| row_alignment(i, line))
+        .filter_map(|(i, line)| row_alignment(i, line).filter(|_| !is_metadata(&text_of(line))))
         .collect();
     let anchor = seeds
         .iter()
@@ -884,37 +919,80 @@ pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64
     if range_x.is_finite() {
         cols.push(("ref_range".into(), range_x));
     }
-    if let Some(unit_x) = aligned.iter().filter_map(|a| a.unit_x).min_by(f64::total_cmp) {
+    let value_right = aligned.iter().map(|a| a.value_right).fold(f64::NEG_INFINITY, f64::max);
+    if let Some(unit_x) = aligned
+        .iter()
+        .filter_map(|a| a.unit_x)
+        .filter(|x| x - COL_MARGIN >= value_right)
+        .min_by(f64::total_cmp)
+    {
         cols.push(("unit".into(), unit_x));
     }
 
     // Read rows with the same name alignment, including ambiguous results bracketed by
     // recognised rows. End matter and prose in the right-hand columns are not test rows.
-    let mut body = Vec::new();
+    let mut body: Vec<Vec<PWord>> = Vec::new();
     for (i, line) in lines.iter().enumerate().skip(first.line.saturating_sub(4)) {
         let left = line.first()?;
         if left.top > page.height - 36.0 {
             break;
         }
+        if is_metadata(&text_of(line)) {
+            continue;
+        }
         let value_start = line.iter().position(|w| w.x0 >= value_x - COL_MARGIN);
         match value_start {
             None if section_like(line) && left.x0 <= anchor.name_x + 40.0 => body.push(line.clone()),
-            Some(0) if left.x0 >= range_x - COL_MARGIN && i <= last.line + 2 => body.push(line.clone()),
+            Some(0)
+                if i > first.line
+                    && i <= last.line + 2
+                    && left.x0 >= range_x - COL_MARGIN
+                    && body.last().is_some_and(|prev| {
+                        let top = min_top(line);
+                        top - max_bottom(prev) < TIGHT * (max_bottom(line) - top).max(1.0)
+                    }) =>
+            {
+                body.push(line.clone());
+            }
             Some(start) if start > 0 && (left.x0 - anchor.name_x).abs() <= 36.0 => {
                 let value = &line[start..];
                 let detached_flag = start > 1 && spec.is_flag(&line[start - 1].text);
                 let clear_gap = value[0].x0 - line[start - 1].x1 >= COL_MARGIN || detached_flag;
-                let nearby = min_top(line) - max_bottom(&lines[last.line]) <= 48.0;
-                let has_range = value
-                    .iter()
-                    .position(|w| w.x0 >= range_x - COL_MARGIN)
-                    .is_some_and(|j| RANGE_START.is_match(&fold(&text_of(&value[j..]))));
-                if clear_gap
-                    && (i <= last.line
-                        || (nearby && has_range)
-                        || is_value(&text_of(value))
-                        || is_pending(&text_of(value)))
-                {
+                if !clear_gap {
+                    continue;
+                }
+                let known_name = || {
+                    let name = text_of(&line[..start - usize::from(detached_flag)]);
+                    ownhealth_normalize::tables::aliases().contains_key(&ownhealth_normalize::tables::fold(&name))
+                };
+                let supported = if i < first.line {
+                    // A known test with a numeric result and unit can sit just above the first seed.
+                    let nearby = min_top(&lines[first.line]) - max_bottom(line) <= 48.0;
+                    nearby && known_name() && numeric_result_unit(value, &cols, spec).is_some()
+                } else if i <= last.line {
+                    true
+                } else {
+                    let nearby = min_top(line) - max_bottom(&lines[last.line]) <= 48.0;
+                    let range = value
+                        .iter()
+                        .position(|w| w.x0 >= range_x - COL_MARGIN)
+                        .map(|j| text_of(&value[j..]));
+                    let has_range = range.as_deref().is_some_and(|r| RANGE_START.is_match(&fold(r)));
+                    let value_text = text_of(value);
+                    (nearby && (has_range || is_value(&value_text) || is_pending(&value_text)))
+                        || (known_name()
+                            && range.as_deref().is_some_and(|r| {
+                                numeric_result_unit(value, &cols, spec).is_some_and(|unit| {
+                                    ownhealth_normalize::parse_range(
+                                        r,
+                                        spec.locale.as_deref().unwrap_or("es"),
+                                        Some(&unit),
+                                    )
+                                    .is_ok_and(|ranges| ranges.iter().any(|r| r.low.is_some() || r.high.is_some()))
+                                })
+                            }))
+                };
+                if supported {
                     body.push(line.clone());
                 }
             }
@@ -937,7 +1015,8 @@ fn rows_in_region(
     let mut pitch: Option<f64> = None;
     let mut after_gap = false;
     for seg in segs {
-        let folded = fold(&text_of(seg));
+        let line_text = text_of(seg);
+        let folded = fold(&line_text);
         let txt = strip(&folded);
         if spec.stop.iter().any(|s| txt.starts_with(s.as_str())) {
             break;
@@ -954,6 +1033,9 @@ fn rows_in_region(
         if spec.skip.iter().any(|s| txt.starts_with(s.as_str())) {
             items.push(("note", seg.clone(), Vec::new()));
             last_bottom = Some(max_bottom(seg));
+            continue;
+        }
+        if is_metadata(&line_text) {
             continue;
         }
         let parts = assign(seg, cols);
@@ -993,7 +1075,8 @@ fn rows_in_region(
         let has_range_or_unit = has_part(&parts, "unit") || has_part(&parts, "ref_range");
         let clean = kind == "pending"
             || (kind == "result"
-                && (has_range_or_unit || (is_value(&value_text) && region_get(cols, "unit").is_none())));
+                && is_value(&value_text)
+                && (has_range_or_unit || (implicit_columns && region_get(cols, "unit").is_none())));
         if after_gap && !clean {
             continue;
         }
@@ -1093,7 +1176,7 @@ fn rows_in_region(
         let max_conf = if row.words.iter().any(PWord::has_unmapped) {
             0.5
         } else if implicit_columns {
-            0.9
+            INFERRED_MAX_CONF
         } else {
             1.0
         };
