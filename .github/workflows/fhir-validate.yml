@@ -85,7 +85,7 @@ jobs:
       - name: HL7 validator ${{ env.VALIDATOR_VERSION }} (pinned, sha256-checked)
         working-directory: .
         run: |
-          curl -fsSL -o /tmp/validator_cli.jar "https://github.com/hapifhir/org.hl7.fhir.core/releases/download/${VALIDATOR_VERSION}/validator_cli.jar"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/validator_cli.jar "https://github.com/hapifhir/org.hl7.fhir.core/releases/download/${VALIDATOR_VERSION}/validator_cli.jar"
           echo "${VALIDATOR_SHA256}  /tmp/validator_cli.jar" | sha256sum -c -
       - name: Validate against FHIR R4
         working-directory: .

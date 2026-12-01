@@ -44,7 +44,7 @@ fetch() {
   mkdir -p "$(dirname "$path")"
   local tmp
   tmp="$(dirname "$path")/.$(basename "$path").part"
-  curl -fsSL --retry 3 -o "$tmp" "$url"
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$tmp" "$url"
   local got
   got=$(sum "$tmp")
   if [[ "$got" != "$want" ]]; then
