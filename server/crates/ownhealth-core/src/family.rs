@@ -924,6 +924,10 @@ pub async fn supersede_edge(
     reason: &str,
 ) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(new.profile_id)
+        .execute(&mut *tx)
+        .await?;
     let row: Option<(Uuid, String)> =
         sqlx::query_as("select profile_id, status from family_edge where id = $1 for update")
             .bind(old_id)
@@ -961,6 +965,16 @@ pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) 
         return Err(Error::Invalid("reason: required to retract a parent link".into()));
     }
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    if let Some(pid) = sqlx::query_scalar::<_, Uuid>("select profile_id from family_edge where id = $1")
+        .bind(edge_id)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        sqlx::query("select 1 from profile where id = $1 for update")
+            .bind(pid)
+            .execute(&mut *tx)
+            .await?;
+    }
     let status: Option<String> = sqlx::query_scalar("select status from family_edge where id = $1 for update")
         .bind(edge_id)
         .fetch_optional(&mut *tx)
