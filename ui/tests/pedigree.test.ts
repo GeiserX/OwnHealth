@@ -2,7 +2,7 @@
 // joined, and the name toggle that leaves no name anywhere in the drawing's text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, saveMemberAndParentLink, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
+import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, saveMemberAndParentLink, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
 
 const words: Words = {
@@ -434,4 +434,12 @@ test('saveMemberAndParentLink reports a conflict instead of editing another chil
 	);
 	assert.equal(conflicted, 1);
 	assert.deepEqual(deleted, []);
+});
+
+test('canEditParentLinks requires write role, read:records, read:sensitive, and no break-glass', () => {
+	assert.equal(canEditParentLinks({ role: 'owner', scopes: ['read:records', 'read:sensitive'], break_glass: false }), true);
+	assert.equal(canEditParentLinks({ role: 'caregiver', scopes: ['read:records', 'read:sensitive'], break_glass: false }), true);
+	assert.equal(canEditParentLinks({ role: 'caregiver', scopes: ['read:records'], break_glass: false }), false);
+	assert.equal(canEditParentLinks({ role: 'caregiver', scopes: ['read:records', 'read:sensitive'], break_glass: true }), false);
+	assert.equal(canEditParentLinks({ role: 'viewer', scopes: ['read:records', 'read:sensitive'], break_glass: false }), false);
 });

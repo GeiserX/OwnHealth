@@ -23,7 +23,7 @@
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { del, p as profilePath, post, put } from '#lib/api/core';
-	import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, patternWho, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
+	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, patternWho, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -57,6 +57,7 @@
 	});
 	const drawing = $derived(ped.data && ped.data.profile.slug === profile.slug ? layout(ped.data, lang, hideNames, words) : null);
 	const canWrite = $derived(['owner', 'guardian', 'caregiver'].includes(profile.role));
+	const canEditEdges = $derived(canEditParentLinks(profile));
 	// The server links only a profile the caller can read (read:records there).
 	const readable = $derived(profiles.filter((p) => p.scopes.includes('read:records')));
 	const linkable = $derived(readable.filter((p) => p.slug !== profile.slug));
@@ -199,7 +200,7 @@
 		};
 		const slug = profile.slug;
 		const m = editing;
-		const wantParentOf = d.parent_of;
+		const wantParentOf = canEditEdges ? d.parent_of : d.linkSession.confirmedParentOf;
 		const memberKey = JSON.stringify(body);
 		act(
 			() =>
@@ -393,13 +394,15 @@
 						{#each linkable as p (p.slug)}<option value={p.slug}>{p.display_name}</option>{/each}
 					</select>
 				</label>
-				<label>→ {t('fam_proband')}
-					<select class="p2in" bind:value={draft.parent_of} disabled={busy}>
-						<option value="">—</option>
-						<option value="__self__">{hideNames ? t('fam_proband') : profile.display_name}</option>
-						{#each items.filter((x) => x.id !== editing?.id) as other (other.id)}<option value={other.id}>{cap(relLabel(other.relationship))}{!hideNames && other.name ? ` · ${other.name}` : ''}</option>{/each}
-					</select>
-				</label>
+				{#if canEditEdges}
+					<label>→ {t('fam_proband')}
+						<select class="p2in" bind:value={draft.parent_of} disabled={busy}>
+							<option value="">—</option>
+							<option value="__self__">{hideNames ? t('fam_proband') : profile.display_name}</option>
+							{#each items.filter((x) => x.id !== editing?.id) as other (other.id)}<option value={other.id}>{cap(relLabel(other.relationship))}{!hideNames && other.name ? ` · ${other.name}` : ''}</option>{/each}
+						</select>
+					</label>
+				{/if}
 			</div>
 			<fieldset>
 				<legend>{t('fam_conds')}</legend>

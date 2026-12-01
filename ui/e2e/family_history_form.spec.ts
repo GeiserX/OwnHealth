@@ -233,3 +233,41 @@ test('the parent selector disables while Save is pending and retries finish an i
 	await form.getByRole('button', { name: c.remove }).click();
 	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
 });
+
+test('callers without read:sensitive do not get the parent-link control and can still save members', async ({ page }) => {
+	const c = CASES[0];
+	let edgeWrites = 0;
+	await page.route('**/api/me', async (route) => {
+		const res = await route.fetch();
+		const data = await res.json();
+		for (const p of data.profiles ?? []) {
+			if (p.slug === 'alex') {
+				p.role = 'caregiver';
+				p.scopes = (p.scopes ?? []).filter((s: string) => s !== 'read:sensitive');
+			}
+		}
+		await route.fulfill({ response: res, json: data });
+	});
+	await page.route('**/api/profiles/alex/family/edges*', async (route) => {
+		if (route.request().method() !== 'GET') edgeWrites++;
+		await route.continue();
+	});
+
+	await page.goto('/family?lang=en');
+	await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+	await page.getByRole('button', { name: c.add, exact: true }).click();
+	const form = page.locator('form.drawer');
+	await expect(form.getByLabel('→ this profile')).toHaveCount(0);
+
+	await form.getByLabel(c.rel).selectOption('PRN');
+	await form.getByLabel(c.sex).selectOption('female');
+	await form.getByLabel('Name (optional)').fill('NoSensTest');
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+	expect(edgeWrites).toBe(0);
+
+	await page.unrouteAll({ behavior: 'ignoreErrors' });
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /NoSensTest/ }).first().click();
+	await form.getByRole('button', { name: c.remove }).click();
+	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
+});
