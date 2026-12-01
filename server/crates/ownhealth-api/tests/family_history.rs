@@ -631,9 +631,9 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     assert_eq!(s, StatusCode::OK, "{ggpa_v2}");
     let ggpa_v2_id = ggpa_v2["id"].as_str().expect("present").to_string();
     assert_ne!(ggpa_v2_id, ggpa_id);
-    let (s, edges_res) = send(&a, "alex", "GET", "/profiles/alex/family/edges", None).await?;
+    let (s, edges_res) = send(&a, "alex", "GET", "/profiles/alex/family", None).await?;
     assert_eq!(s, StatusCode::OK);
-    let edge_items = edges_res["items"].as_array().expect("present");
+    let edge_items = edges_res["edges"].as_array().expect("present");
     assert_eq!(edge_items.len(), 2);
     assert!(
         edge_items
