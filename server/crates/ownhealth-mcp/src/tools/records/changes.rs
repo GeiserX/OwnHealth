@@ -1,0 +1,732 @@
+use chrono::{DateTime, FixedOffset, NaiveTime, TimeZone, Utc};
+use ownhealth_core::observations::{
+    CommitOptions, EffectivePrecision, Observation, ObservationIn, SENSITIVITY, category_scope, commit_observation,
+    correct_observation, get_observation_for_profile, retract_observation,
+};
+use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
+use ownhealth_core::records::{
+    self, RecordIn, RecordOptions, add_record, editable_fields, get_record_for_profile, prepare_record_patch,
+    retract_record, supersede_record_with_decision,
+};
+use ownhealth_core::review::{ChangeDraft, McpChange};
+use ownhealth_ingest_structured::manual;
+use ownhealth_normalize::{RowIn, SMOKING, SMOKING_LOINC, normalize_row};
+use serde_json::{Map, Value, json};
+use sqlx::{AssertSqlSafe, PgConnection};
+use uuid::Uuid;
+
+use super::{CLINICAL_SCOPE, document_visible, handle, observation_access, observation_timing, unknown, wire_category};
+use crate::tools::ToolResult;
+use crate::tools::change::{self, AppliedChange, ChangeContext, ChangeDomain, ReviewContext};
+use crate::v2_contract as v2;
+
+// The review queue is the only write path for these kinds, including additions.
+pub(in crate::tools) const DOMAINS: &[&ChangeDomain] = &[
+    &clinical_domain("condition", || clinical_schema("condition")),
+    &clinical_domain("medication", || clinical_schema("medication")),
+    &clinical_domain("allergy", || clinical_schema("allergy")),
+    &clinical_domain("immunization", || clinical_schema("immunization")),
+    &clinical_domain("procedure", || clinical_schema("procedure")),
+    &clinical_domain("visit", || clinical_schema("visit")),
+    &ChangeDomain {
+        kind: "observation",
+        available: |perm| perm.can("write") && observation_access(perm),
+        fields_schema: observation_schema,
+        ..clinical_domain("observation", observation_schema)
+    },
+];
+
+const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDomain {
+    ChangeDomain {
+        kind,
+        available: |perm| perm.can("write") && perm.has(CLINICAL_SCOPE),
+        action: |_| "write",
+        fields_schema: schema,
+        authorize: |conn, ctx, draft| {
+            Box::pin(async move {
+                authorize(conn, ctx, draft).await?;
+                Ok(())
+            })
+        },
+        prepare: |conn, ctx, mut draft| {
+            Box::pin(async move {
+                let (candidate, before) = prepare(conn, ctx, &draft).await?;
+                if let Some(old) = &candidate.old
+                    && !draft.based_on.iter().any(|source| source == old.src())
+                {
+                    // The review screen checks these sources before showing the previous fields.
+                    draft.based_on.push(old.src().into());
+                }
+                Ok(McpChange {
+                    draft,
+                    category: candidate.scope.into(),
+                    sensitive: candidate.sensitive,
+                    manage: false,
+                    checks: Vec::new(),
+                    previous_fields: before,
+                })
+            })
+        },
+        apply: |conn, ctx, change| Box::pin(apply(conn, ctx, change)),
+    }
+}
+
+fn text_schema(max: usize, nullable: bool) -> Value {
+    json!({
+        "type": if nullable { json!(["string", "null"]) } else { json!("string") },
+        "minLength": 1,
+        "maxLength": max,
+    })
+}
+
+fn date_schema(nullable: bool, format: &str) -> Value {
+    json!({
+        "type": if nullable { json!(["string", "null"]) } else { json!("string") },
+        "format": format,
+    })
+}
+
+fn clinical_schema(kind: &str) -> Value {
+    let mut properties = Map::new();
+    for field in editable_fields(kind).into_iter().flatten() {
+        let schema = match field {
+            "sensitivity" => json!({"type": "array", "uniqueItems": true, "items": {"enum": SENSITIVITY}}),
+            "effective_at" | "period_end" => date_schema(true, "date-time"),
+            "period_start" => date_schema(false, "date-time"),
+            "onset" | "abatement" | "started" | "stopped" | "occurred" | "performed" | "decision_on" => {
+                date_schema(true, "date")
+            }
+            "text" | "name" | "substance" | "vaccine" | "clinical_status" | "verification_status" => {
+                text_schema(500, false)
+            }
+            "kind" => json!({"enum": ["medication", "supplement"]}),
+            "med_status" => json!({"enum": ["active", "stopped", "on_hold"]}),
+            "decision" => json!({"enum": ["keep", "stop", "do_not_repurchase", null]}),
+            "criticality" => json!({"enum": ["low", "high", "unable-to-assess", null]}),
+            "dose_number" => json!({"type": ["integer", "null"]}),
+            "codes" => json!({
+                "type": ["array", "null"],
+                "items": {
+                    "type": "object", "required": ["code"], "additionalProperties": false,
+                    "properties": {"code": text_schema(500, false), "system": text_schema(500, true), "display": text_schema(500, true)},
+                }
+            }),
+            _ => text_schema(500, true),
+        };
+        properties.insert(field.into(), schema);
+    }
+    if kind == "medication" {
+        properties.insert(
+            "label_document_id".into(),
+            json!({"anyOf": [v2::id_schema(), {"type": "null"}]}),
+        );
+    }
+    json!({"type": "object", "properties": properties, "additionalProperties": false})
+}
+
+fn observation_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": text_schema(200, false),
+            "value": text_schema(100, false),
+            "unit": text_schema(50, true),
+            "category": {"enum": ["lab", "vital", "wearable"]},
+            "timing": {"oneOf": [
+                {"type": "object", "required": ["date"], "properties": {"date": date_schema(false, "date")}, "additionalProperties": false},
+                {"type": "object", "required": ["effective_at"], "properties": {"effective_at": date_schema(false, "date-time")}, "additionalProperties": false},
+            ]},
+            "loinc": {"type": ["string", "null"], "pattern": "^[0-9]{1,7}-[0-9]$"},
+            "value_code": text_schema(40, true),
+            "note": text_schema(500, true),
+        },
+        "additionalProperties": false
+    })
+}
+
+enum Target {
+    Clinical { id: Uuid, row: Map<String, Value> },
+    Observation(Box<Observation>),
+}
+
+impl Target {
+    fn id(&self) -> Uuid {
+        match self {
+            Self::Clinical { id, .. } => *id,
+            Self::Observation(row) => row.id,
+        }
+    }
+
+    fn status(&self) -> &str {
+        match self {
+            Self::Clinical { row, .. } => row["status"].as_str().unwrap_or_default(),
+            Self::Observation(row) => &row.status,
+        }
+    }
+
+    fn scope(&self) -> &'static str {
+        match self {
+            Self::Clinical { .. } => CLINICAL_SCOPE,
+            Self::Observation(row) => category_scope(&row.category),
+        }
+    }
+
+    fn sensitive(&self) -> bool {
+        match self {
+            Self::Clinical { row, .. } => has_labels(row.get("sensitivity")),
+            Self::Observation(row) => !row.sensitivity.is_empty(),
+        }
+    }
+
+    fn src(&self) -> &str {
+        match self {
+            Self::Clinical { row, .. } => row["src_id"].as_str().unwrap_or_default(),
+            Self::Observation(row) => &row.src_id,
+        }
+    }
+}
+
+fn has_labels(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_array).is_some_and(|labels| !labels.is_empty())
+}
+
+fn category_from_input(category: &str) -> Option<&'static str> {
+    match category {
+        "lab" => Some("laboratory"),
+        "vital" => Some("vital-signs"),
+        "wearable" => Some("activity"),
+        _ => None,
+    }
+}
+
+fn observation_category(draft: &ChangeDraft, previous: Option<&Observation>) -> ToolResult<String> {
+    let requested = draft
+        .fields
+        .as_ref()
+        .and_then(|f| f.get("category"))
+        .and_then(Value::as_str);
+    let category = match (requested, previous) {
+        (Some(requested), Some(old)) if requested == wire_category(&old.category) => old.category.as_str(),
+        (Some(requested), _) => category_from_input(requested).ok_or_else(v2::bad_input)?,
+        (None, Some(old)) => old.category.as_str(),
+        (None, None) => return Err(v2::bad_input().into()),
+    };
+    Ok(category.into())
+}
+
+async fn resolve_target_id(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    kind: &str,
+    table: &str,
+    wanted: &str,
+) -> ToolResult<Uuid> {
+    if ctx.principal.identity_mode == "full" {
+        return Uuid::parse_str(wanted).map_err(|_| unknown().into());
+    }
+    let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!("select id from {table} where profile_id = $1")))
+        .bind(ctx.permission.profile.id)
+        .fetch_all(conn)
+        .await?;
+    ids.into_iter()
+        .find(|id| handle(&ctx.runtime.settings.secret_key, ctx.principal, kind, *id) == wanted)
+        .ok_or_else(|| unknown().into())
+}
+
+async fn target(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<Option<Target>> {
+    let Some(wanted) = &draft.target else { return Ok(None) };
+    let kind = draft.record_kind.as_str();
+    let perm = ctx.permission;
+    let table = if kind == "observation" {
+        "observation"
+    } else {
+        records::table_of(kind)?
+    };
+    let id = resolve_target_id(conn, ctx, kind, table, &wanted.id).await?;
+    let target = if kind == "observation" {
+        let row = get_observation_for_profile(conn, perm.profile.id, id)
+            .await?
+            .ok_or_else(unknown)?;
+        Target::Observation(Box::new(row))
+    } else {
+        let row = get_record_for_profile(conn, kind, id, perm.profile.id, perm.may_read_sensitive(CLINICAL_SCOPE))
+            .await?
+            .ok_or_else(unknown)?;
+        Target::Clinical { id, row }
+    };
+    if target.status() == "provisional"
+        || !perm.has(target.scope())
+        || (target.sensitive() && !perm.may_read_sensitive(target.scope()))
+        || !change::review_sources_visible(conn, perm, &[target.src().into()]).await?
+    {
+        return Err(unknown().into());
+    }
+    Ok(Some(target))
+}
+
+async fn label_document(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+) -> ToolResult<Option<Uuid>> {
+    let Some(label) = draft
+        .fields
+        .as_ref()
+        .and_then(|f| f.get("label_document_id"))
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let query = "select id from document where profile_id = $1 and status = 'active'";
+    let profile = ctx.permission.profile.id;
+    let id = if ctx.principal.identity_mode == "full" {
+        let id = Uuid::parse_str(label).map_err(|_| unknown())?;
+        sqlx::query_scalar(AssertSqlSafe(format!("{query} and id = $2")))
+            .bind(profile)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+    } else {
+        let ids: Vec<Uuid> = sqlx::query_scalar(query).bind(profile).fetch_all(&mut *conn).await?;
+        ids.into_iter()
+            .find(|id| handle(&ctx.runtime.settings.secret_key, ctx.principal, "document", *id) == label)
+    };
+    let id = id.ok_or_else(unknown)?;
+    if !document_visible(conn, ctx.permission, id).await? {
+        return Err(unknown().into());
+    }
+    Ok(Some(id))
+}
+
+struct Authorized {
+    old: Option<Target>,
+    scope: &'static str,
+    sensitive: bool,
+    label: Option<Uuid>,
+}
+
+async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<Authorized> {
+    let observation = draft.record_kind == "observation";
+    let perm = ctx.permission;
+    if !perm.can("write")
+        || !if observation {
+            observation_access(perm)
+        } else {
+            perm.has(CLINICAL_SCOPE)
+        }
+    {
+        return Err(v2::scope_missing().into());
+    }
+    let old = target(conn, ctx, draft).await?;
+    let old_observation = match &old {
+        Some(Target::Observation(row)) => Some(row.as_ref()),
+        _ => None,
+    };
+    let scope = if observation {
+        category_scope(&observation_category(draft, old_observation)?)
+    } else {
+        CLINICAL_SCOPE
+    };
+    let sensitive = old.as_ref().is_some_and(Target::sensitive)
+        || has_labels(draft.fields.as_ref().and_then(|fields| fields.get("sensitivity")));
+    if !perm.has(scope) || (sensitive && !perm.may_read_sensitive(scope)) {
+        return Err(v2::scope_missing().into());
+    }
+    let label = label_document(conn, ctx, draft).await?;
+    if draft.record_kind == "medication"
+        && draft
+            .fields
+            .as_ref()
+            .is_some_and(|fields| fields.get("label_document_id") == Some(&Value::Null))
+        && let Some(old) = &old
+    {
+        let linked = records::labels_of(conn, &[old.id()]).await?;
+        for (_, documents) in linked {
+            for document in documents {
+                if !document_visible(conn, perm, document).await? {
+                    return Err(unknown().into());
+                }
+            }
+        }
+    }
+    Ok(Authorized {
+        old,
+        scope,
+        sensitive,
+        label,
+    })
+}
+
+async fn prepare(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+) -> ToolResult<(Authorized, Map<String, Value>)> {
+    let auth = authorize(conn, ctx, draft).await?;
+    check_version(ctx, draft, auth.old.as_ref())?;
+    let before = match &auth.old {
+        Some(Target::Clinical { row, .. }) => {
+            let mut before = Map::new();
+            for key in editable_fields(&draft.record_kind)? {
+                if let Some(value) = row.get(key) {
+                    before.insert(key.into(), value.clone());
+                }
+            }
+            before
+        }
+        Some(Target::Observation(row)) if auth.scope == category_scope(&row.category) => observation_previous(row),
+        _ => Map::new(),
+    };
+    match &draft.fields {
+        Some(fields) if draft.record_kind == "observation" => {
+            let old = match &auth.old {
+                Some(Target::Observation(row)) => Some(row.as_ref()),
+                _ => None,
+            };
+            observation_input(conn, ctx, draft, fields, old).await?;
+        }
+        Some(fields) => {
+            clinical_input(ctx, draft, fields, auth.old.as_ref())?;
+        }
+        None => {}
+    }
+    Ok((auth, before))
+}
+
+fn check_version(ctx: &ChangeContext<'_>, draft: &ChangeDraft, old: Option<&Target>) -> ToolResult<()> {
+    if let (Some(old), Some(wanted)) = (old, &draft.target)
+        && (old.status() != "current"
+            || wanted.version
+                != v2::record_version(
+                    &ctx.runtime.settings.secret_key,
+                    ctx.principal,
+                    &draft.record_kind,
+                    old.id(),
+                ))
+    {
+        return Err(v2::stale_version().into());
+    }
+    Ok(())
+}
+
+fn clinical_input(
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+    fields: &Map<String, Value>,
+    old: Option<&Target>,
+) -> ToolResult<RecordIn> {
+    let previous = match old {
+        Some(Target::Clinical { row, .. }) => Some(row),
+        _ => None,
+    };
+    let mut patch = fields.clone();
+    let label_edit = patch.shift_remove("label_document_id").is_some();
+    // A label-only correction still creates a version through the usual record writer.
+    if patch.is_empty()
+        && label_edit
+        && let Some(sensitivity) = previous.and_then(|row| row.get("sensitivity"))
+    {
+        patch.insert("sensitivity".into(), sensitivity.clone());
+    }
+    Ok(
+        prepare_record_patch(&draft.record_kind, ctx.permission.profile.id, previous, &patch)
+            .map_err(|_| v2::bad_input())?,
+    )
+}
+
+fn observation_previous(old: &Observation) -> Map<String, Value> {
+    Map::from_iter([
+        ("name".into(), json!(old.printed_name)),
+        ("value".into(), json!(old.printed_value)),
+        ("unit".into(), json!(old.printed_unit)),
+        ("loinc".into(), json!(old.loinc)),
+        ("value_code".into(), json!(old.value_code)),
+        ("timing".into(), observation_timing(old)),
+        ("category".into(), json!(wire_category(&old.category))),
+    ])
+}
+
+fn timing(value: Option<&Value>, old: Option<&Observation>) -> ToolResult<(DateTime<FixedOffset>, EffectivePrecision)> {
+    if let Some(value) = value {
+        if let Some(instant) = value["effective_at"]
+            .as_str()
+            .and_then(v2::instant)
+            .filter(|instant| instant.offset().local_minus_utc().abs() <= 14 * 3_600)
+        {
+            return Ok((instant, EffectivePrecision::Exact));
+        }
+        if let Some(date) = value["date"].as_str().and_then(v2::date) {
+            let noon = NaiveTime::from_hms_opt(12, 0, 0).unwrap_or(NaiveTime::MIN);
+            return Ok((
+                Utc.from_utc_datetime(&date.and_time(noon)).fixed_offset(),
+                EffectivePrecision::Date,
+            ));
+        }
+        return Err(v2::bad_input().into());
+    }
+    let old = old.ok_or_else(v2::bad_input)?;
+    Ok((
+        old.effective_at_with_offset()
+            .unwrap_or_else(|| old.effective_at.fixed_offset()),
+        old.precision(),
+    ))
+}
+
+async fn observation_input(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+    fields: &Map<String, Value>,
+    old: Option<&Observation>,
+) -> ToolResult<(ObservationIn, EffectivePrecision)> {
+    let (at, precision) = timing(fields.get("timing"), old)?;
+    let category = observation_category(draft, old)?;
+    // An imported fact keeps its category and original source policy on subsequent revisions.
+    if old.is_some_and(|old| {
+        !matches!(old.source_kind.as_str(), "self_reported" | "agent_written") && old.category != category
+    }) {
+        return Err(v2::bad_input().into());
+    }
+    let mut merged = old.map_or_else(Map::new, observation_previous);
+    merged.extend(fields.clone());
+    let text = |key: &str| merged.get(key).and_then(Value::as_str).map(str::trim);
+    let name = text("name").filter(|s| !s.is_empty()).ok_or_else(v2::bad_input)?;
+    let value = text("value").filter(|s| !s.is_empty()).ok_or_else(v2::bad_input)?;
+    let loinc = text("loinc");
+    let value_code = text("value_code");
+    if fields
+        .get("note")
+        .and_then(Value::as_str)
+        .is_some_and(|note| note.trim().is_empty())
+    {
+        return Err(v2::bad_input().into());
+    }
+    let coded_edit = old.is_none()
+        || ["value_code", "category", "loinc"]
+            .iter()
+            .any(|field| fields.contains_key(*field));
+    if let Some(code) = value_code
+        && coded_edit
+        && (loinc != Some(SMOKING_LOINC)
+            || !SMOKING.iter().any(|(known, _)| *known == code)
+            || category_scope(&category) != "read:vitals")
+    {
+        return Err(v2::bad_input().into());
+    }
+    let refusal = if value_code.is_none() && (old.is_none() || fields.contains_key("value")) {
+        manual::refusal(value, at, Utc::now())
+    } else if old.is_none() || fields.contains_key("timing") {
+        manual::future(at, Utc::now())
+    } else {
+        None
+    };
+    if refusal.is_some() {
+        return Err(v2::bad_input().into());
+    }
+    let lang = ctx.principal.lang.as_str();
+    let mut obs = normalize_row(
+        conn,
+        &RowIn {
+            profile_id: ctx.permission.profile.id,
+            printed_name: name,
+            printed_value: value,
+            printed_unit: text("unit").filter(|unit| !unit.is_empty()),
+            printed_range: old.and_then(|row| row.printed_ref_range.as_deref()),
+            printed_flag: old.and_then(|row| row.printed_flag.as_deref()),
+            effective_at: at,
+            lang,
+            specimen: old.and_then(|row| row.specimen.as_deref()),
+            provider: None,
+            loinc,
+            method: old.and_then(|row| row.method.as_deref()),
+            document_id: old.and_then(|row| row.document_id),
+        },
+    )
+    .await?
+    .observation;
+    obs.category = if value_code.is_some() && coded_edit {
+        "survey".into()
+    } else {
+        category
+    };
+    obs.source_kind = "agent_written".into();
+    if let Some(loinc) = loinc {
+        obs.loinc = Some(loinc.into());
+    }
+    if let Some(code) = value_code {
+        obs.value_code = Some(code.into());
+        obs.value_num = None;
+        obs.value_cmp = None;
+        obs.value_canonical = None;
+        obs.unit_canonical = None;
+        obs.interpretation = None;
+    }
+    Ok((obs, precision))
+}
+
+fn proposal_source(ctx: &ReviewContext<'_>) -> SrcIn {
+    SrcIn {
+        actor_kind: "token".into(),
+        actor_id: ctx.proposer.principal.user_id,
+        profile_id: Some(ctx.proposer.permission.profile.id),
+        import_ref: Some(format!("proposal#{}", ctx.proposal_id)),
+        ..SrcIn::new("agent_proposal")
+    }
+}
+
+async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpChange) -> ToolResult<AppliedChange> {
+    let draft = &proposal.draft;
+    let proposer = &ctx.proposer;
+    let reviewer = ChangeContext {
+        principal: proposer.principal,
+        permission: ctx.reviewer_permission,
+        runtime: proposer.runtime,
+    };
+    if let Some(old) = target(conn, proposer, draft).await? {
+        let table = match old {
+            Target::Observation(_) => "observation",
+            Target::Clinical { .. } => records::table_of(&draft.record_kind)?,
+        };
+        let sql = format!("select id from {table} where id = $1 for update");
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(old.id())
+            .execute(&mut *conn)
+            .await?;
+    }
+    let auth = authorize(conn, proposer, draft).await?;
+    check_version(proposer, draft, auth.old.as_ref())?;
+    let reviewer_auth = authorize(conn, &reviewer, draft).await?;
+    if let Some(label) = auth.label {
+        ownhealth_core::documents::lock_owner(conn, label).await?;
+        if label_document(conn, proposer, draft).await? != Some(label)
+            || label_document(conn, &reviewer, draft).await? != reviewer_auth.label
+        {
+            return Err(unknown().into());
+        }
+    }
+    let reason = draft.reason.as_deref().unwrap_or_default();
+    let source = proposal_source(ctx);
+    let committed = match (&draft.fields, auth.old.as_ref()) {
+        (None, Some(old)) => {
+            match old {
+                Target::Clinical { id, .. } => retract_record(conn, &draft.record_kind, *id, reason).await?,
+                Target::Observation(row) => retract_observation(conn, row.id, reason).await?,
+            }
+            return Ok(AppliedChange {
+                ids: vec![old.id()],
+                src_ids: vec![create_src(conn, &source).await?],
+            });
+        }
+        (Some(fields), old) if draft.record_kind == "observation" => {
+            let old = match old {
+                Some(Target::Observation(row)) => Some(row.as_ref()),
+                _ => None,
+            };
+            let (obs, precision) = observation_input(conn, proposer, draft, fields, old).await?;
+            let reviewer_id = ctx.reviewer.user_id.ok_or_else(v2::scope_missing)?;
+            let src = SrcRef::New(source.clone());
+            let saved = if let Some(old) = old {
+                correct_observation(conn, old, obs.clone(), &src, reason, reviewer_id, precision).await?
+            } else {
+                commit_observation(
+                    conn,
+                    &obs,
+                    &src,
+                    CommitOptions {
+                        reviewed_by: Some(reviewer_id),
+                        effective_precision: precision,
+                        ..CommitOptions::new("person")
+                    },
+                )
+                .await?
+            };
+            if let Some(note) = fields.get("note").and_then(Value::as_str) {
+                let note_src = create_src(conn, &source).await?;
+                sqlx::query(
+                    "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity)                      values ($1, 'journal', 'agent', $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(obs.profile_id)
+                .bind(proposer.principal.user_id)
+                .bind(&proposer.principal.lang)
+                .bind(&saved.src_id)
+                .bind(note.trim())
+                .bind(obs.effective_at)
+                .bind(&note_src)
+                .bind(old.map_or(obs.sensitivity.as_slice(), |old| old.sensitivity.as_slice()))
+                .execute(&mut *conn)
+                .await?;
+            } else if !fields.contains_key("note")
+                && let Some(old) = old
+            {
+                sqlx::query(
+                    "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity)                      select profile_id, kind, author_kind, author_id, lang, $1, body, effective_at, src_id, sensitivity                      from note where profile_id = $2 and attach_to = $3 and status = 'current' and kind = 'journal'",
+                )
+                .bind(&saved.src_id)
+                .bind(obs.profile_id)
+                .bind(&old.src_id)
+                .execute(&mut *conn)
+                .await?;
+            }
+            saved
+        }
+        (Some(fields), old) => {
+            let record = clinical_input(proposer, draft, fields, old)?;
+            let src = clinical_source(conn, source, &record, old).await?;
+            let saved = if let Some(old) = old {
+                supersede_record_with_decision(conn, old.id(), &record, &src, "person", reason, false).await?
+            } else {
+                add_record(conn, &record, &src, RecordOptions::new("person")).await?
+            };
+            if let Some(label) = auth.label {
+                records::add_label(conn, saved.id, label).await?;
+            } else if fields.get("label_document_id").is_some_and(Value::is_null) {
+                sqlx::query("delete from medication_label where medication_id = $1")
+                    .bind(saved.id)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            saved
+        }
+        _ => return Err(v2::bad_input().into()),
+    };
+    Ok(AppliedChange {
+        ids: vec![committed.id],
+        src_ids: vec![committed.src_id],
+    })
+}
+
+async fn clinical_source(
+    conn: &mut PgConnection,
+    mut source: SrcIn,
+    record: &RecordIn,
+    old: Option<&Target>,
+) -> ToolResult<SrcRef> {
+    let Some(Target::Clinical { row, .. }) = old else {
+        return Ok(SrcRef::New(source));
+    };
+    // Corrections retain the document boundary and an existing doctor attestation only while the
+    // attested identity and confirmed status still match.
+    let (document, attested): (Option<Uuid>, bool) =
+        sqlx::query_as("select document_id, doctor_confirmed from src where id = $1")
+            .bind(row["src_id"].as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+    source.document_id = document;
+    let confirmed = match record {
+        RecordIn::Condition(record) => record.verification_status == "confirmed",
+        RecordIn::Allergy(record) => record.verification_status == "confirmed",
+        _ => false,
+    };
+    if attested && confirmed && record.same_attested_identity(row) {
+        // The stored flag is reserved for sources that carry a human attestation.
+        source.kind = "manual".into();
+        let id = create_src(conn, &source).await?;
+        sqlx::query("update src set doctor_confirmed = true where id = $1")
+            .bind(&id)
+            .execute(conn)
+            .await?;
+        Ok(SrcRef::Id(id))
+    } else {
+        Ok(SrcRef::New(source))
+    }
+}
