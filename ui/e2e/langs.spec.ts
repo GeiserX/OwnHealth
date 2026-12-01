@@ -1,40 +1,103 @@
-// The language picker reads the registry (src/lib/i18n/langs.ts): one button per language, the page
-// switches as a whole, and the choice survives a reload. A new language adds one row here.
+// The language picker reads the registry (src/lib/i18n/langs.ts): one button that names the current
+// language and opens a menu with every language under its own name. The page switches as a whole and
+// the choice survives a reload. A new language adds one row here.
 import { expect, test } from '@playwright/test';
 
 const LANGS = [
-	{ code: 'es', label: 'ES', name: 'Español', group: 'Idioma', household: 'Hogar', beta: false },
-	{ code: 'en', label: 'EN', name: 'English', group: 'Language', household: 'Household', beta: false },
-	{ code: 'de', label: 'DE', name: 'Deutsch', group: 'Sprache', household: 'Haushalt', beta: true },
-	{ code: 'fr', label: 'FR', name: 'Français', group: 'Langue', household: 'Foyer', beta: true },
-	{ code: 'ca', label: 'CA', name: 'Català', group: 'Idioma', household: 'Llar', beta: true },
-	{ code: 'it', label: 'IT', name: 'Italiano', group: 'Lingua', household: 'Nucleo familiare', beta: true },
-	{ code: 'pt', label: 'PT', name: 'Português', group: 'Idioma', household: 'Agregado familiar', beta: true }
+	{ code: 'es', label: 'ES', name: 'Español', group: 'Idioma', household: 'Hogar' },
+	{ code: 'en', label: 'EN', name: 'English', group: 'Language', household: 'Household' },
+	{ code: 'de', label: 'DE', name: 'Deutsch', group: 'Sprache', household: 'Haushalt' },
+	{ code: 'fr', label: 'FR', name: 'Français', group: 'Langue', household: 'Foyer' },
+	{ code: 'ca', label: 'CA', name: 'Català', group: 'Idioma', household: 'Llar' },
+	{ code: 'it', label: 'IT', name: 'Italiano', group: 'Lingua', household: 'Nucleo familiare' },
+	{ code: 'pt', label: 'PT', name: 'Português', group: 'Idioma', household: 'Agregado familiar' }
 ];
-// A beta language says so in its button ("DE beta") and its tooltip ("Deutsch (beta)").
-const button = (l: (typeof LANGS)[number]) => (l.beta ? `${l.label} beta` : l.label);
 
-test('the picker lists every registry language and switches the page to each', async ({ page }) => {
+test('the picker names the current language and its menu switches the page to each language', async ({ page }) => {
 	const errors: string[] = [];
 	page.on('pageerror', (e) => errors.push(e.message));
 	await page.goto(`/?lang=${LANGS[0].code}`);
-	for (const l of [...LANGS.slice(1), LANGS[0]]) {
-		const picker = page.locator('header .seg[role=group]');
-		await expect(picker.getByRole('button')).toHaveText(LANGS.map(button));
-		await picker.getByRole('button', { name: button(l), exact: true }).click();
-		await expect(page.locator('html')).toHaveAttribute('lang', l.code);
-		await expect(page.getByRole('group', { name: l.group })).toBeVisible();
-		await expect(page.locator('.side .plabel').first()).toHaveText(l.household);
+	const btn = page.locator('header .lpick > button');
+	for (const l of LANGS) {
+		await expect(btn).toHaveAttribute('aria-haspopup', 'menu');
+		await expect(btn).toHaveAttribute('aria-expanded', 'false');
+		await expect(btn).toHaveText(l.label);
+		await expect(btn).toHaveAccessibleName(`${l.group}: ${l.name}`);
+		await btn.click();
+		const menu = page.getByRole('menu');
+		await expect(btn).toHaveAttribute('aria-expanded', 'true');
+		// every registry language once, under its own name; the current one is the checked one
+		await expect(menu.getByRole('menuitemradio')).toHaveText(LANGS.map((x) => x.name));
 		for (const x of LANGS) {
-			const b = picker.getByRole('button', { name: button(x), exact: true });
-			await expect(b).toHaveAttribute('aria-pressed', String(x.code === l.code));
-			await expect(b).toHaveAttribute('title', x.beta ? `${x.name} (beta)` : x.name);
+			await expect(menu.getByRole('menuitemradio', { name: x.name, exact: true })).toHaveAttribute('aria-checked', String(x.code === l.code));
 		}
+		const next = LANGS[(LANGS.findIndex((x) => x.code === l.code) + 1) % LANGS.length];
+		await menu.getByRole('menuitemradio', { name: next.name, exact: true }).click();
+		await expect(btn).toHaveAttribute('aria-expanded', 'false');
+		await expect(page.locator('html')).toHaveAttribute('lang', next.code);
+		await expect(btn).toHaveAccessibleName(`${next.group}: ${next.name}`);
+		await expect(page.locator('.side .plabel').first()).toHaveText(next.household);
 		// The choice is saved: a reload without ?lang keeps it.
 		await page.goto('/');
-		await expect(page.locator('html')).toHaveAttribute('lang', l.code);
+		await expect(page.locator('html')).toHaveAttribute('lang', next.code);
 	}
 	expect(errors).toEqual([]);
+});
+
+test('the picker works from the keyboard: arrows open and move, Enter picks, Escape returns to the button', async ({ page }) => {
+	await page.goto('/?lang=en');
+	const btn = page.locator('header .lpick > button');
+	await btn.focus();
+	// Enter opens the menu with the focus on the current language
+	await page.keyboard.press('Enter');
+	const menu = page.getByRole('menu');
+	await expect(menu).toBeVisible();
+	await expect(menu.getByRole('menuitemradio', { name: 'English', exact: true })).toBeFocused();
+	// the arrows move, wrapping around; Home and End jump
+	await page.keyboard.press('ArrowDown');
+	await expect(menu.getByRole('menuitemradio', { name: 'Deutsch', exact: true })).toBeFocused();
+	await page.keyboard.press('ArrowUp');
+	await page.keyboard.press('ArrowUp');
+	await expect(menu.getByRole('menuitemradio', { name: 'Español', exact: true })).toBeFocused();
+	await page.keyboard.press('ArrowUp');
+	await expect(menu.getByRole('menuitemradio', { name: 'Português', exact: true })).toBeFocused();
+	await page.keyboard.press('Home');
+	await expect(menu.getByRole('menuitemradio', { name: 'Español', exact: true })).toBeFocused();
+	await page.keyboard.press('End');
+	await expect(menu.getByRole('menuitemradio', { name: 'Português', exact: true })).toBeFocused();
+	// Escape closes and the focus returns to the button, with nothing picked
+	await page.keyboard.press('Escape');
+	await expect(menu).toHaveCount(0);
+	await expect(btn).toBeFocused();
+	await expect(btn).toHaveText('EN');
+	// ArrowDown opens on the first language, Enter picks it, and the focus returns to the button
+	await page.keyboard.press('ArrowDown');
+	await expect(menu.getByRole('menuitemradio', { name: 'Español', exact: true })).toBeFocused();
+	await page.keyboard.press('Enter');
+	await expect(page.locator('html')).toHaveAttribute('lang', 'es');
+	await expect(btn).toBeFocused();
+	await expect(btn).toHaveText('ES');
+	// a click outside an open menu closes it
+	await btn.click();
+	await expect(menu).toBeVisible();
+	await page.mouse.click(5, 5);
+	await expect(menu).toHaveCount(0);
+});
+
+// The sign-in page (and the enroll page, the same card) carries the same picker.
+test('the sign-in page has the same picker, and it switches the page', async ({ page }) => {
+	await page.route('**/api/auth/state', (route) =>
+		route.fulfill({ json: { setup_needed: false, passkeys_possible: true, password_allowed: false, oidc: { enabled: false, label: null }, user: null, auth_kind: null } })
+	);
+	await page.goto('/login?lang=es');
+	const btn = page.locator('.login .lpick > button');
+	await expect(btn).toHaveText('ES');
+	await btn.click();
+	const menu = page.getByRole('menu');
+	await expect(menu.getByRole('menuitemradio')).toHaveText(LANGS.map((x) => x.name));
+	await menu.getByRole('menuitemradio', { name: 'English', exact: true }).click();
+	await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+	await expect(btn).toHaveText('EN');
 });
 
 // The language choices that reach the server send registry codes: the family invite (the new login's
@@ -88,8 +151,7 @@ test('the gap letter offers every registry language by its code', async ({ page 
 
 // Longer words must not push text out of its card: the glance card header, the biomarker list, the
 // buttons of a due item and the header picker, in every language, on a desktop and on a phone. On the
-// phone the picker also keeps the beta tag visible, since a touch screen shows no tooltip. A tablet
-// keeps a search field wide enough to type in.
+// phone the open menu stays inside the viewport. A tablet keeps a search field wide enough to type in.
 const DESKTOP = { width: 1440, height: 900 };
 const TABLETS = [
 	{ width: 768, height: 1024 },
@@ -139,37 +201,30 @@ for (const l of LANGS) {
 				})
 			))
 		);
-		// the picker: every button has the same height, and the review count and the avatar stay on the
-		// picker's row
+		// the picker: the review count and the avatar stay on its row
 		const head = await page.locator('header.top').evaluate((h) => {
-			const bs = [...h.querySelectorAll('.seg[role=group] button')].map((b) => b.getBoundingClientRect());
+			const b = h.querySelector('.lpick > button')!.getBoundingClientRect();
 			const mid = (e: Element | null) => {
 				const r = e?.getBoundingClientRect();
 				return r && Math.round(r.top + r.height / 2);
 			};
-			return { heights: bs.map((b) => Math.round(b.height)), top: Math.round(bs[0].top), bottom: Math.round(bs[0].bottom), review: mid(h.querySelector('a.iconbtn')), av: mid(h.querySelector('.av')) };
+			return { top: Math.round(b.top), bottom: Math.round(b.bottom), review: mid(h.querySelector('a.iconbtn')), av: mid(h.querySelector('.av')) };
 		});
-		if (new Set(head.heights).size > 1) out.push(`picker: buttons of different heights ${head.heights}`);
 		if (head.review === undefined || head.review < head.top || head.review > head.bottom) out.push(`picker: the review count is not on its row (${head.review} outside ${head.top}-${head.bottom})`);
 		if (head.av !== undefined && (head.av < head.top || head.av > head.bottom)) out.push(`picker: the avatar is not on its row (${head.av} outside ${head.top}-${head.bottom})`);
-		// a phone has no tooltip, so each beta language says beta in its button, readable and inside it
-		const tags = await page.locator('header.top .seg[role=group] button').evaluateAll((bs) =>
-			bs.map((b) => {
-				const s = b.querySelector('small');
-				const r = s?.getBoundingClientRect();
-				const o = b.getBoundingClientRect();
-				const inside = !!r && r.width >= 10 && r.height >= 7 && r.left >= o.left - 0.5 && r.right <= o.right + 0.5 && r.top >= o.top - 0.5 && r.bottom <= o.bottom + 0.5;
-				// and painted: not hidden, not faded out, not a transparent colour
-				const alpha = s ? Number(getComputedStyle(s).color.match(/[\d.]+/g)?.[3] ?? 1) : 0;
-				const shown = inside && !!s?.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && alpha > 0;
-				return { label: b.textContent?.trim() ?? '', tag: s?.textContent ?? '', shown };
-			})
-		);
-		for (const x of LANGS) {
-			const t = tags.find((g) => g.label.startsWith(x.label));
-			if (x.beta && !(t?.tag === 'beta' && t.shown)) out.push(`picker: ${x.label} does not show beta on a phone`);
-			if (!x.beta && t?.tag) out.push(`picker: ${x.label} says ${t.tag}`);
-		}
+		// the open menu stays whole inside the viewport, every option inside the menu
+		await page.locator('header.top .lpick > button').click();
+		const menuBox = await page.getByRole('menu').evaluate((m) => {
+			const r = m.getBoundingClientRect();
+			const spill = [...m.querySelectorAll('[role=menuitemradio]')].filter((o) => {
+				const b = o.getBoundingClientRect();
+				return b.left < r.left - 0.5 || b.right > r.right + 0.5;
+			});
+			return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, spill: spill.map((o) => o.textContent?.trim()) };
+		});
+		if (menuBox.left < -0.5 || menuBox.right > PHONE.width + 0.5 || menuBox.top < -0.5 || menuBox.bottom > PHONE.height + 0.5)
+			out.push(`picker: the open menu leaves the viewport (${Math.round(menuBox.left)}-${Math.round(menuBox.right)} x ${Math.round(menuBox.top)}-${Math.round(menuBox.bottom)})`);
+		if (menuBox.spill.length) out.push(`picker: options spill out of the menu: ${menuBox.spill.join(', ')}`);
 		expect(out).toEqual([]);
 	});
 }
@@ -224,7 +279,7 @@ for (const l of LANGS) {
 			await page.setViewportSize({ width, height: 1024 });
 			const head = await page.locator('header.top').evaluate((h) => {
 				const box = (s: string) => h.querySelector(s)!.getBoundingClientRect();
-				const row = box('.seg[role=group]');
+				const row = box('.lpick > button');
 				const mid = (s: string) => Math.round(box(s).top + box(s).height / 2);
 				return { top: Math.round(row.top), bottom: Math.round(row.bottom), review: mid('a.iconbtn'), bell: mid('.nt .iconbtn'), av: mid('.av'), reviewH: Math.round(box('a.iconbtn').height), avW: Math.round(box('.av').width) };
 			});
@@ -238,18 +293,19 @@ for (const l of LANGS) {
 	});
 }
 
-// The picker clips whatever spills past its rounded border, so a button's focus ring is drawn inside
-// the button, where the clip cannot cut its top and bottom off.
-test('the focus ring of a picker button is drawn whole', async ({ page }) => {
+// The picker button shows its focus ring whole: keyboard focus draws the global accent outline.
+test('the focus ring of the picker button is drawn whole', async ({ page }) => {
 	await page.goto('/?lang=en');
 	await expect(page.locator('.sc').first()).toBeVisible();
-	const picker = page.locator('header .seg[role=group]');
-	for (let i = 0; i < 100 && !(await picker.evaluate((g) => g.contains(document.activeElement))); i++) await page.keyboard.press('Tab');
-	const ring = await picker.evaluate((g) => {
-		const b = document.activeElement as HTMLElement;
+	const btn = page.locator('header .lpick > button');
+	for (let i = 0; i < 100 && !(await btn.evaluate((b) => b === document.activeElement)); i++) await page.keyboard.press('Tab');
+	const ring = await btn.evaluate((b) => {
 		const st = getComputedStyle(b);
-		return { inPicker: g.contains(b), focusVisible: b.matches(':focus-visible'), style: st.outlineStyle, reach: parseFloat(st.outlineOffset) + parseFloat(st.outlineWidth) };
+		const r = b.getBoundingClientRect();
+		const reach = parseFloat(st.outlineWidth) + Math.max(0, parseFloat(st.outlineOffset));
+		return { focusVisible: b.matches(':focus-visible'), style: st.outlineStyle, width: parseFloat(st.outlineWidth), inside: r.top >= reach && r.left >= reach };
 	});
-	expect(ring).toMatchObject({ inPicker: true, focusVisible: true, style: 'solid' });
-	expect(ring.reach).toBeLessThanOrEqual(0);
+	expect(ring).toMatchObject({ focusVisible: true, style: 'solid' });
+	expect(ring.width).toBeGreaterThan(0);
+	expect(ring.inside).toBe(true);
 });

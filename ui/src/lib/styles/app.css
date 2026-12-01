@@ -294,14 +294,12 @@ pre.code{background:#091017;border:1px solid var(--line);border-radius:8px;paddi
 .ph .right{flex-wrap:wrap}
 .foot-hash{flex-wrap:wrap;gap:6px 14px}
 }
-/* Tablet header, up to the tablet width above: the search gets its own row under the picker, and a
-   beta language's tag sits small under its code, so the seven buttons stay narrow. Beside the picker,
-   the search shrank to 4 px at 768 to 900 px, and with the notification bell to 6 px at 1051 to 1100 px. */
+/* Tablet header, up to the tablet width above: the search gets its own row under the picker. Beside
+   the picker, the search shrank to 4 px at 768 to 900 px, and with the notification bell to 6 px at
+   1051 to 1100 px. */
 @media (max-width:1100px){
 .top{height:auto;flex-wrap:wrap;row-gap:8px;padding:8px 20px}
 .top .search{order:9;flex:1 1 100%;max-width:none}
-.top .seg button{padding:3px 5px;display:inline-flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.15}
-.top .seg button small{font-size:9px;line-height:1}
 /* The bell's word goes to its tooltip and its accessible name, as on a phone, so the review count, the
    bell and the avatar share the picker's row in every language. With the word, the avatar wrapped to a
    row of its own at 768 px in de, fr and it. */

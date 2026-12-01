@@ -13,7 +13,7 @@
 	import { plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import LangButtons from '#lib/components/LangButtons.svelte';
+	import LangPicker from '#lib/components/LangPicker.svelte';
 	import { consentDefaults, consentProblem } from '#lib/logic/inbox';
 	import { byOrder, byScopeOrder } from '#lib/logic/people';
 	import { app } from '#lib/state/app.svelte';
@@ -112,9 +112,7 @@
 <div class="wrap">
 	<div class="cbar">
 		<div class="brand"><div class="logo sm" aria-hidden="true"><BrandMark /></div><div><span class="own">Own</span>Health</div></div>
-		<div class="seg" role="group" aria-label={t('lang_label')}>
-			<LangButtons />
-		</div>
+		<LangPicker />
 	</div>
 	{#if refusedCode}
 		<div class="card" role="alert">
