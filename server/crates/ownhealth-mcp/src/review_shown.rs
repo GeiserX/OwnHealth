@@ -160,7 +160,19 @@ pub async fn opens_document(conn: &mut PgConnection, item: &ReviewItem, perm: &P
     match (item.kind.as_str(), item.document_id) {
         (ownhealth_core::review::MCP_CHANGE_KIND, _) => {
             let sources = item.context_src_ids.as_deref().unwrap_or_default();
-            crate::tools::change::review_sources_visible(conn, &perm.own_only(), sources).await
+            let own = perm.own_only();
+            if !crate::tools::change::review_sources_visible(&mut *conn, &own, sources).await? {
+                return Ok(false);
+            }
+            let Ok(change) = serde_json::from_value::<ownhealth_core::review::McpChange>(item.payload.clone()) else {
+                return Ok(false);
+            };
+            for id in change.required_documents {
+                if !crate::tools::change::required_document_opens(&mut *conn, &own, id).await? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         ("fhir_unmapped_summary", Some(doc)) => ownhealth_core::documents::file_opens(conn, perm, doc).await,
         _ => Ok(true),

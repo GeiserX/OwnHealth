@@ -389,6 +389,7 @@ static PROCEDURE: ChangeDomain = ChangeDomain {
                 manage: false,
                 checks: Vec::new(),
                 previous_fields: candidate.before,
+                required_documents: Vec::new(),
             })
         })
     },
@@ -582,6 +583,15 @@ async fn apply_procedure(
     })
 }
 
+pub async fn required_document_opens(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    document: Uuid,
+) -> ownhealth_core::Result<bool> {
+    Ok(ownhealth_core::documents::file_opens(&mut *conn, perm, document).await?
+        || ownhealth_core::family::ancestors::evidence_opens(conn, perm, document).await?)
+}
+
 pub async fn accept_queued(
     conn: &mut PgConnection,
     runtime: &ownhealth_core::Runtime,
@@ -609,6 +619,11 @@ pub async fn accept_queued(
         || !shows_mcp_change(&item, &permission)
     {
         return Err(v2::scope_missing().into());
+    }
+    for &id in &change.required_documents {
+        if !required_document_opens(&mut *conn, &permission, id).await? {
+            return Err(unknown().into());
+        }
     }
     let event = |action| {
         let mut e = ownhealth_core::audit::AuditEvent::new("user", "ui", action);

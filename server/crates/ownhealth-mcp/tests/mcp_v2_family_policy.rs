@@ -31,6 +31,7 @@ async fn seed_visible_branch(w: &World, pid: Uuid) -> anyhow::Result<(Uuid, Stri
         code: None,
         onset_age: Some(42),
         onset_approx: false,
+        ..FamilyCondition::default()
     }];
     let m = family::add(&mut tx, &mother, &manual_src(pid), "person", None, None).await?;
     let e = family::add_edge(
@@ -63,6 +64,7 @@ async fn seed_sensitive_branch(w: &World, pid: Uuid, child_id: Uuid) -> anyhow::
         code: None,
         onset_age: Some(58),
         onset_approx: false,
+        ..FamilyCondition::default()
     }];
     let m = family::add(&mut tx, &gm, &manual_src(pid), "person", None, None).await?;
     let e = family::add_edge(
@@ -600,6 +602,7 @@ async fn linked_relative(
         code: None,
         onset_age: Some(42),
         onset_approx: false,
+        ..FamilyCondition::default()
     });
     let mut conn = w.conn().await?;
     Ok(family::add(
@@ -1028,5 +1031,244 @@ async fn patterns_report_members_withheld_by_source_scope() -> R {
     let patterns = family_view(&client, json!({"profile": "alex", "view": "patterns"})).await?;
     assert_eq!(members["withheld"]["by_scope"], json!(["genome"]));
     assert_eq!(patterns["withheld"], members["withheld"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn family_attachment_reads_and_review_recheck_the_file_grant() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let full = w.connect(&w.tok().await?).await?;
+    let tok = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let narrow = w.connect(&tok).await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mut limited = owner.clone();
+    limited.scopes.remove("read:sensitive");
+    let added = proposal(&full, member_change("add", None, json!({
+        "relationship": "GGRMTH",
+        "display_name": "Elda Valegrove",
+        "born_date": "1881-05",
+        "born_precision": "month",
+        "born_place": "Willow Sound",
+        "death_date": "1962",
+        "death_precision": "year",
+        "death_place": "Kestrin Harbor",
+        "notes": "Registry request R-12.",
+        "conditions": [{"condition_kind": "mi", "source_note": "Certificate X-22, Willow Sound", "contributed_to_death": true}]
+    }))).await?;
+    let members = review(&w, &owner, added).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let member_id = members[0];
+    let args = json!({"profile": "alex", "view": "members", "id": member_id});
+    let before = family_view(&narrow, args.clone()).await?;
+    let row = &before["data"]["items"][0];
+    let fields = &row["fields"];
+    assert_eq!(fields["born_date"], "1881-05");
+    assert_eq!(fields["born_precision"], "month");
+    assert_eq!(fields["death_precision"], "year");
+    assert_eq!(fields["born_place"]["trust"], "untrusted_text");
+    assert_eq!(fields["born_place"]["text"], "Willow Sound");
+    assert_eq!(fields["death_place"]["text"], "Kestrin Harbor");
+    assert_eq!(fields["notes"]["text"], "Registry request R-12.");
+    assert_eq!(fields["conditions"][0]["contributed_to_death"], true);
+    assert_eq!(
+        fields["conditions"][0]["source_note"]["text"],
+        "Certificate X-22, Willow Sound"
+    );
+    assert!(fields.get("documents").is_none());
+    let full_before = family_view(&full, args.clone()).await?;
+    let full_row = &full_before["data"]["items"][0];
+    let attach_args = member_change("correct", Some(full_row), json!({"attach_document_ids": [w.doc_id]}));
+    let attach = proposal(&full, attach_args).await?;
+
+    let mut c = w.conn().await?;
+    let view = ownhealth_core::access::effective_permission(&mut c, &limited, pid).await?;
+    let item = ownhealth_core::review::get_item(&mut c, attach)
+        .await?
+        .context("proposal")?;
+    assert!(ownhealth_mcp::review_shown::opens_document(&mut c, &item, &view).await?);
+    sqlx::query(
+        "update document set flags = coalesce(flags, '{}') || jsonb_build_object('sensitive', true) where id = $1",
+    )
+    .bind(w.doc_id)
+    .execute(&mut *c)
+    .await?;
+    assert!(!ownhealth_mcp::review_shown::opens_document(&mut c, &item, &view).await?);
+    assert!(matches!(review(&w, &limited, attach).await?, Err(Fail::Tool(e)) if e.code == "unknown"));
+    sqlx::query("insert into family_member_document values ($1, $2)")
+        .bind(member_id)
+        .bind(w.doc_id)
+        .execute(&mut *c)
+        .await?;
+    let after = family_view(&narrow, args.clone()).await?;
+    for key in ["data", "next_cursor", "withheld"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+    let full_data = family_view(&full, args).await?;
+    assert_eq!(
+        full_data["data"]["items"][0]["fields"]["documents"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert!(
+        full_data["data"]["items"][0]["fields"]["documents"][0]["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("doc_"))
+    );
+    let next = review(&w, &owner, attach)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let current = family_view(&full, json!({"profile": "alex", "id": next})).await?;
+    assert_eq!(
+        current["data"]["items"][0]["fields"]["documents"],
+        full_data["data"]["items"][0]["fields"]["documents"]
+    );
+    assert!(matches!(review(&w, &limited, attach).await?, Err(Fail::Tool(e)) if e.code == "unknown"));
+    let row = &current["data"]["items"][0];
+    let doc_id = row["fields"]["documents"][0]["id"]
+        .as_str()
+        .context("visible document handle")?;
+    let detached = proposal(
+        &full,
+        member_change("correct", Some(row), json!({"detach_document_ids": [doc_id]})),
+    )
+    .await?;
+    let member = review(&w, &owner, detached)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let current = family_view(&full, json!({"profile": "alex", "id": member})).await?;
+    assert!(current["data"]["items"][0]["fields"].get("documents").is_none());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_ancestor_proposals_use_staged_evidence_and_hide_sensitive_links() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let sam = w.pid("sam");
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let sam_token = w
+        .token(Tok {
+            user: "sam",
+            profiles: vec!["sam"],
+            scopes: scopes(&["read:records", "write:propose"]),
+            ..Tok::default()
+        })
+        .await?;
+    let limited = w.connect(&sam_token).await?;
+    let mut data = json!({
+        "relationship": "GGRPRN", "ancestor_record": true, "display_name": "Liora Valegrove",
+        "death_date": "1962", "notes": "Willow Sound certificate",
+        "sensitivity": ["mental_health"],
+        "attach_document_ids": [w.doc_id]
+    });
+    let blocked = agent
+        .call("propose_change", member_change("add", None, data.clone()))
+        .await?
+        .err();
+    assert_eq!(blocked["code"], "unknown", "{blocked}");
+    let before = family_view(&limited, json!({"profile":"sam", "limit": 1})).await?;
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_document
+            (staged_profile_id, uploaded_by, blob_sha256, filename, mime, size_bytes)
+         select $1, $2, blob_sha256, 'willow-evidence.pdf', mime, size_bytes from document where id = $3 returning id",
+    )
+    .bind(alex)
+    .bind(w.user("alex"))
+    .bind(w.doc_id)
+    .fetch_one(&w.db.pool)
+    .await?;
+    let evidence = json!({"profile": "alex", "view": "staged_evidence"});
+    let staged = family_view(&agent, evidence.clone()).await?;
+    assert_eq!(staged["data"]["items"][0]["id"], json!(doc));
+    data["attach_document_ids"] = json!([doc]);
+    let proposed = proposal(&agent, member_change("add", None, data)).await?;
+    let added = review(&w, &owner, proposed)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let rows = family_view(&agent, json!({"profile":"alex", "id":added})).await?;
+    assert_eq!(rows["data"]["items"][0]["fields"]["shared"], true);
+    assert_eq!(rows["data"]["items"][0]["fields"]["documents"][0]["id"], json!(doc));
+    let staged = family_view(&agent, evidence).await?;
+    assert_eq!(staged["data"]["items"], json!([]));
+    let mut c = w.conn().await?;
+    let member = family::get(&mut c, added).await?.context("shared link")?;
+    family::ancestors::link_descendant(&mut c, &member, sam, "MGRMTH", w.user("alex"), &manual_src(sam)).await?;
+    let after = family_view(&limited, json!({"profile":"sam", "limit": 1})).await?;
+    for key in ["data", "withheld", "next_cursor"] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    let local_src: String = sqlx::query_scalar(
+        "select src_id from family_member where profile_id = $1 and ancestor_id = $2 and status = 'current'",
+    )
+    .bind(sam)
+    .bind(member.ancestor_id)
+    .fetch_one(&mut *c)
+    .await?;
+    let unrelated = limited
+        .call("get_source", json!({"src_id": member.src_id}))
+        .await?
+        .err();
+    let hidden = limited.call("get_source", json!({"src_id": local_src})).await?.err();
+    assert_eq!(hidden, unrelated);
+    assert_eq!(hidden["code"], "unknown");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_evidence_pages_and_audits_only_the_uploaders_visible_files() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let sam = w.pid("sam");
+    let user = w.user("alex");
+    let token = w
+        .token(Tok {
+            profiles: vec!["alex", "sam"],
+            scopes: scopes(&["read:records", "write:propose"]),
+            ..Tok::default()
+        })
+        .await?;
+    let agent = w.connect(&token).await?;
+    let call = json!({"profile": "alex", "view": "staged_evidence", "limit": 1});
+    let upload = |profile: Uuid, uploader: Uuid, sensitive: bool| {
+        sqlx::query_scalar::<_, Uuid>(
+            "insert into family_ancestor_document
+               (staged_profile_id, uploaded_by, blob_sha256, filename, mime, size_bytes, sensitivity)
+             select $1, $2, blob_sha256, 'fern-cove-evidence.pdf', mime, size_bytes, $3
+             from document where id = $4 returning id",
+        )
+        .bind(profile)
+        .bind(uploader)
+        .bind(sensitive)
+        .bind(w.doc_id)
+        .fetch_one(&w.db.pool)
+    };
+    let visible = upload(alex, user, false).await?;
+    let before = family_view(&agent, call.clone()).await?;
+    assert_eq!(before["data"]["items"][0]["id"], json!(visible));
+    assert_eq!(before["data"]["items"][0]["filename"]["text"], "fern-cove-evidence.pdf");
+    assert!(before["next_cursor"].is_null());
+    let hidden = [
+        upload(alex, w.user("sam"), false).await?,
+        upload(sam, user, false).await?,
+        upload(alex, user, true).await?,
+    ];
+    let after = family_view(&agent, call).await?;
+    for key in ["data", "withheld", "next_cursor"] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    let audit: Vec<Vec<String>> = sqlx::query_scalar(
+        "select resource_ids from audit_event
+         where tool = 'get_family_history' and resource_type = 'family_ancestor_document'",
+    )
+    .fetch_all(&w.db.pool)
+    .await?;
+    assert_eq!(audit, vec![vec![visible.to_string()]; 2]);
+    for id in hidden {
+        assert!(!after.to_string().contains(&id.to_string()));
+    }
     Ok(())
 }

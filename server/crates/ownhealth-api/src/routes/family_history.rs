@@ -31,14 +31,18 @@
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Datelike;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
-use ownhealth_core::family::{self, Catalog, DerivedPlacement, EdgeIn, FamilyEdge, LinkChange, Member, MemberIn};
+use ownhealth_core::family::ancestors;
+use ownhealth_core::family::{
+    self, Catalog, DerivedPlacement, EdgeIn, FamilyDocument, FamilyEdge, LinkChange, Member, MemberIn,
+};
 use ownhealth_core::gedcom;
 use ownhealth_core::langs::LANGS;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -53,6 +57,19 @@ pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/profiles/{p}/family", get(list).post(add))
         .route("/profiles/{p}/family/{id}", axum::routing::put(update).delete(retract))
+        .route("/profiles/{p}/family/documents", get(document_choices))
+        .route("/profiles/{p}/family/{id}/descendants", post(share_ancestor))
+        .route(
+            "/profiles/{p}/family/evidence",
+            get(staged_evidence)
+                .post(stage_ancestor_document)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/profiles/{p}/family/{id}/documents",
+            post(upload_ancestor_document).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route("/profiles/{p}/family/{id}/documents/{doc}", get(ancestor_file))
         .route("/profiles/{p}/family/edges", post(add_edge))
         .route(
             "/profiles/{p}/family/edges/{id}",
@@ -157,6 +174,8 @@ struct Shown {
     member: Member,
     /// `Some` when linked and readable; a linked row that is not readable is masked.
     linked: Option<(String, String)>,
+    documents: Vec<FamilyDocument>,
+    can_edit_shared: bool,
 }
 
 impl Shown {
@@ -175,21 +194,32 @@ impl Shown {
         }
     }
 
-    fn out(&self) -> Value {
+    fn out(&self, can_read: bool) -> Value {
         let m = &self.member;
-        let masked = self.masked();
+        let masked = self.masked() || !can_read;
         let hide = |v: Value| if masked { Value::Null } else { v };
         json!({
             "id": m.id,
             "relationship": m.relationship,
             "display_name": hide(json!(m.display_name)),
-            "name": self.name(),
+            "name": if can_read { self.name() } else { Value::Null },
             "sex_at_birth": m.sex_at_birth,
             "born_year": hide(json!(m.born_year)),
-            "deceased": m.deceased,
+            "deceased": can_read && m.deceased,
             "death_age": hide(json!(m.death_age)),
+            "born_date": hide(json!(m.born_date)),
+            "born_precision": hide(json!(m.born_precision)),
+            "born_place": hide(json!(m.born_place)),
+            "death_date": hide(json!(m.death_date)),
+            "death_precision": hide(json!(m.death_precision)),
+            "death_place": hide(json!(m.death_place)),
+            "notes": hide(json!(m.notes)),
+            "documents": self.documents,
             "conditions": if masked { json!([]) } else { json!(m.conditions.0) },
             "sensitivity": m.sensitivity,
+            "shared": !masked && m.ancestor_id.is_some(),
+            "shared_revision": hide(json!(m.ancestor_revision)),
+            "can_edit_shared": self.can_edit_shared,
             "linked": m.linked_profile_id.is_some(),
             "linked_profile": self.linked.as_ref().map(|(slug, name)| json!({"slug": slug, "display_name": name})),
             "masked": masked,
@@ -211,7 +241,22 @@ async fn shown(conn: &mut PgConnection, principal: &Principal, perm: &Permission
             Some(id) => readable(&mut *conn, principal, id, true).await?,
             None => None,
         };
-        out.push(Shown { member, linked });
+        if member.ancestor_id.is_some()
+            && (!perm.own_scopes.contains("read:records")
+                || (!member.sensitivity.is_empty() && !perm.own_only().may_read_sensitive("read:records")))
+        {
+            continue;
+        }
+        let can_edit_shared = match (member.ancestor_id, principal.user_id) {
+            (Some(id), Some(user)) if perm.can("write") => ancestors::can_edit(&mut *conn, id, user).await?,
+            _ => false,
+        };
+        out.push(Shown {
+            member,
+            linked,
+            documents: Vec::new(),
+            can_edit_shared,
+        });
     }
     Ok(out)
 }
@@ -262,13 +307,44 @@ async fn link_target(conn: &mut PgConnection, principal: &Principal, v: &Value) 
     Ok(Some(id))
 }
 
-fn member_in(profile_id: Uuid, body: &Map<String, Value>) -> Result<MemberIn, ApiError> {
+fn member_in(profile_id: Uuid, body: &Map<String, Value>, old: Option<&Member>) -> Result<MemberIn, ApiError> {
     let mut data: Map<String, Value> = body
         .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "linked_profile" | "reason" | "profile_id" | "fhir"))
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "linked_profile"
+                    | "reason"
+                    | "profile_id"
+                    | "fhir"
+                    | "attach_document_ids"
+                    | "detach_document_ids"
+                    | "shared"
+                    | "shared_revision"
+            )
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     data.insert("profile_id".into(), json!(profile_id));
+    if let Some(old) = old {
+        let legacy_birth_change =
+            !data.contains_key("born_date") && data.get("born_year").is_some_and(|v| v != &json!(old.born_year));
+        if !legacy_birth_change {
+            data.entry("born_date").or_insert_with(|| json!(old.born_date));
+            if data.get("born_date") == Some(&json!(old.born_date)) {
+                data.entry("born_precision")
+                    .or_insert_with(|| json!(old.born_precision));
+            }
+        }
+        data.entry("born_place").or_insert_with(|| json!(old.born_place));
+        data.entry("death_date").or_insert_with(|| json!(old.death_date));
+        if data.get("death_date") == Some(&json!(old.death_date)) {
+            data.entry("death_precision")
+                .or_insert_with(|| json!(old.death_precision));
+        }
+        data.entry("death_place").or_insert_with(|| json!(old.death_place));
+        data.entry("notes").or_insert_with(|| json!(old.notes));
+    }
     let m: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| bad_input(e.to_string()))?;
     m.normalized().map_err(|e| bad_input(e.to_string()))
 }
@@ -313,6 +389,9 @@ async fn editable(
         .filter(|m| m.profile_id == perm.profile.id && m.status == "current");
     let m = m.ok_or_else(unknown)?;
     // a change needs read:sensitive on the caller's own grant: emergency access only reads
+    if m.ancestor_id.is_some() && !perm.own_scopes.contains("read:records") {
+        return Err(unknown());
+    }
     if !m.sensitivity.is_empty() && !perm.own_only().may_read_sensitive("read:records") {
         return Err(unknown());
     }
@@ -329,13 +408,111 @@ async fn editable(
     Ok(m)
 }
 
-async fn one(conn: &mut PgConnection, principal: &Principal, id: Uuid) -> Result<Value, ApiError> {
+async fn fill_documents(conn: &mut PgConnection, perm: &Permission, row: &mut Shown) -> Result<(), ApiError> {
+    if !row.masked()
+        && perm.has("read:records")
+        && (row.member.sensitivity.is_empty() || perm.may_read_sensitive("read:records"))
+    {
+        row.documents = match row.member.ancestor_id {
+            Some(id) if perm.own_scopes.contains("read:records") => {
+                ancestors::documents(conn, id, perm.own_only().may_read_sensitive("read:records")).await?
+            }
+            Some(_) => Vec::new(),
+            None => family::visible_documents(conn, perm, row.member.id).await?,
+        };
+    }
+    Ok(())
+}
+
+async fn one(conn: &mut PgConnection, principal: &Principal, perm: &Permission, id: Uuid) -> Result<Value, ApiError> {
     let member = family::get(&mut *conn, id).await?.ok_or_else(unknown)?;
     let linked = match member.linked_profile_id {
         Some(l) => readable(&mut *conn, principal, l, false).await?,
         None => None,
     };
-    Ok(Shown { member, linked }.out())
+    let can_edit_shared = match (member.ancestor_id, principal.user_id) {
+        (Some(id), Some(user)) if perm.can("write") && perm.own_scopes.contains("read:records") => {
+            ancestors::can_edit(&mut *conn, id, user).await?
+        }
+        _ => false,
+    };
+    let mut row = Shown {
+        member,
+        linked,
+        documents: Vec::new(),
+        can_edit_shared,
+    };
+    let own = perm.own_only();
+    fill_documents(conn, &own, &mut row).await?;
+    Ok(row.out(own.has("read:records")))
+}
+
+fn document_ids(body: &Map<String, Value>, key: &str) -> Result<Vec<Uuid>, ApiError> {
+    let Some(value) = body.get(key) else {
+        return Ok(Vec::new());
+    };
+    let ids: Vec<Uuid> = serde_json::from_value(value.clone()).map_err(|_| bad_input("Expected document IDs."))?;
+    if ids.len() > family::MAX_DOCUMENT_CHANGES {
+        return Err(bad_input("Too many document IDs."));
+    }
+    Ok(ids)
+}
+
+async fn wanted_documents(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    body: &Map<String, Value>,
+    key: &str,
+) -> Result<Vec<Uuid>, ApiError> {
+    let ids = document_ids(body, key)?;
+    for &id in &ids {
+        if !perm.has("read:records") || !ownhealth_core::documents::file_opens(&mut *conn, perm, id).await? {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "No such document."));
+        }
+    }
+    Ok(ids)
+}
+
+async fn document_choices(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(p): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Answer {
+    let search = q.get("q").map_or("", |s| s.trim());
+    if search.chars().count() > 200 {
+        return Err(bad_input("q: at most 200 characters."));
+    }
+    let mut tx = rt.pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let perm = caller
+        .require(&mut tx, &p, Some("read:records"), Some("write"))
+        .await?
+        .own_only();
+    if !perm.has("read:records") {
+        return Err(unknown());
+    }
+    let candidates = sqlx::query_as::<_, FamilyDocument>(
+        "select id, filename, collected_at from document where profile_id = $1
+         and ($2 = '' or strpos(lower(filename), lower($2)) > 0) order by created_at desc, id",
+    )
+    .bind(perm.profile.id)
+    .bind(search)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut documents = Vec::new();
+    for doc in candidates {
+        if ownhealth_core::documents::file_opens(&mut tx, &perm, doc.id).await? {
+            documents.push(doc);
+            if documents.len() == 30 {
+                break;
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok((StatusCode::OK, Json(json!({"items": documents}))))
 }
 
 // ------------------------------------------------------------------ handlers ----
@@ -377,7 +554,10 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) 
         .await?;
     let read_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
-    let rows = shown(&mut tx, &caller.0, &perm).await?;
+    let mut rows = shown(&mut tx, &caller.0, &perm).await?;
+    for row in &mut rows {
+        fill_documents(&mut tx, &perm, row).await?;
+    }
     let all_edges = family::list_edges(&mut tx, perm.profile.id).await?;
     let edges = visible_edges(&rows, &all_edges);
     let ids: Vec<String> = rows.iter().map(|r| r.member.id.to_string()).collect();
@@ -390,7 +570,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) 
     let items: Vec<Value> = rows
         .iter()
         .map(|r| {
-            let mut v = r.out();
+            let mut v = r.out(true);
             if let (Some(obj), Some(pl)) = (v.as_object_mut(), placed.get(&r.member.id)) {
                 obj.insert("generation".into(), json!(pl.generation));
                 obj.insert("degree".into(), json!(pl.degree));
@@ -415,7 +595,12 @@ async fn add(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
-    let member = member_in(perm.profile.id, &body)?;
+    let member = member_in(perm.profile.id, &body, None)?;
+    let own = perm.own_only();
+    if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
+        return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
+    }
+    lock_profile(&mut tx, perm.profile.id).await?;
     let link = match body.get("linked_profile") {
         Some(v) => link_target(&mut tx, &caller.0, v).await?,
         None => None,
@@ -423,9 +608,36 @@ async fn add(
     if let Some(l) = link {
         linked_once(&mut tx, perm.profile.id, l, None).await?;
     }
-    let done = family::add(&mut tx, &member, &src(&caller.0, perm.profile.id), "person", None, link).await?;
+    let create_shared = match body.get("shared") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad_input("shared: expected a boolean.")),
+    };
+    let source = src(&caller.0, perm.profile.id);
+    let done = if create_shared {
+        if !own.has("read:records") || link.is_some() || !document_ids(&body, "detach_document_ids")?.is_empty() {
+            return Err(bad_input(
+                "Shared ancestors use their own documents and a descendant link.",
+            ));
+        }
+        let user = caller.0.user_id.ok_or_else(unknown)?;
+        let added = ancestors::create(&mut tx, &member, &source, "person", Some(user)).await?;
+        let ancestor = family::get(&mut tx, added.id)
+            .await?
+            .and_then(|row| row.ancestor_id)
+            .ok_or_else(unknown)?;
+        let staged = document_ids(&body, "attach_document_ids")?;
+        ancestors::change_documents(&mut tx, &own, ancestor, user, &staged, &[]).await?;
+        added
+    } else {
+        let attach = wanted_documents(&mut tx, &own, &body, "attach_document_ids").await?;
+        let detach = wanted_documents(&mut tx, &own, &body, "detach_document_ids").await?;
+        let added = family::add(&mut tx, &member, &source, "person", None, link).await?;
+        family::change_documents(&mut tx, added.id, &attach, &detach, true).await?;
+        added
+    };
     audit(&mut tx, &caller.0, &perm, "write", &[done.id.to_string()]).await?;
-    let out = one(&mut tx, &caller.0, done.id).await?;
+    let out = one(&mut tx, &caller.0, &perm, done.id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(out)))
 }
@@ -441,8 +653,89 @@ async fn update(
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
     let unlink = body.get("linked_profile") == Some(&Value::Null);
+    lock_profile(&mut tx, perm.profile.id).await?;
     let old = editable(&mut tx, &caller.0, &perm, &id, unlink).await?;
-    let member = member_in(perm.profile.id, &body)?;
+    let keep = match old.linked_profile_id {
+        Some(l) if unlink => readable(&mut tx, &caller.0, l, false).await?.is_some(),
+        _ => true,
+    };
+    let member = member_in(perm.profile.id, &body, keep.then_some(&old))?;
+    let own = perm.own_only();
+    if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
+        return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
+    }
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or("corrected")
+        .to_string();
+    if let Some(ancestor) = old.ancestor_id {
+        if body.get("linked_profile").is_some_and(|value| !value.is_null()) {
+            return Err(bad_input("A shared ancestor has their own record."));
+        }
+        if let Some(value) = body.get("shared_revision")
+            && value != &json!(old.ancestor_revision)
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "stale_version",
+                "The shared relative has changed.",
+            ));
+        }
+        let user = caller.0.user_id.ok_or_else(unknown)?;
+        ancestors::correct(&mut tx, &old, &member, user).await?;
+        ancestors::change_documents(
+            &mut tx,
+            &own,
+            ancestor,
+            user,
+            &document_ids(&body, "attach_document_ids")?,
+            &document_ids(&body, "detach_document_ids")?,
+        )
+        .await?;
+        audit(&mut tx, &caller.0, &perm, "correct", &[old.id.to_string()]).await?;
+        let out = one(&mut tx, &caller.0, &perm, old.id).await?;
+        tx.commit().await?;
+        return Ok((StatusCode::OK, Json(out)));
+    }
+    if body.get("shared") == Some(&Value::Bool(true)) {
+        if !own.has("read:records")
+            || body.get("linked_profile").is_some_and(|value| !value.is_null())
+            || !document_ids(&body, "detach_document_ids")?.is_empty()
+        {
+            return Err(bad_input("Shared ancestors use their own evidence."));
+        }
+        let user = caller.0.user_id.ok_or_else(unknown)?;
+        let done = ancestors::promote(&mut tx, &old, &member, &src(&caller.0, perm.profile.id), user, &reason).await?;
+        let ancestor = family::get(&mut tx, done.id)
+            .await?
+            .and_then(|row| row.ancestor_id)
+            .ok_or_else(unknown)?;
+        ancestors::change_documents(
+            &mut tx,
+            &own,
+            ancestor,
+            user,
+            &document_ids(&body, "attach_document_ids")?,
+            &[],
+        )
+        .await?;
+        audit(
+            &mut tx,
+            &caller.0,
+            &perm,
+            "correct",
+            &[old.id.to_string(), done.id.to_string()],
+        )
+        .await?;
+        let out = one(&mut tx, &caller.0, &perm, done.id).await?;
+        tx.commit().await?;
+        return Ok((StatusCode::OK, Json(out)));
+    }
+    let attach = wanted_documents(&mut tx, &own, &body, "attach_document_ids").await?;
+    let detach = wanted_documents(&mut tx, &own, &body, "detach_document_ids").await?;
     let link = match body.get("linked_profile") {
         None => LinkChange::Keep,
         Some(v) => match link_target(&mut tx, &caller.0, v).await? {
@@ -453,13 +746,6 @@ async fn update(
             None => LinkChange::Remove,
         },
     };
-    let reason = body
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .unwrap_or("corrected")
-        .to_string();
     let done = family::supersede(
         &mut tx,
         old.id,
@@ -470,6 +756,7 @@ async fn update(
         link,
     )
     .await?;
+    family::change_documents(&mut tx, done.id, &attach, &detach, keep).await?;
     audit(
         &mut tx,
         &caller.0,
@@ -478,9 +765,240 @@ async fn update(
         &[old.id.to_string(), done.id.to_string()],
     )
     .await?;
-    let out = one(&mut tx, &caller.0, done.id).await?;
+    let out = one(&mut tx, &caller.0, &perm, done.id).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(out)))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DescendantIn {
+    profile: String,
+    relationship: String,
+    editor: Option<bool>,
+}
+
+async fn share_ancestor(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, id)): Path<(String, String)>,
+    Json(input): Json<DescendantIn>,
+) -> Result<StatusCode, ApiError> {
+    let mut tx = rt.pool.begin().await?;
+    let perm = caller
+        .require(&mut tx, &p, Some("read:records"), Some("write"))
+        .await?
+        .own_only();
+    let member = editable(&mut tx, &caller.0, &perm, &id, false).await?;
+    let ancestor = member.ancestor_id.ok_or_else(unknown)?;
+    let user = caller.0.user_id.ok_or_else(unknown)?;
+    if !ancestors::can_edit(&mut tx, ancestor, user).await? {
+        return Err(unknown());
+    }
+    let target = match Uuid::parse_str(&input.profile) {
+        Ok(pid) => ownhealth_core::access::get_profile(&mut tx, pid).await?,
+        Err(_) => {
+            ownhealth_core::access::get_profile_by_slug(&mut tx, perm.profile.household_id, &input.profile).await?
+        }
+    };
+    let target = target
+        .filter(|target| target.household_id == perm.profile.household_id && target.user_id.is_some())
+        .ok_or_else(unknown)?;
+    ancestors::link_descendant(
+        &mut tx,
+        &member,
+        target.id,
+        &input.relationship,
+        user,
+        &src(&caller.0, target.id),
+    )
+    .await?;
+    if let Some(edit) = input.editor {
+        ancestors::set_editor(&mut tx, ancestor, user, target.id, edit).await?;
+    }
+    audit(&mut tx, &caller.0, &perm, "share", &[member.id.to_string()]).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn shared_for(conn: &mut PgConnection, perm: &Permission, raw: &str) -> Result<Member, ApiError> {
+    let id = Uuid::parse_str(raw).map_err(|_| unknown())?;
+    family::get(conn, id)
+        .await?
+        .filter(|row| {
+            row.profile_id == perm.profile.id
+                && row.status == "current"
+                && row.ancestor_id.is_some()
+                && perm.has("read:records")
+                && (row.sensitivity.is_empty() || perm.may_read_sensitive("read:records"))
+        })
+        .ok_or_else(unknown)
+}
+
+async fn upload_ancestor_document(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, id)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    mut multipart: Multipart,
+) -> Answer {
+    let mut tx = rt.pool.begin().await?;
+    let perm = caller
+        .require(&mut tx, &p, Some("read:records"), Some("write"))
+        .await?
+        .own_only();
+    let member = shared_for(&mut tx, &perm, &id).await?;
+    let ancestor = member.ancestor_id.ok_or_else(unknown)?;
+    let user = caller.0.user_id.ok_or_else(unknown)?;
+    let sensitive = query.get("sensitive").is_some_and(|s| s == "true");
+    if (sensitive && !perm.may_read_sensitive("read:records")) || !ancestors::can_edit(&mut tx, ancestor, user).await? {
+        return Err(unknown());
+    }
+    let result = store_ancestor_document(&rt, &mut tx, &mut multipart, Some(ancestor), None, user, sensitive).await?;
+    audit(&mut tx, &caller.0, &perm, "write", &[member.id.to_string()]).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(json!(result))))
+}
+
+async fn staged_evidence(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) -> Answer {
+    let mut tx = rt.pool.begin().await?;
+    let own = caller
+        .require(&mut tx, &p, Some("read:records"), Some("write"))
+        .await?
+        .own_only();
+    if !own.has("read:records") {
+        return Err(unknown());
+    }
+    let user = caller.0.user_id.ok_or_else(unknown)?;
+    let docs = ancestors::staged_documents(
+        &mut tx,
+        own.profile.id,
+        user,
+        own.may_read_sensitive("read:records"),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::OK, Json(json!({"items": docs}))))
+}
+
+async fn stage_ancestor_document(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(p): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    mut multipart: Multipart,
+) -> Answer {
+    let mut tx = rt.pool.begin().await?;
+    let own = caller
+        .require(&mut tx, &p, Some("read:records"), Some("write"))
+        .await?
+        .own_only();
+    let sensitive = query.get("sensitive").is_some_and(|flag| flag == "true");
+    if !own.has("read:records") || (sensitive && !own.may_read_sensitive("read:records")) {
+        return Err(unknown());
+    }
+    let user = caller.0.user_id.ok_or_else(unknown)?;
+    let result = store_ancestor_document(
+        &rt,
+        &mut tx,
+        &mut multipart,
+        None,
+        Some(own.profile.id),
+        user,
+        sensitive,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(json!(result))))
+}
+
+async fn store_ancestor_document(
+    rt: &Runtime,
+    conn: &mut PgConnection,
+    multipart: &mut Multipart,
+    ancestor: Option<Uuid>,
+    staged_profile: Option<Uuid>,
+    user: Uuid,
+    sensitive: bool,
+) -> Result<FamilyDocument, ApiError> {
+    let field = multipart
+        .next_field()
+        .await
+        .map_err(|_| bad_input("Invalid upload."))?
+        .filter(|field| field.name() == Some("file"))
+        .ok_or_else(|| bad_input("Choose a file."))?;
+    let filename = field
+        .file_name()
+        .map(|name| name.chars().take(255).filter(|c| !c.is_control()).collect::<String>());
+    let bytes = field.bytes().await.map_err(|_| bad_input("Invalid upload."))?;
+    if bytes.is_empty() {
+        return Err(bad_input("Choose a file with content."));
+    }
+    let id = Uuid::new_v4();
+    let (hash, size) = rt
+        .blobs
+        .put_async(
+            ownhealth_core::blobs::BlobOwner::Pending(id),
+            std::io::Cursor::new(bytes),
+        )
+        .await
+        .map_err(ownhealth_core::Error::from)?;
+    sqlx::query(
+        "insert into family_ancestor_document
+           (id, ancestor_id, staged_profile_id, blob_sha256, filename, mime, size_bytes, sensitivity, uploaded_by)
+         values ($1, $2, $3, decode($4, 'hex'), $5, 'application/octet-stream', $6, $7, $8)",
+    )
+    .bind(id)
+    .bind(ancestor)
+    .bind(staged_profile)
+    .bind(hash)
+    .bind(&filename)
+    .bind(i64::try_from(size).map_err(|_| bad_input("The file is too large."))?)
+    .bind(sensitive)
+    .bind(user)
+    .execute(conn)
+    .await?;
+    Ok(FamilyDocument {
+        id,
+        filename,
+        collected_at: None,
+    })
+}
+
+async fn ancestor_file(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, id, raw_doc)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let mut tx = rt.pool.begin().await?;
+    let perm = caller
+        .require(&mut tx, &p, Some("read:records"), None)
+        .await?
+        .own_only();
+    let member = shared_for(&mut tx, &perm, &id).await?;
+    let ancestor = member.ancestor_id.ok_or_else(unknown)?;
+    let id = Uuid::parse_str(&raw_doc).map_err(|_| unknown())?;
+    let doc = ancestors::document(&mut tx, ancestor, id, perm.may_read_sensitive("read:records"))
+        .await?
+        .ok_or_else(unknown)?;
+    let (file, size) = rt
+        .blobs
+        .open_async(ownhealth_core::blobs::BlobOwner::Pending(doc.id), &doc.sha)
+        .await
+        .map_err(ownhealth_core::Error::from)?;
+    audit(&mut tx, &caller.0, &perm, "read", &[member.id.to_string()]).await?;
+    tx.commit().await?;
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    Ok((
+        super::documents::file_headers(&doc.mime),
+        [
+            (header::CONTENT_DISPOSITION, "attachment".to_string()),
+            (header::CONTENT_LENGTH, size.to_string()),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 async fn retract(
@@ -736,12 +1254,15 @@ async fn pedigree(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Strin
                     .iter()
                     .map(|c| {
                         let k = cat.condition(&c.kind);
-                        let row = json!({
+                        let mut row = json!({
                             "kind": c.kind,
                             "text": c.text,
                             "group": k.map(|k| k.group.as_str()),
                             "onset_age": c.onset_age, "onset_approx": c.onset_approx,
                         });
+                        if let Some(value) = c.contributed_to_death {
+                            row["contributed_to_death"] = json!(value);
+                        }
                         let row = with_texts(row, "", k.map(|k| k.names()).as_ref().map(|n| &n[..]));
                         with_texts(row, "short_", k.map(|k| k.shorts()).as_ref().map(|n| &n[..]))
                     })

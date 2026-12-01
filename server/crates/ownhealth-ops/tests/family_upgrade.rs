@@ -95,3 +95,53 @@ async fn a_030_database_migrates_and_gains_relatives_with_every_state_hash_kept(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn family_medical_history_migration_keeps_existing_versions_and_years() -> anyhow::Result<()> {
+    use ownhealth_core::family::{self, DatePrecision};
+    use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
+
+    let db = TestDb::empty().await?;
+    let all = embedded()?;
+    let old: Vec<_> = all.iter().filter(|m| m.version < 1381).cloned().collect();
+    migrate(&db.pool, &old).await?;
+    let mut c = db.pool.acquire().await?;
+    let demo = create_rivera_family(&mut c, "Valegrove migration").await?;
+    let pid = demo.profile("alex");
+    let src = ensure_src(&mut c, &SrcRef::New(SrcIn::manual(None)), Some(pid)).await?;
+    let fhir = serde_json::json!({
+        "resourceType": "FamilyMemberHistory",
+        "status": "completed",
+        "bornDate": "1847",
+        "deceasedAge": {"value": 61, "unit": "a", "code": "a", "system": "http://unitsofmeasure.org"}
+    });
+    let id: Uuid = sqlx::query_scalar(
+        "insert into family_member (profile_id, relationship, born_year, deceased, death_age, src_id, fhir)
+         values ($1, 'PGRFTH', 1847, true, 61, $2, $3) returning id",
+    )
+    .bind(pid)
+    .bind(&src)
+    .bind(&fhir)
+    .fetch_one(&mut *c)
+    .await?;
+    drop(c);
+    migrate(&db.pool, &all).await?;
+    let mut c = db.pool.acquire().await?;
+    let row = family::get(&mut c, id).await?.expect("same version after migration");
+    assert_eq!(row.born_year, Some(1847));
+    assert_eq!(row.born_date.as_deref(), Some("1847"));
+    assert_eq!(row.born_precision, Some(DatePrecision::Year));
+    assert_eq!(row.death_age, Some(61));
+    assert_eq!(row.src_id, src);
+    assert_eq!(row.status, "current");
+    assert!(row.ancestor_id.is_some());
+    let after: serde_json::Value = sqlx::query_scalar(
+        "select r.received_fhir from family_member m join family_ancestor a on a.id = m.ancestor_id
+         join family_ancestor_revision r on r.id = a.revision_id where m.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(after, fhir);
+    Ok(())
+}

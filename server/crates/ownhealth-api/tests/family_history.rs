@@ -78,6 +78,7 @@ fn mi_at(age: i32) -> FamilyCondition {
         code: None,
         onset_age: Some(age),
         onset_approx: false,
+        ..FamilyCondition::default()
     }
 }
 
@@ -1125,7 +1126,7 @@ async fn editable_edge_maps_inaccessible_endpoints_to_404_and_propagates_db_erro
     assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
 
     // Induce a real database failure on the endpoint query (family_member) after family_edge lookup succeeds.
-    sqlx::query("alter table family_member drop column sensitivity")
+    sqlx::query("alter table family_member drop column sensitivity cascade")
         .execute(&a.db.pool)
         .await?;
 
@@ -1265,5 +1266,312 @@ async fn retract_member_requires_read_sensitive_without_revealing_hidden_links()
             .any(|e| e["id"] == edge_id),
         "incident parent link must be retracted atomically with the member"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn family_documents_hide_existing_sensitive_attachments() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uri = "/profiles/alex/family";
+    let body = json!({
+        "relationship": "GGRPRN",
+        "display_name": "Iria Fernfield",
+        "born_date": "1874-03-01",
+        "born_precision": "day",
+        "born_place": "Brindle Fen",
+        "death_date": "1943-02-11",
+        "death_place": "Thimble Reach",
+        "notes": "Registry request logged.",
+        "conditions": [{"kind": "mi", "contributed_to_death": true, "source_note": "Fernfield Registry, reference FF-21."}]
+    });
+    let (status, member) = send(&a, "alex", "POST", uri, Some(body.clone())).await?;
+    assert_eq!(status, StatusCode::CREATED, "{member}");
+    assert_eq!(member["born_year"], 1874);
+    assert_eq!(member["death_age"], 68);
+    assert_eq!(member["death_precision"], "day");
+    assert_eq!(member["deceased"], true);
+    assert_eq!(member["conditions"][0]["contributed_to_death"], true);
+    let member_id: Uuid = member["id"].as_str().expect("created member id").parse()?;
+    let update = format!("{uri}/{member_id}");
+
+    let bytes = b"Fernfield synthetic certificate fixture";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
+    let mut c = a.db.pool.acquire().await?;
+    let doc = create_document(
+        &mut c,
+        &NewDocument {
+            filename: Some("fernfield-certificate.pdf"),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(pid),
+                &sha,
+                "application/pdf",
+                bytes.len() as i64,
+            )
+        },
+    )
+    .await?
+    .id;
+    sqlx::query("update document set flags = jsonb_build_object('sensitive', true) where id = $1")
+        .bind(doc)
+        .execute(&mut *c)
+        .await?;
+    set_grant(
+        &mut c,
+        a.family.user("sam"),
+        pid,
+        "caregiver",
+        Some(&scope_set(["read:summary", "read:records"])),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
+
+    let (_, before) = send(&a, "sam", "GET", uri, None).await?;
+    let mut attach = body.clone();
+    attach["attach_document_ids"] = json!([doc]);
+    let blocked_before = send(&a, "sam", "PUT", &update, Some(attach.clone())).await?;
+    assert_eq!(blocked_before.0, StatusCode::NOT_FOUND, "{blocked_before:?}");
+
+    sqlx::query("insert into family_member_document values ($1, $2)")
+        .bind(member_id)
+        .bind(doc)
+        .execute(&a.db.pool)
+        .await?;
+    let (_, after) = send(&a, "sam", "GET", uri, None).await?;
+    assert_eq!(before, after);
+    assert_eq!(after["items"][0]["documents"], json!([]));
+    let blocked_after = send(&a, "sam", "PUT", &update, Some(attach)).await?;
+    assert_eq!(blocked_before, blocked_after);
+
+    let picker = format!("{uri}/documents?q=fernfield");
+    let (status, hidden) = send(&a, "sam", "GET", &picker, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hidden["items"], json!([]));
+    let (_, visible) = send(&a, "alex", "GET", &picker, None).await?;
+    assert_eq!(visible["items"][0]["id"], json!(doc));
+
+    // Correcting a readable relative must carry forward their invisible attachments.
+    let mut corrected = body;
+    corrected["notes"] = json!("Receipt filed.");
+    let (status, changed) = send(&a, "sam", "PUT", &update, Some(corrected)).await?;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["documents"], json!([]));
+    let (_, owner) = send(&a, "alex", "GET", uri, None).await?;
+    assert_eq!(owner["items"][0]["id"], changed["id"]);
+    assert_eq!(owner["items"][0]["documents"][0]["id"], json!(doc));
+    let mut c = a.db.pool.acquire().await?;
+    set_grant(
+        &mut c,
+        a.family.user("sam"),
+        pid,
+        "caregiver",
+        Some(&scope_set(["read:summary"])),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
+    let changed_id = changed["id"].as_str().expect("successor id");
+    let (status, writer) = send(
+        &a,
+        "sam",
+        "PUT",
+        &format!("{uri}/{changed_id}"),
+        Some(json!({"relationship": "GGRPRN"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{writer}");
+    for key in [
+        "born_year",
+        "born_date",
+        "born_place",
+        "death_date",
+        "death_place",
+        "death_age",
+        "notes",
+    ] {
+        assert!(writer[key].is_null(), "{key}");
+    }
+    assert_eq!(writer["documents"], json!([]));
+    let (_, owner) = send(&a, "alex", "GET", uri, None).await?;
+    assert_eq!(owner["items"][0]["notes"], "Receipt filed.");
+    assert_eq!(owner["items"][0]["documents"][0]["id"], json!(doc));
+
+    let audit_ids: Vec<String> =
+        sqlx::query_scalar("select unnest(resource_ids) from audit_event where actor_id = $1 and tool = 'family'")
+            .bind(a.family.user("sam"))
+            .fetch_all(&a.db.pool)
+            .await?;
+    assert!(!audit_ids.contains(&doc.to_string()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_ancestor_download_and_corrections_follow_the_descendant_link_and_editor_acl() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let doc = Uuid::new_v4();
+    let bytes = b"Thimble Reach fictional certificate TR-9";
+    let sha =
+        a.rt.blobs
+            .put_async(BlobOwner::Pending(doc), std::io::Cursor::new(bytes))
+            .await?
+            .0;
+    sqlx::query(
+        "insert into family_ancestor_document
+            (id, staged_profile_id, uploaded_by, blob_sha256, filename, mime, size_bytes)
+         values ($1, $2, $3, decode($4, 'hex'), 'thimble-reach.pdf', 'application/octet-stream', $5)",
+    )
+    .bind(doc)
+    .bind(pid)
+    .bind(a.family.user("alex"))
+    .bind(sha)
+    .bind(bytes.len() as i64)
+    .execute(&a.db.pool)
+    .await?;
+
+    let mut c = a.db.pool.acquire().await?;
+    let aged = sqlx::query("update pending_key set created_at = now() - interval '2 days' where item_id = $1")
+        .bind(doc)
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(aged.rows_affected(), 1);
+    assert_eq!(a.rt.blobs.sweep_unkeyed(&mut c).await?, 0);
+    drop(c);
+
+    let (_, before) = send(&a, "sam", "GET", "/profiles/sam/family", None).await?;
+    let body = json!({
+        "relationship": "GGRFTH", "shared": true, "display_name": "Ansel Valegrove",
+        "born_date": "1879-03", "death_date": "1948",
+        "conditions": [{"kind": "mi", "contributed_to_death": true, "source_note": "Registry TR-9"}],
+        "attach_document_ids": [doc], "notes": "First recorded source."
+    });
+    let (status, created) = send(&a, "alex", "POST", "/profiles/alex/family", Some(body)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["shared"], true);
+    assert_eq!(created["documents"][0]["id"], json!(doc));
+    let id = created["id"].as_str().expect("created link id");
+    assert_eq!(send(&a, "sam", "GET", "/profiles/sam/family", None).await?.1, before);
+    let foreign_file = format!("/profiles/sam/family/{id}/documents/{doc}");
+    let unrelated = send(&a, "sam", "GET", &foreign_file, None).await?;
+    assert_eq!(unrelated.0, StatusCode::NOT_FOUND);
+
+    let share = format!("/profiles/alex/family/{id}/descendants");
+    let (status, reply) = send(
+        &a,
+        "alex",
+        "POST",
+        &share,
+        Some(json!({
+            "profile": "sam", "relationship": "PGRFTH"
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    let (_, shared) = send(&a, "sam", "GET", "/profiles/sam/family", None).await?;
+    let row = &shared["items"][0];
+    assert_eq!(row["relationship"], "PGRFTH");
+    assert_eq!(row["notes"], "First recorded source.");
+    assert_eq!(row["documents"][0]["id"], json!(doc));
+    assert_eq!(row["can_edit_shared"], false);
+    let other_id = row["id"].as_str().expect("recipient link id");
+    assert_ne!(id, other_id);
+    assert_eq!(send(&a, "sam", "GET", &foreign_file, None).await?, unrelated);
+    let local_file = format!("/profiles/sam/family/{other_id}/documents/{doc}");
+    let mut c = a.db.pool.acquire().await?;
+    assert_eq!(a.rt.blobs.sweep_unkeyed(&mut c).await?, 0);
+    drop(c);
+    assert_eq!(send(&a, "sam", "GET", &local_file, None).await?.0, StatusCode::OK);
+
+    let update = format!("/profiles/sam/family/{other_id}");
+    let change = json!({
+        "relationship": "PGRFTH", "shared_revision": row["shared_revision"],
+        "display_name": "Ansel Valegrove", "deceased": true,
+        "notes": "Original registry and a second receipt.",
+        "conditions": [{"kind": "mi", "contributed_to_death": true, "source_note": "Registry TR-9"}]
+    });
+    assert_eq!(
+        send(&a, "sam", "PUT", &update, Some(change.clone())).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &a,
+            "alex",
+            "POST",
+            &share,
+            Some(json!({
+                "profile": "sam", "relationship": "PGRFTH", "editor": true
+            }))
+        )
+        .await?
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, edited) = send(&a, "sam", "PUT", &update, Some(change)).await?;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let (_, from_alex) = send(&a, "alex", "GET", "/profiles/alex/family", None).await?;
+    let updated = &from_alex["items"][0];
+    assert_eq!(updated["notes"], edited["notes"]);
+    assert_eq!(updated["shared_revision"], edited["shared_revision"]);
+    assert_eq!(updated["relationship"], "GGRFTH");
+    assert_eq!(updated["born_date"], "1879-03");
+    assert_eq!(updated["documents"][0]["id"], json!(doc));
+    let one: i64 = sqlx::query_scalar("select count(*) from family_ancestor")
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(one, 1);
+    let duplicated: i64 =
+        sqlx::query_scalar("select count(*) from family_member where ancestor_id is not null and notes is not null")
+            .fetch_one(&a.db.pool)
+            .await?;
+    assert_eq!(duplicated, 0);
+
+    use std::io::{Cursor, Read};
+    let mut archive = Cursor::new(Vec::new());
+    let mut tx = a.db.pool.begin().await?;
+    let manifest =
+        ownhealth_ops::export::export_profile(&mut tx, &a.rt.blobs, a.family.profile("sam"), &mut archive, "zip")
+            .await?;
+    assert_eq!(manifest["counts"]["ownhealth/family_ancestor_document"], 1);
+    let mut zip = zip::ZipArchive::new(archive)?;
+    let mut records = String::new();
+    zip.by_name("fhir/FamilyMemberHistory.ndjson")?
+        .read_to_string(&mut records)?;
+    let record: Value = serde_json::from_str(records.trim())?;
+    assert_eq!(record["relationship"]["coding"][0]["code"], "PGRFTH");
+    assert_eq!(record["condition"][0]["contributedToDeath"], true);
+    assert!(family::ancestors::tagged(&record));
+    let mut files = String::new();
+    zip.by_name("fhir/DocumentReference.ndjson")?
+        .read_to_string(&mut files)?;
+    let document: Value = serde_json::from_str(files.trim())?;
+    assert_eq!(document["id"], json!(doc));
+    let pathname = document["content"][0]["attachment"]["url"]
+        .as_str()
+        .expect("archive evidence path");
+    let mut contents = Vec::new();
+    zip.by_name(pathname)?.read_to_end(&mut contents)?;
+    assert_eq!(contents, bytes);
+    tx.commit().await?;
+    assert_eq!(send(&a, "sam", "DELETE", &update, None).await?.0, StatusCode::OK);
+    assert_eq!(send(&a, "sam", "GET", &local_file, None).await?, unrelated);
+    let mut tx = a.db.pool.begin().await?;
+    let mut removed = Cursor::new(Vec::new());
+    let manifest =
+        ownhealth_ops::export::export_profile(&mut tx, &a.rt.blobs, a.family.profile("sam"), &mut removed, "zip")
+            .await?;
+    assert!(manifest["counts"].get("FamilyMemberHistory").is_none());
+    assert_eq!(manifest["counts"]["ownhealth/family_ancestor_document"], 0);
+    tx.commit().await?;
+
     Ok(())
 }

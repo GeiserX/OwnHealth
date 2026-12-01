@@ -498,6 +498,7 @@ type Row = (
     Json<Vec<FamilyCondition>>,
     String,
     Option<Uuid>,
+    bool,
 );
 
 pub(crate) enum LinkedAccess {
@@ -518,9 +519,10 @@ pub(crate) async fn relatives(
     linked_access: LinkedAccess,
 ) -> Result<Vec<Relative>> {
     let sql = format!(
-        "select m.id, m.relationship, m.sex_at_birth, m.conditions, m.src_id, l.linked_profile_id \
-         from family_member m left join family_member_link l on l.family_member_id = m.id \
-         where m.profile_id = $1 and ($3 or m.sensitivity = '{{}}') and {} \
+        "select m.id, m.relationship, m.sex_at_birth, m.conditions, m.src_id, l.linked_profile_id, m.ancestor_id is not null \
+         from family_member m join family_member_access access on access.id = m.id
+         left join family_member_link l on l.family_member_id = m.id \
+         where m.profile_id = $1 and ($3 or not access.sensitive) and {} \
          order by m.recorded_at, m.id",
         ownhealth_core::lifecycle::visible_sql("m", "$2")
     );
@@ -531,7 +533,23 @@ pub(crate) async fn relatives(
         .fetch_all(&mut *conn)
         .await?;
     let mut out = Vec::with_capacity(rows.len());
-    for (id, relationship, sex, conditions, src, linked) in rows {
+    for (id, relationship, mut sex, mut conditions, src, linked, shared) in rows {
+        if shared {
+            let Some(row) = ownhealth_core::family::get_at(conn, id, Some(day_end(as_of))).await? else {
+                continue;
+            };
+            if row.status != "current" {
+                continue;
+            }
+            let own = effective_permission(&mut *conn, principal, profile_id)
+                .await?
+                .own_only();
+            if !own.has("read:records") || (!row.sensitivity.is_empty() && !own.may_read_sensitive("read:records")) {
+                continue;
+            }
+            sex = row.sex_at_birth;
+            conditions = row.conditions;
+        }
         if let Some(linked) = linked {
             let readable = match effective_permission(&mut *conn, principal, linked).await {
                 Ok(perm) => match linked_access {

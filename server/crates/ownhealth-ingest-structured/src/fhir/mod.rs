@@ -1395,7 +1395,11 @@ impl Run<'_> {
         let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
         let src = self.src(reference, None);
         if decision.auto {
-            family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
+            if member.deceased && family::ancestors::tagged(&e.resource) {
+                family::ancestors::create(conn, member, &SrcRef::New(src), "import", None).await?;
+            } else {
+                family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
+            }
             self.summary.accepted += 1;
             return Ok(true);
         }
@@ -1605,6 +1609,22 @@ async fn accept_family_item(
     let received = data.clone();
     // a reviewer edits columns, never the resource itself
     if let Some(Value::Object(e)) = edits {
+        if e.contains_key("born_year") && !e.contains_key("born_date") && e.get("born_year") != data.get("born_year") {
+            data.shift_remove("born_date");
+            data.shift_remove("born_precision");
+        }
+        if e.contains_key("born_date") && e.get("born_date") != data.get("born_date") {
+            if !e.contains_key("born_year") {
+                data.shift_remove("born_year");
+            }
+            data.shift_remove("born_precision");
+        }
+        if e.contains_key("death_date") && e.get("death_date") != data.get("death_date") {
+            data.shift_remove("death_precision");
+            if !e.contains_key("death_age") {
+                data.shift_remove("death_age");
+            }
+        }
         data.extend(
             e.iter()
                 .filter(|(k, _)| k.as_str() != "fhir")
@@ -1617,11 +1637,31 @@ async fn accept_family_item(
     }
     let member: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;
     let src = SrcRef::New(held_src(payload, user_id)?);
+    let shared_import = member.deceased && received.get("fhir").is_some_and(family::ancestors::tagged);
     lock_versions(conn, member.profile_id).await?;
+    sqlx::query("select 1 from profile where id = $1 for no key update")
+        .bind(member.profile_id)
+        .execute(&mut *conn)
+        .await?;
     let version = held_version(conn, item, user_id, family::TABLE, received.get("fhir"), None, edited).await?;
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
         Version::Changed(old) => {
+            if let Some(row) = family::get(conn, old).await?
+                && row.ancestor_id.is_some()
+            {
+                let household = item.household_id.ok_or_else(family::ancestors::unknown)?;
+                let principal = ownhealth_core::access::Principal::session(user_id, household);
+                let permission =
+                    ownhealth_core::access::lock_own_permission(conn, &principal, member.profile_id).await?;
+                if !permission.has("read:records")
+                    || (!row.sensitivity.is_empty() && !permission.may_read_sensitive("read:records"))
+                {
+                    return Err(family::ancestors::unknown());
+                }
+                family::ancestors::correct(conn, &row, &member, user_id).await?;
+                return Ok(vec![old]);
+            }
             family::supersede(
                 conn,
                 old,
@@ -1632,6 +1672,9 @@ async fn accept_family_item(
                 family::LinkChange::Keep,
             )
             .await?
+        }
+        Version::New if shared_import => {
+            family::ancestors::create(conn, &member, &src, "person", Some(user_id)).await?
         }
         Version::New => family::add(conn, &member, &src, "person", None, None).await?,
     };
