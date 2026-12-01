@@ -210,14 +210,14 @@ pub async fn require_profile(
     }
 }
 
-/// The visible profile IDs in a page, selected after the response budget has been applied.
-pub fn returned_ids(data: &Value, key: &str, ids_by_handle: &[(String, Uuid)]) -> Vec<String> {
+/// The visible IDs in a page, selected after the response budget has been applied.
+pub fn returned_ids(data: &Value, key: &str, id_field: &str, ids_by_handle: &[(String, Uuid)]) -> Vec<String> {
     let shown: BTreeSet<&str> = data
         .get(key)
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|row| row.get("profile").and_then(Value::as_str))
+        .filter_map(|row| row.get(id_field).and_then(Value::as_str))
         .collect();
     ids_by_handle
         .iter()

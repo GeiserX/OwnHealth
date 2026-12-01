@@ -57,8 +57,8 @@ pub fn unknown() -> ToolError {
     )
 }
 
-fn origin(src: &Map<String, Value>) -> &'static str {
-    match src.get("kind").and_then(Value::as_str) {
+pub(super) fn origin_for_kind(kind: Option<&str>) -> &'static str {
+    match kind {
         Some("document_region") => "pdf_text_layer",
         Some("manual") => "person_note",
         Some("agent_proposal") => "agent_note",
@@ -175,7 +175,7 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
     }
 
     let src = &resolved.src;
-    let origin = origin(src);
+    let origin = origin_for_kind(src.get("kind").and_then(Value::as_str));
     let facts = &resolved.facts;
     let fact = facts
         .iter()

@@ -6,18 +6,19 @@ use ownhealth_core::access::Principal;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record, get_record};
 use ownhealth_mcp::tools::{Fail, change};
-use ownhealth_mcp::v2_contract::record_version;
 use serde_json::json;
 use uuid::Uuid;
 
 #[tokio::test]
 async fn approved_procedure_changes_preserve_history_and_refuse_a_moved_version() -> R {
     let w = world().await?;
-    let plaintext = w.tok().await?;
+    let plaintext = w
+        .token(Tok {
+            identity_mode: "pseudonymous",
+            ..Tok::default()
+        })
+        .await?;
     let mut conn = w.conn().await?;
-    let token = ownhealth_auth::tokens::verify_token(&mut conn, &plaintext)
-        .await?
-        .context("synthetic token")?;
     let reviewer = Principal::session(w.user("alex"), w.family.household_id);
     let record = RecordIn::from_json(
         "procedure",
@@ -26,15 +27,21 @@ async fn approved_procedure_changes_preserve_history_and_refuse_a_moved_version(
     let src = SrcRef::New(SrcIn::manual(reviewer.user_id));
     let original = add_record(&mut conn, &record, &src, RecordOptions::new("person")).await?;
     let mcp = w.connect(&plaintext).await?;
-    let target = |id| {
-        json!({
-            "id": id,
-            "version": record_version(&w.rt.settings.secret_key, &token, "procedure", id)
-        })
-    };
+    let target = procedure_target(&mcp).await?;
+    assert_ne!(target["id"], json!(original.id));
+    let detail = mcp
+        .call(
+            "list_records",
+            json!({
+                "profile": "alex", "kind": "procedure", "id": target["id"]
+            }),
+        )
+        .await?
+        .ok();
+    assert_eq!(detail["data"]["records"][0]["version"], target["version"]);
     let mut correction = json!({
         "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "procedure",
-        "op": "correct", "target": target(original.id), "reason": "Synthetic correction",
+        "op": "correct", "target": target, "reason": "Synthetic correction",
         "fields": {"text": "Corrected test procedure", "code": null}
     });
     let first = proposed_id(&mcp, correction.clone()).await?;
@@ -71,11 +78,13 @@ async fn approved_procedure_changes_preserve_history_and_refuse_a_moved_version(
     assert!(matches!(error, Fail::Tool(error) if error.code == "stale_version"));
     tx.rollback().await?;
 
+    let corrected_target = procedure_target(&mcp).await?;
+    assert_ne!(target["version"], corrected_target["version"]);
     let retract = proposed_id(
         &mcp,
         json!({
             "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "procedure",
-            "op": "retract", "target": target(result[0]), "reason": "Synthetic retraction"
+            "op": "retract", "target": corrected_target, "reason": "Synthetic retraction"
         }),
     )
     .await?;
@@ -95,6 +104,16 @@ async fn approved_procedure_changes_preserve_history_and_refuse_a_moved_version(
         .await?;
     assert!(!retraction_src.is_empty());
     Ok(())
+}
+
+async fn procedure_target(mcp: &Client) -> anyhow::Result<serde_json::Value> {
+    let answer = mcp
+        .call("list_records", json!({"profile": "alex", "kind": "procedure"}))
+        .await?
+        .ok();
+    let rows = answer["data"]["records"].as_array().context("procedure records")?;
+    assert_eq!(rows.len(), 1);
+    Ok(json!({"id": rows[0]["id"], "version": rows[0]["version"]}))
 }
 
 async fn proposed_id(mcp: &Client, args: serde_json::Value) -> anyhow::Result<Uuid> {

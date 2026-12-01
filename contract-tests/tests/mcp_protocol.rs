@@ -227,6 +227,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             "get_trend",
             "list_pending_documents",
             "list_profiles",
+            "list_records",
             "lookup_variant",
             "propose",
             "propose_change",
@@ -252,7 +253,7 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
         .filter(|tool| {
             matches!(
                 tool["name"].as_str(),
-                Some("list_profiles" | "propose_change")
+                Some("list_profiles" | "list_records" | "propose_change")
             )
         })
         .collect();
@@ -329,6 +330,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
                 "check_drug",
                 "get_source",
                 "list_pending_documents",
+                "list_records",
                 "propose",
                 "propose_change",
             ],
