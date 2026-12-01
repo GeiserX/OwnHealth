@@ -2,7 +2,7 @@
 // joined, and the name toggle that leaves no name anywhere in the drawing's text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
+import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, saveMemberAndParentLink, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
 
 const words: Words = {
@@ -369,4 +369,69 @@ test('three explicit parents on the same row each get an individual drop instead
 	}
 	// Single drop from barY to pgpa.
 	assert.equal(l.segs.filter((s) => s.x1 === pgpa.x && s.x2 === pgpa.x && s.y1 === barY && s.y2 === pgpa.y - 18).length, 1);
+});
+
+
+test('saveMemberAndParentLink retries unfinished edge deletion without re-PUTting member and follows supersedes', async () => {
+	const session = { edgeId: 'e-ab', edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: null };
+	let editing: { id: string } | null = { id: 'A' };
+	let memberPuts = 0;
+	let listCalls = 0;
+	const deleted: string[] = [];
+
+	const ops = {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => {
+			memberPuts++;
+			return { id: 'A2' };
+		},
+		listEdges: async () => {
+			listCalls++;
+			if (listCalls === 1) throw new Error('temporary network error');
+			// Sibling edge A2->C sorts before A2->B; lookup must follow supersedes === 'e-ab'.
+			return [
+				{ id: 'e-ac-2', from_id: 'A2', to_id: 'C', relationship: 'parent_of', supersedes: 'e-ac' },
+				{ id: 'e-ab-2', from_id: 'A2', to_id: 'B', relationship: 'parent_of', supersedes: 'e-ab' }
+			];
+		},
+		createEdge: async () => { throw new Error('unexpected create'); },
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async (edgeId: string) => { deleted.push(edgeId); },
+		onMemberSaved: (m: { id: string }) => { editing = m; }
+	};
+
+	// First attempt: member PUT succeeds (A -> A2), follow-up listEdges fails.
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"A"}', '', ops), /temporary network error/);
+	assert.equal(memberPuts, 1);
+	assert.equal(editing?.id, 'A2');
+	assert.deepEqual(deleted, []);
+
+	// Retry: must NOT resubmit member PUT, and must delete e-ab-2 (not e-ac-2).
+	await saveMemberAndParentLink(session, editing, '{"n":"A"}', '', ops);
+	assert.equal(memberPuts, 1);
+	assert.deepEqual(deleted, ['e-ab-2']);
+	assert.equal(session.edgeId, null);
+	assert.equal(session.confirmedParentOf, '');
+});
+
+test('saveMemberAndParentLink reports a conflict instead of editing another child edge when successor is missing', async () => {
+	const session = { edgeId: 'e-ab', edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: null };
+	let conflicted = 0;
+	const deleted: string[] = [];
+
+	await assert.rejects(
+		() =>
+			saveMemberAndParentLink(session, { id: 'A' }, '{"n":"A"}', '', {
+				createMember: async () => ({ id: 'unused' }),
+				updateMember: async () => ({ id: 'A2' }),
+				listEdges: async () => [{ id: 'e-ac-2', from_id: 'A2', to_id: 'C', relationship: 'parent_of', supersedes: 'e-ac' }],
+				createEdge: async () => { throw new Error('unexpected create'); },
+				updateEdge: async () => { throw new Error('unexpected update'); },
+				deleteEdge: async (id) => { deleted.push(id); },
+				onConflict: () => { conflicted++; }
+			}),
+		/concurrently/
+	);
+	assert.equal(conflicted, 1);
+	assert.deepEqual(deleted, []);
 });
