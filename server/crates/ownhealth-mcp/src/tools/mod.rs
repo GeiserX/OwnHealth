@@ -333,7 +333,7 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 16] = [
+pub static REGISTRY: [&ToolSpec; 17] = [
     &drug::SPEC,
     &page::SPEC,
     &family_records::SPEC,
