@@ -311,3 +311,62 @@ test('explicit parent_of edges render deeper ancestor generations with couple an
 	assert.ok(l.segs.some((s) => s.x1 === pgpa.x && s.x2 === pgpa.x && s.y2 === pgpa.y - 18));
 	assert.ok(l.segs.some((s) => s.x1 === ggpa.x && s.x2 === ggpa.x && s.y2 === ggpa.y - 18));
 });
+
+
+test('conflicting explicit parent_of suppresses the catalog child_of connector', () => {
+	const ped = {
+		...rivera,
+		nodes: [
+			node({ id: 'fth', relationship: 'FTH', label: { en: 'father', es: 'padre' }, generation: -1, slot: 15, union: 'parents', child_of: 'pgp', sex_at_birth: 'male' }),
+			node({ id: 'pgpa', relationship: 'PGRFTH', label: { en: 'paternal grandfather', es: 'abuelo paterno' }, generation: -2, slot: 10, union: 'pgp', child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'other', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -2, slot: 24, union: null, child_of: null, sex_at_birth: 'male' })
+		],
+		edges: [{ id: 'e1', from_id: 'other', to_id: 'fth', relationship: 'parent_of' }]
+	};
+	const l = layout(ped, 'en', true, words);
+	const pgpa = l.nodes.find((n) => n.id === 'pgpa')!;
+	const other = l.nodes.find((n) => n.id === 'other')!;
+	const fth = l.nodes.find((n) => n.id === 'fth')!;
+	const barY = fth.y - 18 - 22;
+	// Explicit parent has a vertical drop to fth's bar; conflicting catalog parent does not.
+	assert.ok(l.segs.some((s) => s.x1 === other.x && s.x2 === other.x && s.y2 === barY));
+	assert.ok(!l.segs.some((s) => s.x1 === pgpa.x && s.x2 === pgpa.x && s.y2 === barY));
+
+	// Agreeing explicit parent does not duplicate the catalog connector.
+	const agreed = layout({ ...ped, edges: [{ id: 'e2', from_id: 'pgpa', to_id: 'fth', relationship: 'parent_of' }] }, 'en', true, words);
+	const pgpa2 = agreed.nodes.find((n) => n.id === 'pgpa')!;
+	const fth2 = agreed.nodes.find((n) => n.id === 'fth')!;
+	const barY2 = fth2.y - 18 - 22;
+	assert.equal(agreed.segs.filter((s) => s.x1 === pgpa2.x && s.x2 === pgpa2.x && s.y2 === barY2).length, 1);
+});
+
+test('three explicit parents on the same row each get an individual drop instead of a couple bar', () => {
+	const ped = {
+		...rivera,
+		nodes: [
+			node({ id: 'pgpa', relationship: 'PGRFTH', label: { en: 'paternal grandfather', es: 'abuelo paterno' }, generation: -2, slot: 10, union: 'pgp', child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'p1', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 4, union: null, child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'p2', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 10, union: null, child_of: null, sex_at_birth: 'female' }),
+			node({ id: 'p3', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 16, union: null, child_of: null, sex_at_birth: 'female' })
+		],
+		edges: [
+			{ id: 'e1', from_id: 'p1', to_id: 'pgpa', relationship: 'parent_of' },
+			{ id: 'e2', from_id: 'p2', to_id: 'pgpa', relationship: 'parent_of' },
+			{ id: 'e3', from_id: 'p3', to_id: 'pgpa', relationship: 'parent_of' }
+		]
+	};
+	const l = layout(ped, 'en', true, words);
+	const p1 = l.nodes.find((n) => n.id === 'p1')!;
+	const p2 = l.nodes.find((n) => n.id === 'p2')!;
+	const p3 = l.nodes.find((n) => n.id === 'p3')!;
+	const pgpa = l.nodes.find((n) => n.id === 'pgpa')!;
+	const barY = pgpa.y - 18 - 22;
+	// No horizontal couple bar across the row at p1.y.
+	assert.ok(!l.segs.some((s) => s.y1 === p1.y && s.y2 === p1.y && s.x1 < s.x2));
+	// Each of the three parents has its own drop line to barY.
+	for (const p of [p1, p2, p3]) {
+		assert.ok(l.segs.some((s) => s.x1 === p.x && s.x2 === p.x && s.y1 > p.y && s.y2 === barY));
+	}
+	// Single drop from barY to pgpa.
+	assert.equal(l.segs.filter((s) => s.x1 === pgpa.x && s.x2 === pgpa.x && s.y1 === barY && s.y2 === pgpa.y - 18).length, 1);
+});
