@@ -403,3 +403,80 @@ export async function addEach<T>(rows: T[], add: (row: T) => Promise<unknown>): 
 	}
 	return failed;
 }
+
+
+export interface ParentLinkSession {
+	edgeId: string | null;
+	edgeNeedsSuccessor: boolean;
+	confirmedParentOf: string;
+	committedMemberKey: string | null;
+}
+
+export interface SaveMemberAndLinkOps<M extends { id: string }> {
+	createMember: () => Promise<M>;
+	updateMember: (id: string) => Promise<M>;
+	listEdges: () => Promise<PedigreeEdge[]>;
+	createEdge: (fromId: string, toId: string | null) => Promise<PedigreeEdge>;
+	updateEdge: (edgeId: string, fromId: string, toId: string | null) => Promise<PedigreeEdge>;
+	deleteEdge: (edgeId: string) => Promise<unknown>;
+	onMemberSaved?: (member: M) => void;
+	onConflict?: () => void;
+}
+
+/**
+ * Save a family member and reconcile its tracked parent_of link.
+ * Retains pending link intent across retries after a member commit without resubmitting the member
+ * PUT, and follows the edited edge's id via `supersedes` so multi-child parents never alter a sibling link.
+ */
+export async function saveMemberAndParentLink<M extends { id: string }>(
+	session: ParentLinkSession,
+	editing: M | null,
+	memberKey: string,
+	wantParentOf: string,
+	ops: SaveMemberAndLinkOps<M>
+): Promise<M> {
+	let saved: M;
+	if (!editing || session.committedMemberKey !== memberKey) {
+		const hadMember = !!editing;
+		saved = editing ? await ops.updateMember(editing.id) : await ops.createMember();
+		session.committedMemberKey = memberKey;
+		if (hadMember && session.edgeId !== null) {
+			session.edgeNeedsSuccessor = true;
+		}
+		ops.onMemberSaved?.(saved);
+	} else {
+		saved = editing;
+	}
+
+	if (wantParentOf === session.confirmedParentOf) return saved;
+
+	if (session.edgeId !== null) {
+		const fresh = await ops.listEdges();
+		const cur = session.edgeNeedsSuccessor
+			? fresh.find((x) => x.supersedes === session.edgeId && x.from_id === saved.id && x.relationship === 'parent_of')
+			: fresh.find((x) => x.id === session.edgeId && x.from_id === saved.id && x.relationship === 'parent_of');
+		if (!cur) {
+			ops.onConflict?.();
+			throw new Error('Parent link changed concurrently; refreshed pedigree.');
+		}
+		session.edgeId = cur.id;
+		session.edgeNeedsSuccessor = false;
+		if (!wantParentOf) {
+			await ops.deleteEdge(cur.id);
+			session.edgeId = null;
+			session.confirmedParentOf = '';
+		} else {
+			const toId = wantParentOf === '__self__' ? null : wantParentOf;
+			const updated = await ops.updateEdge(cur.id, saved.id, toId);
+			session.edgeId = updated.id;
+			session.confirmedParentOf = wantParentOf;
+		}
+	} else if (wantParentOf) {
+		const toId = wantParentOf === '__self__' ? null : wantParentOf;
+		const created = await ops.createEdge(saved.id, toId);
+		session.edgeId = created.id;
+		session.edgeNeedsSuccessor = false;
+		session.confirmedParentOf = wantParentOf;
+	}
+	return saved;
+}
