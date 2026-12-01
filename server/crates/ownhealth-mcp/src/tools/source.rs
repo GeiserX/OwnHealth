@@ -140,8 +140,9 @@ pub(crate) fn is_profile_source(id: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
-fn requires_provider_gate(kind: Option<&str>, facts: &[Map<String, Value>]) -> bool {
-    kind == Some("device")
+fn requires_provider_gate(kind: Option<&str>, has_document: bool, facts: &[Map<String, Value>]) -> bool {
+    matches!(kind, Some("device" | "apple_health"))
+        || has_document
         || facts
             .iter()
             .any(|fact| fact.get("table").and_then(Value::as_str) == Some("observation"))
@@ -166,9 +167,9 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
         return Err(unknown().into());
     }
     let kind = resolved.src.get("kind").and_then(Value::as_str);
-    if requires_provider_gate(kind, &resolved.facts) {
-        // Preserve the citation's existing scope and page-text checks. Device and proposal
-        // sources already require file access, while other observations add provider policy.
+    if requires_provider_gate(kind, resolved.document.is_some(), &resolved.facts) {
+        // Device and proposal citations also require file access. Other citations use the
+        // source's category and page-text checks below.
         let documents = match kind {
             Some("device" | "agent_proposal") => SourceDocumentGate::File,
             _ => SourceDocumentGate::Provider,
@@ -445,12 +446,20 @@ mod provider_tests {
     fn observation_citations_always_require_provider_policy() {
         let observation = [Map::from_iter([("table".into(), json!("observation"))])];
         for kind in ["agent_proposal", "manual", "fhir_import", "device"] {
-            assert!(requires_provider_gate(Some(kind), &observation), "{kind}");
+            assert!(requires_provider_gate(Some(kind), false, &observation), "{kind}");
         }
-        assert!(requires_provider_gate(Some("device"), &[]));
+        assert!(requires_provider_gate(Some("device"), false, &[]));
         assert!(!requires_provider_gate(
             Some("manual"),
+            false,
             &[Map::from_iter([("table".into(), json!("note"))])]
         ));
+    }
+
+    #[test]
+    fn apple_health_clinical_sources_check_the_provider_policy() {
+        let clinical_fact = [Map::from_iter([("table".into(), json!("condition"))])];
+        assert!(!requires_provider_gate(Some("manual"), false, &clinical_fact));
+        assert!(requires_provider_gate(Some("apple_health"), false, &clinical_fact));
     }
 }
