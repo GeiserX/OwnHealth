@@ -329,12 +329,21 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 
 	// Explicit parent_of links draw couple connectors only for exactly two same-row parents;
 	// additional parents attach via individual drops so a shared bar never crosses a middle parent.
+	// Track occupied horizontal spans (catalog bars + already-routed explicit bars) so overlapping
+	// explicit connectors never share the same horizontal lane, while disjoint ones can reuse a lane.
+	const occupiedBars: { y: number; lo: number; hi: number }[] = [...catalogBars];
+	const explicitLaneY = (cy: number, lane: number): number => {
+		if (lane === 0) return cy - HALF - 22;
+		if (lane === 1) return cy - HALF - 12;
+		if (lane === 2) return cy - HALF - 30;
+		if (lane === 3) return cy - HALF - 6;
+		return cy - HALF - 30 - (lane - 2) * 8;
+	};
 	for (const [child, parents] of explicitByChild) {
 		if (!parents.length) continue;
 		if (child.child_of && !hasConflictingExplicit(child)) continue;
 		const cx = xs.get(child) ?? 0;
 		const cy = yOf(child.gen);
-		const baseBarY = cy - HALF - 22;
 		const sameGen = parents.every((p) => p.gen === parents[0].gen);
 		const attachXs =
 			parents.length === 2 && sameGen
@@ -342,9 +351,13 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 				: parents.map((p) => xs.get(p) ?? 0);
 		const expLo = Math.min(cx, ...attachXs);
 		const expHi = Math.max(cx, ...attachXs);
-		// Route explicit bars on a separate height when they would touch or overlap a catalog bar.
-		const touchesCatalog = catalogBars.some((b) => b.y === baseBarY && expLo <= b.hi && expHi >= b.lo);
-		const barY = touchesCatalog ? cy - HALF - 12 : baseBarY;
+		let lane = 0;
+		let barY = explicitLaneY(cy, lane);
+		while (occupiedBars.some((b) => b.y === barY && expLo <= b.hi && expHi >= b.lo)) {
+			lane++;
+			barY = explicitLaneY(cy, lane);
+		}
+		occupiedBars.push({ y: barY, lo: expLo, hi: expHi });
 		if (parents.length === 2 && sameGen) {
 			const py = yOf(parents[0].gen);
 			const px = parents.map((p) => xs.get(p) ?? 0);
@@ -431,6 +444,29 @@ export interface ParentLinkSession {
 	edgeNeedsSuccessor: boolean;
 	confirmedParentOf: string;
 	committedMemberKey: string | null;
+}
+
+/** Outgoing parent_of edges for one relative, in server order. */
+export function parentLinksFor(edges: readonly PedigreeEdge[], memberId: string): PedigreeEdge[] {
+	return edges.filter((x) => x.from_id === memberId && x.relationship === 'parent_of');
+}
+
+/**
+ * Switch a parent-link editing session to a specific existing edge (by id) or to new-link mode ('').
+ * Returns the target selector value ('', '__self__', or a relative id).
+ */
+export function selectParentLink(
+	session: ParentLinkSession,
+	memberEdges: readonly PedigreeEdge[],
+	selectedEdgeId: string,
+	memberSuperseded = false
+): string {
+	const edge = selectedEdgeId ? (memberEdges.find((x) => x.id === selectedEdgeId) ?? null) : null;
+	const target = edge ? (edge.to_id ?? '__self__') : '';
+	session.edgeId = edge?.id ?? null;
+	session.edgeNeedsSuccessor = edge !== null && memberSuperseded;
+	session.confirmedParentOf = target;
+	return target;
 }
 
 export interface SaveMemberAndLinkOps<M extends { id: string }> {
