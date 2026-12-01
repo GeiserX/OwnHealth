@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use ownhealth_core::Error;
+use ownhealth_core::acceptance::{DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept};
 use ownhealth_core::access::create_household;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::documents::{NewDocument, create_document};
@@ -340,6 +341,60 @@ async fn test_value_is_range_and_range_parse() -> R {
     assert!(has(&n, "range_parse"));
     let n = row(&mut tx, &f, "Glucosa", "92", "mg/dL", Some("110 - 70")).await?;
     assert!(has(&n, "range_parse"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn quantitative_text_and_malformed_numbers_require_review_once() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    for value in [
+        "ver nota",
+        "ilegible",
+        "(cid:41)",
+        "---",
+        "",
+        "Positivo 1/320",
+        "Negativo (RS-7)",
+        "Negativo",
+        "1,2,3",
+    ] {
+        let n = row(&mut tx, &f, "Glucosa", value, "mg/dL", None).await?;
+        assert_eq!(n.observation.loinc.as_deref(), Some("2345-7"));
+        let reason = if value == "1,2,3" {
+            "suspect_separator"
+        } else {
+            "implausible"
+        };
+        assert_eq!(failed(&n), [reason], "{value:?}: {:?}", n.checks);
+        assert_eq!(n.observation.value_text, None, "{value:?}");
+        for threshold in [MIN_THRESHOLD, DEFAULT_THRESHOLD] {
+            assert!(!auto_accept(1.0, &n.checks, "template_text", "matched", threshold).auto);
+        }
+    }
+    for value in ["Positivo 1/320", "Negativo (RS-7)", "Patrón moteado", "1/640"] {
+        let n = row_with(
+            &mut tx,
+            &f,
+            "Anticuerpos de cribado",
+            value,
+            None,
+            None,
+            Opt {
+                loinc: Some("16128-1"),
+                ..Opt::default()
+            },
+        )
+        .await?;
+        assert_eq!(failed(&n), Vec::<String>::new(), "{value:?}");
+        assert_eq!(n.observation.value_text.as_deref(), Some(value));
+    }
+    for value in ["", "---", "+"] {
+        let n = row_with(&mut tx, &f, "Nitritos", value, None, None, Opt::default()).await?;
+        assert_eq!(n.observation.value_text, None, "{value:?}");
+        assert_eq!(failed(&n).is_empty(), value == "+", "{value:?}");
+    }
     Ok(())
 }
 
