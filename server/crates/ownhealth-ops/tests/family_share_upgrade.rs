@@ -15,6 +15,10 @@ use uuid::Uuid;
 /// The last migration 0.3.0 shipped.
 const V030: i32 = 1052;
 
+/// Later migrations the seed's code writes to: 1310 the `effective_precision`, `effective_date` and
+/// `effective_offset_minutes` that `observations::insert` writes for every seeded observation.
+const SEED_NEEDS: &[i32] = &[1310];
+
 async fn hashes(
     conn: &mut PgConnection,
     profiles: &BTreeMap<String, Uuid>,
@@ -34,7 +38,11 @@ async fn hashes(
 async fn a_030_database_migrates_and_gains_shares_with_every_state_hash_kept() -> anyhow::Result<()> {
     let mut db = TestDb::empty().await?;
     let all = embedded()?;
-    let old: Vec<_> = all.iter().filter(|m| m.version <= V030).cloned().collect();
+    let old: Vec<_> = all
+        .iter()
+        .filter(|m| m.version <= V030 || SEED_NEEDS.contains(&m.version))
+        .cloned()
+        .collect();
     migrate(&db.pool, &old).await?;
     let dir = tempfile::tempdir()?;
     let settings = db.settings(dir.path())?;
