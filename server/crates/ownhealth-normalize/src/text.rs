@@ -30,14 +30,14 @@ re!(ENTRY_SPLIT, r"[;\n|]");
 
 // A titre is a literal result, including any printed comparator. Treat an optional
 // qualitative label plus titre as one result so different titres don't share a value code.
-re!(TITRE, r"^(?:[<>≤≥=]{1,2}\s*)?\d+\s*[/:]\s*\d+$");
+re!(TITRE, r"(?:[<>≤≥=]{1,2}\s*)?\d+\s*[/:]\s*\d+");
 re!(
     LABELLED_TITRE,
     r"^(?:negativ[oa]|positiv[oa]|negative|positive|negatif|positif|negativ|positiv)\s*[: ]?\s*\(?\s*(?:[<>≤≥=]{1,2}\s*)?\d+\s*[/:]\s*\d+\s*\)?$"
 );
 
 fn is_titre(text: &str) -> bool {
-    TITRE.is_match(text) || LABELLED_TITRE.is_match(text)
+    TITRE.find(text).is_some_and(|m| m.range() == (0..text.len())) || LABELLED_TITRE.is_match(text)
 }
 
 /// Printed results that carry information beyond a bare qualitative code.
@@ -432,17 +432,29 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
         return None;
     }
     let label = strip_chars(text, " ,:");
-    if is_titre(strip_chars(&t, "() ")) {
+    if is_titre(strip_chars(&t, "() "))
+        || t.strip_suffix(')')
+            .and_then(|s| s.rsplit_once('('))
+            .is_some_and(|(base, note)| !note.trim().is_empty() && is_titre(strip_chars(base, "() ")))
+    {
         return Some(range(None, None, label, applies));
     }
-    if let Some(m) = SPAN.captures(&t) {
+    // Numeric range patterns can match a prefix or suffix of a dilution, such
+    // as "inferior a 1/80". Leave these bounds unparsed for review.
+    let separate_from_titre = |captures: &Captures<'_>| {
+        let Some(bound) = captures.get(0) else { return false };
+        !TITRE
+            .find_iter(&t)
+            .any(|titre| bound.start() < titre.end() && titre.start() < bound.end())
+    };
+    if let Some(m) = SPAN.captures(&t).filter(separate_from_titre) {
         let (lo, _) = parse_number(&m["lo"], locale, count);
         let (hi, _) = parse_number(&m["hi"], locale, count);
         if lo.is_some() && hi.is_some() {
             return Some(range(lo, hi, label, applies));
         }
     }
-    if let Some(m) = UPPER.captures(&t) {
+    if let Some(m) = UPPER.captures(&t).filter(separate_from_titre) {
         let (hi, _) = parse_number(&m["hi"], locale, count);
         if hi.is_some() {
             let mut r = range(None, hi, label, applies);
@@ -450,7 +462,7 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
             return Some(r);
         }
     }
-    if let Some(m) = LOWER.captures(&t) {
+    if let Some(m) = LOWER.captures(&t).filter(separate_from_titre) {
         let (lo, _) = parse_number(&m["lo"], locale, count);
         if lo.is_some() {
             let mut r = range(lo, None, label, applies);
@@ -615,6 +627,20 @@ mod tests {
         assert_eq!(py_repr("a'b\"c"), "'a\\'b\"c'");
         assert_eq!(py_repr("1\u{a0}2\n"), "'1\\xa02\\n'");
         assert_eq!(py_repr("µg"), "'µg'");
+    }
+
+    #[test]
+    fn qualified_titre_ranges_keep_the_literal_without_numeric_bounds() {
+        for printed in ["< 1/80 (IFI)", "1:40 (método X)", "Negativo (<1/80)"] {
+            let ranges = parse_range(printed, "es", None);
+            assert_eq!(ranges.len(), 1, "{printed}");
+            let range = &ranges[0];
+            assert_eq!((range.low, range.high), (None, None), "{printed}");
+            assert_eq!(range.text, printed);
+        }
+        for printed in ["inferior a 1/80", "1/40 - 1/80"] {
+            assert!(parse_range(printed, "es", None).is_empty(), "{printed}");
+        }
     }
 
     #[test]
