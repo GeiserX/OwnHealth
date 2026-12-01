@@ -458,6 +458,18 @@ export async function saveMemberAndParentLink<M extends { id: string }>(
 ): Promise<M> {
 	let saved: M;
 	if (!editing || session.committedMemberKey !== memberKey) {
+		// Resolve any pending edge successor before issuing another member PUT, so a second PUT
+		// never orphans the intermediate edge ID out of the current-only edge list.
+		if (editing && session.edgeId !== null && session.edgeNeedsSuccessor) {
+			const fresh = await ops.listEdges();
+			const cur = fresh.find((x) => x.supersedes === session.edgeId && x.from_id === editing.id && x.relationship === 'parent_of');
+			if (!cur) {
+				ops.onConflict?.();
+				throw new Error('Parent link changed concurrently; refreshed pedigree.');
+			}
+			session.edgeId = cur.id;
+			session.edgeNeedsSuccessor = false;
+		}
 		const hadMember = !!editing;
 		saved = editing ? await ops.updateMember(editing.id) : await ops.createMember();
 		session.committedMemberKey = memberKey;
