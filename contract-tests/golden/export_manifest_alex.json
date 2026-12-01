@@ -10,6 +10,7 @@
     "Provenance": "int",
     "ownhealth/audit_event": "int",
     "ownhealth/document": "int",
+    "ownhealth/family_edge": "int",
     "ownhealth/genome_dataset": "int",
     "ownhealth/genome_event": "int",
     "ownhealth/genome_finding": "int",
