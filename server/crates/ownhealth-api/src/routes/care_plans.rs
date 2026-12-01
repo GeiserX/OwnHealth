@@ -15,7 +15,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::care_plans::{self as cp, AppointmentIn, CarePlanOptions, SupplementPlanIn};
+use ownhealth_core::care_plans::{self as cp, AppointmentIn, CarePlanCorrection, CarePlanOptions, SupplementPlanIn};
 use ownhealth_core::lifecycle::VersionView;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::pyjson;
@@ -255,6 +255,25 @@ fn correction_reason(body: &Map<String, Value>) -> Result<String, ApiError> {
         }
         Some(_) => Err(bad_input("reason: must be a string.")),
     }
+}
+
+fn correction_link(
+    body: &Map<String, Value>,
+    key: &str,
+    include_sensitive: bool,
+) -> Result<CarePlanCorrection, ApiError> {
+    let keep_link = match body.get("keep_link") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if !body.contains_key(key) => true,
+        Some(Value::Bool(true)) => {
+            return Err(bad_input(format!("keep_link: cannot also supply {key}.")));
+        }
+        Some(_) => return Err(bad_input("keep_link: must be a boolean.")),
+    };
+    Ok(CarePlanCorrection {
+        include_sensitive,
+        keep_link,
+    })
 }
 
 fn parse_appointment(
@@ -511,7 +530,8 @@ async fn correct_appointment(
     let input = parse_appointment(perm.profile.id, &body, Some(&previous))?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let src = manual_src(&caller.0, perm.profile.id);
-    let committed = cp::supersede_appointment(&mut tx, id, &input, &src, "person", &reason, sensitive).await?;
+    let correction = correction_link(&body, "visit_id", sensitive)?;
+    let committed = cp::supersede_appointment(&mut tx, id, &input, &src, "person", &reason, correction).await?;
     let ids = [id.to_string(), committed.id.to_string()];
     audit(&mut tx, &caller.0, &perm, "correct", "appointment", &ids).await?;
     let row = cp::get_appointment(&mut tx, committed.id)
@@ -644,7 +664,8 @@ async fn correct_supplement_plan(
     let input = parse_supplement_plan(perm.profile.id, &body, Some(&previous))?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let src = manual_src(&caller.0, perm.profile.id);
-    let committed = cp::supersede_supplement_plan(&mut tx, id, &input, &src, "person", &reason, sensitive).await?;
+    let correction = correction_link(&body, "course_id", sensitive)?;
+    let committed = cp::supersede_supplement_plan(&mut tx, id, &input, &src, "person", &reason, correction).await?;
     let ids = [id.to_string(), committed.id.to_string()];
     audit(&mut tx, &caller.0, &perm, "correct", "supplement_plan", &ids).await?;
     let row = cp::get_supplement_plan(&mut tx, committed.id)

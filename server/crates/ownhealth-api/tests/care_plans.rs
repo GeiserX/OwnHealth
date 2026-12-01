@@ -481,3 +481,93 @@ async fn profile_deletion_cleans_up_linked_appointments_and_supplement_plans() -
     assert_eq!(remaining_plans, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn corrections_can_keep_links_the_writer_cannot_see() -> R {
+    let a = app().await?;
+    {
+        let mut c = a.rt.pool.acquire().await?;
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories, granted_by) \
+             values ($1, $2, 'caregiver', array['read:records'], $3) \
+             on conflict (user_id, profile_id) do update set role = 'caregiver', categories = array['read:records']",
+        )
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(a.family.user("alex"))
+        .execute(&mut *c)
+        .await?;
+    }
+
+    for (route, record_route, field, record, create, edit) in [
+        (
+            "appointments",
+            "visit",
+            "visit_id",
+            json!({
+                "period_start": "2027-02-20T14:00:00Z", "reason_text": "Synthetic private visit",
+                "sensitivity": ["mental_health"]
+            }),
+            json!({
+                "title": "Synthetic appointment", "starts_at": "2027-02-20T14:00:00Z",
+                "appointment_status": "completed"
+            }),
+            json!({
+                "title": "Synthetic revised appointment", "starts_at": "2027-02-20T14:00:00Z",
+                "appointment_status": "completed"
+            }),
+        ),
+        (
+            "supplement-plans",
+            "medication",
+            "course_id",
+            json!({
+                "kind": "supplement", "name": "Synthetic private course",
+                "sensitivity": ["mental_health"]
+            }),
+            json!({"name": "Synthetic plan", "decision": "planned"}),
+            json!({"name": "Synthetic plan", "decision": "taking"}),
+        ),
+    ] {
+        let records = format!("/profiles/alex/records/{record_route}");
+        let (st, target) = post(&a, "alex", &records, record).await?;
+        assert_eq!(st, StatusCode::CREATED, "{target}");
+        let path = format!("/profiles/alex/{route}");
+        let mut create = create;
+        create[field] = target["id"].clone();
+        let (st, previous) = post(&a, "alex", &path, create).await?;
+        assert_eq!(st, StatusCode::CREATED, "{previous}");
+        let previous_id = previous["id"].as_str().expect("id string");
+        let detail = format!("{path}/{previous_id}");
+        let (st, visible) = get(&a, "sam", &detail).await?;
+        assert_eq!(st, StatusCode::OK, "{visible}");
+        assert_eq!(visible[field], Value::Null);
+
+        let mut explicit = edit.clone();
+        explicit[field] = target["id"].clone();
+        let correct = format!("{detail}/correct");
+        let (st, response) = post(&a, "sam", &correct, explicit.clone()).await?;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        explicit["keep_link"] = json!(true);
+        let (st, response) = post(&a, "sam", &correct, explicit).await?;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+
+        let mut preserve = edit.clone();
+        preserve["keep_link"] = json!(true);
+        let (st, corrected) = post(&a, "sam", &correct, preserve).await?;
+        assert_eq!(st, StatusCode::CREATED, "{corrected}");
+        assert_eq!(corrected["supersedes"], previous_id);
+        assert_eq!(corrected[field], Value::Null);
+        let new_id = corrected["id"].as_str().expect("id string");
+        let (st, owner) = get(&a, "alex", &format!("{path}/{new_id}")).await?;
+        assert_eq!(st, StatusCode::OK, "{owner}");
+        assert_eq!(owner[field], target["id"]);
+
+        let mut unlink = edit;
+        unlink[field] = Value::Null;
+        let (st, unlinked) = post(&a, "alex", &format!("{path}/{new_id}/correct"), unlink).await?;
+        assert_eq!(st, StatusCode::CREATED, "{unlinked}");
+        assert_eq!(unlinked[field], Value::Null);
+    }
+    Ok(())
+}
