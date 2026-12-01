@@ -293,7 +293,34 @@ pub(crate) async fn hidden_v2_reasons(
     Ok(hidden)
 }
 
-/// Apply the v2 source gate to stored record sources outside the read pipeline.
+/// Record sources must also point only to documents the caller can open. An unreadable
+/// document contributes no withheld count, so it cannot reveal the existence of a record.
+pub(crate) async fn hidden_v2_record_sources(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: GenomeGate,
+    src_ids: &[String],
+) -> Result<HashMap<String, Why>> {
+    let mut hidden = hidden_v2_reasons(&mut *conn, perm, policy, src_ids, None).await?;
+    if src_ids.is_empty() {
+        return Ok(hidden);
+    }
+    let documents: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
+        "select document_id, array_agg(id) from src
+         where id = any($1) and document_id is not null group by document_id",
+    )
+    .bind(src_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (document, sources) in documents {
+        if !ownhealth_core::documents::file_opens(&mut *conn, perm, document).await? {
+            hidden.extend(sources.into_iter().map(|id| (id, Why::Foreign)));
+        }
+    }
+    Ok(hidden)
+}
+
+/// Apply the record source gate outside the read pipeline.
 pub(crate) async fn hidden_record_sources(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -304,7 +331,7 @@ pub(crate) async fn hidden_record_sources(
     }
     let majority = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
     let policy = genome_gate(perm, ownhealth_core::access::today(), majority);
-    hidden_v2_reasons(conn, perm, policy, src_ids, None).await
+    hidden_v2_record_sources(conn, perm, policy, src_ids).await
 }
 
 fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option<&'h Why> {

@@ -77,6 +77,11 @@ fn item_out(item: &ReviewItem) -> R<Value> {
     for k in OUT_KEYS {
         out.insert(k.into(), full.get(k).cloned().unwrap_or(Value::Null));
     }
+    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
+        && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
+    {
+        payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+    }
     // v0.2: the documents the proposing token read before the proposal; only on items that have them,
     // so the 0.2.0 item shape is unchanged everywhere else
     if let Some(docs) = full.get("context_documents").filter(|v| !v.is_null()) {

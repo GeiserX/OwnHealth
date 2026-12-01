@@ -1139,6 +1139,20 @@ pub async fn visible_v2_rows(call: &mut Call<'_>, rows: Vec<Value>) -> ToolResul
     Ok((rows, withheld))
 }
 
+/// Apply the record gate before using any rows or their linked identifiers.
+pub(super) async fn visible_record_rows(call: &mut Call<'_>, rows: Vec<Value>) -> ToolResult<(Vec<Value>, Withheld)> {
+    let perm = call.perm()?.clone();
+    let policy = call.gate()?;
+    let mut withheld = Withheld::default();
+    let data = Value::Array(rows);
+    let ids = envelope::collect_v2_src_ids(&data);
+    let hidden = gate::hidden_v2_record_sources(&mut *call.conn, &perm, policy, &ids).await?;
+    let Value::Array(rows) = gate::prune_v2(data, &hidden, &mut withheld) else {
+        unreachable!("pruning an array returns an array");
+    };
+    Ok((rows, withheld))
+}
+
 async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> ToolResult<Value> {
     let perm = call.perm()?.clone();
     let policy = call.gate()?;

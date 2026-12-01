@@ -5,7 +5,7 @@ use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source, visible_v2_rows};
+use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source, visible_record_rows};
 use crate::v2_contract as v2;
 
 pub static SPEC: ToolSpec = ToolSpec {
@@ -177,7 +177,7 @@ async fn list_procedures(call: &mut Call<'_>) -> ToolResult<Answer> {
         let date = row.performed.or_else(|| row.effective_at.map(|time| time.date_naive()));
         backing.insert(handle, (row.id, date));
     }
-    let (mut records, withheld) = visible_v2_rows(call, records).await?;
+    let (mut records, withheld) = visible_record_rows(call, records).await?;
     let wanted = call.arg_str("id");
     let lifecycle = call.arg_str("lifecycle").unwrap_or("current");
     records.retain(|row| {

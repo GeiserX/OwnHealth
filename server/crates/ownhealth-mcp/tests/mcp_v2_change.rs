@@ -156,13 +156,22 @@ async fn source_hidden_procedure_targets_match_missing_targets() -> R {
         .await?;
     assert_eq!(hidden.err()["code"], "unknown");
 
-    args["request_id"] = json!(Uuid::new_v4());
-    let hidden = limited.call_tool("propose_change", args.clone()).await?.err();
-    args["request_id"] = json!(Uuid::new_v4());
-    args["target"]["id"] = json!(Uuid::new_v4());
-    let missing = limited.call_tool("propose_change", args).await?.err();
-    assert_eq!(missing["code"], "unknown");
-    assert_eq!(hidden, missing);
+    for op in ["correct", "retract"] {
+        args["op"] = json!(op);
+        if op == "retract" {
+            args.as_object_mut()
+                .context("proposal arguments")?
+                .shift_remove("fields");
+        }
+        args["request_id"] = json!(Uuid::new_v4());
+        args["target"]["id"] = json!(procedure.id);
+        let hidden = limited.call_tool("propose_change", args.clone()).await?.err();
+        args["request_id"] = json!(Uuid::new_v4());
+        args["target"]["id"] = json!(Uuid::new_v4());
+        let missing = limited.call_tool("propose_change", args.clone()).await?.err();
+        assert_eq!(missing["code"], "unknown");
+        assert_eq!(hidden, missing, "{op}");
+    }
     Ok(())
 }
 

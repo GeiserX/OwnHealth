@@ -318,33 +318,6 @@ pub async fn visible_course_ids(
     Ok(rows.into_iter().collect())
 }
 
-/// Whether any of the linked records carry a sensitivity label, including retracted versions.
-pub async fn has_sensitive_link(
-    conn: &mut PgConnection,
-    kind: CarePlanKind,
-    profile_id: Uuid,
-    ids: &[Uuid],
-) -> Result<bool> {
-    if ids.is_empty() {
-        return Ok(false);
-    }
-    let query = match kind {
-        CarePlanKind::Appointment => {
-            "select exists (select 1 from encounter
-            where profile_id = $1 and id = any($2) and cardinality(sensitivity) > 0)"
-        }
-        CarePlanKind::SupplementPlan => {
-            "select exists (select 1 from medication_statement
-            where profile_id = $1 and id = any($2) and cardinality(sensitivity) > 0)"
-        }
-    };
-    Ok(sqlx::query_scalar(query)
-        .bind(profile_id)
-        .bind(ids)
-        .fetch_one(conn)
-        .await?)
-}
-
 // ------------------------------------------------------------- appointments --
 
 pub async fn add_appointment(

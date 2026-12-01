@@ -6,7 +6,7 @@ use common::*;
 use ownhealth_core::access::{Principal, scope_set};
 use ownhealth_core::care_plans::{
     AppointmentIn, CarePlanOptions, SupplementPlanIn, add_appointment, add_supplement_plan, get_appointment,
-    get_supplement_plan,
+    get_supplement_plan, supersede_appointment, supersede_supplement_plan,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
@@ -609,6 +609,17 @@ fn care_fields(kind: &str) -> serde_json::Value {
 }
 
 async fn seed_link(w: &World, profile: &str, kind: &str, sensitive: bool) -> anyhow::Result<Uuid> {
+    let src = SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
+    Ok(seed_link_from(w, profile, kind, sensitive, &src).await?.id)
+}
+
+async fn seed_link_from(
+    w: &World,
+    profile: &str,
+    kind: &str,
+    sensitive: bool,
+    src: &SrcRef,
+) -> anyhow::Result<ownhealth_core::observations::Committed> {
     let mut conn = w.conn().await?;
     let mut fields = match kind {
         "visit" => json!({"class": "AMB", "period_start": "2026-10-01T09:00:00Z"}),
@@ -621,11 +632,10 @@ async fn seed_link(w: &World, profile: &str, kind: &str, sensitive: bool) -> any
     Ok(add_record(
         &mut conn,
         &RecordIn::from_json(kind, fields)?,
-        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        src,
         RecordOptions::new("person"),
     )
-    .await?
-    .id)
+    .await?)
 }
 
 async fn accept_candidate(w: &World, reviewer: &Principal, proposal: Uuid) -> anyhow::Result<Uuid> {
@@ -765,16 +775,6 @@ async fn sensitive_care_links_hide_proposals_and_prevent_review_acceptance() -> 
     Ok(())
 }
 
-async fn submit_audit(conn: &mut sqlx::PgConnection, token_id: Uuid) -> anyhow::Result<Vec<Value>> {
-    Ok(sqlx::query_scalar(
-        "select to_jsonb(a) - array['id', 'ts', 'resource_ids']
-         from audit_event a where token_id = $1 and action = 'mcp_change_submit' order by id",
-    )
-    .bind(token_id)
-    .fetch_all(conn)
-    .await?)
-}
-
 fn normalize_change_reply(reply: &ToolRes) -> String {
     let mut rendered = dumps(&reply.raw);
     for (field, replacement) in [
@@ -789,123 +789,487 @@ fn normalize_change_reply(reply: &ToolRes) -> String {
     rendered
 }
 
+fn care_retract(kind: &str, target: &Value) -> Value {
+    json!({
+        "profile": "alex", "request_id": Uuid::new_v4(),
+        "record_kind": kind, "op": "retract", "target": target, "reason": "Synthetic retraction",
+    })
+}
+
+async fn record_call(
+    conn: &mut sqlx::PgConnection,
+    token: Uuid,
+    client: &Client,
+    tool: &str,
+    args: Value,
+) -> anyhow::Result<(ToolRes, Value, Vec<Value>)> {
+    let day = ownhealth_mcp::limits::today(conn).await?;
+    let before = ownhealth_mcp::limits::usage(conn, token, day).await?;
+    let audit_cursor: i64 = sqlx::query_scalar("select coalesce(max(id), 0) from audit_event where token_id = $1")
+        .bind(token)
+        .fetch_one(&mut *conn)
+        .await?;
+    let reply = client.call_tool(tool, args).await?;
+    let after = ownhealth_mcp::limits::usage(conn, token, day).await?;
+    // Normalize only request fingerprints and the returned record or proposal ID.
+    let mut audit: Vec<Value> = sqlx::query_scalar(
+        "select to_jsonb(a) - array['id', 'ts', 'args_summary'] from audit_event a
+         where token_id = $1 and id > $2 order by id",
+    )
+    .bind(token)
+    .bind(audit_cursor)
+    .fetch_all(conn)
+    .await?;
+    let returned_id = reply.sc["data"]["proposal_id"]
+        .as_str()
+        .or_else(|| reply.sc["data"]["records"][0]["id"].as_str());
+    if let Some(returned_id) = returned_id {
+        for event in &mut audit {
+            if let Some(ids) = event["resource_ids"].as_array_mut() {
+                for id in ids {
+                    if id.as_str() == Some(returned_id) {
+                        *id = json!("<returned>");
+                    }
+                }
+            }
+        }
+    }
+    let usage = json!({
+        "calls": after.calls - before.calls, "facts": after.facts - before.facts,
+        "bytes": after.bytes - before.bytes, "lookups": after.lookups - before.lookups,
+        "proposals": after.proposals - before.proposals,
+    });
+    Ok((reply, usage, audit))
+}
+
+async fn supersede_fixture(
+    conn: &mut sqlx::PgConnection,
+    kind: &str,
+    pid: Uuid,
+    id: Uuid,
+    mut fields: Value,
+    src: &SrcRef,
+) -> R {
+    fields["profile_id"] = json!(pid);
+    if kind == "appointment" {
+        supersede_appointment(
+            conn,
+            id,
+            &serde_json::from_value(fields)?,
+            src,
+            "person",
+            "Synthetic",
+            true,
+        )
+        .await?;
+    } else {
+        supersede_supplement_plan(
+            conn,
+            id,
+            &serde_json::from_value(fields)?,
+            src,
+            "person",
+            "Synthetic",
+            true,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn correcting_hidden_care_links_is_indistinguishable_from_a_missing_link() -> R {
     let w = world().await?;
     let pid = w.pid("alex");
     let mut conn = w.conn().await?;
-    let src = SrcRef::New(manual(pid));
+    let src = SrcRef::Id(ownhealth_core::provenance::create_src(&mut conn, &manual(pid)).await?);
     let mut mismatches = Vec::new();
-    let day = ownhealth_mcp::limits::today(&mut conn).await?;
 
     for (kind, linked_kind, link, _) in CARE_LINKS {
-        let hidden = seed_link(&w, "alex", linked_kind, true).await?;
+        let labelled = seed_link(&w, "alex", linked_kind, true).await?;
+        let source_hidden = seed_link_from(&w, "alex", linked_kind, false, &SrcRef::New(manual(pid))).await?;
+        protect_source(&mut conn, pid, &SrcRef::Id(source_hidden.src_id)).await?;
         let ordinary = seed_link(&w, "alex", linked_kind, false).await?;
-        let mut linked_fields = care_fields(kind);
-        linked_fields[link] = json!(hidden);
-        let unlinked = seed_care_row(&mut conn, pid, kind, care_fields(kind), &src).await?.id;
-        let linked = seed_care_row(&mut conn, pid, kind, linked_fields, &src).await?.id;
 
-        for mode in ["full", "pseudonymous", "minimal"] {
-            let plaintext = w
-                .token(Tok {
-                    identity_mode: mode,
-                    scopes: scope_set(["read:records", "write:propose"]),
-                    ..Tok::default()
-                })
-                .await?;
-            let token_id = w.token_id(&plaintext).await?;
-            let principal = ownhealth_core::access::live_mcp_principal(&mut conn, token_id)
-                .await?
-                .context("active token")?;
-            let handle =
-                |kind, id| ownhealth_mcp::v2_contract::record_handle(&w.rt.settings.secret_key, &principal, kind, id);
-            let mcp = w.connect(&plaintext).await?;
-            let mut targets = Vec::new();
-            let mut fields = Vec::new();
-            for id in [unlinked, linked] {
-                let listed = mcp
-                    .call(
-                        "list_records",
-                        json!({"profile": "alex", "kind": kind, "id": handle(kind, id)}),
-                    )
+        for hidden in [labelled, source_hidden.id] {
+            let mut linked_fields = care_fields(kind);
+            linked_fields[link] = json!(hidden);
+            for mode in ["full", "pseudonymous", "minimal"] {
+                let mut tx = w.db.pool.begin().await?;
+                let unlinked = seed_care_row(&mut tx, pid, kind, care_fields(kind), &src).await?.id;
+                let linked = seed_care_row(&mut tx, pid, kind, linked_fields.clone(), &src).await?.id;
+                tx.commit().await?;
+                let plaintext = w
+                    .token(Tok {
+                        identity_mode: mode,
+                        scopes: scope_set(["read:records", "write:propose"]),
+                        ..Tok::default()
+                    })
+                    .await?;
+                w.set_limit(&plaintext, "rate_per_min", 6000).await?;
+                let token_id = w.token_id(&plaintext).await?;
+                let principal = ownhealth_core::access::live_mcp_principal(&mut conn, token_id)
                     .await?
-                    .ok();
-                let row = &listed["data"]["records"][0];
-                assert!(row["fields"].get(link).is_none());
-                fields.push(row["fields"].clone());
-                targets.push(json!({"id": row["id"], "version": row["version"]}));
-            }
-            assert_eq!(fields[0], fields[1]);
-            for (op, patch) in [
-                ("clear", json!({link: null})),
-                ("replace", json!({link: handle(linked_kind, ordinary)})),
-                ("unrelated correction", unrelated_patch(kind)),
-                ("retract", Value::Null),
-            ] {
-                for stale in [false, true] {
-                    let mut results = Vec::new();
-                    for target in &targets {
-                        let mut target = target.clone();
-                        if stale {
-                            target["version"] = json!("bogus-version");
-                        }
-                        let mut args = care_correct(kind, &target, patch.clone());
-                        if op == "retract" {
-                            args["op"] = json!("retract");
-                            args.as_object_mut()
-                                .context("proposal arguments")?
-                                .shift_remove("fields");
-                        }
-                        let before = ownhealth_mcp::limits::usage(&mut conn, token_id, day).await?;
-                        let before_audit = submit_audit(&mut conn, token_id).await?.len();
-                        let reply = mcp.call_tool("propose_change", args).await?;
-                        let after = ownhealth_mcp::limits::usage(&mut conn, token_id, day).await?;
-                        let audit = submit_audit(&mut conn, token_id).await?.split_off(before_audit);
-                        if let Some(id) = reply.sc["data"]["proposal_id"].as_str() {
-                            let submitted: bool = sqlx::query_scalar(
-                                "select exists (select 1 from audit_event where token_id = $1
-                                 and action = 'mcp_change_submit' and resource_ids = array[$2]::text[])",
-                            )
-                            .bind(token_id)
-                            .bind(id)
-                            .fetch_one(&mut *conn)
-                            .await?;
-                            assert!(submitted);
-                        }
-                        let outcome = if reply.is_error {
-                            &reply.sc["code"]
-                        } else {
-                            &reply.sc["data"]["status"]
-                        };
-                        results.push((
-                            outcome.clone(),
-                            normalize_change_reply(&reply),
-                            after.proposals - before.proposals,
-                            audit,
-                        ));
+                    .context("active token")?;
+                let handle = |kind, id| {
+                    ownhealth_mcp::v2_contract::record_handle(&w.rt.settings.secret_key, &principal, kind, id)
+                };
+                let mcp = w.connect(&plaintext).await?;
+                let mut targets = Vec::new();
+                let mut listed_fields = Vec::new();
+                for id in [unlinked, linked] {
+                    let listed = mcp
+                        .call(
+                            "list_records",
+                            json!({"profile": "alex", "kind": kind, "id": handle(kind, id)}),
+                        )
+                        .await?
+                        .ok();
+                    let row = &listed["data"]["records"][0];
+                    assert!(row["fields"].get(link).is_none());
+                    listed_fields.push(row["fields"].clone());
+                    targets.push(json!({"id": row["id"], "version": row["version"]}));
+                }
+                assert_eq!(listed_fields[0], listed_fields[1]);
+
+                for version in ["current", "bogus", "superseded"] {
+                    if version == "superseded" {
+                        let mut tx = w.db.pool.begin().await?;
+                        supersede_fixture(&mut tx, kind, pid, unlinked, care_fields(kind), &src).await?;
+                        supersede_fixture(&mut tx, kind, pid, linked, linked_fields.clone(), &src).await?;
+                        tx.commit().await?;
                     }
-                    let expected = if stale { "stale_version" } else { "queued_for_review" };
-                    let submits = i64::from(!stale);
-                    if results[0] != results[1]
-                        || results[0].0 != expected
-                        || results[0].2 != submits
-                        || results[0].3.len() as i64 != submits
-                    {
-                        let describe = |(outcome, _, count, audit): &(Value, String, i64, Vec<Value>)| {
-                            format!("{outcome}, quota +{count}, {} submit audits", audit.len())
-                        };
-                        mismatches.push(format!(
-                            "{kind} {mode} {op} stale={stale}: unlinked [{}], hidden link [{}]",
-                            describe(&results[0]),
-                            describe(&results[1]),
-                        ));
+                    for (op, patch) in [
+                        ("clear", json!({link: null})),
+                        ("replace", json!({link: handle(linked_kind, ordinary)})),
+                        ("unrelated correction", unrelated_patch(kind)),
+                        ("retract", Value::Null),
+                    ] {
+                        let mut results = Vec::new();
+                        for target in &targets {
+                            let mut target = target.clone();
+                            if version == "bogus" {
+                                target["version"] = json!("bogus-version");
+                            }
+                            let args = if op == "retract" {
+                                care_retract(kind, &target)
+                            } else {
+                                care_correct(kind, &target, patch.clone())
+                            };
+                            let (reply, usage, audit) =
+                                record_call(&mut conn, token_id, &mcp, "propose_change", args).await?;
+                            let outcome = if reply.is_error {
+                                &reply.sc["code"]
+                            } else {
+                                &reply.sc["data"]["status"]
+                            };
+                            results.push((outcome.clone(), normalize_change_reply(&reply), usage, audit));
+                        }
+                        let current = version == "current";
+                        let expected = if current { "queued_for_review" } else { "stale_version" };
+                        if results[0] != results[1]
+                            || results[0].0 != expected
+                            || results[0].2["proposals"] != json!(i64::from(current))
+                            || results[0].3.len() != if current { 2 } else { 1 }
+                        {
+                            mismatches.push(format!(
+                                "{kind} {mode} {op} {version}: expected {expected}, unlinked {}, hidden link {}",
+                                results[0].0, results[1].0,
+                            ));
+                        }
                     }
                 }
             }
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn document_hidden_care_links_match_absent_links() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let limited_token = w.tok_scopes(scope_set(["read:records", "write:propose"])).await?;
+    w.set_limit(&limited_token, "rate_per_min", 6000).await?;
+    let token = w.token_id(&limited_token).await?;
+    let limited = w.connect(&limited_token).await?;
+    let owner = w.connect(&w.tok().await?).await?;
+    let row_src = SrcRef::Id(ownhealth_core::provenance::create_src(&mut conn, &manual(pid)).await?);
+    let mut failures = Vec::new();
+
+    for (doc_type, flags) in [("lab_report", json!({})), ("other", json!({"sensitive": true}))] {
+        sqlx::query("update document set doc_type = $1, flags = $2 where id = $3")
+            .bind(doc_type)
+            .bind(flags)
+            .bind(w.doc_id)
+            .execute(&mut *conn)
+            .await?;
+        let link_src = SrcRef::New(region(pid, w.doc_id, [0.1, 0.2, 0.3, 0.4]));
+        for (kind, linked_kind, link, _) in CARE_LINKS {
+            let hidden_link = seed_link_from(&w, "alex", linked_kind, false, &link_src).await?.id;
+            let mut linked_fields = care_fields(kind);
+            linked_fields[link] = json!(hidden_link);
+            let mut tx = w.db.pool.begin().await?;
+            let unlinked = seed_care_row(&mut tx, pid, kind, care_fields(kind), &row_src).await?;
+            let linked = seed_care_row(&mut tx, pid, kind, linked_fields.clone(), &row_src).await?;
+            tx.commit().await?;
+
+            let read = |id| json!({"profile": "alex", "kind": kind, "id": id});
+            let control = owner.call("list_records", read(linked.id)).await?.ok();
+            assert_eq!(control["data"]["records"][0]["fields"][link], json!(hidden_link));
+            let mut reads = Vec::new();
+            let mut targets = Vec::new();
+            for id in [unlinked.id, linked.id] {
+                let (reply, quota, audit) = record_call(&mut conn, token, &limited, "list_records", read(id)).await?;
+                let result = reply.ok();
+                let row = &result["data"]["records"][0];
+                let version = row["version"].as_str().context("listed version")?;
+                targets.push(json!({"id": id, "version": version}));
+                let body = normalize_change_reply(&reply)
+                    .replace(&id.to_string(), "<record>")
+                    .replace(version, "<version>");
+                reads.push((body, quota, audit));
+            }
+            if reads[0] != reads[1] {
+                failures.push(format!(
+                    "{doc_type} {kind}: linked and unlinked read, quota or audit differ"
+                ));
+            }
+
+            let mut missing = care_fields(kind);
+            missing[link] = json!(Uuid::new_v4());
+            let (absent, quota, audit) =
+                record_call(&mut conn, token, &limited, "propose_change", care_add(kind, missing)).await?;
+            assert_eq!(absent.err()["code"], "unknown");
+            assert_eq!(quota["proposals"], 0);
+            let (hidden, hidden_quota, hidden_audit) = record_call(
+                &mut conn,
+                token,
+                &limited,
+                "propose_change",
+                care_add(kind, linked_fields),
+            )
+            .await?;
+            if (hidden.raw, hidden_quota, hidden_audit) != (absent.raw, quota, audit) {
+                failures.push(format!(
+                    "{doc_type} {kind}: document-hidden and missing link adds differ"
+                ));
+            }
+
+            for op in ["correct", "retract"] {
+                let mut submissions = Vec::new();
+                for target in &targets {
+                    let args = if op == "correct" {
+                        care_correct(kind, target, json!({link: null}))
+                    } else {
+                        care_retract(kind, target)
+                    };
+                    let (reply, quota, audit) = record_call(&mut conn, token, &limited, "propose_change", args).await?;
+                    assert_eq!(reply.ok()["data"]["status"], "queued_for_review");
+                    assert_eq!(quota["proposals"], 1);
+                    submissions.push((normalize_change_reply(&reply), quota, audit));
+                }
+                if submissions[0] != submissions[1] {
+                    failures.push(format!(
+                        "{doc_type} {kind} {op}: linked and unlinked reply, quota or audit differ"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn document_hidden_change_targets_match_missing_targets() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let limited_token = w.tok_scopes(scope_set(["read:records", "write:propose"])).await?;
+    let token = w.token_id(&limited_token).await?;
+    let limited = w.connect(&limited_token).await?;
+    let owner = w.connect(&w.tok().await?).await?;
+    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+        .bind(w.doc_id)
+        .execute(&mut *conn)
+        .await?;
+    let src = SrcRef::New(region(pid, w.doc_id, [0.1, 0.2, 0.3, 0.4]));
+    let mut failures = Vec::new();
+    for kind in ["appointment", "supplement_plan", "procedure"] {
+        let (row, patch) = if kind == "procedure" {
+            let row = add_record(
+                &mut conn,
+                &RecordIn::from_json(kind, json!({"profile_id": pid, "text": "Synthetic procedure"}))?,
+                &src,
+                RecordOptions::new("person"),
+            )
+            .await?;
+            (row, json!({"text": "Synthetic correction"}))
+        } else {
+            (
+                seed_care_row(&mut conn, pid, kind, care_fields(kind), &src).await?,
+                unrelated_patch(kind),
+            )
+        };
+        let target = care_target(&owner, kind, row.id).await?;
+        assert_eq!(target["id"], json!(row.id));
+        let missing = Uuid::new_v4();
+        let missing_target = json!({"id": missing, "version": target["version"]});
+        for op in ["read", "correct", "retract"] {
+            let mut results = Vec::new();
+            for candidate in [&missing_target, &target] {
+                let (tool, args) = match op {
+                    "read" => (
+                        "list_records",
+                        json!({"profile": "alex", "kind": kind, "id": candidate["id"]}),
+                    ),
+                    "correct" => ("propose_change", care_correct(kind, candidate, patch.clone())),
+                    _ => ("propose_change", care_retract(kind, candidate)),
+                };
+                let (reply, quota, audit) = record_call(&mut conn, token, &limited, tool, args).await?;
+                results.push((reply.sc["code"].clone(), reply.raw, quota, audit));
+            }
+            assert_eq!(results[0].0, "unknown");
+            assert_eq!(results[0].2["proposals"], 0);
+            if results[0] != results[1] {
+                failures.push(format!(
+                    "{kind} {op}: missing returned {}, document-hidden returned {}",
+                    results[0].0, results[1].0
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+async fn propose_care_clearing_lab_link(w: &World, mcp: &Client) -> anyhow::Result<Vec<(Uuid, &'static str, Uuid)>> {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let mut proposals = Vec::new();
+    for (kind, linked_kind, link, _) in CARE_LINKS {
+        let linked = seed_link_from(w, "alex", linked_kind, false, &SrcRef::New(manual(pid))).await?;
+        let lab = obs(
+            "Synthetic lab value",
+            "97",
+            Some("mg/dL"),
+            "ldl_c",
+            Some("13457-7"),
+            "2026-10-01",
+        );
+        commit_observation(
+            &mut conn,
+            &lab.model(pid)?,
+            &SrcRef::Id(linked.src_id),
+            CommitOptions::new("person"),
+        )
+        .await?;
+        let mut fields = care_fields(kind);
+        fields[link] = json!(linked.id);
+        let row = seed_care_row(&mut conn, pid, kind, fields, &SrcRef::New(manual(pid))).await?;
+        let target = care_target(mcp, kind, row.id).await?;
+        let proposal = proposed_id(mcp, care_correct(kind, &target, json!({link: null}))).await?;
+        proposals.push((proposal, link, linked.id));
+    }
+    Ok(proposals)
+}
+
+#[tokio::test]
+async fn review_queue_requires_live_access_to_care_plan_sources() -> R {
+    use ownhealth_core::access::{effective_permission, set_grant};
+    use ownhealth_core::review::{MCP_CHANGE_KIND, lock_mcp_change};
+    use ownhealth_mcp::review_shown::{count_shown_by_kind, opens_document, visible};
+
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let reviewer = Principal::session(w.user("sam"), w.family.household_id);
+    let proposer = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    set_grant(
+        &mut conn,
+        w.user("sam"),
+        w.pid("alex"),
+        "caregiver",
+        Some(&scope_set(["read:records", "read:sensitive"])),
+        Some(w.user("alex")),
+        None,
+    )
+    .await?;
+    let limited = effective_permission(&mut conn, &reviewer, w.pid("alex")).await?;
+    assert!(limited.may_read_sensitive("read:records"));
+    assert!(!limited.has("read:labs"));
+    set_grant(
+        &mut conn,
+        w.user("sam"),
+        w.pid("alex"),
+        "caregiver",
+        Some(&scope_set(["read:records", "read:labs"])),
+        Some(w.user("alex")),
+        None,
+    )
+    .await?;
+    let lab_reader = effective_permission(&mut conn, &reviewer, w.pid("alex")).await?;
+    assert!(lab_reader.has("read:labs"));
+    assert!(!lab_reader.may_read_sensitive("read:records"));
+    let full = effective_permission(&mut conn, &owner, w.pid("alex")).await?;
+    let proposals = propose_care_clearing_lab_link(&w, &proposer).await?;
+    let limited_counts = count_shown_by_kind(&mut conn, w.family.household_id, &[&limited]).await?;
+    let lab_counts = count_shown_by_kind(&mut conn, w.family.household_id, &[&lab_reader]).await?;
+    assert_eq!(limited_counts.get(MCP_CHANGE_KIND), None);
+    assert_eq!(lab_counts.get(MCP_CHANGE_KIND), Some(&2));
+    for (proposal, link, linked_id) in proposals {
+        let mut tx = w.db.pool.begin().await?;
+        let item = lock_mcp_change(&mut tx, proposal).await?;
+        assert_eq!(item.payload["previous_fields"][link], json!(linked_id));
+        assert!(visible(&item, &full) && opens_document(&mut tx, &item, &full).await?);
+        assert!(!(visible(&item, &limited) && opens_document(&mut tx, &item, &limited).await?));
+        assert!(visible(&item, &lab_reader) && opens_document(&mut tx, &item, &lab_reader).await?);
+        assert_eq!(item.payload["sensitive"], false);
+        tx.rollback().await?;
+        accept_candidate(&w, &owner, proposal).await?;
+    }
+    let records_only = w
+        .connect(&w.tok_scopes(scope_set(["read:records", "write:propose"])).await?)
+        .await?;
+    for (proposal, link, _) in propose_care_clearing_lab_link(&w, &records_only).await? {
+        let mut tx = w.db.pool.begin().await?;
+        let item = lock_mcp_change(&mut tx, proposal).await?;
+        assert!(item.payload["previous_fields"].get(link).is_none());
+        assert_eq!(item.payload["sensitive"], false);
+        assert!(visible(&item, &lab_reader) && opens_document(&mut tx, &item, &lab_reader).await?);
+        tx.rollback().await?;
+        accept_candidate(&w, &owner, proposal).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_lab_scope_blocks_review_of_care_plan_corrections() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let token = w.tok().await?;
+    let token_id = w.token_id(&token).await?;
+    let proposer = w.connect(&token).await?;
+    let proposals = propose_care_clearing_lab_link(&w, &proposer).await?;
+    let mut conn = w.conn().await?;
+    sqlx::query("update api_token set scopes = array_remove(scopes, 'read:labs') where id = $1")
+        .bind(token_id)
+        .execute(&mut *conn)
+        .await?;
+    for (proposal, link, _) in proposals {
+        let mut tx = w.db.pool.begin().await?;
+        let result = change::accept_queued(&mut tx, &w.rt, &owner, proposal, None).await;
+        assert!(
+            matches!(&result, Err(Fail::Tool(err)) if err.code == "scope_missing"),
+            "{link}: {result:?}"
+        );
+        tx.rollback().await?;
+    }
     Ok(())
 }
 

@@ -3,6 +3,7 @@
 use futures::future::BoxFuture;
 use ownhealth_core::access::{Permission, Principal};
 use ownhealth_core::review::{ChangeDraft, McpChange};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -25,7 +26,31 @@ pub struct ReviewContext<'a> {
 pub type AuthorizeChange =
     for<'a> fn(&'a mut PgConnection, &'a ChangeContext<'a>, &'a ChangeDraft) -> BoxFuture<'a, ToolResult<()>>;
 pub type PrepareChange =
-    for<'a> fn(&'a mut PgConnection, &'a ChangeContext<'a>, ChangeDraft) -> BoxFuture<'a, ToolResult<McpChange>>;
+    for<'a> fn(&'a mut PgConnection, &'a ChangeContext<'a>, ChangeDraft) -> BoxFuture<'a, ToolResult<PreparedChange>>;
+
+pub struct PreparedChange {
+    pub change: McpChange,
+    pub sources: Vec<String>,
+}
+
+/// Internal authorization metadata removed from the serialized review item.
+pub const RECORD_SOURCE_ACCESS_FIELD: &str = "record_source_access";
+
+#[derive(Serialize, Deserialize)]
+struct RecordSourceAccess {
+    sources: Vec<String>,
+    readable_at_submission: Vec<String>,
+}
+
+impl RecordSourceAccess {
+    fn from_payload(payload: &Value) -> ownhealth_core::Result<Option<Self>> {
+        payload
+            .get(RECORD_SOURCE_ACCESS_FIELD)
+            .map(|value| serde_json::from_value(value.clone()).map_err(ownhealth_core::Error::from))
+            .transpose()
+    }
+}
+
 pub struct AppliedChange {
     pub ids: Vec<Uuid>,
     pub src_ids: Vec<String>,
@@ -262,11 +287,22 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         )
         .into());
     }
-    let change = (domain.prepare)(&mut *call.conn, &context, draft).await?;
+    let PreparedChange { change, mut sources } = (domain.prepare)(&mut *call.conn, &context, draft).await?;
     let based_on = change.draft.based_on.clone();
     let mut payload = serde_json::to_value(&change).map_err(ownhealth_core::Error::from)?;
     if care_plan_link_recheck(&change) && !permission.may_read_sensitive(&change.category) {
         payload["allow_hidden_link_review"] = json!(true);
+    }
+    if !sources.is_empty() {
+        sources.sort_unstable();
+        sources.dedup();
+        let hidden = crate::gate::hidden_record_sources(&mut *call.conn, &permission, &sources).await?;
+        let readable_at_submission = sources.iter().filter(|id| !hidden.contains_key(*id)).cloned().collect();
+        payload[RECORD_SOURCE_ACCESS_FIELD] = serde_json::to_value(RecordSourceAccess {
+            sources,
+            readable_at_submission,
+        })
+        .map_err(ownhealth_core::Error::from)?;
     }
     let proposal_id = create_item(
         &mut *call.conn,
@@ -377,6 +413,19 @@ pub async fn review_sources_visible(
     Ok(true)
 }
 
+pub(crate) async fn review_record_sources_visible(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    payload: &Value,
+) -> ownhealth_core::Result<bool> {
+    let Some(access) = RecordSourceAccess::from_payload(payload)? else {
+        return Ok(true);
+    };
+    Ok(crate::gate::hidden_record_sources(conn, perm, &access.sources)
+        .await?
+        .is_empty())
+}
+
 static PROCEDURE: ChangeDomain = ChangeDomain {
     kind: "procedure",
     available: |perm| perm.has("read:records") && perm.can("write"),
@@ -386,13 +435,16 @@ static PROCEDURE: ChangeDomain = ChangeDomain {
     prepare: |conn, ctx, draft| {
         Box::pin(async move {
             let candidate = prepare_procedure(conn, ctx, &draft).await?;
-            Ok(McpChange {
-                draft,
-                category: "read:records".into(),
-                sensitive: candidate.sensitive,
-                manage: false,
-                checks: Vec::new(),
-                previous_fields: candidate.before,
+            Ok(PreparedChange {
+                change: McpChange {
+                    draft,
+                    category: "read:records".into(),
+                    sensitive: candidate.sensitive,
+                    manage: false,
+                    checks: Vec::new(),
+                    previous_fields: candidate.before,
+                },
+                sources: candidate.sources,
             })
         })
     },
@@ -455,9 +507,11 @@ pub(super) async fn sources_require_sensitive_review(
     perm: &Permission,
     sources: &[String],
 ) -> ToolResult<bool> {
-    let mut without_sensitive = perm.clone();
-    without_sensitive.scopes.remove("read:sensitive");
-    Ok(!crate::gate::hidden_record_sources(conn, &without_sensitive, sources)
+    // Classify against the same non-sensitive scopes for every proposer. Reviewers still
+    // need live access to every source, including its category and document permissions.
+    let mut baseline = perm.clone();
+    baseline.scopes = ownhealth_core::access::scope_set(crate::gate::READ_SCOPES);
+    Ok(!crate::gate::hidden_record_sources(conn, &baseline, sources)
         .await?
         .is_empty())
 }
@@ -665,6 +719,7 @@ pub async fn accept_queued(
     if !permission.can("review")
         || !permission.can((domain.action)(&change.draft))
         || !shows_mcp_change(&item, &permission)
+        || !review_record_sources_visible(&mut *conn, &permission, &item.payload).await?
     {
         return Err(v2::scope_missing().into());
     }
@@ -715,6 +770,15 @@ pub async fn accept_queued(
     (domain.authorize)(&mut *conn, &proposer_context, &change.draft).await?;
     authorize_sources(&mut *conn, &proposer_context, &change.draft.based_on).await?;
     authorize_sources(&mut *conn, &reviewer_context, &change.draft.based_on).await?;
+    // A proposer may edit a row with an inherited link they could never read. If they could
+    // read a source when they submitted the change, they must still be able to read it now.
+    if let Some(access) = RecordSourceAccess::from_payload(&item.payload)?
+        && !crate::gate::hidden_record_sources(&mut *conn, &proposer_permission, &access.readable_at_submission)
+            .await?
+            .is_empty()
+    {
+        return Err(v2::scope_missing().into());
+    }
     let review_context = ReviewContext {
         proposer: proposer_context,
         reviewer,

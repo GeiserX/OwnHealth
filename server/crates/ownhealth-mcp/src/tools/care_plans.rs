@@ -2,7 +2,7 @@
 //! (lane J).
 //!
 //! Reads reuse `list_records` with `kind: "appointment"` or `"supplement_plan"`, enforcing
-//! `read:records`, `read:sensitive`, `visible_v2_rows`, and linked-record visibility (`visit_id`
+//! `read:records`, `read:sensitive`, `visible_record_rows`, and linked-record visibility (`visit_id`
 //! and `course_id` are emitted only as token-bound handles when the linked row is visible).
 //!
 //! Writes go through `propose_change` into review. Supplement plans always require review
@@ -25,8 +25,8 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use super::change::{self, AppliedChange, ChangeContext, ChangeDomain, ReviewContext};
-use super::{Answer, Call, Fail, Keyset, ToolResult, source, visible_v2_rows};
+use super::change::{self, AppliedChange, ChangeContext, ChangeDomain, PreparedChange, ReviewContext};
+use super::{Answer, Call, Fail, Keyset, ToolResult, source, visible_record_rows};
 use crate::envelope::ToolError;
 use crate::gate::{self, GenomeGate};
 use crate::v2_contract as v2;
@@ -98,7 +98,7 @@ async fn visible_link_ids(
 ) -> ToolResult<HashSet<Uuid>> {
     let rows = linked_sources(&mut *conn, kind, perm.profile.id, ids, false, cutoff).await?;
     let sources: Vec<_> = rows.iter().map(|(_, src)| src.clone()).collect();
-    let hidden = gate::hidden_v2_reasons(conn, perm, policy, &sources, None).await?;
+    let hidden = gate::hidden_v2_record_sources(conn, perm, policy, &sources).await?;
     Ok(rows
         .into_iter()
         .filter(|(_, src)| !hidden.contains_key(src))
@@ -311,7 +311,7 @@ pub async fn list_appointments(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
 
     // Hidden sources, like sensitive rows, must not contribute to the visible counts.
-    let (mut records, _) = visible_v2_rows(call, records).await?;
+    let (mut records, _) = visible_record_rows(call, records).await?;
     let wanted = call.arg_str("id");
     let lifecycle = call.arg_str("lifecycle").unwrap_or("current");
     records.retain(|row| {
@@ -485,7 +485,7 @@ pub async fn list_supplement_plans(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
 
     // Hidden sources, like sensitive rows, must not contribute to the visible counts.
-    let (mut records, _) = visible_v2_rows(call, records).await?;
+    let (mut records, _) = visible_record_rows(call, records).await?;
     let wanted = call.arg_str("id");
     let lifecycle = call.arg_str("lifecycle").unwrap_or("current");
     records.retain(|row| {
@@ -543,13 +543,16 @@ pub static APPOINTMENT: ChangeDomain = ChangeDomain {
     prepare: |conn, ctx, draft| {
         Box::pin(async move {
             let candidate = prepare_appointment(conn, ctx, &draft).await?;
-            Ok(McpChange {
-                draft,
-                category: "read:records".into(),
-                sensitive: candidate.sensitive,
-                manage: false,
-                checks: Vec::new(),
-                previous_fields: candidate.before,
+            Ok(PreparedChange {
+                change: McpChange {
+                    draft,
+                    category: "read:records".into(),
+                    sensitive: candidate.sensitive,
+                    manage: false,
+                    checks: Vec::new(),
+                    previous_fields: candidate.before,
+                },
+                sources: candidate.sources,
             })
         })
     },
@@ -917,13 +920,16 @@ pub static SUPPLEMENT_PLAN: ChangeDomain = ChangeDomain {
             }
             debug_assert!(CarePlanKind::SupplementPlan.always_requires_review());
             let candidate = prepare_supplement_plan(conn, ctx, &draft).await?;
-            Ok(McpChange {
-                draft,
-                category: "read:records".into(),
-                sensitive: candidate.sensitive,
-                manage: false,
-                checks: Vec::new(),
-                previous_fields: candidate.before,
+            Ok(PreparedChange {
+                change: McpChange {
+                    draft,
+                    category: "read:records".into(),
+                    sensitive: candidate.sensitive,
+                    manage: false,
+                    checks: Vec::new(),
+                    previous_fields: candidate.before,
+                },
+                sources: candidate.sources,
             })
         })
     },
