@@ -18,6 +18,7 @@ pub mod pending;
 pub mod profiles;
 pub mod propose;
 pub mod pyschema;
+pub mod records;
 pub mod source;
 pub mod status;
 
@@ -210,6 +211,7 @@ pub struct Answer {
     /// V2 resumes from the last visible sort key, including when the budget cuts a page.
     pub keyset: Option<Keyset>,
     pub audit_profile_handles: Vec<(String, Uuid)>,
+    pub audit_record_handles: Vec<(String, Uuid)>,
     /// Tokens for structuredContent plus the text block.
     pub budget: usize,
     /// get_health_status: the whole structuredContent under 2 KB.
@@ -247,6 +249,7 @@ impl Answer {
             pageable: None,
             keyset: None,
             audit_profile_handles: Vec::new(),
+            audit_record_handles: Vec::new(),
             budget: DEFAULT_BUDGET,
             max_bytes: None,
             limitations: Vec::new(),
@@ -295,6 +298,8 @@ impl ToolSpec {
         let mut output = output_schema();
         if self.name == profiles::SPEC.name {
             output["properties"]["data"] = profiles::data_schema();
+        } else if self.name == records::SPEC.name {
+            output["properties"]["data"] = records::data_schema();
         } else if self.name == change::SPEC.name {
             output["properties"]["data"] = change::data_schema();
         }
@@ -316,7 +321,7 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 12] = [
+pub static REGISTRY: [&ToolSpec; 13] = [
     &drug::SPEC,
     &page::SPEC,
     &genome::FINDINGS_SPEC,
@@ -325,13 +330,14 @@ pub static REGISTRY: [&ToolSpec; 12] = [
     &observations::TREND_SPEC,
     &pending::SPEC,
     &profiles::SPEC,
+    &records::SPEC,
     &genome::LOOKUP_SPEC,
     &propose::SPEC,
     &change::SPEC,
     &observations::SEARCH_SPEC,
 ];
 
-const V2_REGISTRY: &[&ToolSpec] = &[&profiles::SPEC, &change::SPEC];
+const V2_REGISTRY: &[&ToolSpec] = &[&profiles::SPEC, &records::SPEC, &change::SPEC];
 
 pub fn spec(name: &str) -> Option<&'static ToolSpec> {
     REGISTRY.iter().copied().find(|s| s.name == name)
@@ -361,6 +367,7 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
         "get_trend" => observations::get_trend(call).await,
         "list_pending_documents" => pending::list_pending_documents(call).await,
         "list_profiles" => profiles::list_profiles(call).await,
+        "list_records" => records::list_records(call).await,
         "lookup_variant" => genome::lookup_variant(call).await,
         "propose" => propose::propose(call).await,
         "propose_change" => change::propose_change(call).await,
@@ -1018,6 +1025,7 @@ async fn run(
     let audit_profile = answer.audit_profile_id;
     let audit_resources = answer.audit_resources.clone();
     let audit_profile_handles = answer.audit_profile_handles.clone();
+    let audit_record_handles = answer.audit_record_handles.clone();
     let extra_content = answer.extra_content.clone();
     let (env, body_text) = finish(&mut call, answer, &qhash, &secret).await?;
     let profile_id = if spec.profile_bound {
@@ -1071,7 +1079,15 @@ async fn run(
     e.withheld = env.get("withheld").cloned();
     if spec.name == profiles::SPEC.name {
         e.resource_type = Some("profile".into());
-        e.resource_ids = Some(v2_contract::returned_ids(&data, "profiles", &audit_profile_handles));
+        e.resource_ids = Some(v2_contract::returned_ids(
+            &data,
+            "profiles",
+            "profile",
+            &audit_profile_handles,
+        ));
+    } else if spec.name == records::SPEC.name {
+        e.resource_type = Some("procedure".into());
+        e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
     } else if let Some((kind, ids)) = audit_resources {
         e.resource_type = Some(kind.into());
         e.resource_ids = Some(ids);
