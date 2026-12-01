@@ -225,6 +225,7 @@ pub struct CarePlanOptions {
     pub status: String,
     pub supersedes: Option<Uuid>,
     pub include_sensitive: bool,
+    keep_link: bool,
 }
 
 impl CarePlanOptions {
@@ -234,8 +235,32 @@ impl CarePlanOptions {
             status: "current".into(),
             supersedes: None,
             include_sensitive,
+            keep_link: false,
         }
     }
+}
+
+/// A correction may carry forward a link from its locked previous version. This also works
+/// when the link is withheld from the caller. Any newly supplied link requires normal validation.
+pub struct CarePlanCorrection {
+    pub include_sensitive: bool,
+    pub keep_link: bool,
+}
+
+impl From<bool> for CarePlanCorrection {
+    fn from(include_sensitive: bool) -> Self {
+        Self {
+            include_sensitive,
+            keep_link: false,
+        }
+    }
+}
+
+fn previous_link(previous: &Map<String, Value>, field: &str) -> Option<Uuid> {
+    previous
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok())
 }
 
 async fn validate_visit_link(
@@ -337,7 +362,9 @@ pub async fn add_appointment(
     input.validate()?;
     check_accepted_by(&opts.accepted_by)?;
     check_lifecycle_status(&opts.status)?;
-    if let Some(visit_id) = input.visit_id {
+    if let Some(visit_id) = input.visit_id
+        && !opts.keep_link
+    {
         validate_visit_link(&mut *conn, input.profile_id, visit_id, opts.include_sensitive).await?;
     }
     let sensitivity = clean_sensitivity(&input.sensitivity)?;
@@ -378,19 +405,25 @@ pub async fn supersede_appointment(
     src: &SrcRef,
     accepted_by: &str,
     reason: &str,
-    include_sensitive: bool,
+    correction: impl Into<CarePlanCorrection>,
 ) -> Result<Committed> {
+    let correction = correction.into();
+    let mut input = input.clone();
     input.validate()?;
     check_accepted_by(accepted_by)?;
     let prev = lifecycle::lock_current(&mut *conn, APPOINTMENT_TABLE, previous_id).await?;
     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle("appointment belongs to another profile".into()));
     }
+    if correction.keep_link {
+        input.visit_id = previous_link(&prev, "visit_id");
+    }
     let reason = clean_opt_text(Some(reason)).unwrap_or_else(|| "corrected".into());
     lifecycle::mark_superseded(&mut *conn, APPOINTMENT_TABLE, previous_id, Some(&reason)).await?;
-    let mut opts = CarePlanOptions::new(accepted_by, include_sensitive);
+    let mut opts = CarePlanOptions::new(accepted_by, correction.include_sensitive);
     opts.supersedes = Some(previous_id);
-    add_appointment(conn, input, src, opts).await
+    opts.keep_link = correction.keep_link;
+    add_appointment(conn, &input, src, opts).await
 }
 
 pub async fn retract_appointment(conn: &mut PgConnection, appointment_id: Uuid, reason: &str) -> Result<()> {
@@ -465,7 +498,9 @@ pub async fn add_supplement_plan(
     input.validate()?;
     check_accepted_by(&opts.accepted_by)?;
     check_lifecycle_status(&opts.status)?;
-    if let Some(course_id) = input.course_id {
+    if let Some(course_id) = input.course_id
+        && !opts.keep_link
+    {
         validate_course_link(&mut *conn, input.profile_id, course_id, opts.include_sensitive).await?;
     }
     let sensitivity = clean_sensitivity(&input.sensitivity)?;
@@ -505,19 +540,25 @@ pub async fn supersede_supplement_plan(
     src: &SrcRef,
     accepted_by: &str,
     reason: &str,
-    include_sensitive: bool,
+    correction: impl Into<CarePlanCorrection>,
 ) -> Result<Committed> {
+    let correction = correction.into();
+    let mut input = input.clone();
     input.validate()?;
     check_accepted_by(accepted_by)?;
     let prev = lifecycle::lock_current(&mut *conn, SUPPLEMENT_PLAN_TABLE, previous_id).await?;
     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle("supplement_plan belongs to another profile".into()));
     }
+    if correction.keep_link {
+        input.course_id = previous_link(&prev, "course_id");
+    }
     let reason = clean_opt_text(Some(reason)).unwrap_or_else(|| "corrected".into());
     lifecycle::mark_superseded(&mut *conn, SUPPLEMENT_PLAN_TABLE, previous_id, Some(&reason)).await?;
-    let mut opts = CarePlanOptions::new(accepted_by, include_sensitive);
+    let mut opts = CarePlanOptions::new(accepted_by, correction.include_sensitive);
     opts.supersedes = Some(previous_id);
-    add_supplement_plan(conn, input, src, opts).await
+    opts.keep_link = correction.keep_link;
+    add_supplement_plan(conn, &input, src, opts).await
 }
 
 pub async fn retract_supplement_plan(conn: &mut PgConnection, plan_id: Uuid, reason: &str) -> Result<()> {
