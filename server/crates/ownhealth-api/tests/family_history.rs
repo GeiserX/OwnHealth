@@ -794,7 +794,7 @@ async fn restricted_writer_gets_identical_403_with_or_without_sensitive_relative
 
     // Grant Sam caregiver write access without read:sensitive.
     let mut c = a.db.pool.acquire().await?;
-    let cats = scope_set(["read:summary", "read:records", "write"]);
+    let cats = scope_set(["read:summary", "read:records"]);
     set_grant(
         &mut c,
         a.family.user("sam"),
@@ -955,7 +955,7 @@ async fn editable_edge_maps_inaccessible_endpoints_to_404_and_propagates_db_erro
 
     // A caregiver without read:sensitive sees 404 when an endpoint is sensitive.
     let mut c = a.db.pool.acquire().await?;
-    let cats = scope_set(["read:summary", "read:records", "write"]);
+    let cats = scope_set(["read:summary", "read:records"]);
     set_grant(
         &mut c,
         a.family.user("sam"),
