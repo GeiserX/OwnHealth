@@ -224,7 +224,9 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             "get_genome_findings",
             "get_health_status",
             "get_source",
+            "get_timeline",
             "get_trend",
+            "get_wearables",
             "list_pending_documents",
             "list_profiles",
             "list_records",
@@ -253,7 +255,13 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
         .filter(|tool| {
             matches!(
                 tool["name"].as_str(),
-                Some("list_profiles" | "list_records" | "propose_change")
+                Some(
+                    "get_timeline"
+                        | "get_wearables"
+                        | "list_profiles"
+                        | "list_records"
+                        | "propose_change"
+                )
             )
         })
         .collect();
@@ -309,6 +317,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
                 "check_drug",
                 "get_health_status",
                 "get_source",
+                "get_timeline",
                 "get_trend",
                 "list_profiles",
                 "search_observations",
@@ -329,6 +338,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
             &[
                 "check_drug",
                 "get_source",
+                "get_timeline",
                 "list_pending_documents",
                 "list_records",
                 "propose",
@@ -342,7 +352,13 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
         ),
         (
             &["read:wearables"],
-            &["get_source", "get_trend", "search_observations"],
+            &[
+                "get_source",
+                "get_timeline",
+                "get_trend",
+                "get_wearables",
+                "search_observations",
+            ],
         ),
     ];
     for (scopes, want) in cases {

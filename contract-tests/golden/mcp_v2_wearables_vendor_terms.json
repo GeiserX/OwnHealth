@@ -1,0 +1,44 @@
+{
+  "as_of": "date",
+  "budget": {
+    "tokens_est": "int",
+    "truncated": "bool"
+  },
+  "data": {
+    "items": {
+      "[]": {
+        "coverage": "float",
+        "date": "date",
+        "metric": "string",
+        "unit": "string",
+        "value": "float"
+      }
+    },
+    "metric": "string",
+    "view": "string"
+  },
+  "db_versions": {},
+  "evidence": {
+    "[]": "empty"
+  },
+  "generated_at": "datetime_Z",
+  "identity_mode": "=full",
+  "lang": "=en",
+  "limitations": {
+    "[]": "string"
+  },
+  "next_cursor": "null",
+  "not_assessed": {
+    "[]": "empty"
+  },
+  "notice": "string",
+  "profile": "string",
+  "withheld": {
+    "by_scope": {
+      "[]": "empty"
+    },
+    "minor_rule": "int",
+    "sensitive": "int",
+    "vendor_terms": "int"
+  }
+}

@@ -9,6 +9,7 @@
 //! Tools never check permissions themselves beyond their own extra rules: the pipeline resolves the
 //! profile through `core::access::require` and drops any cited fact the caller cannot read.
 
+pub mod activity;
 pub mod change;
 pub mod drug;
 pub mod genome;
@@ -21,6 +22,7 @@ pub mod pyschema;
 pub mod records;
 pub mod source;
 pub mod status;
+pub mod wearables;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -302,6 +304,10 @@ impl ToolSpec {
             output["properties"]["data"] = records::data_schema();
         } else if self.name == change::SPEC.name {
             output["properties"]["data"] = change::data_schema();
+        } else if self.name == activity::SPEC.name {
+            output["properties"]["data"] = activity::data_schema();
+        } else if self.name == wearables::SPEC.name {
+            output["properties"]["data"] = wearables::data_schema();
         }
         json!({
             "name": self.name,
@@ -321,13 +327,15 @@ impl ToolSpec {
 }
 
 /// Every tool, sorted by name (tools/list order).
-pub static REGISTRY: [&ToolSpec; 13] = [
+pub static REGISTRY: [&ToolSpec; 15] = [
     &drug::SPEC,
     &page::SPEC,
     &genome::FINDINGS_SPEC,
     &status::SPEC,
     &source::SPEC,
+    &activity::SPEC,
     &observations::TREND_SPEC,
+    &wearables::SPEC,
     &pending::SPEC,
     &profiles::SPEC,
     &records::SPEC,
@@ -337,7 +345,13 @@ pub static REGISTRY: [&ToolSpec; 13] = [
     &observations::SEARCH_SPEC,
 ];
 
-const V2_REGISTRY: &[&ToolSpec] = &[&profiles::SPEC, &records::SPEC, &change::SPEC];
+const V2_REGISTRY: &[&ToolSpec] = &[
+    &profiles::SPEC,
+    &records::SPEC,
+    &change::SPEC,
+    &activity::SPEC,
+    &wearables::SPEC,
+];
 
 pub fn spec(name: &str) -> Option<&'static ToolSpec> {
     REGISTRY.iter().copied().find(|s| s.name == name)
@@ -364,7 +378,9 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
         "get_genome_findings" => genome::get_genome_findings(call).await,
         "get_health_status" => status::get_health_status(call).await,
         "get_source" => source::get_source(call).await,
+        "get_timeline" => activity::get_timeline(call).await,
         "get_trend" => observations::get_trend(call).await,
+        "get_wearables" => wearables::get_wearables(call).await,
         "list_pending_documents" => pending::list_pending_documents(call).await,
         "list_profiles" => profiles::list_profiles(call).await,
         "list_records" => records::list_records(call).await,
@@ -1088,6 +1104,14 @@ async fn run(
     } else if spec.name == records::SPEC.name {
         e.resource_type = Some("procedure".into());
         e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
+    } else if spec.name == activity::SPEC.name {
+        e.resource_type = Some("timeline".into());
+        e.resource_ids = Some(v2_contract::returned_ids(
+            &data,
+            "events",
+            "record_id",
+            &audit_record_handles,
+        ));
     } else if let Some((kind, ids)) = audit_resources {
         e.resource_type = Some(kind.into());
         e.resource_ids = Some(ids);
