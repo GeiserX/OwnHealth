@@ -5,6 +5,7 @@
 //! once. `superseded_at` is set for both superseded and retracted rows: it is when the row left the
 //! current view.
 
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sqlx::AssertSqlSafe;
 use sqlx::PgConnection;
@@ -126,6 +127,33 @@ pub async fn history(conn: &mut PgConnection, table: &str, row_id: Uuid) -> Resu
             Ok(m)
         })
         .collect()
+}
+
+/// Which approved versions to read at a cutoff. Provisional facts belong to review.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VersionView {
+    #[default]
+    Current,
+    History,
+    All,
+}
+
+impl VersionView {
+    pub(crate) fn predicate(self, cutoff: &str) -> String {
+        let current = visible_sql("", cutoff);
+        let recorded =
+            format!("status <> 'provisional' and recorded_at <= coalesce(cast({cutoff} as timestamptz), 'infinity')");
+        match self {
+            Self::Current => current,
+            Self::History => format!("{recorded} and not {current}"),
+            Self::All => recorded,
+        }
+    }
+}
+
+/// Whether a stored transition is newer than the caller's snapshot.
+pub(crate) fn left_after(superseded_at: Option<DateTime<Utc>>, cutoff: Option<DateTime<Utc>>) -> bool {
+    superseded_at.zip(cutoff).is_some_and(|(at, cutoff)| at > cutoff)
 }
 
 /// SQL predicate: rows visible as of `param` (a timestamptz bind such as `$2`). The current view

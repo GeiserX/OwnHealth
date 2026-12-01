@@ -11,12 +11,13 @@ use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD};
 use ownhealth_core::access::*;
 use ownhealth_core::audit::{AuditEvent, list_audit, write_audit};
 use ownhealth_core::blobs::BlobStore;
+use ownhealth_core::lifecycle::VersionView;
 use ownhealth_core::migrate::{self, Migration};
 use ownhealth_core::observations::*;
 use ownhealth_core::provenance::{SrcIn, SrcRef, resolve_src};
 use ownhealth_core::records::{
-    RecordIn, RecordOptions, active_medications, add_record, get_record, list_records, record_history, retract_record,
-    supersede_record,
+    RecordIn, RecordOptions, active_medications, add_record, get_record, list_record_versions, list_records,
+    prepare_record_patch, record_history, retract_record, supersede_record,
 };
 use ownhealth_core::review::{self, CandidateIn, ReviewItemIn, RouteFact};
 use ownhealth_core::testing::TestDb;
@@ -663,6 +664,94 @@ async fn condition_correction_and_retraction() -> R {
         supersede_record(&mut c, c1.id, &moved, &src, "person", "move").await,
         Err(Error::Lifecycle(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn a_reviewed_patch_validates_the_merge_and_preserves_legacy_fields() -> R {
+    let p = Uuid::new_v4();
+    let object = |value: Value| match value {
+        Value::Object(fields) => fields,
+        _ => panic!("fixture must be an object"),
+    };
+    let old = object(json!({
+        "profile_id": p, "vaccine": "Synthetic vaccine", "dose_number": 0,
+        "lot": "sample-A", "sensitivity": ["reproductive"],
+    }));
+    let patch = object(json!({"lot": null, "occurred": "2024-02-29"}));
+    let RecordIn::Immunization(corrected) = prepare_record_patch("immunization", p, Some(&old), &patch)? else {
+        panic!("expected immunization");
+    };
+    assert_eq!(corrected.vaccine, "Synthetic vaccine");
+    assert_eq!(corrected.dose_number, Some(0));
+    assert_eq!(corrected.lot, None);
+    assert_eq!(corrected.common.sensitivity, ["reproductive"]);
+    for patch in [
+        json!({"dose_number": 100}),
+        json!({"status": "current"}),
+        json!({"occurred": "2024-2-29"}),
+        json!({"vaccine": "  "}),
+        json!({"vaccine": null}),
+    ] {
+        assert!(prepare_record_patch("immunization", p, Some(&old), &object(patch)).is_err());
+    }
+    let visit = object(json!({"period_start": "2024-01-01T01:00:00+01:00"}));
+    let backwards = object(json!({"period_end": "2024-01-01T00:30:00+01:00"}));
+    assert!(prepare_record_patch("visit", p, Some(&visit), &backwards).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn record_and_observation_history_follow_scope_and_cutoff() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("carmen");
+    let source = SrcRef::New(manual_src());
+    let mut source_data = manual_src();
+    source_data.profile_id = Some(p);
+    let source_id = ownhealth_core::provenance::create_src(&mut c, &source_data).await?;
+    sqlx::query(
+        "insert into procedure (profile_id, text, src_id, recorded_at, status, superseded_at, status_reason, fhir) \
+         values ($1, 'Synthetic procedure', $2, '2024-01-01T00:00:00Z', 'retracted', '2024-01-03T00:00:00Z', 'example', '{}')",
+    )
+    .bind(p)
+    .bind(&source_id)
+    .execute(&mut *c)
+    .await?;
+    let first: Uuid = sqlx::query_scalar(
+        "insert into observation (profile_id, src_id, category, source_kind, printed_name, printed_value, \
+         alias_group, derivation_version, effective_at, recorded_at, status, superseded_at, status_reason, accepted_by, fhir) \
+         values ($1, $2, 'laboratory', 'clinical', 'Synthetic result', '65', 'test', 'test', \
+         '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', 'retracted', '2024-01-03T00:00:00Z', 'example', 'import', '{}') returning id",
+    )
+    .bind(p)
+    .bind(source_id)
+    .fetch_one(&mut *c)
+    .await?;
+    let mut observation = obs(p, "65");
+    observation.sensitivity.push("reproductive".into());
+    commit_observation(&mut c, &observation, &source, CommitOptions::new("import")).await?;
+    observation.sensitivity.clear();
+    observation.category = "activity".into();
+    commit_observation(&mut c, &observation, &source, CommitOptions::new("import")).await?;
+    let cutoff = Some("2024-01-02T00:00:00Z".parse()?);
+    let perm = effective_permission(&mut c, &session(&f, "alex"), p).await?;
+    let rows = list_record_versions(&mut c, "procedure", p, cutoff, false, VersionView::Current).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], "current");
+    assert_eq!(rows[0]["status_reason"], Value::Null);
+    let rows = list_record_versions(&mut c, "procedure", p, None, false, VersionView::History).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], "retracted");
+    let rows = list_observation_versions(&mut c, &perm, cutoff, VersionView::Current).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, first);
+    assert_eq!(rows[0].status, "current");
+    assert!(rows[0].status_reason.is_none());
+    let rows = list_observation_versions(&mut c, &perm, None, VersionView::All).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, "retracted");
     Ok(())
 }
 

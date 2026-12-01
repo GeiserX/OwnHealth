@@ -12,6 +12,7 @@ use sqlx::AssertSqlSafe;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::access::Permission;
 use crate::error::{Error, Result};
 use crate::lifecycle;
 use crate::provenance::{SrcRef, ensure_src};
@@ -24,6 +25,15 @@ pub const SENSITIVITY: [&str; 3] = ["mental_health", "reproductive", "sexual_hea
 pub const COMPARATORS: [&str; 4] = ["<", "<=", ">", ">="];
 pub const INTERPRETATIONS: [&str; 6] = ["L", "N", "H", "LL", "HH", "A"];
 pub const EFFECTIVE_PRECISIONS: [&str; 3] = ["date", "exact", "unspecified"];
+
+/// The read scope required for a stored observation category.
+pub fn category_scope(category: &str) -> &'static str {
+    match category {
+        "vital-signs" | "survey" | "exam" => "read:vitals",
+        "activity" => "read:wearables",
+        _ => "read:labs",
+    }
+}
 
 /// Whether an observation's effective time carries an exact clock time with offset, a calendar
 /// date only, or legacy unspecified precision (rows stored before migration 1310).
@@ -441,6 +451,42 @@ pub async fn supersede_observation_with_precision(
     Ok(committed)
 }
 
+/// Save a human or reviewed correction of a normalized measurement. Keep the original
+/// import and sensitivity attached even when the replacement has its own author and source.
+pub async fn correct_observation(
+    conn: &mut PgConnection,
+    previous: &Observation,
+    mut replacement: ObservationIn,
+    source: &SrcRef,
+    reason: &str,
+    reviewer: Uuid,
+    precision: EffectivePrecision,
+) -> Result<Committed> {
+    replacement.document_id = previous.document_id;
+    replacement.candidate_row_id = previous.candidate_row_id;
+    replacement.report_key.clone_from(&previous.report_key);
+    replacement.source_kind.clone_from(&previous.source_kind);
+    replacement.sensitivity.clone_from(&previous.sensitivity);
+
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    let saved = supersede_observation_with_precision(
+        &mut tx,
+        previous.id,
+        &replacement,
+        source,
+        "person",
+        reason,
+        Some(reviewer),
+        precision,
+    )
+    .await?;
+    if previous.document_id.is_some() || !matches!(previous.source_kind.as_str(), "self_reported" | "agent_written") {
+        crate::dedup::link_observation(&mut tx, saved.id, &previous.src_id, previous.document_id).await?;
+    }
+    tx.commit().await?;
+    Ok(saved)
+}
+
 pub async fn retract_observation(conn: &mut PgConnection, obs_id: Uuid, reason: &str) -> Result<()> {
     lifecycle::retract(conn, "observation", obs_id, reason).await
 }
@@ -454,6 +500,57 @@ pub async fn get_observation(conn: &mut PgConnection, obs_id: Uuid) -> Result<Op
         .bind(obs_id)
         .fetch_optional(conn)
         .await?)
+}
+
+/// Resolve a correction target within the original profile before checking its category and source.
+pub async fn get_observation_for_profile(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    id: Uuid,
+) -> Result<Option<Observation>> {
+    Ok(
+        sqlx::query_as("select * from observation where profile_id = $1 and id = $2")
+            .bind(profile_id)
+            .bind(id)
+            .fetch_optional(conn)
+            .await?,
+    )
+}
+
+/// Approved observation versions in recorded order. Callers apply any additional provider and
+/// source visibility before filtering by date or paging.
+pub async fn list_observation_versions(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    as_of: Option<DateTime<Utc>>,
+    view: lifecycle::VersionView,
+) -> Result<Vec<Observation>> {
+    let categories: Vec<_> = CATEGORIES.into_iter().filter(|c| perm.has(category_scope(c))).collect();
+    let sensitive: Vec<_> = categories
+        .iter()
+        .copied()
+        .filter(|c| perm.may_read_sensitive(category_scope(c)))
+        .collect();
+    let predicate = view.predicate("$2");
+    let mut rows: Vec<Observation> = sqlx::query_as(AssertSqlSafe(format!(
+        "select * from observation where profile_id = $1 and {predicate} \
+         and category = any($3) and (category = any($4) or sensitivity = '{{}}') \
+         order by recorded_at desc, id"
+    )))
+    .bind(perm.profile.id)
+    .bind(as_of)
+    .bind(categories)
+    .bind(sensitive)
+    .fetch_all(conn)
+    .await?;
+    for row in &mut rows {
+        if lifecycle::left_after(row.superseded_at, as_of) {
+            row.status = "current".into();
+            row.status_reason = None;
+            row.superseded_at = None;
+        }
+    }
+    Ok(rows)
 }
 
 pub async fn observation_history(conn: &mut PgConnection, obs_id: Uuid) -> Result<Vec<Map<String, Value>>> {

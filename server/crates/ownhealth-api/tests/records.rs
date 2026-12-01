@@ -124,6 +124,23 @@ async fn records_add_correct_retract_with_history() -> R {
     assert_eq!((s, &out["status"]), (StatusCode::OK, &json!("retracted")));
     let (_, now) = get(&a, "alex", "/profiles/lucia/records/allergy").await?;
     assert_eq!(now["items"], json!([]));
+    let (_, history) = get(&a, "alex", "/profiles/lucia/records/allergy?history=true").await?;
+    let history = history["items"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing history"))?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["id"], sid);
+    assert_eq!(history[0]["status"], "retracted");
+    assert_eq!(history[1]["status"], "superseded");
+    let (s, version) = get(&a, "alex", &format!("/profiles/lucia/records/allergy/{fid}")).await?;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(version["status"], "superseded");
+    assert_eq!(version["src"], first["src"]);
+    let (s, foreign) = get(&a, "alex", &format!("/profiles/alex/records/allergy/{fid}")).await?;
+    assert_eq!(
+        (s, &foreign["detail"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("unknown"))
+    );
     // correcting a retracted version is a lifecycle conflict
     let (s, _) = post(
         &a,
@@ -144,7 +161,10 @@ async fn records_add_correct_retract_with_history() -> R {
             .fetch_all(&a.rt.pool)
             .await?;
     assert_eq!(n, 2);
-    assert_eq!(actions, vec!["write", "correct", "read", "read", "retract", "read"]);
+    assert_eq!(
+        actions,
+        vec!["write", "correct", "read", "read", "retract", "read", "read", "read"]
+    );
     Ok(())
 }
 
@@ -849,5 +869,138 @@ async fn manual_observation_checks_offset_range() -> R {
             assert_eq!(body["detail"]["code"], "invalid");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_correction_cannot_disclose_or_drop_a_sensitive_label() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+
+    let a = app().await?;
+    let p = a.family.profile("carmen");
+    let mut conn = a.rt.pool.acquire().await?;
+    let source = SrcRef::New(SrcIn::manual(None));
+    let hidden = add_record(
+        &mut conn,
+        &RecordIn::from_json(
+            "condition",
+            json!({"profile_id": p, "text": "Synthetic condition",
+            "sensitivity": ["reproductive"]}),
+        )?,
+        &source,
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let hidden_obs = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": p, "category": "vital-signs", "printed_name": "Synthetic weight",
+            "printed_value": "65", "alias_group": "synthetic_weight", "derivation_version": "test",
+            "effective_at": "2024-01-01T14:00:00Z", "sensitivity": ["reproductive"]
+        }))?,
+        &source,
+        CommitOptions::new("import"),
+    )
+    .await?;
+    drop(conn);
+
+    let detail = format!("/profiles/carmen/records/condition/{}", hidden.id);
+    let (s, response) = get(&a, "alex", &detail).await?;
+    assert_eq!(
+        (s, &response["detail"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("unknown"))
+    );
+    let (s, _) = post(&a, "alex", &format!("{detail}/correct"), json!({"text": "Edited"})).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = post(&a, "alex", &format!("{detail}/retract"), json!({"reason": "Example"})).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = post(
+        &a,
+        "alex",
+        "/profiles/carmen/manual-observations",
+        json!({"name": "Synthetic weight", "value": "66", "date": "2024-01-01", "corrects": hidden_obs.id}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let (s, allowed) = post(
+        &a,
+        "alex",
+        "/profiles/alex/records/condition",
+        json!({"text": "Synthetic condition", "sensitivity": ["reproductive"]}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, replacement) = post(
+        &a,
+        "alex",
+        &format!(
+            "/profiles/alex/records/condition/{}/correct",
+            allowed["id"].as_str().unwrap_or_default()
+        ),
+        json!({"text": "Edited"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(replacement["detail"]["sensitivity"], json!(["reproductive"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn correcting_an_imported_observation_keeps_its_evidence() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let p = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let source = SrcIn {
+        import_ref: Some("synthetic-import".into()),
+        ..SrcIn::new("fhir_import")
+    };
+    let original = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": p, "category": "vital-signs", "printed_name": "Synthetic weight",
+            "printed_value": "65", "alias_group": "synthetic_weight", "derivation_version": "test",
+            "effective_at": "2024-01-01T14:00:00Z", "sensitivity": ["reproductive"],
+            "report_key": "synthetic-report"
+        }))?,
+        &SrcRef::New(source),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    drop(conn);
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic weight", "value": "66", "date": "2024-01-01",
+               "corrects": original.id, "reason": "typo", "note": "Synthetic measurement note"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let replacement_id = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let row = get_observation(&mut conn, replacement_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing corrected observation"))?;
+    assert_eq!(row.category, "vital-signs");
+    assert_eq!(row.source_kind, "clinical");
+    assert_eq!(row.report_key.as_deref(), Some("synthetic-report"));
+    assert_eq!(row.sensitivity, ["reproductive"]);
+    assert_ne!(row.src_id, original.src_id);
+    let evidence: String = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(replacement_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(evidence, original.src_id);
+    let sensitivity: Vec<String> = sqlx::query_scalar("select sensitivity from note where src_id = $1")
+        .bind(&row.src_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(sensitivity, row.sensitivity);
     Ok(())
 }
