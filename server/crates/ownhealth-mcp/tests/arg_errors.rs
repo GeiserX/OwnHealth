@@ -75,11 +75,11 @@ async fn argument_errors_read_as_python_jsonschema_wrote_them() -> R {
     Ok(())
 }
 
-/// The shipped v1 schemas use only keywords the walker knows, so no tool falls back to the crate's words.
+/// Shipped schemas and simpler v2 schemas remain covered by the legacy walker.
 #[test]
 fn every_tool_schema_is_walked() {
     use ownhealth_mcp::tools::{REGISTRY, pyschema};
-    for spec in REGISTRY.into_iter().filter(|spec| !spec.is_v2()) {
+    for spec in REGISTRY.into_iter().filter(|spec| spec.name != "propose_change") {
         let schema = (spec.input_schema)();
         let walked = pyschema::iter_errors(&json!({"profile": 1, "unexpected": [1.5, null]}), &schema);
         assert!(walked.is_some_and(|e| !e.is_empty()), "{}", spec.name);
