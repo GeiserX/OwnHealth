@@ -121,3 +121,79 @@ async fn proposed_id(mcp: &Client, args: serde_json::Value) -> anyhow::Result<Uu
     let id = ans["data"]["proposal_id"].as_str().context("proposal id")?;
     Ok(id.parse()?)
 }
+
+#[test]
+fn advertised_change_schema_matches_operation_validation() -> R {
+    use ownhealth_core::review::ChangeDraft;
+
+    let schema = (change::SPEC.input_schema)();
+    let validator = jsonschema::validator_for(&schema)?;
+    let target = json!({"id": "record_procedure_synthetic", "version": "version_procedure_synthetic"});
+    let fields = [None, Some(json!({})), Some(json!({"text": "Synthetic change"}))];
+    let reasons = [
+        None,
+        Some(""),
+        Some(" \t\u{0085}\u{2003}"),
+        Some("\u{feff}"),
+        Some("Synthetic reason"),
+    ];
+    for op in ["add", "correct", "retract"] {
+        for target in [None, Some(&target)] {
+            for patch in &fields {
+                for reason in reasons {
+                    let mut input = json!({
+                        "profile": "alex", "request_id": Uuid::new_v4(),
+                        "record_kind": "procedure", "op": op
+                    });
+                    if let Some(target) = target {
+                        input["target"] = target.clone();
+                    }
+                    if let Some(patch) = patch {
+                        input["fields"] = patch.clone();
+                    }
+                    if let Some(reason) = reason {
+                        input["reason"] = json!(reason);
+                    }
+                    let mut draft_input = input.clone();
+                    if let Some(draft_input) = draft_input.as_object_mut() {
+                        draft_input.shift_remove("profile");
+                        draft_input.shift_remove("request_id");
+                    }
+                    let draft: ChangeDraft = serde_json::from_value(draft_input)?;
+                    assert_eq!(validator.is_valid(&input), draft.validate_shape(), "{input}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn proposal_drafts_with_nul_return_bad_input_before_storage() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    for (reason, patch) in [
+        ("Synthetic\0reason", json!({"text": "Synthetic procedure"})),
+        ("Synthetic reason", json!({"text": "Synthetic\0procedure"})),
+        (
+            "Synthetic reason",
+            json!({"text": "Synthetic procedure", "code": "SYN\0CODE"}),
+        ),
+    ] {
+        let result = mcp
+            .call_tool(
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "procedure",
+                    "op": "add", "reason": reason, "fields": patch
+                }),
+            )
+            .await?;
+        assert_eq!(result.err()["code"], "bad_input");
+    }
+    let count: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'mcp_change'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(count, 0);
+    Ok(())
+}
