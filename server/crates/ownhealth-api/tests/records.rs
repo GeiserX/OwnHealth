@@ -822,3 +822,32 @@ async fn manual_observation_retains_exact_time_offset_and_distinguishes_date_onl
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn manual_observation_checks_offset_range() -> R {
+    let a = app().await?;
+    for (offset, expected) in [
+        ("-14:00", StatusCode::CREATED),
+        ("+14:00", StatusCode::CREATED),
+        ("-14:01", StatusCode::UNPROCESSABLE_ENTITY),
+        ("+15:00", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (status, body) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": "Glucosa",
+                "value": "94",
+                "unit": "mg/dL",
+                "effective_at": format!("2026-11-06T08:00:00{offset}"),
+            }),
+        )
+        .await?;
+        assert_eq!(status, expected, "{offset}: {body}");
+        if expected == StatusCode::UNPROCESSABLE_ENTITY {
+            assert_eq!(body["detail"]["code"], "invalid");
+        }
+    }
+    Ok(())
+}
