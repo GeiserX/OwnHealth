@@ -964,3 +964,59 @@ async fn explicit_link_claim_cannot_probe_a_sensitive_relative() -> R {
     assert_eq!(before, after);
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewer_without_the_linked_grant_gets_one_answer_whether_the_link_is_taken() -> R {
+    let w = world().await?;
+    let tok = w
+        .token(Tok {
+            profiles: vec!["alex", "carmen"],
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&tok).await?;
+    let add = || member_change("add", None, json!({"relationship": "SIS", "linked_profile": "carmen"}));
+    let free = proposal(&client, add()).await?;
+    let taken = proposal(&client, add()).await?;
+    let mut reviewer = Principal::session(w.user("alex"), w.family.household_id);
+    reviewer.profile_ids = Some([w.pid("alex")].into_iter().collect());
+    let free = review(&w, &reviewer, free).await?;
+    linked_relative(&w, "carmen", "MTH").await?;
+    let taken = review(&w, &reviewer, taken).await?;
+    assert!(
+        matches!(&free, Err(Fail::Tool(e)) if e.code == "scope_missing"),
+        "{free:?}"
+    );
+    assert!(
+        matches!(&taken, Err(Fail::Tool(e)) if e.code == "scope_missing"),
+        "{taken:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn patterns_report_members_withheld_by_source_scope() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut tx = w.db.pool.begin().await?;
+    family::add(
+        &mut tx,
+        &MemberIn::new(pid, "FTH"),
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some("synthetic relative".into()),
+            ..SrcIn::new("genome_facts")
+        }),
+        "person",
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    let client = w.connect(&w.tok_scopes(scopes(&["read:records"])).await?).await?;
+    let members = family_view(&client, json!({"profile": "alex", "view": "members"})).await?;
+    let patterns = family_view(&client, json!({"profile": "alex", "view": "patterns"})).await?;
+    assert_eq!(members["withheld"]["by_scope"], json!(["genome"]));
+    assert_eq!(patterns["withheld"], members["withheld"]);
+    Ok(())
+}
