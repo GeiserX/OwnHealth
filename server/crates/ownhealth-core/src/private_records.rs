@@ -56,6 +56,14 @@ pub const CYCLE_SYMPTOMS: [&str; 20] = [
     "discharge_changes",
 ];
 
+fn is_unique_violation(err: &sqlx::Error, constraint: &str) -> bool {
+    matches!(
+        err,
+        sqlx::Error::Database(db)
+            if db.code().as_deref() == Some("23505") && db.constraint() == Some(constraint)
+    )
+}
+
 fn check_no_nul(field: &str, value: &str) -> Result<()> {
     if value.contains('\0') {
         return Err(Error::Invalid(format!("{field} cannot contain NUL characters.")));
@@ -359,6 +367,9 @@ pub async fn correct_directive(
     if old.profile_id != perm.profile.id {
         return Err(Error::NotFound("No such care directive.".into()));
     }
+    if old.is_sensitive() && !perm.own_only().may_read_sensitive("read:records") {
+        return Err(Error::NotFound("No such care directive.".into()));
+    }
     if old.status != "current" {
         return Err(Error::Lifecycle(format!(
             "care_directive {id} is {}; only current directives can be corrected.",
@@ -373,7 +384,7 @@ pub async fn correct_directive(
         None => old.sensitivity.clone(),
     };
     let (title, body, sensitivity) = validate_directive(&effective)?;
-    if old.is_sensitive() || !sensitivity.is_empty() {
+    if !sensitivity.is_empty() {
         require_sensitive_write(perm, "sensitive care directives")?;
     }
 
@@ -426,8 +437,8 @@ pub async fn retract_directive(conn: &mut PgConnection, perm: &Permission, id: U
     if old.profile_id != perm.profile.id {
         return Err(Error::NotFound("No such care directive.".into()));
     }
-    if old.is_sensitive() {
-        require_sensitive_write(perm, "sensitive care directives")?;
+    if old.is_sensitive() && !perm.own_only().may_read_sensitive("read:records") {
+        return Err(Error::NotFound("No such care directive.".into()));
     }
     if old.status != "current" {
         return Err(Error::Lifecycle(format!(
@@ -668,15 +679,27 @@ pub async fn add_cycle_entry(
         .bind(accepted_by)
         .bind(&sensitivity)
         .fetch_one(&mut *conn)
-        .await?;
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err, "cycle_entry_one_current_per_day") {
+                Error::Lifecycle(format!(
+                    "A current cycle entry already exists for {}; correct it instead.",
+                    input.date
+                ))
+            } else {
+                Error::Db(err)
+            }
+        })?;
     Ok(row)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn correct_cycle_entry(
     conn: &mut PgConnection,
     perm: &Permission,
     id: Uuid,
     input: &CycleEntryIn,
+    sensitivity_override: Option<&[String]>,
     src: &SrcRef,
     accepted_by: &str,
     reason: &str,
@@ -704,6 +727,10 @@ pub async fn correct_cycle_entry(
 
     let mut effective = input.clone();
     effective.profile_id = perm.profile.id;
+    effective.sensitivity = match sensitivity_override {
+        Some(labels) => labels.to_vec(),
+        None => old.sensitivity.clone(),
+    };
     let (note, symptoms, sensitivity) = validate_cycle_entry(&effective)?;
 
     if effective.date != old.entry_date {
@@ -754,7 +781,14 @@ pub async fn correct_cycle_entry(
         .bind(id)
         .bind(&sensitivity)
         .fetch_one(&mut *conn)
-        .await?;
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err, "cycle_entry_one_current_per_day") {
+                Error::Lifecycle(format!("A current cycle entry already exists for {}.", effective.date))
+            } else {
+                Error::Db(err)
+            }
+        })?;
     Ok(row)
 }
 
