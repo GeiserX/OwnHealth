@@ -294,6 +294,25 @@ pub async fn commit_observation(
     if opts.status != "current" && opts.status != "provisional" {
         return Err(Error::Invalid(format!("status: unknown value {:?}", opts.status)));
     }
+    let (effective_date, effective_offset_minutes) = match opts.effective_precision {
+        EffectivePrecision::Date => (Some(obs.effective_at.date_naive()), None),
+        EffectivePrecision::Exact => {
+            let offset_secs = obs.effective_at.offset().local_minus_utc();
+            if offset_secs % 60 != 0 {
+                return Err(Error::Invalid(
+                    "effective_at offset must be a whole number of minutes".into(),
+                ));
+            }
+            let mins = offset_secs / 60;
+            if !(-840..=840).contains(&mins) {
+                return Err(Error::Invalid(
+                    "effective_at offset must be between -14:00 and +14:00".into(),
+                ));
+            }
+            (Some(obs.effective_at.date_naive()), Some(mins as i16))
+        }
+        EffectivePrecision::Unspecified => (None, None),
+    };
     let src = match src {
         SrcRef::New(s) if s.profile_id.is_none() => SrcRef::New(crate::provenance::SrcIn {
             profile_id: Some(obs.profile_id),
@@ -306,21 +325,6 @@ pub async fn commit_observation(
         .fhir
         .clone()
         .unwrap_or_else(|| crate::fhir::observation(obs, opts.status, opts.effective_precision));
-    let (effective_date, effective_offset_minutes) = match opts.effective_precision {
-        EffectivePrecision::Date => (Some(obs.effective_at.date_naive()), None),
-        EffectivePrecision::Exact => {
-            let offset_secs = obs.effective_at.offset().local_minus_utc();
-            if offset_secs % 60 != 0 {
-                return Err(Error::Invalid(
-                    "effective_at offset must be a whole number of minutes".into(),
-                ));
-            }
-            let mins = i16::try_from(offset_secs / 60)
-                .map_err(|_| Error::Invalid("effective_at offset out of range".into()))?;
-            (Some(obs.effective_at.date_naive()), Some(mins))
-        }
-        EffectivePrecision::Unspecified => (None, None),
-    };
     let id: Uuid = sqlx::query_scalar(
         "insert into observation (profile_id, category, source_kind, printed_name, printed_value, printed_unit, \
          printed_ref_range, printed_flag, value_num, value_cmp, value_text, value_code, method, ref_low, ref_high, \
