@@ -305,7 +305,7 @@ pub async fn commit_observation(
     let resource = obs
         .fhir
         .clone()
-        .unwrap_or_else(|| crate::fhir::observation(obs, opts.status));
+        .unwrap_or_else(|| crate::fhir::observation(obs, opts.status, opts.effective_precision));
     let (effective_date, effective_offset_minutes) = match opts.effective_precision {
         EffectivePrecision::Date => (Some(obs.effective_at.date_naive()), None),
         EffectivePrecision::Exact => {

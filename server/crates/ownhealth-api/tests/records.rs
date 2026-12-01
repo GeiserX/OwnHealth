@@ -764,6 +764,7 @@ async fn manual_observation_retains_exact_time_offset_and_distinguishes_date_onl
     assert_eq!(timed_row.precision(), EffectivePrecision::Exact);
     assert_eq!(timed_row.effective_date, NaiveDate::from_ymd_opt(2026, 11, 6));
     assert_eq!(timed_row.effective_offset_minutes, Some(120));
+    assert_eq!(timed_row.fhir["effectiveDateTime"], "2026-11-06T00:30:00+02:00");
     assert_eq!(
         timed_row.effective_at_with_offset().map(|dt| dt.to_rfc3339()),
         Some("2026-11-06T00:30:00+02:00".to_string())
@@ -792,6 +793,7 @@ async fn manual_observation_retains_exact_time_offset_and_distinguishes_date_onl
     assert_eq!(dated_row.precision(), EffectivePrecision::Date);
     assert_eq!(dated_row.effective_date, NaiveDate::from_ymd_opt(2026, 11, 6));
     assert_eq!(dated_row.effective_offset_minutes, None);
+    assert_eq!(dated_row.fhir["effectiveDateTime"], "2026-11-06");
     assert_eq!(dated_row.dedup_key(), "date:2026-11-06");
     assert_ne!(dated_row.dedup_key(), timed_row.dedup_key());
 

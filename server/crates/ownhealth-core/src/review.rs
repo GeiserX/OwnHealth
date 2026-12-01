@@ -465,6 +465,7 @@ fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> Observat
             ..obs.clone()
         },
         "",
+        crate::observations::EffectivePrecision::Unspecified,
     );
     let mut resource: Map<String, Value> = received
         .into_iter()
