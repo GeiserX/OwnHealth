@@ -369,6 +369,7 @@
 	{#if draft && catalog}
 		<form class="p2form drawer" onsubmit={save} aria-labelledby="fam-h" use:focusOnOpen={{ oncancel: close }}>
 			<h3 id="fam-h">{editing ? tf('fam_edit', { rel: relLabel(editing.relationship) }) : t('fam_new')}</h3>
+			<fieldset class="p2fields" disabled={busy}>
 			<div class="p2row">
 				<label>{t('fam_rel')}
 					<select class="p2in" value={draft.relationship} onchange={(e) => draft && setRel(draft, e.currentTarget.value)}>
@@ -418,6 +419,7 @@
 				{/each}
 				<button class="btn" type="button" onclick={() => draft?.conditions.push({ kind: 'mi', text: null, onset_age: null, onset_approx: false })}>{t('fam_cond_add')}</button>
 			</fieldset>
+			</fieldset>
 			{#if error}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
 			{#if confirming && editing}
 				<ConfirmRow text={tf('fam_remove_q', { rel: cap(relLabel(editing.relationship)) })} confirmLabel={t('fam_remove_ok')} onconfirm={remove} oncancel={() => (confirming = false)} {busy} />
@@ -425,7 +427,7 @@
 				<div class="p2row">
 					<button class="btn pri" type="submit" disabled={busy}>{t('fam_save')}</button>
 					<button class="btn" type="button" onclick={close}>{t('i2_cancel')}</button>
-					{#if editing}<span class="grow"></span><button class="btn danger" type="button" onclick={() => (confirming = true)}>{t('fam_remove')}</button>{/if}
+					{#if editing}<span class="grow"></span><button class="btn danger" type="button" disabled={busy} onclick={() => (confirming = true)}>{t('fam_remove')}</button>{/if}
 				</div>
 			{/if}
 		</form>
@@ -471,6 +473,12 @@
 	}
 	.hint {
 		font-size: 11.5px;
+	}
+	.p2fields {
+		border: 0;
+		padding: 0;
+		margin: 0;
+		min-inline-size: 0;
 	}
 	.grow {
 		flex: 1;

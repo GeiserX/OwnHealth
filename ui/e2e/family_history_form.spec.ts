@@ -205,13 +205,19 @@ test('the parent selector disables while Save is pending and retries finish an i
 	});
 
 	await form.getByRole('button', { name: c.save, exact: true }).click();
-	// While Save is pending, the parent selector must be disabled.
+	// While Save is pending, the entire form (member fields and parent selector) must be disabled.
+	const nameInput = form.getByLabel('Name (optional)');
 	await expect(parentSel).toBeDisabled();
+	await expect(nameInput).toBeDisabled();
+	await expect(form.getByLabel(c.rel)).toBeDisabled();
+	await expect(form.getByLabel(c.sex)).toBeDisabled();
 	releasePut();
 
-	// First DELETE fails: drawer stays open with error alert and selector re-enabled.
+	// First DELETE fails: drawer stays open with error alert and fields re-enabled.
 	await expect(form.getByRole('alert')).toBeVisible();
 	await expect(parentSel).toBeEnabled();
+	await expect(nameInput).toBeEnabled();
+	await expect(form.getByLabel(c.rel)).toBeEnabled();
 	expect(putCount).toBe(1);
 	expect(deleteAttempts).toBe(1);
 
