@@ -102,6 +102,20 @@ async fn writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Per
     Ok(caller.require(conn, p, None, Some("write")).await?.own_only())
 }
 
+/// Linking needs `read:records`: a writer who cannot read records cannot see visits or courses, so it
+/// cannot set a link and never sees one. Decided from the permission and request alone, so the refusal
+/// is the same whether or not the named record exists.
+fn reject_link_without_read(body: &Map<String, Value>, perm: &Permission) -> Result<(), ApiError> {
+    if !perm.has("read:records") && (body.contains_key("visit_id") || body.contains_key("course_id")) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "care_plan_link_read_only",
+            LINK_READ_ONLY,
+        ));
+    }
+    Ok(())
+}
+
 fn uuid_param(label: &str, raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| bad_input(format!("{label}: must be a valid UUID.")))
 }
@@ -428,13 +442,9 @@ async fn appointments_out(
         .filter_map(|r| r.get("visit_id").and_then(Value::as_str))
         .filter_map(|s| Uuid::parse_str(s).ok())
         .collect();
-    let visible = cp::visible_visit_ids(
-        conn,
-        perm.profile.id,
-        &visit_ids,
-        perm.may_read_sensitive("read:records"),
-    )
-    .await?;
+    let readable: &[Uuid] = if perm.has("read:records") { &visit_ids } else { &[] };
+    let visible =
+        cp::visible_visit_ids(conn, perm.profile.id, readable, perm.may_read_sensitive("read:records")).await?;
     Ok(rows.iter().map(|r| appointment_out(r, &visible)).collect())
 }
 
@@ -448,13 +458,9 @@ async fn supplement_plans_out(
         .filter_map(|r| r.get("course_id").and_then(Value::as_str))
         .filter_map(|s| Uuid::parse_str(s).ok())
         .collect();
-    let visible = cp::visible_course_ids(
-        conn,
-        perm.profile.id,
-        &course_ids,
-        perm.may_read_sensitive("read:records"),
-    )
-    .await?;
+    let readable: &[Uuid] = if perm.has("read:records") { &course_ids } else { &[] };
+    let visible =
+        cp::visible_course_ids(conn, perm.profile.id, readable, perm.may_read_sensitive("read:records")).await?;
     Ok(rows.iter().map(|r| supplement_plan_out(r, &visible)).collect())
 }
 
@@ -512,6 +518,7 @@ async fn add_appointment(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
+    reject_link_without_read(&body, &perm)?;
     let input = parse_appointment(perm.profile.id, &body, None)?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let sensitive = perm.may_read_sensitive("read:records");
@@ -646,6 +653,7 @@ async fn add_supplement_plan(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
+    reject_link_without_read(&body, &perm)?;
     let input = parse_supplement_plan(perm.profile.id, &body, None)?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let sensitive = perm.may_read_sensitive("read:records");

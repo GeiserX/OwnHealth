@@ -9,6 +9,7 @@ use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::testing::TestDb;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 type R = anyhow::Result<()>;
 
@@ -689,6 +690,58 @@ async fn cross_profile_care_plan_ids_match_missing_and_stale_versions_conflict()
         assert_eq!(
             post(&a, "alex", &format!("{path}/{id}/retract"), retract).await?.0,
             StatusCode::CONFLICT
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn writers_without_read_records_cannot_link_or_see_links() -> R {
+    let a = app().await?;
+    {
+        let mut c = a.rt.pool.acquire().await?;
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories, granted_by) \
+             values ($1, $2, 'caregiver', array['read:summary'], $3) \
+             on conflict (user_id, profile_id) do update set role = 'caregiver', categories = array['read:summary']",
+        )
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(a.family.user("alex"))
+        .execute(&mut *c)
+        .await?;
+    }
+    for (route, record_route, field, record, create, edit) in care_plan_cases() {
+        let records = format!("/profiles/alex/records/{record_route}");
+        let (st, existing) = post(&a, "alex", &records, record).await?;
+        assert_eq!(st, StatusCode::CREATED, "{existing}");
+        let path = format!("/profiles/alex/{route}");
+
+        // Adding with a link answers the same for an existing record and a missing id.
+        let mut answers = Vec::new();
+        for link in [existing["id"].clone(), json!(Uuid::new_v4())] {
+            let mut body = create.clone();
+            body[field] = link;
+            answers.push(post(&a, "sam", &path, body).await?);
+        }
+        assert_eq!(answers[0].0, StatusCode::UNPROCESSABLE_ENTITY, "{}", answers[0].1);
+        assert_eq!(answers[0], answers[1]);
+
+        // A link the owner set never reaches a writer who cannot read records.
+        let mut linked = create.clone();
+        linked[field] = existing["id"].clone();
+        let (st, row) = post(&a, "alex", &path, linked).await?;
+        assert_eq!(st, StatusCode::CREATED, "{row}");
+        let mut correction = edit.clone();
+        correction["reason"] = json!("Synthetic correction");
+        let row_id = row["id"].as_str().expect("id string");
+        let (st, corrected) = post(&a, "sam", &format!("{path}/{row_id}/correct"), correction).await?;
+        assert_eq!(st, StatusCode::CREATED, "{corrected}");
+        assert_eq!(corrected[field], Value::Null, "{corrected}");
+        let (_, owner) = get(&a, "alex", &path).await?;
+        assert!(
+            owner.to_string().contains(existing["id"].as_str().expect("id string")),
+            "{owner}"
         );
     }
     Ok(())
