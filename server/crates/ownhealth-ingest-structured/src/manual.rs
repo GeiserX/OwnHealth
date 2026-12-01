@@ -29,18 +29,126 @@ pub struct ManualObservation<'a> {
     pub reason: Option<&'a str>,
 }
 
-/// Why a typed value cannot be stored, or None when it can: the value must read as a number (a
-/// decimal comma is fine, as is a leading `<`, `>`, `<=` or `>=` copied from a report), and the date
-/// may not be later than tomorrow (a person in a time zone ahead of the server).
-pub fn refusal(value: &str, effective_at: DateTime<FixedOffset>, now: DateTime<Utc>) -> Option<&'static str> {
+/// What kind of value a person typed by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManualValueKind {
+    Numeric {
+        comparator: Option<&'static str>,
+        printed: String,
+    },
+    Qualitative {
+        text_code: &'static str,
+        printed: String,
+    },
+    Titre {
+        comparator: Option<&'static str>,
+        printed: String,
+    },
+}
+
+/// Normalize a comparator token (`<`, `<=`, `≤`, `>`, `>=`, `≥`) to ASCII (`<`, `<=`, `>`, `>=`).
+pub fn normalize_comparator(s: &str) -> Option<&'static str> {
+    match s.trim() {
+        "<" => Some("<"),
+        "<=" | "=<" | "≤" => Some("<="),
+        ">" => Some(">"),
+        ">=" | "=>" | "≥" => Some(">="),
+        _ => None,
+    }
+}
+
+/// Parse and validate a hand-entered observation value: a number (with optional leading or separate
+/// comparator), a qualitative result in any shipped UI language, or a serology titre (`1/160`, `<1/80`).
+pub fn parse_manual_value(value: &str, value_cmp: Option<&str>) -> std::result::Result<ManualValueKind, &'static str> {
     let v = value.trim();
-    let v = ["<=", ">=", "≤", "≥", "<", ">"]
+    if v.is_empty() {
+        return Err(
+            "The value must be a number, comparator, qualitative result or titre (for example 5.4, <10, Negative or 1/160).",
+        );
+    }
+    let ext_cmp = match value_cmp.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => Some(normalize_comparator(c).ok_or("Comparator must be <, <=, >, or >=.")?),
+        None => None,
+    };
+    let folded = normalize::tables::fold(v);
+    if let Some(code) = normalize::text::text_code(normalize::tables::strip_chars(folded.trim(), "() ")) {
+        if ext_cmp.is_some() {
+            return Err("A comparator cannot be used with a text result.");
+        }
+        return Ok(ManualValueKind::Qualitative {
+            text_code: code,
+            printed: v.to_string(),
+        });
+    }
+    if let Some((inline_cmp, _den)) = normalize::parse_titre(v) {
+        if let (Some(a), Some(b)) = (inline_cmp, ext_cmp)
+            && a != b
+        {
+            return Err("Comparator does not match the value prefix.");
+        }
+        let cmp = inline_cmp.or(ext_cmp);
+        let printed = if inline_cmp.is_none()
+            && let Some(c) = ext_cmp
+        {
+            format!("{c}{v}")
+        } else {
+            v.to_string()
+        };
+        return Ok(ManualValueKind::Titre {
+            comparator: cmp,
+            printed,
+        });
+    }
+    let prefixes = [
+        ("<=", "<="),
+        (">=", ">="),
+        ("=<", "<="),
+        ("=>", ">="),
+        ("≤", "<="),
+        ("≥", ">="),
+        ("<", "<"),
+        (">", ">"),
+    ];
+    let (inline_cmp, rest) = prefixes
         .iter()
-        .find_map(|c| v.strip_prefix(c))
-        .unwrap_or(v)
-        .trim();
-    if !v.replace(',', ".").parse::<f64>().is_ok_and(f64::is_finite) {
-        return Some("The value is not a number. Type it as it is printed, for example 5,4.");
+        .find_map(|(p, norm)| v.strip_prefix(p).map(|r| (Some(*norm), r.trim())))
+        .unwrap_or((None, v));
+    let num_str = rest.replace('−', "-").replace(',', ".");
+    let valid_chars = !num_str.is_empty()
+        && num_str
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-'))
+        && num_str.parse::<f64>().is_ok_and(f64::is_finite);
+    if !valid_chars {
+        return Err(
+            "The value must be a number, comparator, qualitative result or titre (for example 5.4, <10, Negative or 1/160).",
+        );
+    }
+    if let (Some(a), Some(b)) = (inline_cmp, ext_cmp)
+        && a != b
+    {
+        return Err("Comparator does not match the value prefix.");
+    }
+    let cmp = inline_cmp.or(ext_cmp);
+    let printed = if inline_cmp.is_none()
+        && let Some(c) = ext_cmp
+    {
+        format!("{c}{rest}")
+    } else {
+        v.to_string()
+    };
+    Ok(ManualValueKind::Numeric {
+        comparator: cmp,
+        printed,
+    })
+}
+
+/// Why a typed value cannot be stored, or None when it can: the value must read as a number (with
+/// optional comparator), a qualitative result or a titre, and the date may not be later than tomorrow
+/// (a person in a time zone ahead of the server).
+pub fn refusal(value: &str, effective_at: DateTime<FixedOffset>, now: DateTime<Utc>) -> Option<&'static str> {
+    if let Err(why) = parse_manual_value(value, None) {
+        return Some(why);
     }
     future(effective_at, now)
 }

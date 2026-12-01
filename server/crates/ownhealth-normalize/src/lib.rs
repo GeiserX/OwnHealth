@@ -297,6 +297,14 @@ pub fn interpret(
     text::interpret(value, text_code, r, comparator)
 }
 
+pub fn parse_titre(printed: &str) -> Option<(Option<&'static str>, u64)> {
+    text::parse_titre(printed)
+}
+
+pub fn interpret_titre(printed_value: &str, printed_range: &str) -> Option<&'static str> {
+    text::interpret_titre(printed_value, printed_range)
+}
+
 // ----------------------------------------------------------------- resolution ----
 
 /// Name + unit + specimen to an alias group and a LOINC code, with every candidate scored.

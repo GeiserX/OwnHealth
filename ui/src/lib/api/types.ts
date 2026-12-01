@@ -241,6 +241,7 @@ export interface ObservationOut {
 	name: string;
 	printed: { name: string; value: string; unit: string | null; range: string | null; flag: string | null };
 	value: number | null;
+	comparator?: '<' | '<=' | '>' | '>=' | null;
 	unit: string | null;
 	loinc: string | null;
 	alias_group: string;
@@ -254,8 +255,9 @@ export interface ObservationOut {
 
 export interface TrendPoint {
 	date: IsoDate;
-	value: number;
-	unit: string;
+	value: number | null;
+	comparator?: '<' | '<=' | '>' | '>=' | null;
+	unit: string | null;
 	printed: string; // raw printed string, shown on hover
 	range: string | null;
 	ref_low: number | null;

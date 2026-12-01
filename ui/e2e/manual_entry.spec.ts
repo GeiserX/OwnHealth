@@ -474,3 +474,78 @@ test('a manual observation sends an exact timestamp when Time is filled and a da
 	const datedPayload = datedRes.request().postDataJSON() as { effective_at: string };
 	expect(datedPayload.effective_at).toBe('2025-02-04');
 });
+
+
+test('manual observation accepts comparator with range, qualitative text, and titre, and renders them without plotting text as 0', async ({ page }) => {
+	await page.goto('/biomarkers?lang=es');
+	await page.getByRole('button', { name: 'Añadir un valor' }).click();
+	const form = page.getByRole('form', { name: 'Añadir a mano' });
+	const save = form.getByRole('button', { name: 'Guardar', exact: true });
+	const isManual = (r: import('@playwright/test').Response) => r.url().includes('/manual-observations') && r.request().method() === 'POST';
+
+	// 1. Comparator "<10" with high reference bound 14 -> in range (N)
+	await expect(form.getByLabel('Nombre tal como aparece')).toBeFocused();
+	await form.getByLabel('Nombre tal como aparece').fill('Factor reumatoide sintético');
+	await form.getByLabel('Valor', { exact: true }).fill('<10');
+	await form.getByLabel('Unidad').fill('UI/mL');
+	await form.getByLabel('Fecha').fill('2025-03-01');
+	await form.getByLabel('Máx. ref.').fill('14');
+	let done = page.waitForResponse(isManual);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+
+	// 2. Qualitative "Negativo" with text reference range "Negativo" -> N, unit disabled
+	await form.getByLabel('Nombre tal como aparece').fill('ANA sintético cualitativo');
+	await form.getByLabel('Valor', { exact: true }).fill('Negativo');
+	await expect(form.getByLabel('Unidad')).toBeDisabled();
+	await form.getByLabel('Rango en texto').fill('Negativo');
+	await form.getByLabel('Fecha').fill('2025-03-02');
+	done = page.waitForResponse(isManual);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+
+	// 3. Titre "1/160" with text range "<1/80" -> abnormal flag A
+	await form.getByLabel('Nombre tal como aparece').fill('ANA sintético título');
+	await form.getByLabel('Valor', { exact: true }).fill('1/160');
+	await expect(form.getByLabel('Unidad')).toBeDisabled();
+	await form.getByLabel('Rango en texto').fill('<1/80');
+	await form.getByLabel('Fecha').fill('2025-03-03');
+	done = page.waitForResponse(isManual);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+
+	// Verify Biomarkers list shows comparator, text, titre, and flags
+	const rfRow = page.locator('table.bml tbody tr', { hasText: 'Factor reumatoide sintético' });
+	await expect(rfRow).toContainText('<10');
+	await expect(rfRow).toContainText('N');
+
+	const anaQualRow = page.locator('table.bml tbody tr', { hasText: 'ANA sintético cualitativo' });
+	await expect(anaQualRow).toContainText('Negativo');
+	await expect(anaQualRow).toContainText('N');
+
+	const anaTitreRow = page.locator('table.bml tbody tr', { hasText: 'ANA sintético título' });
+	await expect(anaTitreRow).toContainText('1/160');
+	await expect(anaTitreRow).toContainText('A');
+
+	// Open trend view for "<10" -> shows <10, range ≤ 14, and in-range status chip
+	await rfRow.getByRole('link').click();
+	await expect(page.locator('.kv .big')).toHaveText('<10');
+	await expect(page.locator('table tbody tr').first()).toContainText('≤ 14');
+	await expect(page.locator('table tbody tr').first()).toContainText('En rango');
+
+	// Open trend view for "Negativo" -> shows Negativo as text, NO numeric svg chart plotted as 0
+	await page.locator('a.btn[href="/biomarkers"]').click();
+	await page.locator('table.bml tbody tr', { hasText: 'ANA sintético cualitativo' }).getByRole('link').click();
+	await expect(page.locator('.kv .big')).toHaveText('Negativo');
+	await expect(page.locator('main svg[role="group"]')).toHaveCount(0);
+	await expect(page.locator('table tbody tr').first()).toContainText('Negativo');
+	await expect(page.locator('table tbody tr').first()).toContainText('N');
+
+	// Open trend view for titre "1/160" -> shows 1/160, range <1/80, flag A, NO numeric svg chart
+	await page.locator('a.btn[href="/biomarkers"]').click();
+	await page.locator('table.bml tbody tr', { hasText: 'ANA sintético título' }).getByRole('link').click();
+	await expect(page.locator('.kv .big')).toHaveText('1/160');
+	await expect(page.locator('main svg[role="group"]')).toHaveCount(0);
+	await expect(page.locator('table tbody tr').first()).toContainText('<1/80');
+	await expect(page.locator('table tbody tr').first()).toContainText('A');
+});
