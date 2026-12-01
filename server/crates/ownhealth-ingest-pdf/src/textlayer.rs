@@ -252,7 +252,14 @@ pub fn usable(words: &[PWord]) -> (bool, Value) {
         0.0
     };
     let cid_count = joined.matches("(cid:").count();
-    let unreadable = cid_count * 100 > n || words.iter().any(|w| w.text.matches("(cid:").count() > 1);
+    let unreadable = cid_count * 100 > n
+        || words.iter().any(|w| {
+            w.text.matches("(cid:").count() > 1
+                || w.text
+                    .chars()
+                    .zip(w.text.chars().skip(1))
+                    .any(|(a, b)| in_private_use_area(a) && in_private_use_area(b))
+        });
     let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
     let share = wordlike_share(&texts);
     let ok = n >= MIN_CHARS && share >= MIN_WORDLIKE && !unreadable && pua < MAX_PUA;
@@ -519,22 +526,28 @@ fn filled_rects(page: &PdfPage<'_>, height: f64) -> Vec<FilledRect> {
             alpha: f64::from(color.alpha()) / 255.0,
         });
     }
-    // PDFium can return a nominal black fill for a page-sized pattern. Check the
-    // render before treating such a fill as the background of ordinary dark text.
-    let page_area = f64::from(page.width().value) * height;
-    let dark_page_fill = |r: &FilledRect| r.luma < 0.2 && (r.x1 - r.x0) * (r.bottom - r.top) > 0.75 * page_area;
-    if out.iter().any(dark_page_fill) {
-        let config = PdfRenderConfig::new().set_target_width(128).set_target_height(128);
-        if let Ok(bitmap) = page.render_with_config(&config) {
-            let rgba = bitmap.as_rgba_bytes();
-            let pixels = rgba.as_chunks::<4>().0;
-            let light = pixels.iter().filter(|p| luma([p[0], p[1], p[2]]) > 0.85).count();
-            if light * 4 > pixels.len() * 3 {
-                out.retain(|r| !dark_page_fill(r));
-            }
-        }
-    }
     out
+}
+
+fn light_around_word(pixels: &[[u8; 4]], width: usize, height: usize, page_size: (f64, f64), word: &PWord) -> bool {
+    let x = |pt: f64| (pt * width as f64 / page_size.0) as usize;
+    let y = |pt: f64| (pt * height as f64 / page_size.1) as usize;
+    let (left, right) = (
+        x(word.x0).saturating_sub(1),
+        x(word.x1).saturating_add(1).min(width - 1),
+    );
+    let (top, bottom) = (
+        y(word.top).saturating_sub(1),
+        y(word.bottom).saturating_add(1).min(height - 1),
+    );
+    if left > right || top > bottom {
+        return false;
+    }
+    let light = (top..=bottom)
+        .flat_map(|row| &pixels[row * width + left..=row * width + right])
+        .filter(|p| luma([p[0], p[1], p[2]]) > 0.85)
+        .count();
+    light * 2 > (right - left + 1) * (bottom - top + 1)
 }
 
 const INFO_KEYS: [(PdfDocumentMetadataTagType, &str); 8] = [
@@ -565,13 +578,38 @@ pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
     for (i, page) in doc.pages().iter().enumerate() {
         let (width, height) = (page.width().value as f64, page.height().value as f64);
         let rects = filled_rects(&page, height);
+        // A page-sized pattern can report black through PDFium while rendering white.
+        // Check the render near each word so a real dark band keeps its white labels.
+        let rendered = if rects
+            .iter()
+            .any(|r| r.luma < 0.2 && (r.x1 - r.x0) * (r.bottom - r.top) > 0.75 * width * height)
+        {
+            let config = PdfRenderConfig::new().set_target_width(256).set_target_height(256);
+            page.render_with_config(&config).ok().map(|bitmap| {
+                (
+                    bitmap.as_rgba_bytes(),
+                    bitmap.width() as usize,
+                    bitmap.height() as usize,
+                )
+            })
+        } else {
+            None
+        };
         let mut words = chars_to_words(page_chars(&page, height)?);
         for w in &mut words {
+            let mut bg = background(&rects, w.xc(), w.yc());
+            if bg < 0.2
+                && rendered.as_ref().is_some_and(|(rgba, w_px, h_px)| {
+                    light_around_word(rgba.as_chunks::<4>().0, *w_px, *h_px, (width, height), w)
+                })
+            {
+                bg = 1.0;
+            }
             w.hidden = if w.size != 0.0 && w.size < TINY_PT {
                 Some("tiny".into())
             } else if w.x1 < 0.0 || w.x0 > width || w.bottom < 0.0 || w.top > height {
                 Some("outside_page".into())
-            } else if (w.color - background(&rects, w.xc(), w.yc())).abs() < HIDDEN_LUMA_DELTA {
+            } else if (w.color - bg).abs() < HIDDEN_LUMA_DELTA {
                 Some("white_on_white".into())
             } else {
                 None

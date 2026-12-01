@@ -15,7 +15,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-4";
+pub const CODE_VERSION: &str = "b-5";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -111,6 +111,7 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
         no_table_pages: Vec::new(),
     };
     let spanish_lab = ext.cls.doc_type == "lab_report" && ext.locale() == "es";
+    let mut recovered_spanish_lab = false;
     for page in &ext.pdf.pages {
         if !page.text_layer_ok {
             ext.pending_pages.push(page.page_no);
@@ -122,7 +123,17 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
             spec = &GENERIC;
             result = extract_page(page, spec);
         }
-        if spanish_lab && let Some(mut aligned) = extract_unlabelled(page, &GENERIC, result.first_header) {
+        let page_is_spanish_lab = || {
+            let lines: Vec<_> = page.text(true).lines().map(String::from).collect();
+            let cls = classify(&lines);
+            cls.doc_type == "lab_report" && cls.language.as_deref() == Some("es")
+        };
+        let mut has_rows = !result.rows.is_empty();
+        if (spanish_lab || (matches!(ext.cls.doc_type.as_str(), "lab_report" | "other") && page_is_spanish_lab()))
+            && let Some(mut aligned) = extract_unlabelled(page, &GENERIC, result.first_header)
+        {
+            has_rows = true;
+            recovered_spanish_lab = true;
             if spec.extractor == GENERIC.extractor {
                 aligned.append(&mut result.rows);
                 result.rows = aligned;
@@ -134,7 +145,7 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
                 });
             }
         }
-        if result.rows.is_empty() && result.headers == 0 {
+        if !has_rows {
             ext.no_table_pages.push(page.page_no);
         }
         ext.pages.push(PageRows {
@@ -145,6 +156,9 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
     }
     if ext.pages.iter().any(|p| !p.rows.is_empty()) && ext.cls.doc_type == "other" {
         ext.cls.doc_type = "lab_report".into();
+        if recovered_spanish_lab && ext.template.is_none() {
+            ext.cls.language = Some("es".into());
+        }
     }
     Ok(ext)
 }
