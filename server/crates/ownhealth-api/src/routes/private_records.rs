@@ -591,7 +591,7 @@ struct CycleCorrectBody {
     symptoms: Vec<String>,
     note: Option<String>,
     #[serde(default)]
-    sensitivity: Vec<String>,
+    sensitivity: Option<Vec<String>>,
     reason: String,
 }
 
@@ -633,7 +633,13 @@ async fn list_cycle(
         pr::list_cycle_entries(&mut tx, &perm, &CycleListFilter::default()).await?
     };
     let cycles = pr::derive_cycles(&all_current, as_of);
-    let ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
+    let mut ids: Vec<String> = rows
+        .iter()
+        .chain(all_current.iter())
+        .map(|r| r.id.to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
     audit(&mut tx, &caller.0, &perm, "read", "cycle_entry", &ids).await?;
     let items: Vec<Value> = rows.iter().map(cycle_json).collect();
     tx.commit().await?;
@@ -711,10 +717,20 @@ async fn correct_cycle(
         pain: body.pain,
         symptoms: body.symptoms,
         note: body.note,
-        sensitivity: body.sensitivity,
+        sensitivity: Vec::new(),
     };
     let src = manual_src(&caller.0, perm.profile.id, "manual");
-    let row = pr::correct_cycle_entry(&mut tx, &perm, entry_id, &input, &src, "person", &body.reason).await?;
+    let row = pr::correct_cycle_entry(
+        &mut tx,
+        &perm,
+        entry_id,
+        &input,
+        body.sensitivity.as_deref(),
+        &src,
+        "person",
+        &body.reason,
+    )
+    .await?;
     audit(
         &mut tx,
         &caller.0,

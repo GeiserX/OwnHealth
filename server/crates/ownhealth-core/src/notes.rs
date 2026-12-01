@@ -250,6 +250,12 @@ fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Optio
         )));
     }
     check_no_nul("body", &input.body)?;
+    if let Some(lang) = &input.lang {
+        check_no_nul("lang", lang)?;
+    }
+    if let Some(attach_to) = &input.attach_to {
+        check_no_nul("attach_to", attach_to)?;
+    }
     if input.body.trim().is_empty() {
         return Err(Error::Invalid("note body must not be blank.".into()));
     }
@@ -514,29 +520,33 @@ async fn quote_visible(conn: &mut PgConnection, perm: &Permission, q: &NoteQuote
         if !perm.has(required_scope) {
             return Ok(false);
         }
-        // If any fact extracted from this document is sensitive, require `read:sensitive`.
-        if !perm.may_read_sensitive(required_scope) {
-            let has_sensitive: bool = sqlx::query_scalar(
-                "select exists( \
-                   select 1 from observation o join src s on s.id = o.src_id \
-                   where s.document_id = $1 and cardinality(o.sensitivity) > 0 \
-                 ) or exists( \
-                   select 1 from condition c join src s on s.id = c.src_id \
-                   where s.document_id = $1 and cardinality(c.sensitivity) > 0 \
-                 ) or exists( \
-                   select 1 from note n join src s on s.id = n.src_id \
-                   where s.document_id = $1 and cardinality(n.sensitivity) > 0 \
-                 )",
-            )
-            .bind(doc_id)
-            .fetch_one(&mut *conn)
-            .await?;
-            if has_sensitive {
-                return Ok(false);
-            }
+        // Apply the canonical document sensitivity rule: sensitive documents require `read:sensitive`.
+        if !perm.may_read_sensitive(required_scope)
+            && crate::documents::document_is_sensitive(&mut *conn, doc_id).await?
+        {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+pub(crate) fn list_notes_sql(lifecycle: LifecycleFilter) -> String {
+    let lifecycle_clause = match lifecycle {
+        LifecycleFilter::Current => "status = 'current'",
+        LifecycleFilter::History => "status in ('superseded', 'retracted')",
+        LifecycleFilter::All => "status in ('current', 'superseded', 'retracted')",
+    };
+    format!(
+        "select {NOTE_COLS} from note \
+         where profile_id = $1 \
+           and ($2::bool or cardinality(sensitivity) = 0) \
+           and ($3::text is null or kind = $3) \
+           and ($4::uuid is null or visit_id = $4) \
+           and {lifecycle_clause} \
+           and ($5::date is null or (coalesce(effective_at, recorded_at) at time zone 'UTC')::date >= $5) \
+           and ($6::date is null or (coalesce(effective_at, recorded_at) at time zone 'UTC')::date <= $6) \
+         order by coalesce(effective_at, recorded_at) desc, id desc"
+    )
 }
 
 /// List notes visible to `perm`, applying sensitivity gating before filtering.
@@ -546,39 +556,33 @@ pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &Not
     if include_sensitive {
         perm.record_read(&["read:records", "read:sensitive"]);
     }
-    let sql = format!(
-        "select {NOTE_COLS} from note \
-         where profile_id = $1 \
-           and ($2::bool or cardinality(sensitivity) = 0) \
-           and ($3::text is null or kind = $3) \
-           and ($4::uuid is null or visit_id = $4) \
-         order by coalesce(effective_at, recorded_at) desc, id desc"
-    );
+    if let Some(vid) = filter.visit_id
+        && !include_sensitive
+    {
+        let visit_visible: bool = sqlx::query_scalar(
+            "select exists( \
+               select 1 from encounter \
+               where id = $1 and profile_id = $2 and cardinality(sensitivity) = 0 \
+             )",
+        )
+        .bind(vid)
+        .bind(perm.profile.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !visit_visible {
+            return Ok(Vec::new());
+        }
+    }
+    let sql = list_notes_sql(filter.lifecycle);
     let mut rows: Vec<NoteRow> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
         .bind(perm.profile.id)
         .bind(include_sensitive)
         .bind(filter.kind.as_deref())
         .bind(filter.visit_id)
+        .bind(filter.from)
+        .bind(filter.to)
         .fetch_all(&mut *conn)
         .await?;
-
-    rows.retain(|r| {
-        if !filter.lifecycle.matches_status(&r.status) {
-            return false;
-        }
-        let day = r.written_at().date_naive();
-        if let Some(from) = filter.from
-            && day < from
-        {
-            return false;
-        }
-        if let Some(to) = filter.to
-            && day > to
-        {
-            return false;
-        }
-        true
-    });
 
     redact_linked_handles(&mut *conn, perm, &mut rows).await?;
     Ok(rows)
@@ -787,6 +791,9 @@ pub async fn correct_note(
     if old.profile_id != perm.profile.id {
         return Err(Error::NotFound("No such note.".into()));
     }
+    if old.is_sensitive() && !perm.own_only().may_read_sensitive("read:records") {
+        return Err(Error::NotFound("No such note.".into()));
+    }
     if old.status != "current" {
         return Err(Error::Lifecycle(format!(
             "note {note_id} is {}; only current notes can be corrected.",
@@ -806,7 +813,7 @@ pub async fn correct_note(
     let allow_legacy = LEGACY_NOTE_KINDS.contains(&old.kind.as_str());
     let (title, sensitivity, relative_ids) = validate_note_input(&effective_input, allow_legacy)?;
 
-    if old.is_sensitive() || !sensitivity.is_empty() {
+    if !sensitivity.is_empty() {
         require_sensitive_write(perm)?;
     }
 
@@ -868,8 +875,8 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
     if old.profile_id != perm.profile.id {
         return Err(Error::NotFound("No such note.".into()));
     }
-    if old.is_sensitive() {
-        require_sensitive_write(perm)?;
+    if old.is_sensitive() && !perm.own_only().may_read_sensitive("read:records") {
+        return Err(Error::NotFound("No such note.".into()));
     }
     if old.status != "current" {
         return Err(Error::Lifecycle(format!(
@@ -878,4 +885,32 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
         )));
     }
     lifecycle::retract(&mut *conn, "note", note_id, &reason).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_notes_sql_filters_lifecycle_and_utc_date_in_sql() {
+        let current = list_notes_sql(LifecycleFilter::Current);
+        assert!(current.contains("status = 'current'"), "{current}");
+        assert!(
+            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date >= $5"),
+            "{current}"
+        );
+        assert!(
+            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date <= $6"),
+            "{current}"
+        );
+
+        let history = list_notes_sql(LifecycleFilter::History);
+        assert!(history.contains("status in ('superseded', 'retracted')"), "{history}");
+
+        let all = list_notes_sql(LifecycleFilter::All);
+        assert!(
+            all.contains("status in ('current', 'superseded', 'retracted')"),
+            "{all}"
+        );
+    }
 }
