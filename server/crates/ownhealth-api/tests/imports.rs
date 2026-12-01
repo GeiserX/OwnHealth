@@ -2418,6 +2418,9 @@ async fn reviewed_transfer_stages_privately_and_discards_through_the_review_queu
         .await?;
     assert_eq!(code, StatusCode::OK, "{rejected}");
     assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 0);
+    let (code, reopened) = a.post("alex", &format!("{review}/reopen"), None).await?;
+    assert_eq!(code, StatusCode::CONFLICT, "{reopened}");
+    assert!(reopened.to_string().contains("discarded"), "{reopened}");
     let mut tx = a.rt.pool.begin().await?;
     let access = TransferAccess::for_token(&mut tx, token_id, profile).await?;
     assert_eq!(
