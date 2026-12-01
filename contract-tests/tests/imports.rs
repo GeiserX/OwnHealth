@@ -544,7 +544,9 @@ async fn an_apple_health_export_becomes_daily_wearable_values() -> anyhow::Resul
     );
     assert_eq!(jobs[0]["result"]["accepted"], 3, "{}", jobs[0]);
     let s = c
-        .get(&format!("/api/profiles/{p}/wearables/summary"))
+        .get(&format!(
+            "/api/profiles/{p}/wearables/summary?as_of=2026-11-07"
+        ))
         .await?
         .expect(200)?
         .json;
