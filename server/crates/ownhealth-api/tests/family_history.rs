@@ -754,3 +754,166 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     assert_eq!(r["status"], "retracted");
     Ok(())
 }
+
+
+#[tokio::test]
+async fn restricted_writer_gets_identical_403_with_or_without_sensitive_relatives() -> R {
+    let a = app().await?;
+    // Create two non-sensitive relatives and an edge between them as Alex (owner).
+    let (s, gp) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PGRFTH", "display_name": "Mateo"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{gp}");
+    let gp_id = gp["id"].as_str().expect("present").to_string();
+
+    let (s, ggp) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PRN", "display_name": "Diego", "sex_at_birth": "male"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{ggp}");
+    let ggp_id = ggp["id"].as_str().expect("present").to_string();
+
+    let (s, edge) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": ggp_id, "to_id": gp_id})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{edge}");
+    let edge_id = edge["id"].as_str().expect("present").to_string();
+
+    // Grant Sam caregiver write access without read:sensitive.
+    let mut c = a.db.pool.acquire().await?;
+    let cats = scope_set(["read:summary", "read:records", "write"]);
+    set_grant(
+        &mut c,
+        a.family.user("sam"),
+        a.family.profile("alex"),
+        "caregiver",
+        Some(&cats),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
+
+    // Before any sensitive relative exists: POST and PUT return 403.
+    let (s_add_before, body_add_before) = send(
+        &a,
+        "sam",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": gp_id, "to_id": null})),
+    )
+    .await?;
+    assert_eq!(s_add_before, StatusCode::FORBIDDEN, "{body_add_before}");
+
+    let (s_put_before, body_put_before) = send(
+        &a,
+        "sam",
+        "PUT",
+        &format!("/profiles/alex/family/edges/{edge_id}"),
+        Some(json!({"from_id": ggp_id, "to_id": gp_id})),
+    )
+    .await?;
+    assert_eq!(s_put_before, StatusCode::FORBIDDEN, "{body_put_before}");
+
+    // Add a sensitive relative as Alex.
+    let (s, sens) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "MGRMTH", "display_name": "Elena", "sensitivity": ["mental_health"]})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{sens}");
+
+    // After a sensitive relative exists: status and body must be byte-for-byte identical.
+    let (s_add_after, body_add_after) = send(
+        &a,
+        "sam",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": gp_id, "to_id": null})),
+    )
+    .await?;
+    assert_eq!(s_add_after, s_add_before);
+    assert_eq!(body_add_after, body_add_before);
+
+    let (s_put_after, body_put_after) = send(
+        &a,
+        "sam",
+        "PUT",
+        &format!("/profiles/alex/family/edges/{edge_id}"),
+        Some(json!({"from_id": ggp_id, "to_id": gp_id})),
+    )
+    .await?;
+    assert_eq!(s_put_after, s_put_before);
+    assert_eq!(body_put_after, body_put_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_edge_serializes_behind_profile_lock_before_checks() -> R {
+    let a = app().await?;
+    let (s, gp) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PGRFTH", "display_name": "Mateo"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{gp}");
+    let gp_id = gp["id"].as_str().expect("present").to_string();
+
+    let (s, ggp) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PRN", "display_name": "Diego", "sex_at_birth": "male"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{ggp}");
+    let ggp_id = ggp["id"].as_str().expect("present").to_string();
+
+    // Hold the profile row lock in another transaction while POST /family/edges runs.
+    let mut lock_tx = a.db.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(a.family.profile("alex"))
+        .execute(&mut *lock_tx)
+        .await?;
+
+    let mut req_fut = Box::pin(send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": ggp_id, "to_id": gp_id})),
+    ));
+
+    // While the profile lock is held, add_edge must block before running its checks/writes.
+    let timed_out = tokio::time::timeout(std::time::Duration::from_millis(120), &mut req_fut)
+        .await
+        .is_err();
+    assert!(timed_out, "add_edge must wait for the profile row lock");
+
+    // Releasing the lock lets add_edge complete cleanly.
+    lock_tx.commit().await?;
+    let (s, created) = req_fut.await?;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    Ok(())
+}

@@ -542,28 +542,28 @@ fn edge_in(profile_id: Uuid, body: &Map<String, Value>) -> Result<EdgeIn, ApiErr
     })
 }
 
-/// Ensure an endpoint relative is current, belongs to `perm.profile`, and is visible to the caller
-/// (sensitive rows require `read:sensitive` on the caller's own grant).
-/// A caller without `read:sensitive` cannot mutate the parent graph when sensitive relatives exist,
-/// preventing cycle validation from acting as an oracle over hidden paths.
-async fn check_edge_graph_visibility(conn: &mut PgConnection, perm: &Permission) -> Result<(), ApiError> {
+/// Serialize graph mutations and visibility checks against concurrent member or edge writes
+/// on the same profile, matching the profile lock order used in `ownhealth_core::family`.
+async fn lock_profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(profile_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Callers without `read:sensitive` cannot add or update parent links, regardless of whether any
+/// sensitive relatives currently exist. Answering the same way in both cases prevents both an
+/// existence oracle on sensitive relatives and cycle-validation probing over hidden branches.
+fn check_edge_graph_visibility(perm: &Permission) -> Result<(), ApiError> {
     if perm.own_only().may_read_sensitive("read:records") {
         return Ok(());
     }
-    let has_sensitive: bool = sqlx::query_scalar(
-        "select exists (select 1 from family_member where profile_id = $1 and status = 'current'          and cardinality(sensitivity) > 0)",
-    )
-    .bind(perm.profile.id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if has_sensitive {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Editing parent links on a pedigree with sensitive relatives requires read:sensitive.",
-        ));
-    }
-    Ok(())
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "Editing parent links requires read:sensitive.",
+    ))
 }
 
 async fn check_edge_endpoint(
@@ -610,7 +610,8 @@ async fn add_edge(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
-    check_edge_graph_visibility(&mut tx, &perm).await?;
+    lock_profile(&mut tx, perm.profile.id).await?;
+    check_edge_graph_visibility(&perm)?;
     let edge = edge_in(perm.profile.id, &body)?;
     check_edge_endpoint(&mut tx, &perm, edge.from_member_id, "from_id").await?;
     if let Some(to_id) = edge.to_member_id {
@@ -637,7 +638,8 @@ async fn update_edge(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
-    check_edge_graph_visibility(&mut tx, &perm).await?;
+    lock_profile(&mut tx, perm.profile.id).await?;
+    check_edge_graph_visibility(&perm)?;
     let old = editable_edge(&mut tx, &perm, &id).await?;
     let edge = edge_in(perm.profile.id, &body)?;
     check_edge_endpoint(&mut tx, &perm, edge.from_member_id, "from_id").await?;
@@ -688,6 +690,7 @@ async fn retract_edge(
     }
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    lock_profile(&mut tx, perm.profile.id).await?;
     let old = editable_edge(&mut tx, &perm, &id).await?;
     family::retract_edge(&mut tx, old.id, reason)
         .await
