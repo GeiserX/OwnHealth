@@ -455,7 +455,7 @@ test('explicit connector separates from overlapping catalog connector on the sam
 	};
 	const l = layout(ped, 'en', true, words);
 	const proband = l.nodes.find((n) => n.proband)!;
-	const sis = l.nodes.find((n) => n.relationship === 'SIS')!;
+	const sis = l.nodes.find((n) => n.id === 's')!;
 	const alt = l.nodes.find((n) => n.id === 'alt')!;
 	const catalogBarY = proband.y - 18 - 22;
 	const explicitBarY = proband.y - 18 - 12;

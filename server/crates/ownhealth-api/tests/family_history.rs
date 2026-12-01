@@ -887,7 +887,11 @@ async fn restricted_writer_gets_identical_403_with_or_without_sensitive_relative
     let (s_list, fam) = send(&a, "alex", "GET", "/profiles/alex/family", None).await?;
     assert_eq!(s_list, StatusCode::OK, "{fam}");
     assert!(
-        fam["edges"].as_array().expect("edges").iter().any(|e| e["id"] == edge_id),
+        fam["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .any(|e| e["id"] == edge_id),
         "edge {edge_id} must not be retracted by caregiver without read:sensitive"
     );
     Ok(())
