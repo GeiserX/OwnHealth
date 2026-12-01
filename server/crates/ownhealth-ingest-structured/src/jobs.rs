@@ -3,7 +3,7 @@
 
 use ownhealth_core::Error;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{NewDocument, create_document, create_document_without_reactivation};
 use ownhealth_core::jobs::{Job, JobContext, JobError};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -59,19 +59,22 @@ pub async fn document_of_type(
     };
     let size = blobs.size(owner, sha).map_err(|e| JobError::from(Error::from(e)))? as i64;
     let filename = payload.get("filename").and_then(Value::as_str);
-    let doc = create_document(
-        &mut *conn,
-        &NewDocument {
-            filename,
-            channel,
-            doc_type: Some(doc_type),
-            ..NewDocument::upload(household_id, Some(profile_id), sha, mime, size)
-        },
-    )
-    .await?;
-    if payload.get("reviewed_ingest").and_then(Value::as_bool) == Some(true) {
-        ownhealth_core::documents::mark_reviewed_ingest(conn, doc.id).await?;
-    }
+    let upload = NewDocument {
+        filename,
+        channel,
+        doc_type: Some(doc_type),
+        ..NewDocument::upload(household_id, Some(profile_id), sha, mime, size)
+    };
+    let reviewed = payload["reviewed_ingest"].as_bool() == Some(true);
+    let doc = if reviewed && channel == "fhir" {
+        create_document_without_reactivation(&mut *conn, &upload).await?
+    } else {
+        let doc = create_document(&mut *conn, &upload).await?;
+        if reviewed {
+            ownhealth_core::documents::mark_reviewed_ingest(conn, doc.id).await?;
+        }
+        doc
+    };
     Ok(doc.id)
 }
 
@@ -82,8 +85,21 @@ pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>,
         "application/fhir+json"
     };
     let mut tx = ctx.pool.begin().await?;
+    let approved_profile = if job.payload["reviewed_ingest"].as_bool() == Some(true) {
+        // An explicit null means no document existed at approval. Older payloads
+        // have no binding and cannot establish which document was approved.
+        match job.payload.get("document_id") {
+            Some(Value::Null) => {}
+            _ => {
+                uuid_field(&job.payload, "document_id")?;
+            }
+        }
+        Some(uuid_field(&job.payload, "profile_id")?)
+    } else {
+        None
+    };
     let doc = document_for(&mut tx, &ctx.blobs, &job.payload, mime, "fhir").await?;
-    let summary = crate::fhir::import_fhir(&mut tx, &ctx.blobs, doc)
+    let summary = crate::fhir::import_fhir_for_profile(&mut tx, &ctx.blobs, doc, approved_profile)
         .await
         .map_err(|e| match e {
             // malformed JSON or resource: a retry cannot help

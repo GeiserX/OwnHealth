@@ -754,6 +754,16 @@ pub async fn restore_studies(conn: &mut PgConnection, document_id: Uuid, profile
 
 /// Insert a document or return the existing one for the same profile and bytes.
 pub async fn create_document(conn: &mut PgConnection, d: &NewDocument<'_>) -> Result<DocumentRef> {
+    store_document(conn, d, true).await
+}
+
+/// Store a file approved before it had a document. A document that appeared in the meantime
+/// keeps its current lifecycle, even if the file has the same hash.
+pub async fn create_document_without_reactivation(conn: &mut PgConnection, d: &NewDocument<'_>) -> Result<DocumentRef> {
+    store_document(conn, d, false).await
+}
+
+async fn store_document(conn: &mut PgConnection, d: &NewDocument<'_>, reactivate: bool) -> Result<DocumentRef> {
     let sha = sha256_hex_to_bytes(d.blob_sha256)?;
     if let Some(p) = d.profile_id {
         lock_blob(&mut *conn, p, d.blob_sha256, true).await?;
@@ -768,7 +778,7 @@ pub async fn create_document(conn: &mut PgConnection, d: &NewDocument<'_>) -> Re
     .await?;
     // The same bytes uploaded again after a retraction bring the document back; its import runs
     // again (the retraction cleared the import flags).
-    let reactivated = row.as_ref().is_some_and(|(_, s)| s == "retracted");
+    let reactivated = reactivate && row.as_ref().is_some_and(|(_, s)| s == "retracted");
     if reactivated && let Some((id, _)) = &row {
         sqlx::query("update document set status = 'active', status_reason = null where id = $1")
             .bind(id)
@@ -815,6 +825,23 @@ pub async fn create_document(conn: &mut PgConnection, d: &NewDocument<'_>) -> Re
             }
         }
     };
+    if !reactivate && !created {
+        let active: bool = sqlx::query_scalar(
+            "select status = 'active' and profile_id is not distinct from $2
+             from document where id = $1 for update",
+        )
+        .bind(id)
+        .bind(d.profile_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !active {
+            return Ok(DocumentRef {
+                id,
+                created,
+                reactivated,
+            });
+        }
+    }
     sqlx::query("insert into document_source (document_id, channel, source_ref, source_id) values ($1, $2, $3, $4)")
         .bind(id)
         .bind(d.channel)
@@ -868,7 +895,22 @@ pub async fn dispatch_upload_in_zone(
     _actor_user: Option<Uuid>,
     zone: Option<&str>,
 ) -> Result<Value> {
-    dispatch_upload_with_policy(conn, blobs, household_id, profile_id, files, zone, false).await
+    dispatch_upload_with_policy(
+        conn,
+        blobs,
+        household_id,
+        profile_id,
+        files,
+        zone,
+        IntakePolicy::Ordinary,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum IntakePolicy {
+    Ordinary,
+    Reviewed { existing: Option<Uuid> },
 }
 
 pub(super) async fn dispatch_upload_with_policy(
@@ -878,8 +920,9 @@ pub(super) async fn dispatch_upload_with_policy(
     profile_id: Uuid,
     files: &[StoredFile],
     zone: Option<&str>,
-    reviewed: bool,
+    policy: IntakePolicy,
 ) -> Result<Value> {
+    let reviewed = matches!(policy, IntakePolicy::Reviewed { .. });
     let mut kinds: Vec<(&StoredFile, UploadKind)> = Vec::new();
     for f in files {
         let (store, owner, sha, name) = (
@@ -997,7 +1040,51 @@ pub(super) async fn dispatch_upload_with_policy(
                         .collect();
                     payload["files"] = Value::Object(attached);
                 }
+                if job == "import.fhir_bundle"
+                    && let IntakePolicy::Reviewed { existing } = policy
+                {
+                    // Bind a known document. For new bytes the worker publishes the document
+                    // only after the FHIR import has checked it for sensitive content.
+                    payload["document_id"] = json!(existing);
+                    if existing.is_some() {
+                        // This approval is an explicit re-upload and may restore a document
+                        // that was already retracted when the reviewer approved it.
+                        let mime = if *kind == "fhir_ndjson" {
+                            "application/fhir+ndjson"
+                        } else {
+                            "application/fhir+json"
+                        };
+                        let doc = create_document(
+                            &mut *conn,
+                            &NewDocument {
+                                filename: Some(&f.filename),
+                                channel: "fhir",
+                                doc_type: Some("other"),
+                                ..NewDocument::upload(household_id, Some(profile_id), &f.sha256, mime, f.size)
+                            },
+                        )
+                        .await?;
+                        item.insert("document_id".into(), json!(doc.id));
+                    }
+                }
                 let id = enqueue(&mut *conn, job, &payload, EnqueueOptions::dedupe(&key)).await?;
+                let id = if reviewed && id.is_none() {
+                    let retained = sqlx::query_scalar(
+                        "select id from job where dedupe_key = $1 and kind = $2
+                         and state in ('queued', 'running') and payload->'reviewed_ingest' = 'true'::jsonb
+                         and payload->'document_id' is not distinct from $3::jsonb for share",
+                    )
+                    .bind(&key)
+                    .bind(job)
+                    .bind(payload.get("document_id"))
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    Some(retained.ok_or_else(|| {
+                        Error::Review("A matching import could not be reused for review. Try approving again.".into())
+                    })?)
+                } else {
+                    id
+                };
                 item.insert("job_id".into(), job_id_json(id));
             }
         }

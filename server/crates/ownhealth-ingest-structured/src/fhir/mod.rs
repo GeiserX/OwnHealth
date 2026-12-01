@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, FixedOffset, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept};
-use ownhealth_core::access::{Profile, get_profile};
+use ownhealth_core::access::{Principal, Profile, get_profile, lock_own_permission};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::ingest::ImportSummary;
@@ -217,6 +217,15 @@ pub(crate) fn summary_from(v: &Value) -> ImportSummary {
 
 /// A FHIR/IPS bundle (json or ndjson) already stored as a blob.
 pub async fn import_fhir(conn: &mut PgConnection, blobs: &BlobStore, document_id: Uuid) -> Result<ImportSummary> {
+    import_fhir_for_profile(conn, blobs, document_id, None).await
+}
+
+pub(crate) async fn import_fhir_for_profile(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    approved_profile: Option<Uuid>,
+) -> Result<ImportSummary> {
     let (profile_id, sha, mime, filename, flags, active): (Option<Uuid>, String, String, Option<String>, Value, bool) =
         sqlx::query_as(
             "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags, status = 'active'
@@ -225,10 +234,13 @@ pub async fn import_fhir(conn: &mut PgConnection, blobs: &BlobStore, document_id
         .bind(document_id)
         .fetch_one(&mut *conn)
         .await?;
-    if !active {
+    if !active || approved_profile.is_some() && profile_id != approved_profile {
         let mut summary = ImportSummary::new(document_id.to_string());
         summary.reasons.insert("not_assigned_or_retracted".into(), 1);
         return Ok(summary);
+    }
+    if approved_profile.is_some() {
+        ownhealth_core::documents::mark_reviewed_ingest(&mut *conn, document_id).await?;
     }
     if let Some(done) = flags.get("import").filter(|d| truthy(Some(d))) {
         return Ok(summary_from(done)); // the job ran before (a retry, or the same bytes uploaded again)
@@ -647,6 +659,7 @@ async fn import_with(
     .bind(document_id)
     .execute(&mut *conn)
     .await?;
+    lock_versions(&mut *conn, profile.id).await?;
     let mut run = Run {
         profile,
         document_id,
@@ -827,37 +840,27 @@ impl Run<'_> {
         if self.reviewed_ingest {
             return Ok((false, None));
         }
-        let same_medicine = if medicine.is_some() {
-            " and f.name = $6 and f.code is not distinct from $7"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "select f.id, f.fhir = $5{same_medicine} as same_json, (s.document_id = $3 or (cast($4 as text) is not null \
-             and d.flags->>'fhir_issuer' = $4)) as same_issuer \
-             from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id \
-             where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ('current', 'provisional') \
-             and s.import_ref like $2"
-        );
-        let mut query = sqlx::query_as::<_, (Uuid, Option<bool>, Option<bool>)>(AssertSqlSafe(sql.as_str()))
-            .bind(self.profile.id)
-            .bind(like(tail))
-            .bind(self.document_id)
-            .bind(&self.issuer)
-            .bind(resource);
-        if let Some((name, code)) = medicine {
-            query = query.bind(name).bind(code);
-        }
-        let existing = query.fetch_all(conn).await?;
-        if existing.iter().any(|(_, same, _)| *same == Some(true)) {
+        let existing = resource_versions(
+            conn,
+            self.profile.id,
+            self.document_id,
+            self.issuer.as_deref(),
+            table,
+            tail,
+            resource,
+            medicine,
+            false,
+        )
+        .await?;
+        if existing.iter().any(|version| version.same_json) {
             return Ok((true, None));
         }
-        if let Some((id, _, _)) = existing.iter().find(|(_, _, same_issuer)| *same_issuer == Some(true)) {
+        if let Some(version) = existing.iter().find(|version| version.same_issuer) {
             checks.push(Check {
                 detail: Some("changed since import".into()),
                 ..Check::fail("upstream_version", "conflict")
             });
-            return Ok((false, Some(*id)));
+            return Ok((false, Some(version.id)));
         }
         Ok((false, None))
     }
@@ -1466,6 +1469,139 @@ pub fn record_json(record: &RecordIn) -> Result<Value> {
 
 // ----------------------------------------------------------- review accept ----
 
+// Use the same identity and equality rules for imports and final review decisions.
+#[derive(sqlx::FromRow)]
+struct ResourceVersion {
+    id: Uuid,
+    same_json: bool,
+    same_issuer: bool,
+    document_id: Option<Uuid>,
+    sensitive: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resource_versions(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    document_id: Uuid,
+    issuer: Option<&str>,
+    table: &str,
+    tail: &str,
+    resource: &Value,
+    medicine: Option<(&str, Option<&str>)>,
+    lock: bool,
+) -> Result<Vec<ResourceVersion>> {
+    let same_medicine = if medicine.is_some() {
+        " and f.name = $6 and f.code is not distinct from $7"
+    } else {
+        ""
+    };
+    let row_lock = if lock { " for update of f" } else { "" };
+    let sql = format!(
+        "select f.id, coalesce(f.fhir = $5{same_medicine}, false) as same_json,
+         coalesce(s.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4), false)
+            as same_issuer,
+         s.document_id, cardinality(f.sensitivity) > 0 as sensitive
+         from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id
+         where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ('current', 'provisional')
+            and s.import_ref like $2
+         order by f.recorded_at desc, f.id{row_lock}"
+    );
+    let mut query = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+        .bind(profile_id)
+        .bind(like(tail))
+        .bind(document_id)
+        .bind(issuer)
+        .bind(resource);
+    if let Some((name, code)) = medicine {
+        query = query.bind(name).bind(code);
+    }
+    Ok(query.fetch_all(conn).await?)
+}
+
+async fn lock_versions(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
+    // Concurrent imports and approvals must see each other's committed versions, including
+    // when both start with no current row. One lock per profile covers the whole bundle.
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("ownhealth.fhir_versions:{profile_id}"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+enum RecordVersion {
+    Unchanged,
+    Changed(Uuid),
+    New,
+}
+
+async fn reviewed_record_version(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    record: &RecordIn,
+    received: &Map<String, Value>,
+    edited: bool,
+) -> Result<RecordVersion> {
+    let (Some(document_id), Some(household_id), Some(resource)) =
+        (item.document_id, item.household_id, received.get("fhir"))
+    else {
+        return Ok(RecordVersion::New);
+    };
+    let issuer: Option<Option<String>> = sqlx::query_scalar(
+        "select flags->>'fhir_issuer' from document
+         where id = $1 and flags->'reviewed_ingest' = 'true'::jsonb",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(issuer) = issuer else {
+        return Ok(RecordVersion::New);
+    };
+    let Some(resource_type) = resource["resourceType"].as_str() else {
+        return Ok(RecordVersion::New);
+    };
+    let profile_id = record.common().profile_id;
+    let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
+    let tail = format!("{resource_type}/{}", resource_id(resource));
+    let medicine = match record {
+        RecordIn::Medication(m) if by_reference(resource) => Some((m.name.as_str(), m.code.as_deref())),
+        _ => None,
+    };
+    let candidates = resource_versions(
+        conn,
+        profile_id,
+        document_id,
+        issuer.as_deref(),
+        record.table(),
+        &tail,
+        resource,
+        medicine,
+        true,
+    )
+    .await?;
+    let mut version = RecordVersion::New;
+    for candidate in candidates {
+        if !(candidate.same_json && !edited || candidate.same_issuer)
+            || candidate.sensitive && !permission.may_read_sensitive("read:records")
+        {
+            continue;
+        }
+        if let Some(source) = candidate.document_id
+            && !ownhealth_core::documents::file_opens(conn, &permission, source).await?
+        {
+            continue;
+        }
+        if candidate.same_json && !edited {
+            return Ok(RecordVersion::Unchanged);
+        }
+        if matches!(version, RecordVersion::New) {
+            version = RecordVersion::Changed(candidate.id);
+        }
+    }
+    Ok(version)
+}
+
 /// A held record becomes a record (a correction when it changed upstream). A resource we do not
 /// project cannot be accepted: it stays stored, and the person dismisses the item.
 async fn accept_fhir_item(
@@ -1496,6 +1632,7 @@ async fn accept_fhir_item(
     if let Some(Value::Object(e)) = edits {
         data.extend(e.clone());
     }
+    let edited = data != received;
     let mut record = RecordIn::from_json(kind, Value::Object(data))?;
     // a visit whose period was edited: the stored resource carries the edited period, so the export
     // never says a date the visit's columns do not
@@ -1510,13 +1647,18 @@ async fn accept_fhir_item(
             resource.insert("period".into(), period);
         }
     }
-    let src = held_src(payload, user_id)?;
-    let committed = match payload.get("supersedes").and_then(Value::as_str) {
-        Some(old) => {
-            let old = Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?;
-            supersede_record(conn, old, &record, &SrcRef::New(src), "person", "updated at the source").await?
+    let src = SrcRef::New(held_src(payload, user_id)?);
+    lock_versions(conn, record.common().profile_id).await?;
+    let version = match payload.get("supersedes").and_then(Value::as_str) {
+        Some(old) => RecordVersion::Changed(Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?),
+        None => reviewed_record_version(conn, item, user_id, &record, &received, edited).await?,
+    };
+    let committed = match version {
+        RecordVersion::Unchanged => return Ok(Vec::new()),
+        RecordVersion::Changed(old) => {
+            supersede_record(conn, old, &record, &src, "person", "updated at the source").await?
         }
-        None => add_record(conn, &record, &SrcRef::New(src), RecordOptions::new("person")).await?,
+        RecordVersion::New => add_record(conn, &record, &src, RecordOptions::new("person")).await?,
     };
     Ok(vec![committed.id])
 }

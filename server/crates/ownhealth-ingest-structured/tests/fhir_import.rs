@@ -1162,3 +1162,96 @@ async fn reviewed_fhir_holds_structured_observations_and_records() -> R {
     assert!(held.iter().any(|item| item.payload["projection"] == "record"));
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_fhir_acceptance_resolves_condition_identity_and_versions() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let mut bundle: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
+    let previous = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        bundle.to_string().as_bytes(),
+        "prior.json",
+        JSON,
+    )
+    .await?;
+    import_fhir(&mut tx, &env.blobs, previous).await?;
+    let original = records(&mut tx, "condition", profile).await?[0]["id"].clone();
+
+    for (export_id, mode) in [
+        ("synthetic-unchanged", "unchanged"),
+        ("synthetic-changed", "changed"),
+        ("synthetic-new", "new"),
+    ] {
+        bundle["id"] = json!(export_id);
+        let condition = entries_mut(&mut bundle)
+            .iter_mut()
+            .find(|e| e["resource"]["id"] == "alex-rivera-htn")
+            .expect("synthetic Condition");
+        if mode == "changed" {
+            condition["resource"]["clinicalStatus"]["coding"][0]["code"] = json!("remission");
+        }
+        if mode == "new" {
+            condition["resource"]["id"] = json!("synthetic-new-condition");
+            condition["fullUrl"] = json!("urn:uuid:synthetic-new-condition");
+        }
+        let doc = store_doc(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            bundle.to_string().as_bytes(),
+            "reviewed.json",
+            JSON,
+        )
+        .await?;
+        ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
+        import_fhir(&mut tx, &env.blobs, doc).await?;
+        let held = items(&mut tx, doc, Some("fhir_unmapped"))
+            .await?
+            .into_iter()
+            .find(|item| item.payload["resource_type"] == "Condition")
+            .expect("reviewed Condition candidate");
+        assert!(held.payload["supersedes"].is_null(), "{:?}", held.payload);
+        assert!(
+            !held
+                .payload
+                .to_string()
+                .contains(original.as_str().expect("original Condition id"))
+        );
+        let ids = review::accept(&mut tx, held.id, fam.user("alex"), None).await?;
+        let current = records(&mut tx, "condition", profile).await?;
+        match mode {
+            "unchanged" => {
+                assert_eq!(
+                    current.len(),
+                    1,
+                    "accepting unchanged FHIR must not duplicate a current Condition"
+                );
+                assert_eq!(current[0]["id"], original);
+                assert!(ids.is_empty());
+            }
+            "changed" => {
+                assert_eq!(current.len(), 1);
+                assert_eq!(current[0]["id"], json!(ids[0]));
+                assert_eq!(current[0]["clinical_status"], "remission");
+                assert_eq!(current[0]["supersedes"], original);
+            }
+            "new" => {
+                assert_eq!(current.len(), 2);
+                let new = current
+                    .iter()
+                    .find(|row| row["id"] == json!(ids[0]))
+                    .expect("new current Condition");
+                assert!(new["supersedes"].is_null());
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
