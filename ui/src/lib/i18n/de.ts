@@ -484,6 +484,7 @@ export const de: Table = {
 	i2_mc_sensitivity: "Vertraulichkeit",
 	i2_mc_reason: "Grund",
 	i2_mc_before: "Aktuell",
+	i2_mc_target: "Betroffener Eingriff",
 	i2_mc_empty: "Leer",
 	err_stale_version: "Der Eintrag wurde seit dem Vorschlag geändert.",
 	err_scope_missing: "Für den Vorschlag fehlt inzwischen der nötige Zugriff.",

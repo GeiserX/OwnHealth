@@ -882,7 +882,7 @@ pub struct ChangeCheck {
     pub severity: String,
 }
 
-/// The stored proposal contains the validated patch and only the prior values it would change.
+/// The stored proposal contains the validated patch and prior values needed for review.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpChange {
     pub draft: ChangeDraft,
