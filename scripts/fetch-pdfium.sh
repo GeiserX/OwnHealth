@@ -43,7 +43,7 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 url="https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/$RELEASE/pdfium-$platform.tgz"
-curl -fsSL --retry 3 -o "$work/pdfium.tgz" "$url"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$work/pdfium.tgz" "$url"
 if command -v sha256sum >/dev/null; then got=$(sha256sum "$work/pdfium.tgz" | cut -d' ' -f1); else got=$(shasum -a 256 "$work/pdfium.tgz" | cut -d' ' -f1); fi
 if [[ "$got" != "$want" ]]; then
   echo "sha256 mismatch for $url: got $got, want $want" >&2
