@@ -502,3 +502,60 @@ async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_export_includes_cycle_entries_in_every_lifecycle_state() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::private_records::{CycleEntryIn, add_cycle_entry, correct_cycle_entry, retract_cycle_entry};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (cycle export)").await?;
+    let profile_id = family.profile("alex");
+    let user = family.user("alex");
+    let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), profile_id).await?;
+    let source = SrcRef::New(SrcIn {
+        profile_id: Some(profile_id),
+        ..SrcIn::manual(Some(user))
+    });
+    let mut input: CycleEntryIn = serde_json::from_value(json!({
+        "profile_id": profile_id, "date": "2026-09-01", "flow": "medium", "note": "Synthetic cycle entry",
+    }))?;
+    let old = add_cycle_entry(&mut tx, &perm, &input, &source, "person").await?;
+    input.flow = Some("light".into());
+    let current = correct_cycle_entry(
+        &mut tx,
+        &perm,
+        old.id,
+        &input,
+        None,
+        &source,
+        "person",
+        "Corrected flow",
+    )
+    .await?;
+    input.date = input.date.succ_opt().expect("next day");
+    let retracted = add_cycle_entry(&mut tx, &perm, &input, &source, "person").await?;
+    retract_cycle_entry(&mut tx, &perm, retracted.id, "Removed duplicate").await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    let manifest = export_profile(&mut c, &blobs, profile_id, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let rows = ndjson(&read(&mut zip, "ownhealth/cycle_entry.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/cycle_entry"], 3);
+    assert_eq!(rows.len(), 3);
+    for (id, status) in [
+        (old.id, "superseded"),
+        (current.id, "current"),
+        (retracted.id, "retracted"),
+    ] {
+        let row = rows.iter().find(|row| row["id"] == json!(id)).expect("cycle entry");
+        assert_eq!(row["status"], status);
+        assert_eq!(row["note"], "Synthetic cycle entry");
+    }
+    Ok(())
+}

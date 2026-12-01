@@ -44,8 +44,9 @@ pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// (v1.0: which stored zip each imaging import read; the studies themselves are `imaging_study`),
 /// break-glass contacts, requests and the owner's notices (v1.0: access control), and tables that only
 /// repeat the profile. MCP receipts and staged import transfers are tied to an access token.
-/// Staged bytes enter the profile record only through document intake.
-const SKIP_RAW: [&str; 17] = [
+/// Staged bytes enter the profile record only through document intake. The profile archive
+/// includes cycle records in every lifecycle state.
+const SKIP_RAW: [&str; 16] = [
     "imaging_import",
     "profile",
     "break_glass_contact",
@@ -58,7 +59,6 @@ const SKIP_RAW: [&str; 17] = [
     "import_transfer",
     "import_transfer_chunk",
     "calendar_feed",
-    "cycle_entry",
     "sender_rule",
     "shl",
     "source",
