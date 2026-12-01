@@ -57,26 +57,31 @@ fn age(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None).await
+    normalize_with_previous(conn, row, None, None).await
 }
 
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
+/// A validated value or ordinal-code edit can supply a fresh parse.
 pub async fn normalize_correction(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
     previous: &Observation,
+    corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, Some(previous)).await
+    normalize_with_previous(conn, row, Some(previous), corrected_value).await
 }
 
 async fn normalize_with_previous(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
     previous: Option<&Observation>,
+    corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
     let prof = profile(&mut *conn, row.profile_id).await?;
-    let unchanged_value = previous.filter(|old| old.printed_value == row.printed_value);
-    let pv = if let Some(old) = unchanged_value {
+    let unchanged_value = previous.filter(|old| corrected_value.is_none() && old.printed_value == row.printed_value);
+    let pv = if let Some(parsed) = corrected_value {
+        parsed
+    } else if let Some(old) = unchanged_value {
         ParsedValue {
             printed: old.printed_value.clone(),
             value: old.value_num,
@@ -155,7 +160,7 @@ async fn normalize_with_previous(
 
     if let Some(old) = previous {
         range = if old.ref_low.is_some() || old.ref_high.is_some() {
-            Some(stored_numeric_range(old, range))
+            Some(stored_numeric_range(old, range)?)
         } else {
             range.filter(|r| r.text_code.is_some())
         };
@@ -427,23 +432,46 @@ fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
     out
 }
 
-fn stored_numeric_range(row: &Observation, parsed: Option<RefRange>) -> RefRange {
-    // Reuse exclusive bounds when the printed and stored ranges agree.
-    parsed
-        .filter(|r| (r.low, r.high) == (row.ref_low, row.ref_high))
-        .unwrap_or_else(|| RefRange {
-            low: row.ref_low,
-            high: row.ref_high,
-            text: row.printed_ref_range.clone().unwrap_or_default(),
-            applies_to: row
-                .ref_applies
-                .clone()
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| Value::Object(Map::new())),
-            low_inclusive: true,
-            high_inclusive: true,
-            text_code: None,
+fn stored_numeric_range(row: &Observation, parsed: Option<RefRange>) -> Result<RefRange> {
+    let applies_to = row
+        .ref_applies
+        .clone()
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let matches_bounds = |r: &RefRange| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == applies_to;
+    if let Some(range) = parsed.as_ref().filter(|range| matches_bounds(range)) {
+        return Ok(range.clone());
+    }
+
+    // The bounds already stored for this row identify its printed range. Recover its operator
+    // even if the correction's locale or unit reads the printed number differently.
+    let text = row.printed_ref_range.as_deref().unwrap_or_default();
+    if !text.is_empty() {
+        for lang in tables::LANGS {
+            if let Some(range) = parse_range(text, lang, row.printed_unit.as_deref())?
+                .into_iter()
+                .find(matches_bounds)
+            {
+                return Ok(range);
+            }
+        }
+    }
+    let (low_inclusive, high_inclusive) = parsed
+        .filter(|r| {
+            r.applies_to == applies_to
+                && r.low.is_some() == row.ref_low.is_some()
+                && r.high.is_some() == row.ref_high.is_some()
         })
+        .map_or((true, true), |r| (r.low_inclusive, r.high_inclusive));
+    Ok(RefRange {
+        low: row.ref_low,
+        high: row.ref_high,
+        text: text.into(),
+        applies_to,
+        low_inclusive,
+        high_inclusive,
+        text_code: None,
+    })
 }
 
 fn reparse(
@@ -499,7 +527,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .transpose()?
             .flatten();
         let range = if r.ref_low.is_some() || r.ref_high.is_some() {
-            Some(stored_numeric_range(r, parsed))
+            Some(stored_numeric_range(r, parsed)?)
         } else {
             parsed
         };
