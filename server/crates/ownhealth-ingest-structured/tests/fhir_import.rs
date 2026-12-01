@@ -1382,3 +1382,197 @@ async fn reviewed_fhir_family_acceptance_resolves_member_versions() -> R {
     changed["bornDate"] = json!("1963");
     reviewed_fhir_projection_versions("family_member", member, changed).await
 }
+
+fn ips_resource(id: &str) -> anyhow::Result<Value> {
+    let bundle: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
+    let entry = bundle["entry"]
+        .as_array()
+        .expect("fixture entries")
+        .iter()
+        .find(|entry| entry["resource"]["id"] == id)
+        .expect("synthetic resource");
+    Ok(entry["resource"].clone())
+}
+
+async fn hold_reviewed_resource(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &ownhealth_core::demo::Family,
+    export: &str,
+    issuer: &str,
+    resource: &Value,
+) -> anyhow::Result<ReviewItem> {
+    let mut patient = ips_resource("alex-rivera")?;
+    patient["identifier"] = json!([{"system": issuer, "value": "synthetic-alex"}]);
+    let bundle = json!({
+        "resourceType": "Bundle", "id": export, "type": "collection",
+        "entry": [{"resource": patient}, {"resource": resource}],
+    });
+    let doc = store_doc(
+        conn,
+        &env.blobs,
+        fam,
+        "alex",
+        &serde_json::to_vec(&bundle)?,
+        "synthetic.json",
+        JSON,
+    )
+    .await?;
+    ownhealth_core::documents::mark_reviewed_ingest(conn, doc).await?;
+    let summary = import_fhir(conn, &env.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    let held = items(conn, doc, None).await?;
+    let [item] = held.as_slice() else {
+        panic!("expected one held resource");
+    };
+    Ok(item.clone())
+}
+
+#[tokio::test]
+async fn reviewed_fhir_reexport_preserves_observation_correction() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let issuer = "urn:labnorte";
+    let received = ips_resource("alex-rivera-hba1c")?;
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "first", issuer, &received).await?;
+    let fixed = review::accept(&mut tx, first.id, reviewer, Some(&json!({"value_num": "5.1"}))).await?[0];
+    let projected: Value = sqlx::query_scalar("select fhir from observation where id = $1")
+        .bind(fixed)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_ne!(projected["valueQuantity"]["value"], received["valueQuantity"]["value"]);
+    assert_eq!(projected["valueQuantity"]["value"].as_f64(), Some(5.1));
+
+    let again = hold_reviewed_resource(&mut tx, &env, &fam, "reexport", issuer, &received).await?;
+    let result = review::accept(&mut tx, again.id, reviewer, None).await?;
+    assert!(
+        result.is_empty(),
+        "unchanged received FHIR replaced a review correction"
+    );
+    let status: String = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(fixed)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(status, "current");
+
+    let mut changed = received;
+    changed["valueQuantity"]["value"] = json!(6.1);
+    let update = hold_reviewed_resource(&mut tx, &env, &fam, "changed-export", issuer, &changed).await?;
+    let newer = review::accept(&mut tx, update.id, reviewer, None).await?[0];
+    let (parent, fhir): (Uuid, Value) = sqlx::query_as("select supersedes, fhir from observation where id = $1")
+        .bind(newer)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!((parent, fhir), (fixed, changed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_fhir_cross_issuer_copy_does_not_shadow_update() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let resource = ips_resource("alex-rivera-hba1c")?;
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "a-first", "urn:labnorte", &resource).await?;
+    let a = review::accept(&mut tx, first.id, reviewer, None).await?[0];
+
+    let mut changed = resource;
+    changed["valueQuantity"]["value"] = json!(6.1);
+    let copy = hold_reviewed_resource(&mut tx, &env, &fam, "b-first", "urn:synthetic-lab-b", &changed).await?;
+    let b = review::accept(&mut tx, copy.id, reviewer, None).await?[0];
+
+    let update = hold_reviewed_resource(&mut tx, &env, &fam, "a-update", "urn:labnorte", &changed).await?;
+    let result = review::accept(&mut tx, update.id, reviewer, None).await?;
+    assert_eq!(
+        result.len(),
+        1,
+        "identical FHIR from issuer B shadowed issuer A's update"
+    );
+    let parent: Uuid = sqlx::query_scalar("select supersedes from observation where id = $1")
+        .bind(result[0])
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(parent, a);
+    let status: String = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(b)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(status, "current");
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_fhir_observation_update_keeps_received_lifecycle() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut resource = ips_resource("alex-rivera-hba1c")?;
+    let mut previous = None;
+    for (export, source_status, value, expected) in [
+        ("initial", "preliminary", 5.2, "provisional"),
+        ("interim", "preliminary", 5.4, "provisional"),
+        ("final", "final", 5.6, "current"),
+    ] {
+        resource["status"] = json!(source_status);
+        resource["valueQuantity"]["value"] = json!(value);
+        let item = hold_reviewed_resource(&mut tx, &env, &fam, export, "urn:labnorte", &resource).await?;
+        let id = review::accept(&mut tx, item.id, fam.user("alex"), None).await?[0];
+        let (status, parent): (String, Option<Uuid>) =
+            sqlx::query_as("select status, supersedes from observation where id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        assert_eq!(status, expected, "{export}: lifecycle must follow the received status");
+        assert_eq!(parent, previous);
+        if let Some(old) = previous {
+            let status: String = sqlx::query_scalar("select status from observation where id = $1")
+                .bind(old)
+                .fetch_one(&mut *tx)
+                .await?;
+            assert_eq!(status, "superseded");
+        }
+        previous = Some(id);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_fhir_family_no_op_edits_keep_received_resource() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    for (id, edits) in [("empty", json!({})), ("same-field", json!({"born_year": 1962}))] {
+        let received = json!({
+            "resourceType": "FamilyMemberHistory", "id": id, "status": "completed",
+            "patient": {"reference": "Patient/alex-rivera"},
+            "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "MTH"}]},
+            "bornDate": "1962",
+        });
+        let item = hold_reviewed_resource(&mut tx, &env, &fam, id, "urn:labnorte", &received).await?;
+        assert_eq!(item.payload["member"]["born_year"], 1962);
+        let created = review::accept(&mut tx, item.id, fam.user("alex"), Some(&edits)).await?[0];
+        let fhir: Value = sqlx::query_scalar("select fhir from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(fhir, received, "{id}: a no-op edit replaced the received family FHIR");
+        let item = hold_reviewed_resource(
+            &mut tx,
+            &env,
+            &fam,
+            &format!("reexport-{id}"),
+            "urn:labnorte",
+            &received,
+        )
+        .await?;
+        assert!(
+            review::accept(&mut tx, item.id, fam.user("alex"), None)
+                .await?
+                .is_empty()
+        );
+    }
+    Ok(())
+}
