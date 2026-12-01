@@ -513,7 +513,7 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{pgpa}");
-    let pgpa_id = pgpa["id"].as_str().unwrap().to_string();
+    let pgpa_id = pgpa["id"].as_str().expect("present").to_string();
 
     let (s, ggpa) = send(
         &a,
@@ -524,7 +524,7 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{ggpa}");
-    let ggpa_id = ggpa["id"].as_str().unwrap().to_string();
+    let ggpa_id = ggpa["id"].as_str().expect("present").to_string();
 
     let (s, gggpa) = send(
         &a,
@@ -535,17 +535,17 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{gggpa}");
-    let gggpa_id = gggpa["id"].as_str().unwrap().to_string();
+    let gggpa_id = gggpa["id"].as_str().expect("present").to_string();
 
     // Without edges, flat pedigree keeps exact catalog generation/union.
     let (s, ped_flat) = send(&a, "alex", "GET", "/profiles/alex/pedigree", None).await?;
     assert_eq!(s, StatusCode::OK);
     let pgpa_flat = ped_flat["nodes"]
         .as_array()
-        .unwrap()
+        .expect("present")
         .iter()
         .find(|n| n["id"] == pgpa_id)
-        .unwrap();
+        .expect("present");
     assert_eq!(pgpa_flat["generation"], -2);
     assert_eq!(pgpa_flat["union"], "pgp");
     assert_eq!(ped_flat["edges"], json!([]));
@@ -560,7 +560,7 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{e1}");
-    let e1_id = e1["id"].as_str().unwrap().to_string();
+    let e1_id = e1["id"].as_str().expect("present").to_string();
 
     let (s, e2) = send(
         &a,
@@ -596,9 +596,9 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     // Pedigree derives generation -3 / -4, degree 3 / 4, side paternal, and returns edges.
     let (s, ped) = send(&a, "alex", "GET", "/profiles/alex/pedigree", None).await?;
     assert_eq!(s, StatusCode::OK, "{ped}");
-    let nodes = ped["nodes"].as_array().unwrap();
-    let ggpa_node = nodes.iter().find(|n| n["id"] == ggpa_id).unwrap();
-    let gggpa_node = nodes.iter().find(|n| n["id"] == gggpa_id).unwrap();
+    let nodes = ped["nodes"].as_array().expect("present");
+    let ggpa_node = nodes.iter().find(|n| n["id"] == ggpa_id).expect("present");
+    let gggpa_node = nodes.iter().find(|n| n["id"] == gggpa_id).expect("present");
     assert_eq!(
         (
             ggpa_node["generation"].as_i64(),
@@ -629,11 +629,11 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     )
     .await?;
     assert_eq!(s, StatusCode::OK, "{ggpa_v2}");
-    let ggpa_v2_id = ggpa_v2["id"].as_str().unwrap().to_string();
+    let ggpa_v2_id = ggpa_v2["id"].as_str().expect("present").to_string();
     assert_ne!(ggpa_v2_id, ggpa_id);
     let (s, edges_res) = send(&a, "alex", "GET", "/profiles/alex/family/edges", None).await?;
     assert_eq!(s, StatusCode::OK);
-    let edge_items = edges_res["items"].as_array().unwrap();
+    let edge_items = edges_res["items"].as_array().expect("present");
     assert_eq!(edge_items.len(), 2);
     assert!(
         edge_items
@@ -657,7 +657,7 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{mgma}");
-    let mgma_id = mgma["id"].as_str().unwrap().to_string();
+    let mgma_id = mgma["id"].as_str().expect("present").to_string();
 
     let (s, mggma) = send(
         &a,
@@ -668,7 +668,7 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{mggma}");
-    let mggma_id = mggma["id"].as_str().unwrap().to_string();
+    let mggma_id = mggma["id"].as_str().expect("present").to_string();
 
     let (s, _) = send(
         &a,
@@ -684,10 +684,10 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     let (_, ped_alex) = send(&a, "alex", "GET", "/profiles/alex/pedigree", None).await?;
     let rosa_alex = ped_alex["nodes"]
         .as_array()
-        .unwrap()
+        .expect("present")
         .iter()
         .find(|n| n["id"] == mggma_id)
-        .unwrap();
+        .expect("present");
     assert_eq!(
         (rosa_alex["generation"].as_i64(), rosa_alex["side"].as_str()),
         (Some(-3), Some("maternal"))
@@ -696,20 +696,26 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     // Sam (viewer without read:sensitive on Alex) does not see Clara, does not see the edge, and sees Rosa unlinked (own, -1).
     let (s, ped_sam) = send(&a, "sam", "GET", "/profiles/alex/pedigree", None).await?;
     assert_eq!(s, StatusCode::OK, "{ped_sam}");
-    assert!(!ped_sam["nodes"].as_array().unwrap().iter().any(|n| n["id"] == mgma_id));
+    assert!(
+        !ped_sam["nodes"]
+            .as_array()
+            .expect("present")
+            .iter()
+            .any(|n| n["id"] == mgma_id)
+    );
     assert!(
         !ped_sam["edges"]
             .as_array()
-            .unwrap()
+            .expect("present")
             .iter()
             .any(|e| e["to_id"] == mgma_id)
     );
     let rosa_sam = ped_sam["nodes"]
         .as_array()
-        .unwrap()
+        .expect("present")
         .iter()
         .find(|n| n["id"] == mggma_id)
-        .unwrap();
+        .expect("present");
     assert_eq!(
         (rosa_sam["generation"].as_i64(), rosa_sam["side"].as_str()),
         (Some(-1), Some("own"))
@@ -719,9 +725,9 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     let current_e1 = edge_items
         .iter()
         .find(|e| e["from_id"] == ggpa_v2_id && e["to_id"] == pgpa_id)
-        .unwrap()["id"]
+        .expect("present")["id"]
         .as_str()
-        .unwrap();
+        .expect("present");
     assert_ne!(current_e1, e1_id);
     let (s, r) = send(
         &a,
