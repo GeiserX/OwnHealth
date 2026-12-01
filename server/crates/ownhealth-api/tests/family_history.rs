@@ -828,6 +828,16 @@ async fn restricted_writer_gets_identical_403_with_or_without_sensitive_relative
     .await?;
     assert_eq!(s_put_before, StatusCode::FORBIDDEN, "{body_put_before}");
 
+    let (s_del_before, body_del_before) = send(
+        &a,
+        "sam",
+        "DELETE",
+        &format!("/profiles/alex/family/edges/{edge_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s_del_before, StatusCode::FORBIDDEN, "{body_del_before}");
+
     // Add a sensitive relative as Alex.
     let (s, sens) = send(
         &a,
@@ -861,6 +871,25 @@ async fn restricted_writer_gets_identical_403_with_or_without_sensitive_relative
     .await?;
     assert_eq!(s_put_after, s_put_before);
     assert_eq!(body_put_after, body_put_before);
+
+    let (s_del_after, body_del_after) = send(
+        &a,
+        "sam",
+        "DELETE",
+        &format!("/profiles/alex/family/edges/{edge_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s_del_after, s_del_before);
+    assert_eq!(body_del_after, body_del_before);
+
+    // The edge must remain intact after the refused DELETE attempts.
+    let (s_list, fam) = send(&a, "alex", "GET", "/profiles/alex/family", None).await?;
+    assert_eq!(s_list, StatusCode::OK, "{fam}");
+    assert!(
+        fam["edges"].as_array().expect("edges").iter().any(|e| e["id"] == edge_id),
+        "edge {edge_id} must not be retracted by caregiver without read:sensitive"
+    );
     Ok(())
 }
 
