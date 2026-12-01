@@ -57,8 +57,36 @@ fn age(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
+    normalize_with_previous(conn, row, None).await
+}
+
+/// Normalize edited measurement fields using the stored parse for any unchanged value or range.
+pub async fn normalize_correction(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    previous: &Observation,
+) -> Result<Normalized> {
+    normalize_with_previous(conn, row, Some(previous)).await
+}
+
+async fn normalize_with_previous(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    previous: Option<&Observation>,
+) -> Result<Normalized> {
     let prof = profile(&mut *conn, row.profile_id).await?;
-    let pv = parse_value(row.printed_value, row.lang, row.printed_unit)?;
+    let unchanged_value = previous.filter(|old| old.printed_value == row.printed_value);
+    let pv = if let Some(old) = unchanged_value {
+        ParsedValue {
+            printed: old.printed_value.clone(),
+            value: old.value_num,
+            comparator: old.value_cmp.clone(),
+            text_code: old.value_code.clone(),
+            reason: None,
+        }
+    } else {
+        parse_value(row.printed_value, row.lang, row.printed_unit)?
+    };
     let mut checks: Vec<Check> = Vec::new();
     if let Some(reason) = &pv.reason {
         checks.push(fail(
@@ -125,6 +153,13 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
         }
     }
 
+    if let Some(old) = previous {
+        range = if old.ref_low.is_some() || old.ref_high.is_some() {
+            Some(stored_numeric_range(old, range))
+        } else {
+            range.filter(|r| r.text_code.is_some())
+        };
+    }
     let (derived, _res, dchecks) = derive(
         Some(&mut *conn),
         &DeriveIn {
@@ -171,12 +206,18 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
         printed_flag: row.printed_flag.map(String::from),
         value_num: pv.value,
         value_cmp: pv.comparator.clone(),
-        value_text: pv.text_code.as_ref().map(|_| row.printed_value.to_string()),
+        value_text: match unchanged_value {
+            Some(old) => old.value_text.clone(),
+            None => pv.text_code.as_ref().map(|_| row.printed_value.to_string()),
+        },
         value_code: pv.text_code.clone(),
         method: derived.method,
         ref_low: range.as_ref().and_then(|r| r.low),
         ref_high: range.as_ref().and_then(|r| r.high),
-        ref_applies,
+        ref_applies: match previous {
+            Some(old) => old.ref_applies.clone(),
+            None => ref_applies,
+        },
         specimen: derived.specimen,
         loinc: derived.loinc,
         alias_group: derived.alias_group,
@@ -386,6 +427,25 @@ fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
     out
 }
 
+fn stored_numeric_range(row: &Observation, parsed: Option<RefRange>) -> RefRange {
+    // Reuse exclusive bounds when the printed and stored ranges agree.
+    parsed
+        .filter(|r| (r.low, r.high) == (row.ref_low, row.ref_high))
+        .unwrap_or_else(|| RefRange {
+            low: row.ref_low,
+            high: row.ref_high,
+            text: row.printed_ref_range.clone().unwrap_or_default(),
+            applies_to: row
+                .ref_applies
+                .clone()
+                .filter(|v| !v.is_null())
+                .unwrap_or_else(|| Value::Object(Map::new())),
+            low_inclusive: true,
+            high_inclusive: true,
+            text_code: None,
+        })
+}
+
 fn reparse(
     printed: &str,
     lang: &str,
@@ -434,34 +494,15 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let sex = row.sex_at_birth.as_deref();
         let age_then = age(row.birth_date, row.effective_date);
         let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
-        let mut range = None;
-        if r.ref_low.is_some() || r.ref_high.is_some() {
-            let applies = r
-                .ref_applies
-                .clone()
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| Value::Object(Map::new()));
-            let mut stored = RefRange {
-                low: r.ref_low,
-                high: r.ref_high,
-                text: r.printed_ref_range.clone().unwrap_or_default(),
-                applies_to: applies,
-                low_inclusive: true,
-                high_inclusive: true,
-                text_code: None,
-            };
-            if let Some(pr) = printed_range {
-                // keep exclusive bounds and text codes as printed
-                if let Some(again) = reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then)?
-                    && (again.low, again.high) == (r.ref_low, r.ref_high)
-                {
-                    stored = again;
-                }
-            }
-            range = Some(stored);
-        } else if let Some(pr) = printed_range {
-            range = reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then)?;
-        }
+        let parsed = printed_range
+            .map(|pr| reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then))
+            .transpose()?
+            .flatten();
+        let range = if r.ref_low.is_some() || r.ref_high.is_some() {
+            Some(stored_numeric_range(r, parsed))
+        } else {
+            parsed
+        };
         // a structured source's LOINC and UCUM code are truth: keep them, whoever accepted the row
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
         let received = r.accepted_by == "import" || fhir_import;
