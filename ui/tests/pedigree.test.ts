@@ -443,3 +443,29 @@ test('canEditParentLinks requires write role, read:records, read:sensitive, and 
 	assert.equal(canEditParentLinks({ role: 'caregiver', scopes: ['read:records', 'read:sensitive'], break_glass: true }), false);
 	assert.equal(canEditParentLinks({ role: 'viewer', scopes: ['read:records', 'read:sensitive'], break_glass: false }), false);
 });
+
+test('explicit connector separates from overlapping catalog connector on the same generation', () => {
+	const ped = {
+		...rivera,
+		nodes: [
+			...rivera.nodes,
+			node({ id: 'alt', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -1, slot: -4, union: null, child_of: null, sex_at_birth: 'male' })
+		],
+		edges: [{ id: 'e-alt', from_id: 'alt', to_id: null, relationship: 'parent_of' }]
+	};
+	const l = layout(ped, 'en', true, words);
+	const proband = l.nodes.find((n) => n.proband)!;
+	const sis = l.nodes.find((n) => n.relationship === 'SIS')!;
+	const alt = l.nodes.find((n) => n.id === 'alt')!;
+	const catalogBarY = proband.y - 18 - 22;
+	const explicitBarY = proband.y - 18 - 12;
+
+	// Sister stays on the catalog bar at catalogBarY; proband has no drop from catalogBarY.
+	assert.ok(l.segs.some((s) => s.x1 === sis.x && s.x2 === sis.x && s.y1 === catalogBarY && s.y2 === sis.y - 18));
+	assert.ok(!l.segs.some((s) => s.x1 === proband.x && s.x2 === proband.x && s.y1 === catalogBarY && s.y2 === proband.y - 18));
+
+	// Explicit parent connector uses explicitBarY, separate from catalogBarY.
+	assert.ok(l.segs.some((s) => s.x1 === alt.x && s.x2 === alt.x && s.y2 === explicitBarY));
+	assert.ok(l.segs.some((s) => s.y1 === explicitBarY && s.y2 === explicitBarY && s.x1 === Math.min(alt.x, proband.x) && s.x2 === Math.max(alt.x, proband.x)));
+	assert.ok(l.segs.some((s) => s.x1 === proband.x && s.x2 === proband.x && s.y1 === explicitBarY && s.y2 === proband.y - 18));
+});
