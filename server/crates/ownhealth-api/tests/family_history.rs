@@ -917,3 +917,82 @@ async fn add_edge_serializes_behind_profile_lock_before_checks() -> R {
     assert_eq!(s, StatusCode::CREATED, "{created}");
     Ok(())
 }
+
+
+#[tokio::test]
+async fn editable_edge_maps_inaccessible_endpoints_to_404_and_propagates_db_errors() -> R {
+    let a = app().await?;
+    let (s, sens) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "MGRMTH", "display_name": "Elena", "sensitivity": ["mental_health"]})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{sens}");
+    let sens_id = sens["id"].as_str().expect("present").to_string();
+
+    let (s, ggm) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PRN", "display_name": "Rosa", "sex_at_birth": "female"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{ggm}");
+    let ggm_id = ggm["id"].as_str().expect("present").to_string();
+
+    let (s, edge) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": ggm_id, "to_id": sens_id})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{edge}");
+    let edge_id = edge["id"].as_str().expect("present").to_string();
+
+    // A caregiver without read:sensitive sees 404 when an endpoint is sensitive.
+    let mut c = a.db.pool.acquire().await?;
+    let cats = scope_set(["read:summary", "read:records", "write"]);
+    set_grant(
+        &mut c,
+        a.family.user("sam"),
+        a.family.profile("alex"),
+        "caregiver",
+        Some(&cats),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
+
+    let (s, body) = send(
+        &a,
+        "sam",
+        "DELETE",
+        &format!("/profiles/alex/family/edges/{edge_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+
+    // Induce a real database failure on the endpoint query (family_member) after family_edge lookup succeeds.
+    sqlx::query("alter table family_member drop column sensitivity")
+        .execute(&a.db.pool)
+        .await?;
+
+    let (s, body) = send(
+        &a,
+        "alex",
+        "DELETE",
+        &format!("/profiles/alex/family/edges/{edge_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    Ok(())
+}

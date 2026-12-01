@@ -566,19 +566,20 @@ fn check_edge_graph_visibility(perm: &Permission) -> Result<(), ApiError> {
     ))
 }
 
+async fn edge_endpoint_visible(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<bool, ApiError> {
+    let m = family::get(&mut *conn, id)
+        .await?
+        .filter(|m| m.profile_id == perm.profile.id && m.status == "current");
+    Ok(m.is_some_and(|m| m.sensitivity.is_empty() || perm.own_only().may_read_sensitive("read:records")))
+}
+
 async fn check_edge_endpoint(
     conn: &mut PgConnection,
     perm: &Permission,
     id: Uuid,
     field: &str,
 ) -> Result<(), ApiError> {
-    let m = family::get(&mut *conn, id)
-        .await?
-        .filter(|m| m.profile_id == perm.profile.id && m.status == "current");
-    let Some(m) = m else {
-        return Err(bad_input(format!("{field}: no such current relative.")));
-    };
-    if !m.sensitivity.is_empty() && !perm.own_only().may_read_sensitive("read:records") {
+    if !edge_endpoint_visible(&mut *conn, perm, id).await? {
         return Err(bad_input(format!("{field}: no such current relative.")));
     }
     Ok(())
@@ -590,13 +591,13 @@ async fn editable_edge(conn: &mut PgConnection, perm: &Permission, id: &str) -> 
         .await?
         .filter(|e| e.profile_id == perm.profile.id && e.status == "current")
         .ok_or_else(unknown)?;
-    check_edge_endpoint(&mut *conn, perm, e.from_member_id, "from_id")
-        .await
-        .map_err(|_| unknown())?;
-    if let Some(to_id) = e.to_member_id {
-        check_edge_endpoint(&mut *conn, perm, to_id, "to_id")
-            .await
-            .map_err(|_| unknown())?;
+    if !edge_endpoint_visible(&mut *conn, perm, e.from_member_id).await? {
+        return Err(unknown());
+    }
+    if let Some(to_id) = e.to_member_id
+        && !edge_endpoint_visible(&mut *conn, perm, to_id).await?
+    {
+        return Err(unknown());
     }
     Ok(e)
 }
