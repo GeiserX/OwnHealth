@@ -600,6 +600,7 @@ async fn observation_input(
         method: old.and_then(|row| row.method.as_deref()),
         document_id: old.and_then(|row| row.document_id),
     };
+    let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));
     let mut obs = match old {
         Some(old)
             if !value_changed
@@ -610,7 +611,11 @@ async fn observation_input(
         {
             old.correction_input(at)
         }
-        Some(old) => normalize_correction(conn, &inputs, old).await?.observation,
+        Some(old) => {
+            normalize_correction(conn, &inputs, old, corrected_value)
+                .await?
+                .observation
+        }
         None => normalize_row(conn, &inputs).await?.observation,
     };
     obs.category = category;
