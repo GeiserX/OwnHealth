@@ -238,6 +238,43 @@ pub struct Observation {
 }
 
 impl Observation {
+    /// Start a correction with the stored measurement, including its parsed and derived values.
+    /// The writer builds a new FHIR resource from the corrected columns.
+    pub fn correction_input(&self, effective_at: DateTime<FixedOffset>) -> ObservationIn {
+        ObservationIn {
+            profile_id: self.profile_id,
+            category: self.category.clone(),
+            source_kind: self.source_kind.clone(),
+            printed_name: self.printed_name.clone(),
+            printed_value: self.printed_value.clone(),
+            printed_unit: self.printed_unit.clone(),
+            printed_ref_range: self.printed_ref_range.clone(),
+            printed_flag: self.printed_flag.clone(),
+            value_num: self.value_num,
+            value_cmp: self.value_cmp.clone(),
+            value_text: self.value_text.clone(),
+            value_code: self.value_code.clone(),
+            method: self.method.clone(),
+            ref_low: self.ref_low,
+            ref_high: self.ref_high,
+            ref_applies: self.ref_applies.clone(),
+            specimen: self.specimen.clone(),
+            loinc: self.loinc.clone(),
+            alias_group: self.alias_group.clone(),
+            unit_ucum: self.unit_ucum.clone(),
+            value_canonical: self.value_canonical,
+            unit_canonical: self.unit_canonical.clone(),
+            interpretation: self.interpretation.clone(),
+            derivation_version: self.derivation_version.clone(),
+            effective_at,
+            document_id: self.document_id,
+            candidate_row_id: self.candidate_row_id,
+            report_key: self.report_key.clone(),
+            sensitivity: self.sensitivity.clone(),
+            fhir: None,
+        }
+    }
+
     pub fn precision(&self) -> EffectivePrecision {
         EffectivePrecision::parse(&self.effective_precision).unwrap_or(EffectivePrecision::Unspecified)
     }

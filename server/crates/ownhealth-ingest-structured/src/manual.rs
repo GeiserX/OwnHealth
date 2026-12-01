@@ -33,16 +33,19 @@ pub struct ManualObservation<'a> {
 /// decimal comma is fine, as is a leading `<`, `>`, `<=` or `>=` copied from a report), and the date
 /// may not be later than tomorrow (a person in a time zone ahead of the server).
 pub fn refusal(value: &str, effective_at: DateTime<FixedOffset>, now: DateTime<Utc>) -> Option<&'static str> {
+    value_refusal(value).or_else(|| future(effective_at, now))
+}
+
+/// Why a typed numeric value cannot be stored.
+pub fn value_refusal(value: &str) -> Option<&'static str> {
     let v = value.trim();
     let v = ["<=", ">=", "≤", "≥", "<", ">"]
         .iter()
         .find_map(|c| v.strip_prefix(c))
         .unwrap_or(v)
         .trim();
-    if !v.replace(',', ".").parse::<f64>().is_ok_and(f64::is_finite) {
-        return Some("The value is not a number. Type it as it is printed, for example 5,4.");
-    }
-    future(effective_at, now)
+    (!v.replace(',', ".").parse::<f64>().is_ok_and(f64::is_finite))
+        .then_some("The value is not a number. Type it as it is printed, for example 5,4.")
 }
 
 /// The date may not be later than tomorrow.
