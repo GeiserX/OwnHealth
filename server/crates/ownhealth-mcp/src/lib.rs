@@ -315,7 +315,8 @@ pub fn router_with(rt: Runtime, svc: Arc<dyn Services>) -> Router {
     mcp.merge(meta)
 }
 
-/// Register lane F's accept handler (`agent_proposal`).
+/// Register lane F's accept handler (`agent_proposal`) and v2 change domains.
 pub fn register() {
     tools::propose::register();
+    tools::family_records::register();
 }

@@ -12,6 +12,7 @@
 pub mod activity;
 pub mod change;
 pub mod drug;
+pub mod family_records;
 pub mod genome;
 pub mod genome_comparisons;
 pub mod observations;
@@ -311,6 +312,8 @@ impl ToolSpec {
             output["properties"]["data"] = wearables::data_schema();
         } else if self.name == genome_comparisons::SPEC.name {
             output["properties"]["data"] = genome_comparisons::data_schema();
+        } else if self.name == family_records::SPEC.name {
+            output["properties"]["data"] = family_records::data_schema();
         }
         json!({
             "name": self.name,
@@ -333,6 +336,7 @@ impl ToolSpec {
 pub static REGISTRY: [&ToolSpec; 16] = [
     &drug::SPEC,
     &page::SPEC,
+    &family_records::SPEC,
     &genome::FINDINGS_SPEC,
     &status::SPEC,
     &source::SPEC,
@@ -356,6 +360,7 @@ const V2_REGISTRY: &[&ToolSpec] = &[
     &activity::SPEC,
     &wearables::SPEC,
     &genome_comparisons::SPEC,
+    &family_records::SPEC,
 ];
 
 pub fn spec(name: &str) -> Option<&'static ToolSpec> {
@@ -380,6 +385,7 @@ async fn run_tool(call: &mut Call<'_>) -> ToolResult<Answer> {
     match call.tool.as_str() {
         "check_drug" => drug::check_drug(call).await,
         "get_document_page" => page::get_document_page(call).await,
+        "get_family_history" => family_records::get_family_history(call).await,
         "get_genome_findings" => genome::get_genome_findings(call).await,
         "get_health_status" => status::get_health_status(call).await,
         "get_source" => source::get_source(call).await,
@@ -1126,6 +1132,22 @@ async fn run(
         };
         e.resource_type = Some(kind.into());
         e.resource_ids = Some(v2_contract::returned_ids(&data, "items", "id", &audit_record_handles));
+    } else if spec.name == family_records::SPEC.name {
+        let view = data.get("view").and_then(Value::as_str).unwrap_or("members");
+        if view == "patterns" {
+            if let Some((kind, ids)) = audit_resources {
+                e.resource_type = Some(kind.into());
+                e.resource_ids = Some(ids);
+            }
+        } else {
+            let kind = if view == "pedigree" {
+                "family_edge"
+            } else {
+                "family_member"
+            };
+            e.resource_type = Some(kind.into());
+            e.resource_ids = Some(v2_contract::returned_ids(&data, "items", "id", &audit_record_handles));
+        }
     } else if let Some((kind, ids)) = audit_resources {
         e.resource_type = Some(kind.into());
         e.resource_ids = Some(ids);
