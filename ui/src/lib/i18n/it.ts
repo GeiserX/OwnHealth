@@ -484,6 +484,7 @@ export const it: Table = {
 	i2_mc_sensitivity: "Sensibilità",
 	i2_mc_reason: "Motivo",
 	i2_mc_before: "Attuale",
+	i2_mc_target: "Procedura interessata",
 	i2_mc_empty: "Vuoto",
 	err_stale_version: "La cartella è cambiata dopo l'invio della proposta.",
 	err_scope_missing: "La proposta non dispone più dell'accesso necessario.",

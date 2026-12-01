@@ -484,6 +484,7 @@ export const fr: Table = {
 	i2_mc_sensitivity: "Sensibilité",
 	i2_mc_reason: "Motif",
 	i2_mc_before: "Actuel",
+	i2_mc_target: "Acte concerné",
 	i2_mc_empty: "Vide",
 	err_stale_version: "Le dossier a changé depuis l'envoi de cette proposition.",
 	err_scope_missing: "La proposition ne dispose plus de l'accès nécessaire.",

@@ -484,6 +484,7 @@ export const ca: Table = {
 	i2_mc_sensitivity: "Sensibilitat",
 	i2_mc_reason: "Motiu",
 	i2_mc_before: "Actual",
+	i2_mc_target: "Procediment seleccionat",
 	i2_mc_empty: "Buit",
 	err_stale_version: "El registre ha canviat després d'enviar aquesta proposta.",
 	err_scope_missing: "La proposta ja no té l'accés necessari.",

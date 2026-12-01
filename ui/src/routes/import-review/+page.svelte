@@ -709,15 +709,24 @@
 								{#if prows}
 									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
 								{:else if change}
+									{@const procedureTarget = change.draft.record_kind === 'procedure' && change.draft.target}
+									{#if procedureTarget}
+										<div class="dim">
+											{t('i2_mc_target')} · {changeValue(change.previous_fields.text ?? procedureTarget.id)}
+											{#if change.previous_fields.performed} · {changeValue(change.previous_fields.performed)}{/if}
+										</div>
+									{/if}
 									<dl class="mcp-change-fields">
 										{#each Object.entries(change.draft.fields ?? change.previous_fields) as [field, value] (field)}
-											<dt>{kindWord('i2_mc_', field)}</dt>
-											<dd>
-												{#if field in change.previous_fields && change.draft.fields}
-													<span class="dim">{t('i2_mc_before')} · {changeValue(change.previous_fields[field])}</span>
-												{/if}
-												<span>{changeValue(value)}</span>
-											</dd>
+											{#if !procedureTarget || change.draft.fields || (field !== 'text' && field !== 'performed')}
+												<dt>{kindWord('i2_mc_', field)}</dt>
+												<dd>
+													{#if field in change.previous_fields && change.draft.fields}
+														<span class="dim">{t('i2_mc_before')} · {changeValue(change.previous_fields[field])}</span>
+													{/if}
+													<span>{changeValue(value)}</span>
+												</dd>
+											{/if}
 										{/each}
 									</dl>
 									{#if change.draft.reason}<div class="dim">{t('i2_mc_reason')} · {change.draft.reason}</div>{/if}

@@ -68,3 +68,46 @@ test('an MCP procedure proposal is visible and applies only after acceptance', a
 	await expect(row).toHaveCount(0);
 	expect(await records()).toContain(marker);
 });
+
+test('procedure corrections and retractions identify their existing target', async ({ page }) => {
+	const profile = 'alex';
+	const description = 'Synthetic procedure with date-only correction';
+	const date = '2026-06-19';
+	const created = await page.request.post('/api/profiles/alex/records/procedure', {
+		data: { text: description, performed: date }
+	});
+	expect(created.status()).toBe(201);
+	const { id } = await created.json();
+	const made = await page.request.post('/api/tokens', {
+		data: { label: 'Synthetic target test', scopes: ['read:records', 'write:propose'], profiles: [profile] }
+	});
+	expect(made.ok()).toBeTruthy();
+	const { plaintext } = await made.json();
+	const call = async (name: string, args: Record<string, unknown>) => {
+		const response = await page.request.post('/mcp', {
+			headers: {
+				authorization: 'Bearer ' + plaintext,
+				accept: 'application/json, text/event-stream',
+				'mcp-protocol-version': '2025-11-25'
+			},
+			data: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }
+		});
+		expect(response.ok()).toBeTruthy();
+		const { result } = await response.json();
+		expect(result.isError).toBe(false);
+		return result.structuredContent.data;
+	};
+	const view = await call('list_records', { profile, kind: 'procedure', id });
+	const [record] = view.records;
+	const target = { id: record.id, version: record.version };
+	const base = { profile, record_kind: 'procedure', target, reason: 'Synthetic review reason' };
+	const correction = await call('propose_change', {
+		...base, request_id: crypto.randomUUID(), op: 'correct', fields: { performed: '2026-06-20' }
+	});
+	const retraction = await call('propose_change', { ...base, request_id: crypto.randomUUID(), op: 'retract' });
+	await page.goto('/import-review?lang=en&item=' + correction.proposal_id);
+	for (const proposal of [correction, retraction]) {
+		const row = page.locator(`[data-row="${proposal.proposal_id}"]`);
+		await expect(row).toContainText(`Target procedure · ${description} · ${date}`);
+	}
+});

@@ -512,7 +512,7 @@ async fn prepare_procedure(
             }
             model.insert(key.clone(), value.clone());
         }
-        before.retain(|key, _| patch.contains_key(key));
+        before.retain(|key, _| patch.contains_key(key) || matches!(key.as_str(), "text" | "performed"));
     }
     let is_sensitive = was_sensitive || sensitive(model.get("sensitivity"));
     let record = if draft.op == ownhealth_core::review::ChangeOp::Retract {
