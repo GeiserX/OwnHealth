@@ -130,9 +130,12 @@ const TYPE_WORDS: [(&str, &[&str]); 5] = [
     ),
 ];
 
+/// Locale of Spanish text on the source PDF.
+pub(crate) const SPANISH_LOCALE: &str = "es";
+
 const LANG_WORDS: [(&str, &[&str]); 4] = [
     (
-        "es",
+        SPANISH_LOCALE,
         &[
             "de",
             "la",

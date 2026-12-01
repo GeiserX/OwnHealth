@@ -15,7 +15,7 @@ use ownhealth_core::acceptance::MIN_THRESHOLD;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::classify::{fold, label_values, parse_date};
+use crate::classify::{SPANISH_LOCALE, fold, label_values, parse_date};
 use crate::py::{az, has_bounded, py_isupper, py_round, py_round3, strip, strip_chars};
 use crate::textlayer::{PWord, PageModel, group_lines, union};
 
@@ -720,7 +720,7 @@ fn qualitative_range_parts(words: &[PWord], spec: &TableSpec) -> Option<Parts> {
         }
         let range_text = text_of(range);
         if RANGE_START.is_match(&fold(&range_text))
-            && ownhealth_normalize::parse_range(&range_text, spec.locale.as_deref().unwrap_or("es"), None)
+            && ownhealth_normalize::parse_range(&range_text, spec.locale.as_deref().unwrap_or(SPANISH_LOCALE), None)
                 .is_ok_and(|ranges| matches!(ranges.as_slice(), [r] if r.low.is_some() && r.high.is_some()))
         {
             return Some(vec![
@@ -1128,7 +1128,7 @@ pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64
                                 numeric_result_unit(value, &cols, spec).is_some_and(|unit| {
                                     ownhealth_normalize::parse_range(
                                         r,
-                                        spec.locale.as_deref().unwrap_or("es"),
+                                        spec.locale.as_deref().unwrap_or(SPANISH_LOCALE),
                                         Some(&unit),
                                     )
                                     .is_ok_and(|ranges| ranges.iter().any(|r| r.low.is_some() || r.high.is_some()))
