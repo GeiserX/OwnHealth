@@ -21,7 +21,7 @@ use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer};
 use crate::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
 use crate::{Error, Result};
 
-use super::{StoredFile, dispatch_upload_with_policy, file_opens, lock_blob};
+use super::{IntakePolicy, StoredFile, dispatch_upload_with_policy, file_opens, lock_blob};
 
 pub const CHUNK_BYTES_MAX: usize = 512 * 1024;
 pub const FILE_BYTES_MAX: i64 = 4 * 1024 * 1024 * 1024;
@@ -768,7 +768,7 @@ pub async fn approve(
             profile_id,
             &[stored],
             metadata.timezone.as_deref(),
-            true,
+            IntakePolicy::Reviewed { existing },
         )
         .await
         .map_err(|error| match error {

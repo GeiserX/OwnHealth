@@ -2851,11 +2851,7 @@ async fn reviewed_approval_carries_intake_policy_into_the_fhir_job() -> R {
 
     ownhealth_ingest_structured::register();
     let a = app().await?;
-    let token = transfer_token(&a).await?;
-    sqlx::query("update api_token set scopes = scopes || array['read:records'] where id = $1")
-        .bind(token)
-        .execute(&a.rt.pool)
-        .await?;
+    let token = fhir_transfer_token(&a).await?;
     let fixture = include_bytes!("../../../../fixtures/fhir/ips-alex.json");
     let queued = stage_document(&a, token, "synthetic-fhir.json", fixture).await?;
     let (code, response) = a
@@ -2866,6 +2862,11 @@ async fn reviewed_approval_carries_intake_policy_into_the_fhir_job() -> R {
         )
         .await?;
     assert_eq!(code, StatusCode::OK, "{response}");
+    assert_eq!(
+        a.count("select count(*) from document").await?,
+        0,
+        "the worker must scan newly approved FHIR before publishing its document"
+    );
     let ctx = JobContext::new(a.rt.pool.clone(), a.rt.settings.clone(), a.rt.blobs.clone());
     let job = run_one(&ctx, "core", Some(&["import.fhir_bundle".into()]))
         .await?
@@ -2880,4 +2881,157 @@ async fn reviewed_approval_carries_intake_policy_into_the_fhir_job() -> R {
     assert_eq!(a.count("select count(*) from condition").await?, 0);
     assert_eq!(a.count("select count(*) from observation").await?, 0);
     Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_fhir_approval_rejects_an_ordinary_queued_job() -> R {
+    use ownhealth_core::jobs::{JobContext, run_one};
+
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let token = fhir_transfer_token(&a).await?;
+    let fixture = include_bytes!("../../../../fixtures/fhir/ips-alex.json");
+    let (code, upload) = a
+        .upload("alex", &[("profile", "alex")], &[("ordinary.json", fixture)])
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{upload}");
+    let job_id = upload["items"][0]["job_id"].as_i64().expect("ordinary import job");
+    let queued = stage_document(&a, token, "reviewed.json", fixture).await?;
+    let accept = format!("/review/{}/accept", queued.proposal_id);
+    let (code, response) = a.post("alex", &accept, Some(json!({}))).await?;
+    assert_eq!(code, StatusCode::CONFLICT, "{response}");
+    let (status, staged, linked): (String, bool, Option<i64>) = sqlx::query_as(
+        "select r.status, octet_length(t.metadata) > 0, t.job_id
+         from import_transfer t join review_item r on r.id = t.proposal_id where t.id = $1",
+    )
+    .bind(queued.upload_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!((status.as_str(), staged, linked), ("open", true, None));
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 1);
+
+    // A queued approval from the old dispatcher lacks the new document binding.
+    sqlx::query("update job set payload = payload || '{\"reviewed_ingest\":true}' where id = $1")
+        .bind(job_id)
+        .execute(&a.rt.pool)
+        .await?;
+    let (code, response) = a.post("alex", &accept, Some(json!({}))).await?;
+    assert_eq!(code, StatusCode::CONFLICT, "{response}");
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 1);
+    sqlx::query("update job set payload = payload - 'reviewed_ingest' where id = $1")
+        .bind(job_id)
+        .execute(&a.rt.pool)
+        .await?;
+
+    let ctx = JobContext::new(a.rt.pool.clone(), a.rt.settings.clone(), a.rt.blobs.clone());
+    let kinds = ["import.fhir_bundle".into()];
+    let job = run_one(&ctx, "core", Some(&kinds)).await?.expect("ordinary import job");
+    assert_eq!(job.id, job_id);
+    assert!(job.payload["reviewed_ingest"].is_null());
+    let (code, response) = a.post("alex", &accept, Some(json!({}))).await?;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 0);
+
+    // A second approval can reuse the reviewed job while it is still queued.
+    let other_token = fhir_transfer_token(&a).await?;
+    let other = stage_document(&a, other_token, "second-reviewed.json", fixture).await?;
+    let (code, response) = a
+        .post(
+            "alex",
+            &format!("/review/{}/accept", other.proposal_id),
+            Some(json!({})),
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert_eq!(
+        a.count(
+            "select count(*) from import_transfer where job_id = (
+                 select id from job where kind = 'import.fhir_bundle' and state = 'queued'
+             )"
+        )
+        .await?,
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_fhir_job_keeps_a_later_retraction_until_explicit_reupload() -> R {
+    use ownhealth_core::jobs::{JobContext, run_one};
+
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let token = fhir_transfer_token(&a).await?;
+    let fixture = include_bytes!("../../../../fixtures/fhir/ips-alex.json");
+    let filename = "synthetic-fhir.json";
+    let (code, upload) = a.upload("alex", &[("profile", "alex")], &[(filename, fixture)]).await?;
+    assert_eq!(code, StatusCode::OK, "{upload}");
+    let ctx = JobContext::new(a.rt.pool.clone(), a.rt.settings.clone(), a.rt.blobs.clone());
+    let kinds = ["import.fhir_bundle".into()];
+    assert!(run_one(&ctx, "core", Some(&kinds)).await?.is_some());
+    let doc: uuid::Uuid = sqlx::query_scalar("select id from document")
+        .fetch_one(&a.rt.pool)
+        .await?;
+
+    let accept_upload = async |token| {
+        let queued = stage_document(&a, token, filename, fixture).await?;
+        let (code, response) = a
+            .post(
+                "alex",
+                &format!("/review/{}/accept", queued.proposal_id),
+                Some(json!({})),
+            )
+            .await?;
+        assert_eq!(code, StatusCode::OK, "{response}");
+        anyhow::Ok(())
+    };
+    accept_upload(token).await?;
+    let (code, response) = a
+        .post(
+            "alex",
+            &format!("/documents/{doc}/retract"),
+            Some(json!({"reason": "wrong file"})),
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    let old = run_one(&ctx, "core", Some(&kinds)).await?.expect("approved import job");
+    assert_eq!(
+        a.count("select count(*) from document where status = 'retracted'")
+            .await?,
+        1,
+        "an approval queued before retraction must leave the document retracted"
+    );
+    assert_eq!(old.payload["document_id"], json!(doc));
+    assert_eq!(
+        a.count("select count(*) from review_item where status = 'open'")
+            .await?,
+        0
+    );
+
+    accept_upload(fhir_transfer_token(&a).await?).await?;
+    let new = run_one(&ctx, "core", Some(&kinds))
+        .await?
+        .expect("explicit reupload job");
+    assert_eq!(new.payload["document_id"], json!(doc));
+    let (state, result): (String, serde_json::Value) = sqlx::query_as("select state, result from job where id = $1")
+        .bind(new.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done");
+    assert_eq!(result["accepted"], 0, "{result}");
+    assert_eq!(result["queued"], 11, "{result}");
+    assert_eq!(
+        a.count("select count(*) from document where status = 'active'").await?,
+        1
+    );
+    Ok(())
+}
+
+async fn fhir_transfer_token(a: &App) -> anyhow::Result<uuid::Uuid> {
+    let token = transfer_token(a).await?;
+    sqlx::query("update api_token set scopes = scopes || array['read:records'] where id = $1")
+        .bind(token)
+        .execute(&a.rt.pool)
+        .await?;
+    Ok(token)
 }
