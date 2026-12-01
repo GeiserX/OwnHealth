@@ -149,6 +149,7 @@ async fn the_rivera_pedigree_exports_and_imports_back_with_nothing_dropped() -> 
         code: None,
         onset_age: Some(45),
         onset_approx: true,
+        ..FamilyCondition::default()
     });
     // a coded kind with a detail: the detail is a note, the condition's name stays the kind's
     m.conditions.push(FamilyCondition {
@@ -158,6 +159,7 @@ async fn the_rivera_pedigree_exports_and_imports_back_with_nothing_dropped() -> 
         code: None,
         onset_age: Some(61),
         onset_approx: false,
+        ..FamilyCondition::default()
     });
     let src = SrcRef::New(SrcIn::manual(None));
     let v2 = family::supersede(
@@ -337,6 +339,7 @@ async fn a_1_0_1_archive_restores_a_coded_other_condition() -> anyhow::Result<()
             code: Some("J45.9".into()),
             onset_age: None,
             onset_approx: false,
+            ..FamilyCondition::default()
         }]
     );
     Ok(())
@@ -358,6 +361,7 @@ async fn a_legacy_family_snapshot_exports_the_condition_name_and_detail() -> any
         code: Some("363346000".into()),
         onset_age: Some(61),
         onset_approx: true,
+        ..FamilyCondition::default()
     });
     // OwnHealth 1.0.1 wrote the condition detail directly into code.text.
     member.fhir = Some(serde_json::json!({
@@ -380,7 +384,7 @@ async fn a_legacy_family_snapshot_exports_the_condition_name_and_detail() -> any
     member.fhir = Some(imported.clone());
     let mut src = SrcIn::new("fhir_import");
     src.import_ref = Some("test/FamilyMemberHistory/external-relative".into());
-    family::add(&mut c, &member, &SrcRef::New(src), "person", None, None).await?;
+    let imported_record = family::add(&mut c, &member, &SrcRef::New(src), "person", None, None).await?;
     drop(c);
 
     let (_, fmh) = export_family(&db, &blobs, alex).await?;
@@ -394,6 +398,13 @@ async fn a_legacy_family_snapshot_exports_the_condition_name_and_detail() -> any
     assert_eq!(updated["condition"][0]["onsetString"], "~61");
     let external = rows.iter().find(|r| r["id"] == "external-relative").expect("external");
     assert_eq!(external["condition"], imported["condition"]);
+    assert!(
+        external["meta"]["tag"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|tag| {
+                tag["system"] == "urn:ownhealth:family-member-id" && tag["code"] == imported_record.id.to_string()
+            }))
+    );
 
     let stored: Value = sqlx::query_scalar("select fhir from family_member where id = $1")
         .bind(local.id)
@@ -454,5 +465,116 @@ async fn an_edit_made_in_review_is_what_the_export_carries() -> anyhow::Result<(
         .fetch_one(&mut *c)
         .await?;
     assert_eq!(stored["bornDate"], "1950", "{stored}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn family_vital_details_and_sources_round_trip_through_a_profile_archive() -> anyhow::Result<()> {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let f = ownhealth_core::demo::create_rivera_family(&mut c, "Fernfield archive").await?;
+    let alex = f.profile("alex");
+    let mut m = MemberIn::new(alex, "GGRFTH");
+    m.display_name = Some("Aren Fernfield".into());
+    m.born_date = Some("1882-04".into());
+    m.born_place = Some("Brindle Fen".into());
+    m.death_date = Some("1963".into());
+    m.death_place = Some("Thimble Reach".into());
+    m.death_age = Some(80);
+    m.notes = Some("Birth place: documented in the registry index.".into());
+    m.conditions.push(FamilyCondition {
+        kind: "mi".into(),
+        text: Some("Source: hospital register".into()),
+        source_note: Some("Liora Fernfield · 2001-04-13 · read from the register".into()),
+        contributed_to_death: Some(true),
+        ..FamilyCondition::default()
+    });
+    let member = family::add(&mut c, &m, &SrcRef::New(SrcIn::manual(None)), "person", None, None).await?;
+    let bytes = b"Fernfield certificate fixture";
+    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, bytes)?;
+    let document = create_document(
+        &mut c,
+        &NewDocument {
+            filename: Some("fernfield.pdf"),
+            ..NewDocument::upload(f.household_id, Some(alex), &sha, "application/pdf", bytes.len() as i64)
+        },
+    )
+    .await?
+    .id;
+    family::change_documents(&mut c, member.id, &[document], &[], true).await?;
+    drop(c);
+
+    let (patient, fmh) = export_family(&db, &blobs, alex).await?;
+    let resources = lines(&fmh)?;
+    assert_eq!(resources[0]["bornDate"], "1882-04");
+    assert_eq!(resources[0]["deceasedDate"], "1963");
+    assert_eq!(resources[0]["condition"][0]["contributedToDeath"], true);
+    assert_eq!(resources[0]["patient"]["reference"], format!("Patient/{alex}"));
+    assert_eq!(resources[0]["note"][0]["text"], "Birth place: Brindle Fen");
+    let mut tx = db.pool.begin().await?;
+    let mut out = Cursor::new(Vec::new());
+    let manifest = export_profile(&mut tx, &blobs, alex, &mut out, "zip").await?;
+    assert_eq!(manifest["counts"]["ownhealth/family_member_document"], 1);
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let mut links = Vec::new();
+    zip.by_name("ownhealth/family_member_document.ndjson")?
+        .read_to_end(&mut links)?;
+    let row = &lines(&links)?[0];
+    assert_eq!(row["family_member_id"], serde_json::json!(member.id));
+    assert_eq!(row["document_id"], serde_json::json!(document));
+    tx.commit().await?;
+
+    let mut c = db.pool.acquire().await?;
+    let (fresh, summary) = import_fresh(&mut c, &blobs, alex, "Fernfield restore", &[patient, fmh].concat()).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let rows = family::list(&mut c, fresh, true).await?;
+    let row = &rows[0];
+    assert_eq!(row.born_precision, Some(family::DatePrecision::Month));
+    assert_eq!(row.death_precision, Some(family::DatePrecision::Year));
+    assert_eq!(row.born_year, Some(1882));
+    assert_eq!(row.death_age, Some(80));
+    assert_eq!(row.born_place, m.born_place);
+    assert_eq!(row.death_place, m.death_place);
+    assert_eq!(row.notes, m.notes);
+    assert_eq!(row.conditions.0[0].source_note, m.conditions[0].source_note);
+    assert_eq!(row.conditions.0[0].text, m.conditions[0].text);
+    assert_eq!(row.conditions.0[0].contributed_to_death, Some(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tagged_fhir_import_restores_a_shared_record_in_the_selected_household() -> anyhow::Result<()> {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let demo = ownhealth_core::demo::create_rivera_family(&mut c, "Valegrove family").await?;
+    let alex = demo.profile("alex");
+    let mut member = MemberIn::new(alex, "GGRPRN");
+    member.death_date = Some("1943".into());
+    member.notes = Some("Willow Sound registry reference WS-8.".into());
+    let added = family::ancestors::create(
+        &mut c,
+        &member,
+        &SrcRef::New(SrcIn::manual(None)),
+        "person",
+        Some(demo.user("alex")),
+    )
+    .await?;
+    let originally = family::get(&mut c, added.id).await?.expect("original shared relative");
+    drop(c);
+    let (patient, relatives) = export_family(&db, &blobs, alex).await?;
+    assert!(family::ancestors::tagged(&lines(&relatives)?[0]));
+    let bytes = [patient, relatives].concat();
+    let mut c = db.pool.acquire().await?;
+    let (restored, summary) = import_fresh(&mut c, &blobs, alex, "Valegrove restore", &bytes).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let rows = family::list(&mut c, restored, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ancestor_id.is_some());
+    assert_ne!(rows[0].ancestor_id, originally.ancestor_id);
+    assert_eq!(rows[0].notes, member.notes);
     Ok(())
 }

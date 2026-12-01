@@ -815,10 +815,19 @@ impl Run<'_> {
         } else {
             ""
         };
+        let (json_field, shared_join) = if table == family::TABLE {
+            (
+                "coalesce(ar.received_fhir, f.fhir)",
+                " left join family_ancestor a on a.id = f.ancestor_id
+                  left join family_ancestor_revision ar on ar.id = a.revision_id",
+            )
+        } else {
+            ("f.fhir", "")
+        };
         let sql = format!(
-            "select f.id, f.fhir = $5{same_medicine} as same_json, (s.document_id = $3 or (cast($4 as text) is not null \
+            "select f.id, {json_field} = $5{same_medicine} as same_json, (s.document_id = $3 or (cast($4 as text) is not null \
              and d.flags->>'fhir_issuer' = $4)) as same_issuer \
-             from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id \
+             from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id{shared_join} \
              where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ('current', 'provisional') \
              and s.import_ref like $2"
         );
@@ -1369,7 +1378,11 @@ impl Run<'_> {
         let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
         let src = self.src(reference, None);
         if decision.auto {
-            family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
+            if member.deceased && family::ancestors::tagged(&e.resource) {
+                family::ancestors::create(conn, member, &SrcRef::New(src), "import", None).await?;
+            } else {
+                family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
+            }
             self.summary.accepted += 1;
             return Ok(true);
         }
@@ -1524,15 +1537,38 @@ async fn accept_family_item(
         .cloned()
         .unwrap_or_default();
     if let Some(Value::Object(e)) = edits {
+        if e.contains_key("born_year") && !e.contains_key("born_date") && e.get("born_year") != data.get("born_year") {
+            data.shift_remove("born_date");
+            data.shift_remove("born_precision");
+        }
+        if e.contains_key("born_date") && e.get("born_date") != data.get("born_date") {
+            if !e.contains_key("born_year") {
+                data.shift_remove("born_year");
+            }
+            data.shift_remove("born_precision");
+        }
+        if e.contains_key("death_date") && e.get("death_date") != data.get("death_date") {
+            data.shift_remove("death_precision");
+            if !e.contains_key("death_age") {
+                data.shift_remove("death_age");
+            }
+        }
         data.extend(e.clone());
         // the edited fields, not the received resource, are what the stored FHIR must say
         data.shift_remove("fhir");
     }
     let member: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;
     let src = SrcRef::New(held_src(payload, user_id)?);
+    let shared_import = member.deceased && payload.pointer("/member/fhir").is_some_and(family::ancestors::tagged);
     let committed = match payload.get("supersedes").and_then(Value::as_str) {
         Some(old) => {
             let old = Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?;
+            if let Some(row) = family::get(conn, old).await?
+                && row.ancestor_id.is_some()
+            {
+                family::ancestors::correct(conn, &row, &member, user_id).await?;
+                return Ok(vec![old]);
+            }
             family::supersede(
                 conn,
                 old,
@@ -1544,6 +1580,7 @@ async fn accept_family_item(
             )
             .await?
         }
+        None if shared_import => family::ancestors::create(conn, &member, &src, "person", Some(user_id)).await?,
         None => family::add(conn, &member, &src, "person", None, None).await?,
     };
     Ok(vec![committed.id])

@@ -534,7 +534,7 @@ async fn get_document(
     Ok(private_json(Value::Object(out)))
 }
 
-fn file_headers(mime: &str) -> [(header::HeaderName, String); 4] {
+pub(super) fn file_headers(mime: &str) -> [(header::HeaderName, String); 4] {
     [
         (header::CONTENT_TYPE, mime.to_string()),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),

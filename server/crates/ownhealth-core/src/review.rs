@@ -897,6 +897,9 @@ pub struct McpChange {
     pub manage: bool,
     pub checks: Vec<ChangeCheck>,
     pub previous_fields: Map<String, Value>,
+    /// References that the reviewer must still be allowed to open before seeing this change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_documents: Vec<Uuid>,
 }
 
 pub fn shows_mcp_change(item: &ReviewItem, perm: &crate::access::Permission) -> bool {

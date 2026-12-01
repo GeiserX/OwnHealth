@@ -124,10 +124,41 @@ async fn truth(conn: &mut PgConnection, columns: Option<&Truth>) -> anyhow::Resu
                 .await?
             }
         };
-        let list: Vec<String> = cols.iter().map(|c| quoted(c)).collect();
+        // The ancestor migration moves some relative facts into shared revisions. Compare the
+        // original columns through that storage so moved facts and raw imported FHIR still match.
+        let moved_family =
+            table == "family_member" && columns.is_some() && table_exists(conn, "family_ancestor").await?;
+        let list: Vec<String> = cols
+            .iter()
+            .map(|c| {
+                let col = quoted(c);
+                let shared = if moved_family {
+                    match c.as_str() {
+                        "display_name" | "sex_at_birth" => Some(format!("r.facts->>'{c}'")),
+                        "born_year" | "death_age" => Some(format!("(r.facts->>'{c}')::int")),
+                        "conditions" => Some("r.facts->'conditions'".into()),
+                        "sensitivity" => Some("array(select jsonb_array_elements_text(r.facts->'sensitivity'))".into()),
+                        "fhir" => Some("r.received_fhir".into()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                match shared {
+                    Some(value) => format!("case when m.ancestor_id is null then m.{col} else {value} end"),
+                    None => format!("m.{col}"),
+                }
+            })
+            .collect();
+        let joins = if moved_family {
+            "left join family_ancestor a on a.id = m.ancestor_id
+             left join family_ancestor_revision r on r.id = a.revision_id"
+        } else {
+            ""
+        };
         let q = format!(
-            "select count(*), coalesce(md5(string_agg(r::text, E'\\n' order by r::text)), '') \
-             from (select {} from {}) r",
+            "select count(*), coalesce(md5(string_agg(result::text, E'\\n' order by result::text)), '')
+             from (select {} from {} m {joins}) result",
             list.join(", "),
             quoted(&table)
         );

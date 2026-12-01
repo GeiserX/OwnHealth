@@ -867,6 +867,7 @@ async fn the_summary_pdf_uses_ordinary_grants_for_linked_relatives() -> R {
                 code: None,
                 onset_age: Some(51),
                 onset_approx: false,
+                ..FamilyCondition::default()
             }];
             family::add(
                 &mut tx,
