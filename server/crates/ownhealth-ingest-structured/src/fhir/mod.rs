@@ -1597,8 +1597,7 @@ async fn accept_family_item(
         data.extend(e.clone());
     }
     let edited = data != received;
-    if edits.is_some_and(Value::is_object) {
-        // the edited fields, not the received resource, are what the stored FHIR must say
+    if edited {
         data.shift_remove("fhir");
     }
     let member: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;

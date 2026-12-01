@@ -23,7 +23,7 @@ use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
 use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, reviewed_version};
-use crate::observations::{CommitOptions, ObservationIn, commit_observation, supersede_observation};
+use crate::observations::{CommitOptions, ObservationIn, commit_observation, supersede_observation_with_options};
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
 
@@ -559,23 +559,19 @@ async fn accept_candidate(
         Version::Changed(old) => Some(old),
     };
     let src = SrcRef::New(src);
+    let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
+    let options = CommitOptions {
+        status: if provisional { "provisional" } else { "current" },
+        reviewed_by: Some(user_id),
+        ..CommitOptions::new("person")
+    };
     let mut committed = None;
     if let Some(old) = previous {
         // A changed upstream version replaces the value it corrects; if that one left the current
         // view meanwhile (retracted), the correction is committed as a new fact. Any other refusal
         // (superseded by another correction, missing, another profile) stands: falling back there
         // would leave the fact with two current versions.
-        match supersede_observation(
-            &mut *conn,
-            old,
-            &obs,
-            &src,
-            "person",
-            "updated at the source",
-            Some(user_id),
-        )
-        .await
-        {
+        match supersede_observation_with_options(&mut *conn, old, &obs, &src, "updated at the source", &options).await {
             Ok(c) => committed = Some(c),
             Err(e @ Error::Lifecycle(_)) => {
                 let status: Option<String> = sqlx::query_scalar("select status from observation where id = $1")
@@ -591,21 +587,7 @@ async fn accept_candidate(
     }
     let committed = match committed {
         Some(c) => c,
-        None => {
-            let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
-            let status = if provisional { "provisional" } else { "current" };
-            commit_observation(
-                &mut *conn,
-                &obs,
-                &src,
-                CommitOptions {
-                    status,
-                    reviewed_by: Some(user_id),
-                    ..CommitOptions::new("person")
-                },
-            )
-            .await?
-        }
+        None => commit_observation(&mut *conn, &obs, &src, options).await?,
     };
     if let Some(row_id) = item.candidate_row_id {
         sqlx::query("update candidate_row set state = 'confirmed', observation_id = $1 where id = $2")
