@@ -834,42 +834,56 @@ fn is_metadata(text: &str) -> bool {
     REPORT_FOOTER.is_match(&fold(text))
         || parse_date(text).is_some()
         || (text.contains('/') && parse_date(&text.replace(" /", "/").replace("/ ", "/")).is_some())
-        || label_values(text).iter().any(|(kind, _)| *kind != "other")
+        || !label_values(text).is_empty()
 }
 
+// An inferred result line should fit a few cells. Ignore oversized lines instead of
+// truncating them into candidates. A unit can span several words when PDF glyphs are split.
+const MAX_INFERRED_LINE_WORDS: usize = 128;
+const MAX_UNIT_WORDS: usize = 16;
+
 fn row_alignment(i: usize, line: &[PWord]) -> Option<RowAlignment> {
+    let mut ranges = (1..line.len())
+        .filter(|&j| {
+            // RANGE_START only needs the opening parenthesis and the first bounds,
+            // e.g. four words for "( 8 - 15".
+            line[j].x0 - line[j - 1].x1 >= 6.0
+                && RANGE_START.is_match(&fold(&text_of(&line[j..(j + 4).min(line.len())])))
+        })
+        .peekable();
     for start in 1..line.len() {
-        let value = &line[start..];
-        if value[0].x0 - line[start - 1].x1 < 12.0 {
+        if line[start].x0 - line[start - 1].x1 < 12.0 {
             continue;
         }
-        let count = if COMPARATORS.contains(&value[0].text.as_str()) {
+        let count = if COMPARATORS.contains(&line[start].text.as_str()) {
             2
         } else {
             1
         };
-        let Some(head) = value.get(..count) else { continue };
+        let end = start + count;
+        let Some(head) = line.get(start..end) else { continue };
         if !NUMERIC_CELL.is_match(&text_of(head)) {
             continue;
         }
-        let range = (count..value.len())
-            .find(|&j| value[j].x0 - value[j - 1].x1 >= 6.0 && RANGE_START.is_match(&fold(&text_of(&value[j..]))));
-        let unit = value
-            .get(count..range.unwrap_or(value.len()))
-            .filter(|ws| !ws.is_empty());
-        let known_unit = unit.is_some_and(|ws| ownhealth_normalize::to_ucum(&text_of(ws)).is_some());
-        if range.is_some() || known_unit {
-            return Some(RowAlignment {
-                line: i,
-                name_x: line[0].x0,
-                value_x: value[0].x0,
-                value_right: head[count - 1].x1,
-                unit_x: unit
-                    .filter(|ws| ws[0].x0 - head[count - 1].x1 >= COL_MARGIN)
-                    .map(|ws| ws[0].x0),
-                range_x: range.map(|j| value[j].x0),
-            });
+        while ranges.next_if(|&j| j < end).is_some() {}
+        let range = ranges.peek().copied();
+        let unit = &line[end..range.unwrap_or(line.len())];
+        if range.is_none()
+            && (unit.is_empty()
+                || unit.len() > MAX_UNIT_WORDS
+                || ownhealth_normalize::to_ucum(&text_of(unit)).is_none())
+        {
+            continue;
         }
+        let value_right = head[count - 1].x1;
+        return Some(RowAlignment {
+            line: i,
+            name_x: line[0].x0,
+            value_x: line[start].x0,
+            value_right,
+            unit_x: unit.first().filter(|w| w.x0 - value_right >= COL_MARGIN).map(|w| w.x0),
+            range_x: range.map(|j| line[j].x0),
+        });
     }
     None
 }
@@ -890,9 +904,7 @@ fn numeric_result_unit(words: &[PWord], cols: &Region, spec: &TableSpec) -> Opti
 
 pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64>) -> Option<Vec<Row>> {
     let mut lines = group_lines(&page.visible(), 0.5);
-    if let Some(top) = before {
-        lines.retain(|line| min_top(line) < top);
-    }
+    lines.retain(|line| line.len() <= MAX_INFERRED_LINE_WORDS && before.is_none_or(|top| min_top(line) < top));
     // Some multi-page lab reports omit the labels on every page, including the pages
     // with a single test. Require the printed lab title as well as a separated unit there.
     let lab_title = lines.iter().take(10).any(|line| {
@@ -1035,12 +1047,24 @@ fn rows_in_region(
             last_bottom = Some(max_bottom(seg));
             continue;
         }
-        if is_metadata(&line_text) {
-            continue;
-        }
         let parts = assign(seg, cols);
         let value = part(&parts, "value");
         let name = part(&parts, "name");
+        // A validation date or signature belongs to the result when it sits in its
+        // annotation column. Check the entire line for a standalone footer.
+        let row_text = if !name.is_empty() && !value.is_empty() && has_part(&parts, "annotation") {
+            let result_words: Vec<_> = parts
+                .iter()
+                .filter(|(kind, _)| kind != "annotation")
+                .flat_map(|(_, words)| words.iter().cloned())
+                .collect();
+            text_of(&result_words)
+        } else {
+            line_text
+        };
+        if is_metadata(&row_text) {
+            continue;
+        }
         if implicit_columns {
             if region_get(cols, "name").is_some_and(|x| x > 0.0 && seg[0].x0 > x + 36.0)
                 && region_get(cols, "value").is_some_and(|x| seg[0].x0 < x - COL_MARGIN)
@@ -1173,6 +1197,14 @@ fn rows_in_region(
             };
         }
         let mut row = make_row(kind, seg, parts, cols, spec, page_no, &pending_prefix);
+        pending_prefix.clear();
+        row.specimen = specimen_of(section.as_deref());
+        row.section = section.clone();
+        rows.push(row);
+    }
+
+    // Use the complete row, including words added by a wrapped name or range.
+    for row in &mut rows {
         let max_conf = if row.words.iter().any(PWord::has_unmapped) {
             0.5
         } else if implicit_columns {
@@ -1186,10 +1218,6 @@ fn rows_in_region(
             cell.conf = cell.conf.min(max_conf);
             row.cells.set("value", cell);
         }
-        pending_prefix.clear();
-        row.specimen = specimen_of(section.as_deref());
-        row.section = section.clone();
-        rows.push(row);
     }
     (rows, items.len())
 }
