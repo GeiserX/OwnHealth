@@ -11,7 +11,7 @@ use crate::v2_contract as v2;
 pub static SPEC: ToolSpec = ToolSpec {
     name: "list_records",
     title: "Clinical records",
-    description: "List or read procedures with their current revision and source citation.",
+    description: "List or read procedures, appointments, and supplement plans with their current revision and source citation.",
     input_schema,
     any_scope: &["read:records"],
     all_scopes: &[],
@@ -23,7 +23,10 @@ fn input_schema() -> Value {
     let mut properties = v2::collection_properties();
     properties.extend([
         ("profile".into(), v2::id_schema()),
-        ("kind".into(), json!({"type": "string", "enum": ["procedure"]})),
+        (
+            "kind".into(),
+            json!({"type": "string", "enum": ["procedure", "appointment", "supplement_plan"]}),
+        ),
         ("id".into(), v2::id_schema()),
         ("from".into(), json!({"type": "string", "format": "date"})),
         ("to".into(), json!({"type": "string", "format": "date"})),
@@ -45,7 +48,7 @@ pub fn data_schema() -> Value {
         "type": "object",
         "required": ["kind", "records"],
         "properties": {
-            "kind": {"const": "procedure"},
+            "kind": {"enum": ["procedure", "appointment", "supplement_plan"]},
             "records": {
                 "type": "array",
                 "items": {
@@ -123,6 +126,15 @@ fn key(row: &Value) -> Value {
 }
 
 pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
+    match call.arg_str("kind") {
+        Some("procedure") => list_procedures(call).await,
+        Some("appointment") => super::care_plans::list_appointments(call).await,
+        Some("supplement_plan") => super::care_plans::list_supplement_plans(call).await,
+        _ => Err(v2::bad_input().into()),
+    }
+}
+
+async fn list_procedures(call: &mut Call<'_>) -> ToolResult<Answer> {
     let date_arg = |name| {
         call.arg_str(name)
             .map(|value| v2::date(value).ok_or_else(|| super::Fail::from(v2::bad_input())))

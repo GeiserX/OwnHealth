@@ -1,0 +1,96 @@
+{
+  "as_of": "date",
+  "budget": {
+    "tokens_est": "int",
+    "truncated": "bool"
+  },
+  "data": {
+    "kind": "=appointment",
+    "records": {
+      "[]": {
+        "effective_at": "datetime_Z",
+        "fields": {
+          "ends_at": {
+            "|": [
+              "absent",
+              "datetime_Z"
+            ]
+          },
+          "location": {
+            "|": [
+              "absent",
+              {
+                "origin": "=agent_note",
+                "text": "string",
+                "trust": "=untrusted_text"
+              }
+            ]
+          },
+          "prep": {
+            "|": [
+              "absent",
+              {
+                "origin": "=agent_note",
+                "text": "string",
+                "trust": "=untrusted_text"
+              }
+            ]
+          },
+          "provider": {
+            "|": [
+              "absent",
+              {
+                "origin": "=agent_note",
+                "text": "string",
+                "trust": "=untrusted_text"
+              }
+            ]
+          },
+          "sensitivity": {
+            "[]": "empty"
+          },
+          "starts_at": "datetime_Z",
+          "status": "=planned",
+          "title": {
+            "origin": {
+              "|": [
+                "=agent_note",
+                "=person_note"
+              ]
+            },
+            "text": "string",
+            "trust": "=untrusted_text"
+          }
+        },
+        "id": "uuid",
+        "lifecycle": "string",
+        "recorded_at": "datetime_Z",
+        "src": "src_id",
+        "version": "string"
+      }
+    }
+  },
+  "db_versions": {},
+  "evidence": {
+    "[]": "empty"
+  },
+  "generated_at": "datetime_Z",
+  "identity_mode": "=full",
+  "lang": "=en",
+  "limitations": {
+    "[]": "empty"
+  },
+  "next_cursor": "null",
+  "not_assessed": {
+    "[]": "empty"
+  },
+  "notice": "string",
+  "profile": "string",
+  "withheld": {
+    "by_scope": {
+      "[]": "empty"
+    },
+    "minor_rule": "int",
+    "sensitive": "int"
+  }
+}

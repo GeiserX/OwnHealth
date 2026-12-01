@@ -667,7 +667,7 @@
   {
     "name": "list_records",
     "title": "Clinical records",
-    "description": "List or read procedures with their current revision and source citation.",
+    "description": "List or read procedures, appointments, and supplement plans with their current revision and source citation.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -694,7 +694,9 @@
         "kind": {
           "type": "string",
           "enum": [
-            "procedure"
+            "procedure",
+            "appointment",
+            "supplement_plan"
           ]
         },
         "id": {
@@ -768,7 +770,11 @@
           ],
           "properties": {
             "kind": {
-              "const": "procedure"
+              "enum": [
+                "procedure",
+                "appointment",
+                "supplement_plan"
+              ]
             },
             "records": {
               "type": "array",
@@ -916,7 +922,9 @@
         },
         "record_kind": {
           "enum": [
-            "procedure"
+            "appointment",
+            "procedure",
+            "supplement_plan"
           ]
         },
         "op": {
@@ -972,6 +980,99 @@
           "if": {
             "properties": {
               "record_kind": {
+                "const": "appointment"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "starts_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "ends_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date-time"
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "planned",
+                      "completed",
+                      "cancelled"
+                    ]
+                  },
+                  "provider": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "location": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "prep": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 4000
+                  },
+                  "visit_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "effective_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date-time"
+                  },
+                  "sensitivity": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "mental_health",
+                        "reproductive",
+                        "sexual_health"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
                 "const": "procedure"
               }
             }
@@ -1009,6 +1110,104 @@
                       "null"
                     ],
                     "format": "date"
+                  },
+                  "effective_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date-time"
+                  },
+                  "sensitivity": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "mental_health",
+                        "reproductive",
+                        "sexual_health"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "supplement_plan"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "planned",
+                      "taking",
+                      "paused",
+                      "stopped",
+                      "declined"
+                    ]
+                  },
+                  "dose_text": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "schedule_text": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "reason_text": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "starts_on": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date"
+                  },
+                  "ends_on": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date"
+                  },
+                  "course_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 128
                   },
                   "effective_at": {
                     "type": [

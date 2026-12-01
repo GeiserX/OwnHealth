@@ -29,7 +29,7 @@ pub fn obs_category_scope(category: Option<&str>) -> &'static str {
     }
 }
 
-const RECORD_TABLES: [&str; 7] = [
+const RECORD_TABLES: [&str; 9] = [
     "condition",
     "medication_statement",
     "allergy",
@@ -37,6 +37,8 @@ const RECORD_TABLES: [&str; 7] = [
     "procedure",
     "encounter",
     "imaging_study",
+    "appointment",
+    "supplement_plan",
 ];
 
 pub const READ_SCOPES: [&str; 6] = [

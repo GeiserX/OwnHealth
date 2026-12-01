@@ -10,6 +10,7 @@
 //! profile through `core::access::require` and drops any cited fact the caller cannot read.
 
 pub mod activity;
+pub mod care_plans;
 pub mod change;
 pub mod drug;
 pub mod genome;
@@ -1102,7 +1103,7 @@ async fn run(
             &audit_profile_handles,
         ));
     } else if spec.name == records::SPEC.name {
-        e.resource_type = Some("procedure".into());
+        e.resource_type = Some(data.get("kind").and_then(Value::as_str).unwrap_or("record").into());
         e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
     } else if spec.name == activity::SPEC.name {
         e.resource_type = Some("timeline".into());

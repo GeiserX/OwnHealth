@@ -102,7 +102,7 @@ fn printed(table: &str, row: &Map<String, Value>, origin: &str) -> Value {
         }
         return Value::Object(out);
     }
-    for col in ["name", "text", "substance", "vaccine", "description"] {
+    for col in ["name", "title", "text", "substance", "vaccine", "description"] {
         if let Some(v) = row.get(col).filter(|v| !v.is_null()) {
             return json!({"name": w(Some(v), origin)});
         }

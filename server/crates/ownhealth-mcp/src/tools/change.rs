@@ -52,8 +52,13 @@ use std::sync::{LazyLock, RwLock};
 
 use serde_json::{Map, json};
 
-static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> =
-    LazyLock::new(|| RwLock::new(BTreeMap::from([("procedure", &PROCEDURE)])));
+static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> = LazyLock::new(|| {
+    RwLock::new(BTreeMap::from([
+        ("appointment", &super::care_plans::APPOINTMENT),
+        ("procedure", &PROCEDURE),
+        ("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN),
+    ]))
+});
 
 pub fn register_domain(domain: &'static ChangeDomain) {
     if let Ok(mut domains) = DOMAINS.write() {
