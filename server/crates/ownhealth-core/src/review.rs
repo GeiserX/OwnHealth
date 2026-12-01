@@ -691,6 +691,12 @@ pub async fn reopen(conn: &mut PgConnection, item_id: Uuid, _user_id: Uuid) -> R
     if item.kind == "source_gap" {
         return Err(Error::Review("OwnHealth manages this sync alert automatically.".into()));
     }
+    // rejecting an assistant upload deletes its staged bytes, so it cannot come back
+    if item.ref_table.as_deref() == Some("import_transfer") {
+        return Err(Error::Review(
+            "This upload was discarded and its file deleted. Send the file again to review it.".into(),
+        ));
+    }
     sqlx::query(
         "update review_item set status = 'open', decided_by = null, decided_at = null, decision_reason = null where id = $1",
     )

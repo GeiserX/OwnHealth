@@ -518,7 +518,7 @@ async fn verified_format(
 ) -> TransferResult<&'static str> {
     let path = SniffFile(
         blobs
-            .staging_path(&format!("transfer-sniff-{}", Uuid::new_v4()))
+            .staging_path(&format!("upload-transfer-sniff-{}", Uuid::new_v4()))
             .map_err(Error::from)?,
     );
     let mut file = create_spool(&path.0).await.map_err(Error::from)?;
