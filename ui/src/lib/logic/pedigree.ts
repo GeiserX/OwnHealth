@@ -405,6 +405,16 @@ export async function addEach<T>(rows: T[], add: (row: T) => Promise<unknown>): 
 }
 
 
+/** Whether a profile grant allows editing explicit parent_of edges (matches server check_edge_graph_visibility). */
+export function canEditParentLinks(profile: { role: string; scopes: readonly string[]; break_glass?: boolean }): boolean {
+	return (
+		['owner', 'guardian', 'caregiver'].includes(profile.role) &&
+		!profile.break_glass &&
+		profile.scopes.includes('read:records') &&
+		profile.scopes.includes('read:sensitive')
+	);
+}
+
 export interface ParentLinkSession {
 	edgeId: string | null;
 	edgeNeedsSuccessor: boolean;
