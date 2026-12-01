@@ -3,10 +3,13 @@
 
 mod common;
 
+use anyhow::Context;
 use common::*;
+use ownhealth_core::access::Principal;
 use ownhealth_core::family::{self, EdgeIn, FamilyCondition, MemberIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
-use serde_json::json;
+use ownhealth_mcp::tools::{Fail, change};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 fn manual_src(profile_id: Uuid) -> SrcRef {
@@ -188,36 +191,38 @@ async fn token_without_read_sensitive_cannot_detect_hidden_relatives_or_edges() 
     assert_eq!(src_fake["code"], "unknown");
 
     // propose_change targeting sensitive relative vs nonexistent UUID: identical unknown error.
-    let retract_sens = no_sens
+    let correct_sens = no_sens
         .call(
             "propose_change",
             json!({
                 "profile": "alex",
                 "request_id": "11111111-1111-4111-8111-111111111102",
                 "record_kind": "family_member",
-                "op": "retract",
+                "op": "correct",
+                "fields": {"deceased": false},
                 "target": {"id": sens_id, "version": "version_wrong"},
                 "reason": "probe"
             }),
         )
         .await?
         .err();
-    let retract_fake = no_sens
+    let correct_fake = no_sens
         .call(
             "propose_change",
             json!({
                 "profile": "alex",
                 "request_id": "11111111-1111-4111-8111-111111111103",
                 "record_kind": "family_member",
-                "op": "retract",
+                "op": "correct",
+                "fields": {"deceased": false},
                 "target": {"id": fake_id, "version": "version_wrong"},
                 "reason": "probe"
             }),
         )
         .await?
         .err();
-    assert_eq!(retract_sens, retract_fake);
-    assert_eq!(retract_sens["code"], "unknown");
+    assert_eq!(correct_sens, correct_fake);
+    assert_eq!(correct_sens["code"], "unknown");
 
     // propose_change citing sensitive relative in based_on vs nonexistent src: identical unknown error.
     let cite_sens = no_sens
@@ -333,5 +338,629 @@ async fn family_edge_rejects_cycles_and_self_edges() -> anyhow::Result<()> {
         .await?
         .err();
     assert_eq!(cycle_edge["code"], "bad_input");
+    Ok(())
+}
+
+async fn family_view(client: &Client, args: Value) -> anyhow::Result<Value> {
+    Ok(client.call("get_family_history", args).await?.ok())
+}
+
+fn target(row: &Value) -> Value {
+    json!({"id": row["id"], "version": row["version"]})
+}
+
+fn member_change(op: &str, row: Option<&Value>, fields: Value) -> Value {
+    let mut args = json!({
+        "profile": "alex", "record_kind": "family_member", "op": op, "request_id": Uuid::new_v4(),
+    });
+    if let Some(row) = row {
+        args["target"] = target(row);
+        args["reason"] = json!("Synthetic review");
+    }
+    if !fields.is_null() {
+        args["fields"] = fields;
+    }
+    args
+}
+
+async fn proposal(client: &Client, args: Value) -> anyhow::Result<Uuid> {
+    let answer = client.call("propose_change", args).await?.ok();
+    Ok(answer["data"]["proposal_id"].as_str().context("proposal id")?.parse()?)
+}
+
+async fn review(w: &World, reviewer: &Principal, id: Uuid) -> anyhow::Result<Result<Vec<Uuid>, Fail>> {
+    let mut tx = w.db.pool.begin().await?;
+    let result = change::accept_queued(&mut tx, &w.rt, reviewer, id, None).await;
+    if result.is_ok() {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(result)
+}
+
+#[tokio::test]
+async fn member_retract_requires_sensitive_scope_before_lookup() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let (mother_id, _, _, _) = seed_visible_branch(&w, pid).await?;
+    let tok = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+    let client = w.connect(&tok).await?;
+    let answer = family_view(&client, json!({"profile": "alex", "id": mother_id})).await?;
+    let mother = &answer["data"]["items"][0];
+    let before = client
+        .call("propose_change", member_change("retract", Some(mother), Value::Null))
+        .await?;
+    seed_sensitive_branch(&w, pid, mother_id).await?;
+    let after = client
+        .call("propose_change", member_change("retract", Some(mother), Value::Null))
+        .await?;
+    let missing = json!({"id": Uuid::new_v4(), "version": mother["version"]});
+    let missing = client
+        .call("propose_change", member_change("retract", Some(&missing), Value::Null))
+        .await?
+        .err();
+    assert_eq!(after.err()["code"], "scope_missing");
+    assert_eq!(before.err(), missing);
+    assert_eq!(missing["code"], "scope_missing");
+    Ok(())
+}
+
+#[tokio::test]
+async fn member_retract_requires_a_sensitive_reviewer_for_the_cascade() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let (mother_id, _, _, _) = seed_visible_branch(&w, pid).await?;
+    let (_, _, hidden_edge, _) = seed_sensitive_branch(&w, pid, mother_id).await?;
+    let client = w.connect(&w.tok().await?).await?;
+    let answer = family_view(&client, json!({"profile": "alex", "id": mother_id})).await?;
+    let id = proposal(
+        &client,
+        member_change("retract", Some(&answer["data"]["items"][0]), Value::Null),
+    )
+    .await?;
+    let mut reviewer = Principal::session(w.user("alex"), w.family.household_id);
+    reviewer.scopes.remove("read:sensitive");
+    assert!(matches!(review(&w, &reviewer, id).await?, Err(Fail::Tool(e)) if e.code == "scope_missing"));
+    let sensitive: bool = sqlx::query_scalar("select (payload->>'sensitive')::boolean from review_item where id = $1")
+        .bind(id)
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert!(sensitive);
+
+    let mut conn = w.conn().await?;
+    assert_eq!(
+        family::get_edge(&mut conn, hidden_edge)
+            .await?
+            .context("hidden edge")?
+            .status,
+        "current"
+    );
+    reviewer.scopes.insert("read:sensitive".into());
+    assert_eq!(
+        review(&w, &reviewer, id).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?,
+        [mother_id]
+    );
+    assert_eq!(
+        family::get_edge(&mut conn, hidden_edge)
+            .await?
+            .context("hidden edge")?
+            .status,
+        "retracted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pedigree_gates_edge_sources_before_depth_limiting() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let (mother, _, edge, _) = seed_visible_branch(&w, pid).await?;
+    let mut tx = w.db.pool.begin().await?;
+    let gm = family::add(
+        &mut tx,
+        &MemberIn::new(pid, "MGRMTH"),
+        &manual_src(pid),
+        "person",
+        None,
+        None,
+    )
+    .await?;
+    // Ordinary endpoints pass the family's SQL sensitivity filter. The shared source gate hides
+    // this edge because its provenance requires read:genome.
+    family::add_edge(
+        &mut tx,
+        &EdgeIn {
+            profile_id: pid,
+            from_member_id: gm.id,
+            to_member_id: Some(mother),
+            relationship: family::EDGE_PARENT_OF.into(),
+        },
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some("synthetic pedigree".into()),
+            ..SrcIn::new("genome_facts")
+        }),
+        "person",
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    let tok = w.tok_scopes(scopes(&["read:records"])).await?;
+    let client = w.connect(&tok).await?;
+    let shallow = family_view(
+        &client,
+        json!({"profile": "alex", "view": "pedigree", "depth": 1, "limit": 1}),
+    )
+    .await?;
+    let deep = family_view(
+        &client,
+        json!({"profile": "alex", "view": "pedigree", "depth": 2, "limit": 1}),
+    )
+    .await?;
+    assert_eq!(shallow["withheld"], deep["withheld"]);
+    assert_eq!(deep["withheld"]["by_scope"], json!(["genome"]));
+    assert_eq!(shallow["data"], deep["data"]);
+    assert_eq!(deep["data"]["items"][0]["id"], json!(edge));
+    assert!(deep["next_cursor"].is_null() && shallow["next_cursor"].is_null());
+    let audit: Vec<Vec<String>> = sqlx::query_scalar(
+        "select resource_ids from audit_event where tool = 'get_family_history' and resource_type = 'family_edge'",
+    )
+    .fetch_all(&w.db.pool)
+    .await?;
+    assert_eq!(audit, vec![vec![edge.to_string()]; 2]);
+    Ok(())
+}
+
+async fn cursor_after_disappearing_row(view: &str) -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    // Set IDs at insertion so the old ID-only fallback fails on every run.
+    let first_id = Uuid::from_u128(u128::MAX);
+    let second_id = Uuid::from_u128(1);
+    let mut tx = w.db.pool.begin().await?;
+    let mut source = String::new();
+    for (id, relationship) in [(first_id, "MTH"), (second_id, "MGRMTH")] {
+        let src = ownhealth_core::provenance::ensure_src(&mut tx, &manual_src(pid), Some(pid)).await?;
+        sqlx::query(
+            "insert into family_member (id, profile_id, relationship, src_id, fhir) values ($1, $2, $3, $4, '{}')",
+        )
+        .bind(id)
+        .bind(pid)
+        .bind(relationship)
+        .bind(&src)
+        .execute(&mut *tx)
+        .await?;
+        if id == first_id {
+            source = src;
+        }
+    }
+    if view == "pedigree" {
+        for (id, to) in [(first_id, None), (second_id, Some(first_id))] {
+            let src = ownhealth_core::provenance::ensure_src(&mut tx, &manual_src(pid), Some(pid)).await?;
+            sqlx::query("insert into family_edge (id, profile_id, from_member_id, to_member_id, src_id) values ($1, $2, $1, $3, $4)")
+                .bind(id).bind(pid).bind(to).bind(&src).execute(&mut *tx).await?;
+            if id == first_id {
+                source = src;
+            }
+        }
+    }
+    tx.commit().await?;
+    let tok = w.tok_scopes(scopes(&["read:records"])).await?;
+    let client = w.connect(&tok).await?;
+    let mut args = json!({"profile": "alex", "view": view, "limit": 1});
+    let page = family_view(&client, args.clone()).await?;
+    assert_eq!(page["data"]["items"][0]["id"], json!(first_id));
+    args["cursor"] = page["next_cursor"].clone();
+    assert!(args["cursor"].is_string());
+    // Provenance is rechecked for every page, independently of the version cutoff.
+    sqlx::query("update src set kind = 'genome_facts', import_ref = 'synthetic cursor' where id = $1")
+        .bind(source)
+        .execute(&w.db.pool)
+        .await?;
+    let page = family_view(&client, args).await?;
+    assert_eq!(page["data"]["items"][0]["id"], json!(second_id));
+    assert!(page["next_cursor"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_cursor_keeps_depth_when_previous_row_disappears() -> R {
+    cursor_after_disappearing_row("members").await
+}
+
+#[tokio::test]
+async fn pedigree_cursor_keeps_depth_when_previous_row_disappears() -> R {
+    cursor_after_disappearing_row("pedigree").await
+}
+
+async fn share(w: &World, relative: &str, category: &str) -> R {
+    sqlx::query("insert into family_share (source_profile_id, target_profile_id, categories) values ($1, $2, $3)")
+        .bind(w.pid(relative))
+        .bind(w.pid("alex"))
+        .bind(vec![category])
+        .execute(&w.db.pool)
+        .await?;
+    Ok(())
+}
+
+async fn linked_relative(
+    w: &World,
+    relative: &str,
+    relationship: &str,
+) -> anyhow::Result<ownhealth_core::observations::Committed> {
+    let pid = w.pid("alex");
+    let mut member = MemberIn::new(pid, relationship);
+    member.display_name = Some("Synthetic linked relative".into());
+    member.born_year = Some(1962);
+    member.conditions.push(FamilyCondition {
+        kind: "cancer_breast".into(),
+        text: Some("Synthetic linked condition".into()),
+        code_system: None,
+        code: None,
+        onset_age: Some(42),
+        onset_approx: false,
+    });
+    let mut conn = w.conn().await?;
+    Ok(family::add(
+        &mut conn,
+        &member,
+        &manual_src(pid),
+        "person",
+        None,
+        Some(w.pid(relative)),
+    )
+    .await?)
+}
+
+async fn cascade_findings(w: &World, n: usize) -> R {
+    let mut conn = w.conn().await?;
+    let pid = w.pid("sam");
+    let dataset = add_dataset(&mut conn, pid).await?;
+    for i in 0..n {
+        add_finding(
+            &mut conn,
+            pid,
+            dataset,
+            &fact_hex(),
+            "acmg_sf",
+            Some(&format!("TEST_GENE_{i:03}")),
+            Finding::default(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn hints(page: &Value) -> impl Iterator<Item = &Value> {
+    page["data"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["code"].as_str().is_some_and(|c| c.starts_with("hint:")))
+}
+
+#[tokio::test]
+async fn pattern_cursor_keeps_both_hints_from_the_same_rule() -> R {
+    let w = world().await?;
+    linked_relative(&w, "sam", "SIS").await?;
+    share(&w, "sam", "cascade").await?;
+    cascade_findings(&w, 2).await?;
+    let client = w.connect(&w.tok().await?).await?;
+    let mut args = json!({"profile": "alex", "view": "patterns", "limit": 1});
+    let mut titles = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        let page = family_view(&client, args.clone()).await?;
+        for hint in hints(&page) {
+            assert!(titles.insert(hint["text"].as_str().context("hint title")?.to_string()));
+        }
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert_eq!(titles.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pattern_cursor_pins_hint_evidence_to_the_first_page() -> R {
+    let w = world().await?;
+    linked_relative(&w, "sam", "SIS").await?;
+    share(&w, "sam", "cascade").await?;
+    cascade_findings(&w, 2).await?;
+    sqlx::query("update family_share set categories = '{cascade,labs}' where source_profile_id = $1")
+        .bind(w.pid("sam"))
+        .execute(&w.db.pool)
+        .await?;
+    let client = w.connect(&w.tok().await?).await?;
+    let mut args = json!({"profile": "alex", "view": "patterns", "limit": 1});
+    for _ in 0..3 {
+        let page = family_view(&client, args.clone()).await?;
+        args["cursor"] = page["next_cursor"].clone();
+        if hints(&page).next().is_some() {
+            break;
+        }
+    }
+    assert!(args["cursor"].is_string());
+    let mut conn = w.conn().await?;
+    add_obs(
+        &mut conn,
+        w.pid("sam"),
+        obs(
+            "Synthetic LDL",
+            "210",
+            Some("mg/dL"),
+            "ldl_c",
+            Some("13457-7"),
+            "2026-01-01",
+        ),
+        None,
+    )
+    .await?;
+    for _ in 0..3 {
+        let page = family_view(&client, args.clone()).await?;
+        assert!(hints(&page).all(|row| row["code"] != "hint:lab.ldl_fh"));
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    let fresh = family_view(&client, json!({"profile": "alex", "view": "patterns"})).await?;
+    assert!(hints(&fresh).any(|row| row["code"] == "hint:lab.ldl_fh"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_pattern_hint_cites_the_consenting_relative() -> R {
+    let w = world().await?;
+    let other = linked_relative(&w, "carmen", "SIS").await?;
+    let sharing = linked_relative(&w, "sam", "SIS").await?;
+    cascade_findings(&w, 1).await?;
+    let client = w.connect(&w.tok().await?).await?;
+    let args = json!({"profile": "alex", "view": "patterns"});
+    assert_eq!(hints(&family_view(&client, args.clone()).await?).count(), 0);
+    share(&w, "sam", "cascade").await?;
+    let page = family_view(&client, args.clone()).await?;
+    let hint = hints(&page).next().context("shared hint")?;
+    assert_eq!(hint["src"], sharing.src_id);
+    assert_eq!(hint["based_on"], json!([sharing.src_id]));
+    assert!(!hint.to_string().contains(&other.src_id));
+    w.exec("delete from family_share").await?;
+    assert_eq!(hints(&family_view(&client, args).await?).count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn patterns_audit_only_rows_returned_after_budget_cut() -> R {
+    let w = world().await?;
+    linked_relative(&w, "sam", "SIS").await?;
+    share(&w, "sam", "cascade").await?;
+    cascade_findings(&w, 90).await?;
+    let client = w.connect(&w.tok().await?).await?;
+    let page = family_view(&client, json!({"profile": "alex", "view": "patterns", "limit": 100})).await?;
+    assert_eq!(page["budget"]["truncated"], true);
+    let codes: Vec<&str> = page["data"]["items"]
+        .as_array()
+        .context("patterns page")?
+        .iter()
+        .filter_map(|row| row["code"].as_str())
+        .collect();
+    let audited: Vec<String> = sqlx::query_scalar(
+        "select resource_ids from audit_event where tool = 'get_family_history' and resource_type = 'family_pattern'",
+    )
+    .fetch_one(&w.db.pool)
+    .await?;
+    assert_eq!(audited, codes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn member_add_and_correct_reject_a_duplicate_current_link() -> R {
+    let w = world().await?;
+    linked_relative(&w, "carmen", "SIS").await?;
+    let (mother, _, _, _) = seed_visible_branch(&w, w.pid("alex")).await?;
+    let tok = w
+        .token(Tok {
+            profiles: vec!["alex", "carmen"],
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&tok).await?;
+    let answer = family_view(&client, json!({"profile": "alex", "id": mother})).await?;
+    let add = member_change("add", None, json!({"relationship": "SIS", "linked_profile": "carmen"}));
+    let correct = member_change(
+        "correct",
+        Some(&answer["data"]["items"][0]),
+        json!({"linked_profile": "carmen"}),
+    );
+    let added = client.call("propose_change", add).await?;
+    let corrected = client.call("propose_change", correct).await?;
+    assert_eq!([&added.sc["code"], &corrected.sc["code"]], ["bad_input", "bad_input"]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn member_apply_rechecks_a_link_claimed_since_submission() -> R {
+    let w = world().await?;
+    let tok = w
+        .token(Tok {
+            profiles: vec!["alex", "carmen"],
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&tok).await?;
+    let add = member_change("add", None, json!({"relationship": "SIS", "linked_profile": "carmen"}));
+    let id = proposal(&client, add).await?;
+    linked_relative(&w, "carmen", "SIS").await?;
+    let reviewer = Principal::session(w.user("alex"), w.family.household_id);
+    assert!(matches!(review(&w, &reviewer, id).await?, Err(Fail::Tool(e)) if e.code == "bad_input"));
+    let links: i64 = sqlx::query_scalar("select count(*) from family_member_link where linked_profile_id = $1")
+        .bind(w.pid("carmen"))
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(links, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn family_member_id_from_another_profile_is_indistinguishable_from_missing() -> R {
+    let w = world().await?;
+    let (foreign, foreign_src, _, _) = seed_visible_branch(&w, w.pid("sam")).await?;
+    let client = w.connect(&w.tok().await?).await?;
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for id in [foreign, Uuid::new_v4()] {
+        reads.push(
+            client
+                .call("get_family_history", json!({"profile":"alex","id":id}))
+                .await?
+                .err(),
+        );
+        let row = json!({"id":id,"version":"synthetic_version"});
+        writes.push(
+            client
+                .call(
+                    "propose_change",
+                    member_change("correct", Some(&row), json!({"deceased":false})),
+                )
+                .await?
+                .err(),
+        );
+    }
+    assert_eq!(reads[0]["code"], "unknown");
+    assert_eq!(reads[0], reads[1]);
+    assert_eq!(writes[0]["code"], "unknown");
+    assert_eq!(writes[0], writes[1]);
+    assert_eq!(
+        client.call("get_source", json!({"src_id":foreign_src})).await?.err(),
+        client
+            .call("get_source", json!({"src_id":"src_00000000000000000000000000"}))
+            .await?
+            .err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn member_with_an_ungranted_link_masks_fields_and_does_not_feed_patterns() -> R {
+    let w = world().await?;
+    let relative = linked_relative(&w, "carmen", "MTH").await?;
+    let client = w.connect(&w.tok().await?).await?;
+    let page = family_view(&client, json!({"profile":"alex","id":relative.id})).await?;
+    let row = &page["data"]["items"][0];
+    assert_eq!(row["fields"]["relationship"], "MTH");
+    for field in ["linked_profile", "display_name", "born_year", "conditions"] {
+        assert!(row["fields"].get(field).is_none(), "{row}");
+    }
+    let mut args = member_change("correct", Some(row), json!({"display_name":"Synthetic edit"}));
+    assert_eq!(
+        client.call("propose_change", args.clone()).await?.err()["code"],
+        "bad_input"
+    );
+    args["request_id"] = json!(Uuid::new_v4());
+    args["fields"] = json!({"linked_profile":null});
+    assert_eq!(
+        client.call("propose_change", args).await?.ok()["data"]["status"],
+        "queued_for_review"
+    );
+    let patterns = family_view(&client, json!({"profile":"alex","view":"patterns"})).await?;
+    assert_eq!(patterns["data"]["items"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn minimal_handles_support_member_and_edge_corrections_with_cycle_validation() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let (mother, _, edge, _) = seed_visible_branch(&w, pid).await?;
+    let (gm, gm_src, _, _) = seed_sensitive_branch(&w, pid, mother).await?;
+    let tok = w
+        .token(Tok {
+            identity_mode: "minimal",
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&tok).await?;
+    let members = family_view(&client, json!({"profile":"alex","view":"members"})).await?;
+    let mother_row = &members["data"]["items"][0];
+    assert_ne!(mother_row["id"], json!(mother));
+    assert!(mother_row["fields"].get("display_name").is_none() && mother_row["fields"].get("born_year").is_none());
+    let ancestor = members["data"]["items"]
+        .as_array()
+        .context("members")?
+        .iter()
+        .find(|row| row["src"] == gm_src)
+        .context("grandmother")?;
+    assert_ne!(ancestor["id"], json!(gm));
+
+    let pedigree = family_view(&client, json!({"profile":"alex","view":"pedigree"})).await?;
+    let edge_row = &pedigree["data"]["items"][0];
+    assert_ne!(edge_row["id"], json!(edge));
+    let mut correct = json!({
+        "profile":"alex","record_kind":"family_edge","op":"correct","target":target(edge_row),
+        "reason":"Synthetic correction","request_id":Uuid::new_v4(),"fields":{"to_id":ancestor["id"]},
+    });
+    assert_eq!(
+        client.call("propose_change", correct.clone()).await?.err()["code"],
+        "bad_input"
+    );
+    correct["request_id"] = json!(Uuid::new_v4());
+    correct["fields"] = json!({"from_id":gm});
+    assert_eq!(
+        client.call("propose_change", correct.clone()).await?.err()["code"],
+        "unknown"
+    );
+    correct["request_id"] = json!(Uuid::new_v4());
+    correct["fields"] = json!({"from_id":ancestor["id"]});
+    let edge_proposal = proposal(&client, correct).await?;
+
+    let member_proposal = proposal(
+        &client,
+        member_change("correct", Some(mother_row), json!({"deceased":true})),
+    )
+    .await?;
+    let reviewer = Principal::session(w.user("alex"), w.family.household_id);
+    let mut conn = w.conn().await?;
+    let edges = review(&w, &reviewer, edge_proposal)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let corrected = family::get_edge(&mut conn, edges[0]).await?.context("corrected edge")?;
+    assert_eq!(
+        (corrected.from_member_id, corrected.to_member_id, corrected.supersedes),
+        (gm, None, Some(edge))
+    );
+    let members = review(&w, &reviewer, member_proposal)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let corrected = family::get(&mut conn, members[0]).await?.context("corrected member")?;
+    assert!(corrected.deceased);
+    assert_eq!(corrected.supersedes, Some(mother));
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_link_claim_cannot_probe_a_sensitive_relative() -> R {
+    let w = world().await?;
+    let tok = w
+        .token(Tok {
+            scopes: scopes(&["read:records", "write:propose"]),
+            profiles: vec!["alex", "carmen"],
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&tok).await?;
+    let (pid, link) = (w.pid("alex"), w.pid("carmen"));
+    let args = || member_change("add", None, json!({"relationship":"MTH","linked_profile":"carmen"}));
+    let before = client.call("propose_change", args()).await?.err();
+    let mut tx = w.db.pool.begin().await?;
+    let mut relative = MemberIn::new(pid, "MTH");
+    relative.sensitivity.push("mental_health".into());
+    family::add(&mut tx, &relative, &manual_src(pid), "person", None, Some(link)).await?;
+    tx.commit().await?;
+    let after = client.call("propose_change", args()).await?.err();
+    assert_eq!(before["code"], "scope_missing");
+    assert_eq!(before, after);
     Ok(())
 }

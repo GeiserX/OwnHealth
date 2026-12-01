@@ -1135,10 +1135,15 @@ async fn run(
     } else if spec.name == family_records::SPEC.name {
         let view = data.get("view").and_then(Value::as_str).unwrap_or("members");
         if view == "patterns" {
-            if let Some((kind, ids)) = audit_resources {
-                e.resource_type = Some(kind.into());
-                e.resource_ids = Some(ids);
-            }
+            e.resource_type = Some("family_pattern".into());
+            e.resource_ids = Some(
+                data["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| row["code"].as_str().map(str::to_owned))
+                    .collect(),
+            );
         } else {
             let kind = if view == "pedigree" {
                 "family_edge"

@@ -9,13 +9,15 @@ use ownhealth_core::family::{self, EdgeIn, FamilyCondition, FamilyEdge, LinkChan
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange};
 use ownhealth_core::text::untrusted;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::change::{AppliedChange, ChangeContext, ChangeDomain, ReviewContext};
-use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source, visible_v2_rows};
+use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source};
 use crate::envelope::ToolError;
+use crate::gate::{self, Withheld};
 use crate::v2_contract as v2;
 
 pub static SPEC: ToolSpec = ToolSpec {
@@ -95,7 +97,7 @@ struct VisibleMemberRow {
     src_kind: String,
 }
 
-async fn load_visible_members(
+async fn load_member_candidates(
     conn: &mut PgConnection,
     profile_id: Uuid,
     cutoff: DateTime<Utc>,
@@ -121,7 +123,7 @@ async fn load_visible_members(
     .map_err(Into::into)
 }
 
-async fn load_visible_edges(
+async fn load_edge_candidates(
     conn: &mut PgConnection,
     profile_id: Uuid,
     cutoff: DateTime<Utc>,
@@ -237,12 +239,81 @@ fn pick_lang(obj: &Value, lang: &str) -> String {
         .to_string()
 }
 
-fn id_key(row: &Value) -> Value {
-    row["id"].clone()
+/// Drop gated provenance before any source can influence the shape of the pedigree or patterns.
+async fn gate_family_rows<T>(
+    call: &mut Call<'_>,
+    mut rows: Vec<T>,
+    source: impl Fn(&T) -> &str,
+) -> ToolResult<(Vec<T>, Withheld)> {
+    let perm = call.perm()?.clone();
+    let policy = call.gate()?;
+    let ids: Vec<String> = rows.iter().map(|row| source(row).to_owned()).collect();
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None).await?;
+    let mut withheld = Withheld::default();
+    rows.retain(|row| {
+        if let Some(why) = hidden.get(source(row)) {
+            withheld.record(why);
+            false
+        } else {
+            true
+        }
+    });
+    Ok((rows, withheld))
 }
 
-fn code_key(row: &Value) -> Value {
-    row["code"].clone()
+fn page_key(row: &Value) -> Value {
+    row["_sort_key"].clone()
+}
+
+fn strip_page_keys(mut data: Map<String, Value>) -> Map<String, Value> {
+    if let Some(Value::Array(items)) = data.get_mut("items") {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.shift_remove("_sort_key");
+        }
+    }
+    data
+}
+
+fn page<K: Ord + Serialize + DeserializeOwned>(
+    call: &Call<'_>,
+    view: &str,
+    mut items: Vec<(K, Value)>,
+    withheld: Withheld,
+    backing: &HashMap<String, Uuid>,
+) -> ToolResult<Answer> {
+    if let Some(cursor) = &call.inner_cursor {
+        let after = K::deserialize(cursor).map_err(|_| v2::bad_cursor())?;
+        items.retain(|(key, _)| *key > after);
+    }
+    items.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let limit = v2::collection_limit(&call.args);
+    let more = items.len() > limit;
+    items.truncate(limit);
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|(key, mut row)| {
+            row["_sort_key"] = json!(key);
+            row
+        })
+        .collect();
+    let audit = items
+        .iter()
+        .filter_map(|row| {
+            let handle = row["id"].as_str()?;
+            backing.get(handle).map(|id| (handle.to_owned(), *id))
+        })
+        .collect();
+    let mut answer = Answer::new(Map::from_iter([
+        ("view".into(), json!(view)),
+        ("items".into(), json!(items)),
+    ]));
+    answer.pageable = Some("items");
+    answer.keyset = Some(Keyset { more, key: page_key });
+    answer.finalize = Some(strip_page_keys);
+    answer.audit_record_handles = audit;
+    answer.withheld = Some(Value::Object(withheld.as_map()));
+    answer.prune = false;
+    Ok(answer)
 }
 
 pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
@@ -263,85 +334,53 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         }
         None => 4,
     };
-    let after: Option<String> = match call.inner_cursor.as_ref() {
-        Some(Value::String(s)) => Some(s.clone()),
-        None => None,
-        Some(_) => return Err(v2::bad_cursor().into()),
-    };
-
     let perm = call.perm()?.clone();
     let profile_id = perm.profile.id;
     let include_sensitive = perm.may_read_sensitive("read:records");
     let cutoff = call.as_of.at_utc().unwrap_or_else(Utc::now);
     let secret = call.rt.settings.secret_key.clone();
 
-    let rows = load_visible_members(&mut *call.conn, profile_id, cutoff, include_sensitive).await?;
+    let candidates = load_member_candidates(&mut *call.conn, profile_id, cutoff, include_sensitive).await?;
+    let (rows, member_withheld) = gate_family_rows(call, candidates, |row| &row.member.src_id).await?;
     let visible_ids: BTreeSet<Uuid> = rows.iter().map(|r| r.member.id).collect();
-    let edges = load_visible_edges(&mut *call.conn, profile_id, cutoff, &visible_ids).await?;
     let linked_handles =
         readable_linked_handles(&mut *call.conn, call.principal, &secret, perm.profile.household_id).await?;
-    let cat = family::catalog()?;
-    let members_plain: Vec<Member> = rows.iter().map(|r| r.member.clone()).collect();
-    let placements = family::derive_placements(&members_plain, &edges, cat);
+
+    let (edges, edge_withheld, placements) = if view == "patterns" {
+        (Vec::new(), Withheld::default(), BTreeMap::new())
+    } else {
+        let candidates = load_edge_candidates(&mut *call.conn, profile_id, cutoff, &visible_ids).await?;
+        let (edges, withheld) = gate_family_rows(call, candidates, |edge| &edge.src_id).await?;
+        let members: Vec<Member> = rows.iter().map(|r| r.member.clone()).collect();
+        let placements = family::derive_placements(&members, &edges, family::catalog()?);
+        (edges, withheld, placements)
+    };
     let member_depth = |id: Uuid| -> i32 { placements.get(&id).map_or(0, |p| p.generation.abs()) };
-    let limit = v2::collection_limit(&call.args);
+    let mut backing = HashMap::new();
 
     match view.as_str() {
         "members" => {
+            let wanted = call.arg_str("id");
             let mut items = Vec::with_capacity(rows.len());
-            let mut backing: HashMap<String, (Uuid, i32)> = HashMap::new();
             for row in &rows {
-                let handle = v2::record_handle(&secret, call.principal, "family_member", row.member.id);
-                let version = v2::record_version(&secret, call.principal, "family_member", row.member.id);
-                items.push(member_view(row, &handle, version, &call.mode, &linked_handles)?);
-                backing.insert(handle, (row.member.id, member_depth(row.member.id)));
-            }
-            let (mut items, withheld) = visible_v2_rows(call, items).await?;
-            let wanted = call.arg_str("id").map(str::to_owned);
-            if let Some(ref wanted_id) = wanted {
-                items.retain(|row| row["id"].as_str() == Some(wanted_id.as_str()));
-                if items.is_empty() {
-                    return Err(unknown_relative().into());
+                let id = row.member.id;
+                let handle = v2::record_handle(&secret, call.principal, "family_member", id);
+                if wanted.is_some_and(|wanted| wanted != handle) {
+                    continue;
                 }
+                let version = v2::record_version(&secret, call.principal, "family_member", id);
+                let item = member_view(row, &handle, version, &call.mode, &linked_handles)?;
+                backing.insert(handle.clone(), id);
+                items.push(((member_depth(id), handle), item));
             }
-            items.sort_unstable_by(|a, b| {
-                let aid = a["id"].as_str().unwrap_or_default();
-                let bid = b["id"].as_str().unwrap_or_default();
-                let ad = backing.get(aid).map_or(0, |(_, d)| *d);
-                let bd = backing.get(bid).map_or(0, |(_, d)| *d);
-                ad.cmp(&bd).then_with(|| aid.cmp(bid))
-            });
-            if let Some(ref after_id) = after {
-                if let Some(pos) = items.iter().position(|r| r["id"].as_str() == Some(after_id.as_str())) {
-                    items.drain(..=pos);
-                } else {
-                    items.retain(|r| r["id"].as_str().unwrap_or_default() > after_id.as_str());
-                }
+            if wanted.is_some() && items.is_empty() {
+                return Err(unknown_relative().into());
             }
-            let more = items.len() > limit;
-            items.truncate(limit);
-            let audit = items
-                .iter()
-                .filter_map(|row| {
-                    let h = row["id"].as_str()?;
-                    backing.get(h).map(|(id, _)| (h.to_owned(), *id))
-                })
-                .collect();
-            let mut answer = Answer::new(Map::from_iter([
-                ("view".into(), json!("members")),
-                ("items".into(), json!(items)),
-            ]));
-            answer.pageable = Some("items");
-            answer.keyset = Some(Keyset { more, key: id_key });
-            answer.audit_record_handles = audit;
-            answer.withheld = Some(Value::Object(withheld.as_map()));
-            answer.prune = false;
-            Ok(answer)
+            page(call, &view, items, member_withheld, &backing)
         }
         "pedigree" => {
             let subject_handle = v2::profile_handle(&secret, call.principal, &perm);
             let mut items = Vec::with_capacity(edges.len());
-            let mut backing: HashMap<String, (Uuid, i32)> = HashMap::new();
             for edge in &edges {
                 let from_d = member_depth(edge.from_member_id).max(1);
                 let to_d = edge.to_member_id.map_or(0, member_depth);
@@ -355,50 +394,18 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                     Some(tid) => v2::record_handle(&secret, call.principal, "family_member", tid),
                     None => subject_handle.clone(),
                 };
-                items.push(json!({
+                let item = json!({
                     "id": handle,
                     "version": version,
                     "from_id": from_handle,
                     "to_id": to_handle,
                     "relationship": edge.relationship,
                     "src": edge.src_id,
-                }));
-                backing.insert(handle, (edge.id, from_d));
+                });
+                backing.insert(handle.clone(), edge.id);
+                items.push(((from_d, handle), item));
             }
-            let (mut items, withheld) = visible_v2_rows(call, items).await?;
-            items.sort_unstable_by(|a, b| {
-                let aid = a["id"].as_str().unwrap_or_default();
-                let bid = b["id"].as_str().unwrap_or_default();
-                let ad = backing.get(aid).map_or(0, |(_, d)| *d);
-                let bd = backing.get(bid).map_or(0, |(_, d)| *d);
-                ad.cmp(&bd).then_with(|| aid.cmp(bid))
-            });
-            if let Some(ref after_id) = after {
-                if let Some(pos) = items.iter().position(|r| r["id"].as_str() == Some(after_id.as_str())) {
-                    items.drain(..=pos);
-                } else {
-                    items.retain(|r| r["id"].as_str().unwrap_or_default() > after_id.as_str());
-                }
-            }
-            let more = items.len() > limit;
-            items.truncate(limit);
-            let audit = items
-                .iter()
-                .filter_map(|row| {
-                    let h = row["id"].as_str()?;
-                    backing.get(h).map(|(id, _)| (h.to_owned(), *id))
-                })
-                .collect();
-            let mut answer = Answer::new(Map::from_iter([
-                ("view".into(), json!("pedigree")),
-                ("items".into(), json!(items)),
-            ]));
-            answer.pageable = Some("items");
-            answer.keyset = Some(Keyset { more, key: id_key });
-            answer.audit_record_handles = audit;
-            answer.withheld = Some(Value::Object(withheld.as_map()));
-            answer.prune = false;
-            Ok(answer)
+            page(call, &view, items, edge_withheld, &backing)
         }
         "patterns" => {
             let relatives: Vec<ownhealth_rules::family::Relative> = rows
@@ -416,9 +423,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                     src: r.member.src_id.clone(),
                 })
                 .collect();
-            let doc = ownhealth_rules::family::document(&perm.profile.slug, call.as_of.day, &relatives)?;
-            let hints = ownhealth_rules::family::hints(&mut *call.conn, call.principal, &perm, call.as_of.day).await?;
-            let doc = ownhealth_rules::family::with_hints(doc, hints)?;
+            let doc = ownhealth_rules::family::document(&perm.profile.slug, cutoff.date_naive(), &relatives)?;
             let rendered = ownhealth_rules::family::render(&doc)?;
             let lang = call.principal.lang.as_str();
 
@@ -446,63 +451,40 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                     continue;
                 };
                 let title = pick_lang(&it["title"], lang);
-                items.push(json!({
+                let item = json!({
                     "code": code,
                     "text": title,
                     "based_on": based_on,
                     "src": primary_src,
-                }));
-            }
-            for h in rendered["hints"].as_array().into_iter().flatten() {
-                let code = h["rule"].as_str().unwrap_or_default();
-                let rel_code = h["rel"].as_str().unwrap_or_default();
-                let linked_src = rows
-                    .iter()
-                    .find(|r| r.member.relationship == rel_code && r.member.linked_profile_id.is_some())
-                    .map(|r| r.member.src_id.clone());
-                let primary_src = linked_src.or_else(|| {
-                    perm.has("read:summary")
-                        .then(|| v2::profile_source(&secret, call.principal, profile_id))
                 });
-                let Some(primary_src) = primary_src else {
+                items.push(((code.to_owned(), None), item));
+            }
+            let member_srcs: HashMap<Uuid, &str> = rows
+                .iter()
+                .map(|row| (row.member.id, row.member.src_id.as_str()))
+                .collect();
+            let visible_members: Vec<Uuid> = visible_ids.into_iter().collect();
+            for (member_id, hint) in
+                ownhealth_rules::family::hints_at(&mut *call.conn, call.principal, &perm, cutoff, &visible_members)
+                    .await?
+            {
+                let Some(src) = member_srcs.get(&member_id) else {
                     continue;
                 };
-                let title = pick_lang(&h["title"], lang);
-                items.push(json!({
-                    "code": format!("hint:{code}"),
-                    "text": title,
-                    "based_on": [primary_src.clone()],
-                    "src": primary_src,
-                }));
+                let rule = hint["rule"].as_str().unwrap_or_default();
+                let code = format!("hint:{rule}");
+                let finding = hint["gene"].as_str().or_else(|| hint["analyte"].as_str());
+                let item = json!({
+                    "code": code,
+                    "text": pick_lang(&hint["title"], lang),
+                    "based_on": [src],
+                    "src": src,
+                });
+                items.push(((code, Some((member_id, finding.map(str::to_owned)))), item));
             }
 
-            let (mut items, withheld) = visible_v2_rows(call, items).await?;
-            items.sort_unstable_by(|a, b| {
-                a["code"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .cmp(b["code"].as_str().unwrap_or_default())
-            });
-            if let Some(ref after_code) = after {
-                items.retain(|r| r["code"].as_str().unwrap_or_default() > after_code.as_str());
-            }
-            let more = items.len() > limit;
-            items.truncate(limit);
-            let codes: Vec<String> = items
-                .iter()
-                .filter_map(|r| r["code"].as_str().map(str::to_owned))
-                .collect();
-
-            let mut answer = Answer::new(Map::from_iter([
-                ("view".into(), json!("patterns")),
-                ("items".into(), json!(items)),
-            ]));
-            answer.pageable = Some("items");
-            answer.keyset = Some(Keyset { more, key: code_key });
+            let mut answer = page(call, &view, items, Withheld::default(), &backing)?;
             answer.not_assessed = not_assessed;
-            answer.audit_resources = Some(("family_pattern", codes));
-            answer.withheld = Some(Value::Object(withheld.as_map()));
-            answer.prune = false;
             Ok(answer)
         }
         _ => Err(v2::bad_input().into()),
@@ -685,12 +667,23 @@ async fn resolve_linked_profile(
     Err(unknown_record().into())
 }
 
+/// Retraction can remove edges; claiming a link can reveal an existing hidden relative.
+fn member_change_needs_sensitive(draft: &ChangeDraft) -> bool {
+    draft.op == ChangeOp::Retract
+        || matches!(
+            draft.fields.as_ref().and_then(|fields| fields.get("linked_profile")),
+            Some(Value::String(_))
+        )
+}
+
 async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<()> {
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
         return Err(v2::scope_missing().into());
     }
     let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
-    if has_sensitivity_labels(new_labels) && !ctx.permission.may_read_sensitive("read:records") {
+    if (member_change_needs_sensitive(draft) || has_sensitivity_labels(new_labels))
+        && !ctx.permission.may_read_sensitive("read:records")
+    {
         return Err(v2::scope_missing().into());
     }
     resolve_member_target(&mut *conn, ctx, draft).await?;
@@ -815,7 +808,7 @@ async fn prepare_member(
             link: LinkChange::Keep,
             linked_profile_id: None,
             before,
-            sensitive: was_sensitive,
+            sensitive: true,
         });
     }
 
@@ -913,6 +906,9 @@ async fn prepare_member(
         Some(Value::Null) => (LinkChange::Remove, None),
         Some(Value::String(raw)) => {
             let lid = resolve_linked_profile(&mut *conn, ctx.principal, secret, household_id, profile_id, raw).await?;
+            if family::link_is_taken(&mut *conn, profile_id, lid, old.as_ref().map(|row| row.id)).await? {
+                return Err(v2::bad_input().into());
+            }
             (LinkChange::To(lid), Some(lid))
         }
         Some(_) => return Err(v2::bad_input().into()),
@@ -933,7 +929,7 @@ async fn prepare_member(
     .normalized()
     .map_err(|_| v2::bad_input())?;
 
-    let is_sensitive = was_sensitive || !sensitivity.is_empty();
+    let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
     before.retain(|k, _| patch.contains_key(k) || matches!(k.as_str(), "relationship" | "display_name"));
     Ok(MemberChange {
         target: old.as_ref().map(|r| r.id),
@@ -950,6 +946,9 @@ async fn apply_member(
     ctx: &ReviewContext<'_>,
     change: &McpChange,
 ) -> ToolResult<AppliedChange> {
+    if member_change_needs_sensitive(&change.draft) && !ctx.reviewer_permission.may_read_sensitive("read:records") {
+        return Err(v2::scope_missing().into());
+    }
     let profile_id = ctx.proposer.permission.profile.id;
     sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(profile_id)

@@ -607,6 +607,25 @@ async fn check_link(conn: &mut PgConnection, profile_id: Uuid, linked: Uuid) -> 
     Ok(())
 }
 
+/// Whether another current relative of this profile already links to the same profile.
+pub async fn link_is_taken(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    link: Uuid,
+    except: Option<Uuid>,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from family_member m join family_member_link l on l.family_member_id = m.id \
+         where m.profile_id = $1 and m.status = 'current' and l.linked_profile_id = $2 \
+         and m.id is distinct from $3)",
+    )
+    .bind(profile_id)
+    .bind(link)
+    .bind(except)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Insert a version (and its link). The caller has checked access.
 pub async fn add(
     conn: &mut PgConnection,
