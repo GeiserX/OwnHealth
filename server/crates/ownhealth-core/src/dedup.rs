@@ -469,6 +469,7 @@ pub async fn match_observation(
     // ones, only on their own date or instant.
     let date_only = |at: DateTime<Utc>| at.time() == chrono::NaiveTime::MIN;
     let mine = obs.effective_at.with_timezone(&Utc);
+    let my_titre = crate::titre::parse_titre(&obs.printed_value);
     for r in &rows {
         let their_lab: Option<String> = r.try_get("provider_name")?;
         if let (Some(a), Some(b)) = (lab, their_lab.as_deref())
@@ -486,7 +487,6 @@ pub async fn match_observation(
         let num = same_number(obs.value_num, r.try_get("value_num")?)
             .map(|eq| eq && obs.unit_ucum == r.try_get::<Option<String>, _>("unit_ucum").ok().flatten());
         let their_printed: String = r.try_get("printed_value").unwrap_or_default();
-        let my_titre = crate::titre::parse_titre(&obs.printed_value);
         let their_titre = crate::titre::parse_titre(&their_printed);
         let same_value = canon.or(num).unwrap_or_else(|| {
             if let (Some(a), Some(b)) = (&my_titre, &their_titre) {
@@ -496,6 +496,24 @@ pub async fn match_observation(
             }
         });
         if !same_value {
+            continue;
+        }
+        let method: Option<String> = r.try_get("method")?;
+        if method.as_deref().map(fold) != obs.method.as_deref().map(fold) {
+            continue;
+        }
+        let at: DateTime<Utc> = r.try_get("effective_at")?;
+        let same_time = time_known && at == mine;
+        let maybe_same_draw = match (time_known, date_only(at)) {
+            // date-only against date-only: the same printed date
+            (false, true) => at.date_naive() == mine.date_naive(),
+            // date-only against a stored time: one UTC day either side (the query's window)
+            (false, false) => true,
+            // a time against a stored date-only fact: the printed date is the local date of the time
+            (true, true) => at.date_naive() == obs.effective_at.date_naive(),
+            (true, false) => false,
+        };
+        if !same_time && !maybe_same_draw {
             continue;
         }
         let id: Uuid = r.try_get("id")?;
@@ -513,29 +531,13 @@ pub async fn match_observation(
                 reason: "comparator_differs".into(),
             });
         }
-        let method: Option<String> = r.try_get("method")?;
-        if method.as_deref().map(fold) != obs.method.as_deref().map(fold) {
-            continue;
-        }
-        let at: DateTime<Utc> = r.try_get("effective_at")?;
-        if time_known && at == mine {
+        if same_time {
             return Ok(ObservationMatch::Same { observation_id: id });
         }
-        let maybe_same_draw = match (time_known, date_only(at)) {
-            // date-only against date-only: the same printed date
-            (false, true) => at.date_naive() == mine.date_naive(),
-            // date-only against a stored time: one UTC day either side (the query's window)
-            (false, false) => true,
-            // a time against a stored date-only fact: the printed date is the local date of the time
-            (true, true) => at.date_naive() == obs.effective_at.date_naive(),
-            (true, false) => false,
-        };
-        if maybe_same_draw {
-            return Ok(ObservationMatch::Review {
-                observation_id: id,
-                reason: "collection_time_unknown".into(),
-            });
-        }
+        return Ok(ObservationMatch::Review {
+            observation_id: id,
+            reason: "collection_time_unknown".into(),
+        });
     }
     Ok(ObservationMatch::New)
 }

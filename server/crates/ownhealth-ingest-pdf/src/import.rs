@@ -496,7 +496,7 @@ async fn import_inner(
             continue;
         }
         if let Some(old) = old_rows.get(&cand.observation.alias_group) {
-            if same_value(old, &cand.observation) {
+            if same_edition_result(old, &cand.observation) {
                 insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;
                 if old.status == "provisional" && !provisional {
                     confirm_observation(&mut *conn, old.id).await?;
@@ -1343,6 +1343,9 @@ struct OldObs {
     value_cmp: Option<String>,
     unit_ucum: Option<String>,
     printed_value: Option<String>,
+    printed_ref_range: Option<String>,
+    interpretation: Option<String>,
+    printed_flag: Option<String>,
     document_id: Option<Uuid>,
 }
 
@@ -1354,13 +1357,17 @@ fn old_obs(r: &sqlx::postgres::PgRow) -> Result<OldObs> {
         value_cmp: r.try_get("value_cmp")?,
         unit_ucum: r.try_get("unit_ucum")?,
         printed_value: r.try_get("printed_value")?,
+        printed_ref_range: r.try_get("printed_ref_range")?,
+        interpretation: r.try_get("interpretation")?,
+        printed_flag: r.try_get("printed_flag")?,
         document_id: r.try_get("document_id")?,
     })
 }
 
 async fn observations_of(conn: &mut PgConnection, document_id: Uuid) -> Result<HashMap<String, OldObs>> {
     let rows = sqlx::query(
-        "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, document_id from observation \
+        "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, printed_ref_range, \
+         interpretation, printed_flag, document_id from observation \
          where document_id = $1 and status in ('current', 'provisional')",
     )
     .bind(document_id)
@@ -1417,7 +1424,8 @@ async fn earlier_edition(
 
 async fn duplicate(conn: &mut PgConnection, obs: &ObservationIn, document_id: Uuid) -> Result<Option<OldObs>> {
     let row = sqlx::query(
-        "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, document_id from observation \
+        "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, printed_ref_range, \
+         interpretation, printed_flag, document_id from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
          and (effective_at at time zone 'UTC')::date = ($3 at time zone 'UTC')::date \
          and document_id is distinct from $4 order by recorded_at desc limit 1",
@@ -1429,6 +1437,26 @@ async fn duplicate(conn: &mut PgConnection, obs: &ObservationIn, document_id: Uu
     .fetch_optional(conn)
     .await?;
     row.as_ref().map(old_obs).transpose()
+}
+
+fn same_edition_result(old: &OldObs, new: &ObservationIn) -> bool {
+    if !same_value(old, new) || old.interpretation != new.interpretation || old.printed_flag != new.printed_flag {
+        return false;
+    }
+    if old.printed_ref_range == new.printed_ref_range {
+        return true;
+    }
+    match (
+        old.printed_ref_range
+            .as_deref()
+            .and_then(ownhealth_normalize::parse_titre),
+        new.printed_ref_range
+            .as_deref()
+            .and_then(ownhealth_normalize::parse_titre),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn same_value(old: &OldObs, new: &ObservationIn) -> bool {
@@ -1514,6 +1542,9 @@ mod same_value_tests {
             value_cmp: None,
             unit_ucum: Some("mg/dL".into()),
             printed_value: Some("10".into()),
+            printed_ref_range: None,
+            interpretation: None,
+            printed_flag: None,
             document_id: None,
         };
         let new_lt10 = obs_in(Some(Decimal::from(10)), Some("<"), "<10", Some("mg/dL"));
@@ -1526,6 +1557,9 @@ mod same_value_tests {
             value_cmp: None,
             unit_ucum: None,
             printed_value: Some("1/160".into()),
+            printed_ref_range: None,
+            interpretation: None,
+            printed_flag: None,
             document_id: None,
         };
         let new_titre_colon = obs_in(None, None, "1:160", None);
@@ -1536,5 +1570,36 @@ mod same_value_tests {
             !same_value(&old_titre, &new_titre_lt),
             "<1/160 and 1/160 must not merge"
         );
+    }
+    #[test]
+    fn equal_titres_are_an_amended_result_when_the_range_or_flag_changes() {
+        let old = OldObs {
+            id: Uuid::nil(),
+            status: "provisional".into(),
+            value_num: None,
+            value_cmp: None,
+            unit_ucum: None,
+            printed_value: Some("1/160".into()),
+            printed_ref_range: Some("<1/80".into()),
+            interpretation: Some("A".into()),
+            printed_flag: None,
+            document_id: None,
+        };
+        let mut final_report = obs_in(None, None, "1:160", None);
+        final_report.printed_ref_range = Some("<1:80".into());
+        final_report.interpretation = Some("A".into());
+        assert!(same_edition_result(&old, &final_report));
+
+        final_report.printed_ref_range = Some("≤1/160".into());
+        assert!(same_value(&old, &final_report));
+        assert!(!same_edition_result(&old, &final_report), "changed reference range");
+
+        final_report.printed_ref_range.clone_from(&old.printed_ref_range);
+        final_report.interpretation = Some("N".into());
+        assert!(!same_edition_result(&old, &final_report), "changed interpretation");
+
+        final_report.interpretation.clone_from(&old.interpretation);
+        final_report.printed_flag = Some("*".into());
+        assert!(!same_edition_result(&old, &final_report), "changed printed flag");
     }
 }

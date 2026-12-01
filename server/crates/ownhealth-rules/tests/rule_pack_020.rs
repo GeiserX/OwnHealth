@@ -447,3 +447,45 @@ async fn piperine_shows_as_a_cyp2c9_inhibitor_on_a_warfarin_check() -> R {
     tx.rollback().await?;
     Ok(())
 }
+
+#[test]
+fn censored_points_do_not_drive_reference_change_baseline_or_slope() -> R {
+    let ldl = rule("rcv.ldl_c")?;
+    let slope = rule("trend.hba1c.rise")?;
+    let usual = rule("baseline.personal")?;
+    let history = [
+        pt("2025-01-01", "70", None, None),
+        pt("2025-02-01", "80", None, None),
+        pt("2025-03-01", "90", None, None),
+    ];
+    assert!(
+        trend(&slope, &history).is_some(),
+        "the measured series triggers the slope rule"
+    );
+    let mut limit = pt("2025-04-01", "180", None, None);
+    limit.comparator = Some("<".into());
+    let mut results = history.to_vec();
+    results.push(limit.clone());
+    assert!(rcv(&ldl, &results).is_none(), "the latest limit cannot trigger RCV");
+    assert!(
+        trend(&slope, &results).is_none(),
+        "a new limit cannot trigger a slope alert"
+    );
+    assert!(
+        baseline(&usual, &ldl, &results).is_none(),
+        "a limit is outside no baseline band"
+    );
+
+    let exact = pt("2025-05-01", "125", None, None);
+    results.push(exact.clone());
+    assert_eq!(rcv(&ldl, &results), rcv(&ldl, &[history[2].clone(), exact.clone()]));
+    assert_eq!(
+        baseline(&usual, &ldl, &results),
+        baseline(&usual, &ldl, &[history.to_vec(), vec![exact.clone()]].concat())
+    );
+    assert_eq!(
+        trend(&slope, &results),
+        trend(&slope, &[history.to_vec(), vec![exact]].concat())
+    );
+    Ok(())
+}

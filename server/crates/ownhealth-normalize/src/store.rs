@@ -438,34 +438,13 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let sex = row.sex_at_birth.as_deref();
         let age_then = age(row.birth_date, row.effective_date);
         let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
-        let mut range = None;
-        if r.ref_low.is_some() || r.ref_high.is_some() {
-            let applies = r
-                .ref_applies
-                .clone()
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| Value::Object(Map::new()));
-            let mut stored = RefRange {
-                low: r.ref_low,
-                high: r.ref_high,
-                text: r.printed_ref_range.clone().unwrap_or_default(),
-                applies_to: applies,
-                low_inclusive: true,
-                high_inclusive: true,
-                text_code: None,
-            };
-            if let Some(pr) = printed_range {
-                // keep exclusive bounds and text codes as printed
-                if let Some(again) = reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then)?
-                    && (again.low, again.high) == (r.ref_low, r.ref_high)
-                {
-                    stored = again;
-                }
-            }
-            range = Some(stored);
+        let range = if r.ref_low.is_some() || r.ref_high.is_some() {
+            Some(crate::text::stored_numeric_range(r, lang))
         } else if let Some(pr) = printed_range {
-            range = reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then)?;
-        }
+            reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then)?
+        } else {
+            None
+        };
         // a structured source's LOINC and UCUM code are truth: keep them, whoever accepted the row
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
         let received = r.accepted_by == "import" || fhir_import;

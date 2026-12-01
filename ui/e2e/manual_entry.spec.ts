@@ -485,14 +485,14 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 
 	const cmpGroup = form.getByRole('group', { name: 'Comparador' });
 
-	// 1. Comparator selector sync + conflict recovery + range error a11y + "<10" with high bound 14 -> flag N
+	// 1. Typing and changing a comparator, plus a one-sided range.
 	await expect(form.getByLabel('Nombre tal como aparece')).toBeFocused();
 	await form.getByLabel('Nombre tal como aparece').fill('Factor reumatoide sintético');
 	await cmpGroup.getByRole('button', { name: '>', exact: true }).click();
 	await form.getByLabel('Valor', { exact: true }).fill('<10');
-	// Conflict: ">" selected while "<10" typed -> clicking "<" resolves validity immediately
 	await cmpGroup.getByRole('button', { name: '<', exact: true }).click();
 	await expect(cmpGroup.getByRole('button', { name: '<', exact: true })).toHaveAttribute('aria-pressed', 'true');
+	await expect(form.getByLabel('Valor', { exact: true })).toHaveValue('10');
 	await expect(form.getByLabel('Valor', { exact: true })).toHaveJSProperty('validity.valid', true);
 	await form.getByLabel('Unidad').fill('UI/mL');
 	await form.getByLabel('Fecha').fill('2025-03-01');
@@ -570,11 +570,23 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	expect(leucoItem!.value).toBe(1.234);
 	expect(leucoItem!.interpretation).toBe('N');
 
+	// Add an earlier measurement so treating the current bound as a measurement would show a change.
+	await form.getByLabel('Nombre tal como aparece').fill('Factor reumatoide sintético');
+	await form.getByLabel('Valor', { exact: true }).fill('5');
+	await form.getByLabel('Unidad').fill('UI/mL');
+	await form.getByLabel('Fecha').fill('2025-02-01');
+	done = page.waitForResponse(isManual);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+
 	// Open trend view for "<10" -> shows <10, range ≤ 14, and in-range status chip in the status cell
 	await rfRow.getByRole('link').click();
 	await expect(page.locator('.kv .big')).toHaveText('<10');
 	await expect(page.locator('table tbody tr').first()).toContainText('≤ 14');
 	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('En rango');
+	const changeCard = page.locator('.card', { has: page.getByRole('heading', { name: '¿Es real el último cambio?' }) });
+	await expect(changeCard).toBeVisible();
+	await expect(changeCard.getByText('Cambio', { exact: true })).toHaveCount(0);
 
 	// Open trend view for "Negativo" -> shows Negativo as text, NO numeric svg chart plotted as 0
 	await page.locator('a.btn[href="/biomarkers"]').click();
@@ -591,4 +603,43 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	await expect(page.locator('main svg[role="group"]')).toHaveCount(0);
 	await expect(page.locator('table tbody tr').first()).toContainText('<1/80');
 	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('A');
+});
+
+test('the comparator controls follow a labelled titre and clear for a qualitative result', async ({ page }) => {
+	await page.goto('/biomarkers?lang=es');
+	await page.getByRole('button', { name: 'Añadir un valor' }).click();
+	const form = page.getByRole('form', { name: 'Añadir a mano' });
+	const value = form.getByLabel('Valor', { exact: true });
+	const cmp = (name: string) => form.getByRole('group', { name: 'Comparador' })
+		.getByRole('button', { name, exact: true });
+	await expect(value).toHaveAttribute('maxlength', '100');
+	await value.fill('Negativo (<1/80)');
+	await expect(cmp('<')).toHaveAttribute('aria-pressed', 'true');
+	await cmp('>').click();
+	await expect(value).toHaveValue('Negativo (>1/80)');
+	await expect(cmp('>')).toHaveAttribute('aria-pressed', 'true');
+	await cmp('=').click();
+	await expect(value).toHaveValue('Negativo (1/80)');
+	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
+	await value.fill('80');
+	await cmp('>').click();
+	await value.fill('=1/80');
+	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
+	await cmp('<').click();
+	await expect(value).toHaveValue('1/80');
+	await value.fill('Negativo');
+	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
+	await expect(cmp('>')).toBeDisabled();
+	await expect(form.getByLabel('Unidad')).toBeDisabled();
+
+	await value.fill('Negativo (<1/80)');
+	await cmp('>').click();
+	await form.getByLabel('Nombre tal como aparece').fill('Anticuerpo sintético con etiqueta');
+	await form.getByLabel('Rango en texto').fill('Negativo');
+	await form.getByLabel('Fecha').fill('2025-03-06');
+	const done = page.waitForResponse((r) => r.url().includes('/manual-observations') && r.request().method() === 'POST');
+	await form.getByRole('button', { name: 'Guardar', exact: true }).click();
+	const response = await done;
+	expect(response.ok()).toBe(true);
+	expect(response.request().postDataJSON()).toMatchObject({ value: 'Negativo (>1/80)', value_cmp: '>' });
 });

@@ -1,6 +1,5 @@
 // Entering records by hand (ManualEntry.svelte): the fields each kind asks for, the body a form sends,
 // and the half-typed forms kept per kind while the person switches between kinds.
-import { decimalText } from './format.ts';
 import { visitPeriod } from './visit.ts';
 
 export type EntryKind = 'observation' | 'medication' | 'condition' | 'allergy' | 'immunization' | 'visit' | 'procedure' | 'smoking';
@@ -262,14 +261,29 @@ export function displayComparator(c: string | null | undefined): string {
 	}
 }
 
+export const MANUAL_RESULT_MAX_LENGTH = 100;
+
+const WHITESPACE = /\p{White_Space}/u;
+
+function trimEdges(s: string, member: (c: string) => boolean): string {
+	let start = 0;
+	let end = s.length;
+	while (start < end && member(s[start])) start++;
+	while (end > start && member(s[end - 1])) end--;
+	return s.slice(start, end);
+}
+
+function trimSpace(s: string): string {
+	return trimEdges(s, (c) => WHITESPACE.test(c));
+}
+
+function foldResult(s: string): string {
+	return trimSpace(s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/\p{White_Space}+/gu, ' '));
+}
+
 function foldWord(s: string): string {
-	return s
-		.normalize('NFD')
-		.replace(/[\u0300-\u036f]/g, '')
-		.toLowerCase()
-		.replace(/\s+/g, ' ')
-		.trim()
-		.replace(/^[() ]+|[() ]+$/g, '');
+	const text = trimEdges(foldResult(s), (c) => ' .:*'.includes(c));
+	return trimEdges(text, (c) => '() '.includes(c));
 }
 
 const QUALITATIVE_WORDS = new Set([
@@ -290,46 +304,77 @@ const QUALITATIVE_WORDS = new Set([
 	'trazas', 'indicios', 'trace', 'traces', 'spuren', 'tracce', 'vestigios', 'tracos'
 ]);
 
-const BARE_TITRE_RE = /^(<=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*([1-9]\d*)$/;
-const LABELLED_TITRE_RE = /^(negativ[oa]|negatiu|negative|negatif|neg|positiv[oa]|positiu|positive|positif|pos|no\s+reactiv[oa]|no\s+reactiu|non[- ]?reactive|nicht\s+reaktiv|non\s+reactif|non\s+reattiv[oa]|nao\s+reativ[oa]|reactiv[oa]|reactive|reaktiv|reactif|reactiu|reattiv[oa]|reativ[oa])\s*[: ]?\s*(\()?\s*(<=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*([1-9]\d*)\s*(\))?$/;
-const CMP_PREFIX_RE = /^(<=|>=|=<|=>|≤|≥|<|>)\s*(.+)$/;
-const MANUAL_NUM_SRC = '[+-−]?(?:\\d+(?:[.,]\\d+)?|[.,]\\d+)';
-const TEXT_RANGE_ONE_RE = new RegExp(`^(<=|>=|=<|=>|≤|≥|<|>)\\s*(${MANUAL_NUM_SRC})$`);
-const TEXT_RANGE_SPAN_RE = new RegExp(`^(${MANUAL_NUM_SRC})\\s*(?:-|–|—)\\s*(${MANUAL_NUM_SRC})$`);
+const BARE_TITRE_RE = /^(<=|>=|=<|=>|≤|≥|<|>|=)? *1 *[/∶:] *([1-9]\d*)$/;
+const LABELLED_TITRE_RE = /^([\p{L} -]+?) *:? *(\()? *(<=|>=|=<|=>|≤|≥|<|>|=)? *1 *[/∶:] *([1-9]\d*) *(\))?$/u;
+const TITRE_FLAG_TAIL = / *(?:\*+|[↑↓]|\([hl+-]\)|\b[hl]\b) *$/;
+const NON_TITRE_WORDS = new Set(['-', 'trazas', 'indicios', 'trace', 'traces', 'spuren', 'tracce', 'vestigios', 'tracos']);
+const CMP_PREFIX_RE = /^(<=|>=|=<|=>|≤|≥|<|>)([\s\S]*)$/;
+const TITRE_VALUE_RE = /(?:(?:<=|>=|=<|=>|≤|≥|<|>|=)\p{White_Space}*)?(1\p{White_Space}*[/∶:]\p{White_Space}*[1-9]\d*)/u;
+const MANUAL_NUM_SRC = '[+-−]?(?:\\d+(?:[.,]\\d*)?|[.,]\\d+)';
+const MANUAL_NUM_RE = new RegExp('^' + MANUAL_NUM_SRC + '$');
+const TEXT_RANGE_ONE_RE = new RegExp('^(<=|>=|=<|=>|≤|≥|<|>)\\p{White_Space}*(' + MANUAL_NUM_SRC + ')$', 'u');
+const TEXT_RANGE_SPAN_RE = new RegExp('^(' + MANUAL_NUM_SRC + ')\\p{White_Space}*(?:-|–|—)\\p{White_Space}*(' + MANUAL_NUM_SRC + ')$', 'u');
 
-function parseTitreUi(raw: string): { labelled: boolean; comparator: Comparator | null } | null {
-	const f = raw
-		.normalize('NFD')
-		.replace(/[\u0300-\u036f]/g, '')
-		.toLowerCase()
-		.replace(/\s+/g, ' ')
-		.trim();
-	if (!f) return null;
+function manualDecimal(raw: string): string | null {
+	const text = trimSpace(raw);
+	if (!MANUAL_NUM_RE.test(text)) return null;
+	const normalized = text.replace(/^\+/, '').replace('−', '-').replace(',', '.');
+	const [whole, fraction = ''] = normalized.split('.');
+	const digits = whole.replace('-', '') + fraction;
+	if (fraction.length > 28 || BigInt(digits) > 79228162514264337593543950335n) return null;
+	return normalized.endsWith('.') ? whole : normalized;
+}
+
+function decimalOrder(low: string, high: string): boolean {
+	const scale = Math.max(low.split('.')[1]?.length ?? 0, high.split('.')[1]?.length ?? 0);
+	const scaled = (s: string) => {
+		const [whole, fraction = ''] = s.split('.');
+		return BigInt(whole + fraction.padEnd(scale, '0'));
+	};
+	return scaled(low) < scaled(high);
+}
+
+function fitsTitreDenominator(den: string): boolean {
+	const max = '18446744073709551615';
+	return den.length < max.length || (den.length === max.length && den <= max);
+}
+
+function parseTitreUi(raw: string): { labelled: boolean; operator: string | undefined } | null {
+	const f = trimSpace(foldResult(raw).replace(TITRE_FLAG_TAIL, ''));
 	const bare = BARE_TITRE_RE.exec(f);
-	if (bare) return { labelled: false, comparator: normalizeComparator(bare[1]) };
+	if (bare && fitsTitreDenominator(bare[2])) return { labelled: false, operator: bare[1] };
 	const lab = LABELLED_TITRE_RE.exec(f);
-	if (lab && Boolean(lab[2]) === Boolean(lab[5])) {
-		return { labelled: true, comparator: normalizeComparator(lab[3]) };
+	if (lab && Boolean(lab[2]) === Boolean(lab[5]) && fitsTitreDenominator(lab[4])) {
+		const label = lab[1].trim();
+		if (QUALITATIVE_WORDS.has(label) && !NON_TITRE_WORDS.has(label)) {
+			return { labelled: true, operator: lab[3] };
+		}
 	}
 	return null;
 }
 
-/** Leading inline comparator typed into the value box (for numbers or bare titres), or null. */
+/** The comparator typed into the value box, including inside a labelled titre. */
 export function inlineComparator(raw: string): Comparator | null {
-	const v = raw.trim();
-	if (!v) return null;
+	if (raw.length > MANUAL_RESULT_MAX_LENGTH) return null;
+	const v = trimSpace(raw);
 	const titre = parseTitreUi(v);
-	if (titre) return titre.comparator;
-	const m = CMP_PREFIX_RE.exec(v);
-	return m ? normalizeComparator(m[1]) : null;
+	if (titre) return normalizeComparator(titre.operator);
+	return normalizeComparator(CMP_PREFIX_RE.exec(v)?.[1]);
 }
 
-/** Remove a leading inline comparator prefix from the value box so the selector owns it cleanly. */
+/** Remove the typed comparator before a selector change, keeping the titre label and flag. */
 export function stripInlineComparator(raw: string): string {
-	const v = raw.trim();
-	if (!v) return raw;
+	if (raw.length > MANUAL_RESULT_MAX_LENGTH) return raw;
+	const v = trimSpace(raw);
+	if (parseTitreUi(v)?.operator) return v.replace(TITRE_VALUE_RE, '$1');
 	const m = CMP_PREFIX_RE.exec(v);
-	return m ? m[2].trim() : raw;
+	return m ? trimSpace(m[2]) : raw;
+}
+
+/** A labelled titre carries the selector's operator next to the dilution in the printed text. */
+export function applyLabelledTitreComparator(raw: string, comparator: Comparator): string | null {
+	if (raw.length > MANUAL_RESULT_MAX_LENGTH || !parseTitreUi(raw)?.labelled) return null;
+	return raw.replace(TITRE_VALUE_RE, (_match, dilution: string) => comparator + dilution);
 }
 
 export type ParsedManualValue =
@@ -342,7 +387,8 @@ export type ParsedManualValue =
  * a qualitative word in any shipped UI language, or a serology titre (`1/160`, `<1/80`, `Positivo 1/320`).
  */
 export function parseManualValue(raw: string, selectedCmp?: Comparator | null): ParsedManualValue | null {
-	const v = raw.trim();
+	if (raw.length > MANUAL_RESULT_MAX_LENGTH) return null;
+	const v = trimSpace(raw);
 	if (!v) return null;
 	const extCmp = normalizeComparator(selectedCmp);
 	if (QUALITATIVE_WORDS.has(foldWord(v))) {
@@ -351,16 +397,17 @@ export function parseManualValue(raw: string, selectedCmp?: Comparator | null): 
 	}
 	const titre = parseTitreUi(v);
 	if (titre) {
-		if (titre.labelled && !titre.comparator && extCmp) return null;
-		if (titre.comparator && extCmp && titre.comparator !== extCmp) return null;
-		const cmp = titre.comparator ?? extCmp;
-		const text = !titre.comparator && extCmp ? `${extCmp}${v}` : v;
+		const inlineCmp = normalizeComparator(titre.operator);
+		if (extCmp && (titre.operator === '=' || (titre.labelled && !inlineCmp))) return null;
+		if (inlineCmp && extCmp && inlineCmp !== extCmp) return null;
+		const cmp = inlineCmp ?? extCmp;
+		const text = !inlineCmp && extCmp ? extCmp + v : v;
 		return { kind: 'titre', text, comparator: cmp };
 	}
 	const m = CMP_PREFIX_RE.exec(v);
 	const inlineCmp = m ? normalizeComparator(m[1]) : null;
-	const rest = m ? m[2].trim() : v;
-	const dec = decimalText(rest);
+	const rest = m ? trimSpace(m[2]) : v;
+	const dec = manualDecimal(rest);
 	if (dec == null) return null;
 	if (inlineCmp && extCmp && inlineCmp !== extCmp) return null;
 	return { kind: 'number', value: dec, comparator: inlineCmp ?? extCmp };
@@ -378,22 +425,25 @@ export function validateRefRange(
 	isTextResult = false
 ): RefRangeCheck {
 	if (mode === 'text') {
-		const t = textRaw.trim();
+		if (textRaw.length > MANUAL_RESULT_MAX_LENGTH) {
+			return { ok: false, errKey: 'err_ref_text', field: 'ref_text' };
+		}
+		const t = trimSpace(textRaw);
 		if (!t) return { ok: true, ref_low: null, ref_high: null, ref_text: null };
 		if (QUALITATIVE_WORDS.has(foldWord(t)) || parseTitreUi(t) != null) {
 			return { ok: true, ref_low: null, ref_high: null, ref_text: t };
 		}
 		if (!isTextResult) {
 			const one = TEXT_RANGE_ONE_RE.exec(t);
-			if (one && decimalText(one[2]) != null) {
+			if (one && manualDecimal(one[2]) != null) {
 				return { ok: true, ref_low: null, ref_high: null, ref_text: t };
 			}
 			const span = TEXT_RANGE_SPAN_RE.exec(t);
 			if (span) {
-				const lo = decimalText(span[1]);
-				const hi = decimalText(span[2]);
+				const lo = manualDecimal(span[1]);
+				const hi = manualDecimal(span[2]);
 				if (lo != null && hi != null) {
-					if (Number(lo) >= Number(hi)) return { ok: false, errKey: 'err_ref_order', field: 'ref_text' };
+					if (!decimalOrder(lo, hi)) return { ok: false, errKey: 'err_ref_order', field: 'ref_text' };
 					return { ok: true, ref_low: null, ref_high: null, ref_text: t };
 				}
 			}
@@ -402,11 +452,11 @@ export function validateRefRange(
 	}
 	const loStr = lowRaw.trim();
 	const hiStr = highRaw.trim();
-	const lo = loStr ? decimalText(loStr) : null;
+	const lo = loStr ? manualDecimal(loStr) : null;
 	if (loStr && lo == null) return { ok: false, errKey: 'err_decimal', field: 'ref_low' };
-	const hi = hiStr ? decimalText(hiStr) : null;
+	const hi = hiStr ? manualDecimal(hiStr) : null;
 	if (hiStr && hi == null) return { ok: false, errKey: 'err_decimal', field: 'ref_high' };
-	if (lo != null && hi != null && Number(lo) >= Number(hi)) {
+	if (lo != null && hi != null && !decimalOrder(lo, hi)) {
 		return { ok: false, errKey: 'err_ref_order', field: 'ref_bounds' };
 	}
 	return { ok: true, ref_low: lo, ref_high: hi, ref_text: null };

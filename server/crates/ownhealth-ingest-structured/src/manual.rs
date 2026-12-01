@@ -4,9 +4,11 @@
 
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use ownhealth_core::observations::{
-    CommitOptions, Committed, Observation, ObservationIn, commit_observation, supersede_observation,
+    CommitOptions, Committed, Observation, ObservationIn, commit_observation, get_observation_for_profile,
+    supersede_observation,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef};
+use ownhealth_core::titre::manual_text_code;
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize as normalize;
 pub use ownhealth_normalize::normalize_comparator;
@@ -71,11 +73,17 @@ pub enum ManualValueKind {
     },
 }
 
+/// Maximum raw length of a value or printed reference in the manual-entry form.
+pub const MANUAL_RESULT_MAX_LENGTH: usize = 100;
+
 /// Parse and validate a hand-entered observation value: a number (with optional leading or separate
 /// comparator), a qualitative result in any shipped UI language, or a serology titre (`1/160`, `<1/80`,
 /// `Positivo 1/320`). Uses one authoritative exact decimal parse (`parse_manual_decimal`) and never
 /// falls back to lab-report thousands-separator heuristics.
 pub fn parse_manual_value(value: &str, value_cmp: Option<&str>) -> std::result::Result<ManualValueKind, &'static str> {
+    if value.len() > MANUAL_RESULT_MAX_LENGTH && value.encode_utf16().count() > MANUAL_RESULT_MAX_LENGTH {
+        return Err("The value must be at most 100 characters.");
+    }
     let v = value.trim();
     if v.is_empty() {
         return Err(
@@ -86,8 +94,7 @@ pub fn parse_manual_value(value: &str, value_cmp: Option<&str>) -> std::result::
         Some(c) => Some(normalize_comparator(c).ok_or("Comparator must be <, <=, >, or >=.")?),
         None => None,
     };
-    let folded = normalize::tables::fold(v);
-    if let Some(code) = normalize::text::text_code(normalize::tables::strip_chars(folded.trim(), "() ")) {
+    if let Some(code) = manual_text_code(v) {
         if ext_cmp.is_some() {
             return Err("A comparator cannot be used with a text result.");
         }
@@ -97,6 +104,9 @@ pub fn parse_manual_value(value: &str, value_cmp: Option<&str>) -> std::result::
         });
     }
     if let Some(titre) = normalize::parse_titre(v) {
+        if titre.comparator.is_none() && v.starts_with('=') && ext_cmp.is_some() {
+            return Err("Comparator does not match the value prefix.");
+        }
         if titre.label.is_some() && titre.comparator.is_none() && ext_cmp.is_some() {
             return Err("A comparator cannot be used with a text result.");
         }
@@ -181,11 +191,26 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         return Err(Error::Invalid(why.into()));
     }
     let parsed_value = if input.value_code.is_none() {
-        Some(parse_manual_value(input.value.trim(), input.value_cmp).map_err(|e| Error::Invalid(e.into()))?)
+        Some(parse_manual_value(input.value, input.value_cmp).map_err(|e| Error::Invalid(e.into()))?)
     } else {
         None
     };
+    if input
+        .ref_text
+        .is_some_and(|r| r.encode_utf16().count() > MANUAL_RESULT_MAX_LENGTH)
+    {
+        return Err(Error::Invalid(
+            "The reference range must be at most 100 characters.".into(),
+        ));
+    }
     let ref_text = input.ref_text.map(str::trim).filter(|s| !s.is_empty());
+    if input.value_code.is_some()
+        && (input.value_cmp.is_some() || ref_text.is_some() || input.ref_low.is_some() || input.ref_high.is_some())
+    {
+        return Err(Error::Invalid(
+            "Coded answers cannot have comparators or reference ranges.".into(),
+        ));
+    }
     if ref_text.is_some() && (input.ref_low.is_some() || input.ref_high.is_some()) {
         return Err(Error::Invalid(
             "Send either numeric reference bounds or a text reference range, not both.".into(),
@@ -266,27 +291,21 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
     } else if let Some(prev) = input.previous {
         let pr = prev.printed_ref_range.clone();
         let applies = prev.ref_applies.clone().filter(|v| !v.is_null());
+        let document_lang: Option<String> = if let Some(id) = prev.document_id {
+            sqlx::query_scalar("select language from document where id = $1")
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten()
+        } else {
+            None
+        };
+        let range_lang = document_lang.as_deref().unwrap_or(&lang);
         let r = if prev.ref_low.is_some() || prev.ref_high.is_some() {
-            let mut kept = normalize::RefRange {
-                low: prev.ref_low,
-                high: prev.ref_high,
-                text: pr.clone().unwrap_or_default(),
-                applies_to: applies.clone().unwrap_or_else(|| json!({})),
-                low_inclusive: true,
-                high_inclusive: true,
-                text_code: None,
-            };
-            if let Some(pr_str) = pr.as_deref()
-                && let Some(parsed) = normalize::parse_manual_range(pr_str)
-                && (parsed.low, parsed.high) == (prev.ref_low, prev.ref_high)
-            {
-                kept.low_inclusive = parsed.low_inclusive;
-                kept.high_inclusive = parsed.high_inclusive;
-            }
-            Some(kept)
+            Some(normalize::text::stored_numeric_range(prev, range_lang))
         } else if let Some(pr_str) = pr.as_deref().filter(|s| !s.trim().is_empty()) {
             normalize::parse_manual_range(pr_str).or_else(|| {
-                normalize::parse_range(pr_str, &lang, unit)
+                normalize::parse_range(pr_str, range_lang, prev.printed_unit.as_deref())
                     .ok()
                     .and_then(|rs| rs.into_iter().next())
             })
@@ -401,6 +420,15 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
 
 /// Commit one typed value. `corrects` names the observation this one replaces (with `reason`).
 pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservation<'_>) -> Result<Committed> {
+    let previous = if let Some(id) = m.corrects {
+        Some(
+            get_observation_for_profile(&mut *conn, m.profile_id, id)
+                .await?
+                .ok_or_else(|| Error::NotFound("No such observation.".into()))?,
+        )
+    } else {
+        None
+    };
     let obs = prepare_manual_observation(
         conn,
         &ManualBuildIn {
@@ -417,7 +445,7 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
             category: m.category,
             loinc: m.loinc,
             value_code: m.value_code,
-            previous: None,
+            previous: previous.as_ref(),
         },
     )
     .await?;

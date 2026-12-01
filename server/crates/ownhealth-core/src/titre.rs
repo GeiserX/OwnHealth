@@ -24,12 +24,12 @@ static FLAG_TAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*(?:\*+|[↑↓]|\([hl+-]\)|\b[hl]\b)\s*$").expect("static regex"));
 
 static BARE_TITRE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?P<op><=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*(?P<den>[1-9]\d*)$").expect("static regex")
+    Regex::new(r"^(?P<op><=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*(?P<den>[1-9][0-9]*)$").expect("static regex")
 });
 
 static LABELLED_TITRE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?P<label>negativ[oa]|negatiu|negative|negatif|neg|positiv[oa]|positiu|positive|positif|pos|no\s+reactiv[oa]|no\s+reactiu|non[- ]?reactive|nicht\s+reaktiv|non\s+reactif|non\s+reattiv[oa]|nao\s+reativ[oa]|reactiv[oa]|reactive|reaktiv|reactif|reactiu|reattiv[oa]|reativ[oa])\s*[: ]?\s*(?:(?P<lp>\()\s*)?(?P<op><=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*(?P<den>[1-9]\d*)(?:\s*(?P<rp>\)))?$",
+        r"^(?P<label>[\p{L} -]+?)\s*[: ]?\s*(?:(?P<lp>\()\s*)?(?P<op><=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*(?P<den>[1-9][0-9]*)(?:\s*(?P<rp>\)))?$",
     )
     .expect("static regex")
 });
@@ -54,18 +54,31 @@ pub fn normalize_comparator(s: &str) -> Option<&'static str> {
     }
 }
 
-fn label_code(folded_label: &str) -> &'static str {
-    let l = folded_label.trim();
-    if l.starts_with("neg")
-        || l.starts_with("no ")
-        || l.starts_with("non")
-        || l.starts_with("nicht")
-        || l.starts_with("nao")
-    {
-        "negative"
-    } else {
-        "positive"
-    }
+/// Classify a normalized qualitative lab word.
+pub fn qualitative_code(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "negativo" | "negativa" | "negatiu" | "negative" | "negativ" | "negatif" | "neg" | "-" | "no reactivo"
+        | "no reactiva" | "non-reactive" | "nonreactive" | "non reactive" | "nicht reaktiv" | "non reactif"
+        | "no reactiu" | "non reattivo" | "non reattiva" | "nao reativo" | "nao reativa" => "negative",
+        "positivo" | "positiva" | "positiu" | "positive" | "positiv" | "positif" | "pos" | "+" | "++" | "+++"
+        | "++++" | "reactivo" | "reactiva" | "reactive" | "reaktiv" | "reactif" | "reactiu" | "reattivo"
+        | "reattiva" | "reativo" | "reativa" | "detectado" | "detectable" | "detected" | "nachweisbar" | "detecte"
+        | "detectat" | "rilevato" | "detetado" | "presente" | "present" => "positive",
+        "indetectable" | "indetetavel" | "indetectavel" | "no detectado" | "no detectable" | "no detectat"
+        | "not detected" | "undetectable" | "nicht nachweisbar" | "non detecte" | "non rilevato" | "non rilevabile"
+        | "nao detetado" | "nao detectado" | "absence" | "absent" | "ausencia" | "ausente" | "assente" => {
+            "not_detected"
+        }
+        "trazas" | "indicios" | "trace" | "traces" | "spuren" | "tracce" | "vestigios" | "tracos" => "trace",
+        _ => return None,
+    })
+}
+
+/// Classify the qualitative words accepted by the manual-entry form.
+pub fn manual_text_code(raw: &str) -> Option<&'static str> {
+    let folded = fold_titre(raw);
+    let text = folded.trim_matches([' ', '.', ':', '*']);
+    qualitative_code(text.trim_matches(['(', ')', ' ']))
 }
 
 /// Parse a serology dilution titre (`1/160`, `1:320`, `<1/80`, `≤ 1/40`, `Positivo 1/320`, `Negativo (<1/80)`).
@@ -90,10 +103,15 @@ pub fn parse_titre(printed: &str) -> Option<ParsedTitre> {
         if m.name("lp").is_some() != m.name("rp").is_some() {
             return None;
         }
+        let label = match qualitative_code(m["label"].trim())? {
+            "positive" => "positive",
+            "negative" | "not_detected" => "negative",
+            _ => return None,
+        };
         let cmp = m.name("op").and_then(|o| normalize_comparator(o.as_str()));
         let den: u64 = m["den"].parse().ok()?;
         return Some(ParsedTitre {
-            label: Some(label_code(&m["label"])),
+            label: Some(label),
             comparator: cmp,
             denominator: den,
         });

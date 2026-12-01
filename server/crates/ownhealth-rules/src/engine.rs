@@ -97,6 +97,9 @@ impl Point {
     }
 
     pub fn comparable(&self) -> Option<Decimal> {
+        if self.comparator.is_some() {
+            return None;
+        }
         self.canonical.or(self.value)
     }
 
@@ -520,10 +523,8 @@ fn severity(rule: &Map<String, Value>, default: i64) -> i64 {
 
 /// `_rcv(rule, pts)`.
 pub fn rcv(rule: &Map<String, Value>, pts: &[Point]) -> Option<Map<String, Value>> {
-    if pts.len() < 2 {
-        return None;
-    }
-    let (a, b) = (&pts[pts.len() - 2], &pts[pts.len() - 1]);
+    let (b, before) = pts.split_last()?;
+    let a = before.iter().rev().find(|p| p.comparable().is_some())?;
     let (va, vb) = (a.comparable()?, b.comparable()?);
     // a lab or method switch is not judged as a change (the trend answers say so per point)
     if va.is_zero() || a.comparable_unit() != b.comparable_unit() || a.method_key() != b.method_key() {
@@ -561,6 +562,9 @@ pub fn rcv(rule: &Map<String, Value>, pts: &[Point]) -> Option<Map<String, Value
 
 /// `_trend(rule, pts)`.
 pub fn trend(rule: &Map<String, Value>, pts: &[Point]) -> Option<Map<String, Value>> {
+    if pts.last()?.comparator.is_some() {
+        return None;
+    }
     let n = usize::try_from(int(rule.get("points")).unwrap_or(3)).ok()?;
     let usable: Vec<&Point> = pts.iter().filter(|p| p.comparable().is_some()).collect();
     // one unit per series: a point the normalizer could not convert must not read as a jump; and one
