@@ -674,11 +674,17 @@ async fn pattern_cursor_pins_hint_evidence_to_the_first_page() -> R {
         .execute(&w.db.pool)
         .await?;
     let client = w.connect(&w.tok().await?).await?;
+    let text = |row: &Value| row["text"].as_str().unwrap_or_default().to_string();
+    let before = family_view(&client, json!({"profile": "alex", "view": "patterns"})).await?;
+    let original: std::collections::BTreeSet<String> = hints(&before).map(text).collect();
+    assert_eq!(original.len(), 2);
     let mut args = json!({"profile": "alex", "view": "patterns", "limit": 1});
+    let mut seen: Vec<String> = Vec::new();
     for _ in 0..3 {
         let page = family_view(&client, args.clone()).await?;
         args["cursor"] = page["next_cursor"].clone();
-        if hints(&page).next().is_some() {
+        seen.extend(hints(&page).map(text));
+        if !seen.is_empty() {
             break;
         }
     }
@@ -698,14 +704,18 @@ async fn pattern_cursor_pins_hint_evidence_to_the_first_page() -> R {
         None,
     )
     .await?;
-    for _ in 0..3 {
+    for _ in 0..4 {
         let page = family_view(&client, args.clone()).await?;
         assert!(hints(&page).all(|row| row["code"] != "hint:lab.ldl_fh"));
+        seen.extend(hints(&page).map(text));
         if page["next_cursor"].is_null() {
             break;
         }
         args["cursor"] = page["next_cursor"].clone();
     }
+    // The resumed pages carry the remaining original hint exactly once.
+    seen.sort();
+    assert_eq!(seen, original.into_iter().collect::<Vec<_>>());
     let fresh = family_view(&client, json!({"profile": "alex", "view": "patterns"})).await?;
     assert!(hints(&fresh).any(|row| row["code"] == "hint:lab.ldl_fh"));
     Ok(())
