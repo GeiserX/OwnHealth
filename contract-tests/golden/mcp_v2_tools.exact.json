@@ -491,10 +491,12 @@
         "reason": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 500
+          "maxLength": 500,
+          "pattern": "[^\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
         },
         "fields": {
-          "type": "object"
+          "type": "object",
+          "minProperties": 1
         },
         "based_on": {
           "type": "array",
@@ -577,6 +579,61 @@
                 },
                 "additionalProperties": false
               }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "fields"
+            ],
+            "not": {
+              "required": [
+                "target"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "correct"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "target",
+              "fields",
+              "reason"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "retract"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "target",
+              "reason"
+            ],
+            "not": {
+              "required": [
+                "fields"
+              ]
             }
           }
         }

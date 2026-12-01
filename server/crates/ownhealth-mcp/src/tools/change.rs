@@ -78,7 +78,7 @@ fn input_schema() -> Value {
         .read()
         .map_or_else(|_| Vec::new(), |domains| domains.values().copied().collect());
     let kinds: Vec<_> = specs.iter().map(|domain| domain.kind).collect();
-    let branches: Vec<_> = specs
+    let mut branches: Vec<_> = specs
         .iter()
         .map(|domain| {
             json!({
@@ -87,6 +87,20 @@ fn input_schema() -> Value {
             })
         })
         .collect();
+    branches.extend([
+        json!({
+            "if": {"properties": {"op": {"const": "add"}}},
+            "then": {"required": ["fields"], "not": {"required": ["target"]}}
+        }),
+        json!({
+            "if": {"properties": {"op": {"const": "correct"}}},
+            "then": {"required": ["target", "fields", "reason"]}
+        }),
+        json!({
+            "if": {"properties": {"op": {"const": "retract"}}},
+            "then": {"required": ["target", "reason"], "not": {"required": ["fields"]}}
+        }),
+    ]);
     json!({
         "type": "object",
         "required": ["profile", "request_id", "record_kind", "op"],
@@ -104,8 +118,14 @@ fn input_schema() -> Value {
                 },
                 "additionalProperties": false,
             },
-            "reason": {"type": "string", "minLength": 1, "maxLength": 500},
-            "fields": {"type": "object"},
+            "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500,
+                // Match Rust's str::trim, including whitespace outside ASCII.
+                "pattern": r"[^\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]",
+            },
+            "fields": {"type": "object", "minProperties": 1},
             "based_on": {
                 "type": "array",
                 "items": super::super::v2_contract::src_schema(),
@@ -153,6 +173,17 @@ fn unknown() -> crate::envelope::ToolError {
     )
 }
 
+fn contains_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(contains_nul),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key.contains('\0') || contains_nul(value)),
+        _ => false,
+    }
+}
+
 pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     use ownhealth_core::access::{live_mcp_principal, lock_own_permission};
     use ownhealth_core::audit::write_audit;
@@ -169,7 +200,11 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     let mut args = call.args.clone();
     args.shift_remove("request_id");
     args.shift_remove("profile");
-    let mut draft: ChangeDraft = serde_json::from_value(Value::Object(args)).map_err(|_| v2::bad_input())?;
+    let args = Value::Object(args);
+    if contains_nul(&args) {
+        return Err(v2::bad_input().into());
+    }
+    let mut draft: ChangeDraft = serde_json::from_value(args).map_err(|_| v2::bad_input())?;
     if !draft.validate_shape() {
         return Err(v2::bad_input().into());
     }
