@@ -28,6 +28,8 @@ const TYPE_WORDS: [(&str, &[&str]); 5] = [
         "lab_report",
         &[
             "hemograma",
+            "analisis clinicos",
+            "valores de normalidad",
             "bioquimica",
             "laboratorio",
             "valores de referencia",

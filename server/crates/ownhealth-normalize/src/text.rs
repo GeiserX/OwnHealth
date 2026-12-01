@@ -28,6 +28,18 @@ re!(
 );
 re!(ENTRY_SPLIT, r"[;\n|]");
 
+// A titre is a literal result, including any printed comparator. Treat an optional
+// qualitative label plus titre as one result so different titres don't share a value code.
+re!(TITRE, r"^(?:[<>≤≥=]{1,2}\s*)?\d+\s*[/:]\s*\d+$");
+re!(
+    LABELLED_TITRE,
+    r"^(?:negativ[oa]|positiv[oa]|negative|positive|negatif|positif|negativ|positiv)\s*[: ]?\s*\(?\s*(?:[<>≤≥=]{1,2}\s*)?\d+\s*[/:]\s*\d+\s*\)?$"
+);
+
+fn is_titre(text: &str) -> bool {
+    TITRE.is_match(text) || LABELLED_TITRE.is_match(text)
+}
+
 /// folded prefix -> comparator, longest first where they overlap
 const COMPARATORS: [(&str, &str); 20] = [
     ("<=", "<="),
@@ -226,6 +238,14 @@ pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
             reason: None,
         };
     }
+    if is_titre(f) {
+        return Parsed {
+            value: None,
+            comparator: None,
+            text_code: None,
+            reason: None,
+        };
+    }
     let mut cmp = None;
     for (word, c) in COMPARATORS {
         if let Some(rest) = f.strip_prefix(word) {
@@ -400,6 +420,9 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
         return None;
     }
     let label = strip_chars(text, " ,:");
+    if is_titre(strip_chars(&t, "() ")) {
+        return Some(range(None, None, label, applies));
+    }
     if let Some(m) = SPAN.captures(&t) {
         let (lo, _) = parse_number(&m["lo"], locale, count);
         let (hi, _) = parse_number(&m["hi"], locale, count);

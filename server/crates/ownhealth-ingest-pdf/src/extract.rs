@@ -10,12 +10,12 @@ use sha2::{Digest, Sha256};
 
 use crate::classify::{Classification, classify};
 use crate::py::py_round3;
-use crate::tables::{GENERIC, Row, TableSpec, extract_page};
+use crate::tables::{GENERIC, Row, TableSpec, extract_page, extract_unlabelled};
 use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-1";
+pub const CODE_VERSION: &str = "b-2";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -109,6 +109,7 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
         pending_pages: Vec::new(),
         no_table_pages: Vec::new(),
     };
+    let spanish_lab = ext.cls.doc_type == "lab_report" && ext.locale() == "es";
     for page in &ext.pdf.pages {
         if !page.text_layer_ok {
             ext.pending_pages.push(page.page_no);
@@ -116,17 +117,22 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
         }
         let mut spec = ext.template.as_ref().map_or(&*GENERIC, |t| &t.spec);
         let mut result = extract_page(page, spec);
-        if ext.template.is_some() && result.headers == 0 {
+        if ext.template.is_some() && result.rows.is_empty() {
             spec = &GENERIC;
             result = extract_page(page, spec);
         }
-        if result.headers == 0 {
+        let mut rows = result.rows;
+        if spanish_lab && let Some(aligned) = extract_unlabelled(page, &GENERIC, result.first_header) {
+            // Confidence is capped because the column meanings were inferred from alignment.
+            rows.splice(..0, aligned);
+        }
+        if rows.is_empty() && result.headers == 0 {
             ext.no_table_pages.push(page.page_no);
         }
         ext.pages.push(PageRows {
             page_no: page.page_no,
             spec: spec.clone(),
-            rows: result.rows,
+            rows,
         });
     }
     if ext.pages.iter().any(|p| !p.rows.is_empty()) && ext.cls.doc_type == "other" {

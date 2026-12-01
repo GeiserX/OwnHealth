@@ -77,7 +77,7 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
             "value_is_range",
             format!("the value {} looks like a range", py_repr(row.printed_value)),
         ));
-    } else if pv.value.is_none() && pv.text_code.is_none() {
+    } else if pv.value.is_none() && pv.reason.is_some() {
         checks.push(fail(
             "value",
             "implausible",
@@ -171,7 +171,8 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
         printed_flag: row.printed_flag.map(String::from),
         value_num: pv.value,
         value_cmp: pv.comparator.clone(),
-        value_text: pv.text_code.as_ref().map(|_| row.printed_value.to_string()),
+        value_text: (pv.value.is_none() && (pv.reason.is_none() || row.printed_value.chars().any(char::is_alphabetic)))
+            .then(|| row.printed_value.to_string()),
         value_code: pv.text_code.clone(),
         method: derived.method,
         ref_low: range.as_ref().and_then(|r| r.low),

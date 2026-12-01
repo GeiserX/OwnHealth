@@ -486,7 +486,9 @@ async fn import_inner(
         // not stored twice; a maybe-same fact goes to a person. Only a row that passes every check on a
         // document of this person is cited as one more source; any other waits with the rest. The
         // normalizer's own `duplicate` flag is this very match, so it does not count against it.
-        let clean = identity == "matched" && cand.checks.iter().filter(|c| c.name != "duplicate").all(|c| c.ok);
+        let clean = identity == "matched"
+            && cand.row_conf >= threshold
+            && cand.checks.iter().filter(|c| c.name != "duplicate").all(|c| c.ok);
         match match_observation(&mut *conn, &cand.observation, provider.as_deref(), time_known).await? {
             ObservationMatch::Same { .. } if !clean => cand.checks.push(Check {
                 name: "duplicate".into(),
@@ -1312,6 +1314,7 @@ struct OldObs {
     id: Uuid,
     status: String,
     value_num: Option<Decimal>,
+    value_cmp: Option<String>,
     unit_ucum: Option<String>,
     printed_value: Option<String>,
     document_id: Option<Uuid>,
@@ -1322,6 +1325,7 @@ fn old_obs(r: &sqlx::postgres::PgRow) -> Result<OldObs> {
         id: r.try_get("id")?,
         status: r.try_get("status")?,
         value_num: r.try_get("value_num")?,
+        value_cmp: r.try_get("value_cmp")?,
         unit_ucum: r.try_get("unit_ucum")?,
         printed_value: r.try_get("printed_value")?,
         document_id: r.try_get("document_id")?,
@@ -1330,7 +1334,7 @@ fn old_obs(r: &sqlx::postgres::PgRow) -> Result<OldObs> {
 
 async fn observations_of(conn: &mut PgConnection, document_id: Uuid) -> Result<HashMap<String, OldObs>> {
     let rows = sqlx::query(
-        "select id, alias_group, status, value_num, unit_ucum, printed_value, document_id from observation \
+        "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, document_id from observation \
          where document_id = $1 and status in ('current', 'provisional')",
     )
     .bind(document_id)
@@ -1387,7 +1391,7 @@ async fn earlier_edition(
 
 async fn duplicate(conn: &mut PgConnection, obs: &ObservationIn, document_id: Uuid) -> Result<Option<OldObs>> {
     let row = sqlx::query(
-        "select id, alias_group, status, value_num, unit_ucum, printed_value, document_id from observation \
+        "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, document_id from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
          and (effective_at at time zone 'UTC')::date = ($3 at time zone 'UTC')::date \
          and document_id is distinct from $4 order by recorded_at desc limit 1",
@@ -1403,7 +1407,9 @@ async fn duplicate(conn: &mut PgConnection, obs: &ObservationIn, document_id: Uu
 
 fn same_value(old: &OldObs, new: &ObservationIn) -> bool {
     if let (Some(a), Some(b)) = (old.value_num, new.value_num) {
-        return a == b && old.unit_ucum.as_deref().unwrap_or("") == new.unit_ucum.as_deref().unwrap_or("");
+        return a == b
+            && old.value_cmp == new.value_cmp
+            && old.unit_ucum.as_deref().unwrap_or("") == new.unit_ucum.as_deref().unwrap_or("");
     }
     let a = fold(old.printed_value.as_deref().unwrap_or(""));
     let b = fold(&new.printed_value);
