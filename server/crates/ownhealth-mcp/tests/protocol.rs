@@ -175,6 +175,7 @@ async fn tools_list_follows_scopes() -> R {
             &["read:records", "write:propose"],
             &[
                 "check_drug",
+                "get_family_history",
                 "get_source",
                 "get_timeline",
                 "list_pending_documents",
