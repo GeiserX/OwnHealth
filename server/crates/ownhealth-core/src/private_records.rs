@@ -6,7 +6,7 @@
 //! Cycle records store a local-date log with validated flow, pain (0..=10), registered
 //! symptom IDs (up to 20), and an optional note. Cycle data always requires both
 //! `read:records` and `read:sensitive` (on the same permission grant) and is excluded
-//! from general clinical exports and summaries.
+//! from clinician-facing summaries and links.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -16,9 +16,9 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::access::Permission;
-use crate::error::{Error, Result};
-use crate::notes::{LifecycleFilter, TITLE_MAX_CHARS, validate_reason, validate_sensitivity};
-use crate::provenance::{SrcRef, create_src};
+use crate::error::{Error, Result, is_unique_violation};
+use crate::notes::{LifecycleFilter, TITLE_MAX_CHARS, redact_supersedes, validate_reason, validate_sensitivity};
+use crate::provenance::{SrcRef, ensure_src};
 
 pub const DIRECTIVE_STATUSES: [&str; 2] = ["active", "retired"];
 pub const DIRECTIVE_BODY_MAX_CHARS: usize = 4_000;
@@ -55,14 +55,6 @@ pub const CYCLE_SYMPTOMS: [&str; 20] = [
     "diarrhea",
     "discharge_changes",
 ];
-
-fn is_unique_violation(err: &sqlx::Error, constraint: &str) -> bool {
-    matches!(
-        err,
-        sqlx::Error::Database(db)
-            if db.code().as_deref() == Some("23505") && db.constraint() == Some(constraint)
-    )
-}
 
 fn check_no_nul(field: &str, value: &str) -> Result<()> {
     if value.contains('\0') {
@@ -109,8 +101,8 @@ pub struct DirectiveIn {
     pub profile_id: Uuid,
     pub title: String,
     pub body: String,
-    #[serde(default = "default_directive_status")]
-    pub directive_status: String,
+    #[serde(default)]
+    pub directive_status: Option<String>,
     #[serde(default)]
     pub effective_on: Option<NaiveDate>,
     #[serde(default = "default_author_kind")]
@@ -119,10 +111,6 @@ pub struct DirectiveIn {
     pub author_id: Option<Uuid>,
     #[serde(default)]
     pub sensitivity: Vec<String>,
-}
-
-fn default_directive_status() -> String {
-    "active".into()
 }
 
 fn default_author_kind() -> String {
@@ -171,7 +159,7 @@ const DIRECTIVE_COLS: &str = "id, profile_id, title, body, directive_status, eff
                               author_kind, author_id, recorded_at, src_id, accepted_by, \
                               status, status_reason, supersedes, superseded_at, sensitivity";
 
-fn validate_directive(input: &DirectiveIn) -> Result<(String, String, Vec<String>)> {
+fn validate_directive(input: &DirectiveIn, status: &str) -> Result<(String, String, Vec<String>)> {
     check_no_nul("title", &input.title)?;
     let title = input.title.trim();
     if title.is_empty() {
@@ -191,10 +179,9 @@ fn validate_directive(input: &DirectiveIn) -> Result<(String, String, Vec<String
             "directive body must be at most {DIRECTIVE_BODY_MAX_CHARS} characters."
         )));
     }
-    if !DIRECTIVE_STATUSES.contains(&input.directive_status.as_str()) {
+    if !DIRECTIVE_STATUSES.contains(&status) {
         return Err(Error::Invalid(format!(
-            "directive status must be 'active' or 'retired' (got {:?})",
-            input.directive_status
+            "directive status must be 'active' or 'retired' (got {status:?})"
         )));
     }
     if !matches!(input.author_kind.as_str(), "person" | "agent" | "import") {
@@ -213,6 +200,9 @@ pub async fn list_directives(
     filter: &DirectiveListFilter,
 ) -> Result<Vec<DirectiveRow>> {
     require_records_read(perm)?;
+    if let Some(status) = filter.directive_status.as_deref() {
+        check_no_nul("status", status)?;
+    }
     let include_sensitive = perm.may_read_sensitive("read:records");
     if include_sensitive {
         perm.record_read(&["read:records", "read:sensitive"]);
@@ -248,6 +238,13 @@ pub async fn list_directives(
         }
         true
     });
+    redact_supersedes(
+        &mut *conn,
+        perm,
+        "care_directive",
+        rows.iter_mut().map(|row| &mut row.supersedes),
+    )
+    .await?;
     Ok(rows)
 }
 
@@ -258,7 +255,7 @@ pub async fn get_directive(conn: &mut PgConnection, perm: &Permission, id: Uuid)
         perm.record_read(&["read:records", "read:sensitive"]);
     }
     let sql = format!("select {DIRECTIVE_COLS} from care_directive where id = $1 and profile_id = $2");
-    let Some(row) = sqlx::query_as::<_, DirectiveRow>(AssertSqlSafe(sql.as_str()))
+    let Some(mut row) = sqlx::query_as::<_, DirectiveRow>(AssertSqlSafe(sql.as_str()))
         .bind(id)
         .bind(perm.profile.id)
         .fetch_optional(&mut *conn)
@@ -269,6 +266,7 @@ pub async fn get_directive(conn: &mut PgConnection, perm: &Permission, id: Uuid)
     if row.is_sensitive() && !include_sensitive {
         return Ok(None);
     }
+    redact_supersedes(&mut *conn, perm, "care_directive", std::iter::once(&mut row.supersedes)).await?;
     Ok(Some(row))
 }
 
@@ -299,6 +297,13 @@ pub async fn directive_history(conn: &mut PgConnection, perm: &Permission, id: U
             chain.push(row);
         }
     }
+    redact_supersedes(
+        &mut *conn,
+        perm,
+        "care_directive",
+        chain.iter_mut().map(|row| &mut row.supersedes),
+    )
+    .await?;
     Ok(chain)
 }
 
@@ -314,14 +319,12 @@ pub async fn add_directive(
             "directive profile_id does not match target profile.".into(),
         ));
     }
-    let (title, body, sensitivity) = validate_directive(input)?;
+    let status = input.directive_status.as_deref().unwrap_or("active");
+    let (title, body, sensitivity) = validate_directive(input, status)?;
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, "sensitive care directives")?;
     }
-    let src_id = match src {
-        SrcRef::Id(id) => id.clone(),
-        SrcRef::New(s) => create_src(&mut *conn, s).await?,
-    };
+    let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     let sql = format!(
         "insert into care_directive (profile_id, title, body, directive_status, effective_on, \
          author_kind, author_id, src_id, accepted_by, sensitivity) \
@@ -332,7 +335,7 @@ pub async fn add_directive(
         .bind(perm.profile.id)
         .bind(title)
         .bind(body)
-        .bind(&input.directive_status)
+        .bind(status)
         .bind(input.effective_on)
         .bind(&input.author_kind)
         .bind(input.author_id)
@@ -383,11 +386,13 @@ pub async fn correct_directive(
         Some(labels) => labels.to_vec(),
         None => old.sensitivity.clone(),
     };
-    let (title, body, sensitivity) = validate_directive(&effective)?;
+    let status = effective.directive_status.as_deref().unwrap_or(&old.directive_status);
+    let (title, body, sensitivity) = validate_directive(&effective, status)?;
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, "sensitive care directives")?;
     }
 
+    let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     sqlx::query(
         "update care_directive set status = 'superseded', status_reason = $2, superseded_at = clock_timestamp() \
          where id = $1",
@@ -397,10 +402,6 @@ pub async fn correct_directive(
     .execute(&mut *conn)
     .await?;
 
-    let src_id = match src {
-        SrcRef::Id(s) => s.clone(),
-        SrcRef::New(s) => create_src(&mut *conn, s).await?,
-    };
     let insert_sql = format!(
         "insert into care_directive (profile_id, title, body, directive_status, effective_on, \
          author_kind, author_id, src_id, accepted_by, supersedes, sensitivity) \
@@ -411,7 +412,7 @@ pub async fn correct_directive(
         .bind(perm.profile.id)
         .bind(title)
         .bind(body)
-        .bind(&effective.directive_status)
+        .bind(status)
         .bind(effective.effective_on)
         .bind(&effective.author_kind)
         .bind(effective.author_id)
@@ -658,10 +659,7 @@ pub async fn add_cycle_entry(
         )));
     }
 
-    let src_id = match src {
-        SrcRef::Id(s) => s.clone(),
-        SrcRef::New(s) => create_src(&mut *conn, s).await?,
-    };
+    let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     let sql = format!(
         "insert into cycle_entry (profile_id, entry_date, flow, pain, symptoms, note, \
          src_id, accepted_by, sensitivity) \
@@ -750,6 +748,7 @@ pub async fn correct_cycle_entry(
         }
     }
 
+    let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     sqlx::query(
         "update cycle_entry set status = 'superseded', status_reason = $2, superseded_at = clock_timestamp() \
          where id = $1",
@@ -759,10 +758,6 @@ pub async fn correct_cycle_entry(
     .execute(&mut *conn)
     .await?;
 
-    let src_id = match src {
-        SrcRef::Id(s) => s.clone(),
-        SrcRef::New(s) => create_src(&mut *conn, s).await?,
-    };
     let insert_sql = format!(
         "insert into cycle_entry (profile_id, entry_date, flow, pain, symptoms, note, \
          src_id, accepted_by, supersedes, sensitivity) \

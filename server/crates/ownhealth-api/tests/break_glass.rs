@@ -2848,3 +2848,49 @@ async fn the_use_count_covers_every_read_and_unread_steps_outlast_the_window() -
     assert_eq!(r.json["uses"][0]["unread"], 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn note_quotes_audit_emergency_document_scope() -> R {
+    use ownhealth_core::provenance::create_src;
+
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let note = b
+        .alex
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({
+                "kind": "note", "body": "Synthetic visit note",
+                "quotes": [{"src_id": src, "page_no": 1, "quoted_text": "Synthetic report excerpt"}],
+            }),
+        )
+        .await?;
+    assert_eq!(note.status, 201, "{:?}", note.json);
+    let path = format!(
+        "/api/profiles/alex/notes/{}",
+        note.json["id"].as_str().expect("note id")
+    );
+
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:records"]).await?;
+    let ordinary = sam.get(&path).await?;
+    assert_eq!(ordinary.status, 200, "{:?}", ordinary.json);
+    assert_eq!(ordinary.json["quotes"], json!([]));
+
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let access = sam.get(&path).await?;
+    assert_eq!(access.status, 200, "{:?}", access.json);
+    assert_eq!(access.json["quotes"][0]["quoted_text"], "Synthetic report excerpt");
+    assert_use_and_fail_closed(&b, &mut sam, id, &path).await
+}

@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
-use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::notes::{self, LifecycleFilter, NoteDetail, NoteIn, NoteListFilter, NoteQuoteIn, NoteRow};
 use ownhealth_core::private_records::{
     self as pr, CYCLE_SYMPTOMS, CycleEntryIn, CycleEntryRow, CycleListFilter, DirectiveIn, DirectiveListFilter,
@@ -86,14 +86,7 @@ fn via(p: &Principal) -> &'static str {
     if p.kind == PrincipalKind::Token { "api" } else { "ui" }
 }
 
-async fn audit(
-    conn: &mut PgConnection,
-    principal: &Principal,
-    perm: &Permission,
-    action: &str,
-    rtype: &str,
-    ids: &[String],
-) -> Result<(), ApiError> {
+fn audit_event(principal: &Principal, perm: &Permission, action: &str, rtype: &str, ids: &[String]) -> AuditEvent {
     let mut ev = AuditEvent::new(principal.actor_kind(), via(principal), action);
     ev.actor_id = principal.user_id;
     ev.token_id = principal.token_id;
@@ -102,7 +95,18 @@ async fn audit(
     ev.resource_type = Some(rtype.into());
     ev.resource_ids = Some(ids.to_vec());
     ev.rows_out = Some(i32::try_from(ids.len()).unwrap_or(i32::MAX));
-    write_audit(conn, &ev).await?;
+    ev
+}
+
+async fn audit(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &Permission,
+    action: &str,
+    rtype: &str,
+    ids: &[String],
+) -> Result<(), ApiError> {
+    write_audit(conn, &audit_event(principal, perm, action, rtype, ids)).await?;
     Ok(())
 }
 
@@ -377,15 +381,10 @@ struct DirectiveListQuery {
 struct DirectiveCreateBody {
     title: String,
     body: String,
-    #[serde(default = "default_active")]
-    status: String,
+    status: Option<String>,
     effective_on: Option<NaiveDate>,
     #[serde(default)]
     sensitivity: Vec<String>,
-}
-
-fn default_active() -> String {
-    "active".into()
 }
 
 #[derive(Debug, Deserialize)]
@@ -393,8 +392,7 @@ fn default_active() -> String {
 struct DirectiveCorrectBody {
     title: String,
     body: String,
-    #[serde(default = "default_active")]
-    status: String,
+    status: Option<String>,
     effective_on: Option<NaiveDate>,
     sensitivity: Option<Vec<String>>,
     reason: String,
@@ -625,6 +623,10 @@ async fn list_cycle(
     };
     let as_of = parse_opt_date(q.as_of.as_deref(), "as_of")?.unwrap_or_else(|| Utc::now().date_naive());
     let mut tx = rt.pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let read_at: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let rows = pr::list_cycle_entries(&mut tx, &perm, &filter).await?;
     let all_current = if filter.lifecycle == LifecycleFilter::Current && filter.from.is_none() && filter.to.is_none() {
@@ -640,9 +642,15 @@ async fn list_cycle(
         .collect();
     ids.sort();
     ids.dedup();
-    audit(&mut tx, &caller.0, &perm, "read", "cycle_entry", &ids).await?;
-    let items: Vec<Value> = rows.iter().map(cycle_json).collect();
     tx.commit().await?;
+
+    // The audit chain links entries in a read committed transaction.
+    let mut audit_tx = rt.pool.begin().await?;
+    let event = audit_event(&caller.0, &perm, "read", "cycle_entry", &ids);
+    write_audit_at(&mut audit_tx, &event, Some(read_at)).await?;
+    audit_tx.commit().await?;
+
+    let items: Vec<Value> = rows.iter().map(cycle_json).collect();
     Ok((
         StatusCode::OK,
         Json(json!({

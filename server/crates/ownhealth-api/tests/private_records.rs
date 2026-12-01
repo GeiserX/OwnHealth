@@ -915,7 +915,7 @@ async fn concurrent_duplicate_day_cycle_writes_return_conflict() -> R {
     use chrono::NaiveDate;
     use ownhealth_core::Error;
     use ownhealth_core::access::{Principal, effective_permission};
-    use ownhealth_core::private_records::{CycleEntryIn, add_cycle_entry, correct_cycle_entry};
+    use ownhealth_core::private_records::{CycleEntryIn, add_cycle_entry};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
 
     let a = app().await?;
@@ -924,11 +924,10 @@ async fn concurrent_duplicate_day_cycle_writes_return_conflict() -> R {
     let profile_id = a.family.profile("alex");
     let principal = Principal::session(user_id, a.family.household_id);
     let d1 = NaiveDate::from_ymd_opt(2026, 10, 1).expect("valid date");
-    let d2 = NaiveDate::from_ymd_opt(2026, 10, 2).expect("valid date");
-    let d3 = NaiveDate::from_ymd_opt(2026, 10, 3).expect("valid date");
-
-    // 1. Concurrent add_cycle_entry for the same date.
     let mut tx1 = pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx1)
+        .await?;
     let perm1 = effective_permission(&mut tx1, &principal, profile_id).await?;
     let input1 = CycleEntryIn {
         profile_id,
@@ -972,7 +971,7 @@ async fn concurrent_duplicate_day_cycle_writes_return_conflict() -> R {
         .await
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    wait_for_blocked_query(&pool, blocker, "insert into cycle_entry").await?;
     tx1.commit().await?;
     let res = handle.await?;
     assert!(
@@ -980,7 +979,26 @@ async fn concurrent_duplicate_day_cycle_writes_return_conflict() -> R {
         "concurrent add_cycle_entry should return Error::Lifecycle, got {res:?}"
     );
 
-    // 2. Concurrent correct_cycle_entry moving onto a date being concurrently inserted.
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_cycle_correction_conflicts_and_restores_original() -> R {
+    use chrono::NaiveDate;
+    use ownhealth_core::Error;
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::private_records::{CycleEntryIn, add_cycle_entry, correct_cycle_entry};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let pool = a.rt.pool.clone();
+    let user_id = a.family.user("alex");
+    let profile_id = a.family.profile("alex");
+    let principal = Principal::session(user_id, a.family.household_id);
+    let d2 = NaiveDate::from_ymd_opt(2026, 10, 2).expect("valid date");
+    let d3 = NaiveDate::from_ymd_opt(2026, 10, 3).expect("valid date");
+
+    // Correct an entry onto a date being concurrently inserted.
     let mut tx_seed = pool.begin().await?;
     let perm_seed = effective_permission(&mut tx_seed, &principal, profile_id).await?;
     let existing = add_cycle_entry(
@@ -1005,6 +1023,9 @@ async fn concurrent_duplicate_day_cycle_writes_return_conflict() -> R {
     tx_seed.commit().await?;
 
     let mut tx3 = pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx3)
+        .await?;
     let perm3 = effective_permission(&mut tx3, &principal, profile_id).await?;
     let _row3 = add_cycle_entry(
         &mut tx3,
@@ -1034,7 +1055,7 @@ async fn concurrent_duplicate_day_cycle_writes_return_conflict() -> R {
         let perm4 = effective_permission(&mut tx4, &principal4, profile_id)
             .await
             .expect("auth tx4");
-        correct_cycle_entry(
+        let result = correct_cycle_entry(
             &mut tx4,
             &perm4,
             existing_id,
@@ -1055,16 +1076,23 @@ async fn concurrent_duplicate_day_cycle_writes_return_conflict() -> R {
             "person",
             "date fix",
         )
-        .await
+        .await;
+        tx4.rollback().await.expect("roll back losing correction");
+        result
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    wait_for_blocked_query(&pool, blocker, "insert into cycle_entry").await?;
     tx3.commit().await?;
     let res2 = handle2.await?;
     assert!(
         matches!(res2, Err(Error::Lifecycle(_))),
         "concurrent correct_cycle_entry should return Error::Lifecycle, got {res2:?}"
     );
+    let status: String = sqlx::query_scalar("select status from cycle_entry where id = $1")
+        .bind(existing_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(status, "current");
     Ok(())
 }
 
@@ -1290,4 +1318,520 @@ async fn list_notes_filters_lifecycle_and_utc_date_bounds() -> R {
         "{sep1_ids:?}"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn supersedes_links_use_predecessor_visibility() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+
+    for (path, fields) in [
+        (
+            "/profiles/alex/notes",
+            json!({"kind": "note", "body": "Synthetic note"}),
+        ),
+        (
+            "/profiles/alex/directives",
+            json!({"title": "Synthetic directive", "body": "Synthetic preference"}),
+        ),
+    ] {
+        let mut initial = fields.clone();
+        initial["sensitivity"] = json!(["reproductive"]);
+        let (status, initial) = req_as(&a, "alex", Method::POST, path, Some(initial)).await?;
+        assert_eq!(status, StatusCode::CREATED, "{initial}");
+        let hidden_id = initial["id"].as_str().expect("predecessor id");
+
+        let mut correction = fields.clone();
+        correction["sensitivity"] = json!([]);
+        correction["reason"] = json!("Synthetic correction");
+        let (status, next) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            &format!("{path}/{hidden_id}/correct"),
+            Some(correction.clone()),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{next}");
+        let visible_id = next["id"].as_str().expect("successor id");
+        let (status, _) = req_as(&a, "sam", Method::GET, &format!("{path}/{hidden_id}"), None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, next) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            &format!("{path}/{visible_id}/correct"),
+            Some(correction),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{next}");
+        let latest_id = next["id"].as_str().expect("latest id");
+
+        for (user, expected_predecessor) in [("sam", Value::Null), ("alex", json!(hidden_id))] {
+            let (status, detail) = req_as(&a, user, Method::GET, &format!("{path}/{visible_id}"), None).await?;
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            assert_eq!(detail["supersedes"], expected_predecessor, "{user} detail at {path}");
+
+            // The predecessor falls outside the default lifecycle filter but its handle is still public.
+            let (status, current) = req_as(&a, user, Method::GET, path, None).await?;
+            assert_eq!(status, StatusCode::OK, "{current}");
+            assert_eq!(current["items"][0]["id"], latest_id);
+            assert_eq!(current["items"][0]["supersedes"], visible_id);
+
+            let (status, versions) = req_as(&a, user, Method::GET, &format!("{path}?lifecycle=all"), None).await?;
+            assert_eq!(status, StatusCode::OK, "{versions}");
+            let row = versions["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .find(|row| row["id"] == visible_id)
+                .expect("visible version");
+            assert_eq!(row["supersedes"], expected_predecessor, "{user} list at {path}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_record_search_filters_reject_nul() -> R {
+    let a = app().await?;
+    for (path, filter) in [
+        ("/profiles/alex/notes", "kind=note"),
+        ("/profiles/alex/directives", "status=active"),
+    ] {
+        let (status, body) = req_as(&a, "alex", Method::GET, &format!("{path}?{filter}%00"), None).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
+        let (status, _) = req_as(&a, "alex", Method::GET, &format!("{path}?{filter}"), None).await?;
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn correct_directive_preserves_retired_status_unless_explicitly_changed() -> R {
+    let a = app().await?;
+    let path = "/profiles/alex/directives";
+    let (status, retired) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        path,
+        Some(json!({"title": "Synthetic preference", "body": "Original text", "status": "retired"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{retired}");
+    let id = retired["id"].as_str().expect("directive id");
+
+    let mut correction = json!({"title": "Synthetic preference", "body": "Updated text", "reason": "Wording"});
+    let (status, corrected) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("{path}/{id}/correct"),
+        Some(correction.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{corrected}");
+    assert_eq!(corrected["directive_status"], "retired");
+    let id = corrected["id"].as_str().expect("corrected directive id");
+
+    correction["status"] = json!("active");
+    let (status, active) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("{path}/{id}/correct"),
+        Some(correction),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{active}");
+    assert_eq!(active["directive_status"], "active");
+    Ok(())
+}
+
+async fn quoted_note(a: &App, doc_type: &str, flags: Value) -> anyhow::Result<(Uuid, Uuid)> {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let profile_id = a.family.profile("alex");
+    let bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), bytes)?;
+    let doc_id: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status, flags) \
+         values ($1, $2, decode($3, 'hex'), 'synthetic-quote.pdf', 'application/pdf', $6, $4, 'active', $5) returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(profile_id)
+    .bind(sha)
+    .bind(doc_type)
+    .bind(flags)
+    .bind(i64::try_from(bytes.len())?)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let run: Uuid = sqlx::query_scalar(
+        "insert into extraction_run (document_id, extractor, extractor_version, config_hash, status) \
+         values ($1, 'synthetic', '1', decode('01', 'hex'), 'done') returning id",
+    )
+    .bind(doc_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let candidate: Uuid = sqlx::query_scalar(
+        "insert into candidate_row (extraction_run_id, page_no, bbox, cells, row_conf) \
+         values ($1, 1, array[0.1, 0.2, 0.8, 0.3]::real[], '{}'::jsonb, 1) returning id",
+    )
+    .bind(run)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let src = create_src(
+        &mut *a.rt.pool.acquire().await?,
+        &SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(doc_id),
+            page_no: Some(1),
+            extraction_run_id: Some(run),
+            candidate_row_id: Some(candidate),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let (status, note) = req_as(
+        a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note", "body": "Synthetic note",
+            "quotes": [{"src_id": src, "page_no": 1, "quoted_text": "Synthetic excerpt."}]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{note}");
+    assert_eq!(note["quotes"][0]["quoted_text"], "Synthetic excerpt.");
+    Ok((doc_id, note["id"].as_str().expect("note id").parse()?))
+}
+
+#[tokio::test]
+async fn cgm_flagged_note_quotes_require_wearables_scope() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let (_, note_id) = quoted_note(&a, "other", json!({"cgm_csv": true})).await?;
+    let path = format!("/profiles/alex/notes/{note_id}");
+    let (status, note) = req_as(&a, "sam", Method::GET, &path, None).await?;
+    assert_eq!(status, StatusCode::OK, "{note}");
+    assert_eq!(note["quotes"], json!([]));
+    assert_eq!(note["quotes_withheld"], 1);
+
+    sqlx::query("update profile_grant set categories = categories || array['read:wearables'] where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    let (status, note) = req_as(&a, "sam", Method::GET, &path, None).await?;
+    assert_eq!(status, StatusCode::OK, "{note}");
+    assert_eq!(note["quotes"][0]["quoted_text"], "Synthetic excerpt.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_profiles_keeps_quotes_from_documents_that_moved() -> R {
+    let a = app().await?;
+    let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let destination = a.family.profile("sam");
+    let mut move_tx = a.rt.pool.begin().await?;
+    ownhealth_ingest_pdf::assign_document(
+        &mut move_tx,
+        &a.rt.blobs,
+        doc_id,
+        destination,
+        a.family.user("alex"),
+        None,
+    )
+    .await?;
+    move_tx.commit().await?;
+
+    let path = format!("/profiles/alex/notes/{note_id}");
+    let (status, note) = req_as(&a, "alex", Method::GET, &path, None).await?;
+    assert_eq!(status, StatusCode::OK, "{note}");
+    assert_eq!(note["quotes"], json!([]));
+
+    let mut tx = a.rt.pool.begin().await?;
+    delete_profile(&mut tx, destination).await?;
+    tx.commit().await?;
+    let stored: (String, Option<Uuid>, String) =
+        sqlx::query_as("select src_id, document_id, quoted_text from note_quote where note_id = $1")
+            .bind(note_id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(stored.1, None);
+    assert_eq!(stored.2, "Synthetic excerpt.");
+    let detached: bool = sqlx::query_scalar(
+        "select document_id is null and extraction_run_id is null and candidate_row_id is null \
+         from src where id = $1",
+    )
+    .bind(stored.0)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert!(detached);
+    let (status, note) = req_as(&a, "alex", Method::GET, &path, None).await?;
+    assert_eq!(status, StatusCode::OK, "{note}");
+    assert_eq!(note["quotes"], json!([]));
+    Ok(())
+}
+
+async fn wait_for_blocked_query(pool: &sqlx::PgPool, blocker: i32, prefix: &str) -> R {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "select exists (select from pg_stat_activity where datname = current_database() \
+                 and query like $1 || '%' and $2 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(prefix)
+            .bind(blocker)
+            .fetch_one(pool)
+            .await?;
+            if blocked {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("{prefix} did not block on backend {blocker}"))?
+}
+
+#[tokio::test]
+async fn concurrent_first_current_state_note_returns_conflict() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteIn, add_note};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let user_id = a.family.user("alex");
+    let principal = Principal::session(user_id, a.family.household_id);
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": profile_id, "kind": "current_state", "body": "Synthetic baseline"
+    }))?;
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(profile_id),
+        ..SrcIn::manual(Some(user_id))
+    });
+    let mut first = a.rt.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *first)
+        .await?;
+    let perm = effective_permission(&mut first, &principal, profile_id).await?;
+    let winner = add_note(&mut first, &perm, &input, &src, None).await?;
+
+    let request = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "current_state", "body": "Competing baseline"})),
+    );
+    let release = async {
+        wait_for_blocked_query(&a.rt.pool, blocker, "insert into note").await?;
+        Ok::<_, anyhow::Error>(first.commit().await?)
+    };
+    let ((status, body), ()) = tokio::try_join!(request, release)?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (_, list) = req_as(&a, "alex", Method::GET, "/profiles/alex/notes?kind=current_state", None).await?;
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(list["items"][0]["id"], json!(winner.note.id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_cycle_uses_one_snapshot_and_audits_the_read_start() -> R {
+    use chrono::{DateTime, Utc};
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::private_records::{CycleEntryIn, correct_cycle_entry};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let (status, original) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "2026-09-01", "flow": "medium"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{original}");
+    let original_id = original["id"].as_str().expect("entry id").parse()?;
+    let profile_id = a.family.profile("alex");
+    let user_id = a.family.user("alex");
+
+    let pool = &a.rt.pool;
+    let mut correction = pool.begin().await?;
+    sqlx::query("lock table cycle_entry in access exclusive mode")
+        .execute(&mut *correction)
+        .await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *correction)
+        .await?;
+    let perm = effective_permission(
+        &mut correction,
+        &Principal::session(user_id, a.family.household_id),
+        profile_id,
+    )
+    .await?;
+    let input: CycleEntryIn = serde_json::from_value(json!({
+        "profile_id": profile_id, "date": "2026-09-01", "flow": "none"
+    }))?;
+    let corrected = correct_cycle_entry(
+        &mut correction,
+        &perm,
+        original_id,
+        &input,
+        None,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(profile_id),
+            ..SrcIn::manual(Some(user_id))
+        }),
+        "person",
+        "Corrected flow",
+    )
+    .await?;
+
+    let uri = "/profiles/alex/cycle?from=2026-09-01&as_of=2026-09-10";
+    let asked = req_as(&a, "alex", Method::GET, uri, None);
+    let release = async {
+        wait_for_blocked_query(pool, blocker, "select id, profile_id, entry_date").await?;
+        let waiting_at: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()").fetch_one(pool).await?;
+        correction.commit().await?;
+        Ok::<_, anyhow::Error>(waiting_at)
+    };
+    let ((status, list), waiting_at) = tokio::try_join!(asked, release)?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["items"][0]["id"], json!(original_id), "{list}");
+    assert_eq!(list["cycles"][0]["entry_ids"], json!([original_id]), "{list}");
+    let (ids, read_at): (Vec<String>, DateTime<Utc>) = sqlx::query_as(
+        "select resource_ids, ts from audit_event where action = 'read' and resource_type = 'cycle_entry' order by id desc limit 1",
+    ).fetch_one(pool).await?;
+    assert_eq!(ids, [original_id.to_string()]);
+    assert!(read_at <= waiting_at, "{read_at} > {waiting_at}");
+
+    let (status, next) = req_as(&a, "alex", Method::GET, uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["items"][0]["id"], json!(corrected.id));
+    assert_eq!(next["cycles"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_writes_reject_cross_profile_sources() -> R {
+    use ownhealth_core::Error;
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteIn, add_note, correct_note};
+
+    let a = app().await?;
+    let (same, foreign) = scoped_manual_sources(&a).await?;
+    let pid = a.family.profile("alex");
+    let principal = Principal::session(a.family.user("alex"), a.family.household_id);
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": pid, "kind": "note", "body": "Synthetic note"
+    }))?;
+    let mut seed = a.rt.pool.begin().await?;
+    let perm = effective_permission(&mut seed, &principal, pid).await?;
+    let old = add_note(&mut seed, &perm, &input, &same, None).await?;
+    seed.commit().await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let add = add_note(&mut tx, &perm, &input, &foreign, None).await;
+    tx.rollback().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let correct = correct_note(&mut tx, &perm, old.note.id, &input, None, &foreign, "Correction").await;
+    tx.rollback().await?;
+    assert!(
+        matches!(add, Err(Error::Provenance(_))) && matches!(correct, Err(Error::Provenance(_))),
+        "wrong source accepted: add={add:?}, correct={correct:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn directive_and_cycle_writes_reject_cross_profile_sources() -> R {
+    use ownhealth_core::Error;
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::private_records::{
+        CycleEntryIn, DirectiveIn, add_cycle_entry, add_directive, correct_cycle_entry, correct_directive,
+    };
+
+    let a = app().await?;
+    let (same, foreign) = scoped_manual_sources(&a).await?;
+    let pid = a.family.profile("alex");
+    let principal = Principal::session(a.family.user("alex"), a.family.household_id);
+    let directive: DirectiveIn = serde_json::from_value(json!({
+        "profile_id": pid, "title": "Synthetic directive", "body": "Synthetic preference",
+    }))?;
+    let mut cycle: CycleEntryIn = serde_json::from_value(json!({
+        "profile_id": pid, "date": "2026-09-01", "flow": "medium",
+    }))?;
+    let mut seed = a.rt.pool.begin().await?;
+    let perm = effective_permission(&mut seed, &principal, pid).await?;
+    let old_directive = add_directive(&mut seed, &perm, &directive, &same, "person").await?;
+    let old_cycle = add_cycle_entry(&mut seed, &perm, &cycle, &same, "person").await?;
+    seed.commit().await?;
+
+    let mut tx = a.rt.pool.begin().await?;
+    let add_d = add_directive(&mut tx, &perm, &directive, &foreign, "person").await;
+    tx.rollback().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let correct_d = correct_directive(
+        &mut tx,
+        &perm,
+        old_directive.id,
+        &directive,
+        None,
+        &foreign,
+        "person",
+        "Correction",
+    )
+    .await;
+    tx.rollback().await?;
+    cycle.date = cycle.date.succ_opt().expect("next date");
+    let mut tx = a.rt.pool.begin().await?;
+    let add_c = add_cycle_entry(&mut tx, &perm, &cycle, &foreign, "person").await;
+    tx.rollback().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let correct_c = correct_cycle_entry(
+        &mut tx,
+        &perm,
+        old_cycle.id,
+        &cycle,
+        None,
+        &foreign,
+        "person",
+        "Correction",
+    )
+    .await;
+    tx.rollback().await?;
+    assert!(
+        matches!(add_d, Err(Error::Provenance(_)))
+            && matches!(correct_d, Err(Error::Provenance(_)))
+            && matches!(add_c, Err(Error::Provenance(_)))
+            && matches!(correct_c, Err(Error::Provenance(_))),
+        "wrong source accepted: add directive={add_d:?}, correct directive={correct_d:?}, add cycle={add_c:?}, correct cycle={correct_c:?}"
+    );
+    Ok(())
+}
+
+async fn scoped_manual_sources(
+    a: &App,
+) -> anyhow::Result<(ownhealth_core::provenance::SrcRef, ownhealth_core::provenance::SrcRef)> {
+    use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
+    let mut c = a.rt.pool.acquire().await?;
+    let mut src = SrcIn {
+        profile_id: Some(a.family.profile("alex")),
+        ..SrcIn::manual(None)
+    };
+    let same = create_src(&mut c, &src).await?;
+    src.profile_id = Some(a.family.profile("sam"));
+    let foreign = create_src(&mut c, &src).await?;
+    Ok((SrcRef::Id(same), SrcRef::Id(foreign)))
 }

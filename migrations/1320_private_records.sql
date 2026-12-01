@@ -33,14 +33,31 @@ create index note_visit_idx
   on note (visit_id)
   where visit_id is not null;
 
--- Bounded document quotations attached to a note. Stored separately from authored note text
--- and gated at read time against the underlying document and source visibility.
+-- A moved document can be deleted while the original profile retains its source history.
+-- Keep the source handle and citation coordinates when the document is gone.
+alter table src
+  drop constraint src_document_id_fkey,
+  drop constraint src_extraction_run_id_fkey,
+  drop constraint src_candidate_row_id_fkey,
+  drop constraint src_check;
+alter table src
+  add constraint src_document_id_fkey
+    foreign key (document_id) references document(id) on delete set null,
+  add constraint src_extraction_run_id_fkey
+    foreign key (extraction_run_id) references extraction_run(id) on delete set null,
+  add constraint src_candidate_row_id_fkey
+    foreign key (candidate_row_id) references candidate_row(id) on delete set null,
+  add constraint src_document_region_page_check
+    check (kind <> 'document_region' or page_no is not null);
+
+-- Bounded quotations are stored separately from authored note text. Reads require a visible
+-- document and source, even when deletion leaves the quote text in storage.
 create table note_quote (
   id uuid primary key default gen_random_uuid(),
   note_id uuid not null references note(id) on delete cascade,
   position smallint not null check (position >= 0 and position < 4),
   src_id text not null references src(id),
-  document_id uuid references document(id),
+  document_id uuid references document(id) on delete set null,
   page_no int not null check (page_no >= 1),
   bbox real[] check (bbox is null or array_length(bbox, 1) = 4),
   origin text not null default 'document_region'

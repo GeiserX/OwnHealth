@@ -13,10 +13,10 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::access::Permission;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, is_unique_violation};
 use crate::lifecycle;
 use crate::observations::SENSITIVITY;
-use crate::provenance::{SrcRef, create_src};
+use crate::provenance::{SrcRef, ensure_src};
 
 /// Note kinds introduced by MCP v2.
 pub const NOTE_KINDS: [&str; 5] = ["note", "current_state", "visit_note", "visit_prep", "records_request"];
@@ -394,7 +394,7 @@ async fn resolve_quote_documents(
     conn: &mut PgConnection,
     perm: &Permission,
     quotes: &[NoteQuoteIn],
-) -> Result<Vec<Option<Uuid>>> {
+) -> Result<Vec<Uuid>> {
     let mut doc_ids = Vec::with_capacity(quotes.len());
     for q in quotes {
         let src_row: Option<(Option<Uuid>, Option<Uuid>)> =
@@ -402,34 +402,27 @@ async fn resolve_quote_documents(
                 .bind(&q.src_id)
                 .fetch_optional(&mut *conn)
                 .await?;
-        let Some((src_profile, doc_id)) = src_row else {
+        let Some((src_profile, Some(doc_id))) = src_row else {
             return Err(Error::NotFound("Referenced quote source is not available.".into()));
         };
         if src_profile != Some(perm.profile.id) {
             return Err(Error::NotFound("Referenced quote source is not available.".into()));
         }
-        if let Some(did) = doc_id {
-            let active: Option<String> =
-                sqlx::query_scalar("select status from document where id = $1 and profile_id = $2")
-                    .bind(did)
-                    .bind(perm.profile.id)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            if active.as_deref() != Some("active") {
-                return Err(Error::NotFound("Referenced quote document is not active.".into()));
-            }
+        let active: Option<String> =
+            sqlx::query_scalar("select status from document where id = $1 and profile_id = $2")
+                .bind(doc_id)
+                .bind(perm.profile.id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if active.as_deref() != Some("active") {
+            return Err(Error::NotFound("Referenced quote document is not active.".into()));
         }
         doc_ids.push(doc_id);
     }
     Ok(doc_ids)
 }
 
-async fn insert_quotes(
-    conn: &mut PgConnection,
-    note_id: Uuid,
-    quotes: &[NoteQuoteIn],
-    doc_ids: &[Option<Uuid>],
-) -> Result<()> {
+async fn insert_quotes(conn: &mut PgConnection, note_id: Uuid, quotes: &[NoteQuoteIn], doc_ids: &[Uuid]) -> Result<()> {
     for (idx, (q, doc_id)) in quotes.iter().zip(doc_ids.iter()).enumerate() {
         let bbox: Option<Vec<f32>> = q.bbox.map(|b| b.to_vec());
         sqlx::query(
@@ -491,43 +484,73 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
 
 /// Check if a quote's underlying document and source are still active and visible to `perm`.
 async fn quote_visible(conn: &mut PgConnection, perm: &Permission, q: &NoteQuote) -> Result<bool> {
-    let src_profile: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from src where id = $1")
+    let Some(doc_id) = q.document_id else {
+        return Ok(false);
+    };
+    let cgm = crate::documents::CGM_SQL;
+    let sensitive = crate::documents::sensitive_document_sql("d.id");
+    let sql = format!(
+        "select d.doc_type, {cgm}, {sensitive} from document d join src s on s.document_id = d.id \
+         where d.id = $1 and s.id = $2 and d.profile_id = $3 and s.profile_id = $3 and d.status = 'active'"
+    );
+    let Some((doc_type, cgm, sensitive)) = sqlx::query_as::<_, (Option<String>, bool, bool)>(AssertSqlSafe(sql))
+        .bind(doc_id)
         .bind(&q.src_id)
+        .bind(perm.profile.id)
         .fetch_optional(&mut *conn)
-        .await?;
-    if src_profile.flatten() != Some(perm.profile.id) {
+        .await?
+    else {
+        return Ok(false);
+    };
+    let scope = match (cgm, doc_type.as_deref()) {
+        (true, _) | (_, Some("wearables" | "cgm" | "apple_health")) => "read:wearables",
+        (_, Some("lab" | "lab_report")) => "read:labs",
+        (_, Some("genome" | "vcf")) => "read:genome",
+        _ => "read:records",
+    };
+    if !perm.has(scope) {
         return Ok(false);
     }
-    if let Some(doc_id) = q.document_id {
-        let doc: Option<(Uuid, String, Option<String>)> =
-            sqlx::query_as("select profile_id, status, doc_type from document where id = $1")
-                .bind(doc_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        let Some((pid, status, doc_type)) = doc else {
-            return Ok(false);
-        };
-        if pid != perm.profile.id || status != "active" {
+
+    if sensitive {
+        if !perm.may_read_sensitive(scope) {
             return Ok(false);
         }
-        // Check document category scope matches the caller's permission.
-        let required_scope = match doc_type.as_deref() {
-            Some("lab" | "lab_report") => "read:labs",
-            Some("wearables" | "cgm" | "apple_health") => "read:wearables",
-            Some("genome" | "vcf") => "read:genome",
-            _ => "read:records",
-        };
-        if !perm.has(required_scope) {
-            return Ok(false);
-        }
-        // Apply the canonical document sensitivity rule: sensitive documents require `read:sensitive`.
-        if !perm.may_read_sensitive(required_scope)
-            && crate::documents::document_is_sensitive(&mut *conn, doc_id).await?
-        {
-            return Ok(false);
-        }
+        perm.record_read(&[scope, "read:sensitive"]);
+    } else {
+        perm.record_read(&[scope]);
     }
     Ok(true)
+}
+
+/// Apply the same profile and sensitivity gates as a direct read of a predecessor.
+pub(crate) async fn redact_supersedes<'a>(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    table: &'static str,
+    links: impl Iterator<Item = &'a mut Option<Uuid>>,
+) -> Result<()> {
+    let links: Vec<_> = links.filter(|link| link.is_some()).collect();
+    if links.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = links.iter().filter_map(|link| **link).collect();
+    let sql = format!(
+        "select id from {table} where profile_id = $1 and id = any($2) \
+         and ($3 or cardinality(sensitivity) = 0)"
+    );
+    let visible: HashSet<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(perm.profile.id)
+        .bind(ids)
+        .bind(perm.may_read_sensitive("read:records"))
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+    for link in links {
+        *link = link.filter(|id| visible.contains(id));
+    }
+    Ok(())
 }
 
 pub(crate) fn list_notes_sql(lifecycle: LifecycleFilter) -> String {
@@ -552,6 +575,9 @@ pub(crate) fn list_notes_sql(lifecycle: LifecycleFilter) -> String {
 /// List notes visible to `perm`, applying sensitivity gating before filtering.
 pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &NoteListFilter) -> Result<Vec<NoteRow>> {
     require_records_read(perm)?;
+    if let Some(kind) = filter.kind.as_deref() {
+        check_no_nul("kind", kind)?;
+    }
     let include_sensitive = perm.may_read_sensitive("read:records");
     if include_sensitive {
         perm.record_read(&["read:records", "read:sensitive"]);
@@ -585,6 +611,7 @@ pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &Not
         .await?;
 
     redact_linked_handles(&mut *conn, perm, &mut rows).await?;
+    redact_supersedes(&mut *conn, perm, "note", rows.iter_mut().map(|row| &mut row.supersedes)).await?;
     Ok(rows)
 }
 
@@ -621,6 +648,7 @@ pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid)
         return Ok(None);
     }
     redact_linked_handles(&mut *conn, perm, std::slice::from_mut(&mut row)).await?;
+    redact_supersedes(&mut *conn, perm, "note", std::iter::once(&mut row.supersedes)).await?;
 
     let raw_quotes: Vec<NoteQuote> = sqlx::query_as(
         "select id, note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped, created_at \
@@ -676,6 +704,13 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
         }
     }
     redact_linked_handles(&mut *conn, perm, &mut chain).await?;
+    redact_supersedes(
+        &mut *conn,
+        perm,
+        "note",
+        chain.iter_mut().map(|row| &mut row.supersedes),
+    )
+    .await?;
     Ok(chain)
 }
 
@@ -724,17 +759,16 @@ pub async fn add_note(
                 if !old_sens.is_empty() {
                     require_sensitive_write(perm)?;
                 }
-                lifecycle::mark_superseded(&mut *conn, "note", old_id, Some("superseded")).await?;
                 supersedes = Some(old_id);
             }
             (None, None) => {}
         }
     }
 
-    let src_id = match src {
-        SrcRef::Id(id) => id.clone(),
-        SrcRef::New(s) => create_src(&mut *conn, s).await?,
-    };
+    let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
+    if let Some(old_id) = supersedes {
+        lifecycle::mark_superseded(&mut *conn, "note", old_id, Some("superseded")).await?;
+    }
     let effective_at = input.effective_at.map(|d| d.with_timezone(&Utc));
     let id: Uuid = sqlx::query_scalar(
         "insert into note (profile_id, kind, title, author_kind, author_id, lang, attach_to, body, \
@@ -757,7 +791,14 @@ pub async fn add_note(
     .bind(supersedes)
     .bind(&sensitivity)
     .fetch_one(&mut *conn)
-    .await?;
+    .await
+    .map_err(|err| {
+        if is_unique_violation(&err, "note_one_current_state") {
+            Error::Lifecycle("The current-state note has changed.".into())
+        } else {
+            Error::Db(err)
+        }
+    })?;
 
     insert_quotes(&mut *conn, id, &input.quotes, &quote_docs).await?;
 
@@ -820,12 +861,8 @@ pub async fn correct_note(
     validate_links(&mut *conn, perm, effective_input.visit_id, &relative_ids).await?;
     let quote_docs = resolve_quote_documents(&mut *conn, perm, &effective_input.quotes).await?;
 
+    let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     lifecycle::mark_superseded(&mut *conn, "note", note_id, Some(&reason)).await?;
-
-    let src_id = match src {
-        SrcRef::Id(id) => id.clone(),
-        SrcRef::New(s) => create_src(&mut *conn, s).await?,
-    };
     let effective_at = effective_input
         .effective_at
         .map(|d| d.with_timezone(&Utc))

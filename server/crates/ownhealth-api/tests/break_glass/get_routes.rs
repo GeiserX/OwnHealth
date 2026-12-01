@@ -203,6 +203,11 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
                 "kind": "note",
                 "title": "Synthetic visit summary",
                 "body": "Synthetic non-sensitive note body.",
+                "quotes": [{
+                    "src_id": &plain.src_id,
+                    "page_no": 1,
+                    "quoted_text": "Synthetic lab report excerpt.",
+                }],
             }),
         )
         .await?;
@@ -365,6 +370,7 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     assert!(changed.contains(&("read:documents_text", "/profiles/{p}/documents")));
     assert!(changed.contains(&("read:wearables", "/jobs")));
     assert!(changed.contains(&("read:labs", "/jobs")));
+    assert!(changed.contains(&("read:labs", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/directives/{directive_id}")));
     assert!(
