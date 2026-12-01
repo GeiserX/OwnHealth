@@ -1,4 +1,5 @@
 use chrono::{DateTime, FixedOffset, NaiveTime, TimeZone, Utc};
+use ownhealth_core::access::Permission;
 use ownhealth_core::observations::{
     CommitOptions, EffectivePrecision, Observation, ObservationIn, SENSITIVITY, category_scope, commit_observation,
     correct_observation, get_observation_for_profile, retract_observation,
@@ -15,7 +16,10 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use super::{CLINICAL_SCOPE, document_visible, handle, observation_access, observation_timing, unknown, wire_category};
+use super::{
+    CLINICAL_SCOPE, document_visible, handle, observation_access, observation_timing, unknown, visible_note_source_ids,
+    wire_category,
+};
 use crate::tools::ToolResult;
 use crate::tools::change::{self, AppliedChange, ChangeContext, ChangeDomain, PreparedChange, ReviewContext};
 use crate::v2_contract as v2;
@@ -336,22 +340,6 @@ async fn authorize(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Cha
         return Err(v2::scope_missing().into());
     }
     let label = label_document(conn, ctx, draft).await?;
-    if draft.record_kind == "medication"
-        && draft
-            .fields
-            .as_ref()
-            .is_some_and(|fields| fields.get("label_document_id") == Some(&Value::Null))
-        && let Some(old) = &old
-    {
-        let linked = records::labels_of(conn, &[old.id()]).await?;
-        for (_, documents) in linked {
-            for document in documents {
-                if !document_visible(conn, perm, document).await? {
-                    return Err(unknown().into());
-                }
-            }
-        }
-    }
     Ok(Authorized {
         old,
         scope,
@@ -546,10 +534,14 @@ async fn observation_input(
     }
 
     let lang = ctx.principal.lang.as_str();
-    let parsed = (requested_code.is_some() || (old.is_some() && value_changed))
+    let clear_code = fields.get("value_code").is_some_and(Value::is_null);
+    let parsed = (edited("value_code") || (old.is_some() && value_changed))
         .then(|| parse_value(value, lang, unit))
         .transpose()?;
     let ordinal = parsed.as_ref().and_then(|p| p.text_code.as_deref());
+    if clear_code && (ordinal.is_some() || (!value_changed && old_code.is_some_and(ordinal_code))) {
+        return Err(v2::bad_input().into());
+    }
     let validate_code =
         edited("value_code") || old.is_some_and(|old| old.loinc.as_deref() != loinc || old.category != category);
     let explicit_code = if edited("value_code") { requested_code } else { old_code }.filter(|code| !ordinal_code(code));
@@ -713,6 +705,10 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                 )
                 .await?
             };
+            if let Some(old) = old {
+                let replace_visible_for = fields.contains_key("note").then_some(proposer.permission);
+                copy_journal_notes(conn, old, &saved.src_id, replace_visible_for).await?;
+            }
             if let Some(note) = fields.get("note").and_then(Value::as_str) {
                 let note_src = create_src(conn, &source).await?;
                 sqlx::query(
@@ -728,10 +724,6 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                 .bind(old.map_or(obs.sensitivity.as_slice(), |old| old.sensitivity.as_slice()))
                 .execute(&mut *conn)
                 .await?;
-            } else if !fields.contains_key("note")
-                && let Some(old) = old
-            {
-                copy_journal_notes(conn, old, &saved.src_id, &source).await?;
             }
             saved
         }
@@ -746,10 +738,7 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
             if let Some(label) = auth.label {
                 records::add_label(conn, saved.id, label).await?;
             } else if fields.get("label_document_id").is_some_and(Value::is_null) {
-                sqlx::query("delete from medication_label where medication_id = $1")
-                    .bind(saved.id)
-                    .execute(&mut *conn)
-                    .await?;
+                clear_visible_labels(conn, proposer.permission, saved.id).await?;
             }
             saved
         }
@@ -761,30 +750,77 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     })
 }
 
+async fn clear_visible_labels(conn: &mut PgConnection, perm: &Permission, medication: Uuid) -> ToolResult<()> {
+    for (_, mut documents) in records::labels_of(conn, &[medication]).await? {
+        documents.sort_unstable();
+        for document in documents {
+            if !document_visible(conn, perm, document).await? {
+                continue;
+            }
+            // Keep visibility stable through the delete without blocking foreign-key checks
+            // while another correction copies links to the same document.
+            let active =
+                sqlx::query_scalar::<_, Uuid>("select id from document where id = $1 and status = 'active' for share")
+                    .bind(document)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if active.is_some() && document_visible(conn, perm, document).await? {
+                sqlx::query("delete from medication_label where medication_id = $1 and document_id = $2")
+                    .bind(medication)
+                    .bind(document)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn copy_journal_notes(
     conn: &mut PgConnection,
     old: &Observation,
     replacement_src: &str,
-    proposal: &SrcIn,
+    replace_visible_for: Option<&Permission>,
 ) -> ToolResult<()> {
-    let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-        "select id, src_id from note where profile_id = $1 and attach_to = $2 \
+    let notes: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
+        "select id, src_id, sensitivity <> '{}' from note where profile_id = $1 and attach_to = $2 \
          and status = 'current' and kind = 'journal' for share",
     )
     .bind(old.profile_id)
     .bind(&old.src_id)
     .fetch_all(&mut *conn)
     .await?;
-    for (id, original_src) in notes {
-        let mut source = match original_src {
-            Some(id) => {
+    let visible = if let Some(perm) = replace_visible_for.filter(|perm| perm.has("read:summary")) {
+        let read_sensitive = perm.may_read_sensitive("read:summary");
+        let ids: Vec<_> = notes
+            .iter()
+            .filter(|(_, _, sensitive)| !sensitive || read_sensitive)
+            .filter_map(|(_, src, _)| src.clone())
+            .collect();
+        let majority = ownhealth_core::access::majority(conn, perm.profile.household_id).await?;
+        let policy = crate::gate::genome_gate(perm, ownhealth_core::access::today(), majority);
+        Some((visible_note_source_ids(conn, perm, policy, &ids).await?, read_sensitive))
+    } else {
+        None
+    };
+    for (id, original_src, sensitive) in notes {
+        if visible.as_ref().is_some_and(|(ids, read_sensitive)| {
+            (!sensitive || *read_sensitive) && original_src.as_ref().is_some_and(|src| ids.contains(src))
+        }) {
+            continue;
+        }
+        // Keep other facts' restrictions on their sources. A note that shared the old
+        // observation's source needs a distinct citation once its attachment changes.
+        let note_src = match original_src {
+            Some(id) if id == old.src_id => {
                 let stored = get_src(conn, &id).await?.ok_or_else(unknown)?;
-                serde_json::from_value(Value::Object(stored)).map_err(ownhealth_core::Error::from)?
+                let mut source: SrcIn =
+                    serde_json::from_value(Value::Object(stored)).map_err(ownhealth_core::Error::from)?;
+                source.id = None;
+                Some(create_src(conn, &source).await?)
             }
-            None => proposal.clone(),
+            source => source,
         };
-        source.id = None;
-        let note_src = create_src(conn, &source).await?;
         sqlx::query(
             "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity) \
              select profile_id, kind, author_kind, author_id, lang, $1, body, effective_at, $2, sensitivity \

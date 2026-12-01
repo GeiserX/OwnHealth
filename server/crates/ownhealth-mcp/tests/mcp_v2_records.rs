@@ -3,9 +3,9 @@ mod common;
 use common::*;
 use ownhealth_core::access::Principal;
 use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
-use ownhealth_core::provenance::{SrcIn, SrcRef};
+use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
 use ownhealth_mcp::tools::change;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -146,7 +146,7 @@ async fn accept_correction(w: &World, queued: serde_json::Value) -> anyhow::Resu
     results
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow::anyhow!("corrected observation"))
+        .ok_or_else(|| anyhow::anyhow!("corrected record"))
 }
 
 #[tokio::test]
@@ -213,18 +213,22 @@ async fn observation_audit_categories_follow_the_final_page() -> R {
 }
 
 async fn clinical_record(w: &World, kind: &str, fields: serde_json::Value) -> anyhow::Result<Uuid> {
+    let source = SrcIn::manual(Some(w.user("alex")));
+    Ok(clinical_record_with_source(w, kind, fields, source).await?.0)
+}
+
+async fn clinical_record_with_source(
+    w: &World,
+    kind: &str,
+    fields: Value,
+    source: SrcIn,
+) -> anyhow::Result<(Uuid, String)> {
     use ownhealth_core::records::{RecordOptions, add_record, prepare_record_patch};
     let fields = serde_json::from_value(fields)?;
     let record = prepare_record_patch(kind, w.pid("alex"), None, &fields)?;
     let mut conn = w.conn().await?;
-    let saved = add_record(
-        &mut conn,
-        &record,
-        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
-        RecordOptions::new("person"),
-    )
-    .await?;
-    Ok(saved.id)
+    let saved = add_record(&mut conn, &record, &SrcRef::New(source), RecordOptions::new("person")).await?;
+    Ok((saved.id, saved.src_id))
 }
 
 #[tokio::test]
@@ -599,6 +603,373 @@ async fn a_cross_locale_correction_keeps_reference_bound_inclusivity() -> R {
             Some("1.2")
         );
         assert_eq!(saved.interpretation.as_deref(), Some(interpret), "{printed_range}");
+    }
+    Ok(())
+}
+
+async fn synthetic_document(w: &World, kind: &str, flags: Value) -> anyhow::Result<Uuid> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let bytes = format!("Synthetic {kind} document");
+    let sha = w.rt.blobs.put_bytes(BlobOwner::Reference, bytes.as_bytes())?;
+    let document = NewDocument::upload(
+        w.family.household_id,
+        Some(w.pid("alex")),
+        &sha,
+        "text/plain",
+        bytes.len() as i64,
+    );
+    let id = create_document(&mut *w.conn().await?, &document).await?.id;
+    sqlx::query("update document set doc_type = $1, flags = $2 where id = $3")
+        .bind(kind)
+        .bind(flags)
+        .bind(id)
+        .execute(&w.db.pool)
+        .await?;
+    Ok(id)
+}
+
+async fn attach_journal(w: &World, attach_to: &str, body: &str, source: Option<SrcRef>, sensitive: bool) -> R {
+    let mut conn = w.conn().await?;
+    let src = if let Some(source) = source {
+        Some(ensure_src(&mut conn, &source, Some(w.pid("alex"))).await?)
+    } else {
+        None
+    };
+    let sensitivity = if sensitive { vec!["mental_health"] } else { vec![] };
+    sqlx::query(
+        "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity) \
+         values ($1, 'journal', 'person', $2, 'en', $3, $4, now(), $5, $6)",
+    )
+    .bind(w.pid("alex"))
+    .bind(w.user("alex"))
+    .bind(attach_to)
+    .bind(body)
+    .bind(src)
+    .bind(sensitivity)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+fn listed_fields(result: &ToolRes) -> Value {
+    let response = result.ok();
+    assert_eq!(response["data"]["records"].as_array().map(Vec::len), Some(1));
+    response["data"]["records"][0]["fields"].clone()
+}
+
+#[tokio::test]
+async fn clearing_medication_labels_ignores_hidden_links() -> R {
+    use ownhealth_core::records::{add_label, labels_of};
+
+    let w = world().await?;
+    let mut conn = w.conn().await?;
+    let hidden_label = synthetic_document(&w, "lab_report", json!({})).await?;
+    let visible_label = synthetic_document(&w, "other", json!({})).await?;
+    let plain = clinical_record(&w, "medication", json!({"name": "Synthetic plain medicine"})).await?;
+    let hidden = clinical_record(&w, "medication", json!({"name": "Synthetic linked medicine"})).await?;
+    add_label(&mut conn, hidden, hidden_label).await?;
+    let mut outcomes = Vec::new();
+    for id in [plain, hidden] {
+        let token = w.tok_scopes(scopes(&["read:records", "write:propose"])).await?;
+        w.set_limit(&token, "proposals_per_day", 1).await?;
+        let mcp = w.connect(&token).await?;
+        let listed = mcp
+            .call(
+                "list_records",
+                json!({"profile": "alex", "kind": "medication", "id": id}),
+            )
+            .await?;
+        assert!(listed_fields(&listed).get("label_document_ids").is_none());
+        let row = &listed.ok()["data"]["records"][0];
+        let mut patch = json!({
+            "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "medication", "op": "correct",
+            "target": {"id": id, "version": "different-revision"}, "reason": "Synthetic correction",
+            "fields": {"label_document_id": null},
+        });
+        let stale = mcp.call("propose_change", patch.clone()).await?.err();
+        assert_eq!(stale["code"], "stale_version", "{stale}");
+        patch["target"]["version"] = row["version"].clone();
+        let queued = mcp.call("propose_change", patch.clone()).await?.ok();
+        assert_eq!(queued["data"]["status"], "queued_for_review");
+        let replayed = mcp.call("propose_change", patch.clone()).await?.ok();
+        assert_eq!(queued["data"], replayed["data"]);
+        patch["request_id"] = json!(Uuid::new_v4());
+        let capped = mcp.call("propose_change", patch).await?.err();
+        assert_eq!(capped["code"], "propose_cap");
+
+        let token_id = w.token_id(&token).await?;
+        let proposals: i64 = sqlx::query_scalar("select sum(proposals) from mcp_usage where token_id = $1")
+            .bind(token_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        assert_eq!(proposals, 1);
+        let audit: Vec<Value> = sqlx::query_scalar(
+            "select jsonb_build_array(action, args_summary, result_kind, resource_ids, src_ids, withheld) \
+             from audit_event where token_id = $1 and action = 'mcp_change_submit' order by id",
+        )
+        .bind(token_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        assert_eq!(
+            audit,
+            vec![json!([
+                "mcp_change_submit",
+                "record_kind=medication op=correct",
+                "ok",
+                [queued["data"]["proposal_id"]],
+                [row["src"]],
+                null,
+            ])]
+        );
+        let tool_audit: Vec<Value> = sqlx::query_scalar(
+            "select jsonb_build_array(action, result_kind, resource_type, cardinality(resource_ids), \
+             cardinality(src_ids), rows_out, withheld) \
+             from audit_event where token_id = $1 and tool = 'propose_change' order by id",
+        )
+        .bind(token_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        assert_eq!(tool_audit.len(), 4);
+
+        if id == hidden {
+            // A link the proposer can see may be added after the proposal was queued.
+            add_label(&mut conn, hidden, visible_label).await?;
+        }
+        let saved = accept_correction(&w, queued.clone()).await?;
+        let links = labels_of(&mut conn, &[saved]).await?;
+        if id == hidden {
+            assert_eq!(links, vec![(saved, vec![hidden_label])]);
+        } else {
+            assert!(links.is_empty());
+        }
+        let mut data = queued["data"].clone();
+        data.as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("proposal data"))?
+            .retain(|key, _| !matches!(key.as_str(), "proposal_id" | "review_url"));
+        outcomes.push((data, stale, capped, proposals, tool_audit));
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn record_note_links_require_file_and_provider_access() -> R {
+    let w = world().await?;
+    let private = synthetic_document(&w, "lab_report", json!({})).await?;
+    let withheld = synthetic_document(&w, "wearables", json!({"provider": "oura"})).await?;
+    let token = w
+        .tok_scopes(scopes(&[
+            "read:summary",
+            "read:records",
+            "read:vitals",
+            "read:wearables",
+        ]))
+        .await?;
+    let mcp = w.connect(&token).await?;
+    for kind in ["condition", "observation"] {
+        let mut records = Vec::new();
+        for label in ["unlinked", "private_file", "withheld_provider"] {
+            let marker = format!("Synthetic {kind} {label}");
+            let source = SrcIn::manual(Some(w.user("alex")));
+            let (id, src) = if kind == "condition" {
+                clinical_record_with_source(&w, kind, json!({"text": marker}), source).await?
+            } else {
+                let row = observation(&w, json!({"printed_name": marker, "alias_group": label}), source).await?;
+                (row.id, row.src_id)
+            };
+            if label != "unlinked" {
+                let document_id = Some(if label == "private_file" { private } else { withheld });
+                let source = SrcIn {
+                    document_id,
+                    ..SrcIn::manual(Some(w.user("alex")))
+                };
+                attach_journal(&w, &src, "Synthetic hidden note", Some(source.into()), false).await?;
+            }
+            records.push((id, src));
+        }
+
+        let mut projection = Vec::new();
+        for (id, _) in &records {
+            let result = mcp
+                .call("list_records", json!({"profile": "alex", "kind": kind, "id": id}))
+                .await?;
+            let fields = listed_fields(&result);
+            projection.push((fields.get("note_ids").cloned(), fields.get("note").cloned()));
+        }
+        assert_eq!(projection, vec![(None, None); 3], "{kind}");
+
+        let (id, src) = &records[0];
+        let visible = SrcIn::manual(Some(w.user("alex")));
+        attach_journal(&w, src, "Synthetic visible note", Some(visible.into()), false).await?;
+        let result = mcp
+            .call("list_records", json!({"profile": "alex", "kind": kind, "id": id}))
+            .await?;
+        let fields = listed_fields(&result);
+        assert_eq!(fields["note_ids"].as_array().map(Vec::len), Some(1));
+        if kind == "observation" {
+            assert_eq!(fields["note"]["text"], "Synthetic visible note");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn clinical_source_citations_honor_the_document_provider() -> R {
+    let w = world().await?;
+    let withheld = synthetic_document(&w, "wearables", json!({"provider": "oura"})).await?;
+    let mcp = w
+        .connect(&w.tok_scopes(scopes(&["read:records", "read:wearables"])).await?)
+        .await?;
+    let mut withheld_replies = Vec::new();
+    for kind in ["manual", "agent_proposal"] {
+        let mut source = SrcIn::new(kind);
+        let (_, plain) = clinical_record_with_source(
+            &w,
+            "condition",
+            json!({"text": format!("Synthetic plain {kind}")}),
+            source.clone(),
+        )
+        .await?;
+        source.document_id = Some(withheld);
+        let (_, linked) = clinical_record_with_source(
+            &w,
+            "condition",
+            json!({"text": format!("Synthetic linked {kind}")}),
+            source,
+        )
+        .await?;
+        let plain = mcp.call("get_source", json!({"src_id": plain})).await?.ok();
+        assert_eq!(plain["data"]["kind"], kind);
+        withheld_replies.push(mcp.call("get_source", json!({"src_id": linked})).await?);
+    }
+    assert!(
+        withheld_replies
+            .iter()
+            .all(|reply| reply.is_error && reply.sc["code"] == "unknown"),
+        "{withheld_replies:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn editing_an_observation_note_keeps_hidden_journal_notes() -> R {
+    let w = world().await?;
+    for (mode, can_read_summary, replacement) in [
+        ("clear", false, Value::Null),
+        ("replace", true, json!("Synthetic replacement note")),
+    ] {
+        let mut scopes = scopes(&["read:vitals", "write:propose"]);
+        if can_read_summary {
+            scopes.insert("read:summary".into());
+        }
+        let mcp = w.connect(&w.tok_scopes(scopes).await?).await?;
+        let mut notes_after = Vec::new();
+        for has_hidden in [false, true] {
+            let source = SrcIn::manual(Some(w.user("alex")));
+            let row = observation(
+                &w,
+                json!({"alias_group": format!("synthetic_{mode}_{has_hidden}")}),
+                source.clone(),
+            )
+            .await?;
+            if can_read_summary {
+                attach_journal(
+                    &w,
+                    &row.src_id,
+                    "Synthetic visible note",
+                    Some(source.clone().into()),
+                    false,
+                )
+                .await?;
+            }
+            if has_hidden {
+                attach_journal(
+                    &w,
+                    &row.src_id,
+                    "Synthetic hidden note",
+                    Some(source.into()),
+                    can_read_summary,
+                )
+                .await?;
+                if can_read_summary {
+                    attach_journal(&w, &row.src_id, "Synthetic journal without source", None, false).await?;
+                    // This source also cites a lab observation outside the proposer's scopes.
+                    attach_journal(
+                        &w,
+                        &row.src_id,
+                        "Synthetic lab journal",
+                        Some(w.s("ldl_2022-09-15").into()),
+                        false,
+                    )
+                    .await?;
+                }
+            }
+            let queued = propose_correction(&mcp, row.id, json!({"note": replacement}))
+                .await?
+                .ok();
+            assert_eq!(queued["data"]["status"], "queued_for_review");
+            let saved = accept_correction(&w, queued).await?;
+            let notes: Vec<String> = sqlx::query_scalar(
+                "select n.body from note n join observation o on o.src_id = n.attach_to where o.id = $1 order by n.body",
+            )
+            .bind(saved)
+            .fetch_all(&w.db.pool)
+            .await?;
+            if can_read_summary {
+                let result = mcp
+                    .call(
+                        "list_records",
+                        json!({"profile": "alex", "kind": "observation", "id": saved}),
+                    )
+                    .await?;
+                let fields = listed_fields(&result);
+                assert_eq!(fields["note_ids"].as_array().map(Vec::len), Some(1));
+                assert_eq!(fields["note"]["text"], replacement);
+            }
+            notes_after.push(notes);
+        }
+        let plain: Vec<_> = replacement.as_str().into_iter().collect();
+        let mut hidden = vec!["Synthetic hidden note"];
+        if can_read_summary {
+            hidden.extend(["Synthetic journal without source", "Synthetic lab journal"]);
+        }
+        hidden.extend(plain.iter().copied());
+        assert_eq!(notes_after[0], plain, "{mode}");
+        assert_eq!(notes_after[1], hidden, "{mode}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_null_cannot_clear_an_ordinal_observation_code() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let number = observation(&w, json!({"value_num": 7}), source.clone()).await?;
+    let ordinal = observation(
+        &w,
+        json!({"alias_group": "synthetic_ordinal", "printed_value": "negative", "value_text": "negative", "value_code": "negative"}),
+        source,
+    )
+    .await?;
+    let result = propose_correction(&mcp, number.id, json!({"value_code": null}))
+        .await?
+        .ok();
+    assert_eq!(result["data"]["status"], "queued_for_review");
+    let result = propose_correction(&mcp, ordinal.id, json!({"name": "Synthetic ordinal measurement"}))
+        .await?
+        .ok();
+    assert_eq!(result["data"]["status"], "queued_for_review");
+    for patch in [
+        json!({"value_code": null}),
+        json!({"value": "positive", "value_code": null}),
+    ] {
+        assert_eq!(
+            propose_correction(&mcp, ordinal.id, patch).await?.err()["code"],
+            "bad_input"
+        );
     }
     Ok(())
 }
