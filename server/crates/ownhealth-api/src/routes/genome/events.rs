@@ -6,9 +6,9 @@
 //! not hold it. Otherwise the event reads "a withheld result changed", with nothing that names it, and
 //! is counted in `withheld`. One audit row per read, identifiers only.
 //!
-//! Beside the events: `release`, the newest ClinVar release compared for this profile's genomes (null
-//! before the first comparison); `weekly`, whether the household's weekly ClinVar check is on; and
-//! `rerun`, where a reclassified call is made again (OwnGenome; OwnHealth only compares).
+//! The response includes comparison state and basis for each retained dataset. The aggregate
+//! release is the newest compared release among current datasets. The weekly flag reflects the
+//! household's ClinVar schedule. The rerun text shows how to make the call again in OwnGenome.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -16,9 +16,9 @@ use axum::routing::get;
 use chrono::{DateTime, Utc};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::Principal;
-use ownhealth_core::audit::write_audit;
+use ownhealth_core::audit::write_audit_at;
 use ownhealth_core::pyjson::py_isoformat_utc;
-use ownhealth_genome::clinvar::{Before, EventText, rerun_text, summary};
+use ownhealth_genome::clinvar::{Before, EventText, list_dataset_comparisons, rerun_text, summary};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -29,6 +29,7 @@ use crate::routes::auth::{R, ok};
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
+    dataset_id: Uuid,
     variation_id: i64,
     kind: String,
     gene: Option<String>,
@@ -57,16 +58,22 @@ fn class(v: &Value) -> Option<&'static str> {
 /// `GET /profiles/{p}/genome/events` for one principal.
 pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
     let mut tx = rt.pool.begin().await?;
+    // The events and comparison states describe the same snapshot even during a weekly check.
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let read_at = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = Caller(principal.clone())
         .require(&mut tx, p, Some("read:genome"), None)
         .await?;
     let gate = gate(rt, &mut tx, &perm, principal).await?;
     let rows: Vec<Row> = sqlx::query_as(
-        "select e.id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, e.old, e.new, \
+        "select e.id, e.dataset_id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, e.old, e.new, \
          e.release_from, e.release_to, e.alerted, e.created_at, d.assay from genome_event e \
-         join genome_dataset d on d.id = e.dataset_id where e.profile_id = $1 and d.status <> 'retracted' \
+         join genome_dataset d on d.id = e.dataset_id and d.profile_id = e.profile_id \
+         where e.profile_id = $1 and d.status in ('current', 'superseded') \
          and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
-         order by e.created_at desc, e.release_to desc, e.variation_id",
+         order by e.created_at desc, e.release_to desc, e.variation_id, e.id",
     )
     .bind(perm.profile.id)
     .fetch_all(&mut *tx)
@@ -124,6 +131,7 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
                 e["withheld"] = json!(why);
             }
             None => {
+                e["dataset_id"] = json!(r.dataset_id);
                 e["alerted"] = json!(r.alerted);
                 e["kind"] = json!(r.kind);
                 e["gene"] = json!(r.gene);
@@ -135,13 +143,28 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
         out.push(e);
     }
     let withheld = json!({"sensitive": withheld_sensitive, "minor_rule": withheld_minor});
-    let release: Option<chrono::NaiveDate> = sqlx::query_scalar(
-        "select max(d.clinvar_compared) from genome_dataset d where d.profile_id = $1 and d.status = 'current' \
-         and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted')",
-    )
-    .bind(perm.profile.id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let datasets = list_dataset_comparisons(&mut tx, perm.profile.id).await?;
+    let release = datasets
+        .iter()
+        .filter(|d| d.lifecycle == "current")
+        .filter_map(|d| d.last_compared_release)
+        .max();
+    let datasets_json: Vec<Value> = datasets
+        .iter()
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "assay": d.assay,
+                "imported_at": py_isoformat_utc(&d.imported_at),
+                "lifecycle": d.lifecycle,
+                "facts_release": d.facts_release,
+                "last_compared_release": d.last_compared_release.map(|x| x.to_string()),
+                "state": d.state,
+                "basis": d.basis,
+                "src": d.src,
+            })
+        })
+        .collect();
     let weekly: bool = sqlx::query_scalar(
         "select exists (select 1 from source where household_id = $1 and kind = 'clinvar' and enabled)",
     )
@@ -151,12 +174,17 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
     let mut a = event(principal, &perm, "read", "GET /api/profiles/{p}/genome/events");
     a.resource_type = Some("genome_event".into());
     a.resource_ids = Some(rows.iter().map(|r| r.id.to_string()).collect());
+    a.src_ids = Some(datasets.iter().map(|d| d.src.clone()).collect());
     a.rows_out = i32::try_from(rows.len()).ok();
     a.withheld = Some(withheld.clone());
-    write_audit(&mut tx, &a).await?;
     tx.commit().await?;
+    // The audit chain must append at read committed and uses the start time of the read.
+    let mut audit = rt.pool.begin().await?;
+    write_audit_at(&mut audit, &a, Some(read_at)).await?;
+    audit.commit().await?;
     Ok(json!({
         "events": out,
+        "datasets": datasets_json,
         "withheld": withheld,
         "release": release.map(|d| d.to_string()),
         "weekly": weekly,

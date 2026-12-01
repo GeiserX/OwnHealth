@@ -213,3 +213,28 @@ async fn a_minors_genome_and_consent() -> anyhow::Result<()> {
     assert_eq!(read["resource_type"], "genome_finding");
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn an_imported_genome_awaits_its_first_comparison() -> anyhow::Result<()> {
+    let c = Client::new()?;
+    let p = with_genome(&c).await?;
+    let body = c
+        .get(&format!("/api/profiles/{p}/genome/events"))
+        .await?
+        .expect(200)?
+        .json;
+    let datasets = body["datasets"].as_array().context("datasets array")?;
+    assert_eq!(datasets.len(), 1, "{body}");
+    let d = &datasets[0];
+    assert_eq!(d["assay"], "wgs");
+    assert_eq!(d["lifecycle"], "current");
+    assert_eq!(d["state"], "awaiting_comparison");
+    assert_eq!(d["last_compared_release"], Value::Null);
+    assert_eq!(d["basis"], Value::Null);
+    assert!(d["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(d["src"].as_str().is_some_and(|src| !src.is_empty()));
+    assert_eq!(body["events"], json!([]));
+    assert_eq!(body["release"], Value::Null);
+    Ok(())
+}
