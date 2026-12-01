@@ -485,15 +485,29 @@ pub async fn match_observation(
         });
         let num = same_number(obs.value_num, r.try_get("value_num")?)
             .map(|eq| eq && obs.unit_ucum == r.try_get::<Option<String>, _>("unit_ucum").ok().flatten());
+        let their_printed: String = r.try_get("printed_value").unwrap_or_default();
+        let my_titre = crate::titre::parse_titre(&obs.printed_value);
+        let their_titre = crate::titre::parse_titre(&their_printed);
         let same_value = canon.or(num).unwrap_or_else(|| {
-            fold(&obs.printed_value) == fold(&r.try_get::<String, _>("printed_value").unwrap_or_default())
+            if let (Some(a), Some(b)) = (&my_titre, &their_titre) {
+                a.label == b.label && a.denominator == b.denominator
+            } else {
+                fold(&obs.printed_value) == fold(&their_printed)
+            }
         });
         if !same_value {
             continue;
         }
         let id: Uuid = r.try_get("id")?;
         let cmp: Option<String> = r.try_get("value_cmp")?;
-        if cmp != obs.value_cmp {
+        let their_cmp = cmp
+            .as_deref()
+            .or_else(|| their_titre.as_ref().and_then(|t| t.comparator));
+        let my_cmp = obs
+            .value_cmp
+            .as_deref()
+            .or_else(|| my_titre.as_ref().and_then(|t| t.comparator));
+        if their_cmp != my_cmp {
             return Ok(ObservationMatch::Review {
                 observation_id: id,
                 reason: "comparator_differs".into(),

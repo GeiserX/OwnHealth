@@ -845,8 +845,11 @@ async fn trend(
             continue;
         };
         let day = day_of(r);
-        // a first value with no printed range and no lab flag has nothing to be compared with
-        let unassessed = points.is_empty() && r.ref_low.is_none() && r.ref_high.is_none() && r.interpretation.is_none();
+        // a first value with no printed range and no lab flag, or an undecidable comparator with no flag,
+        // has nothing to be judged as in-range
+        let unassessed =
+            (points.is_empty() && r.ref_low.is_none() && r.ref_high.is_none() && r.interpretation.is_none())
+                || (r.value_cmp.is_some() && r.interpretation.is_none());
         if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(day) {
             slot.insert(status(&mut tx, profile_id, &group, day).await?);
         }
@@ -1047,7 +1050,14 @@ async fn trend(
     // the person's usual level before the last point, from the earlier points of the same key
     let baseline = match (rule_for("baseline"), rcv_rule, series.split_last()) {
         // no chart unit (a last result printed with none): nothing to compare the history in
-        (Some(rule), Some(cvs), Some(((key, v), earlier))) if !points.is_empty() && target_set.is_some() => {
+        (Some(rule), Some(cvs), Some(((key, v), earlier)))
+            if points
+                .last()
+                .and_then(|p| p.get("value"))
+                .and_then(Value::as_f64)
+                .is_some()
+                && target_set.is_some() =>
+        {
             let earlier: Vec<_> = earlier.iter().filter(|(k, _)| k == key).map(|(_, x)| *x).collect();
             ownhealth_rules::engine::baseline_band(rule, cvs, &earlier).map(|b| {
                 let f = |d| decimal_to_f64(&ownhealth_rules::num::quantize(d, 2));

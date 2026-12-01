@@ -7,6 +7,8 @@ use regex::{Captures, Regex};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 
+pub use ownhealth_core::titre::{ParsedTitre, is_meaningful_text, normalize_comparator, parse_titre};
+
 use crate::RefRange;
 use crate::tables::{fold, strip_chars};
 
@@ -71,63 +73,36 @@ pub fn text_code(s: &str) -> Option<&'static str> {
     })
 }
 
-re!(TITRE, r"^(?P<op><=|>=|=<|=>|≤|≥|<|>)?\s*1\s*[/∶:]\s*(?P<den>[1-9]\d*)$");
-
-/// Parse a serology dilution titre such as `1/160`, `1:320`, `<1/80` or `≤ 1/40`.
-/// Returns `(normalized_comparator, denominator)` when the whole string is a titre.
-pub fn parse_titre(printed: &str) -> Option<(Option<&'static str>, u64)> {
-    let f = fold(printed);
-    let f = FLAG_TAIL.replace_all(&f, "");
-    let m = TITRE.captures(f.trim())?;
-    let op = m.name("op").map(|o| match o.as_str() {
-        "<=" | "=<" | "≤" => "<=",
-        ">=" | "=>" | "≥" => ">=",
-        "<" => "<",
-        ">" => ">",
-        _ => "<",
-    });
-    let den: u64 = m["den"].parse().ok()?;
-    Some((op, den))
-}
-
 /// HL7 ObservationInterpretation (N or A) for a titre value against a titre or qualitative range.
 /// Higher dilution denominator means higher antibody concentration (`1/160` > `1/80`).
 pub fn interpret_titre(printed_value: &str, printed_range: &str) -> Option<&'static str> {
-    let (v_cmp, v_den) = parse_titre(printed_value)?;
-    if let Some((r_cmp, r_den)) = parse_titre(printed_range) {
-        let hi_inclusive = matches!(r_cmp, Some("<=") | None);
+    let v = parse_titre(printed_value)?;
+    let (v_cmp, v_den) = (v.comparator, v.denominator);
+    if let Some(r) = parse_titre(printed_range) {
+        let (r_cmp, r_den) = (r.comparator, r.denominator);
         if matches!(r_cmp, Some("<" | "<=") | None) {
+            let hi_inclusive = matches!(r_cmp, Some("<=") | None);
             return match v_cmp {
-                Some("<") => {
-                    if v_den <= r_den {
-                        Some("N")
-                    } else {
-                        None
-                    }
-                }
-                Some("<=") => {
-                    if v_den < r_den || (v_den == r_den && hi_inclusive) {
-                        Some("N")
-                    } else {
-                        None
-                    }
-                }
-                Some(">") => {
-                    if v_den >= r_den || (v_den == r_den && !hi_inclusive) {
-                        Some("A")
-                    } else {
-                        None
-                    }
-                }
-                Some(">=") => {
-                    if v_den > r_den || (v_den == r_den && !hi_inclusive) {
-                        Some("A")
-                    } else {
-                        None
-                    }
-                }
+                Some("<") => (v_den <= r_den).then_some("N"),
+                Some("<=") => (v_den < r_den || (v_den == r_den && hi_inclusive)).then_some("N"),
+                Some(">") => (v_den >= r_den || (v_den == r_den && !hi_inclusive)).then_some("A"),
+                Some(">=") => (v_den > r_den || (v_den == r_den && !hi_inclusive)).then_some("A"),
                 None => {
                     let in_range = v_den < r_den || (v_den == r_den && hi_inclusive);
+                    Some(if in_range { "N" } else { "A" })
+                }
+                _ => None,
+            };
+        }
+        if matches!(r_cmp, Some(">" | ">=")) {
+            let lo_inclusive = r_cmp == Some(">=");
+            return match v_cmp {
+                Some(">") => (v_den >= r_den).then_some("N"),
+                Some(">=") => (v_den > r_den || (v_den == r_den && lo_inclusive)).then_some("N"),
+                Some("<") => (v_den <= r_den).then_some("A"),
+                Some("<=") => (v_den < r_den || (v_den == r_den && !lo_inclusive)).then_some("A"),
+                None => {
+                    let in_range = v_den > r_den || (v_den == r_den && lo_inclusive);
                     Some(if in_range { "N" } else { "A" })
                 }
                 _ => None,
@@ -144,6 +119,48 @@ pub fn interpret_titre(printed_value: &str, printed_range: &str) -> Option<&'sta
         };
     }
     None
+}
+
+/// Authoritative exact decimal parser for hand-entered values and bounds.
+/// Never applies lab-report thousands-separator heuristics: a single `.` or `,` is always
+/// the decimal mark, multiple separators are rejected, and values outside `Decimal` precision
+/// (such as 30-digit integers) are rejected.
+pub fn parse_manual_decimal(raw: &str) -> Option<Decimal> {
+    let trimmed = raw.trim().replace('−', "-");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (sign, rest) = match trimmed.strip_prefix('-') {
+        Some(r) => ("-", r),
+        None => match trimmed.strip_prefix('+') {
+            Some(r) => ("", r),
+            None => ("", trimmed.as_str()),
+        },
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut sep_count = 0usize;
+    let mut digit_count = 0usize;
+    let mut normalized = String::with_capacity(rest.len());
+    for c in rest.chars() {
+        if c.is_ascii_digit() {
+            digit_count += 1;
+            normalized.push(c);
+        } else if c == '.' || c == ',' {
+            sep_count += 1;
+            if sep_count > 1 {
+                return None;
+            }
+            normalized.push('.');
+        } else {
+            return None;
+        }
+    }
+    if digit_count == 0 {
+        return None;
+    }
+    py_decimal(&format!("{sign}{normalized}"))
 }
 
 fn is_negative_code(c: &str) -> bool {
@@ -307,6 +324,14 @@ pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
             reason: None,
         };
     }
+    if let Some(titre) = parse_titre(f) {
+        return Parsed {
+            value: None,
+            comparator: titre.comparator,
+            text_code: None,
+            reason: None,
+        };
+    }
     let mut cmp = None;
     for (word, c) in COMPARATORS {
         if let Some(rest) = f.strip_prefix(word) {
@@ -374,6 +399,57 @@ fn range(low: Option<Decimal>, high: Option<Decimal>, text: &str, applies: Map<S
         high_inclusive: true,
         text_code: None,
     }
+}
+
+const MANUAL_NUM: &str = r"[+-−]?(?:\d+(?:[.,]\d+)?|[.,]\d+)";
+re!(
+    MANUAL_RANGE_UPPER,
+    format!(r"^(?P<op><=|=<|≤|<)\s*(?P<hi>{MANUAL_NUM})$")
+);
+re!(
+    MANUAL_RANGE_LOWER,
+    format!(r"^(?P<op>>=|=>|≥|>)\s*(?P<lo>{MANUAL_NUM})$")
+);
+re!(
+    MANUAL_RANGE_SPAN,
+    format!(r"^(?P<lo>{MANUAL_NUM})\s*(?:-|–|—)\s*(?P<hi>{MANUAL_NUM})$")
+);
+
+/// Anchored whole-string reference range parser for manual entry.
+/// Accepts a titre, a qualitative word, a one-sided numeric bound (`<.5`, `<= 14`, `>= 1,234`),
+/// or a numeric span (`3-9`, `0,5 – 2,5`). Rejects partial/junk strings such as `"junk <14"`.
+pub fn parse_manual_range(printed: &str) -> Option<RefRange> {
+    let t = printed.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if parse_titre(t).is_some() {
+        return Some(range(None, None, t, Map::new()));
+    }
+    let folded = fold(t);
+    if let Some(code) = text_code(strip_chars(folded.trim(), "() ")) {
+        let mut r = range(None, None, t, Map::new());
+        r.text_code = Some(code.into());
+        return Some(r);
+    }
+    if let Some(m) = MANUAL_RANGE_UPPER.captures(t) {
+        let hi = parse_manual_decimal(&m["hi"])?;
+        let mut r = range(None, Some(hi), t, Map::new());
+        r.high_inclusive = &m["op"] != "<";
+        return Some(r);
+    }
+    if let Some(m) = MANUAL_RANGE_LOWER.captures(t) {
+        let lo = parse_manual_decimal(&m["lo"])?;
+        let mut r = range(Some(lo), None, t, Map::new());
+        r.low_inclusive = &m["op"] != ">";
+        return Some(r);
+    }
+    if let Some(m) = MANUAL_RANGE_SPAN.captures(t) {
+        let lo = parse_manual_decimal(&m["lo"])?;
+        let hi = parse_manual_decimal(&m["hi"])?;
+        return Some(range(Some(lo), Some(hi), t, Map::new()));
+    }
+    None
 }
 
 /// A printed reference range into one range per condition ("Mujeres: 12-16 Hombres: 13-17").
@@ -481,7 +557,7 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
         return None;
     }
     let label = strip_chars(text, " ,:");
-    if parse_titre(&t).is_some() {
+    if parse_titre(strip_chars(&t, "() ")).is_some() {
         return Some(range(None, None, label, applies));
     }
     if let Some(m) = SPAN.captures(&t) {
@@ -672,5 +748,74 @@ mod tests {
         assert_eq!(py_decimal("5.").map(|d| d.to_string()), Some("5".into()));
         assert_eq!(py_decimal(".5").map(|d| d.to_string()), Some("0.5".into()));
         assert_eq!(py_decimal("-0.70").map(|d| d.to_string()), Some("-0.70".into()));
+    }
+
+    #[test]
+    fn manual_decimal_never_uses_thousands_heuristics_and_rejects_overflow() {
+        assert_eq!(
+            parse_manual_decimal("1.234").map(|d| d.to_string()),
+            Some("1.234".into())
+        );
+        assert_eq!(
+            parse_manual_decimal("1,234").map(|d| d.to_string()),
+            Some("1.234".into())
+        );
+        assert_eq!(parse_manual_decimal(".5").map(|d| d.to_string()), Some("0.5".into()));
+        assert_eq!(parse_manual_decimal(",5").map(|d| d.to_string()), Some("0.5".into()));
+        assert_eq!(parse_manual_decimal("−2,5").map(|d| d.to_string()), Some("-2.5".into()));
+        assert_eq!(parse_manual_decimal("1.234.567"), None);
+        assert_eq!(parse_manual_decimal("1,234.56"), None);
+        assert_eq!(parse_manual_decimal("123456789012345678901234567890"), None);
+    }
+
+    #[test]
+    fn manual_range_is_anchored_and_handles_leading_dot() {
+        let r = parse_manual_range("<.5").expect("<.5 parses");
+        assert_eq!(r.high.map(|d| d.to_string()), Some("0.5".into()));
+        assert!(!r.high_inclusive);
+        assert!(parse_manual_range("junk <14").is_none());
+        let r2 = parse_manual_range("<= 1.234").expect("<= 1.234 parses");
+        assert_eq!(r2.high.map(|d| d.to_string()), Some("1.234".into()));
+        assert!(r2.high_inclusive);
+        let r3 = parse_manual_range("3-9").expect("3-9 parses");
+        assert_eq!(r3.low.map(|d| d.to_string()), Some("3".into()));
+        assert_eq!(r3.high.map(|d| d.to_string()), Some("9".into()));
+        assert!(parse_manual_range("<1/80").is_some());
+        assert!(parse_manual_range(">=1/80").is_some());
+        assert_eq!(
+            parse_manual_range("Negativo").and_then(|r| r.text_code),
+            Some("negative".into())
+        );
+    }
+
+    #[test]
+    fn interpret_titre_handles_upper_and_lower_bounds_and_labelled() {
+        assert_eq!(interpret_titre("1/160", "<1/80"), Some("A"));
+        assert_eq!(interpret_titre("1/40", "<1/80"), Some("N"));
+        assert_eq!(interpret_titre("1/80", "<1/80"), Some("A"));
+        assert_eq!(interpret_titre("1/80", "<=1/80"), Some("N"));
+        assert_eq!(interpret_titre("1/160", ">=1/80"), Some("N"));
+        assert_eq!(interpret_titre("1/80", ">=1/80"), Some("N"));
+        assert_eq!(interpret_titre("1/80", ">1/80"), Some("A"));
+        assert_eq!(interpret_titre("1/40", ">=1/80"), Some("A"));
+        assert_eq!(interpret_titre("<1/80", ">=1/80"), Some("A"));
+        assert_eq!(interpret_titre(">=1/160", ">=1/80"), Some("N"));
+        assert_eq!(interpret_titre(">=1/40", ">=1/80"), None);
+        assert_eq!(interpret_titre("Positivo 1/320", "<1/80"), Some("A"));
+        assert_eq!(interpret_titre("1/0", "<1/80"), None);
+        assert_eq!(interpret_titre("<>1/80", "<1/80"), None);
+    }
+
+    #[test]
+    fn parse_value_preserves_titre_comparator_and_rejects_malformed() {
+        let p = parse_value("<1/80", "es", None);
+        assert_eq!(p.value, None);
+        assert_eq!(p.comparator, Some("<"));
+        assert_eq!(p.text_code, None);
+
+        let p2 = parse_value("Positivo 1/320", "es", None);
+        assert_eq!(p2.value, None);
+        assert_eq!(p2.comparator, None);
+        assert_eq!(p2.text_code, None);
     }
 }

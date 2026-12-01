@@ -1303,7 +1303,7 @@ export const it: Table = {
 	err_cgm_zone_unknown: "Questa esportazione è stata letta in precedenza in un fuso orario che il database di questo server non conosce più, quindi non si può rileggere. Chi gestisce il server può aggiornare i dati dei fusi orari del database.",
 	err_decimal: "Scrivi un numero, con punto o virgola per i decimali.",
 	err_obs_value: "Scrivi un numero (5,4), un comparatore (<10), un testo (Negativo) o un titolo (1/160).",
-	err_ref_order: "Il minimo di riferimento deve essere inferiore al massimo.",
+	err_ref_order: "Il minimo di riferimento non è inferiore al massimo.",
 	err_ref_text: "Scrivi un intervallo di riferimento, ad esempio Negativo o <1/80.",
 	err_local_time: "Questo orario non esiste in questa data nel tuo fuso orario.",
 	err_no_connection: "Nessuna connessione al server.",

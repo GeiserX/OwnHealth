@@ -1,0 +1,48 @@
+{
+  "items": {
+    "[]": {
+      "<src>": "string",
+      "accepted_by": "=person",
+      "alias_group": "string",
+      "comparator": {
+        "|": [
+          "absent",
+          "string"
+        ]
+      },
+      "date": "date",
+      "id": "uuid",
+      "interpretation": "=N",
+      "lab": "null",
+      "loinc": "null",
+      "method": "null",
+      "name": "string",
+      "printed": {
+        "flag": "null",
+        "name": "string",
+        "range": "string",
+        "unit": {
+          "|": [
+            "null",
+            "string"
+          ]
+        },
+        "value": "string"
+      },
+      "src": "src_id",
+      "status": "=current",
+      "unit": {
+        "|": [
+          "null",
+          "string"
+        ]
+      },
+      "value": {
+        "|": [
+          "float",
+          "null"
+        ]
+      }
+    }
+  }
+}

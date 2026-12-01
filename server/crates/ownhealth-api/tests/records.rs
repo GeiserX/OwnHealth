@@ -1258,3 +1258,346 @@ async fn manual_observation_rejects_nonsense_values_and_ranges() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn manual_observation_exact_decimal_never_uses_thousands_heuristics() -> R {
+    let a = app().await?;
+    // Ensure alex's user locale is es (Spanish count units read "1.234" as 1234 in PDF reports,
+    // but manual entry must NEVER apply lab-report thousands-separator heuristics).
+    sqlx::query("update app_user set locale = 'es' where id = (select id from app_user limit 1)")
+        .execute(&a.rt.pool)
+        .await?;
+    for (raw, day) in [("1,234", "2026-03-01"), ("1.234", "2026-03-02")] {
+        let (s, body) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": "Leucocitos",
+                "value": raw,
+                "unit": "10*3/uL",
+                "ref_high": "2",
+                "date": day
+            }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "raw={raw}: {body}");
+        let oid: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+        let mut conn = a.rt.pool.acquire().await?;
+        let r = ownhealth_core::observations::get_observation(&mut conn, oid)
+            .await?
+            .expect("row");
+        assert_eq!(r.value_num, Some(rust_decimal::Decimal::new(1234, 3)), "raw={raw}");
+        assert_eq!(r.interpretation.as_deref(), Some("N"), "raw={raw} should be N, not H");
+    }
+
+    // 30-digit integer passes f64 but exceeds Decimal precision -> must be rejected with 422
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Leucocitos",
+            "value": "123456789012345678901234567890",
+            "unit": "10*3/uL",
+            "date": "2026-03-03"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "30-digit int must be 422: {out}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_observation_anchored_range_and_correction_preserves_stored_range() -> R {
+    let a = app().await?;
+    // "<.5" accepted (exclusive high 0.5)
+    let (s, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "PCR sintética",
+            "value": "0.3",
+            "unit": "mg/dL",
+            "ref_text": "<.5",
+            "date": "2026-03-01"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let oid: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let r = ownhealth_core::observations::get_observation(&mut conn, oid)
+        .await?
+        .expect("row");
+    assert_eq!(r.ref_high, Some(rust_decimal::Decimal::new(5, 1)));
+    assert_eq!(r.interpretation.as_deref(), Some("N"));
+
+    // "junk <14" rejected, "Negativo" with numeric ref_text "3-9" rejected, decimal-comma bound order rejected
+    for bad in [
+        json!({"name": "X", "value": "10", "ref_text": "junk <14", "date": "2026-03-01"}),
+        json!({"name": "X", "value": "Negativo", "ref_text": "3-9", "date": "2026-03-01"}),
+        json!({"name": "X", "value": "10", "ref_low": "2,5", "ref_high": "1,5", "date": "2026-03-01"}),
+    ] {
+        let (s, out) = post(&a, "alex", "/profiles/alex/manual-observations", bad.clone()).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "expected 422 for {bad}: {out}");
+    }
+
+    // Correction omitting range preserves stored numeric ref_high 1.234 (never reparsed to 1234)
+    let (s, orig) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Leucocitos",
+            "value": "1.1",
+            "unit": "10*3/uL",
+            "ref_high": "1.234",
+            "date": "2026-03-05"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{orig}");
+    let orig_id = orig["id"].as_str().expect("id");
+    let (s, corr) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Leucocitos",
+            "value": "1.2",
+            "unit": "10*3/uL",
+            "date": "2026-03-05",
+            "corrects": orig_id,
+            "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{corr}");
+    let corr_id: uuid::Uuid = serde_json::from_value(corr["id"].clone())?;
+    let corr_row = ownhealth_core::observations::get_observation(&mut conn, corr_id)
+        .await?
+        .expect("corr_row");
+    assert_eq!(corr_row.ref_high, Some(rust_decimal::Decimal::new(1234, 3)));
+    assert_eq!(corr_row.interpretation.as_deref(), Some("N"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
+    let a = app().await?;
+    // 1/160 against >=1/80 -> N; 1/40 against >=1/80 -> A
+    for (val, want, day) in [("1/160", "N", "2026-03-01"), ("1/40", "A", "2026-03-02")] {
+        let (s, body) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": "Anticuerpo sintético protector",
+                "value": val,
+                "ref_text": ">=1/80",
+                "date": day
+            }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        let oid: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+        let mut conn = a.rt.pool.acquire().await?;
+        let r = ownhealth_core::observations::get_observation(&mut conn, oid)
+            .await?
+            .expect("row");
+        assert_eq!(r.interpretation.as_deref(), Some(want));
+        assert_eq!(r.printed_unit, None);
+        assert_eq!(r.unit_ucum, None);
+    }
+
+    // Unmapped manual titre row with saved A flag keeps A after rederive
+    let (s, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "ANA sintético rederive",
+            "value": "1/160",
+            "ref_text": "<1/80",
+            "date": "2026-03-03"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let oid: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let before = ownhealth_core::observations::get_observation(&mut conn, oid)
+        .await?
+        .expect("before");
+    assert_eq!(before.interpretation.as_deref(), Some("A"));
+    let changed = ownhealth_normalize::rederive(&mut conn, Some(before.profile_id), None).await?;
+    assert_eq!(changed, 0, "rederive must not drop the saved A flag on an unmapped titre row");
+    let after: Option<String> = sqlx::query_scalar(
+        "select interpretation from observation where profile_id = $1 and alias_group = $2 and status = 'current'",
+    )
+    .bind(before.profile_id)
+    .bind(&before.alias_group)
+    .fetch_one(&mut *conn)
+    .await?;
+    assert_eq!(
+        after.as_deref(),
+        Some("A"),
+        "rederive must preserve A flag on unmapped titre row"
+    );
+
+    // Second manual writer (add_manual_observation) matches HTTP route: value_text populated for titre,
+    // unit stripped for Negativo
+    let user_id: uuid::Uuid = sqlx::query_scalar("select id from app_user limit 1")
+        .fetch_one(&mut *conn)
+        .await?;
+    let eff = chrono::DateTime::parse_from_rfc3339("2026-03-04T00:00:00Z")?;
+    let c_titre = ownhealth_ingest_structured::manual::add_manual_observation(
+        &mut conn,
+        &ownhealth_ingest_structured::manual::ManualObservation {
+            profile_id: before.profile_id,
+            user_id,
+            name: "ANA sintético writer2",
+            value: "1/160",
+            unit: Some("UI/mL"),
+            effective_at: eff,
+            note: None,
+            category: None,
+            loinc: None,
+            value_code: None,
+            corrects: None,
+            reason: None,
+        },
+    )
+    .await?;
+    let r_titre = ownhealth_core::observations::get_observation(&mut conn, c_titre.id)
+        .await?
+        .expect("r_titre");
+    assert_eq!(r_titre.value_text.as_deref(), Some("1/160"));
+    assert_eq!(r_titre.printed_unit, None);
+    assert_eq!(r_titre.unit_ucum, None);
+
+    let c_qual = ownhealth_ingest_structured::manual::add_manual_observation(
+        &mut conn,
+        &ownhealth_ingest_structured::manual::ManualObservation {
+            profile_id: before.profile_id,
+            user_id,
+            name: "VHC sintético writer2",
+            value: "Negativo",
+            unit: Some("UI/mL"),
+            effective_at: eff,
+            note: None,
+            category: None,
+            loinc: None,
+            value_code: None,
+            corrects: None,
+            reason: None,
+        },
+    )
+    .await?;
+    let r_qual = ownhealth_core::observations::get_observation(&mut conn, c_qual.id)
+        .await?
+        .expect("r_qual");
+    assert_eq!(r_qual.value_text.as_deref(), Some("Negativo"));
+    assert_eq!(r_qual.printed_unit, None);
+    assert_eq!(r_qual.unit_ucum, None);
+
+    // Cross-source dedup matches 1:160 against 1/160 semantically, and refuses merging <10 with 10
+    let mut obs_colon = ownhealth_ingest_structured::manual::prepare_manual_observation(
+        &mut conn,
+        &ownhealth_ingest_structured::manual::ManualBuildIn {
+            profile_id: before.profile_id,
+            user_id,
+            name: "ANA sintético writer2",
+            value: "1:160",
+            value_cmp: None,
+            unit: None,
+            ref_low: None,
+            ref_high: None,
+            ref_text: None,
+            effective_at: eff,
+            category: None,
+            loinc: None,
+            value_code: None,
+            previous: None,
+        },
+    )
+    .await?;
+    obs_colon.alias_group = r_titre.alias_group.clone();
+    let m = ownhealth_core::dedup::match_observation(&mut conn, &obs_colon, None, true).await?;
+    assert!(
+        matches!(m, ownhealth_core::dedup::ObservationMatch::Same { observation_id } if observation_id == r_titre.id),
+        "1:160 must match 1/160 semantically, got {m:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_trend_and_undecidable_comparator_rules_agree() -> R {
+    let a = app().await?;
+    // 1. Mixed trend: 100, 110, Negativo -> REST returns last_vs_previous_pct: null, baseline: null
+    for (val, unit, day) in [
+        ("100", Some("mg/dL"), "2026-03-01"),
+        ("110", Some("mg/dL"), "2026-03-02"),
+        ("Negativo", None, "2026-03-03"),
+    ] {
+        let (s, body) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": "Serie mixta sintética",
+                "value": val,
+                "unit": unit,
+                "date": day
+            }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+    }
+    let (s, obs) = get(&a, "alex", "/profiles/alex/observations?q=Serie%20mixta").await?;
+    assert_eq!(s, StatusCode::OK, "{obs}");
+    let group = obs["items"][0]["alias_group"].as_str().expect("group");
+    let (s, tr) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
+    assert_eq!(s, StatusCode::OK, "{tr}");
+    assert!(tr["stats"]["last_vs_previous_pct"].is_null(), "{tr}");
+    assert!(tr["stats"]["baseline"].is_null(), "{tr}");
+
+    // 2. Undecidable comparator "<=6" against 3-9 on a mapped analyte (tsh) -> no flag, rules status != "ok"
+    let (s, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "TSH",
+            "value": "<=6",
+            "unit": "mIU/L",
+            "ref_low": "3",
+            "ref_high": "9",
+            "date": "2026-03-10"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let oid: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let r = ownhealth_core::observations::get_observation(&mut conn, oid)
+        .await?
+        .expect("tsh row");
+    assert_eq!(r.interpretation, None);
+    let st = ownhealth_rules::status_word(
+        &mut conn,
+        r.profile_id,
+        &r.alias_group,
+        chrono::NaiveDate::from_ymd_opt(2026, 3, 10).expect("date"),
+    )
+    .await?;
+    assert_ne!(st, "ok", "undecidable <=6 against 3-9 must not be ok");
+    let (s, tr_tsh) = get(&a, "alex", &format!("/profiles/alex/trend?code={}", r.alias_group)).await?;
+    assert_eq!(s, StatusCode::OK, "{tr_tsh}");
+    let last_pt = tr_tsh["points"].as_array().and_then(|p| p.last()).expect("last pt");
+    assert!(last_pt["flag"].is_null(), "{last_pt}");
+    assert_ne!(last_pt["status"].as_str(), Some("ok"), "{last_pt}");
+    Ok(())
+}

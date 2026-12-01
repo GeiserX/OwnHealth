@@ -215,10 +215,18 @@
 	let tip = $state<{ i: number; x: number; y: number } | null>(null);
 	const fmt = (v: number) => fmtNum(v);
 	const pctFmt = (v: number) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${fmtNum(Math.abs(v), 1)}%`;
-	const change = $derived(numPts.length > 1 ? numPts[numPts.length - 1].value - numPts[numPts.length - 2].value : null);
-	// The printed range is in the lab's unit. In another unit the range comes from the converted numbers.
+	const change = $derived(
+		pts.length > 1 && pts[pts.length - 1].value != null && pts[pts.length - 2].value != null
+			? pts[pts.length - 1].value! - pts[pts.length - 2].value!
+			: null
+	);
+	// The printed range is in the lab's unit. In another unit the range comes from the converted numbers,
+	// while text/titre ranges have no unit to convert and stay as printed.
 	const converted = $derived(unitIdx > 0);
-	const rangeOf = (p: TrendPointStatus) => (!converted && p.range) || refRange(p.ref_low, p.ref_high, fmt);
+	const rangeOf = (p: TrendPointStatus) =>
+		converted && (p.ref_low != null || p.ref_high != null)
+			? refRange(p.ref_low, p.ref_high, fmt)
+			: (p.range || refRange(p.ref_low, p.ref_high, fmt));
 	const years = (a: string, b: string) => (a === b ? a : `${a}–${b}`);
 	// A number from the dashboard ('5.6') in the reader's language; words such as '7:14' stay as they are.
 	// a number in the reader's language; a censored value ('<5', '>=0.3') keeps its comparator

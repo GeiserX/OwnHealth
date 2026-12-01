@@ -950,3 +950,31 @@ async fn trend_stats_never_mix_a_point_without_a_canonical_value() -> R {
     assert_eq!(d["stats"]["last_vs_previous_pct"], json!(py_round_pct(97.0, 118.0)));
     Ok(())
 }
+
+#[tokio::test]
+async fn get_trend_carries_comparator() -> R {
+    let w = world().await?;
+    let o = obs(
+        "Colesterol LDL",
+        "10",
+        Some("mg/dL"),
+        "ldl_c",
+        Some("13457-7"),
+        "2026-10-21",
+    )
+    .printed("value_cmp", json!("<"))
+    .printed("printed_value", json!("<10"));
+    add_obs(&mut *w.conn().await?, w.pid("alex"), o, None).await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "LOINC:13457-7", "window": "P6Y"}),
+        )
+        .await?
+        .ok();
+    let pts = arr(&env["data"]["points"]);
+    let last = pts.last().expect("last point");
+    assert_eq!(last["cmp"], json!("<"), "{last}");
+    Ok(())
+}

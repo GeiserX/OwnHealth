@@ -71,13 +71,14 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
             ),
         ));
     }
+    let is_titre = crate::text::parse_titre(row.printed_value).is_some();
     if looks_like_range(row.printed_value) {
         checks.push(fail(
             "value_is_range",
             "value_is_range",
             format!("the value {} looks like a range", py_repr(row.printed_value)),
         ));
-    } else if pv.value.is_none() && pv.text_code.is_none() {
+    } else if pv.value.is_none() && pv.text_code.is_none() && !is_titre {
         checks.push(fail(
             "value",
             "implausible",
@@ -133,6 +134,7 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
             value: pv.value,
             comparator: pv.comparator.as_deref(),
             text_code: pv.text_code.as_deref(),
+            printed_value: Some(row.printed_value),
             range: range.as_ref(),
             printed_flag: row.printed_flag,
             lang: row.lang,
@@ -171,7 +173,9 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
         printed_flag: row.printed_flag.map(String::from),
         value_num: pv.value,
         value_cmp: pv.comparator.clone(),
-        value_text: pv.text_code.as_ref().map(|_| row.printed_value.to_string()),
+        value_text: (pv.text_code.is_some() || is_titre)
+            .then(|| row.printed_value.trim().to_string())
+            .filter(|s| crate::text::is_meaningful_text(s)),
         value_code: pv.text_code.clone(),
         method: derived.method,
         ref_low: range.as_ref().and_then(|r| r.low),
@@ -487,6 +491,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 value: r.value_num,
                 comparator: r.value_cmp.as_deref(),
                 text_code: r.value_code.as_deref(),
+                printed_value: Some(&r.printed_value),
                 range: range.as_ref(),
                 printed_flag: r.printed_flag.as_deref(),
                 lang,
