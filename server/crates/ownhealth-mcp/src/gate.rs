@@ -107,6 +107,18 @@ pub struct Withheld {
 }
 
 impl Withheld {
+    pub(crate) fn record(&mut self, why: &Why) {
+        match why {
+            Why::Scope(l) => {
+                self.by_scope.insert(l.clone());
+            }
+            Why::Sensitive => self.sensitive += 1,
+            Why::Minor => self.minor_rule += 1,
+            // a foreign fact is dropped and not counted: its existence is not this profile's business
+            Why::Foreign => {}
+        }
+    }
+
     pub fn merge(&mut self, other: Option<&Value>) {
         let Some(o) = other else { return };
         let num = |k: &str| match o.get(k) {
@@ -331,25 +343,13 @@ fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option
     cited("src").or_else(|| if v2 { cited("based_on") } else { None })
 }
 
-fn count(why: &Why, withheld: &mut Withheld) {
-    match why {
-        Why::Scope(l) => {
-            withheld.by_scope.insert(l.clone());
-        }
-        Why::Sensitive => withheld.sensitive += 1,
-        Why::Minor => withheld.minor_rule += 1,
-        // a foreign fact is dropped and not counted: its existence is not this profile's business
-        Why::Foreign => {}
-    }
-}
-
 fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: bool) -> Value {
     match node {
         Value::Array(items) => {
             let mut out = Vec::new();
             for item in items {
                 if let Some(why) = cites(item, hidden, v2) {
-                    count(why, withheld);
+                    withheld.record(why);
                     continue;
                 }
                 out.push(go(item, hidden, withheld, v2));
@@ -362,7 +362,7 @@ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: 
                 if !v.is_array()
                     && let Some(why) = cites(v, hidden, v2)
                 {
-                    count(why, withheld);
+                    withheld.record(why);
                     out.insert(k.clone(), Value::Null);
                     continue;
                 }
