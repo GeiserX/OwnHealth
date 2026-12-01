@@ -1054,17 +1054,34 @@ pub async fn document_is_sensitive(conn: &mut PgConnection, document_id: Uuid) -
     Ok(v.unwrap_or(false))
 }
 
+const DOCUMENT_TYPE_SCOPES: [(&str, &[&str]); 3] = [
+    ("read:wearables", &[WEARABLES_DOC_TYPE, "cgm", "apple_health"]),
+    ("read:labs", &["lab_report", "lab"]),
+    ("read:genome", &["genomics", "genome", "vcf"]),
+];
+
 /// The scope a document needs, by its type; a document whose flags hold a CGM import (`cgm`) holds every
 /// reading of the export, so it needs read:wearables whatever its type.
 pub fn scope_for(doc_type: Option<&str>, cgm: bool) -> &'static str {
     if cgm {
         return "read:wearables";
     }
-    match doc_type {
-        Some("lab_report") => "read:labs",
-        Some(WEARABLES_DOC_TYPE) => "read:wearables",
-        _ => "read:records",
+    DOCUMENT_TYPE_SCOPES
+        .iter()
+        .find(|(_, types)| types.contains(&doc_type.unwrap_or_default()))
+        .map_or("read:records", |(scope, _)| *scope)
+}
+
+/// The same scope classification as [`scope_for`], over the document alias `d`.
+pub fn scope_sql() -> String {
+    use std::fmt::Write;
+    let mut sql = format!("case when {CGM_SQL} then 'read:wearables'");
+    for (scope, types) in DOCUMENT_TYPE_SCOPES {
+        let types = types.join("', '");
+        let _ = write!(sql, " when d.doc_type in ('{types}') then '{scope}'");
     }
+    sql.push_str(" else 'read:records' end");
+    sql
 }
 
 /// [`scope_for`]'s `cgm` as a SQL boolean over the document alias `d`.

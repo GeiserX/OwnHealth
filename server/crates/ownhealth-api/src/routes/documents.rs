@@ -35,9 +35,7 @@ use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, ProfileRef, effective_permission, require};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
-use ownhealth_core::documents::{
-    CGM_SQL, WEARABLES_DOC_TYPE, document_is_sensitive, record_document_sql, scope_for, sensitive_document_sql,
-};
+use ownhealth_core::documents::{document_is_sensitive, scope_for, scope_sql, sensitive_document_sql};
 pub use ownhealth_core::documents::{document_scope, file_opens};
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
 use ownhealth_core::{Error, Runtime};
@@ -313,19 +311,16 @@ pub async fn list_for(
         Err(_) => ProfileRef::Name(p),
     };
     let perm = require(&mut *conn, principal, r, None, None).await?;
-    let (labs, records, wearables) = (
-        perm.has("read:labs"),
-        perm.has("read:records"),
-        perm.has("read:wearables"),
-    );
-    if !labs && !records && !wearables {
+    let scopes = ["read:labs", "read:records", "read:wearables", "read:genome"];
+    let readable: Vec<_> = scopes.into_iter().filter(|scope| perm.has(scope)).collect();
+    if readable.is_empty() {
         return Err(Error::access_denied(
             "insufficient_scope",
-            "This needs read:labs, read:records or read:wearables.",
+            "This needs read:labs, read:records, read:wearables or read:genome.",
         )
         .into());
     }
-    perm.record_read(&["read:labs", "read:records", "read:wearables"]);
+    perm.record_read(&readable);
     let q = q.filter(|q| !q.is_empty());
     let with_text = q.is_some() && perm.has("read:documents_text");
     if with_text {
@@ -333,31 +328,21 @@ pub async fn list_for(
     }
     // without read:sensitive, the page text of a sensitive document neither matches nor is quoted,
     // the rule visible_document applies to its file, renders and words
+    let scope = scope_sql();
+    let sensitive: Vec<_> = readable
+        .iter()
+        .copied()
+        .filter(|scope| perm.may_read_sensitive(scope))
+        .collect();
     let text_ok = format!(
-        "(case when {CGM_SQL} or d.doc_type = '{WEARABLES_DOC_TYPE}' then {}
-         when d.doc_type = 'lab_report' then {} else {} end or not {})",
-        perm.may_read_sensitive("read:wearables"),
-        perm.may_read_sensitive("read:labs"),
-        perm.may_read_sensitive("read:records"),
+        "(({scope}) in ('{}') or not {})",
+        sensitive.join("', '"),
         sensitive_document_sql("d.id"),
     );
-    let mut wh = vec!["d.profile_id = $1".to_string()];
-    // each type under the scope it needs (scope_for): a wearables export, or any document with CGM
-    // import flags, only with read:wearables
-    let mut types = Vec::new();
-    if labs {
-        types.push(format!("(d.doc_type = 'lab_report' and not {CGM_SQL})"));
-    }
-    if records {
-        types.push(format!(
-            "(d.doc_type is distinct from 'lab_report' and {} and not {CGM_SQL})",
-            record_document_sql("d")
-        ));
-    }
-    if wearables {
-        types.push(format!("(d.doc_type = '{WEARABLES_DOC_TYPE}' or {CGM_SQL})"));
-    }
-    wh.push(format!("({})", types.join(" or ")));
+    let mut wh = vec![
+        "d.profile_id = $1".to_string(),
+        format!("({scope}) in ('{}')", readable.join("', '")),
+    ];
     wh.push("($3::text is null or d.doc_type = $3)".into());
     if fhir_newest {
         wh.push(FHIR_IMPORT.into());

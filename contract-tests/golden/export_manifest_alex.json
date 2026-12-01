@@ -17,6 +17,7 @@
     "ownhealth/genome_finding": "int",
     "ownhealth/medication_label": "int",
     "ownhealth/note": "int",
+    "ownhealth/note_quote": "int",
     "ownhealth/prevention_answer": "int",
     "ownhealth/prevention_decision": "int",
     "ownhealth/review_item": "int",

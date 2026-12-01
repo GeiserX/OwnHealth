@@ -559,3 +559,90 @@ async fn profile_export_includes_cycle_entries_in_every_lifecycle_state() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteIn, NoteQuote, add_note, correct_note};
+    use ownhealth_core::provenance::create_src;
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (note quote export)").await?;
+    let mut alex_quotes = Vec::new();
+    for name in ["alex", "sam"] {
+        let profile_id = family.profile(name);
+        let user = family.user(name);
+        let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), profile_id).await?;
+        let pdf = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
+        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), pdf)?;
+        let doc = create_document(
+            &mut tx,
+            &NewDocument::upload(
+                family.household_id,
+                Some(profile_id),
+                &sha,
+                "application/pdf",
+                pdf.len() as i64,
+            ),
+        )
+        .await?;
+        let citation = create_src(
+            &mut tx,
+            &SrcIn {
+                profile_id: Some(profile_id),
+                document_id: Some(doc.id),
+                page_no: Some(1),
+                bbox: Some([0.1, 0.2, 0.8, 0.3]),
+                ..SrcIn::new("document_region")
+            },
+        )
+        .await?;
+        let source = SrcRef::New(SrcIn {
+            profile_id: Some(profile_id),
+            ..SrcIn::manual(Some(user))
+        });
+        let mut input: NoteIn = serde_json::from_value(json!({
+            "profile_id": profile_id, "kind": "note", "body": "Synthetic note",
+            "quotes": [{"src_id": citation, "page_no": 1, "quoted_text": "Synthetic excerpt"}]
+        }))?;
+        let original = add_note(&mut tx, &perm, &input, &source, None).await?;
+        if name == "alex" {
+            alex_quotes.extend(original.quotes);
+            input.quotes[0].quoted_text = "Corrected synthetic excerpt".into();
+            let corrected = correct_note(
+                &mut tx,
+                &perm,
+                original.note.id,
+                &input,
+                None,
+                &source,
+                "Corrected excerpt",
+            )
+            .await?;
+            alex_quotes.extend(corrected.quotes);
+        }
+    }
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let manifest = export_profile(
+        &mut *db.pool.acquire().await?,
+        &blobs,
+        family.profile("alex"),
+        &mut out,
+        "zip",
+    )
+    .await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let rows = ndjson(&read(&mut zip, "ownhealth/note_quote.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/note_quote"], 2);
+    assert_eq!(rows.len(), 2);
+    for quote in alex_quotes {
+        let row = rows.iter().find(|row| row["id"] == json!(quote.id)).expect("quote");
+        assert_eq!(serde_json::from_value::<NoteQuote>(row.clone())?, quote);
+    }
+    Ok(())
+}

@@ -211,7 +211,6 @@ fn note_detail_json(detail: &NoteDetail) -> Value {
         "visit_id": row.visit_id,
         "relative_ids": row.relative_ids,
         "quotes": detail.quotes,
-        "quotes_withheld": detail.quotes_withheld,
         "status": row.status,
         "status_reason": row.status_reason,
         "supersedes": row.supersedes,
@@ -242,7 +241,7 @@ async fn list_notes(
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let rows = notes::list_notes(&mut tx, &perm, &filter).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    let counts = notes::quote_counts(&mut tx, &ids).await?;
+    let counts = notes::quote_counts(&mut tx, &perm, &ids).await?;
     let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
     audit(&mut tx, &caller.0, &perm, "read", "note", &id_strings).await?;
     let items: Vec<Value> = rows

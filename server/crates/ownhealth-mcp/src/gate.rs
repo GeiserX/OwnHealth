@@ -91,6 +91,8 @@ pub fn lane_gate(perm: &Permission, gate: GenomeGate) -> ownhealth_genome::Gate 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Why {
     Scope(String),
+    // Collections may report the missing scope. A lookup by source handle answers unknown.
+    PrivateRecordScope,
     Sensitive,
     Minor,
     Foreign,
@@ -178,6 +180,24 @@ pub async fn hidden_reasons(
         }
         if kind == "genome_facts" {
             need(&mut out, &id, "read:genome");
+        }
+    }
+
+    // A private record's source carries the record's own scope and sensitivity rules.
+    let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
+        "select src_id, profile_id, sensitivity from care_directive where src_id = any($1) \
+         union all select src_id, profile_id, sensitivity from cycle_entry where src_id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (sid, profile_id, sensitivity) in rows {
+        if profile_id != pid {
+            hide(&mut out, &sid, Why::Foreign);
+        } else if !perm.has("read:records") {
+            hide(&mut out, &sid, Why::PrivateRecordScope);
+        } else if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
+            hide(&mut out, &sid, Why::Sensitive);
         }
     }
 
@@ -304,6 +324,9 @@ fn count(why: &Why, withheld: &mut Withheld) {
     match why {
         Why::Scope(l) => {
             withheld.by_scope.insert(l.clone());
+        }
+        Why::PrivateRecordScope => {
+            withheld.by_scope.insert(scope_label("read:records"));
         }
         Why::Sensitive => withheld.sensitive += 1,
         Why::Minor => withheld.minor_rule += 1,
@@ -447,6 +470,7 @@ pub async fn page_refusal(
         .iter()
         .filter_map(|r| match r {
             Why::Scope(l) => Some(l.clone()),
+            Why::PrivateRecordScope => Some(scope_label("read:records")),
             _ => None,
         })
         .collect();

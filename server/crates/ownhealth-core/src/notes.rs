@@ -187,7 +187,6 @@ pub struct NoteDetail {
     #[serde(flatten)]
     pub note: NoteRow,
     pub quotes: Vec<NoteQuote>,
-    pub quotes_withheld: usize,
 }
 
 /// Filter parameters for [`list_notes`].
@@ -289,6 +288,7 @@ fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Optio
     }
     let mut total_quote_chars = 0usize;
     for q in &input.quotes {
+        check_no_nul("quote.src_id", &q.src_id)?;
         check_no_nul("quote.quoted_text", &q.quoted_text)?;
         if q.quoted_text.trim().is_empty() {
             return Err(Error::Invalid("quoted_text must not be blank.".into()));
@@ -397,25 +397,18 @@ async fn resolve_quote_documents(
 ) -> Result<Vec<Uuid>> {
     let mut doc_ids = Vec::with_capacity(quotes.len());
     for q in quotes {
-        let src_row: Option<(Option<Uuid>, Option<Uuid>)> =
-            sqlx::query_as("select profile_id, document_id from src where id = $1")
-                .bind(&q.src_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        let Some((src_profile, Some(doc_id))) = src_row else {
-            return Err(Error::NotFound("Referenced quote source is not available.".into()));
-        };
-        if src_profile != Some(perm.profile.id) {
-            return Err(Error::NotFound("Referenced quote source is not available.".into()));
-        }
-        let active: Option<String> =
-            sqlx::query_scalar("select status from document where id = $1 and profile_id = $2")
-                .bind(doc_id)
-                .bind(perm.profile.id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if active.as_deref() != Some("active") {
-            return Err(Error::NotFound("Referenced quote document is not active.".into()));
+        let unknown = || Error::NotFound("Referenced quote source is not available.".into());
+        let doc_id: Uuid = sqlx::query_scalar(
+            "select d.id from src s join document d on d.id = s.document_id \
+             where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active'",
+        )
+        .bind(&q.src_id)
+        .bind(perm.profile.id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(unknown)?;
+        if !crate::documents::file_opens(&mut *conn, perm, doc_id).await? {
+            return Err(unknown());
         }
         doc_ids.push(doc_id);
     }
@@ -482,45 +475,38 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
     Ok(())
 }
 
-/// Check if a quote's underlying document and source are still active and visible to `perm`.
-async fn quote_visible(conn: &mut PgConnection, perm: &Permission, q: &NoteQuote) -> Result<bool> {
-    let Some(doc_id) = q.document_id else {
-        return Ok(false);
-    };
+/// Resolve quote handles only when the cited source and its document are still active and visible.
+async fn visible_quote_ids(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uuid]) -> Result<Vec<(Uuid, Uuid)>> {
+    if note_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let cgm = crate::documents::CGM_SQL;
     let sensitive = crate::documents::sensitive_document_sql("d.id");
     let sql = format!(
-        "select d.doc_type, {cgm}, {sensitive} from document d join src s on s.document_id = d.id \
-         where d.id = $1 and s.id = $2 and d.profile_id = $3 and s.profile_id = $3 and d.status = 'active'"
+        "select q.note_id, q.id, d.doc_type, {cgm}, {sensitive} from note_quote q \
+         join document d on d.id = q.document_id \
+         join src s on s.id = q.src_id and s.document_id = d.id \
+         where q.note_id = any($1) and d.profile_id = $2 and s.profile_id = $2 and d.status = 'active'"
     );
-    let Some((doc_type, cgm, sensitive)) = sqlx::query_as::<_, (Option<String>, bool, bool)>(AssertSqlSafe(sql))
-        .bind(doc_id)
-        .bind(&q.src_id)
+    let rows: Vec<(Uuid, Uuid, Option<String>, bool, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(note_ids)
         .bind(perm.profile.id)
-        .fetch_optional(&mut *conn)
-        .await?
-    else {
-        return Ok(false);
-    };
-    let scope = match (cgm, doc_type.as_deref()) {
-        (true, _) | (_, Some("wearables" | "cgm" | "apple_health")) => "read:wearables",
-        (_, Some("lab" | "lab_report")) => "read:labs",
-        (_, Some("genome" | "vcf")) => "read:genome",
-        _ => "read:records",
-    };
-    if !perm.has(scope) {
-        return Ok(false);
-    }
-
-    if sensitive {
-        if !perm.may_read_sensitive(scope) {
-            return Ok(false);
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut visible = Vec::new();
+    for (note_id, quote_id, doc_type, cgm, sensitive) in rows {
+        let scope = crate::documents::scope_for(doc_type.as_deref(), cgm);
+        if !perm.has(scope) || (sensitive && !perm.may_read_sensitive(scope)) {
+            continue;
         }
-        perm.record_read(&[scope, "read:sensitive"]);
-    } else {
-        perm.record_read(&[scope]);
+        if sensitive {
+            perm.record_read(&[scope, "read:sensitive"]);
+        } else {
+            perm.record_read(&[scope]);
+        }
+        visible.push((note_id, quote_id));
     }
-    Ok(true)
+    Ok(visible)
 }
 
 /// Apply the same profile and sensitivity gates as a direct read of a predecessor.
@@ -615,17 +601,13 @@ pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &Not
     Ok(rows)
 }
 
-/// Count attached quotes per note ID (unfiltered count for list metadata).
-pub async fn quote_counts(conn: &mut PgConnection, note_ids: &[Uuid]) -> Result<HashMap<Uuid, i64>> {
-    if note_ids.is_empty() {
-        return Ok(HashMap::new());
+/// Count visible quotes per note ID for list metadata.
+pub async fn quote_counts(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uuid]) -> Result<HashMap<Uuid, i64>> {
+    let mut counts = HashMap::new();
+    for (note_id, _) in visible_quote_ids(conn, perm, note_ids).await? {
+        *counts.entry(note_id).or_insert(0) += 1;
     }
-    let pairs: Vec<(Uuid, i64)> =
-        sqlx::query_as("select note_id, count(*) from note_quote where note_id = any($1) group by note_id")
-            .bind(note_ids)
-            .fetch_all(&mut *conn)
-            .await?;
-    Ok(pairs.into_iter().collect())
+    Ok(counts)
 }
 
 /// Read one note and its read-time-gated quotes. Returns `None` if hidden or missing.
@@ -650,29 +632,20 @@ pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid)
     redact_linked_handles(&mut *conn, perm, std::slice::from_mut(&mut row)).await?;
     redact_supersedes(&mut *conn, perm, "note", std::iter::once(&mut row.supersedes)).await?;
 
-    let raw_quotes: Vec<NoteQuote> = sqlx::query_as(
+    let quote_ids: Vec<Uuid> = visible_quote_ids(&mut *conn, perm, &[note_id])
+        .await?
+        .into_iter()
+        .map(|(_, quote_id)| quote_id)
+        .collect();
+    let quotes = sqlx::query_as(
         "select id, note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped, created_at \
-         from note_quote where note_id = $1 order by position",
+         from note_quote where id = any($1) order by position",
     )
-    .bind(note_id)
+    .bind(&quote_ids)
     .fetch_all(&mut *conn)
     .await?;
 
-    let mut quotes = Vec::with_capacity(raw_quotes.len());
-    let mut quotes_withheld = 0usize;
-    for q in raw_quotes {
-        if quote_visible(&mut *conn, perm, &q).await? {
-            quotes.push(q);
-        } else {
-            quotes_withheld += 1;
-        }
-    }
-
-    Ok(Some(NoteDetail {
-        note: row,
-        quotes,
-        quotes_withheld,
-    }))
+    Ok(Some(NoteDetail { note: row, quotes }))
 }
 
 /// Walk the version chain (`supersedes`) of a note, omitting sensitive versions if unauthorized.
@@ -698,6 +671,9 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
         else {
             break;
         };
+        if id == note_id && row.is_sensitive() && !include_sensitive {
+            break;
+        }
         current_id = row.supersedes;
         if !row.is_sensitive() || include_sensitive {
             chain.push(row);
@@ -748,20 +724,16 @@ pub async fn add_note(
         .bind(perm.profile.id)
         .fetch_optional(&mut *conn)
         .await?;
+        let may_replace_sensitive = perm.own_only().may_read_sensitive("read:records");
         match (existing, expected_supersedes) {
-            (Some((old_id, _)), Some(exp)) if old_id != exp => {
-                return Err(Error::Lifecycle("The current-state note has changed.".into()));
-            }
-            (None, Some(_)) => {
-                return Err(Error::Lifecycle("The current-state note has changed.".into()));
-            }
-            (Some((old_id, old_sens)), _) => {
-                if !old_sens.is_empty() {
-                    require_sensitive_write(perm)?;
-                }
+            (Some((old_id, old_sens)), expected)
+                if (old_sens.is_empty() || may_replace_sensitive) && expected.is_none_or(|id| id == old_id) =>
+            {
                 supersedes = Some(old_id);
             }
-            (None, None) => {}
+            // Creating a first version and replacing a hidden head must answer alike.
+            (None, None) if may_replace_sensitive => {}
+            _ => return Err(Error::Lifecycle("The current-state note has changed.".into())),
         }
     }
 

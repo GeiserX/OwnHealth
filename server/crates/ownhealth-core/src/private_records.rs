@@ -292,6 +292,9 @@ pub async fn directive_history(conn: &mut PgConnection, perm: &Permission, id: U
         else {
             break;
         };
+        if cid == id && row.is_sensitive() && !include_sensitive {
+            break;
+        }
         current = row.supersedes;
         if !row.is_sensitive() || include_sensitive {
             chain.push(row);

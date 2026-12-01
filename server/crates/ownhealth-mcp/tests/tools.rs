@@ -950,3 +950,80 @@ async fn trend_stats_never_mix_a_point_without_a_canonical_value() -> R {
     assert_eq!(d["stats"]["last_vs_previous_pct"], json!(py_round_pct(97.0, 118.0)));
     Ok(())
 }
+
+async fn private_record_source(kind: &str) -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let input = SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(None)
+    };
+    let src = create_src(&mut conn, &input).await?;
+    let unlinked = create_src(&mut conn, &input).await?;
+
+    let c = w.connect(&w.tok_scopes(scopes(&["read:records"])).await?).await?;
+    let summary_only = w.connect(&w.tok_scopes(scopes(&["read:summary"])).await?).await?;
+    let linked = json!({"src_id": src});
+    let control = json!({"src_id": unlinked});
+    for reader in [&c, &summary_only] {
+        assert_eq!(
+            reader.call("get_source", linked.clone()).await?.ok()["data"]["src_id"],
+            src
+        );
+    }
+    match kind {
+        "directive" => {
+            sqlx::query(
+                "insert into care_directive (profile_id, title, body, src_id, sensitivity) \
+                 values ($1, 'Synthetic directive', 'Synthetic preference', $2, array['mental_health'])",
+            )
+            .bind(alex)
+            .bind(&src)
+            .execute(&mut *conn)
+            .await?;
+        }
+        "cycle" => {
+            sqlx::query("insert into cycle_entry (profile_id, entry_date, src_id) values ($1, '2026-09-01', $2)")
+                .bind(alex)
+                .bind(&src)
+                .execute(&mut *conn)
+                .await?;
+        }
+        _ => unreachable!("test record kind"),
+    }
+    for reader in [&c, &summary_only] {
+        assert_eq!(
+            reader.call("get_source", control.clone()).await?.ok()["data"]["src_id"],
+            unlinked
+        );
+        assert_eq!(
+            reader.call("get_source", linked.clone()).await?.err()["code"],
+            "unknown"
+        );
+    }
+    let sensitive_only = w
+        .connect(&w.tok_scopes(scopes(&["read:summary", "read:sensitive"])).await?)
+        .await?;
+    assert_eq!(
+        sensitive_only.call("get_source", linked.clone()).await?.err()["code"],
+        "unknown"
+    );
+    let c = w
+        .connect(&w.tok_scopes(scopes(&["read:records", "read:sensitive"])).await?)
+        .await?;
+    assert_eq!(c.call("get_source", linked).await?.ok()["data"]["src_id"], src);
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_source_hides_sensitive_directive() -> R {
+    private_record_source("directive").await
+}
+
+#[tokio::test]
+async fn get_source_hides_cycle_without_both_read_scopes() -> R {
+    private_record_source("cycle").await
+}

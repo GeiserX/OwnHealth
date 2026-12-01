@@ -205,7 +205,7 @@ async fn notes_lifecycle_current_state_quotes_and_sensitivity() -> R {
     assert_eq!(s, StatusCode::CREATED, "{vn}");
     let vn_id = vn["id"].as_str().expect("present in response").to_string();
     assert_eq!(vn["quotes"].as_array().expect("present in response").len(), 1);
-    assert_eq!(vn["quotes_withheld"], json!(0));
+    assert!(vn.get("quotes_withheld").is_none());
 
     // Listing omits body and quotes, and reports quote_count.
     let (s, listed) = req_as(&a, "alex", Method::GET, "/profiles/alex/notes", None).await?;
@@ -230,7 +230,7 @@ async fn notes_lifecycle_current_state_quotes_and_sensitivity() -> R {
     let (s, detail_after) = req_as(&a, "alex", Method::GET, &format!("/profiles/alex/notes/{vn_id}"), None).await?;
     assert_eq!(s, StatusCode::OK, "{detail_after}");
     assert_eq!(detail_after["quotes"].as_array().expect("present in response").len(), 0);
-    assert_eq!(detail_after["quotes_withheld"], json!(1));
+    assert!(detail_after.get("quotes_withheld").is_none());
 
     // Sensitive note: visible to owner, hidden from caregiver without read:sensitive.
     let (s, sens) = req_as(
@@ -570,7 +570,7 @@ async fn quote_visibility_uses_canonical_document_sensitivity() -> R {
     let (s, sam_view) = req_as(&a, "sam", Method::GET, &format!("/profiles/alex/notes/{note_id}"), None).await?;
     assert_eq!(s, StatusCode::OK, "{sam_view:?}");
     assert_eq!(sam_view["quotes"].as_array().map(Vec::len), Some(0));
-    assert_eq!(sam_view["quotes_withheld"], json!(1));
+    assert!(sam_view.get("quotes_withheld").is_none());
 
     // Owner with read:sensitive still receives the quote.
     let (s, alex_view) = req_as(
@@ -583,7 +583,7 @@ async fn quote_visibility_uses_canonical_document_sensitivity() -> R {
     .await?;
     assert_eq!(s, StatusCode::OK, "{alex_view:?}");
     assert_eq!(alex_view["quotes"].as_array().map(Vec::len), Some(1));
-    assert_eq!(alex_view["quotes_withheld"], json!(0));
+    assert!(alex_view.get("quotes_withheld").is_none());
     Ok(())
 }
 
@@ -1454,10 +1454,11 @@ async fn quoted_note(a: &App, doc_type: &str, flags: Value) -> anyhow::Result<(U
     use ownhealth_core::provenance::{SrcIn, create_src};
 
     let profile_id = a.family.profile("alex");
-    let bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
+    let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+    bytes.extend_from_slice(format!("\n% Synthetic fixture {}\n", Uuid::new_v4()).as_bytes());
     let sha =
         a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), bytes)?;
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), &bytes)?;
     let doc_id: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status, flags) \
          values ($1, $2, decode($3, 'hex'), 'synthetic-quote.pdf', 'application/pdf', $6, $4, 'active', $5) returning id",
@@ -1519,10 +1520,22 @@ async fn cgm_flagged_note_quotes_require_wearables_scope() -> R {
     grant_caregiver_without_sensitive(&a).await?;
     let (_, note_id) = quoted_note(&a, "other", json!({"cgm_csv": true})).await?;
     let path = format!("/profiles/alex/notes/{note_id}");
+    let unlinked_id = unlinked_note(&a).await?;
     let (status, note) = req_as(&a, "sam", Method::GET, &path, None).await?;
+    let (unlinked_status, unlinked) = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/notes/{unlinked_id}"),
+        None,
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "{note}");
+    assert_eq!(unlinked_status, StatusCode::OK, "{unlinked}");
     assert_eq!(note["quotes"], json!([]));
-    assert_eq!(note["quotes_withheld"], 1);
+    assert_eq!(note["quotes"], unlinked["quotes"]);
+    assert_eq!(note.get("quotes_withheld"), unlinked.get("quotes_withheld"));
+    assert!(note.get("quotes_withheld").is_none());
 
     sqlx::query("update profile_grant set categories = categories || array['read:wearables'] where user_id = $1 and profile_id = $2")
         .bind(a.family.user("sam"))
@@ -1834,4 +1847,242 @@ async fn scoped_manual_sources(
     src.profile_id = Some(a.family.profile("sam"));
     let foreign = create_src(&mut c, &src).await?;
     Ok((SrcRef::Id(same), SrcRef::Id(foreign)))
+}
+
+async fn unlinked_note(a: &App) -> anyhow::Result<Uuid> {
+    let (status, note) = req_as(
+        a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "note", "body": "Synthetic note"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{note}");
+    Ok(note["id"].as_str().expect("note id").parse()?)
+}
+
+#[tokio::test]
+async fn note_list_counts_only_quotes_that_the_reader_can_open() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let unlinked_id = unlinked_note(&a).await?;
+    let mut linked_ids = Vec::new();
+    for (kind, flags) in [
+        ("other", json!({"cgm_csv": true})),
+        ("lab_report", json!({})),
+        ("genomics", json!({})),
+        ("other", json!({"sensitive": true})),
+    ] {
+        linked_ids.push(quoted_note(&a, kind, flags).await?.1);
+    }
+    for (reader, visible_count) in [("sam", 0), ("alex", 1)] {
+        let (status, list) = req_as(&a, reader, Method::GET, "/profiles/alex/notes", None).await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let items = list["items"].as_array().expect("items");
+        let item = |id| items.iter().find(|item| item["id"] == json!(id)).expect("note");
+        assert_eq!(item(unlinked_id)["quote_count"], 0);
+        for linked_id in &linked_ids {
+            assert_eq!(
+                item(*linked_id)["quote_count"],
+                visible_count,
+                "{reader}: {}",
+                item(*linked_id)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn limited_writer_cannot_distinguish_hidden_current_state_from_no_head() -> R {
+    let a = app().await?;
+    grant_guardian_without_sensitive(&a).await?;
+    let unlinked_id = unlinked_note(&a).await?;
+    let uri = "/profiles/alex/notes";
+    let body = |supersedes: Option<Uuid>| json!({"kind": "current_state", "body": "Synthetic current state", "supersedes": supersedes});
+    let absent = req_as(&a, "sam", Method::POST, uri, Some(body(None))).await?;
+    let absent_with_id = req_as(&a, "sam", Method::POST, uri, Some(body(Some(unlinked_id)))).await?;
+    let (status, hidden) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        uri,
+        Some(json!({"kind": "current_state", "body": "Synthetic private head", "sensitivity": ["mental_health"]})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{hidden}");
+    let hidden_id = hidden["id"].as_str().expect("current state id").parse()?;
+    let hidden_without_id = req_as(&a, "sam", Method::POST, uri, Some(body(None))).await?;
+    let wrong_id = req_as(&a, "sam", Method::POST, uri, Some(body(Some(unlinked_id)))).await?;
+    let exact_id = req_as(&a, "sam", Method::POST, uri, Some(body(Some(hidden_id)))).await?;
+
+    assert_eq!(absent, hidden_without_id);
+    assert_eq!(absent.0, StatusCode::CONFLICT);
+    assert_eq!(absent, absent_with_id);
+    assert_eq!(absent, wrong_id);
+    assert_eq!(absent, exact_id);
+    let (_, current) = req_as(&a, "alex", Method::GET, "/profiles/alex/notes?kind=current_state", None).await?;
+    assert_eq!(current["items"][0]["id"], hidden["id"]);
+
+    let (status, visible) = req_as(&a, "alex", Method::POST, uri, Some(body(Some(hidden_id)))).await?;
+    assert_eq!(status, StatusCode::CREATED, "{visible}");
+    let visible_id = visible["id"].as_str().expect("current state id").parse()?;
+    let (status, updated) = req_as(&a, "sam", Method::POST, uri, Some(body(Some(visible_id)))).await?;
+    assert_eq!(status, StatusCode::CREATED, "{updated}");
+    assert_eq!(updated["supersedes"], visible["id"]);
+    Ok(())
+}
+
+fn quote_payload(src_id: &str) -> Value {
+    json!({
+        "kind": "note", "body": "Synthetic note",
+        "quotes": [{"src_id": src_id, "page_no": 1, "quoted_text": "Synthetic excerpt."}]
+    })
+}
+
+#[tokio::test]
+async fn quote_writes_hide_unreadable_and_inactive_document_sources() -> R {
+    let a = app().await?;
+    grant_guardian_without_sensitive(&a).await?;
+    let uri = "/profiles/alex/notes";
+    let unlinked_id = unlinked_note(&a).await?;
+    let unlinked_source: String = sqlx::query_scalar("select src_id from note where id = $1")
+        .bind(unlinked_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let mut hidden_sources = Vec::new();
+    for (kind, flags) in [
+        ("other", json!({"cgm_csv": true})),
+        ("lab_report", json!({})),
+        ("genomics", json!({})),
+        ("other", json!({"sensitive": true})),
+    ] {
+        let (_, note_id) = quoted_note(&a, kind, flags).await?;
+        let src_id: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+            .bind(note_id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        hidden_sources.push(src_id);
+    }
+
+    let (doc_id, visible_note) = quoted_note(&a, "other", json!({})).await?;
+    let visible_source: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(visible_note)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let (status, visible) = req_as(&a, "sam", Method::POST, uri, Some(quote_payload(&visible_source))).await?;
+    assert_eq!(status, StatusCode::CREATED, "{visible}");
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(doc_id)
+        .execute(&a.rt.pool)
+        .await?;
+    hidden_sources.push(visible_source);
+
+    let missing = req_as(&a, "sam", Method::POST, uri, Some(quote_payload(&unlinked_source))).await?;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    for src_id in hidden_sources {
+        let body = quote_payload(&src_id);
+        let denied = req_as(&a, "sam", Method::POST, uri, Some(body.clone())).await?;
+        assert_eq!(denied, missing, "quote creation revealed {src_id}");
+        let mut correction = body;
+        correction["reason"] = json!("Synthetic correction");
+        let denied = req_as(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("{uri}/{unlinked_id}/correct"),
+            Some(correction),
+        )
+        .await?;
+        assert_eq!(denied, missing, "quote correction revealed {src_id}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn quote_source_with_nul_is_bad_input() -> R {
+    let a = app().await?;
+    let (_, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let src_id: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(note_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let (status, error) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(quote_payload(&format!("{src_id}\0"))),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert!(error.to_string().contains("quote.src_id"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hidden_note_history_head_does_not_reveal_a_visible_predecessor() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::note_history;
+
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let visible = unlinked_note(&a).await?;
+    let (status, hidden) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{visible}/correct"),
+        Some(
+            json!({"kind":"note", "body":"Synthetic note", "reason":"Classification", "sensitivity":["mental_health"]}),
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{hidden}");
+    let hidden_id = hidden["id"].as_str().expect("note id").parse()?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let reader = Principal::session(a.family.user("sam"), a.family.household_id);
+    let owner = Principal::session(a.family.user("alex"), a.family.household_id);
+    let reader = effective_permission(&mut conn, &reader, a.family.profile("alex")).await?;
+    let owner = effective_permission(&mut conn, &owner, a.family.profile("alex")).await?;
+    assert_eq!(note_history(&mut conn, &reader, visible).await?.len(), 1);
+    assert!(note_history(&mut conn, &reader, hidden_id).await?.is_empty());
+    assert_eq!(note_history(&mut conn, &owner, hidden_id).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hidden_directive_history_head_does_not_reveal_a_visible_predecessor() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::private_records::directive_history;
+
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let uri = "/profiles/alex/directives";
+    let (status, visible) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        uri,
+        Some(json!({"title":"Preference", "body":"Synthetic directive"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{visible}");
+    let visible_id: Uuid = visible["id"].as_str().expect("directive id").parse()?;
+    let (status, hidden) = req_as(
+        &a, "alex", Method::POST, &format!("{uri}/{visible_id}/correct"),
+        Some(json!({"title":"Preference", "body":"Synthetic directive", "reason":"Classification", "sensitivity":["mental_health"]})),
+    ).await?;
+    assert_eq!(status, StatusCode::CREATED, "{hidden}");
+    let hidden_id = hidden["id"].as_str().expect("directive id").parse()?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let reader = Principal::session(a.family.user("sam"), a.family.household_id);
+    let owner = Principal::session(a.family.user("alex"), a.family.household_id);
+    let reader = effective_permission(&mut conn, &reader, a.family.profile("alex")).await?;
+    let owner = effective_permission(&mut conn, &owner, a.family.profile("alex")).await?;
+    assert_eq!(directive_history(&mut conn, &reader, visible_id).await?.len(), 1);
+    assert!(directive_history(&mut conn, &reader, hidden_id).await?.is_empty());
+    assert_eq!(directive_history(&mut conn, &owner, hidden_id).await?.len(), 2);
+    Ok(())
 }
