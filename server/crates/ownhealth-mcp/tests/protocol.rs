@@ -127,7 +127,7 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
         .collect();
     reg.sort();
     assert_eq!(names, reg);
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 15);
     assert!(!names.contains(&"ping".to_string()));
     for t in &tools {
         assert_eq!(t["annotations"]["openWorldHint"], json!(false));
@@ -153,6 +153,7 @@ async fn tools_list_follows_scopes() -> R {
             &[
                 "get_health_status",
                 "get_source",
+                "get_timeline",
                 "list_profiles",
                 "search_observations",
                 "get_trend",
@@ -169,6 +170,7 @@ async fn tools_list_follows_scopes() -> R {
             &[
                 "check_drug",
                 "get_source",
+                "get_timeline",
                 "list_pending_documents",
                 "list_records",
                 "propose",

@@ -1,0 +1,41 @@
+{
+  "as_of": "date",
+  "budget": {
+    "tokens_est": "int",
+    "truncated": "bool"
+  },
+  "data": {
+    "events": {
+      "[]": {
+        "date": "date",
+        "id": "uuid",
+        "kind": "=lab",
+        "label": "string",
+        "src": "src_id"
+      }
+    }
+  },
+  "db_versions": {},
+  "evidence": {
+    "[]": "empty"
+  },
+  "generated_at": "datetime_Z",
+  "identity_mode": "=full",
+  "lang": "=es",
+  "limitations": {
+    "[]": "empty"
+  },
+  "next_cursor": "null",
+  "not_assessed": {
+    "[]": "empty"
+  },
+  "notice": "string",
+  "profile": "string",
+  "withheld": {
+    "by_scope": {
+      "[]": "string"
+    },
+    "minor_rule": "int",
+    "sensitive": "int"
+  }
+}

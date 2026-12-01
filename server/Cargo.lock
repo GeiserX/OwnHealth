@@ -4370,6 +4370,7 @@ dependencies = [
  "image",
  "jsonschema",
  "ownhealth-auth",
+ "ownhealth-contract-tests",
  "ownhealth-core",
  "ownhealth-devices",
  "ownhealth-genome",
