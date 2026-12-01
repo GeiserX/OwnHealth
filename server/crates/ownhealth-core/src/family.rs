@@ -621,6 +621,10 @@ pub async fn add(
     }
     let member = member.clone().normalized()?;
     let profile_id = member.profile_id;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(profile_id)
+        .execute(&mut *conn)
+        .await?;
     if let Some(l) = link {
         check_link(&mut *conn, profile_id, l).await?;
     }
