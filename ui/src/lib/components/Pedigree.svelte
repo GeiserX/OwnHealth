@@ -157,15 +157,15 @@
 		opener = null;
 		if (id) tick().then(() => svgwrap?.querySelector<SVGGElement>(`g[data-id="${id}"]`)?.focus());
 	}
-	async function act(fn: () => Promise<unknown>) {
+	async function act(fn: () => Promise<unknown>, activeDraft: Draft | null = null) {
 		busy = true;
 		error = null;
 		try {
 			await fn();
-			close();
+			if (!activeDraft || draft === activeDraft) close();
 			load();
 		} catch (e) {
-			error = { text: errText(e), raw: errRaw(e) };
+			if (!activeDraft || draft === activeDraft) error = { text: errText(e), raw: errRaw(e) };
 		} finally {
 			busy = false;
 		}
@@ -198,7 +198,7 @@
 		const wantParentOf = d.parent_of;
 		act(async () => {
 			const saved = m ? await updateFamilyMember(slug, m.id, body) : await addFamilyMember(slug, body);
-			editing = saved;
+			if (draft === d) editing = saved;
 			const prevTarget = existingEdge ? (existingEdge.to_id ?? '__self__') : '';
 			if (wantParentOf === prevTarget) return;
 			if (!wantParentOf && existingEdge) {
@@ -213,7 +213,7 @@
 					await post(`${profilePath(slug)}/family/edges`, { from_id: saved.id, to_id, relationship: 'parent_of' });
 				}
 			}
-		});
+		}, d);
 	}
 	function remove() {
 		const m = editing;
