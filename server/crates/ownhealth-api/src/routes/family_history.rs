@@ -692,6 +692,7 @@ async fn retract_edge(
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
     lock_profile(&mut tx, perm.profile.id).await?;
+    check_edge_graph_visibility(&perm)?;
     let old = editable_edge(&mut tx, &perm, &id).await?;
     family::retract_edge(&mut tx, old.id, reason)
         .await
