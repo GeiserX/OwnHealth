@@ -52,7 +52,7 @@
 	const THRESHOLD = 0.95;
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
-	const queue = new Loader<{ items: ReviewItem[]; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
+	const queue = new Loader<{ items: ReviewItem[]; linkedChange: ReviewItem | null; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
 	const doc = new Loader<DocumentDetail>();
@@ -78,6 +78,7 @@
 		enteredIds = [];
 		confirmDismiss = null;
 	}
+	const itemParam = $derived(page.url.searchParams.get('item'));
 	const docName = (id: string | null) => {
 		const d = (queue.data?.docs ?? []).find((x) => x.id === id);
 		return d ? docLabel(d) : '';
@@ -86,8 +87,9 @@
 	function load(): Promise<void> {
 		const slug = prof?.slug;
 		if (!slug) return Promise.resolve();
+		const linkedId = itemParam;
 		return queue.run(async () => {
-			const [r, d, f, j, s] = await Promise.all([
+			const [r, d, f, j, s, linked] = await Promise.all([
 				listReview({ status: 'open', profile: slug }),
 				listDocuments(slug).catch(() => ({ items: [] as DocumentSummary[] })),
 				// the FHIR tile's newest import, whatever the evidence order of the list above puts first
@@ -95,42 +97,42 @@
 				listJobs().catch(() => ({ jobs: [] as JobInfo[] })),
 				// The inbox tile; a viewer who cannot manage sources (403) just sees the setup tile. Any other
 				// failure leaves the tile at '—' rather than claiming there is no inbox.
-				listInboxes().catch((e) => (e instanceof ApiError && e.status === 403 ? { items: [] as InboxSource[] } : { items: null }))
+				listInboxes().catch((e) => (e instanceof ApiError && e.status === 403 ? { items: [] as InboxSource[] } : { items: null })),
+				linkedId ? getReviewItem(linkedId).catch(() => null) : null
 			]);
-			return { items: r.items, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
-		}, slug);
+			const linkedChange = linked?.kind === 'mcp_change' && linked.status === 'open' ? linked : null;
+			return { items: r.items, linkedChange, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
+		}, `${slug}:${linkedId ?? ''}`);
 	}
 	$effect(() => {
 		void prof?.slug;
 		load();
 	});
 
-	const items = $derived(queue.data?.items ?? []);
+	const linkedChange = $derived(queue.data?.linkedChange?.id === itemParam ? queue.data?.linkedChange : null);
+	const items = $derived.by(() => {
+		const rows = queue.data?.items ?? [];
+		const linked = linkedChange;
+		if (linked && linked.profile_id === prof?.id && !rows.some((row) => row.id === linked.id)) {
+			return [linked, ...rows];
+		}
+		return rows;
+	});
 	// An agent's observations proposal is shown row by row next to its document, like an import.
 	const isObsProposal = (i: ReviewItem) => i.kind === 'agent_proposal' && !!i.document_id && proposalRows(i) != null;
 	const docsWithRows = $derived.by(() => {
 		const ids = new Set(items.filter((i) => (i.kind === 'candidate_row' || isObsProposal(i)) && i.document_id).map((i) => i.document_id as string));
 		return (queue.data?.docs ?? []).filter((d) => ids.has(d.id));
 	});
-	// Links from MCP: get_source.crop_url (?doc=&page=&src=) and propose.review_url (?item=).
-	const itemParam = $derived(page.url.searchParams.get('item'));
-
-	let linkedChange = $state<ReviewItem | null>(null);
+	// A proposal link can point to another profile or beyond the first queue page.
 	let revealedChange: string | null = null;
 	$effect(() => {
-		const id = itemParam;
-		linkedChange = null;
-		revealedChange = null;
-		if (!id) return;
-		let active = true;
-		void getReviewItem(id).then((item) => {
-			if (active && item.kind === 'mcp_change' && item.status === 'open') linkedChange = item;
-		}, () => {});
-		return () => { active = false; };
-	});
-	$effect(() => {
 		const item = linkedChange;
-		if (!item || item.id === revealedChange) return;
+		if (!item) {
+			revealedChange = null;
+			return;
+		}
+		if (item.id === revealedChange) return;
 		const profile = app.me?.profiles.find((p) => p.id === item.profile_id);
 		if (!profile) return;
 		if (profile.slug !== prof?.slug) {

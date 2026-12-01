@@ -45,6 +45,16 @@ test('an MCP procedure proposal is visible and applies only after acceptance', a
 		return await response.text();
 	};
 	expect(await records()).not.toContain(marker);
+	// Simulate a queue page that comes back without the linked proposal.
+	let omittedFromQueue = false;
+	await page.route('**/api/review?*', async (route) => {
+		const response = await route.fetch();
+		const queue = await response.json();
+		const firstPage = queue.items.filter((item: { id: string }) => item.id !== proposal_id);
+		omittedFromQueue ||= firstPage.length < queue.items.length;
+		queue.items = firstPage;
+		await route.fulfill({ response, json: queue });
+	});
 	await page.goto('/import-review?lang=en&item=' + proposal_id);
 	const row = page.getByRole('row').filter({ hasText: marker });
 	await expect(row).toContainText('Agent record change');
@@ -52,6 +62,7 @@ test('an MCP procedure proposal is visible and applies only after acceptance', a
 	await expect(row).toContainText('2026-08-18');
 	await expect(row).toBeInViewport();
 	await expect(row).toBeFocused();
+	expect(omittedFromQueue).toBe(true);
 	await page.screenshot({ path: testInfo.outputPath('reviewed-change.png') });
 	await row.getByRole('button', { name: 'Accept', exact: true }).click();
 	await expect(row).toHaveCount(0);
