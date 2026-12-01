@@ -1,0 +1,93 @@
+{
+	"en": {
+		"title": "ClinVar comparison status",
+		"compared": "Compared",
+		"awaiting_comparison": "Awaiting comparison",
+		"failed": "Comparison failed",
+		"unsupported": "Unsupported",
+		"facts_release": "ClinVar in imported facts {release}",
+		"last_compared": "Last compared release {release}",
+		"vcf": "Coverage from the calls VCF",
+		"facts_only": "Coverage limited to alternate calls in the imported facts",
+		"no_visible_changes": "No visible changes in this release.",
+		"empty_history": "No ClinVar changes to show."
+	},
+	"es": {
+		"title": "Estado de comparación con ClinVar",
+		"compared": "Comparado",
+		"awaiting_comparison": "Pendiente de comparación",
+		"failed": "Comparación fallida",
+		"unsupported": "No compatible",
+		"facts_release": "ClinVar en el archivo importado {release}",
+		"last_compared": "Última versión comparada {release}",
+		"vcf": "Cobertura del VCF de variantes",
+		"facts_only": "Cobertura limitada a las variantes alternativas del archivo importado",
+		"no_visible_changes": "No hay cambios visibles en esta versión.",
+		"empty_history": "No hay cambios de ClinVar que mostrar."
+	},
+	"ca": {
+		"title": "Estat de comparació amb ClinVar",
+		"compared": "Comparat",
+		"awaiting_comparison": "Pendent de comparació",
+		"failed": "Comparació fallida",
+		"unsupported": "No compatible",
+		"facts_release": "ClinVar al fitxer importat {release}",
+		"last_compared": "Darrera versió comparada {release}",
+		"vcf": "Cobertura del VCF de variants",
+		"facts_only": "Cobertura limitada a les variants alternatives del fitxer importat",
+		"no_visible_changes": "No hi ha canvis visibles en aquesta versió.",
+		"empty_history": "No hi ha canvis de ClinVar per mostrar."
+	},
+	"de": {
+		"title": "ClinVar-Vergleichsstatus",
+		"compared": "Verglichen",
+		"awaiting_comparison": "Vergleich ausstehend",
+		"failed": "Vergleich fehlgeschlagen",
+		"unsupported": "Nicht unterstützt",
+		"facts_release": "ClinVar in der importierten Datei {release}",
+		"last_compared": "Zuletzt verglichene Version {release}",
+		"vcf": "Abdeckung aus der VCF-Datei",
+		"facts_only": "Abdeckung auf alternative Allele in der importierten Datei begrenzt",
+		"no_visible_changes": "Keine sichtbaren Änderungen in dieser Version.",
+		"empty_history": "Keine anzeigbaren ClinVar-Änderungen."
+	},
+	"fr": {
+		"title": "État de la comparaison avec ClinVar",
+		"compared": "Comparé",
+		"awaiting_comparison": "En attente de comparaison",
+		"failed": "Échec de la comparaison",
+		"unsupported": "Non pris en charge",
+		"facts_release": "ClinVar dans le fichier importé {release}",
+		"last_compared": "Dernière version comparée {release}",
+		"vcf": "Couverture du fichier VCF de variants",
+		"facts_only": "Couverture limitée aux allèles alternatifs du fichier importé",
+		"no_visible_changes": "Aucun changement visible dans cette version.",
+		"empty_history": "Aucun changement ClinVar à afficher."
+	},
+	"it": {
+		"title": "Stato del confronto con ClinVar",
+		"compared": "Confrontato",
+		"awaiting_comparison": "In attesa di confronto",
+		"failed": "Confronto non riuscito",
+		"unsupported": "Non supportato",
+		"facts_release": "ClinVar nel file importato {release}",
+		"last_compared": "Ultima versione confrontata {release}",
+		"vcf": "Copertura del file VCF delle varianti",
+		"facts_only": "Copertura limitata agli alleli alternativi nel file importato",
+		"no_visible_changes": "Nessuna modifica visibile in questa versione.",
+		"empty_history": "Nessuna modifica di ClinVar da mostrare."
+	},
+	"pt": {
+		"title": "Estado da comparação com o ClinVar",
+		"compared": "Comparado",
+		"awaiting_comparison": "A aguardar comparação",
+		"failed": "Falha na comparação",
+		"unsupported": "Não suportado",
+		"facts_release": "ClinVar no ficheiro importado {release}",
+		"last_compared": "Última versão comparada {release}",
+		"vcf": "Cobertura do ficheiro VCF de variantes",
+		"facts_only": "Cobertura limitada aos alelos alternativos no ficheiro importado",
+		"no_visible_changes": "Sem alterações visíveis nesta versão.",
+		"empty_history": "Sem alterações do ClinVar para mostrar."
+	}
+}

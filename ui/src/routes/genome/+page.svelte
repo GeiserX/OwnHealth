@@ -10,7 +10,7 @@
 	import { errText, Loader, tf, tp } from '#lib/components/pages1/util.svelte';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import CoupleCarrierCard from '#lib/components/CoupleCarrierCard.svelte';
-	import GenomeEvents from '#lib/components/GenomeEvents.svelte';
+	import GenomeComparisons from './GenomeComparisons.svelte';
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
@@ -111,8 +111,9 @@
 		if (!ds || !prof) return prof?.display_name ?? '';
 		return [prof.display_name, [ds.assay.toUpperCase(), ds.mean_depth ? `${Math.round(ds.mean_depth)}×` : null].filter(Boolean).join(' '), ds.build].join(' · ');
 	});
-	// The ClinVar release in use: the newest the weekly check compared, else the genome file's own.
-	let clinvarNow = $state<string | null>(null);
+	// Use the comparison release for the genome shown in the overview.
+	let comparisonRelease = $state<{ source: string; date: string } | null>(null);
+	const clinvarNow = $derived(comparisonRelease?.source === ds?.src ? comparisonRelease?.date ?? null : null);
 	const subTail = $derived(ds ? [...releaseParts(ds.db_versions, clinvarNow), `${t('i2_ingested')} ${day(ds.imported_at)}`].join(' · ') : '');
 	const sensitiveShown = $derived((g?.findings ?? []).filter((f) => f.sensitive));
 	// The server's limitation codes in the reader's language; an unknown code keeps the server's text.
@@ -320,7 +321,11 @@
 	{#if sensitiveShown.length}<div class="sr-only" role="status">{t('i2_sens_shown')}</div>{/if}
 {/if}
 <!-- Outside the findings branch: a genome with nothing to report can still carry a reclassified variant. -->
-{#if !gen.error && g && ds && prof}<GenomeEvents profile={prof.slug} rev={gen.data} bind:release={clinvarNow} />{/if}
+{#if !gen.error && g && prof}
+	{#key prof.slug}
+		<GenomeComparisons profile={prof.slug} rev={g} datasetSource={ds?.src} bind:release={comparisonRelease} />
+	{/key}
+{/if}
 
 {#if !denied}
 	<div class="note" style="margin-top:10px">

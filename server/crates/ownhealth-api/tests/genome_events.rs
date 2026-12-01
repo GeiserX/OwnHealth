@@ -11,7 +11,7 @@ use ownhealth_core::access::{Principal, PrincipalKind, scope_set};
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::{clinvar, synthetic};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 type R = anyhow::Result<()>;
@@ -81,7 +81,7 @@ async fn env() -> anyhow::Result<Env> {
         &facts,
         &att,
         "g.json",
-        None,
+        Some("2026-10-03T09:00:00Z".parse()?),
     )
     .await?;
     // Carmen, whom Alex cares for without read:genome, carries the same CFTR site.
@@ -183,10 +183,11 @@ async fn the_reader_gate_decides_whether_an_event_is_named() -> R {
     }
     // Nothing but the release window, the chip flag and the generic text: not even whether it alerted,
     // which would narrow the change to an upgrade, a shown downgrade or an SF gene.
-    for key in ["kind", "gene", "variation_id", "old", "new", "alerted"] {
+    for key in ["dataset_id", "kind", "gene", "variation_id", "old", "new", "alerted"] {
         assert!(hidden.get(key).is_none(), "{key} in {hidden}");
     }
     let cftr = &body["events"][0];
+    assert_eq!(cftr["dataset_id"], body["datasets"][0]["id"]);
     assert_eq!(cftr["kind"], "downgraded_from_plp");
     assert_eq!(cftr["new"]["class"], "vus");
     assert_eq!(cftr["release_from"], "2026-10-05");
@@ -261,7 +262,7 @@ async fn a_minor_s_events_are_withheld_by_the_minor_rule() -> R {
     assert!(!body.to_string().contains("CFTR") && !body.to_string().contains("APOE"));
     for ev in body["events"].as_array().into_iter().flatten() {
         assert_eq!(ev["withheld"], "minor", "{ev}");
-        for key in ["kind", "gene", "variation_id", "old", "new", "alerted"] {
+        for key in ["dataset_id", "kind", "gene", "variation_id", "old", "new", "alerted"] {
             assert!(ev.get(key).is_none(), "{key} in {ev}");
         }
     }
@@ -323,7 +324,8 @@ async fn retracting_the_genome_hides_its_events_and_dismisses_its_alerts() -> R 
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = e.get("alex", "/api/profiles/alex/genome/events").await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["events"], serde_json::json!([]), "{body}");
+    assert_eq!(body["events"], json!([]), "{body}");
+    assert_eq!(body["datasets"], json!([]), "{body}");
     let (_, after) = e.get("alex", open).await?;
     assert_eq!(after["items"], serde_json::json!([]), "{after}");
     Ok(())
@@ -494,6 +496,7 @@ async fn the_history_names_the_release_in_use_and_the_weekly_switch() -> R {
     // Lucía has no genome: nothing compared yet.
     let (_, lucia) = e.get("alex", "/api/profiles/lucia/genome/events").await?;
     assert_eq!(lucia["release"], Value::Null, "{lucia}");
+    assert_eq!(lucia["datasets"], json!([]), "{lucia}");
 
     let new = |config: Value| serde_json::json!({"kind": "clinvar", "label": "ClinVar", "config": config});
     let (status, bad) = e
@@ -547,5 +550,131 @@ async fn the_history_names_the_release_in_use_and_the_weekly_switch() -> R {
     assert_eq!(status, StatusCode::OK, "{off}");
     let (_, body) = e.get("alex", "/api/profiles/alex/genome/events").await?;
     assert_eq!(body["weekly"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn comparison_status_covers_each_retained_dataset() -> R {
+    let e = env().await?;
+    let profile = e.fam.profile("alex");
+    let mut conn = e.db.pool.acquire().await?;
+    // The newer import of the same sample supersedes the compared VCF. It has its own state.
+    let mut facts = synthetic::alex_facts();
+    facts["provenance"]["db_versions"]["clinvar"] = json!("2026-10-10");
+    let (replacement, _) = synthetic::seed_genome(
+        &mut conn,
+        &e.rt.blobs,
+        e.fam.household_id,
+        profile,
+        &facts,
+        &[],
+        "replacement.json",
+        Some("2026-10-13T09:00:00Z".parse()?),
+    )
+    .await?;
+    let mut facts_only = synthetic::alex_facts();
+    facts_only["subject"]["sample_id"] = json!("TEST-FACTS-ONLY");
+    let (facts_only_doc, _) = synthetic::seed_genome(
+        &mut conn,
+        &e.rt.blobs,
+        e.fam.household_id,
+        profile,
+        &facts_only,
+        &[],
+        "facts-only.json",
+        Some("2026-10-14T09:00:00Z".parse()?),
+    )
+    .await?;
+    let mut wes = synthetic::alex_facts();
+    wes["subject"]["sample_id"] = json!("TEST-EXOME");
+    wes["assay"]["type"] = json!("wes");
+    let (exome, _) = synthetic::seed_genome(
+        &mut conn,
+        &e.rt.blobs,
+        e.fam.household_id,
+        profile,
+        &wes,
+        &[],
+        "exome.json",
+        Some("2026-10-15T09:00:00Z".parse()?),
+    )
+    .await?;
+    // Seed the persisted results. The comparison job's state transitions have their own tests.
+    sqlx::query(
+        "update genome_dataset set clinvar_state = 'failed', clinvar_basis = 'facts_only', \
+         clinvar_compared = '2026-10-05', clinvar_error = 'fixture-only diagnostic' where document_id = $1",
+    )
+    .bind(facts_only_doc)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("update genome_dataset set clinvar_state = 'unsupported' where document_id = $1")
+        .bind(exome)
+        .execute(&mut *conn)
+        .await?;
+
+    let uri = "/api/profiles/alex/genome/events";
+    let (status, body) = e.get("alex", uri).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let datasets = body["datasets"].as_array().expect("datasets array");
+    let [unsupported, failed, awaiting, compared] = datasets.as_slice() else {
+        anyhow::bail!("expected four retained datasets: {body}");
+    };
+    assert_eq!(unsupported["state"], "unsupported");
+    assert_eq!(unsupported["assay"], "wes");
+    assert_eq!(unsupported["last_compared_release"], Value::Null);
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["basis"], "facts_only");
+    assert_eq!(failed["last_compared_release"], "2026-10-05");
+    assert_eq!(awaiting["state"], "awaiting_comparison");
+    assert_eq!(awaiting["last_compared_release"], Value::Null);
+    assert_eq!(awaiting["facts_release"], "2026-10-10");
+    assert_eq!(awaiting["basis"], Value::Null);
+    assert_eq!(awaiting["lifecycle"], "current");
+    assert_eq!(compared["state"], "compared");
+    assert_eq!(compared["lifecycle"], "superseded");
+    assert_eq!(compared["basis"], "vcf");
+    assert_eq!(compared["last_compared_release"], "2026-10-12");
+    assert_eq!(compared["imported_at"], "2026-10-03T09:00:00+00:00");
+    assert!(compared["src"].as_str().is_some_and(|src| !src.is_empty()));
+    assert_eq!(body["release"], "2026-10-05");
+    assert_eq!(body["events"][0]["dataset_id"], compared["id"]);
+    assert!(body["events"][1].get("dataset_id").is_none());
+    for marker in [
+        "fixture-only diagnostic",
+        "TEST-FACTS-ONLY",
+        "g.json",
+        "replacement.json",
+    ] {
+        assert!(!body.to_string().contains(marker), "{marker} leaked");
+    }
+
+    // Simulate both removal paths. Historical rows for retracted sources disappear with their events.
+    sqlx::query("update genome_dataset set status = 'retracted' where document_id = $1")
+        .bind(facts_only_doc)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("update document set status = 'retracted' where id = any($1)")
+        .bind([replacement, e.doc].as_slice())
+        .execute(&mut *conn)
+        .await?;
+    let (status, after) = e.get("alex", uri).await?;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["datasets"], json!([unsupported]));
+    assert_eq!(after["events"], json!([]));
+    assert_eq!(after["release"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn comparison_wording_covers_the_language_registry() -> R {
+    let words: Value = serde_json::from_str(include_str!("../../../../ui/src/routes/genome/comparison-words.json"))?;
+    let keys = words["en"].as_object().expect("English comparison wording");
+    for lang in ownhealth_core::langs::LANGS {
+        let texts = words[lang].as_object().expect("localized comparison wording");
+        assert!(texts.keys().eq(keys.keys()), "incomplete wording for {lang}");
+        assert!(texts.values().all(|v| v.as_str().is_some_and(|s| !s.is_empty())));
+    }
+    let violations = ownhealth_rules::wording::lint(&words, &[]);
+    assert!(violations.is_empty(), "{violations:?}");
     Ok(())
 }
