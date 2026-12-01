@@ -53,7 +53,7 @@ pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/profiles/{p}/family", get(list).post(add))
         .route("/profiles/{p}/family/{id}", axum::routing::put(update).delete(retract))
-        .route("/profiles/{p}/family/edges", get(list_edges).post(add_edge))
+        .route("/profiles/{p}/family/edges", post(add_edge))
         .route(
             "/profiles/{p}/family/edges/{id}",
             axum::routing::put(update_edge).delete(retract_edge),
@@ -555,19 +555,6 @@ async fn editable_edge(conn: &mut PgConnection, perm: &Permission, id: &str) -> 
             .map_err(|_| unknown())?;
     }
     Ok(e)
-}
-
-async fn list_edges(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) -> Answer {
-    let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
-    let rows = shown(&mut tx, &caller.0, &perm).await?;
-    let all_edges = family::list_edges(&mut tx, perm.profile.id).await?;
-    let edges = visible_edges(&rows, &all_edges);
-    let ids: Vec<String> = edges.iter().map(|e| e.id.to_string()).collect();
-    audit(&mut tx, &caller.0, &perm, "read", &ids).await?;
-    tx.commit().await?;
-    let items: Vec<Value> = edges.iter().map(edge_out).collect();
-    Ok((StatusCode::OK, Json(json!({"items": items}))))
 }
 
 async fn add_edge(
