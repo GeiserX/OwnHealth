@@ -1,0 +1,881 @@
+//! Long notes, versioned current-state narratives, and bounded source quotations (MCP v2 lane C).
+//!
+//! Extends the existing `note` table from migration 0001 with explicit v2 kinds (`note`,
+//! `current_state`, `visit_note`, `visit_prep`, `records_request`), narrative length limits
+//! (4,000 chars for short notes; 24,000 chars for narrative kinds), visit and family-relative
+//! links, and separately stored document quotes (`note_quote`) gated at read time.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{AssertSqlSafe, PgConnection};
+use uuid::Uuid;
+
+use crate::access::Permission;
+use crate::error::{Error, Result};
+use crate::lifecycle;
+use crate::observations::SENSITIVITY;
+use crate::provenance::{SrcRef, create_src};
+
+/// Note kinds introduced by MCP v2.
+pub const NOTE_KINDS: [&str; 5] = ["note", "current_state", "visit_note", "visit_prep", "records_request"];
+
+/// Legacy note kinds from migration 0001 that remain readable and correctable.
+pub const LEGACY_NOTE_KINDS: [&str; 3] = ["priorities", "journal", "finding_comment"];
+
+/// Narrative kinds allowed up to 24,000 characters.
+pub const NARRATIVE_KINDS: [&str; 4] = ["current_state", "visit_note", "visit_prep", "records_request"];
+
+/// Valid quote origin labels.
+pub const QUOTE_ORIGINS: [&str; 3] = ["document_region", "document_page", "ocr_text"];
+
+pub const SHORT_BODY_MAX_CHARS: usize = 4_000;
+pub const NARRATIVE_BODY_MAX_CHARS: usize = 24_000;
+pub const TITLE_MAX_CHARS: usize = 500;
+pub const REASON_MAX_CHARS: usize = 500;
+pub const MAX_QUOTES: usize = 4;
+pub const MAX_QUOTE_CHARS: usize = 2_000;
+pub const MAX_TOTAL_QUOTE_CHARS: usize = 4_000;
+
+/// Maximum body length in Unicode scalar values for a given note kind.
+pub fn body_limit(kind: &str) -> usize {
+    if NARRATIVE_KINDS.contains(&kind) {
+        NARRATIVE_BODY_MAX_CHARS
+    } else {
+        SHORT_BODY_MAX_CHARS
+    }
+}
+
+pub fn is_valid_note_kind(kind: &str, allow_legacy: bool) -> bool {
+    NOTE_KINDS.contains(&kind) || (allow_legacy && LEGACY_NOTE_KINDS.contains(&kind))
+}
+
+/// Lifecycle filter for listing notes and private records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LifecycleFilter {
+    #[default]
+    Current,
+    History,
+    All,
+}
+
+impl LifecycleFilter {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "current" => Ok(Self::Current),
+            "history" => Ok(Self::History),
+            "all" => Ok(Self::All),
+            _ => Err(Error::Invalid(format!(
+                "lifecycle must be 'current', 'history', or 'all' (got {s:?})"
+            ))),
+        }
+    }
+
+    pub fn matches_status(self, status: &str) -> bool {
+        match self {
+            Self::Current => status == "current",
+            Self::History => matches!(status, "superseded" | "retracted"),
+            Self::All => matches!(status, "current" | "superseded" | "retracted"),
+        }
+    }
+}
+
+/// A bounded document quotation attached to a note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteQuoteIn {
+    pub src_id: String,
+    pub page_no: i32,
+    #[serde(default)]
+    pub bbox: Option<[f32; 4]>,
+    #[serde(default = "default_quote_origin")]
+    pub origin: String,
+    pub quoted_text: String,
+    #[serde(default)]
+    pub clipped: bool,
+}
+
+fn default_quote_origin() -> String {
+    "document_region".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NoteQuote {
+    pub id: Uuid,
+    pub note_id: Uuid,
+    pub position: i16,
+    pub src_id: String,
+    pub document_id: Option<Uuid>,
+    pub page_no: i32,
+    pub bbox: Option<Vec<f32>>,
+    pub origin: String,
+    pub quoted_text: String,
+    pub clipped: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Input for creating or correcting a note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteIn {
+    pub profile_id: Uuid,
+    pub kind: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub body: String,
+    #[serde(default = "default_author_kind")]
+    pub author_kind: String,
+    #[serde(default)]
+    pub author_id: Option<Uuid>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub attach_to: Option<String>,
+    #[serde(default)]
+    pub visit_id: Option<Uuid>,
+    #[serde(default)]
+    pub relative_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub effective_at: Option<DateTime<FixedOffset>>,
+    #[serde(default)]
+    pub sensitivity: Vec<String>,
+    #[serde(default)]
+    pub quotes: Vec<NoteQuoteIn>,
+}
+
+fn default_author_kind() -> String {
+    "person".into()
+}
+
+/// A stored note row (without quotes; see [`NoteDetail`] for read-time-gated quotes).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NoteRow {
+    pub id: Uuid,
+    pub profile_id: Uuid,
+    pub kind: String,
+    pub title: Option<String>,
+    pub author_kind: String,
+    pub author_id: Option<Uuid>,
+    pub lang: Option<String>,
+    pub attach_to: Option<String>,
+    pub body: String,
+    pub visit_id: Option<Uuid>,
+    pub relative_ids: Vec<Uuid>,
+    pub effective_at: Option<DateTime<Utc>>,
+    pub recorded_at: DateTime<Utc>,
+    pub src_id: Option<String>,
+    pub status: String,
+    pub status_reason: Option<String>,
+    pub supersedes: Option<Uuid>,
+    pub superseded_at: Option<DateTime<Utc>>,
+    pub sensitivity: Vec<String>,
+}
+
+impl NoteRow {
+    pub fn written_at(&self) -> DateTime<Utc> {
+        self.effective_at.unwrap_or(self.recorded_at)
+    }
+
+    pub fn is_sensitive(&self) -> bool {
+        !self.sensitivity.is_empty()
+    }
+}
+
+/// A single note returned with its read-time-gated quotes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteDetail {
+    #[serde(flatten)]
+    pub note: NoteRow,
+    pub quotes: Vec<NoteQuote>,
+    pub quotes_withheld: usize,
+}
+
+/// Filter parameters for [`list_notes`].
+#[derive(Debug, Clone, Default)]
+pub struct NoteListFilter {
+    pub kind: Option<String>,
+    pub visit_id: Option<Uuid>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub lifecycle: LifecycleFilter,
+}
+
+const NOTE_COLS: &str = "id, profile_id, kind, title, author_kind, author_id, lang, attach_to, \
+                         body, visit_id, relative_ids, effective_at, recorded_at, src_id, \
+                         status, status_reason, supersedes, superseded_at, sensitivity";
+
+fn check_no_nul(field: &str, value: &str) -> Result<()> {
+    if value.contains('\0') {
+        return Err(Error::Invalid(format!("{field} cannot contain NUL characters.")));
+    }
+    Ok(())
+}
+
+pub fn validate_sensitivity(labels: &[String]) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(labels.len());
+    for label in labels {
+        if !SENSITIVITY.contains(&label.as_str()) {
+            return Err(Error::Invalid(format!("unknown sensitivity label: {label}")));
+        }
+        if seen.insert(label.as_str()) {
+            out.push(label.clone());
+        }
+    }
+    Ok(out)
+}
+
+pub fn validate_reason(reason: &str) -> Result<String> {
+    check_no_nul("reason", reason)?;
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Invalid("reason must not be blank.".into()));
+    }
+    if trimmed.chars().count() > REASON_MAX_CHARS {
+        return Err(Error::Invalid(format!(
+            "reason must be at most {REASON_MAX_CHARS} characters."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Option<String>, Vec<String>, Vec<Uuid>)> {
+    if !is_valid_note_kind(&input.kind, allow_legacy_kind) {
+        return Err(Error::Invalid(format!("unsupported note kind: {}", input.kind)));
+    }
+    if !matches!(input.author_kind.as_str(), "person" | "agent" | "import") {
+        return Err(Error::Invalid(format!(
+            "unsupported author_kind: {}",
+            input.author_kind
+        )));
+    }
+    check_no_nul("body", &input.body)?;
+    if input.body.trim().is_empty() {
+        return Err(Error::Invalid("note body must not be blank.".into()));
+    }
+    let limit = body_limit(&input.kind);
+    if input.body.chars().count() > limit {
+        return Err(Error::Invalid(format!(
+            "note body for kind '{}' must be at most {limit} characters.",
+            input.kind
+        )));
+    }
+    let title = match &input.title {
+        Some(t) => {
+            check_no_nul("title", t)?;
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > TITLE_MAX_CHARS {
+                return Err(Error::Invalid(format!(
+                    "title must be at most {TITLE_MAX_CHARS} characters."
+                )));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+    let sensitivity = validate_sensitivity(&input.sensitivity)?;
+
+    if input.quotes.len() > MAX_QUOTES {
+        return Err(Error::Invalid(format!("at most {MAX_QUOTES} quotes are allowed.")));
+    }
+    let mut total_quote_chars = 0usize;
+    for q in &input.quotes {
+        check_no_nul("quote.quoted_text", &q.quoted_text)?;
+        if q.quoted_text.trim().is_empty() {
+            return Err(Error::Invalid("quoted_text must not be blank.".into()));
+        }
+        let n = q.quoted_text.chars().count();
+        if n > MAX_QUOTE_CHARS {
+            return Err(Error::Invalid(format!(
+                "each quote must be at most {MAX_QUOTE_CHARS} characters."
+            )));
+        }
+        total_quote_chars += n;
+        if q.page_no < 1 {
+            return Err(Error::Invalid("quote page_no must be >= 1.".into()));
+        }
+        if !QUOTE_ORIGINS.contains(&q.origin.as_str()) {
+            return Err(Error::Invalid(format!("unsupported quote origin: {}", q.origin)));
+        }
+        if let Some(b) = q.bbox
+            && b.iter().any(|v| !v.is_finite())
+        {
+            return Err(Error::Invalid("quote bbox coordinates must be finite.".into()));
+        }
+    }
+    if total_quote_chars > MAX_TOTAL_QUOTE_CHARS {
+        return Err(Error::Invalid(format!(
+            "total quote text must be at most {MAX_TOTAL_QUOTE_CHARS} characters."
+        )));
+    }
+
+    let mut seen_rel = HashSet::new();
+    let mut relative_ids = Vec::with_capacity(input.relative_ids.len());
+    for id in &input.relative_ids {
+        if seen_rel.insert(*id) {
+            relative_ids.push(*id);
+        }
+    }
+
+    Ok((title, sensitivity, relative_ids))
+}
+
+fn require_records_read(perm: &Permission) -> Result<()> {
+    if !perm.has("read:records") {
+        return Err(Error::access_denied(
+            "insufficient_scope",
+            "read:records scope is required.",
+        ));
+    }
+    Ok(())
+}
+
+fn require_sensitive_write(perm: &Permission) -> Result<()> {
+    if !perm.own_only().may_read_sensitive("read:records") {
+        return Err(Error::access_denied(
+            "insufficient_scope",
+            "read:sensitive scope is required for sensitive notes.",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_links(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    visit_id: Option<Uuid>,
+    relative_ids: &[Uuid],
+) -> Result<()> {
+    let sensitive = perm.own_only().may_read_sensitive("read:records");
+    if let Some(vid) = visit_id {
+        let row: Option<(Uuid, String, Vec<String>)> =
+            sqlx::query_as("select profile_id, status, sensitivity from encounter where id = $1")
+                .bind(vid)
+                .fetch_optional(&mut *conn)
+                .await?;
+        match row {
+            Some((pid, status, sens))
+                if pid == perm.profile.id && status == "current" && (sens.is_empty() || sensitive) => {}
+            _ => return Err(Error::NotFound("Referenced visit is not available.".into())),
+        }
+    }
+    if !relative_ids.is_empty() {
+        let rows: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
+            "select id, sensitivity from family_member where profile_id = $1 and status = 'current' and id = any($2)",
+        )
+        .bind(perm.profile.id)
+        .bind(relative_ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        let visible: HashSet<Uuid> = rows
+            .into_iter()
+            .filter(|(_, sens)| sens.is_empty() || sensitive)
+            .map(|(id, _)| id)
+            .collect();
+        if relative_ids.iter().any(|id| !visible.contains(id)) {
+            return Err(Error::NotFound(
+                "One or more referenced relatives are not available.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_quote_documents(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    quotes: &[NoteQuoteIn],
+) -> Result<Vec<Option<Uuid>>> {
+    let mut doc_ids = Vec::with_capacity(quotes.len());
+    for q in quotes {
+        let src_row: Option<(Option<Uuid>, Option<Uuid>)> =
+            sqlx::query_as("select profile_id, document_id from src where id = $1")
+                .bind(&q.src_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some((src_profile, doc_id)) = src_row else {
+            return Err(Error::NotFound("Referenced quote source is not available.".into()));
+        };
+        if src_profile != Some(perm.profile.id) {
+            return Err(Error::NotFound("Referenced quote source is not available.".into()));
+        }
+        if let Some(did) = doc_id {
+            let active: Option<String> =
+                sqlx::query_scalar("select status from document where id = $1 and profile_id = $2")
+                    .bind(did)
+                    .bind(perm.profile.id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if active.as_deref() != Some("active") {
+                return Err(Error::NotFound("Referenced quote document is not active.".into()));
+            }
+        }
+        doc_ids.push(doc_id);
+    }
+    Ok(doc_ids)
+}
+
+async fn insert_quotes(
+    conn: &mut PgConnection,
+    note_id: Uuid,
+    quotes: &[NoteQuoteIn],
+    doc_ids: &[Option<Uuid>],
+) -> Result<()> {
+    for (idx, (q, doc_id)) in quotes.iter().zip(doc_ids.iter()).enumerate() {
+        let bbox: Option<Vec<f32>> = q.bbox.map(|b| b.to_vec());
+        sqlx::query(
+            "insert into note_quote (note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(note_id)
+        .bind(i16::try_from(idx).unwrap_or(0))
+        .bind(&q.src_id)
+        .bind(doc_id)
+        .bind(q.page_no)
+        .bind(bbox)
+        .bind(&q.origin)
+        .bind(&q.quoted_text)
+        .bind(q.clipped)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Filter out sensitive linked visit/relative handles when the caller lacks `read:sensitive`.
+async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows: &mut [NoteRow]) -> Result<()> {
+    if perm.may_read_sensitive("read:records") || rows.is_empty() {
+        return Ok(());
+    }
+    let visit_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.visit_id).collect();
+    let hidden_visits: HashSet<Uuid> = if visit_ids.is_empty() {
+        HashSet::new()
+    } else {
+        sqlx::query_scalar("select id from encounter where id = any($1) and cardinality(sensitivity) > 0")
+            .bind(&visit_ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect()
+    };
+    let rel_ids: Vec<Uuid> = rows.iter().flat_map(|r| r.relative_ids.iter().copied()).collect();
+    let hidden_rels: HashSet<Uuid> = if rel_ids.is_empty() {
+        HashSet::new()
+    } else {
+        sqlx::query_scalar("select id from family_member where id = any($1) and cardinality(sensitivity) > 0")
+            .bind(&rel_ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect()
+    };
+    for r in rows {
+        if r.visit_id.is_some_and(|id| hidden_visits.contains(&id)) {
+            r.visit_id = None;
+        }
+        if !r.relative_ids.is_empty() {
+            r.relative_ids.retain(|id| !hidden_rels.contains(id));
+        }
+    }
+    Ok(())
+}
+
+/// Check if a quote's underlying document and source are still active and visible to `perm`.
+async fn quote_visible(conn: &mut PgConnection, perm: &Permission, q: &NoteQuote) -> Result<bool> {
+    let src_profile: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from src where id = $1")
+        .bind(&q.src_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if src_profile.flatten() != Some(perm.profile.id) {
+        return Ok(false);
+    }
+    if let Some(doc_id) = q.document_id {
+        let doc: Option<(Uuid, String, Option<String>)> =
+            sqlx::query_as("select profile_id, status, doc_type from document where id = $1")
+                .bind(doc_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some((pid, status, doc_type)) = doc else {
+            return Ok(false);
+        };
+        if pid != perm.profile.id || status != "active" {
+            return Ok(false);
+        }
+        // Check document category scope matches the caller's permission.
+        let required_scope = match doc_type.as_deref() {
+            Some("lab" | "lab_report") => "read:labs",
+            Some("wearables" | "cgm" | "apple_health") => "read:wearables",
+            Some("genome" | "vcf") => "read:genome",
+            _ => "read:records",
+        };
+        if !perm.has(required_scope) {
+            return Ok(false);
+        }
+        // If any fact extracted from this document is sensitive, require `read:sensitive`.
+        if !perm.may_read_sensitive(required_scope) {
+            let has_sensitive: bool = sqlx::query_scalar(
+                "select exists( \
+                   select 1 from observation o join src s on s.id = o.src_id \
+                   where s.document_id = $1 and cardinality(o.sensitivity) > 0 \
+                 ) or exists( \
+                   select 1 from condition c join src s on s.id = c.src_id \
+                   where s.document_id = $1 and cardinality(c.sensitivity) > 0 \
+                 ) or exists( \
+                   select 1 from note n join src s on s.id = n.src_id \
+                   where s.document_id = $1 and cardinality(n.sensitivity) > 0 \
+                 )",
+            )
+            .bind(doc_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if has_sensitive {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// List notes visible to `perm`, applying sensitivity gating before filtering.
+pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &NoteListFilter) -> Result<Vec<NoteRow>> {
+    require_records_read(perm)?;
+    let include_sensitive = perm.may_read_sensitive("read:records");
+    if include_sensitive {
+        perm.record_read(&["read:records", "read:sensitive"]);
+    }
+    let sql = format!(
+        "select {NOTE_COLS} from note \
+         where profile_id = $1 \
+           and ($2::bool or cardinality(sensitivity) = 0) \
+           and ($3::text is null or kind = $3) \
+           and ($4::uuid is null or visit_id = $4) \
+         order by coalesce(effective_at, recorded_at) desc, id desc"
+    );
+    let mut rows: Vec<NoteRow> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+        .bind(perm.profile.id)
+        .bind(include_sensitive)
+        .bind(filter.kind.as_deref())
+        .bind(filter.visit_id)
+        .fetch_all(&mut *conn)
+        .await?;
+
+    rows.retain(|r| {
+        if !filter.lifecycle.matches_status(&r.status) {
+            return false;
+        }
+        let day = r.written_at().date_naive();
+        if let Some(from) = filter.from
+            && day < from
+        {
+            return false;
+        }
+        if let Some(to) = filter.to
+            && day > to
+        {
+            return false;
+        }
+        true
+    });
+
+    redact_linked_handles(&mut *conn, perm, &mut rows).await?;
+    Ok(rows)
+}
+
+/// Count attached quotes per note ID (unfiltered count for list metadata).
+pub async fn quote_counts(conn: &mut PgConnection, note_ids: &[Uuid]) -> Result<HashMap<Uuid, i64>> {
+    if note_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pairs: Vec<(Uuid, i64)> =
+        sqlx::query_as("select note_id, count(*) from note_quote where note_id = any($1) group by note_id")
+            .bind(note_ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(pairs.into_iter().collect())
+}
+
+/// Read one note and its read-time-gated quotes. Returns `None` if hidden or missing.
+pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid) -> Result<Option<NoteDetail>> {
+    require_records_read(perm)?;
+    let include_sensitive = perm.may_read_sensitive("read:records");
+    if include_sensitive {
+        perm.record_read(&["read:records", "read:sensitive"]);
+    }
+    let sql = format!("select {NOTE_COLS} from note where id = $1 and profile_id = $2");
+    let Some(mut row) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
+        .bind(note_id)
+        .bind(perm.profile.id)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if row.is_sensitive() && !include_sensitive {
+        return Ok(None);
+    }
+    redact_linked_handles(&mut *conn, perm, std::slice::from_mut(&mut row)).await?;
+
+    let raw_quotes: Vec<NoteQuote> = sqlx::query_as(
+        "select id, note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped, created_at \
+         from note_quote where note_id = $1 order by position",
+    )
+    .bind(note_id)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut quotes = Vec::with_capacity(raw_quotes.len());
+    let mut quotes_withheld = 0usize;
+    for q in raw_quotes {
+        if quote_visible(&mut *conn, perm, &q).await? {
+            quotes.push(q);
+        } else {
+            quotes_withheld += 1;
+        }
+    }
+
+    Ok(Some(NoteDetail {
+        note: row,
+        quotes,
+        quotes_withheld,
+    }))
+}
+
+/// Walk the version chain (`supersedes`) of a note, omitting sensitive versions if unauthorized.
+pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: Uuid) -> Result<Vec<NoteRow>> {
+    require_records_read(perm)?;
+    let include_sensitive = perm.may_read_sensitive("read:records");
+    if include_sensitive {
+        perm.record_read(&["read:records", "read:sensitive"]);
+    }
+    let mut chain = Vec::new();
+    let mut current_id = Some(note_id);
+    let mut seen = HashSet::new();
+    let sql = format!("select {NOTE_COLS} from note where id = $1 and profile_id = $2");
+    while let Some(id) = current_id {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(row) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
+            .bind(id)
+            .bind(perm.profile.id)
+            .fetch_optional(&mut *conn)
+            .await?
+        else {
+            break;
+        };
+        current_id = row.supersedes;
+        if !row.is_sensitive() || include_sensitive {
+            chain.push(row);
+        }
+    }
+    redact_linked_handles(&mut *conn, perm, &mut chain).await?;
+    Ok(chain)
+}
+
+/// Add a new note. For `current_state`, atomically supersedes the existing current version
+/// (verifying `expected_supersedes` when supplied).
+pub async fn add_note(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    input: &NoteIn,
+    src: &SrcRef,
+    expected_supersedes: Option<Uuid>,
+) -> Result<NoteDetail> {
+    if input.profile_id != perm.profile.id {
+        return Err(Error::Invalid("note profile_id does not match target profile.".into()));
+    }
+    if expected_supersedes.is_some() && input.kind != "current_state" {
+        return Err(Error::Invalid(
+            "supersedes on add is only allowed for current_state notes.".into(),
+        ));
+    }
+    let (title, sensitivity, relative_ids) = validate_note_input(input, false)?;
+    if !sensitivity.is_empty() {
+        require_sensitive_write(perm)?;
+    }
+    validate_links(&mut *conn, perm, input.visit_id, &relative_ids).await?;
+    let quote_docs = resolve_quote_documents(&mut *conn, perm, &input.quotes).await?;
+
+    let mut supersedes: Option<Uuid> = None;
+    if input.kind == "current_state" {
+        let existing: Option<(Uuid, Vec<String>)> = sqlx::query_as(
+            "select id, sensitivity from note \
+             where profile_id = $1 and kind = 'current_state' and status = 'current' \
+             for update",
+        )
+        .bind(perm.profile.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match (existing, expected_supersedes) {
+            (Some((old_id, _)), Some(exp)) if old_id != exp => {
+                return Err(Error::Lifecycle("The current-state note has changed.".into()));
+            }
+            (None, Some(_)) => {
+                return Err(Error::Lifecycle("The current-state note has changed.".into()));
+            }
+            (Some((old_id, old_sens)), _) => {
+                if !old_sens.is_empty() {
+                    require_sensitive_write(perm)?;
+                }
+                lifecycle::mark_superseded(&mut *conn, "note", old_id, Some("superseded")).await?;
+                supersedes = Some(old_id);
+            }
+            (None, None) => {}
+        }
+    }
+
+    let src_id = match src {
+        SrcRef::Id(id) => id.clone(),
+        SrcRef::New(s) => create_src(&mut *conn, s).await?,
+    };
+    let effective_at = input.effective_at.map(|d| d.with_timezone(&Utc));
+    let id: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, title, author_kind, author_id, lang, attach_to, body, \
+         visit_id, relative_ids, effective_at, src_id, supersedes, sensitivity) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+         returning id",
+    )
+    .bind(perm.profile.id)
+    .bind(&input.kind)
+    .bind(title)
+    .bind(&input.author_kind)
+    .bind(input.author_id)
+    .bind(&input.lang)
+    .bind(&input.attach_to)
+    .bind(&input.body)
+    .bind(input.visit_id)
+    .bind(&relative_ids)
+    .bind(effective_at)
+    .bind(&src_id)
+    .bind(supersedes)
+    .bind(&sensitivity)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    insert_quotes(&mut *conn, id, &input.quotes, &quote_docs).await?;
+
+    get_note(&mut *conn, perm, id)
+        .await?
+        .ok_or_else(|| Error::NotFound("Inserted note could not be read back.".into()))
+}
+
+/// Correct a current note by superseding it with a new immutable version.
+///
+/// If `sensitivity_override` is `None`, the prior sensitivity labels are preserved so a correction
+/// cannot silently clear a protected label.
+pub async fn correct_note(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    note_id: Uuid,
+    input: &NoteIn,
+    sensitivity_override: Option<&[String]>,
+    src: &SrcRef,
+    reason: &str,
+) -> Result<NoteDetail> {
+    let reason = validate_reason(reason)?;
+    let sql = format!("select {NOTE_COLS} from note where id = $1 for update");
+    let Some(old) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
+        .bind(note_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Err(Error::NotFound("No such note.".into()));
+    };
+    if old.profile_id != perm.profile.id {
+        return Err(Error::NotFound("No such note.".into()));
+    }
+    if old.status != "current" {
+        return Err(Error::Lifecycle(format!(
+            "note {note_id} is {}; only current notes can be corrected.",
+            old.status
+        )));
+    }
+    if old.kind != input.kind {
+        return Err(Error::Invalid("note kind cannot change on correction.".into()));
+    }
+
+    let mut effective_input = input.clone();
+    effective_input.profile_id = perm.profile.id;
+    effective_input.sensitivity = match sensitivity_override {
+        Some(labels) => labels.to_vec(),
+        None => old.sensitivity.clone(),
+    };
+    let allow_legacy = LEGACY_NOTE_KINDS.contains(&old.kind.as_str());
+    let (title, sensitivity, relative_ids) = validate_note_input(&effective_input, allow_legacy)?;
+
+    if old.is_sensitive() || !sensitivity.is_empty() {
+        require_sensitive_write(perm)?;
+    }
+
+    validate_links(&mut *conn, perm, effective_input.visit_id, &relative_ids).await?;
+    let quote_docs = resolve_quote_documents(&mut *conn, perm, &effective_input.quotes).await?;
+
+    lifecycle::mark_superseded(&mut *conn, "note", note_id, Some(&reason)).await?;
+
+    let src_id = match src {
+        SrcRef::Id(id) => id.clone(),
+        SrcRef::New(s) => create_src(&mut *conn, s).await?,
+    };
+    let effective_at = effective_input
+        .effective_at
+        .map(|d| d.with_timezone(&Utc))
+        .or(old.effective_at);
+
+    let new_id: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, title, author_kind, author_id, lang, attach_to, body, \
+         visit_id, relative_ids, effective_at, src_id, supersedes, sensitivity) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+         returning id",
+    )
+    .bind(perm.profile.id)
+    .bind(&effective_input.kind)
+    .bind(title)
+    .bind(&effective_input.author_kind)
+    .bind(effective_input.author_id)
+    .bind(effective_input.lang.as_deref().or(old.lang.as_deref()))
+    .bind(effective_input.attach_to.as_deref().or(old.attach_to.as_deref()))
+    .bind(&effective_input.body)
+    .bind(effective_input.visit_id)
+    .bind(&relative_ids)
+    .bind(effective_at)
+    .bind(&src_id)
+    .bind(note_id)
+    .bind(&sensitivity)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    insert_quotes(&mut *conn, new_id, &effective_input.quotes, &quote_docs).await?;
+
+    get_note(&mut *conn, perm, new_id)
+        .await?
+        .ok_or_else(|| Error::NotFound("Corrected note could not be read back.".into()))
+}
+
+/// Retract a current note with a required reason; preserves full history.
+pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid, reason: &str) -> Result<()> {
+    let reason = validate_reason(reason)?;
+    let sql = format!("select {NOTE_COLS} from note where id = $1 for update");
+    let Some(old) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
+        .bind(note_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Err(Error::NotFound("No such note.".into()));
+    };
+    if old.profile_id != perm.profile.id {
+        return Err(Error::NotFound("No such note.".into()));
+    }
+    if old.is_sensitive() {
+        require_sensitive_write(perm)?;
+    }
+    if old.status != "current" {
+        return Err(Error::Lifecycle(format!(
+            "note {note_id} is {}; only current notes can be retracted.",
+            old.status
+        )));
+    }
+    lifecycle::retract(&mut *conn, "note", note_id, &reason).await
+}

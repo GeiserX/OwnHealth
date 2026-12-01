@@ -9,6 +9,7 @@
     "Observation": "int",
     "Provenance": "int",
     "ownhealth/audit_event": "int",
+    "ownhealth/care_directive": "int",
     "ownhealth/document": "int",
     "ownhealth/genome_dataset": "int",
     "ownhealth/genome_event": "int",
