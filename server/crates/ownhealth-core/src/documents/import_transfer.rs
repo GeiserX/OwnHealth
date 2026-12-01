@@ -1,0 +1,662 @@
+//! Encrypted staging for reviewed imports. Callers hold a transaction across each operation,
+//! its audit, and its MCP receipt. Staging never creates a document or starts a job.
+
+use std::io::SeekFrom;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use uuid::Uuid;
+
+use crate::access::{Permission, Principal, live_mcp_principal, lock_own_permission};
+use crate::audit::{AuditEvent, write_audit};
+use crate::blobs::{BlobStore, create_spool};
+use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer};
+use crate::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
+use crate::{Error, Result};
+
+pub const CHUNK_BYTES_MAX: usize = 512 * 1024;
+pub const FILE_BYTES_MAX: i64 = 4 * 1024 * 1024 * 1024;
+pub const TRANSFERS_PER_TOKEN: i64 = 4;
+pub const TRANSFERS_PER_HOUSEHOLD: i64 = 12;
+pub const STAGED_BYTES_PER_TOKEN: i64 = 6 * 1024 * 1024 * 1024;
+pub const STAGED_BYTES_PER_HOUSEHOLD: i64 = 12 * 1024 * 1024 * 1024;
+
+pub const REVIEW_RECORD_KIND: &str = "inbox_import";
+const REF_TABLE: &str = "import_transfer";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportKind {
+    Document,
+    Wearables,
+    Genome,
+}
+
+impl ImportKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Wearables => "wearables",
+            Self::Genome => "genome",
+        }
+    }
+
+    fn parse(stored: &str) -> Result<Self> {
+        match stored {
+            "document" => Ok(Self::Document),
+            "wearables" => Ok(Self::Wearables),
+            "genome" => Ok(Self::Genome),
+            _ => Err(Error::Other(anyhow::anyhow!("Invalid stored import kind"))),
+        }
+    }
+
+    fn allowed_scope(self, perm: &Permission) -> Option<&'static str> {
+        let scopes: &[&str] = match self {
+            Self::Document => &["read:labs", "read:records", "read:vitals"],
+            Self::Wearables => &["read:wearables"],
+            Self::Genome => &["read:genome"],
+        };
+        scopes.iter().copied().find(|scope| perm.has(scope))
+    }
+
+    fn for_format(format: &str) -> Option<Self> {
+        Some(match format {
+            "pdf" | "image" | "fhir_json" | "fhir_ndjson" | "ccda" => Self::Document,
+            "fit" | "fit_gz" | "apple_health_zip" | "garmin_zip" | "strava_zip" | "fitbit_takeout"
+            | "gadgetbridge_db" | "libreview_csv" | "dexcom_clarity_csv" => Self::Wearables,
+            "genome_facts" => Self::Genome,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransferError {
+    #[error("The transfer is unavailable.")]
+    Unknown,
+    #[error("The transfer has expired.")]
+    Expired,
+    #[error("The transfer declaration is invalid.")]
+    BadInput,
+    #[error("The upload or chunk exceeds the allowed size.")]
+    TooLarge,
+    #[error("The upload staging quota has been reached.")]
+    Quota,
+    #[error("The next chunk must start at offset {0}.")]
+    Offset(i64),
+    #[error("The transfer is incomplete.")]
+    Incomplete,
+    #[error("The upload does not match its declared checksum.")]
+    Checksum,
+    #[error("The upload does not match a supported import format for this kind.")]
+    Unsupported,
+    #[error("The transfer has already been submitted.")]
+    Submitted,
+    #[error(transparent)]
+    Core(#[from] Error),
+}
+
+impl From<sqlx::Error> for TransferError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Core(error.into())
+    }
+}
+
+type TransferResult<T> = std::result::Result<T, TransferError>;
+
+#[derive(Serialize, Deserialize)]
+struct Metadata {
+    filename: String,
+    timezone: Option<String>,
+    sha256: [u8; 32],
+}
+
+pub struct BeginImport<'a> {
+    pub kind: ImportKind,
+    pub filename: &'a str,
+    pub bytes: i64,
+    pub sha256: &'a str,
+    /// The caller normalizes the zone with the same helper as multipart uploads.
+    pub timezone: Option<&'a str>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Transfer {
+    id: Uuid,
+    kind: String,
+    metadata: Vec<u8>,
+    expected_bytes: i64,
+    next_offset: i64,
+    expired: bool,
+    proposal_id: Option<Uuid>,
+    review_status: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Staging {
+    pub upload_id: Uuid,
+    pub chunk_bytes_max: usize,
+    pub next_offset: i64,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub upload_id: Uuid,
+    pub next_offset: i64,
+    pub complete: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedImport {
+    pub upload_id: Uuid,
+    pub proposal_id: Uuid,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TransferStatus {
+    Staging { next_offset: i64 },
+    QueuedForReview { proposal_id: Uuid },
+    Rejected { proposal_id: Uuid },
+}
+
+/// A live token and its locked, ordinary grant. Resolve this before consulting a receipt.
+pub struct TransferAccess {
+    principal: Principal,
+    permission: Permission,
+    token_id: Uuid,
+}
+
+impl TransferAccess {
+    pub async fn for_token(conn: &mut PgConnection, token_id: Uuid, profile_id: Uuid) -> Result<Self> {
+        let principal = live_mcp_principal(conn, token_id).await?.ok_or_else(missing_scope)?;
+        let permission = lock_own_permission(conn, &principal, profile_id).await?;
+        if !permission.can("import") || !permission.has("write:propose") {
+            return Err(missing_scope());
+        }
+        Ok(Self {
+            principal,
+            permission,
+            token_id,
+        })
+    }
+
+    pub fn scope(&self, kind: ImportKind) -> Result<&'static str> {
+        kind.allowed_scope(&self.permission).ok_or_else(missing_scope)
+    }
+}
+
+fn missing_scope() -> Error {
+    Error::access_denied("scope_missing", "This grant cannot stage an import of this kind.")
+}
+
+fn associated_data(id: Uuid, offset: Option<i64>) -> String {
+    match offset {
+        Some(offset) => format!("ownhealth import transfer {id} offset {offset}"),
+        None => format!("ownhealth import transfer {id} metadata"),
+    }
+}
+
+async fn profile_key(blobs: &BlobStore, profile_id: Uuid, create: bool) -> Result<Arc<Dek>> {
+    let keys = blobs
+        .keyring()
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("Encrypted import staging needs a keyring")))?;
+    tokio::task::spawn_blocking(move || keys.dek(profile_id, create))
+        .await
+        .map_err(|error| Error::Other(error.into()))??
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("The import transfer profile key is unavailable")))
+}
+
+fn declaration(input: &BeginImport<'_>) -> TransferResult<[u8; 32]> {
+    if input.filename.trim().is_empty()
+        || input.filename.len() > 255
+        || matches!(input.filename, "." | "..")
+        || input.filename.contains(['/', '\\', '\0', ':'])
+        || input.bytes <= 0
+        || input.sha256.len() != 64
+        || !input
+            .sha256
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(TransferError::BadInput);
+    }
+    if input.bytes > FILE_BYTES_MAX {
+        return Err(TransferError::TooLarge);
+    }
+    let mut digest = [0; 32];
+    hex::decode_to_slice(input.sha256, &mut digest).map_err(|_| TransferError::BadInput)?;
+    Ok(digest)
+}
+
+async fn lock_household(conn: &mut PgConnection, household_id: Uuid) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('ownhealth.import.staging:' || $1::uuid::text, 0))")
+        .bind(household_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub async fn begin(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    access: &TransferAccess,
+    input: BeginImport<'_>,
+) -> TransferResult<Staging> {
+    access.scope(input.kind)?;
+    let digest = declaration(&input)?;
+    let profile = &access.permission.profile;
+    // One household lock serializes the household and token quota checks.
+    lock_household(conn, profile.household_id).await?;
+    sqlx::query(
+        "with expired as (
+             update import_transfer set metadata = ''::bytea where id in (
+                 select id from import_transfer
+                 where household_id = $1 and proposal_id is null and expires_at <= clock_timestamp()
+                       and octet_length(metadata) > 0
+                 for update skip locked
+             ) returning id
+         )
+         delete from import_transfer_chunk c using expired where c.transfer_id = expired.id",
+    )
+    .bind(profile.household_id)
+    .execute(&mut *conn)
+    .await?;
+    let (count, bytes, token_count, token_bytes): (i64, i64, i64, i64) = sqlx::query_as(
+        "select count(*), coalesce(sum(t.expected_bytes), 0)::bigint,
+                count(*) filter (where t.token_id = $2),
+                coalesce(sum(t.expected_bytes) filter (where t.token_id = $2), 0)::bigint
+         from import_transfer t left join review_item r on r.id = t.proposal_id
+         where t.household_id = $1 and ((t.proposal_id is null and t.expires_at > clock_timestamp()) or r.status = 'open')",
+    )
+    .bind(profile.household_id)
+    .bind(access.token_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if count >= TRANSFERS_PER_HOUSEHOLD
+        || token_count >= TRANSFERS_PER_TOKEN
+        || bytes + input.bytes > STAGED_BYTES_PER_HOUSEHOLD
+        || token_bytes + input.bytes > STAGED_BYTES_PER_TOKEN
+    {
+        return Err(TransferError::Quota);
+    }
+    let id = Uuid::new_v4();
+    let metadata = Metadata {
+        filename: input.filename.into(),
+        timezone: input.timezone.map(str::to_string),
+        sha256: digest,
+    };
+    let plaintext = serde_json::to_vec(&metadata).map_err(Error::from)?;
+    let key = profile_key(blobs, profile.id, true).await?;
+    let sealed = key
+        .seal_value(&plaintext, associated_data(id, None).as_bytes())
+        .map_err(Error::from)?;
+    let expires_at = sqlx::query_scalar(
+        "insert into import_transfer (id, token_id, household_id, profile_id, kind, metadata,
+          expected_bytes, expires_at) values ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + interval '24 hours')
+         returning expires_at",
+    )
+    .bind(id)
+    .bind(access.token_id)
+    .bind(profile.household_id)
+    .bind(profile.id)
+    .bind(input.kind.name())
+    .bind(sealed)
+    .bind(input.bytes)
+    .fetch_one(&mut *conn)
+    .await?;
+    audit(conn, access, id, "import_begin", input.kind.name(), None).await?;
+    Ok(Staging {
+        upload_id: id,
+        chunk_bytes_max: CHUNK_BYTES_MAX,
+        next_offset: 0,
+        expires_at,
+    })
+}
+
+async fn owned(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<Transfer> {
+    let transfer = sqlx::query_as::<_, Transfer>(
+        "select t.*, (t.expires_at <= clock_timestamp()) as expired, r.status as review_status
+         from import_transfer t left join review_item r on r.id = t.proposal_id
+         where t.id = $1 and t.token_id = $2 and t.profile_id = $3 for update of t",
+    )
+    .bind(id)
+    .bind(access.token_id)
+    .bind(access.permission.profile.id)
+    .fetch_optional(conn)
+    .await?
+    .ok_or(TransferError::Unknown)?;
+    access.scope(ImportKind::parse(&transfer.kind)?)?;
+    if transfer.proposal_id.is_none() && transfer.expired {
+        return Err(TransferError::Expired);
+    }
+    Ok(transfer)
+}
+
+impl Transfer {
+    fn check_staging(&self) -> TransferResult<()> {
+        if self.proposal_id.is_none() {
+            Ok(())
+        } else {
+            Err(TransferError::Submitted)
+        }
+    }
+
+    fn metadata(&self, key: &Dek) -> Result<Metadata> {
+        let plaintext = key.open_value(&self.metadata, associated_data(self.id, None).as_bytes())?;
+        Ok(serde_json::from_slice(&plaintext)?)
+    }
+}
+
+pub async fn append(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    access: &TransferAccess,
+    id: Uuid,
+    offset: i64,
+    bytes: &[u8],
+) -> TransferResult<Progress> {
+    let transfer = owned(conn, access, id).await?;
+    transfer.check_staging()?;
+    if offset < 0 || bytes.is_empty() {
+        return Err(TransferError::BadInput);
+    }
+    if offset != transfer.next_offset {
+        return Err(TransferError::Offset(transfer.next_offset));
+    }
+    if bytes.len() > CHUNK_BYTES_MAX || bytes.len() as i64 > transfer.expected_bytes - offset {
+        return Err(TransferError::TooLarge);
+    }
+    let key = profile_key(blobs, access.permission.profile.id, false).await?;
+    let ciphertext = key
+        .seal_value(bytes, associated_data(id, Some(offset)).as_bytes())
+        .map_err(Error::from)?;
+    sqlx::query("insert into import_transfer_chunk (transfer_id, byte_offset, ciphertext) values ($1, $2, $3)")
+        .bind(id)
+        .bind(offset)
+        .bind(ciphertext)
+        .execute(&mut *conn)
+        .await?;
+    let next_offset = offset + bytes.len() as i64;
+    sqlx::query("update import_transfer set next_offset = $2 where id = $1")
+        .bind(id)
+        .bind(next_offset)
+        .execute(&mut *conn)
+        .await?;
+    audit(
+        conn,
+        access,
+        id,
+        "import_append",
+        &format!("bytes={}", bytes.len()),
+        None,
+    )
+    .await?;
+    Ok(Progress {
+        upload_id: id,
+        next_offset,
+        complete: next_offset == transfer.expected_bytes,
+    })
+}
+
+pub async fn status(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) -> TransferResult<TransferStatus> {
+    let transfer = owned(conn, access, id).await?;
+    let status = match (transfer.proposal_id, transfer.review_status.as_deref()) {
+        (None, _) => TransferStatus::Staging {
+            next_offset: transfer.next_offset,
+        },
+        (Some(proposal_id), Some("open")) => TransferStatus::QueuedForReview { proposal_id },
+        (Some(proposal_id), Some("rejected" | "dismissed")) => TransferStatus::Rejected { proposal_id },
+        _ => return Err(TransferError::Unknown),
+    };
+    audit(conn, access, id, "import_status", &transfer.kind, transfer.proposal_id).await?;
+    Ok(status)
+}
+
+/// Verify the file before creating a proposal. Approval must claim it and recheck the detected
+/// category under the same transaction as dispatch.
+pub async fn queue(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    access: &TransferAccess,
+    id: Uuid,
+) -> TransferResult<QueuedImport> {
+    let transfer = owned(conn, access, id).await?;
+    transfer.check_staging()?;
+    if transfer.next_offset != transfer.expected_bytes {
+        return Err(TransferError::Incomplete);
+    }
+    let kind = ImportKind::parse(&transfer.kind)?;
+    let category = access.scope(kind)?;
+    let profile = &access.permission.profile;
+    let key = profile_key(blobs, profile.id, false).await?;
+    let metadata = transfer.metadata(&key)?;
+    let format = verified_format(conn, blobs, &transfer, key, profile.id, metadata).await?;
+    if ImportKind::for_format(format) != Some(kind) {
+        return Err(TransferError::Unsupported);
+    }
+    // Serialize publication with new reservations. A transfer that expired during sniffing
+    // cannot become an open proposal after its reserved size was released.
+    lock_household(conn, profile.household_id).await?;
+    let expired: bool = sqlx::query_scalar("select expires_at <= clock_timestamp() from import_transfer where id = $1")
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if expired {
+        return Err(TransferError::Expired);
+    }
+    let change = McpChange {
+        draft: ChangeDraft {
+            record_kind: REVIEW_RECORD_KIND.into(),
+            op: ChangeOp::Add,
+            target: None,
+            reason: None,
+            fields: Some(Map::from_iter([
+                ("kind".into(), json!(kind)),
+                ("format".into(), json!(format)),
+                ("bytes".into(), json!(transfer.expected_bytes)),
+            ])),
+            based_on: Vec::new(),
+        },
+        category: category.into(),
+        sensitive: false,
+        manage: false,
+        checks: Vec::new(),
+        previous_fields: Map::new(),
+    };
+    let proposal_id = create_item(
+        &mut *conn,
+        &ReviewItemIn {
+            kind: MCP_CHANGE_KIND.into(),
+            household_id: Some(profile.household_id),
+            profile_id: Some(profile.id),
+            proposed_by_token: Some(access.token_id),
+            ref_table: Some(REF_TABLE.into()),
+            ref_id: Some(id),
+            payload: serde_json::to_value(change).map_err(Error::from)?,
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    sqlx::query("update import_transfer set proposal_id = $2 where id = $1")
+        .bind(id)
+        .bind(proposal_id)
+        .execute(&mut *conn)
+        .await?;
+    audit(conn, access, id, "import_submit", kind.name(), Some(proposal_id)).await?;
+    Ok(QueuedImport {
+        upload_id: id,
+        proposal_id,
+    })
+}
+
+struct SniffFile(PathBuf);
+
+impl Drop for SniffFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A seekable encrypted copy lets the app's ZIP classifier read the archive directory while
+/// keeping memory bounded and avoiding a plaintext spool.
+async fn verified_format(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    transfer: &Transfer,
+    key: Arc<Dek>,
+    profile_id: Uuid,
+    metadata: Metadata,
+) -> TransferResult<&'static str> {
+    let path = SniffFile(
+        blobs
+            .staging_path(&format!("transfer-sniff-{}", Uuid::new_v4()))
+            .map_err(Error::from)?,
+    );
+    let mut file = create_spool(&path.0).await.map_err(Error::from)?;
+    file.write_all(&[0; HEADER]).await.map_err(Error::from)?;
+    let mut sealer = Sealer::new(&key, profile_id);
+    let mut digest = Sha256::new();
+    let mut record = zeroize::Zeroizing::new(Vec::with_capacity(RECORD));
+    let mut position = 0;
+    let mut chunks = sqlx::query_as::<_, (i64, Vec<u8>)>(
+        "select byte_offset, ciphertext from import_transfer_chunk where transfer_id = $1 order by byte_offset",
+    )
+    .bind(transfer.id)
+    .fetch(conn);
+    while let Some((offset, ciphertext)) = chunks.try_next().await? {
+        if offset != position {
+            return Err(TransferError::Incomplete);
+        }
+        let plaintext = key
+            .open_value(&ciphertext, associated_data(transfer.id, Some(offset)).as_bytes())
+            .map_err(Error::from)?;
+        digest.update(&*plaintext);
+        let mut bytes = plaintext.as_slice();
+        while !bytes.is_empty() {
+            let take = bytes.len().min(RECORD - record.len());
+            record.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            position += take as i64;
+            if record.len() == RECORD || position == transfer.expected_bytes {
+                let sealed = sealer
+                    .seal(&record, position == transfer.expected_bytes)
+                    .map_err(Error::from)?;
+                file.write_all(&sealed).await.map_err(Error::from)?;
+                record.clear();
+            }
+        }
+    }
+    if position != transfer.expected_bytes {
+        return Err(TransferError::Incomplete);
+    }
+    let sha: [u8; 32] = digest.finalize().into();
+    if sha != metadata.sha256 {
+        return Err(TransferError::Checksum);
+    }
+    file.seek(SeekFrom::Start(0)).await.map_err(Error::from)?;
+    file.write_all(&sealer.header(&sha)).await.map_err(Error::from)?;
+    file.flush().await.map_err(Error::from)?;
+    drop(file);
+
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path.0)?;
+        let reader = SealedReader::open(file, &key, profile_id, &sha)?;
+        super::sniff_reader(&metadata.filename, reader)
+    })
+    .await
+    .map_err(|error| Error::Other(error.into()))?
+    .map_err(Into::into)
+}
+
+async fn audit(
+    conn: &mut PgConnection,
+    access: &TransferAccess,
+    id: Uuid,
+    action: &str,
+    summary: &str,
+    proposal_id: Option<Uuid>,
+) -> Result<()> {
+    let mut event = AuditEvent::new("token", "mcp", action);
+    event.actor_id = access.principal.user_id;
+    event.token_id = Some(access.token_id);
+    event.profile_id = Some(access.permission.profile.id);
+    event.resource_type = Some(REF_TABLE.into());
+    event.resource_ids = Some(
+        std::iter::once(id)
+            .chain(proposal_id)
+            .map(|id| id.to_string())
+            .collect(),
+    );
+    event.args_summary = Some(summary.into());
+    write_audit(conn, &event).await?;
+    Ok(())
+}
+
+pub struct ReviewTransfer {
+    pub proposal_id: Uuid,
+    pub kind: ImportKind,
+    pub bytes: i64,
+    pub filename: String,
+}
+
+/// The browser can inspect an open proposal from its own grant. Unknown and hidden proposals have
+/// the same response, and the proposal payload itself contains no filename or upload bytes.
+pub async fn review_details(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    reviewer: &Principal,
+    proposal_id: Uuid,
+) -> Result<Option<ReviewTransfer>> {
+    let Some(item) = crate::review::get_item(conn, proposal_id).await? else {
+        return Ok(None);
+    };
+    let Some(profile_id) = item.profile_id else {
+        return Ok(None);
+    };
+    if item.ref_table.as_deref() != Some(REF_TABLE) || item.status != "open" {
+        return Ok(None);
+    }
+    let permission = match lock_own_permission(conn, reviewer, profile_id).await {
+        Ok(permission) => permission,
+        Err(Error::AccessDenied { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !permission.can("review") || !crate::review::shows_mcp_change(&item, &permission) {
+        return Ok(None);
+    }
+    let transfer = sqlx::query_as::<_, Transfer>(
+        "select t.*, false as expired, 'open'::text as review_status
+         from import_transfer t join review_item r on r.id = t.proposal_id
+         where t.proposal_id = $1 and t.profile_id = $2 and r.status = 'open' for share of r",
+    )
+    .bind(proposal_id)
+    .bind(profile_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(transfer) = transfer else {
+        return Ok(None);
+    };
+    let key = profile_key(blobs, profile_id, false).await?;
+    let metadata = transfer.metadata(&key)?;
+    let mut event = AuditEvent::new(reviewer.actor_kind(), "ui", "import_review_details");
+    event.actor_id = reviewer.user_id;
+    event.profile_id = Some(profile_id);
+    event.resource_type = Some("proposal".into());
+    event.resource_ids = Some(vec![proposal_id.to_string()]);
+    write_audit(conn, &event).await?;
+    Ok(Some(ReviewTransfer {
+        proposal_id,
+        kind: ImportKind::parse(&transfer.kind)?,
+        bytes: transfer.expected_bytes,
+        filename: metadata.filename,
+    }))
+}

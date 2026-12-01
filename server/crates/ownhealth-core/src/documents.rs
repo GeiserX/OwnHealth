@@ -4,6 +4,8 @@
 //! rows. `dispatch_upload` sniffs a stored blob and enqueues the import job of the lane that
 //! handles it.
 
+pub mod import_transfer;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};

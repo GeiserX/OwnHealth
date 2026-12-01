@@ -107,7 +107,7 @@ async fn card_rows_hidden(
 const FTS_CFG: &str = "cast(case d.language when 'es' then 'spanish' when 'en' then 'english' when 'de' then 'german' \
                        when 'fr' then 'french' else 'simple' end as regconfig)";
 
-fn untrusted(s: Option<&str>, origin: &str) -> Value {
+pub(super) fn untrusted(s: Option<&str>, origin: &str) -> Value {
     match s.filter(|s| !s.is_empty()) {
         Some(s) => json!({"trust": "untrusted_text", "origin": origin, "text": s}),
         None => Value::Null,

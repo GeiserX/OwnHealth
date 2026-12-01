@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! POST /api/imports   multipart: profile, files (one or more), timezone (optional, the browser's IANA zone)
+//! GET  /api/imports/review/{proposal_id}   inspect a queued AI-originated transfer
 //! GET  /api/jobs      ?ids=1,2,3&limit=50   import jobs of the caller's profiles, newest first
 //! ```
 //!
@@ -22,13 +23,14 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Query, Request, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
+use axum::http::{StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
+use ownhealth_core::documents::import_transfer::review_details;
 use ownhealth_core::documents::{StoredFile, dispatch_upload_in_zone};
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
@@ -41,13 +43,36 @@ use uuid::Uuid;
 use crate::Caller;
 use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
-use crate::validate::{Errors, Params, param, pydantic_datetimes};
+use crate::validate::{Errors, Params, param, pydantic_datetimes, uuid_path};
 
 pub fn router() -> Router<Runtime> {
     Router::new()
         // uploads have no size cap, as in 0.1.1 (an Apple Health export runs to gigabytes)
         .route("/imports", post(upload).layer(DefaultBodyLimit::disable()))
         .route("/jobs", get(jobs))
+        .route("/imports/review/{proposal_id}", get(transfer_review))
+}
+
+async fn transfer_review(
+    State(rt): State<Runtime>,
+    Caller(principal): Caller,
+    Path(proposal_id): Path<String>,
+) -> R<([(header::HeaderName, &'static str); 1], Json<Value>)> {
+    let proposal_id = uuid_path("proposal_id", &proposal_id)?;
+    let mut tx = rt.pool.begin().await?;
+    let details = review_details(&mut tx, &rt.blobs, &principal, proposal_id)
+        .await?
+        .ok_or_else(|| Error::NotFound("No such import proposal.".into()))?;
+    tx.commit().await?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({
+            "proposal_id": details.proposal_id,
+            "kind": details.kind,
+            "bytes": details.bytes,
+            "filename": crate::routes::documents::untrusted(Some(&details.filename), "filename"),
+        })),
+    ))
 }
 
 /// A spooled upload part, removed from disk when dropped.
