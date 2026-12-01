@@ -2,7 +2,9 @@
 // joined, and the name toggle that leaves no name anywhere in the drawing's text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, saveMemberAndParentLink, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
+import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, parentLinksFor,
+	saveMemberAndParentLink,
+	selectParentLink, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
 
 const words: Words = {
@@ -521,4 +523,103 @@ test('saveMemberAndParentLink preserves tracked edge across multiple member save
 	assert.deepEqual(deleted, ['e-ab-3']);
 	assert.equal(session.edgeId, null);
 	assert.equal(session.confirmedParentOf, '');
+});
+
+test('selectParentLink picks a specific existing link or new-link mode and preserves successor tracking', async () => {
+	const edges = [
+		{ id: 'e-ab', from_id: 'A1', to_id: 'B', relationship: 'parent_of' },
+		{ id: 'e-ac', from_id: 'A1', to_id: 'C', relationship: 'parent_of' },
+		{ id: 'e-other', from_id: 'X1', to_id: 'B', relationship: 'parent_of' }
+	];
+	const mine = parentLinksFor(edges, 'A1');
+	assert.deepEqual(mine.map((e) => e.id), ['e-ab', 'e-ac']);
+
+	const session = { edgeId: 'e-ab' as string | null, edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: '{"n":"A"}' as string | null };
+
+	// Switch to second link e-ac and clear it: only e-ac is deleted.
+	const targetC = selectParentLink(session, mine, 'e-ac', false);
+	assert.equal(targetC, 'C');
+	assert.equal(session.edgeId, 'e-ac');
+	assert.equal(session.edgeNeedsSuccessor, false);
+	assert.equal(session.confirmedParentOf, 'C');
+	assert.equal(session.committedMemberKey, '{"n":"A"}');
+
+	const deleted: string[] = [];
+	const created: Array<[string, string | null]> = [];
+	await saveMemberAndParentLink(session, { id: 'A1' }, '{"n":"A"}', '', {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => ({ id: 'unused' }),
+		listEdges: async () => mine,
+		createEdge: async (fromId, toId) => {
+			created.push([fromId, toId]);
+			return { id: 'e-new', from_id: fromId, to_id: toId, relationship: 'parent_of' };
+		},
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async (edgeId) => { deleted.push(edgeId); }
+	});
+	assert.deepEqual(deleted, ['e-ac']);
+	assert.equal(session.edgeId, null);
+
+	// Switch to new-link mode ('') and add a new link to D.
+	const targetNew = selectParentLink(session, mine, '', false);
+	assert.equal(targetNew, '');
+	assert.equal(session.edgeId, null);
+	await saveMemberAndParentLink(session, { id: 'A1' }, '{"n":"A"}', 'D', {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => ({ id: 'unused' }),
+		listEdges: async () => mine,
+		createEdge: async (fromId, toId) => {
+			created.push([fromId, toId]);
+			return { id: 'e-ad', from_id: fromId, to_id: toId, relationship: 'parent_of' };
+		},
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async () => { throw new Error('unexpected delete'); }
+	});
+	assert.deepEqual(created, [['A1', 'D']]);
+	assert.equal(session.edgeId, 'e-ad');
+
+	// When the member was already superseded, selecting an existing snapshotted edge sets edgeNeedsSuccessor.
+	selectParentLink(session, mine, 'e-ab', true);
+	assert.equal(session.edgeId, 'e-ab');
+	assert.equal(session.edgeNeedsSuccessor, true);
+});
+
+test('overlapping explicit parent links route onto separate horizontal lanes while disjoint spans share a lane', () => {
+	const ped = {
+		profile: { slug: 'alex', name: 'Alex', sex_at_birth: 'female' as const, age: 40, deceased: false, slot: -40, union: null, child_of: null },
+		nodes: [
+			// Parents on generation -1: p2 on the left, p1 on the right, p3 far right.
+			node({ id: 'p2', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -1, slot: 0, union: null, child_of: null, sex_at_birth: 'female' }),
+			node({ id: 'p1', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -1, slot: 20, union: null, child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'p3', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -1, slot: 50, union: null, child_of: null, sex_at_birth: 'male' }),
+			// Children on generation 0: c1 on the left (linked to p1 on right), c2 on the right (linked to p2 on left) -> overlapping spans;
+			// c3 far right (linked to p3) -> disjoint span.
+			node({ id: 'c1', relationship: 'SIB', label: { en: 'sibling', es: 'hermano' }, generation: 0, slot: 0, union: null, child_of: null, sex_at_birth: 'female' }),
+			node({ id: 'c2', relationship: 'SIB', label: { en: 'sibling', es: 'hermano' }, generation: 0, slot: 20, union: null, child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'c3', relationship: 'SIB', label: { en: 'sibling', es: 'hermano' }, generation: 0, slot: 55, union: null, child_of: null, sex_at_birth: 'female' })
+		],
+		edges: [
+			{ id: 'e1', from_id: 'p1', to_id: 'c1', relationship: 'parent_of' },
+			{ id: 'e2', from_id: 'p2', to_id: 'c2', relationship: 'parent_of' },
+			{ id: 'e3', from_id: 'p3', to_id: 'c3', relationship: 'parent_of' }
+		],
+		patterns: { items: [], hints: [] },
+		rules: 'test'
+	};
+	const l = layout(ped, 'en', true, words);
+	const p1 = l.nodes.find((n) => n.id === 'p1')!;
+	const p2 = l.nodes.find((n) => n.id === 'p2')!;
+	const p3 = l.nodes.find((n) => n.id === 'p3')!;
+	const c1 = l.nodes.find((n) => n.id === 'c1')!;
+	const c2 = l.nodes.find((n) => n.id === 'c2')!;
+	const c3 = l.nodes.find((n) => n.id === 'c3')!;
+
+	const lane0Y = c1.y - 18 - 22;
+	const lane1Y = c2.y - 18 - 12;
+
+	// c1 takes lane 0, c2 overlaps c1's span so it routes onto lane 1, and disjoint c3 reuses lane 0.
+	assert.ok(l.segs.some((seg) => seg.y1 === lane0Y && seg.y2 === lane0Y && seg.x1 === Math.min(p1.x, c1.x) && seg.x2 === Math.max(p1.x, c1.x)));
+	assert.ok(l.segs.some((seg) => seg.y1 === lane1Y && seg.y2 === lane1Y && seg.x1 === Math.min(p2.x, c2.x) && seg.x2 === Math.max(p2.x, c2.x)));
+	assert.ok(l.segs.some((seg) => seg.y1 === lane0Y && seg.y2 === lane0Y && seg.x1 === Math.min(p3.x, c3.x) && seg.x2 === Math.max(p3.x, c3.x)));
+	assert.notEqual(lane0Y, lane1Y);
 });

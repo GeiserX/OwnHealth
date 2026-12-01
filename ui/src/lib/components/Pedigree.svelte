@@ -23,7 +23,7 @@
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { del, p as profilePath, post, put } from '#lib/api/core';
-	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, patternWho, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
+	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, saveMemberAndParentLink, selectParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -91,6 +91,10 @@
 		death_age: number | null;
 		linked_profile: string;
 		parent_of: string;
+		selectedEdgeId: string;
+		memberEdges: PedigreeEdge[];
+		initialMemberId: string | null;
+		addingLink: boolean;
 		linkSession: ParentLinkSession;
 		conditions: FamilyCondition[];
 		sensitivity: string[];
@@ -102,7 +106,7 @@
 	let confirming = $state(false);
 	const rels = $derived(catalog?.relationships ?? []);
 	// a new relative starts as a father, so the sex the relationship says is filled before anyone answers
-	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', linkSession: { edgeId: null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null }, conditions: [], sensitivity: [] });
+	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', selectedEdgeId: '', memberEdges: [], initialMemberId: null, addingLink: false, linkSession: { edgeId: null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null }, conditions: [], sensitivity: [] });
 	// The relationship says the sex of a father, a sister or a son: the form asks it only for one that
 	// does not (a sibling, a cousin), or when a stored value differs from what the relationship says.
 	// what the row being edited holds, when it keeps its relationship: a stored value the relationship
@@ -112,7 +116,19 @@
 		d.sex_at_birth = sexOnRelChange(rels, d.relationship, code, d.sex_at_birth);
 		d.relationship = code;
 	}
+	function pickParentLink(d: Draft, edgeId: string) {
+		d.selectedEdgeId = edgeId;
+		d.addingLink = edgeId === '' && d.memberEdges.length > 0;
+		const superseded = !!editing && d.initialMemberId !== null && editing.id !== d.initialMemberId;
+		d.parent_of = selectParentLink(d.linkSession, d.memberEdges, edgeId, superseded);
+	}
+	const edgeTargetLabel = (e: PedigreeEdge) => {
+		if (!e.to_id) return hideNames ? t('fam_proband') : profile.display_name;
+		const other = items.find((x) => x.id === e.to_id);
+		return other ? `${cap(relLabel(other.relationship))}${!hideNames && other.name ? ` · ${other.name}` : ''}` : e.to_id;
+	};
 	function openNew() {
+		if (busy) return;
 		editing = null;
 		draft = blank();
 		error = null;
@@ -121,6 +137,7 @@
 	// The drawing's nodes are SVG, which focusOnOpen cannot give focus back to: we do it on close.
 	let opener = $state<string | null>(null);
 	function openEdit(id: string | null, fromNode = false) {
+		if (busy) return;
 		const m = items.find((i) => i.id === id);
 		if (!m || !canWrite) return;
 		opener = fromNode ? m.id : null;
@@ -141,11 +158,16 @@
 			death_age: m.death_age,
 			linked_profile: m.linked_profile?.slug ?? '',
 			...(() => {
-				const e = edges.find((x) => x.from_id === m.id && x.relationship === 'parent_of') ?? null;
-				const parent_of = e ? (e.to_id ?? '__self__') : '';
+				const mEdges = parentLinksFor(edges, m.id);
+				const first = mEdges[0] ?? null;
+				const parent_of = first ? (first.to_id ?? '__self__') : '';
 				return {
 					parent_of,
-					linkSession: { edgeId: e?.id ?? null, edgeNeedsSuccessor: false, confirmedParentOf: parent_of, committedMemberKey: null }
+					selectedEdgeId: first?.id ?? '',
+					memberEdges: mEdges,
+					initialMemberId: m.id,
+					addingLink: false,
+					linkSession: { edgeId: first?.id ?? null, edgeNeedsSuccessor: false, confirmedParentOf: parent_of, committedMemberKey: null }
 				};
 			})(),
 			conditions: m.conditions.map((c) => ({ ...c })),
@@ -316,7 +338,7 @@
 		{#if canWrite && catalog}
 			<span class="grow"></span>
 			{#if fill.length}<button class="btn" onclick={fillAll} disabled={busy} title={t('fam_fill_d')}>{t('fam_fill')}</button>{/if}
-			<button class="btn" onclick={() => (draft && !editing ? close() : openNew())} aria-expanded={!!draft && !editing}>{t('fam_add')}</button>
+			<button class="btn" disabled={busy} onclick={() => (draft && !editing ? close() : openNew())} aria-expanded={!!draft && !editing}>{t('fam_add')}</button>
 		{/if}
 	</div>
 
@@ -357,7 +379,7 @@
 			{#each items as m (m.id)}
 				<li>
 					{#if canWrite}
-						<button class="linkish" onclick={() => openEdit(m.id)} title={m.masked ? t('fam_masked_d') : tf('fam_edit', { rel: relLabel(m.relationship) })}>{listLine(m)}</button>
+						<button class="linkish" disabled={busy} onclick={() => openEdit(m.id)} title={m.masked ? t('fam_masked_d') : tf('fam_edit', { rel: relLabel(m.relationship) })}>{listLine(m)}</button>
 					{:else}
 						<span title={m.masked ? t('fam_masked_d') : undefined}>{listLine(m)}</span>
 					{/if}
@@ -395,6 +417,14 @@
 					</select>
 				</label>
 				{#if canEditEdges}
+					{#if draft.memberEdges.length > 1 || draft.addingLink}
+						<label>Parent link
+							<select class="p2in" value={draft.selectedEdgeId} disabled={busy} onchange={(e) => draft && pickParentLink(draft, e.currentTarget.value)}>
+								{#each draft.memberEdges as edge (edge.id)}<option value={edge.id}>→ {edgeTargetLabel(edge)}</option>{/each}
+								<option value="">+ New link</option>
+							</select>
+						</label>
+					{/if}
 					<label>→ {t('fam_proband')}
 						<select class="p2in" bind:value={draft.parent_of} disabled={busy}>
 							<option value="">—</option>
@@ -402,6 +432,9 @@
 							{#each items.filter((x) => x.id !== editing?.id) as other (other.id)}<option value={other.id}>{cap(relLabel(other.relationship))}{!hideNames && other.name ? ` · ${other.name}` : ''}</option>{/each}
 						</select>
 					</label>
+					{#if draft.memberEdges.length === 1 && !draft.addingLink}
+						<button class="btn" type="button" disabled={busy} aria-label="Add parent link" title="Add parent link" onclick={() => draft && pickParentLink(draft, '')}>+</button>
+					{/if}
 				{/if}
 			</div>
 			<fieldset>
