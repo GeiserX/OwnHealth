@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
+use super::records::{SourceDocumentGate, providers_allow_sources};
 use super::{Answer, Call, ToolResult, ToolSpec, parse_iso_datetime};
 use crate::envelope::{ToolError, z_time};
 use crate::gate::{self, PageRefusal, READ_SCOPES, Why};
@@ -139,6 +140,13 @@ pub(crate) fn is_profile_source(id: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
+fn requires_provider_gate(kind: Option<&str>, facts: &[Map<String, Value>]) -> bool {
+    kind == Some("device")
+        || facts
+            .iter()
+            .any(|fact| fact.get("table").and_then(Value::as_str) == Some("observation"))
+}
+
 pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) -> ToolResult<Answer> {
     if is_profile_source(src_id) {
         return super::profiles::resolve_source(call, src_id).await;
@@ -158,14 +166,16 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
         return Err(unknown().into());
     }
     let kind = resolved.src.get("kind").and_then(Value::as_str);
-    let provider_bound = kind == Some("device")
-        || (kind == Some("agent_proposal")
-            && resolved
-                .facts
-                .iter()
-                .any(|fact| fact.get("table").and_then(Value::as_str) == Some("observation")));
-    if provider_bound && !super::records::providers_allow_sources(call.conn, &perm, &[src_id.to_string()]).await? {
-        return Err(unknown().into());
+    if requires_provider_gate(kind, &resolved.facts) {
+        // Preserve the citation's existing scope and page-text checks. Device and proposal
+        // sources already require file access, while other observations add provider policy.
+        let documents = match kind {
+            Some("device" | "agent_proposal") => SourceDocumentGate::File,
+            _ => SourceDocumentGate::Provider,
+        };
+        if !providers_allow_sources(call.conn, &perm, &[src_id.to_string()], documents).await? {
+            return Err(unknown().into());
+        }
     }
     call.perm = Some(perm.clone());
     let g = call.gate()?;
@@ -425,4 +435,22 @@ pub async fn get_source(call: &mut Call<'_>) -> ToolResult<Answer> {
     let src_id = call.arg_str("src_id").unwrap_or_default().to_string();
     let include_text = call.args.get("include_text").is_some_and(crate::envelope::truthy);
     source_data(call, &src_id, include_text).await
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[test]
+    fn observation_citations_always_require_provider_policy() {
+        let observation = [Map::from_iter([("table".into(), json!("observation"))])];
+        for kind in ["agent_proposal", "manual", "fhir_import", "device"] {
+            assert!(requires_provider_gate(Some(kind), &observation), "{kind}");
+        }
+        assert!(requires_provider_gate(Some("device"), &[]));
+        assert!(!requires_provider_gate(
+            Some("manual"),
+            &[Map::from_iter([("table".into(), json!("note"))])]
+        ));
+    }
 }

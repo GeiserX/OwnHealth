@@ -3,21 +3,21 @@ use ownhealth_core::observations::{
     CommitOptions, EffectivePrecision, Observation, ObservationIn, SENSITIVITY, category_scope, commit_observation,
     correct_observation, get_observation_for_profile, retract_observation,
 };
-use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
+use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, get_src};
 use ownhealth_core::records::{
     self, RecordIn, RecordOptions, add_record, editable_fields, get_record_for_profile, prepare_record_patch,
     retract_record, supersede_record_with_decision,
 };
 use ownhealth_core::review::{ChangeDraft, McpChange};
 use ownhealth_ingest_structured::manual;
-use ownhealth_normalize::{RowIn, SMOKING, SMOKING_LOINC, normalize_row};
+use ownhealth_normalize::{RowIn, SMOKING, SMOKING_LOINC, normalize_correction, normalize_row, parse_value};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use super::{CLINICAL_SCOPE, document_visible, handle, observation_access, observation_timing, unknown, wire_category};
 use crate::tools::ToolResult;
-use crate::tools::change::{self, AppliedChange, ChangeContext, ChangeDomain, ReviewContext};
+use crate::tools::change::{self, AppliedChange, ChangeContext, ChangeDomain, PreparedChange, ReviewContext};
 use crate::v2_contract as v2;
 
 // The review queue is the only write path for these kinds, including additions.
@@ -57,13 +57,16 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                     // The review screen checks these sources before showing the previous fields.
                     draft.based_on.push(old.src().into());
                 }
-                Ok(McpChange {
-                    draft,
-                    category: candidate.scope.into(),
-                    sensitive: candidate.sensitive,
-                    manage: false,
-                    checks: Vec::new(),
-                    previous_fields: before,
+                Ok(PreparedChange {
+                    document: candidate.label,
+                    payload: McpChange {
+                        draft,
+                        category: candidate.scope.into(),
+                        sensitive: candidate.sensitive,
+                        manage: false,
+                        checks: Vec::new(),
+                        previous_fields: before,
+                    },
                 })
             })
         },
@@ -472,6 +475,36 @@ fn timing(value: Option<&Value>, old: Option<&Observation>) -> ToolResult<(DateT
     ))
 }
 
+fn validate_observation_entry(
+    value: &str,
+    at: DateTime<FixedOffset>,
+    precision: EffectivePrecision,
+    now: DateTime<Utc>,
+    validate_value: bool,
+    validate_timing: bool,
+) -> ToolResult<()> {
+    let future = match precision {
+        EffectivePrecision::Date => at.date_naive() > now.date_naive() + chrono::TimeDelta::days(1),
+        _ => manual::future(at, now).is_some(),
+    };
+    if (validate_value && manual::value_refusal(value).is_some()) || (validate_timing && future) {
+        return Err(v2::bad_input().into());
+    }
+    Ok(())
+}
+
+fn ordinal_code(code: &str) -> bool {
+    matches!(code, "negative" | "positive" | "not_detected" | "trace")
+}
+
+fn smoking_code_matches(value: &str, code: &str) -> bool {
+    let Some((_, status)) = SMOKING.iter().find(|(known, _)| *known == code) else {
+        return false;
+    };
+    // The printed value can be localized. When it uses a standardized answer, it must agree.
+    !SMOKING.iter().any(|(_, known)| value.eq_ignore_ascii_case(known)) || value.eq_ignore_ascii_case(status)
+}
+
 async fn observation_input(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
@@ -481,19 +514,21 @@ async fn observation_input(
 ) -> ToolResult<(ObservationIn, EffectivePrecision)> {
     let (at, precision) = timing(fields.get("timing"), old)?;
     let category = observation_category(draft, old)?;
-    // An imported fact keeps its category and original source policy on subsequent revisions.
-    if old.is_some_and(|old| {
-        !matches!(old.source_kind.as_str(), "self_reported" | "agent_written") && old.category != category
-    }) {
-        return Err(v2::bad_input().into());
-    }
     let mut merged = old.map_or_else(Map::new, observation_previous);
     merged.extend(fields.clone());
-    let text = |key: &str| merged.get(key).and_then(Value::as_str).map(str::trim);
-    let name = text("name").filter(|s| !s.is_empty()).ok_or_else(v2::bad_input)?;
-    let value = text("value").filter(|s| !s.is_empty()).ok_or_else(v2::bad_input)?;
-    let loinc = text("loinc");
-    let value_code = text("value_code");
+    let text = |key: &str| merged.get(key).and_then(Value::as_str);
+    let edited = |key: &str| fields.contains_key(key);
+    let required_text = |key: &str| {
+        text(key)
+            .map(|value| if edited(key) { value.trim() } else { value })
+            .filter(|value| !value.trim().is_empty())
+    };
+    let name = required_text("name").ok_or_else(v2::bad_input)?;
+    let value = required_text("value").ok_or_else(v2::bad_input)?;
+    let unit = text("unit")
+        .map(|unit| if edited("unit") { unit.trim() } else { unit })
+        .filter(|unit| !unit.is_empty());
+    let loinc = text("loinc").map(str::trim);
     if fields
         .get("note")
         .and_then(Value::as_str)
@@ -501,62 +536,95 @@ async fn observation_input(
     {
         return Err(v2::bad_input().into());
     }
-    let coded_edit = old.is_none()
-        || ["value_code", "category", "loinc"]
-            .iter()
-            .any(|field| fields.contains_key(*field));
-    if let Some(code) = value_code
-        && coded_edit
-        && (loinc != Some(SMOKING_LOINC)
-            || !SMOKING.iter().any(|(known, _)| *known == code)
-            || category_scope(&category) != "read:vitals")
+
+    let value_changed = old.is_none_or(|old| old.printed_value != value);
+    let requested_code = fields.get("value_code").and_then(Value::as_str).map(str::trim);
+    let old_code = old.and_then(|old| old.value_code.as_deref());
+    let old_explicit = old_code.is_some_and(|code| !ordinal_code(code));
+    if old_explicit && value_changed && requested_code.is_none_or(ordinal_code) {
+        return Err(v2::bad_input().into());
+    }
+
+    let lang = ctx.principal.lang.as_str();
+    let parsed = (requested_code.is_some() || (old.is_some() && value_changed))
+        .then(|| parse_value(value, lang, unit))
+        .transpose()?;
+    let ordinal = parsed.as_ref().and_then(|p| p.text_code.as_deref());
+    let validate_code =
+        edited("value_code") || old.is_some_and(|old| old.loinc.as_deref() != loinc || old.category != category);
+    let explicit_code = if edited("value_code") { requested_code } else { old_code }.filter(|code| !ordinal_code(code));
+    if requested_code.is_some_and(ordinal_code) && (old.is_none() || requested_code != ordinal) {
+        return Err(v2::bad_input().into());
+    }
+    if let Some(code) = explicit_code
+        && validate_code
+        && (!smoking_code_matches(value, code)
+            || loinc != Some(SMOKING_LOINC)
+            || category_scope(&category) != "read:vitals"
+            || ordinal.is_some()
+            || parsed.as_ref().is_some_and(|p| p.value.is_some()))
     {
         return Err(v2::bad_input().into());
     }
-    let refusal = if value_code.is_none() && (old.is_none() || fields.contains_key("value")) {
-        manual::refusal(value, at, Utc::now())
-    } else if old.is_none() || fields.contains_key("timing") {
-        manual::future(at, Utc::now())
-    } else {
-        None
-    };
-    if refusal.is_some() {
-        return Err(v2::bad_input().into());
-    }
-    let lang = ctx.principal.lang.as_str();
-    let mut obs = normalize_row(
-        conn,
-        &RowIn {
-            profile_id: ctx.permission.profile.id,
-            printed_name: name,
-            printed_value: value,
-            printed_unit: text("unit").filter(|unit| !unit.is_empty()),
-            printed_range: old.and_then(|row| row.printed_ref_range.as_deref()),
-            printed_flag: old.and_then(|row| row.printed_flag.as_deref()),
-            effective_at: at,
-            lang,
-            specimen: old.and_then(|row| row.specimen.as_deref()),
-            provider: None,
-            loinc,
-            method: old.and_then(|row| row.method.as_deref()),
-            document_id: old.and_then(|row| row.document_id),
-        },
-    )
-    .await?
-    .observation;
-    obs.category = if value_code.is_some() && coded_edit {
+    let category = if explicit_code.is_some() && validate_code {
         "survey".into()
     } else {
         category
     };
+    // An imported fact keeps its stored category, including after coded-result conversion.
+    if old.is_some_and(|old| {
+        !matches!(old.source_kind.as_str(), "self_reported" | "agent_written") && old.category != category
+    }) {
+        return Err(v2::bad_input().into());
+    }
+    validate_observation_entry(
+        value,
+        at,
+        precision,
+        Utc::now(),
+        explicit_code.is_none() && ordinal.is_none() && (value_changed || (old_explicit && edited("value_code"))),
+        old.is_none() || edited("timing"),
+    )?;
+    let inputs = RowIn {
+        profile_id: ctx.permission.profile.id,
+        printed_name: name,
+        printed_value: value,
+        printed_unit: unit,
+        printed_range: old.and_then(|row| row.printed_ref_range.as_deref()),
+        printed_flag: old.and_then(|row| row.printed_flag.as_deref()),
+        effective_at: at,
+        lang,
+        specimen: old.and_then(|row| row.specimen.as_deref()),
+        provider: None,
+        loinc,
+        method: old.and_then(|row| row.method.as_deref()),
+        document_id: old.and_then(|row| row.document_id),
+    };
+    let mut obs = match old {
+        Some(old)
+            if !value_changed
+                && old.printed_name == name
+                && old.printed_unit.as_deref() == unit
+                && old.loinc.as_deref() == loinc
+                && requested_code.is_none_or(|code| Some(code) == old_code) =>
+        {
+            old.correction_input(at)
+        }
+        Some(old) => normalize_correction(conn, &inputs, old).await?.observation,
+        None => normalize_row(conn, &inputs).await?.observation,
+    };
+    obs.category = category;
     obs.source_kind = "agent_written".into();
     if let Some(loinc) = loinc {
         obs.loinc = Some(loinc.into());
     }
-    if let Some(code) = value_code {
+    if let Some(code) = explicit_code
+        && validate_code
+    {
         obs.value_code = Some(code.into());
         obs.value_num = None;
         obs.value_cmp = None;
+        obs.value_text = Some(value.into());
         obs.value_canonical = None;
         obs.unit_canonical = None;
         obs.interpretation = None;
@@ -658,14 +726,7 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
             } else if !fields.contains_key("note")
                 && let Some(old) = old
             {
-                sqlx::query(
-                    "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity)                      select profile_id, kind, author_kind, author_id, lang, $1, body, effective_at, src_id, sensitivity                      from note where profile_id = $2 and attach_to = $3 and status = 'current' and kind = 'journal'",
-                )
-                .bind(&saved.src_id)
-                .bind(obs.profile_id)
-                .bind(&old.src_id)
-                .execute(&mut *conn)
-                .await?;
+                copy_journal_notes(conn, old, &saved.src_id, &source).await?;
             }
             saved
         }
@@ -693,6 +754,44 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
         ids: vec![committed.id],
         src_ids: vec![committed.src_id],
     })
+}
+
+async fn copy_journal_notes(
+    conn: &mut PgConnection,
+    old: &Observation,
+    replacement_src: &str,
+    proposal: &SrcIn,
+) -> ToolResult<()> {
+    let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "select id, src_id from note where profile_id = $1 and attach_to = $2 \
+         and status = 'current' and kind = 'journal' for share",
+    )
+    .bind(old.profile_id)
+    .bind(&old.src_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, original_src) in notes {
+        let mut source = match original_src {
+            Some(id) => {
+                let stored = get_src(conn, &id).await?.ok_or_else(unknown)?;
+                serde_json::from_value(Value::Object(stored)).map_err(ownhealth_core::Error::from)?
+            }
+            None => proposal.clone(),
+        };
+        source.id = None;
+        let note_src = create_src(conn, &source).await?;
+        sqlx::query(
+            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity) \
+             select profile_id, kind, author_kind, author_id, lang, $1, body, effective_at, $2, sensitivity \
+             from note where id = $3",
+        )
+        .bind(replacement_src)
+        .bind(note_src)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn clinical_source(
@@ -728,5 +827,31 @@ async fn clinical_source(
         Ok(SrcRef::Id(id))
     } else {
         Ok(SrcRef::New(source))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_only_observations_allow_the_full_calendar_day_tomorrow() -> anyhow::Result<()> {
+        let now = "2026-12-01T10:00:00Z".parse::<DateTime<Utc>>()?;
+        let tomorrow = "2026-12-02T12:00:00Z".parse::<DateTime<FixedOffset>>()?;
+        let day_after = "2026-12-03T12:00:00Z".parse::<DateTime<FixedOffset>>()?;
+        for validate_value in [true, false] {
+            assert!(
+                validate_observation_entry("12", tomorrow, EffectivePrecision::Date, now, validate_value, true).is_ok()
+            );
+            assert!(
+                validate_observation_entry("12", day_after, EffectivePrecision::Date, now, validate_value, true)
+                    .is_err()
+            );
+            assert!(
+                validate_observation_entry("12", tomorrow, EffectivePrecision::Exact, now, validate_value, true)
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 }

@@ -25,7 +25,7 @@ pub mod source;
 pub mod status;
 pub mod wearables;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
@@ -741,7 +741,11 @@ async fn write_tool_audit(
         event.client = None;
         event.user_agent = None;
         let known = v2_contract::canonical(Value::Object(schema_args(spec, args)));
-        event.args_summary = Some(hash_arg(&dumps(&known)));
+        let hash = hash_arg(&dumps(&known));
+        event.args_summary = Some(match event.args_summary.take() {
+            Some(detail) => format!("{hash} {detail}"),
+            None => hash,
+        });
     } else if report {
         // Opted-in rows keep the audit detail (codes and ids, free text hashed), so the log still
         // says which profile a refused call named. A key the tool's schema does not name is caller
@@ -1110,6 +1114,21 @@ async fn run(
     } else if spec.name == records::SPEC.name {
         e.resource_type = data["kind"].as_str().map(str::to_owned);
         e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
+        if e.resource_type.as_deref() == Some("observation") {
+            let categories: BTreeSet<_> = data["records"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["fields"]["category"].as_str())
+                .filter(|category| matches!(*category, "lab" | "vital" | "wearable"))
+                .collect();
+            if !categories.is_empty() {
+                e.args_summary = Some(format!(
+                    "categories={}",
+                    categories.into_iter().collect::<Vec<_>>().join(",")
+                ));
+            }
+        }
     } else if spec.name == activity::SPEC.name {
         e.resource_type = Some("timeline".into());
         e.resource_ids = Some(v2_contract::returned_ids(

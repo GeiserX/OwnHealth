@@ -25,7 +25,12 @@ pub struct ReviewContext<'a> {
 pub type AuthorizeChange =
     for<'a> fn(&'a mut PgConnection, &'a ChangeContext<'a>, &'a ChangeDraft) -> BoxFuture<'a, ToolResult<()>>;
 pub type PrepareChange =
-    for<'a> fn(&'a mut PgConnection, &'a ChangeContext<'a>, ChangeDraft) -> BoxFuture<'a, ToolResult<McpChange>>;
+    for<'a> fn(&'a mut PgConnection, &'a ChangeContext<'a>, ChangeDraft) -> BoxFuture<'a, ToolResult<PreparedChange>>;
+pub struct PreparedChange {
+    pub payload: McpChange,
+    pub document: Option<Uuid>,
+}
+
 pub struct AppliedChange {
     pub ids: Vec<Uuid>,
     pub src_ids: Vec<String>,
@@ -263,7 +268,10 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         )
         .into());
     }
-    let change = (domain.prepare)(&mut *call.conn, &context, draft).await?;
+    let PreparedChange {
+        payload: change,
+        document,
+    } = (domain.prepare)(&mut *call.conn, &context, draft).await?;
     let based_on = change.draft.based_on.clone();
     let proposal_id = create_item(
         &mut *call.conn,
@@ -273,6 +281,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
             profile_id: Some(profile_id),
             proposed_by_token: Some(token_id),
             context_src_ids: (!based_on.is_empty()).then_some(based_on.clone()),
+            context_documents: document.map(|id| vec![id]),
             payload: serde_json::to_value(&change).map_err(ownhealth_core::Error::from)?,
             ..ReviewItemIn::default()
         },
@@ -361,7 +370,7 @@ pub async fn review_sources_visible(
             return Ok(false);
         }
     }
-    super::records::providers_allow_sources(conn, perm, ids).await
+    super::records::providers_allow_sources(conn, perm, ids, super::records::SourceDocumentGate::File).await
 }
 
 pub async fn accept_queued(

@@ -159,8 +159,31 @@ fn resource_shows(resource: &Value, perm: &Permission) -> bool {
 pub async fn opens_document(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<bool> {
     match (item.kind.as_str(), item.document_id) {
         (ownhealth_core::review::MCP_CHANGE_KIND, _) => {
+            let perm = perm.own_only();
+            let label = item
+                .payload
+                .pointer("/draft/fields/label_document_id")
+                .and_then(Value::as_str);
+            let documents = item.context_documents.as_deref().unwrap_or_default();
+            if let Some(label) = label
+                && documents.is_empty()
+            {
+                // Older drafts stored full-identity UUIDs directly. An opaque label without
+                // resolved context cannot be checked here.
+                let Ok(id) = Uuid::parse_str(label) else {
+                    return Ok(false);
+                };
+                if !crate::tools::records::document_visible(conn, &perm, id).await? {
+                    return Ok(false);
+                }
+            }
+            for &doc in documents {
+                if !crate::tools::records::document_visible(conn, &perm, doc).await? {
+                    return Ok(false);
+                }
+            }
             let sources = item.context_src_ids.as_deref().unwrap_or_default();
-            crate::tools::change::review_sources_visible(conn, &perm.own_only(), sources).await
+            crate::tools::change::review_sources_visible(conn, &perm, sources).await
         }
         ("fhir_unmapped_summary", Some(doc)) => ownhealth_core::documents::file_opens(conn, perm, doc).await,
         _ => Ok(true),

@@ -8,7 +8,7 @@ use chrono::{NaiveDate, SecondsFormat};
 use ownhealth_core::access::{Permission, Principal};
 use ownhealth_core::lifecycle::VersionView;
 use ownhealth_core::observations::{Observation, category_scope, list_observation_versions};
-use ownhealth_core::records::{editable_fields, list_record_versions, visible_labels};
+use ownhealth_core::records::{editable_fields, list_record_versions, visible_labels_at};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -264,7 +264,7 @@ async fn document_provider_visible(conn: &mut PgConnection, document_id: Uuid) -
     Ok((provider.is_some() || !providers.is_empty()) && providers.iter().all(|p| ownhealth_core::providers::served(p)))
 }
 
-async fn document_visible(
+pub(crate) async fn document_visible(
     conn: &mut PgConnection,
     perm: &Permission,
     document_id: Uuid,
@@ -358,7 +358,7 @@ async fn clinical_views(call: &mut Call<'_>, kind: &str, perm: &Permission) -> T
         let Some(src) = row["src_id"].as_str().and_then(|id| sources.get(id)) else {
             continue;
         };
-        if !visible_source_doc(call.conn, perm, src.document_id, &mut docs).await?
+        if !visible_source_doc(call.conn, Some(perm), src.document_id, &mut docs).await?
             || !source_provider_visible(src, false, src.document_id)
         {
             continue;
@@ -369,7 +369,7 @@ async fn clinical_views(call: &mut Call<'_>, kind: &str, perm: &Permission) -> T
             .ok_or_else(|| ownhealth_core::Error::Invalid("Invalid stored record timestamp".into()))?;
         let date = field_date(row.get(effective_field))
             .or_else(|| field_date(row.get("effective_at")))
-            .or(Some(recorded.date_naive()));
+            .or_else(|| (kind != "procedure").then(|| recorded.date_naive()));
         let mut view = json!({
             "id": handle(secret, call.principal, kind, id),
             "version": v2::record_version(secret, call.principal, kind, id),
@@ -391,7 +391,7 @@ async fn clinical_views(call: &mut Call<'_>, kind: &str, perm: &Permission) -> T
 
 async fn visible_source_doc(
     conn: &mut PgConnection,
-    perm: &Permission,
+    file_permission: Option<&Permission>,
     id: Option<Uuid>,
     cache: &mut HashMap<Uuid, bool>,
 ) -> ownhealth_core::Result<bool> {
@@ -399,7 +399,10 @@ async fn visible_source_doc(
     if let Some(visible) = cache.get(&id) {
         return Ok(*visible);
     }
-    let visible = document_visible(conn, perm, id).await?;
+    let visible = match file_permission {
+        Some(perm) => document_visible(conn, perm, id).await?,
+        None => document_provider_visible(conn, id).await?,
+    };
     cache.insert(id, visible);
     Ok(visible)
 }
@@ -410,7 +413,7 @@ async fn observation_views(call: &mut Call<'_>, perm: &Permission) -> ToolResult
     let sources = sources(call.conn, &ids).await?;
     let secret = &call.rt.settings.secret_key;
     let mut views = Vec::with_capacity(rows.len());
-    let visible = visible_source_ids(call.conn, perm, &ids, &sources).await?;
+    let visible = visible_source_ids(call.conn, perm, &ids, &sources, SourceDocumentGate::File).await?;
     for row in rows {
         let Some(src) = sources.get(&row.src_id) else { continue };
         if !visible.contains(&row.src_id) {
@@ -459,7 +462,10 @@ async fn add_links(
             .filter_map(|row| backing.get(row["id"].as_str()?))
             .map(|row| row.0)
             .collect();
-        let labels: HashMap<_, _> = visible_labels(call.conn, perm, &ids).await?.into_iter().collect();
+        let labels: HashMap<_, _> = visible_labels_at(call.conn, perm, &ids, call.as_of.at_utc())
+            .await?
+            .into_iter()
+            .collect();
         for row in records.iter_mut() {
             let Some((id, _, _)) = row["id"].as_str().and_then(|id| backing.get(id)) else {
                 continue;
@@ -622,12 +628,20 @@ struct RetainedObservationSource {
     import_ref: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SourceDocumentGate {
+    File,
+    Provider,
+}
+
 async fn visible_source_ids(
     conn: &mut PgConnection,
     perm: &Permission,
     ids: &[String],
     sources: &HashMap<String, RecordSource>,
+    document_gate: SourceDocumentGate,
 ) -> ownhealth_core::Result<HashSet<String>> {
+    let file_permission = matches!(document_gate, SourceDocumentGate::File).then_some(perm);
     // A device correction can have its own proposal source and no document. The original
     // device provider still decides visibility, even after more than one correction.
     let retained = sqlx::query_as::<_, RetainedObservationSource>(
@@ -638,7 +652,7 @@ async fn visible_source_ids(
            union all \
            select r.root, o.src_id, o.document_id, o.source_kind, o.supersedes, s.kind, s.document_id, s.import_ref \
              from retained r join observation o on o.id = r.supersedes join src s on s.id = o.src_id \
-            where o.profile_id = $2 and r.source_kind = 'device' and r.kind = 'agent_proposal' \
+            where o.profile_id = $2 and r.source_kind = 'device' and r.kind in ('agent_proposal', 'manual') \
          ) select * from retained",
     )
     .bind(ids)
@@ -649,7 +663,7 @@ async fn visible_source_ids(
     let mut checked_docs = HashMap::new();
     for src in sources.values() {
         if source_provider_visible(src, false, src.document_id)
-            && visible_source_doc(conn, perm, src.document_id, &mut checked_docs).await?
+            && visible_source_doc(conn, file_permission, src.document_id, &mut checked_docs).await?
         {
             visible.insert(src.id.clone());
         }
@@ -664,15 +678,17 @@ async fn visible_source_ids(
             document_id: row.source_document,
             import_ref: row.import_ref,
         };
-        let delegates = source.kind == "agent_proposal" && row.supersedes.is_some();
+        let delegates = row.source_kind == "device"
+            && matches!(source.kind.as_str(), "agent_proposal" | "manual")
+            && row.supersedes.is_some();
         if (!delegates
             && !source_provider_visible(
                 &source,
                 row.source_kind == "device",
                 row.document_id.or(source.document_id),
             ))
-            || !visible_source_doc(conn, perm, source.document_id, &mut checked_docs).await?
-            || !visible_source_doc(conn, perm, row.document_id, &mut checked_docs).await?
+            || !visible_source_doc(conn, file_permission, source.document_id, &mut checked_docs).await?
+            || !visible_source_doc(conn, file_permission, row.document_id, &mut checked_docs).await?
         {
             visible.remove(&row.root);
         }
@@ -680,13 +696,14 @@ async fn visible_source_ids(
     Ok(visible)
 }
 
-/// Apply the same provider gate to evidence submitted by handle.
+/// Apply provider withholding to a citation or evidence submitted by handle.
 pub(super) async fn providers_allow_sources(
     conn: &mut PgConnection,
     perm: &Permission,
     ids: &[String],
+    document_gate: SourceDocumentGate,
 ) -> ownhealth_core::Result<bool> {
     let sources = sources(conn, ids).await?;
-    let visible = visible_source_ids(conn, perm, ids, &sources).await?;
+    let visible = visible_source_ids(conn, perm, ids, &sources, document_gate).await?;
     Ok(sources.keys().all(|id| visible.contains(id)))
 }
