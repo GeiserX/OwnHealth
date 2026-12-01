@@ -205,6 +205,7 @@ export interface PedigreeEdge {
 	from_id: string;
 	to_id: string | null;
 	relationship: string;
+	supersedes?: string | null;
 }
 
 export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, hideNames: boolean, words: Words): Layout {
@@ -275,10 +276,31 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 	});
 
 	const segs: Seg[] = [];
+	// Resolve explicit parent_of links before drawing catalog unions so a conflicting explicit link
+	// suppresses the inferred catalog parent connector for that child.
+	const itemById = new Map<string, Item>();
+	let probandItem: Item | null = null;
+	for (const it of items) {
+		if (it.node) itemById.set(it.node.id, it);
+		else probandItem = it;
+	}
+	const explicitByChild = new Map<Item, Item[]>();
+	for (const e of ped.edges ?? []) {
+		if (e.relationship !== 'parent_of') continue;
+		const parent = itemById.get(e.from_id);
+		const child = e.to_id ? itemById.get(e.to_id) : probandItem;
+		if (!parent || !child) continue;
+		const list = explicitByChild.get(child) ?? [];
+		if (!list.includes(parent)) list.push(parent);
+		explicitByChild.set(child, list);
+	}
+	const hasConflictingExplicit = (child: Item) =>
+		!!child.child_of && (explicitByChild.get(child)?.some((p) => p.union !== child.child_of) ?? false);
+
 	const unions = [...new Set(items.flatMap((i) => [i.union, i.child_of]).filter((u): u is string => !!u))];
 	for (const u of unions) {
 		const members = items.filter((i) => i.union === u);
-		const children = items.filter((i) => i.child_of === u);
+		const children = items.filter((i) => i.child_of === u && !hasConflictingExplicit(i));
 		const mx = members.map((m) => xs.get(m) ?? 0);
 		let drop: { x: number; y: number } | null = null;
 		if (members.length >= 2) {
@@ -303,34 +325,16 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 		for (const x of cx) segs.push({ x1: x, y1: barY, x2: x, y2: cy - HALF });
 	}
 
-	// Explicit parent_of links (e.g. ancestors beyond grandparents) draw couple + sibship connectors
-	// for pairs not already connected by a catalog union.
-	const byChild = new Map<string, Item[]>();
-	const itemById = new Map<string, Item>();
-	let probandItem: Item | null = null;
-	for (const it of items) {
-		if (it.node) itemById.set(it.node.id, it);
-		else probandItem = it;
-	}
-	for (const e of ped.edges ?? []) {
-		if (e.relationship !== 'parent_of') continue;
-		const parent = itemById.get(e.from_id);
-		const child = e.to_id ? itemById.get(e.to_id) : probandItem;
-		if (!parent || !child) continue;
-		if (parent.union && child.child_of === parent.union) continue;
-		const key = e.to_id ?? '__proband__';
-		const list = byChild.get(key) ?? [];
-		if (!list.includes(parent)) list.push(parent);
-		byChild.set(key, list);
-	}
-	for (const [key, parents] of byChild) {
-		const child = key === '__proband__' ? probandItem : itemById.get(key);
-		if (!child || !parents.length) continue;
+	// Explicit parent_of links draw couple connectors only for exactly two same-row parents;
+	// additional parents attach via individual drops so a shared bar never crosses a middle parent.
+	for (const [child, parents] of explicitByChild) {
+		if (!parents.length) continue;
+		if (child.child_of && !hasConflictingExplicit(child)) continue;
 		const cx = xs.get(child) ?? 0;
 		const cy = yOf(child.gen);
 		const barY = cy - HALF - 22;
 		const sameGen = parents.every((p) => p.gen === parents[0].gen);
-		if (parents.length >= 2 && sameGen) {
+		if (parents.length === 2 && sameGen) {
 			const py = yOf(parents[0].gen);
 			const px = parents.map((p) => xs.get(p) ?? 0);
 			const a = Math.min(...px);
@@ -347,8 +351,8 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 				const dropY = pbox.y + 36 + (pbox.lines.length - 1) * 14 + 6;
 				segs.push({ x1: px, y1: dropY, x2: px, y2: barY });
 				if (px !== cx) segs.push({ x1: Math.min(px, cx), y1: barY, x2: Math.max(px, cx), y2: barY });
-				segs.push({ x1: cx, y1: barY, x2: cx, y2: cy - HALF });
 			}
+			segs.push({ x1: cx, y1: barY, x2: cx, y2: cy - HALF });
 		}
 	}
 
