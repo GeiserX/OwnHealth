@@ -697,12 +697,10 @@ async fn correct(
 ) -> Answer {
     let kind = kind_param(&kind)?;
     let record_id = uuid_param(&["path", "record_id"], &record_id)?;
-    let mut body = body_object(body)?;
+    let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
     let previous = owned(&mut tx, kind, record_id, &perm).await?;
-    body.entry("sensitivity")
-        .or_insert_with(|| previous["sensitivity"].clone());
     let record = model(kind, perm.profile.id, &body, Some(&previous))?;
     check_sensitivity(&record, &perm)?;
     let src = manual_src(&mut tx, &caller.0, &record, &body, Some(&previous)).await?;

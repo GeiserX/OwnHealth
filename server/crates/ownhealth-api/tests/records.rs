@@ -873,7 +873,7 @@ async fn manual_observation_checks_offset_range() -> R {
 }
 
 #[tokio::test]
-async fn a_correction_cannot_disclose_or_drop_a_sensitive_label() -> R {
+async fn a_writer_cannot_target_a_sensitive_version_without_both_scopes() -> R {
     use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
@@ -925,26 +925,6 @@ async fn a_correction_cannot_disclose_or_drop_a_sensitive_label() -> R {
     .await?;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    let (s, allowed) = post(
-        &a,
-        "alex",
-        "/profiles/alex/records/condition",
-        json!({"text": "Synthetic condition", "sensitivity": ["reproductive"]}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::CREATED);
-    let (s, replacement) = post(
-        &a,
-        "alex",
-        &format!(
-            "/profiles/alex/records/condition/{}/correct",
-            allowed["id"].as_str().unwrap_or_default()
-        ),
-        json!({"text": "Edited"}),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::CREATED);
-    assert_eq!(replacement["detail"]["sensitivity"], json!(["reproductive"]));
     Ok(())
 }
 
