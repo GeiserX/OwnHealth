@@ -213,9 +213,9 @@ export function switchKind(drafts: Partial<Record<EntryKind, Fields>>, from: Ent
 /**
  * Build the `effective_at` string a manual observation sends: a plain ISO calendar date when no
  * time of day was entered (date-only), or an RFC 3339 timestamp with the entered local date, time
- * and UTC offset when a time of day was entered.
+ * and UTC offset when a time of day was entered. A nonexistent local time returns null.
  */
-export function observationEffectiveAt(date: string, time: string | null | undefined, offsetMinutes?: number): string {
+export function observationEffectiveAt(date: string, time: string | null | undefined, offsetMinutes?: number): string | null {
 	const t = time?.trim() ?? '';
 	if (!t) return date;
 	const parts = t.split(':');
@@ -224,8 +224,12 @@ export function observationEffectiveAt(date: string, time: string | null | undef
 	const ss = (parts[2] ?? '00').slice(0, 2).padStart(2, '0');
 	let mins = offsetMinutes;
 	if (mins === undefined) {
-		const [y, m, d] = date.split('-').map(Number);
-		const local = new Date(y, (m || 1) - 1, d || 1, Number(hh), Number(mm), Number(ss));
+		const [year, month, day] = date.split('-').map(Number);
+		const local = new Date(date + 'T' + hh + ':' + mm + ':' + ss);
+		if (
+			local.getFullYear() !== year || local.getMonth() + 1 !== month || local.getDate() !== day ||
+			local.getHours() !== Number(hh) || local.getMinutes() !== Number(mm) || local.getSeconds() !== Number(ss)
+		) return null;
 		mins = -local.getTimezoneOffset();
 	}
 	const sign = mins < 0 ? '-' : '+';

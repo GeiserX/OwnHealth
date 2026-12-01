@@ -1234,6 +1234,7 @@ export const it: Table = {
 	err_cgm_other_type: "Questo file è già salvato in questo profilo come un altro tipo di documento, quindi non viene letto come esportazione CGM.",
 	err_cgm_zone_unknown: "Questa esportazione è stata letta in precedenza in un fuso orario che il database di questo server non conosce più, quindi non si può rileggere. Chi gestisce il server può aggiornare i dati dei fusi orari del database.",
 	err_decimal: "Scrivi un numero, con punto o virgola per i decimali.",
+	err_local_time: "Questo orario non esiste in questa data nel tuo fuso orario.",
 	err_no_connection: "Nessuna connessione al server.",
 	err_switched_off: "La fonte è spenta.",
 	err_demo_folder: "La demo non legge mai la cartella di arrivo.",

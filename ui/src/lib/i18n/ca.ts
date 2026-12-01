@@ -1234,6 +1234,7 @@ export const ca: Table = {
 	err_cgm_other_type: "Aquest fitxer ja està desat en aquest perfil com un altre tipus de document, així que no es llegeix com a exportació de MCG.",
 	err_cgm_zone_unknown: "Aquesta exportació es va llegir abans en una zona horària que la base de dades del servidor ja no coneix, així que no es pot tornar a llegir. Qui administra el servidor pot actualitzar les dades de zones horàries de la base de dades.",
 	err_decimal: "Escriu un número, amb punt o coma per als decimals.",
+	err_local_time: "Aquesta hora no existeix en aquesta data al teu fus horari.",
 	err_no_connection: "Sense connexió amb el servidor.",
 	err_switched_off: "L'origen està desactivat.",
 	err_demo_folder: "La demo no llegeix mai la carpeta d'entrada.",

@@ -93,6 +93,10 @@
 		error = null;
 	}
 	const val = (k: string) => fieldText(f[k]);
+	const observationTime = $derived.by(() => {
+		const day = val('date');
+		return kind === 'observation' && !correcting && day ? observationEffectiveAt(day, val('time')) : undefined;
+	});
 	// A doctor's confirmation applies to the diagnosis or substance shown when it was selected.
 	const identity = $derived(correcting?.kind === 'condition' ? val('text') : correcting?.kind === 'allergy' ? val('substance') : null);
 	let doctorConfirmedFor = $state(untrack(() => identity));
@@ -139,7 +143,7 @@
 	}
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
-		if (busy) return;
+		if (busy || observationTime === null) return;
 		error = null;
 		// no answer is chosen for the person: the block waits for one
 		if (kind === 'smoking' && !SMOKING.some(([c]) => c === f.code)) {
@@ -175,7 +179,7 @@
 					name: val('name')!,
 					value: decimalText(fieldText(f.value) ?? '')!,
 					unit: val('unit'),
-					effective_at: observationEffectiveAt(submittedDate, val('time')),
+					effective_at: observationTime ?? submittedDate,
 					note: val('note')
 				})).id;
 			} else {
@@ -222,6 +226,7 @@
 	{/if}
 	<div class="mefields">
 		{#each shown as [k, key, type, req] (k)}
+			{@const timeInvalid = k === 'time' && observationTime === null}
 			<div>
 				<label
 					>{t(key)}{#if isValue(k)}<input
@@ -232,9 +237,13 @@
 							bind:value={f[k]}
 							required={req}
 							oninput={checkValue}
-						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-describedby={hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
-				{#if hint(k)}<div class="dim mehint" id="{uid}-{k}">{hint(k)}</div>{/if}
+				{#if timeInvalid}
+					<div class="p2err" id="{uid}-{k}" role="alert">{t('err_local_time')}</div>
+				{:else if hint(k)}
+					<div class="dim mehint" id="{uid}-{k}">{hint(k)}</div>
+				{/if}
 			</div>
 		{/each}
 	</div>
