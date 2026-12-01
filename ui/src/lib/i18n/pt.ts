@@ -1234,6 +1234,7 @@ export const pt: Table = {
 	err_cgm_other_type: "Este ficheiro já está guardado neste perfil como outro tipo de documento, por isso não é lido como exportação de MCG.",
 	err_cgm_zone_unknown: "Esta exportação foi lida antes num fuso horário que a base de dados deste servidor já não conhece, por isso não pode ser lida de novo. Quem administra o servidor pode atualizar os dados de fusos horários da base de dados.",
 	err_decimal: "Escreve um número, com ponto ou vírgula para as casas decimais.",
+	err_local_time: "Esta hora não existe nesta data no teu fuso horário.",
 	err_no_connection: "Sem ligação ao servidor.",
 	err_switched_off: "A origem está desligada.",
 	err_demo_folder: "A demo nunca lê a pasta de entrada.",

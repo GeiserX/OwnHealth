@@ -269,3 +269,17 @@ test('manual observations offer an optional time of day and distinguish date-onl
 	assert.equal(observationEffectiveAt('2026-11-10', '23:45', -300), '2026-11-10T23:45:00-05:00');
 	assert.equal(observationEffectiveAt('2026-11-10', '12:00:15', 0), '2026-11-10T12:00:15+00:00');
 });
+
+test('manual observations reject local times in a daylight saving gap', () => {
+	const tz = process.env.TZ;
+	process.env.TZ = 'America/New_York';
+	try {
+		assert.equal(observationEffectiveAt('2017-03-12', '02:30'), null);
+		assert.equal(observationEffectiveAt('2017-03-12', '01:30'), '2017-03-12T01:30:00-05:00');
+		assert.equal(observationEffectiveAt('2017-03-12', '03:30:15'), '2017-03-12T03:30:15-04:00');
+		assert.equal(observationEffectiveAt('2017-03-12', ''), '2017-03-12');
+	} finally {
+		if (tz === undefined) delete process.env.TZ;
+		else process.env.TZ = tz;
+	}
+});

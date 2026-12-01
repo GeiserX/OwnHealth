@@ -1234,6 +1234,7 @@ export const de: Table = {
 	err_cgm_other_type: "Diese Datei ist in diesem Profil schon als andere Dokumentart gespeichert und wird daher nicht als CGM-Export gelesen.",
 	err_cgm_zone_unknown: "Dieser Export wurde früher in einer Zeitzone gelesen, die die Datenbank dieses Servers nicht mehr kennt, daher lässt er sich nicht erneut lesen. Wer den Server betreibt, kann die Zeitzonendaten der Datenbank aktualisieren.",
 	err_decimal: "Gib eine Zahl ein, mit Punkt oder Komma für Dezimalstellen.",
+	err_local_time: "Diese Uhrzeit gibt es an diesem Datum in deiner Zeitzone nicht.",
 	err_no_connection: "Keine Verbindung zum Server.",
 	err_switched_off: "Die Quelle ist ausgeschaltet.",
 	err_demo_folder: "Die Demo liest den Eingangsordner nie.",
