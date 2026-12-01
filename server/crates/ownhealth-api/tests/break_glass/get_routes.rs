@@ -54,7 +54,11 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/calculators",
     "/profiles/{p}/calendar-feeds",
     "/profiles/{p}/cgm/summary",
+    "/profiles/{p}/cycle",
+    "/profiles/{p}/cycle/{entry_id}",
     "/profiles/{p}/dashboard",
+    "/profiles/{p}/directives",
+    "/profiles/{p}/directives/{directive_id}",
     "/profiles/{p}/documents",
     "/profiles/{p}/drug-check",
     "/profiles/{p}/due",
@@ -68,6 +72,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/ice",
     "/profiles/{p}/next-draw",
     "/profiles/{p}/next-draw.pdf",
+    "/profiles/{p}/notes",
+    "/profiles/{p}/notes/{note_id}",
     "/profiles/{p}/observations",
     "/profiles/{p}/pedigree",
     "/profiles/{p}/prevention-answers",
@@ -208,6 +214,9 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{metric}", "resting_hr")
             .replace("{file}", file)
             .replace("{id}", &unavailable)
+            .replace("{note_id}", &unavailable)
+            .replace("{directive_id}", &unavailable)
+            .replace("{entry_id}", &unavailable)
             .replace("{token_id}", &unavailable)
             .replace("{ticket}", "unavailable")
             .replace("{code}", "unavailable");
@@ -216,6 +225,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             "/audit/who" => "?profile=alex",
             "/genome/carrier-couple" => "?a=alex&b=sam",
             "/profiles/{p}/cgm/summary" => "?end=2026-11-23",
+            "/profiles/{p}/cycle" => "?as_of=2026-11-23",
             "/profiles/{p}/documents" => "?q=sampleword",
             "/profiles/{p}/drug-check" => "?drug=atorvastatin",
             "/profiles/{p}/genome/variant" => "?rsid=rs4244285",

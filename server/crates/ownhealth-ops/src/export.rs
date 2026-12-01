@@ -45,7 +45,7 @@ pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// break-glass contacts, requests and the owner's notices (v1.0: access control), and tables that only
 /// repeat the profile. MCP receipts and staged import transfers are tied to an access token.
 /// Staged bytes enter the profile record only through document intake.
-const SKIP_RAW: [&str; 16] = [
+const SKIP_RAW: [&str; 17] = [
     "imaging_import",
     "profile",
     "break_glass_contact",
@@ -58,6 +58,7 @@ const SKIP_RAW: [&str; 16] = [
     "import_transfer",
     "import_transfer_chunk",
     "calendar_feed",
+    "cycle_entry",
     "sender_rule",
     "shl",
     "source",
