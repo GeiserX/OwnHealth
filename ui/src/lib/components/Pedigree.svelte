@@ -23,7 +23,7 @@
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { del, p as profilePath, post, put } from '#lib/api/core';
-	import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, patternWho, sexOnRelChange, type Box, type PedigreeEdge } from '#lib/logic/pedigree';
+	import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, patternWho, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -90,6 +90,7 @@
 		death_age: number | null;
 		linked_profile: string;
 		parent_of: string;
+		linkSession: ParentLinkSession;
 		conditions: FamilyCondition[];
 		sensitivity: string[];
 	}
@@ -100,7 +101,7 @@
 	let confirming = $state(false);
 	const rels = $derived(catalog?.relationships ?? []);
 	// a new relative starts as a father, so the sex the relationship says is filled before anyone answers
-	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', conditions: [], sensitivity: [] });
+	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', linkSession: { edgeId: null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null }, conditions: [], sensitivity: [] });
 	// The relationship says the sex of a father, a sister or a son: the form asks it only for one that
 	// does not (a sibling, a cousin), or when a stored value differs from what the relationship says.
 	// what the row being edited holds, when it keeps its relationship: a stored value the relationship
@@ -138,9 +139,13 @@
 			deceased: m.deceased,
 			death_age: m.death_age,
 			linked_profile: m.linked_profile?.slug ?? '',
-			parent_of: (() => {
-				const e = edges.find((x) => x.from_id === m.id && x.relationship === 'parent_of');
-				return e ? (e.to_id ?? '__self__') : '';
+			...(() => {
+				const e = edges.find((x) => x.from_id === m.id && x.relationship === 'parent_of') ?? null;
+				const parent_of = e ? (e.to_id ?? '__self__') : '';
+				return {
+					parent_of,
+					linkSession: { edgeId: e?.id ?? null, edgeNeedsSuccessor: false, confirmedParentOf: parent_of, committedMemberKey: null }
+				};
 			})(),
 			conditions: m.conditions.map((c) => ({ ...c })),
 			sensitivity: [...m.sensitivity]
@@ -194,26 +199,24 @@
 		};
 		const slug = profile.slug;
 		const m = editing;
-		const existingEdge = m ? edges.find((x) => x.from_id === m.id && x.relationship === 'parent_of') : undefined;
 		const wantParentOf = d.parent_of;
-		act(async () => {
-			const saved = m ? await updateFamilyMember(slug, m.id, body) : await addFamilyMember(slug, body);
-			if (draft === d) editing = saved;
-			const prevTarget = existingEdge ? (existingEdge.to_id ?? '__self__') : '';
-			if (wantParentOf === prevTarget) return;
-			if (!wantParentOf && existingEdge) {
-				const cur = m ? ((await listFamily(slug)) as { edges?: PedigreeEdge[] }).edges?.find((x) => x.from_id === saved.id && x.relationship === 'parent_of') : existingEdge;
-				if (cur) await del(`${profilePath(slug)}/family/edges/${cur.id}?reason=edited`);
-			} else if (wantParentOf) {
-				const to_id = wantParentOf === '__self__' ? null : wantParentOf;
-				const cur = m && existingEdge ? ((await listFamily(slug)) as { edges?: PedigreeEdge[] }).edges?.find((x) => x.from_id === saved.id && x.relationship === 'parent_of') : undefined;
-				if (cur) {
-					await put(`${profilePath(slug)}/family/edges/${cur.id}`, { from_id: saved.id, to_id, relationship: 'parent_of' });
-				} else {
-					await post(`${profilePath(slug)}/family/edges`, { from_id: saved.id, to_id, relationship: 'parent_of' });
-				}
-			}
-		}, d);
+		const memberKey = JSON.stringify(body);
+		act(
+			() =>
+				saveMemberAndParentLink(d.linkSession, m, memberKey, wantParentOf, {
+					createMember: () => addFamilyMember(slug, body),
+					updateMember: (id) => updateFamilyMember(slug, id, body),
+					listEdges: async () => ((await listFamily(slug)) as { edges?: PedigreeEdge[] }).edges ?? [],
+					createEdge: (from_id, to_id) => post<PedigreeEdge>(`${profilePath(slug)}/family/edges`, { from_id, to_id, relationship: 'parent_of' }),
+					updateEdge: (edgeId, from_id, to_id) => put<PedigreeEdge>(`${profilePath(slug)}/family/edges/${edgeId}`, { from_id, to_id, relationship: 'parent_of' }),
+					deleteEdge: (edgeId) => del(`${profilePath(slug)}/family/edges/${edgeId}?reason=edited`),
+					onMemberSaved: (saved) => {
+						if (draft === d) editing = saved;
+					},
+					onConflict: () => load()
+				}),
+			d
+		);
 	}
 	function remove() {
 		const m = editing;
