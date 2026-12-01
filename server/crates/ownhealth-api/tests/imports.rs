@@ -2257,3 +2257,228 @@ async fn a_document_import_job_follows_the_profile_its_document_is_on_now() -> R
     assert_eq!(named("alex").await?, 1, "Carmen's caregiver");
     Ok(())
 }
+
+async fn transfer_token(a: &App) -> anyhow::Result<uuid::Uuid> {
+    let mut conn = a.rt.pool.acquire().await?;
+    Ok(ownhealth_auth::tokens::create_token(
+        &mut conn,
+        &ownhealth_auth::tokens::TokenIn {
+            user_id: a.family.user("alex"),
+            label: "Synthetic inbox token",
+            profile_ids: vec![a.family.profile("alex")],
+            scopes: vec!["write:propose".into(), "read:labs".into()],
+            default_profile: None,
+            days: 30,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?
+    .id)
+}
+
+#[tokio::test]
+async fn reviewed_transfer_stages_privately_and_discards_through_the_review_queue() -> R {
+    use ownhealth_core::documents::import_transfer::{
+        BeginImport, ImportKind, TransferAccess, TransferError, TransferStatus, append, begin, queue, status,
+    };
+    use sha2::{Digest, Sha256};
+
+    let a = app().await?;
+    let token_id = transfer_token(&a).await?;
+    let other_token_id = transfer_token(&a).await?;
+    let profile = a.family.profile("alex");
+    let mut bytes = glucose_pdf("LN-TRANSFER");
+    bytes.resize(100_000, b' ');
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let filename = "synthetic-reserved-lab-report.pdf";
+    let mut tx = a.rt.pool.begin().await?;
+    let access = TransferAccess::for_token(&mut tx, token_id, profile).await?;
+    let other = TransferAccess::for_token(&mut tx, other_token_id, profile).await?;
+    let transfer = begin(
+        &mut tx,
+        &a.rt.blobs,
+        &access,
+        BeginImport {
+            kind: ImportKind::Document,
+            filename,
+            bytes: bytes.len() as i64,
+            sha256: &digest,
+            timezone: None,
+        },
+    )
+    .await?;
+    let id = transfer.upload_id;
+    assert!(matches!(status(&mut tx, &other, id).await, Err(TransferError::Unknown)));
+    assert!(matches!(
+        queue(&mut tx, &a.rt.blobs, &access, id).await,
+        Err(TransferError::Incomplete)
+    ));
+    assert!(matches!(
+        append(&mut tx, &a.rt.blobs, &access, id, 1, &bytes[..1]).await,
+        Err(TransferError::Offset(0))
+    ));
+    let offset = 28_321;
+    let progress = append(&mut tx, &a.rt.blobs, &access, id, 0, &bytes[..offset]).await?;
+    assert_eq!(progress.next_offset, offset as i64);
+    assert!(!progress.complete);
+    assert!(
+        append(&mut tx, &a.rt.blobs, &access, id, offset as i64, &bytes[offset..])
+            .await?
+            .complete
+    );
+    let (metadata, chunk): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "select t.metadata, c.ciphertext from import_transfer t join import_transfer_chunk c on c.transfer_id = t.id
+         where t.id = $1 and c.byte_offset = 0",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(!metadata.windows(filename.len()).any(|w| w == filename.as_bytes()));
+    assert!(!chunk.windows(5).any(|w| w == b"%PDF-"));
+
+    let queued = queue(&mut tx, &a.rt.blobs, &access, id).await?;
+    assert_eq!(
+        status(&mut tx, &access, id).await?,
+        TransferStatus::QueuedForReview {
+            proposal_id: queued.proposal_id
+        }
+    );
+    assert!(matches!(
+        queue(&mut tx, &a.rt.blobs, &access, id).await,
+        Err(TransferError::Submitted)
+    ));
+    tx.commit().await?;
+    assert_eq!(a.count("select count(*) from document").await?, 0);
+    assert_eq!(a.count("select count(*) from job where kind like 'import.%'").await?, 0);
+    assert_eq!(a.count("select count(*) from observation").await?, 0);
+
+    let review = format!("/review/{}", queued.proposal_id);
+    let details = format!("/imports/review/{}", queued.proposal_id);
+    let (code, item) = a.get("alex", &review).await?;
+    assert_eq!(code, StatusCode::OK, "{item}");
+    assert_eq!(item["kind"], "mcp_change");
+    assert_eq!(item["payload"]["draft"]["record_kind"], "inbox_import");
+    assert!(!item.to_string().contains(filename));
+    let (code, headers, body) = a
+        .send_raw(
+            Request::get(&details)
+                .header(header::COOKIE, a.cookie("alex").await?)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    let value: serde_json::Value = serde_json::from_slice(&body)?;
+
+    assert_eq!(value["filename"]["trust"], "untrusted_text");
+    assert_eq!(value["filename"]["text"], filename);
+    assert_eq!(value["bytes"], json!(bytes.len()));
+    let (code, _) = a.get("sam", &details).await?;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, rejected) = a
+        .post(
+            "alex",
+            &format!("{review}/reject"),
+            Some(json!({"reason": "Synthetic discard"})),
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{rejected}");
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 0);
+    let mut tx = a.rt.pool.begin().await?;
+    let access = TransferAccess::for_token(&mut tx, token_id, profile).await?;
+    assert_eq!(
+        status(&mut tx, &access, id).await?,
+        TransferStatus::Rejected {
+            proposal_id: queued.proposal_id
+        }
+    );
+    tx.commit().await?;
+    assert_eq!(a.get("alex", &details).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        a.count("select count(*) from audit_event where args_summary like '%synthetic-reserved%'")
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_transfer_rejects_checksum_kind_and_expiry_before_queueing() -> R {
+    use ownhealth_core::documents::import_transfer::{
+        BeginImport, ImportKind, TRANSFERS_PER_TOKEN, TransferAccess, TransferError, append, begin, queue, status,
+    };
+    use sha2::{Digest, Sha256};
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let token = transfer_token(&a).await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let access = TransferAccess::for_token(&mut tx, token, profile).await?;
+    let text = b"SQLite format 3\0synthetic device export";
+    let digest = Sha256::digest(text)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let expected = "a".repeat(64);
+    let input = |sha256| BeginImport {
+        kind: ImportKind::Document,
+        filename: "synthetic.txt",
+        bytes: text.len() as i64,
+        sha256,
+        timezone: None,
+    };
+    let first = begin(&mut tx, &a.rt.blobs, &access, input(&expected)).await?.upload_id;
+    let second = begin(&mut tx, &a.rt.blobs, &access, input(&digest)).await?.upload_id;
+    append(&mut tx, &a.rt.blobs, &access, first, 0, text).await?;
+    append(&mut tx, &a.rt.blobs, &access, second, 0, text).await?;
+    assert!(matches!(
+        queue(&mut tx, &a.rt.blobs, &access, first).await,
+        Err(TransferError::Checksum)
+    ));
+    assert!(matches!(
+        queue(&mut tx, &a.rt.blobs, &access, second).await,
+        Err(TransferError::Unsupported)
+    ));
+    for _ in 2..TRANSFERS_PER_TOKEN {
+        begin(&mut tx, &a.rt.blobs, &access, input(&digest)).await?;
+    }
+    assert!(matches!(
+        begin(&mut tx, &a.rt.blobs, &access, input(&digest)).await,
+        Err(TransferError::Quota)
+    ));
+    assert!(matches!(
+        begin(
+            &mut tx,
+            &a.rt.blobs,
+            &access,
+            BeginImport {
+                kind: ImportKind::Genome,
+                ..input(&digest)
+            }
+        )
+        .await,
+        Err(TransferError::Core(ownhealth_core::Error::AccessDenied { .. }))
+    ));
+    sqlx::query("update import_transfer set expires_at = '2000-01-01T00:00:00Z' where id = $1")
+        .bind(first)
+        .execute(&mut *tx)
+        .await?;
+    assert!(matches!(
+        status(&mut tx, &access, first).await,
+        Err(TransferError::Expired)
+    ));
+    begin(&mut tx, &a.rt.blobs, &access, input(&digest)).await?;
+    let expired_chunks: i64 = sqlx::query_scalar("select count(*) from import_transfer_chunk where transfer_id = $1")
+        .bind(first)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(expired_chunks, 0);
+    tx.commit().await?;
+    assert_eq!(a.count("select count(*) from review_item").await?, 0);
+    Ok(())
+}
