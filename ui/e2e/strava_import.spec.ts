@@ -6,9 +6,9 @@ test('Strava history shows imported and unmatched files in English and Spanish',
 		['es', 'Subir', 'Exportación de Strava', '2 archivos importados', '2 filas de actividad sin archivo', '1 archivo de actividad sin fila en el CSV', '1 elemento sin importar', 'No se pudo leer el archivo gzip', 'Las rutas GPS se dejaron fuera.']
 	]) {
 		await page.goto('/import-review');
-		const language = page.getByRole('button', { name: lang.toUpperCase(), exact: true });
-		await language.click();
-		await expect(language).toHaveAttribute('aria-pressed', 'true');
+		await page.locator('header .lpick > button').click();
+		await page.getByRole('menu').getByRole('menuitemradio', { name: lang === 'en' ? 'English' : 'Español', exact: true }).click();
+		await expect(page.locator('html')).toHaveAttribute('lang', lang);
 		await page.getByRole('button', { name: 'Lucía Rivera', exact: true }).click();
 		const open = page.getByRole('button', { name: upload, exact: true });
 		if ((await open.getAttribute('aria-expanded')) !== 'true') await open.click();

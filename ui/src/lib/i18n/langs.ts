@@ -24,20 +24,18 @@ export interface LangEntry {
 	name: string;
 	/** The BCP 47 locale for numbers, dates and plurals. */
 	intl: string;
-	/** Not reviewed by a native speaker yet: the picker says so. */
-	beta: boolean;
 	table: Table;
 }
 
 /** The languages, in picker order. The first is the default of a new login on the server. */
 export const LANGS = [
-	{ code: 'es', label: 'ES', name: 'Español', intl: 'es-ES', beta: false, table: dict.es },
-	{ code: 'en', label: 'EN', name: 'English', intl: 'en-GB', beta: false, table: dict.en },
-	{ code: 'de', label: 'DE', name: 'Deutsch', intl: 'de-DE', beta: true, table: de },
-	{ code: 'fr', label: 'FR', name: 'Français', intl: 'fr-FR', beta: true, table: fr },
-	{ code: 'ca', label: 'CA', name: 'Català', intl: 'ca-ES', beta: true, table: ca },
-	{ code: 'it', label: 'IT', name: 'Italiano', intl: 'it-IT', beta: true, table: it },
-	{ code: 'pt', label: 'PT', name: 'Português', intl: 'pt-PT', beta: true, table: pt }
+	{ code: 'es', label: 'ES', name: 'Español', intl: 'es-ES', table: dict.es },
+	{ code: 'en', label: 'EN', name: 'English', intl: 'en-GB', table: dict.en },
+	{ code: 'de', label: 'DE', name: 'Deutsch', intl: 'de-DE', table: de },
+	{ code: 'fr', label: 'FR', name: 'Français', intl: 'fr-FR', table: fr },
+	{ code: 'ca', label: 'CA', name: 'Català', intl: 'ca-ES', table: ca },
+	{ code: 'it', label: 'IT', name: 'Italiano', intl: 'it-IT', table: it },
+	{ code: 'pt', label: 'PT', name: 'Português', intl: 'pt-PT', table: pt }
 ] as const satisfies readonly LangEntry[];
 
 export type Lang = (typeof LANGS)[number]['code'];
