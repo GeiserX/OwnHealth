@@ -1457,7 +1457,11 @@ fn consecutive_pua_glyphs_make_the_layer_unusable() {
     let mut isolated = words;
     isolated.push(PWord::new("\u{e001}", 0.0, 0.0, 10.0, 10.0));
     assert!(ownhealth_ingest_pdf::textlayer::usable(&isolated).0);
-    isolated.last_mut().unwrap().text.push('\u{e002}');
+    isolated
+        .last_mut()
+        .expect("the isolated glyph added above")
+        .text
+        .push('\u{e002}');
     assert!(!ownhealth_ingest_pdf::textlayer::usable(&isolated).0);
 }
 
