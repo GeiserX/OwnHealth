@@ -755,7 +755,6 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
     Ok(())
 }
 
-
 #[tokio::test]
 async fn restricted_writer_gets_identical_403_with_or_without_sensitive_relatives() -> R {
     let a = app().await?;
@@ -917,7 +916,6 @@ async fn add_edge_serializes_behind_profile_lock_before_checks() -> R {
     assert_eq!(s, StatusCode::CREATED, "{created}");
     Ok(())
 }
-
 
 #[tokio::test]
 async fn editable_edge_maps_inaccessible_endpoints_to_404_and_propagates_db_errors() -> R {
