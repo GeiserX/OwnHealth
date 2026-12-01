@@ -4077,6 +4077,7 @@ dependencies = [
  "proc-macro2",
  "regex",
  "reqwest",
+ "rust_decimal",
  "rxing",
  "serde",
  "serde_json",

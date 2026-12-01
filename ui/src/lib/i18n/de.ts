@@ -1261,7 +1261,7 @@ export const de: Table = {
 	err_cgm_zone_unknown: "Dieser Export wurde früher in einer Zeitzone gelesen, die die Datenbank dieses Servers nicht mehr kennt, daher lässt er sich nicht erneut lesen. Wer den Server betreibt, kann die Zeitzonendaten der Datenbank aktualisieren.",
 	err_decimal: "Gib eine Zahl ein, mit Punkt oder Komma für Dezimalstellen.",
 	err_obs_value: "Gib eine Zahl (5,4), ein Vergleichszeichen (<10), einen Text (Negativ) oder einen Titer (1/160) ein.",
-	err_ref_order: "Der untere Referenzwert muss kleiner als der obere sein.",
+	err_ref_order: "Der untere Referenzwert liegt nicht unter dem oberen.",
 	err_ref_text: "Gib einen Referenzbereich ein, z. B. Negativ oder <1/80.",
 	err_local_time: "Diese Uhrzeit gibt es an diesem Datum in deiner Zeitzone nicht.",
 	err_no_connection: "Keine Verbindung zum Server.",

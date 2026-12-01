@@ -1261,7 +1261,7 @@ export const ca: Table = {
 	err_cgm_zone_unknown: "Aquesta exportació es va llegir abans en una zona horària que la base de dades del servidor ja no coneix, així que no es pot tornar a llegir. Qui administra el servidor pot actualitzar les dades de zones horàries de la base de dades.",
 	err_decimal: "Escriu un número, amb punt o coma per als decimals.",
 	err_obs_value: "Escriu un número (5,4), un comparador (<10), un text (Negatiu) o un títol (1/160).",
-	err_ref_order: "El mínim de referència ha de ser menor que el màxim.",
+	err_ref_order: "El mínim de referència no és inferior al màxim.",
 	err_ref_text: "Escriu un rang de referència, per exemple Negatiu o <1/80.",
 	err_local_time: "Aquesta hora no existeix en aquesta data al teu fus horari.",
 	err_no_connection: "Sense connexió amb el servidor.",

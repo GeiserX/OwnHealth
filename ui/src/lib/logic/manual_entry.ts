@@ -290,9 +290,47 @@ const QUALITATIVE_WORDS = new Set([
 	'trazas', 'indicios', 'trace', 'traces', 'spuren', 'tracce', 'vestigios', 'tracos'
 ]);
 
-const TITRE_RE = /^(<=|>=|=<|=>|≤|≥|<|>)?\s*1\s*[/∶:]\s*([1-9]\d*)$/;
+const BARE_TITRE_RE = /^(<=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*([1-9]\d*)$/;
+const LABELLED_TITRE_RE = /^(negativ[oa]|negatiu|negative|negatif|neg|positiv[oa]|positiu|positive|positif|pos|no\s+reactiv[oa]|no\s+reactiu|non[- ]?reactive|nicht\s+reaktiv|non\s+reactif|non\s+reattiv[oa]|nao\s+reativ[oa]|reactiv[oa]|reactive|reaktiv|reactif|reactiu|reattiv[oa]|reativ[oa])\s*[: ]?\s*(\()?\s*(<=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*([1-9]\d*)\s*(\))?$/;
 const CMP_PREFIX_RE = /^(<=|>=|=<|=>|≤|≥|<|>)\s*(.+)$/;
-const TEXT_RANGE_NUM_RE = /^(?:(?:<=|>=|=<|=>|≤|≥|<|>)\s*-?(?:\d+(?:[.,]\d+)?|[.,]\d+)|-?\d+(?:[.,]\d+)?\s*(?:-|–|—)\s*\d+(?:[.,]\d+)?)$/;
+const MANUAL_NUM_SRC = '[+-−]?(?:\\d+(?:[.,]\\d+)?|[.,]\\d+)';
+const TEXT_RANGE_ONE_RE = new RegExp(`^(<=|>=|=<|=>|≤|≥|<|>)\\s*(${MANUAL_NUM_SRC})$`);
+const TEXT_RANGE_SPAN_RE = new RegExp(`^(${MANUAL_NUM_SRC})\\s*(?:-|–|—)\\s*(${MANUAL_NUM_SRC})$`);
+
+function parseTitreUi(raw: string): { labelled: boolean; comparator: Comparator | null } | null {
+	const f = raw
+		.normalize('NFD')
+		.replace(/[\u0300-\u036f]/g, '')
+		.toLowerCase()
+		.replace(/\s+/g, ' ')
+		.trim();
+	if (!f) return null;
+	const bare = BARE_TITRE_RE.exec(f);
+	if (bare) return { labelled: false, comparator: normalizeComparator(bare[1]) };
+	const lab = LABELLED_TITRE_RE.exec(f);
+	if (lab && Boolean(lab[2]) === Boolean(lab[5])) {
+		return { labelled: true, comparator: normalizeComparator(lab[3]) };
+	}
+	return null;
+}
+
+/** Leading inline comparator typed into the value box (for numbers or bare titres), or null. */
+export function inlineComparator(raw: string): Comparator | null {
+	const v = raw.trim();
+	if (!v) return null;
+	const titre = parseTitreUi(v);
+	if (titre) return titre.comparator;
+	const m = CMP_PREFIX_RE.exec(v);
+	return m ? normalizeComparator(m[1]) : null;
+}
+
+/** Remove a leading inline comparator prefix from the value box so the selector owns it cleanly. */
+export function stripInlineComparator(raw: string): string {
+	const v = raw.trim();
+	if (!v) return raw;
+	const m = CMP_PREFIX_RE.exec(v);
+	return m ? m[2].trim() : raw;
+}
 
 export type ParsedManualValue =
 	| { kind: 'number'; value: string; comparator: Comparator | null }
@@ -301,7 +339,7 @@ export type ParsedManualValue =
 
 /**
  * Parse a hand-entered observation value: a number (with optional inline or separate comparator),
- * a qualitative word in any shipped UI language, or a serology titre (`1/160`, `<1/80`).
+ * a qualitative word in any shipped UI language, or a serology titre (`1/160`, `<1/80`, `Positivo 1/320`).
  */
 export function parseManualValue(raw: string, selectedCmp?: Comparator | null): ParsedManualValue | null {
 	const v = raw.trim();
@@ -311,12 +349,12 @@ export function parseManualValue(raw: string, selectedCmp?: Comparator | null): 
 		if (extCmp) return null;
 		return { kind: 'qualitative', text: v };
 	}
-	const titre = TITRE_RE.exec(v);
+	const titre = parseTitreUi(v);
 	if (titre) {
-		const inlineCmp = normalizeComparator(titre[1]);
-		if (inlineCmp && extCmp && inlineCmp !== extCmp) return null;
-		const cmp = inlineCmp ?? extCmp;
-		const text = !inlineCmp && extCmp ? `${extCmp}${v}` : v;
+		if (titre.labelled && !titre.comparator && extCmp) return null;
+		if (titre.comparator && extCmp && titre.comparator !== extCmp) return null;
+		const cmp = titre.comparator ?? extCmp;
+		const text = !titre.comparator && extCmp ? `${extCmp}${v}` : v;
 		return { kind: 'titre', text, comparator: cmp };
 	}
 	const m = CMP_PREFIX_RE.exec(v);
@@ -330,25 +368,46 @@ export function parseManualValue(raw: string, selectedCmp?: Comparator | null): 
 
 export type RefRangeCheck =
 	| { ok: true; ref_low: string | null; ref_high: string | null; ref_text: string | null }
-	| { ok: false; errKey: 'err_decimal' | 'err_ref_order' | 'err_ref_text' };
+	| { ok: false; errKey: 'err_decimal' | 'err_ref_order' | 'err_ref_text'; field: 'ref_low' | 'ref_high' | 'ref_bounds' | 'ref_text' };
 
-export function validateRefRange(mode: 'number' | 'text', lowRaw: string, highRaw: string, textRaw: string): RefRangeCheck {
+export function validateRefRange(
+	mode: 'number' | 'text',
+	lowRaw: string,
+	highRaw: string,
+	textRaw: string,
+	isTextResult = false
+): RefRangeCheck {
 	if (mode === 'text') {
 		const t = textRaw.trim();
 		if (!t) return { ok: true, ref_low: null, ref_high: null, ref_text: null };
-		if (QUALITATIVE_WORDS.has(foldWord(t)) || TITRE_RE.test(t) || TEXT_RANGE_NUM_RE.test(t)) {
+		if (QUALITATIVE_WORDS.has(foldWord(t)) || parseTitreUi(t) != null) {
 			return { ok: true, ref_low: null, ref_high: null, ref_text: t };
 		}
-		return { ok: false, errKey: 'err_ref_text' };
+		if (!isTextResult) {
+			const one = TEXT_RANGE_ONE_RE.exec(t);
+			if (one && decimalText(one[2]) != null) {
+				return { ok: true, ref_low: null, ref_high: null, ref_text: t };
+			}
+			const span = TEXT_RANGE_SPAN_RE.exec(t);
+			if (span) {
+				const lo = decimalText(span[1]);
+				const hi = decimalText(span[2]);
+				if (lo != null && hi != null) {
+					if (Number(lo) >= Number(hi)) return { ok: false, errKey: 'err_ref_order', field: 'ref_text' };
+					return { ok: true, ref_low: null, ref_high: null, ref_text: t };
+				}
+			}
+		}
+		return { ok: false, errKey: 'err_ref_text', field: 'ref_text' };
 	}
 	const loStr = lowRaw.trim();
 	const hiStr = highRaw.trim();
 	const lo = loStr ? decimalText(loStr) : null;
-	if (loStr && lo == null) return { ok: false, errKey: 'err_decimal' };
+	if (loStr && lo == null) return { ok: false, errKey: 'err_decimal', field: 'ref_low' };
 	const hi = hiStr ? decimalText(hiStr) : null;
-	if (hiStr && hi == null) return { ok: false, errKey: 'err_decimal' };
+	if (hiStr && hi == null) return { ok: false, errKey: 'err_decimal', field: 'ref_high' };
 	if (lo != null && hi != null && Number(lo) >= Number(hi)) {
-		return { ok: false, errKey: 'err_ref_order' };
+		return { ok: false, errKey: 'err_ref_order', field: 'ref_bounds' };
 	}
 	return { ok: true, ref_low: lo, ref_high: hi, ref_text: null };
 }

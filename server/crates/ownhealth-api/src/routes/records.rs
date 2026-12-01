@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
@@ -29,9 +29,7 @@ use ownhealth_core::pyjson::pydantic_datetime_utc;
 
 use crate::validate::pydantic_datetimes;
 use ownhealth_core::records::{self as rec, RecordIn, RecordOptions};
-use ownhealth_ingest_structured::manual::{
-    ManualValueKind, future as manual_future, normalize_comparator, parse_manual_value,
-};
+use ownhealth_ingest_structured::manual::{ManualBuildIn, normalize_comparator, prepare_manual_observation};
 use ownhealth_normalize as normalize;
 use ownhealth_rules::calc::cardio::{SMOKING, SMOKING_LOINC};
 use rust_decimal::Decimal;
@@ -1038,18 +1036,13 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         match body.get(field) {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s.trim().is_empty() => None,
-            Some(Value::String(s)) => {
-                let norm = s.trim().replace('−', "-").replace(',', ".");
-                let ok_chars =
-                    !norm.is_empty() && norm.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-'));
-                match ok_chars.then(|| norm.parse::<Decimal>().ok()).flatten() {
-                    Some(d) => Some(d),
-                    None => {
-                        err("decimal_parsing", field, "Input should be a valid number", json!(s));
-                        None
-                    }
+            Some(Value::String(s)) => match normalize::parse_manual_decimal(s) {
+                Some(d) => Some(d),
+                None => {
+                    err("decimal_parsing", field, "Input should be a valid number", json!(s));
+                    None
                 }
-            }
+            },
             Some(Value::Number(n)) => match n.to_string().parse::<Decimal>() {
                 Ok(d) => Some(d),
                 Err(_) => {
@@ -1271,28 +1264,9 @@ async fn manual_observation(
     let Some(effective_at) = body.effective_at else {
         return Err(bad_input("effective_at needs a UTC offset.").into());
     };
-    if let Some(why) = manual_future(effective_at, Utc::now()) {
-        return Err(bad_input(why).into());
-    }
-    let parsed_value = if body.value_code.is_none() {
-        Some(parse_manual_value(body.value.trim(), body.value_cmp.as_deref()).map_err(bad_input)?)
-    } else {
-        None
+    let Some(user_id) = caller.0.user_id else {
+        return Err(ApiError::unauthenticated().into());
     };
-    if body.ref_text.is_some() && (body.ref_low.is_some() || body.ref_high.is_some()) {
-        return Err(bad_input("Send either numeric reference bounds or a text reference range, not both.").into());
-    }
-    if let (Some(lo), Some(hi)) = (body.ref_low, body.ref_high)
-        && lo >= hi
-    {
-        return Err(bad_input("Reference low must be lower than reference high.").into());
-    }
-    if let Some(ref pv) = parsed_value
-        && !matches!(pv, ManualValueKind::Numeric { .. })
-        && (body.ref_low.is_some() || body.ref_high.is_some())
-    {
-        return Err(bad_input("Numeric reference bounds require a numeric value.").into());
-    }
     let previous = if let Some(id) = body.corrects {
         let row = get_observation_for_profile(&mut tx, perm.profile.id, id)
             .await?
@@ -1305,147 +1279,31 @@ async fn manual_observation(
     } else {
         None
     };
-    let Some(user_id) = caller.0.user_id else {
-        return Err(ApiError::unauthenticated().into());
-    };
-    let is_text_result = matches!(
-        parsed_value,
-        Some(ManualValueKind::Qualitative { .. } | ManualValueKind::Titre { .. })
-    );
-    let unit = if is_text_result {
-        None
-    } else {
-        body.unit.as_deref().map(str::trim).filter(|u| !u.is_empty())
-    };
-    let lang: Option<String> = sqlx::query_scalar("select locale from app_user where id = $1")
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .flatten();
-    let lang = lang.filter(|l| !l.is_empty()).unwrap_or_else(|| "es".into());
-    if let Some(rt) = body.ref_text.as_deref() {
-        let is_titre = normalize::parse_titre(rt).is_some();
-        let parsed_ranges = if is_titre {
-            Vec::new()
-        } else {
-            normalize::parse_range(rt, &lang, unit)?
-        };
-        if !is_titre && parsed_ranges.is_empty() {
-            return Err(bad_input("Reference range could not be understood.").into());
-        }
-        if parsed_ranges
-            .iter()
-            .any(|r| matches!((r.low, r.high), (Some(lo), Some(hi)) if lo >= hi))
-        {
-            return Err(bad_input("Reference low must be lower than reference high.").into());
-        }
-    }
-    let printed_value: String = match &parsed_value {
-        Some(
-            ManualValueKind::Numeric { printed, .. }
-            | ManualValueKind::Qualitative { printed, .. }
-            | ManualValueKind::Titre { printed, .. },
-        ) => printed.clone(),
-        None => body.value.trim().to_string(),
-    };
-    let printed_range: Option<String> = if let Some(rt) = body.ref_text.as_deref() {
-        Some(rt.to_string())
-    } else {
-        match (body.ref_low, body.ref_high) {
-            (Some(lo), Some(hi)) => Some(format!("{lo} - {hi}")),
-            (None, Some(hi)) => Some(format!("≤ {hi}")),
-            (Some(lo), None) => Some(format!("≥ {lo}")),
-            (None, None) => previous.as_ref().and_then(|row| row.printed_ref_range.clone()),
-        }
-    };
-    let mut obs = normalize::normalize_row(
+    let obs = match prepare_manual_observation(
         &mut tx,
-        &normalize::RowIn {
+        &ManualBuildIn {
             profile_id: perm.profile.id,
-            printed_name: body.name.trim(),
-            printed_value: &printed_value,
-            printed_unit: unit,
-            printed_range: printed_range.as_deref(),
-            printed_flag: None,
+            user_id,
+            name: body.name.trim(),
+            value: body.value.trim(),
+            value_cmp: body.value_cmp.as_deref(),
+            unit: body.unit.as_deref(),
+            ref_low: body.ref_low,
+            ref_high: body.ref_high,
+            ref_text: body.ref_text.as_deref(),
             effective_at,
-            lang: &lang,
-            specimen: previous.as_ref().and_then(|row| row.specimen.as_deref()),
-            provider: None,
+            category: body.category.as_deref(),
             loinc: body.loinc.as_deref(),
-            method: previous.as_ref().and_then(|row| row.method.as_deref()),
-            document_id: previous.as_ref().and_then(|row| row.document_id),
+            value_code: body.value_code.as_deref(),
+            previous: previous.as_ref(),
         },
     )
-    .await?
-    .observation;
-    obs.source_kind = "self_reported".into();
-    obs.document_id = None;
-    obs.candidate_row_id = None;
-    let category = body
-        .category
-        .as_deref()
-        .or_else(|| previous.as_ref().map(|row| row.category.as_str()));
-    if let Some(category) = category {
-        obs.category = category.into();
-    }
-    if let Some(l) = body.loinc.as_deref().filter(|l| !l.is_empty()) {
-        obs.loinc = Some(l.into());
-    }
-    match &parsed_value {
-        Some(ManualValueKind::Titre { comparator, printed }) => {
-            obs.value_num = None;
-            obs.value_cmp = comparator.map(String::from);
-            obs.value_text = Some(printed.clone());
-            obs.value_code = None;
-            obs.value_canonical = None;
-            obs.unit_canonical = None;
-            obs.unit_ucum = None;
-            obs.printed_unit = None;
-            obs.ref_low = None;
-            obs.ref_high = None;
-            obs.interpretation = printed_range
-                .as_deref()
-                .and_then(|r| normalize::interpret_titre(printed, r))
-                .map(String::from);
-        }
-        Some(ManualValueKind::Qualitative { printed, .. }) => {
-            obs.value_num = None;
-            obs.value_cmp = None;
-            obs.value_text = Some(printed.clone());
-            obs.value_canonical = None;
-            obs.unit_canonical = None;
-            obs.unit_ucum = None;
-            obs.printed_unit = None;
-        }
-        Some(ManualValueKind::Numeric { comparator, .. }) => {
-            obs.value_cmp = comparator.map(String::from);
-            if body.ref_low.is_some() || body.ref_high.is_some() {
-                let explicit_ref = normalize::RefRange {
-                    low: body.ref_low,
-                    high: body.ref_high,
-                    text: printed_range.clone().unwrap_or_default(),
-                    applies_to: json!({}),
-                    low_inclusive: true,
-                    high_inclusive: true,
-                    text_code: None,
-                };
-                obs.ref_low = body.ref_low;
-                obs.ref_high = body.ref_high;
-                obs.interpretation =
-                    normalize::interpret(obs.value_num, None, Some(&explicit_ref), obs.value_cmp.as_deref())
-                        .map(String::from);
-            }
-        }
-        None => {}
-    }
-    if let Some(code) = body.value_code.as_deref() {
-        obs.value_code = Some(code.into());
-        obs.value_num = None;
-        obs.value_cmp = None;
-        obs.value_canonical = None;
-        obs.unit_canonical = None;
-        obs.interpretation = None;
-    }
+    .await
+    {
+        Ok(obs) => obs,
+        Err(ownhealth_core::Error::Invalid(msg)) => return Err(bad_input(&msg).into()),
+        Err(e) => return Err(e.into()),
+    };
     let src = SrcRef::New(SrcIn {
         profile_id: Some(perm.profile.id),
         label: Some("manual".into()),
@@ -1479,6 +1337,12 @@ async fn manual_observation(
         .await?
         .ok_or_else(|| unknown("No such observation."))?;
     if let Some(note) = body.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        let lang: Option<String> = sqlx::query_scalar("select locale from app_user where id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+        let lang = lang.filter(|l| !l.is_empty()).unwrap_or_else(|| "es".into());
         let text: String = note.chars().take(4000).collect();
         sqlx::query(
             "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity) \

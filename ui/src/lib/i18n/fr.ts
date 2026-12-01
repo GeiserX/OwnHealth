@@ -1261,7 +1261,7 @@ export const fr: Table = {
 	err_cgm_zone_unknown: "Cet export a été lu auparavant dans un fuseau horaire que la base de données de ce serveur ne connaît plus, il ne peut donc pas être relu. La personne qui administre le serveur peut mettre à jour les données de fuseaux horaires de la base.",
 	err_decimal: "Saisissez un nombre, avec un point ou une virgule pour les décimales.",
 	err_obs_value: "Saisissez un nombre (5,4), un comparateur (<10), un texte (Négatif) ou un titre (1/160).",
-	err_ref_order: "La borne inférieure doit être inférieure à la borne supérieure.",
+	err_ref_order: "La borne basse n'est pas inférieure à la borne haute.",
 	err_ref_text: "Saisissez une plage de référence, par exemple Négatif ou <1/80.",
 	err_local_time: "Cette heure n’existe pas à cette date dans votre fuseau horaire.",
 	err_no_connection: "Pas de connexion au serveur.",

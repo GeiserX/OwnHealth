@@ -356,3 +356,51 @@ async fn household_aliases_map_new_names() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "needs a running backend: contract-tests/run.sh rust"]
+async fn manual_comparator_and_nullable_trend_shapes() -> anyhow::Result<()> {
+    let c = Client::new()?;
+    let p = c.new_relative().await?;
+    c.post(
+        &format!("/api/profiles/{p}/manual-observations"),
+        &json!({
+            "name": "Contract Mixed Marker",
+            "value": "<10",
+            "unit": "mg/dL",
+            "ref_high": "14",
+            "effective_at": "2026-06-01T08:00:00Z"
+        }),
+    )
+    .await?
+    .expect(201)?;
+    c.post(
+        &format!("/api/profiles/{p}/manual-observations"),
+        &json!({
+            "name": "Contract Mixed Marker",
+            "value": "Negativo",
+            "ref_text": "Negativo",
+            "effective_at": "2026-06-02T08:00:00Z"
+        }),
+    )
+    .await?
+    .expect(201)?;
+    let obs = c
+        .get(&format!(
+            "/api/profiles/{p}/observations?q=Contract%20Mixed%20Marker"
+        ))
+        .await?
+        .expect(200)?
+        .json;
+    assert_shape("observations_manual_comparator", &obs)?;
+    let group = obs["items"][0]["alias_group"]
+        .as_str()
+        .context("alias_group")?;
+    let tr = c
+        .get(&format!("/api/profiles/{p}/trend?code={group}"))
+        .await?
+        .expect(200)?
+        .json;
+    assert_shape("trend_manual_mixed", &tr)?;
+    Ok(())
+}

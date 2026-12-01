@@ -1216,6 +1216,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             for (k, v) in [
                 ("date", p.get("date").cloned()),
                 ("value", p.get("value").cloned()),
+                ("cmp", p.get("cmp").cloned()),
                 ("unit", p.get("unit").cloned()),
                 ("canonical", in_unit(c).map(|d| py_num(&d))),
                 ("range", p.get("range").cloned()),

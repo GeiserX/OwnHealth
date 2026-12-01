@@ -1261,7 +1261,7 @@ export const pt: Table = {
 	err_cgm_zone_unknown: "Esta exportação foi lida antes num fuso horário que a base de dados deste servidor já não conhece, por isso não pode ser lida de novo. Quem administra o servidor pode atualizar os dados de fusos horários da base de dados.",
 	err_decimal: "Escreve um número, com ponto ou vírgula para as casas decimais.",
 	err_obs_value: "Escreve um número (5,4), um comparador (<10), um texto (Negativo) ou um título (1/160).",
-	err_ref_order: "O mínimo de referência deve ser menor que o máximo.",
+	err_ref_order: "O mínimo de referência não é inferior ao máximo.",
 	err_ref_text: "Escreve um intervalo de referência, por exemplo Negativo ou <1/80.",
 	err_local_time: "Esta hora não existe nesta data no teu fuso horário.",
 	err_no_connection: "Sem ligação ao servidor.",

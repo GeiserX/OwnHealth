@@ -297,13 +297,10 @@ pub fn interpret(
     text::interpret(value, text_code, r, comparator)
 }
 
-pub fn parse_titre(printed: &str) -> Option<(Option<&'static str>, u64)> {
-    text::parse_titre(printed)
-}
-
-pub fn interpret_titre(printed_value: &str, printed_range: &str) -> Option<&'static str> {
-    text::interpret_titre(printed_value, printed_range)
-}
+pub use text::{
+    ParsedTitre, interpret_titre, is_meaningful_text, normalize_comparator, parse_manual_decimal, parse_manual_range,
+    parse_titre,
+};
 
 // ----------------------------------------------------------------- resolution ----
 
@@ -390,6 +387,8 @@ pub struct DeriveIn<'a> {
     pub value: Option<Decimal>,
     pub comparator: Option<&'a str>,
     pub text_code: Option<&'a str>,
+    /// Printed value text (used to interpret serology titres against a range during derive and rederive).
+    pub printed_value: Option<&'a str>,
     pub range: Option<&'a RefRange>,
     pub printed_flag: Option<&'a str>,
     pub lang: &'a str,
@@ -540,6 +539,12 @@ pub async fn derive(conn: Option<&mut PgConnection>, x: &DeriveIn<'_>) -> Result
         checks.extend(plausibility(v, g, canonical_u.as_deref().unwrap_or("")));
     }
     let mut interp = interpret(x.value, x.text_code, x.range, x.comparator);
+    if interp.is_none()
+        && x.value.is_none()
+        && let (Some(pv), Some(r)) = (x.printed_value, x.range)
+    {
+        interp = interpret_titre(pv, &r.text);
+    }
     let flag = text::printed_flag_code(x.printed_flag);
     if let Some(f @ ("HH" | "LL")) = flag
         && interp == Some(&f[..1])

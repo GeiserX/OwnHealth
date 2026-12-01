@@ -30,6 +30,7 @@ fn pt(day: &str, value: &str, lab: Option<&str>, method: Option<&str>) -> Point 
         id: Uuid::new_v4(),
         date: NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap_or_default(),
         value: Some(dec(value)),
+        comparator: None,
         canonical: Some(dec(value)),
         canonical_unit: Some("mg/dL".into()),
         printed_value: value.into(),

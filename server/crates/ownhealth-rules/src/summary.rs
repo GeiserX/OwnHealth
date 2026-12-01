@@ -1049,6 +1049,7 @@ mod tests {
             id: uuid::Uuid::nil(),
             date: chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap_or_default(),
             value: None,
+            comparator: None,
             canonical: None,
             canonical_unit: None,
             printed_value: String::new(),
@@ -1088,6 +1089,7 @@ mod tests {
             id: uuid::Uuid::nil(),
             date: chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap_or_default(),
             value: None,
+            comparator: None,
             canonical: None,
             canonical_unit: None,
             printed_value: String::new(),
@@ -1211,5 +1213,34 @@ mod tests {
             json!("nightly")
         );
         assert_eq!(m(json!({})), Value::Null);
+    }
+
+    #[test]
+    fn summary_point_keeps_comparator_and_localizes_decimal() {
+        let p = Point {
+            id: uuid::Uuid::nil(),
+            date: NaiveDate::from_ymd_opt(2026, 3, 1).unwrap_or_default(),
+            value: Some(num::parse("10.5").expect("dec")),
+            comparator: Some("<".into()),
+            canonical: None,
+            canonical_unit: None,
+            printed_value: "<10.5".into(),
+            unit: Some("UI/mL".into()),
+            unit_ucum: None,
+            ref_text: None,
+            ref_low: None,
+            ref_high: None,
+            flag: Some("N".into()),
+            loinc: None,
+            method: None,
+            lab: None,
+            src: "src_1".into(),
+            src_label: None,
+            src_kind: "manual".into(),
+            derivation: String::new(),
+        };
+        assert_eq!(p.shown(), "<10.5");
+        assert_eq!(point(&p, "es")["value"], json!("<10,5"));
+        assert_eq!(point(&p, "en")["value"], json!("<10.5"));
     }
 }

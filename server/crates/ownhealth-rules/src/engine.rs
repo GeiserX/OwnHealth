@@ -65,6 +65,7 @@ pub struct Point {
     pub date: NaiveDate,
     /// value_num, the printed number parsed
     pub value: Option<Decimal>,
+    pub comparator: Option<String>,
     pub canonical: Option<Decimal>,
     pub canonical_unit: Option<String>,
     pub printed_value: String,
@@ -89,7 +90,10 @@ pub struct Point {
 
 impl Point {
     pub fn shown(&self) -> String {
-        self.value.as_ref().map_or_else(|| self.printed_value.clone(), num)
+        match self.value.as_ref() {
+            Some(v) => format!("{}{}", self.comparator.as_deref().unwrap_or(""), num(v)),
+            None => self.printed_value.clone(),
+        }
     }
 
     pub fn comparable(&self) -> Option<Decimal> {
@@ -299,7 +303,7 @@ async fn load_points(
         where_.push("(o.alias_group = any($4) or o.loinc = any($5))".into());
     }
     let sql = format!(
-        "select o.id, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_canonical, o.unit_canonical, \
+        "select o.id, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_cmp, o.value_canonical, o.unit_canonical, \
          o.printed_value, o.printed_unit, o.unit_ucum, o.printed_ref_range, o.ref_low, o.ref_high, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
          cardinality(o.sensitivity) > 0 as sensitive, s.label, s.kind as src_kind, d.provider_name as lab \
@@ -337,6 +341,7 @@ async fn load_points(
             id: r.try_get("id")?,
             date: effective.date_naive(),
             value: r.try_get("value_num")?,
+            comparator: r.try_get("value_cmp")?,
             canonical: r.try_get("value_canonical")?,
             canonical_unit: r.try_get("unit_canonical")?,
             printed_value: r.try_get("printed_value")?,
@@ -912,7 +917,11 @@ pub async fn evaluate(
                 put(&mut markers, m);
                 continue;
             };
-            m.status = "ok";
+            m.status = if p.comparator.is_some() && p.flag.is_none() {
+                "nodata"
+            } else {
+                "ok"
+            };
             if let Some(win) = m.window_days
                 && (as_of - p.date).num_days() > win
             {

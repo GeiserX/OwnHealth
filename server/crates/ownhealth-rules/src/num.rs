@@ -113,17 +113,23 @@ pub fn count(n: i64, lang: &str) -> String {
 /// A plain printed number (`-1234.5`) as a person reading `lang` writes it, by its [`FORMATS`] row;
 /// any other text comes back as it is.
 pub fn localized(s: &str, lang: &str) -> String {
+    let (cmp, rest) = ["<=", ">=", "<", ">"]
+        .iter()
+        .find_map(|c| s.strip_prefix(c).map(|r| (*c, r)))
+        .unwrap_or(("", s));
     let f = ownhealth_core::langs::pick(FORMATS, lang);
-    let (sign, body) = match s.strip_prefix('-') {
-        Some(rest) => ("-", rest),
-        None => ("", s),
+    let (sign, body) = match rest.strip_prefix('-') {
+        Some(r) => ("-", r),
+        None => ("", rest),
     };
     let (int, frac) = body.split_once('.').unwrap_or((body, ""));
     let digits = |x: &str| x.chars().all(|c| c.is_ascii_digit());
     if int.is_empty() || !digits(int) || !digits(frac) || (body.contains('.') && frac.is_empty()) {
         return s.to_string();
     }
-    let mut out = String::from(sign);
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push_str(cmp);
+    out.push_str(sign);
     match f.group {
         Some((mark, from)) => out.push_str(&grouped(int, mark, from)),
         None => out.push_str(int),
