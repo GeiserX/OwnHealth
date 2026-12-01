@@ -1108,7 +1108,7 @@ async fn run(
             &audit_profile_handles,
         ));
     } else if spec.name == records::SPEC.name {
-        e.resource_type = Some("procedure".into());
+        e.resource_type = data["kind"].as_str().map(str::to_owned);
         e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
     } else if spec.name == activity::SPEC.name {
         e.resource_type = Some("timeline".into());
