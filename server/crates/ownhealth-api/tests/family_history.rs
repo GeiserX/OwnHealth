@@ -1015,7 +1015,7 @@ async fn editable_edge_maps_inaccessible_endpoints_to_404_and_propagates_db_erro
     assert_eq!(s, StatusCode::CREATED, "{edge}");
     let edge_id = edge["id"].as_str().expect("present").to_string();
 
-    // A caregiver without read:sensitive sees 404 when an endpoint is sensitive.
+    // A caregiver without read:sensitive is refused uniformly with 403 before edge lookup.
     let mut c = a.db.pool.acquire().await?;
     let cats = scope_set(["read:summary", "read:records"]);
     set_grant(
@@ -1035,6 +1035,18 @@ async fn editable_edge_maps_inaccessible_endpoints_to_404_and_propagates_db_erro
         "sam",
         "DELETE",
         &format!("/profiles/alex/family/edges/{edge_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+
+    // An authorized caller deleting a nonexistent edge gets 404 from editable_edge.
+    let missing_edge = Uuid::new_v4();
+    let (s, body) = send(
+        &a,
+        "alex",
+        "DELETE",
+        &format!("/profiles/alex/family/edges/{missing_edge}"),
         None,
     )
     .await?;
