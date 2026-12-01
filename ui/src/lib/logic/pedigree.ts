@@ -297,6 +297,7 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 	const hasConflictingExplicit = (child: Item) =>
 		!!child.child_of && (explicitByChild.get(child)?.some((p) => p.union !== child.child_of) ?? false);
 
+	const catalogBars: { y: number; lo: number; hi: number }[] = [];
 	const unions = [...new Set(items.flatMap((i) => [i.union, i.child_of]).filter((u): u is string => !!u))];
 	for (const u of unions) {
 		const members = items.filter((i) => i.union === u);
@@ -322,6 +323,7 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 		const hi = Math.max(...cx, drop?.x ?? -Infinity);
 		if (drop) segs.push({ x1: drop.x, y1: drop.y, x2: drop.x, y2: barY });
 		if (hi > lo) segs.push({ x1: lo, y1: barY, x2: hi, y2: barY });
+		catalogBars.push({ y: barY, lo, hi });
 		for (const x of cx) segs.push({ x1: x, y1: barY, x2: x, y2: cy - HALF });
 	}
 
@@ -332,8 +334,17 @@ export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, h
 		if (child.child_of && !hasConflictingExplicit(child)) continue;
 		const cx = xs.get(child) ?? 0;
 		const cy = yOf(child.gen);
-		const barY = cy - HALF - 22;
+		const baseBarY = cy - HALF - 22;
 		const sameGen = parents.every((p) => p.gen === parents[0].gen);
+		const attachXs =
+			parents.length === 2 && sameGen
+				? [(Math.min(...parents.map((p) => xs.get(p) ?? 0)) + Math.max(...parents.map((p) => xs.get(p) ?? 0))) / 2]
+				: parents.map((p) => xs.get(p) ?? 0);
+		const expLo = Math.min(cx, ...attachXs);
+		const expHi = Math.max(cx, ...attachXs);
+		// Route explicit bars on a separate height when they would touch or overlap a catalog bar.
+		const touchesCatalog = catalogBars.some((b) => b.y === baseBarY && expLo <= b.hi && expHi >= b.lo);
+		const barY = touchesCatalog ? cy - HALF - 12 : baseBarY;
 		if (parents.length === 2 && sameGen) {
 			const py = yOf(parents[0].gen);
 			const px = parents.map((p) => xs.get(p) ?? 0);
