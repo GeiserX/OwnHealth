@@ -36,7 +36,8 @@ re!(
     r"^(?:negativ[oa]|positiv[oa]|negative|positive|negatif|positif|negativ|positiv)\s*[: ]?\s*\(?\s*(?:[<>≤≥=]{1,2}\s*)?\d+\s*[/:]\s*\d+\s*\)?$"
 );
 
-fn is_titre(text: &str) -> bool {
+/// A complete titre, with an optional comparator or qualitative label.
+pub fn is_titre(text: &str) -> bool {
     TITRE.find(text).is_some_and(|m| m.range() == (0..text.len())) || LABELLED_TITRE.is_match(text)
 }
 
@@ -45,11 +46,15 @@ pub(crate) fn is_literal_result(printed: &str) -> bool {
     let folded = fold(printed);
     let trimmed = FLAG_TAIL.replace_all(&folded, "");
     let text = trimmed.trim();
-    is_titre(text)
-        || text
-            .strip_suffix(')')
-            .and_then(|s| s.split_once('('))
-            .is_some_and(|(token, qualifier)| text_code(token.trim_end()).is_some() && !qualifier.trim().is_empty())
+    is_titre(text) || result_annotation(text).is_some()
+}
+
+/// A parenthesized note following a qualitative result or a titre.
+pub fn result_annotation(printed: &str) -> Option<&str> {
+    let (base, note) = printed.trim().strip_suffix(')')?.rsplit_once('(')?;
+    let base = fold(base);
+    let note = note.trim();
+    (!note.is_empty() && (text_code(&base).is_some() || is_titre(&base))).then_some(note)
 }
 
 /// folded prefix -> comparator, longest first where they overlap
@@ -250,7 +255,7 @@ pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
             reason: None,
         };
     }
-    if is_titre(f) {
+    if is_titre(f) || result_annotation(f).is_some() {
         return Parsed {
             value: None,
             comparator: None,
@@ -641,6 +646,14 @@ mod tests {
         for printed in ["inferior a 1/80", "1/40 - 1/80"] {
             assert!(parse_range(printed, "es", None).is_empty(), "{printed}");
         }
+    }
+
+    #[test]
+    fn annotated_qualitative_titre_is_one_literal_result() {
+        let printed = "Positivo 1/320 (AC-4)";
+        assert!(is_literal_result(printed));
+        let parsed = parse_value(printed, "es", None);
+        assert_eq!((parsed.value, parsed.comparator, parsed.reason), (None, None, None));
     }
 
     #[test]

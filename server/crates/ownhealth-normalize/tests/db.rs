@@ -908,3 +908,75 @@ async fn test_rederive_job() -> R {
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn hospital_immunology_uses_the_printed_analyte_and_text_result() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    for value in ["Negativo (AC-0)", "Positivo 1/320 (AC-4)"] {
+        let row = row_with(
+            &mut tx,
+            &f,
+            "Ac. Anti-Nucleares (Hep-2) IFA",
+            value,
+            None,
+            None,
+            Opt::default(),
+        )
+        .await?;
+        assert_eq!(row.observation.alias_group, "ana_hep2");
+        assert_eq!(row.observation.loinc.as_deref(), Some("59069-5"));
+        assert_eq!(row.observation.method.as_deref(), Some("hep2-ifa"));
+        assert_eq!(row.observation.value_text.as_deref(), Some(value));
+        assert_eq!(row.observation.value_num, None);
+    }
+    let panel = row_with(
+        &mut tx,
+        &f,
+        "Ac. asociados a Hepatopatías y Gastropatías (ANOES)",
+        "Negativo",
+        None,
+        None,
+        Opt::default(),
+    )
+    .await?;
+    assert_eq!(panel.observation.alias_group, "anoes");
+    assert_eq!(panel.observation.loinc, None);
+    assert_eq!(panel.observation.value_code.as_deref(), Some("negative"));
+    assert_eq!(panel.observation.value_num, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_negative_urine_strip_keeps_numeric_reference_as_printed_text() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let r = row_with(
+        &mut tx,
+        &f,
+        "Glucosa en orina",
+        "Negativo",
+        None,
+        Some("0 - 15"),
+        Opt::default(),
+    )
+    .await?;
+    assert_eq!(r.observation.value_code.as_deref(), Some("negative"));
+    assert_eq!(r.observation.value_num, None);
+    assert_eq!(r.observation.printed_ref_range.as_deref(), Some("0 - 15"));
+    assert_eq!((r.observation.ref_low, r.observation.ref_high), (None, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_glucose_value_cannot_auto_accept() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let r = row(&mut tx, &f, "Glucosa", "12O", "mg/dL", Some("70 - 100")).await?;
+    assert_eq!(r.observation.value_num, None);
+    assert!(has(&r, "implausible"));
+    Ok(())
+}

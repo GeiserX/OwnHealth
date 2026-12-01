@@ -159,3 +159,5 @@ zinc	ug/dL	umol/L	ug/dL	10	1000	Zinc	Zinc
 copper	ug/dL	umol/L	ug/dL	5	1000	Copper	Cobre
 sodium_blood	mmol/L	mmol/L	mmol/L	90	200	Sodium (whole blood)	Sodio (sangre)
 potassium_blood	mmol/L	mmol/L	mmol/L	1	12	Potassium (whole blood)	Potasio (sangre)
+ana_hep2						Antinuclear antibodies (HEp-2 IFA)	Anticuerpos antinucleares (HEp-2 IFA)
+anoes						Liver and gastric autoantibody panel (ANOES)	Panel de autoanticuerpos hepáticos y gástricos (ANOES)
