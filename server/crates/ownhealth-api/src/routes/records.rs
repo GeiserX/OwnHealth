@@ -19,8 +19,10 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZon
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::lifecycle::VersionView;
 use ownhealth_core::observations::{
-    CommitOptions, EffectivePrecision, commit_observation, get_observation, supersede_observation_with_precision,
+    CommitOptions, EffectivePrecision, category_scope, commit_observation, correct_observation, get_observation,
+    get_observation_for_profile,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
@@ -40,6 +42,7 @@ use crate::extract::Caller;
 pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/profiles/{p}/records/{kind}", get(list).post(add))
+        .route("/profiles/{p}/records/{kind}/{record_id}", get(read))
         .route("/profiles/{p}/records/{kind}/{record_id}/correct", post(correct))
         .route("/profiles/{p}/records/{kind}/{record_id}/retract", post(retract))
         .route("/profiles/{p}/manual-observations", post(manual_observation))
@@ -219,7 +222,7 @@ fn id_of(r: &Map<String, Value>) -> String {
 }
 
 async fn writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Permission, ApiError> {
-    caller.require(conn, p, None, Some("write")).await
+    Ok(caller.require(conn, p, None, Some("write")).await?.own_only())
 }
 
 fn model(
@@ -279,11 +282,7 @@ fn record_fields(kind: &str) -> &'static [(&'static str, Field, bool)] {
             ("text", Str, true),
             CODED[0],
             CODED[1],
-            (
-                "clinical_status",
-                Status(&["active", "recurrence", "relapse", "inactive", "remission", "resolved"]),
-                false,
-            ),
+            ("clinical_status", Status(rec::CONDITION_STATUSES), false),
             (
                 "verification_status",
                 Literal(&[
@@ -324,7 +323,7 @@ fn record_fields(kind: &str) -> &'static [(&'static str, Field, bool)] {
             CODED[1],
             ("criticality", OptLiteral(&["low", "high", "unable-to-assess"]), false),
             ("reaction_text", OptStr, false),
-            ("clinical_status", Status(&["active", "inactive", "resolved"]), false),
+            ("clinical_status", Status(rec::ALLERGY_STATUSES), false),
             (
                 "verification_status",
                 Status(&ownhealth_core::fhir::ALLERGY_VERIFICATION),
@@ -465,18 +464,6 @@ fn lax_record(
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
-fn same_attested_identity(record: &RecordIn, previous: &Map<String, Value>) -> bool {
-    let (field, text, system, code) = match record {
-        RecordIn::Condition(r) => ("text", &r.text, &r.code_system, &r.code),
-        RecordIn::Allergy(r) => ("substance", &r.substance, &r.code_system, &r.code),
-        _ => return false,
-    };
-    let stored = |field| previous.get(field).and_then(Value::as_str);
-    stored(field).map(str::trim) == Some(text.trim())
-        && stored("code_system") == system.as_deref()
-        && stored("code") == code.as_deref()
-}
-
 async fn manual_src(
     conn: &mut PgConnection,
     principal: &Principal,
@@ -496,7 +483,7 @@ async fn manual_src(
             .as_bool()
             .ok_or_else(|| bad_input("doctor_confirmed must be a boolean."))?
     } else if let Some(id) = previous
-        .filter(|r| same_attested_identity(record, r))
+        .filter(|r| record.same_attested_identity(r))
         .and_then(|r| r.get("src_id"))
         .and_then(Value::as_str)
     {
@@ -530,10 +517,15 @@ async fn owned(
     record_id: Uuid,
     perm: &Permission,
 ) -> Result<Map<String, Value>, ApiError> {
-    match rec::get_record(conn, kind, record_id).await? {
-        Some(row) if row.get("profile_id") == Some(&json!(perm.profile.id.to_string())) => Ok(row),
-        _ => Err(unknown("No such record.")),
-    }
+    rec::get_record_for_profile(
+        conn,
+        kind,
+        record_id,
+        perm.profile.id,
+        perm.may_read_sensitive("read:records"),
+    )
+    .await?
+    .ok_or_else(|| unknown("No such record."))
 }
 
 async fn fetch(conn: &mut PgConnection, kind: &str, id: Uuid) -> Result<Map<String, Value>, ApiError> {
@@ -544,7 +536,12 @@ async fn fetch(conn: &mut PgConnection, kind: &str, id: Uuid) -> Result<Map<Stri
 
 /// Records as the routes answer them. A medicine or supplement also lists its label photos
 /// (`labels`: document ids, newest first).
-async fn records_out(conn: &mut PgConnection, kind: &str, rows: &[Map<String, Value>]) -> Result<Vec<Value>, ApiError> {
+async fn records_out(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    kind: &str,
+    rows: &[Map<String, Value>],
+) -> Result<Vec<Value>, ApiError> {
     let mut out: Vec<Value> = rows.iter().map(|r| record_out(kind, r)).collect();
     if matches!(kind, "condition" | "allergy") {
         let ids: Vec<_> = rows
@@ -568,7 +565,7 @@ async fn records_out(conn: &mut PgConnection, kind: &str, rows: &[Map<String, Va
     }
     if kind == "medication" {
         let ids: Vec<Uuid> = rows.iter().filter_map(|r| Uuid::parse_str(&id_of(r)).ok()).collect();
-        let labels = rec::labels_of(conn, &ids).await?;
+        let labels = rec::visible_labels(conn, perm, &ids).await?;
         for (row, o) in rows.iter().zip(out.iter_mut()) {
             // the person's reason is free text: a reader (an agent over the API too) gets it marked
             if let Some(r) = row
@@ -589,9 +586,9 @@ async fn records_out(conn: &mut PgConnection, kind: &str, rows: &[Map<String, Va
     Ok(out)
 }
 
-async fn one_out(conn: &mut PgConnection, kind: &str, id: Uuid) -> Result<Value, ApiError> {
+async fn one_out(conn: &mut PgConnection, perm: &Permission, kind: &str, id: Uuid) -> Result<Value, ApiError> {
     let row = fetch(conn, kind, id).await?;
-    let mut out = records_out(conn, kind, std::slice::from_ref(&row)).await?;
+    let mut out = records_out(conn, perm, kind, std::slice::from_ref(&row)).await?;
     Ok(out.pop().unwrap_or(Value::Null))
 }
 
@@ -628,30 +625,47 @@ async fn list(
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let sensitive = perm.may_read_sensitive("read:records");
-    let mut rows = rec::list_records(&mut tx, kind, perm.profile.id, None, sensitive).await?;
+    let view = if history {
+        VersionView::All
+    } else {
+        VersionView::Current
+    };
+    let mut rows = rec::list_record_versions(&mut tx, kind, perm.profile.id, None, sensitive, view).await?;
     if history {
-        let seen: Vec<String> = rows.iter().map(id_of).collect();
-        let mut older = Vec::new();
-        for r in &rows {
-            let Ok(id) = Uuid::parse_str(&id_of(r)) else { continue };
-            for h in rec::record_history(&mut tx, kind, id).await? {
-                // an earlier version keeps its own sensitivity, whatever a correction changed
-                let hidden = !sensitive
-                    && h.get("sensitivity")
-                        .and_then(Value::as_array)
-                        .is_some_and(|s| !s.is_empty());
-                if !hidden && !seen.contains(&id_of(&h)) {
-                    older.push(h);
-                }
-            }
-        }
-        rows.extend(older);
+        // The app has always shown its current versions ahead of the history.
+        rows.sort_by_key(|row| row["status"] != "current");
     }
     let ids: Vec<String> = rows.iter().map(id_of).collect();
     audit(&mut tx, &caller.0, &perm, "read", kind, &ids).await?;
-    let items = records_out(&mut tx, kind, &rows).await?;
+    let items = records_out(&mut tx, &perm, kind, &rows).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({ "items": items }))))
+}
+
+async fn read(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, kind, record_id)): Path<(String, String, String)>,
+) -> Answer {
+    let kind = kind_param(&kind)?;
+    let record_id = uuid_param(&["path", "record_id"], &record_id)?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
+    let row = owned(&mut tx, kind, record_id, &perm).await?;
+    if row["status"] == "provisional" {
+        return Err(unknown("No such record.").into());
+    }
+    let mut result = records_out(&mut tx, &perm, kind, &[row]).await?;
+    audit(&mut tx, &caller.0, &perm, "read", kind, &[record_id.to_string()]).await?;
+    tx.commit().await?;
+    Ok((StatusCode::OK, Json(result.pop().unwrap_or(Value::Null))))
+}
+
+fn check_sensitivity(record: &RecordIn, perm: &Permission) -> Result<(), ApiError> {
+    if !record.common().sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
+        return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
+    }
+    Ok(())
 }
 
 async fn add(
@@ -665,10 +679,11 @@ async fn add(
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
     let record = model(kind, perm.profile.id, &body, None)?;
+    check_sensitivity(&record, &perm)?;
     let src = manual_src(&mut tx, &caller.0, &record, &body, None).await?;
     let committed = rec::add_record(&mut tx, &record, &src, RecordOptions::new("person")).await?;
     audit(&mut tx, &caller.0, &perm, "write", kind, &[committed.id.to_string()]).await?;
-    let row = one_out(&mut tx, kind, committed.id).await?;
+    let row = one_out(&mut tx, &perm, kind, committed.id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
@@ -682,11 +697,14 @@ async fn correct(
 ) -> Answer {
     let kind = kind_param(&kind)?;
     let record_id = uuid_param(&["path", "record_id"], &record_id)?;
-    let body = body_object(body)?;
+    let mut body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
     let previous = owned(&mut tx, kind, record_id, &perm).await?;
+    body.entry("sensitivity")
+        .or_insert_with(|| previous["sensitivity"].clone());
     let record = model(kind, perm.profile.id, &body, Some(&previous))?;
+    check_sensitivity(&record, &perm)?;
     let src = manual_src(&mut tx, &caller.0, &record, &body, Some(&previous)).await?;
     let reason = body
         .get("reason")
@@ -695,10 +713,19 @@ async fn correct(
             || "corrected".to_string(),
             |r| ownhealth_ingest_structured::py::py_str(Some(r)),
         );
-    let committed = rec::supersede_record(&mut tx, record_id, &record, &src, "person", &reason).await?;
+    let committed = rec::supersede_record_with_decision(
+        &mut tx,
+        record_id,
+        &record,
+        &src,
+        "person",
+        &reason,
+        !body.contains_key("decision"),
+    )
+    .await?;
     let ids = [record_id.to_string(), committed.id.to_string()];
     audit(&mut tx, &caller.0, &perm, "correct", kind, &ids).await?;
-    let row = one_out(&mut tx, kind, committed.id).await?;
+    let row = one_out(&mut tx, &perm, kind, committed.id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
@@ -748,7 +775,7 @@ async fn retract(
     owned(&mut tx, kind, record_id, &perm).await?;
     rec::retract_record(&mut tx, kind, record_id, reason.trim()).await?;
     audit(&mut tx, &caller.0, &perm, "retract", kind, &[record_id.to_string()]).await?;
-    let row = one_out(&mut tx, kind, record_id).await?;
+    let row = one_out(&mut tx, &perm, kind, record_id).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(row)))
 }
@@ -1189,12 +1216,18 @@ async fn manual_observation(
     if let Some(why) = why {
         return Err(bad_input(why).into());
     }
-    if let Some(old) = body.corrects {
-        match get_observation(&mut tx, old).await? {
-            Some(o) if o.profile_id == perm.profile.id => {}
-            _ => return Err(unknown("No such observation.").into()),
-        }
-    }
+    let previous = if let Some(id) = body.corrects {
+        let row = get_observation_for_profile(&mut tx, perm.profile.id, id)
+            .await?
+            .filter(|row| {
+                let scope = category_scope(&row.category);
+                perm.has(scope) && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
+            })
+            .ok_or_else(|| unknown("No such observation."))?;
+        Some(row)
+    } else {
+        None
+    };
     let Some(user_id) = caller.0.user_id else {
         return Err(ApiError::unauthenticated().into());
     };
@@ -1212,15 +1245,15 @@ async fn manual_observation(
             printed_name: body.name.trim(),
             printed_value: body.value.trim(),
             printed_unit: unit,
-            printed_range: None,
+            printed_range: previous.as_ref().and_then(|row| row.printed_ref_range.as_deref()),
             printed_flag: None,
             effective_at,
             lang: &lang,
-            specimen: None,
+            specimen: previous.as_ref().and_then(|row| row.specimen.as_deref()),
             provider: None,
             loinc: body.loinc.as_deref(),
-            method: None,
-            document_id: None,
+            method: previous.as_ref().and_then(|row| row.method.as_deref()),
+            document_id: previous.as_ref().and_then(|row| row.document_id),
         },
     )
     .await?
@@ -1228,8 +1261,12 @@ async fn manual_observation(
     obs.source_kind = "self_reported".into();
     obs.document_id = None;
     obs.candidate_row_id = None;
-    if let Some(c) = body.category.as_deref().filter(|c| !c.is_empty()) {
-        obs.category = c.into();
+    let category = body
+        .category
+        .as_deref()
+        .or_else(|| previous.as_ref().map(|row| row.category.as_str()));
+    if let Some(category) = category {
+        obs.category = category.into();
     }
     if let Some(l) = body.loinc.as_deref().filter(|l| !l.is_empty()) {
         obs.loinc = Some(l.into());
@@ -1247,20 +1284,15 @@ async fn manual_observation(
         label: Some("manual".into()),
         ..SrcIn::manual(Some(user_id))
     });
-    let committed = match body.corrects {
-        Some(old_id) => {
+    let committed = match previous {
+        Some(previous) => {
+            if !previous.sensitivity.is_empty() && !perm.may_read_sensitive(category_scope(&obs.category)) {
+                return Err(
+                    ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into(),
+                );
+            }
             let reason = body.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("corrected");
-            supersede_observation_with_precision(
-                &mut tx,
-                old_id,
-                &obs,
-                &src,
-                "person",
-                reason,
-                Some(user_id),
-                body.effective_precision,
-            )
-            .await?
+            correct_observation(&mut tx, &previous, obs, &src, reason, user_id, body.effective_precision).await?
         }
         None => {
             commit_observation(
@@ -1276,11 +1308,14 @@ async fn manual_observation(
             .await?
         }
     };
+    let row = get_observation(&mut tx, committed.id)
+        .await?
+        .ok_or_else(|| unknown("No such observation."))?;
     if let Some(note) = body.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         let text: String = note.chars().take(4000).collect();
         sqlx::query(
-            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id) \
-             values ($1, 'journal', 'person', $2, $3, $4, $5, $6, $4)",
+            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity) \
+             values ($1, 'journal', 'person', $2, $3, $4, $5, $6, $4, $7)",
         )
         .bind(perm.profile.id)
         .bind(user_id)
@@ -1288,6 +1323,7 @@ async fn manual_observation(
         .bind(&committed.src_id)
         .bind(text)
         .bind(effective_at)
+        .bind(&row.sensitivity)
         .execute(&mut *tx)
         .await?;
     }
@@ -1300,9 +1336,6 @@ async fn manual_observation(
         &[committed.id.to_string()],
     )
     .await?;
-    let row = get_observation(&mut tx, committed.id)
-        .await?
-        .ok_or_else(|| unknown("No such observation."))?;
     tx.commit().await?;
     Ok((
         StatusCode::CREATED,

@@ -12,6 +12,7 @@ use sqlx::AssertSqlSafe;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::access::Permission;
 use crate::error::{Error, Result};
 use crate::lifecycle;
 use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
@@ -352,6 +353,20 @@ impl RecordIn {
         }
     }
 
+    /// Whether this correction preserves the identity of the condition or allergy attested to
+    /// by the previous source. The caller still checks the source's attestation and authority.
+    pub fn same_attested_identity(&self, previous: &Map<String, Value>) -> bool {
+        let (field, text, system, code) = match self {
+            Self::Condition(r) => ("text", &r.text, &r.code_system, &r.code),
+            Self::Allergy(r) => ("substance", &r.substance, &r.code_system, &r.code),
+            _ => return false,
+        };
+        let stored = |field| previous.get(field).and_then(Value::as_str);
+        stored(field).map(str::trim) == Some(text.trim())
+            && stored("code_system") == system.as_deref()
+            && stored("code") == code.as_deref()
+    }
+
     fn build_fhir(&self) -> Value {
         match self {
             RecordIn::Condition(r) => crate::fhir::condition(r),
@@ -379,6 +394,126 @@ impl RecordIn {
         m.shift_remove("fhir");
         Ok(m)
     }
+}
+
+/// Writable typed fields plus the common timing and sensitivity fields. Linked document
+/// handles are resolved separately by the caller.
+pub fn editable_fields(kind: &str) -> Result<impl Iterator<Item = &'static str>> {
+    let specific: &[&str] = match kind {
+        "condition" => &[
+            "text",
+            "code_system",
+            "code",
+            "clinical_status",
+            "verification_status",
+            "onset",
+            "abatement",
+        ],
+        "medication" => &[
+            "kind",
+            "name",
+            "ingredient",
+            "strength",
+            "dose_text",
+            "code_system",
+            "code",
+            "started",
+            "stopped",
+            "med_status",
+            "reason_text",
+            "schedule_text",
+            "prescriber",
+            "codes",
+            "decision",
+            "decision_reason",
+            "decision_on",
+        ],
+        "allergy" => &[
+            "substance",
+            "code_system",
+            "code",
+            "criticality",
+            "reaction_text",
+            "clinical_status",
+            "verification_status",
+        ],
+        "immunization" => &["vaccine", "code_system", "code", "occurred", "dose_number", "lot"],
+        "procedure" => &["text", "code_system", "code", "performed"],
+        "visit" => &["class", "provider_name", "period_start", "period_end", "reason_text"],
+        _ => return Err(Error::Invalid("Unknown record kind.".into())),
+    };
+    Ok(specific.iter().copied().chain(["effective_at", "sensitivity"]))
+}
+
+pub const CONDITION_STATUSES: &[&str] = &["active", "recurrence", "relapse", "inactive", "remission", "resolved"];
+pub const ALLERGY_STATUSES: &[&str] = &["active", "inactive", "resolved"];
+
+/// Validate a reviewed add or correction from its explicit fields. The previous version comes
+/// from the scoped reader. Unmentioned fields survive, and null clears a nullable field.
+pub fn prepare_record_patch(
+    kind: &str,
+    profile_id: Uuid,
+    previous: Option<&Map<String, Value>>,
+    patch: &Map<String, Value>,
+) -> Result<RecordIn> {
+    let invalid = || Error::Invalid("Invalid record fields.".into());
+    let fields: Vec<_> = editable_fields(kind)?.collect();
+    if patch.is_empty() || patch.keys().any(|key| !fields.contains(&key.as_str())) {
+        return Err(invalid());
+    }
+    let stored = |field: &str| previous.and_then(|row| row.get(field));
+    let mut merged: Map<String, Value> = fields
+        .into_iter()
+        .filter_map(|field| stored(field).map(|value| (field.to_owned(), value.clone())))
+        .collect();
+    for (field, value) in patch {
+        let valid = match (field.as_str(), value) {
+            (_, Value::Null) => field != "period_start",
+            ("effective_at" | "period_start" | "period_end", Value::String(time)) => {
+                DateTime::parse_from_rfc3339(time).is_ok()
+            }
+            (
+                "onset" | "abatement" | "started" | "stopped" | "occurred" | "performed" | "decision_on",
+                Value::String(date),
+            ) => NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .is_ok_and(|parsed| parsed.format("%Y-%m-%d").to_string() == *date),
+            ("clinical_status", Value::String(status)) => {
+                let allowed = if kind == "condition" {
+                    CONDITION_STATUSES
+                } else {
+                    ALLERGY_STATUSES
+                };
+                allowed.contains(&status.as_str()) || stored(field) == Some(value)
+            }
+            ("verification_status", Value::String(status)) if kind == "allergy" => {
+                crate::fhir::ALLERGY_VERIFICATION.contains(&status.as_str()) || stored(field) == Some(value)
+            }
+            ("dose_number", _) => value.as_i64().is_some_and(|n| (1..=99).contains(&n)) || stored(field) == Some(value),
+            ("codes", Value::Array(codes)) => codes.iter().all(valid_med_code),
+            (_, Value::String(text)) => valid_patch_text(text),
+            _ => true, // The typed model checks types, enum values and nested sensitivity.
+        };
+        if !valid {
+            return Err(invalid());
+        }
+        merged.insert(field.clone(), value.clone());
+    }
+    merged.insert("profile_id".into(), serde_json::json!(profile_id));
+    RecordIn::from_json(kind, Value::Object(merged)).map_err(|_| invalid())
+}
+
+fn valid_med_code(value: &Value) -> bool {
+    value.as_object().is_some_and(|code| {
+        code.iter().all(|(key, value)| match key.as_str() {
+            "code" => value.as_str().is_some_and(valid_patch_text),
+            "system" | "display" => value.is_null() || value.as_str().is_some_and(valid_patch_text),
+            _ => false,
+        })
+    })
+}
+
+fn valid_patch_text(text: &str) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= 500 && !text.contains('\0')
 }
 
 /// The SQL type a record column is cast to from its JSON text (`jsonb_populate_record` would need
@@ -475,6 +610,20 @@ pub async fn supersede_record(
     accepted_by: &str,
     reason: &str,
 ) -> Result<Committed> {
+    supersede_record_with_decision(conn, old_id, new, src, accepted_by, reason, true).await
+}
+
+/// Version a record. An explicit decision patch is authoritative, including a null that clears it.
+/// Legacy full-record writers carry the previous decision when the replacement has no decision fields.
+pub async fn supersede_record_with_decision(
+    conn: &mut PgConnection,
+    old_id: Uuid,
+    new: &RecordIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    reason: &str,
+    retain_decision: bool,
+) -> Result<Committed> {
     let table = new.table();
     // One transaction (a savepoint inside the caller's), as in `supersede_observation`.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
@@ -489,7 +638,9 @@ pub async fn supersede_record(
     // without it) keeps the person's recorded decision, as the label photos below do.
     let carried;
     let new = match new {
-        RecordIn::Medication(m) if m.decision.is_none() && m.decision_reason.is_none() && m.decision_on.is_none() => {
+        RecordIn::Medication(m)
+            if retain_decision && m.decision.is_none() && m.decision_reason.is_none() && m.decision_on.is_none() =>
+        {
             let text = |k: &str| old.get(k).and_then(Value::as_str).map(str::to_string);
             let mut m = m.clone();
             m.decision = text("decision");
@@ -549,6 +700,25 @@ pub async fn labels_of(conn: &mut PgConnection, medication_ids: &[Uuid]) -> Resu
     .await?)
 }
 
+/// Label photos that the caller can open on this profile.
+pub async fn visible_labels(
+    conn: &mut PgConnection,
+    permission: &Permission,
+    medication_ids: &[Uuid],
+) -> Result<Vec<(Uuid, Vec<Uuid>)>> {
+    let mut labels = labels_of(conn, medication_ids).await?;
+    for (_, documents) in &mut labels {
+        let mut visible = Vec::with_capacity(documents.len());
+        for &document_id in documents.iter() {
+            if crate::documents::file_opens(conn, permission, document_id).await? {
+                visible.push(document_id);
+            }
+        }
+        *documents = visible;
+    }
+    Ok(labels)
+}
+
 pub async fn retract_record(conn: &mut PgConnection, kind: &str, record_id: Uuid, reason: &str) -> Result<()> {
     lifecycle::retract(conn, table_of(kind)?, record_id, reason).await
 }
@@ -559,6 +729,26 @@ pub async fn get_record(conn: &mut PgConnection, kind: &str, record_id: Uuid) ->
         table_of(kind)?
     )))
     .bind(record_id)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(pyjson::row_to_json).transpose()
+}
+
+/// Read one version on this profile. Unavailable and sensitive versions have the same result.
+pub async fn get_record_for_profile(
+    conn: &mut PgConnection,
+    kind: &str,
+    record_id: Uuid,
+    profile_id: Uuid,
+    include_sensitive: bool,
+) -> Result<Option<Map<String, Value>>> {
+    let table = table_of(kind)?;
+    let row = sqlx::query(AssertSqlSafe(format!(
+        "select * from {table} where id = $1 and profile_id = $2 and ($3 or sensitivity = '{{}}')"
+    )))
+    .bind(record_id)
+    .bind(profile_id)
+    .bind(include_sensitive)
     .fetch_optional(conn)
     .await?;
     row.as_ref().map(pyjson::row_to_json).transpose()
@@ -588,6 +778,40 @@ pub async fn list_records(
         .fetch_all(conn)
         .await?;
     rows.iter().map(pyjson::row_to_json).collect()
+}
+
+/// Read approved versions in recorded order, without requiring a current successor to find history.
+pub async fn list_record_versions(
+    conn: &mut PgConnection,
+    kind: &str,
+    profile_id: Uuid,
+    as_of: Option<DateTime<Utc>>,
+    include_sensitive: bool,
+    view: lifecycle::VersionView,
+) -> Result<Vec<Map<String, Value>>> {
+    let table = table_of(kind)?;
+    let predicate = view.predicate("$2");
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "select * from {table} where profile_id = $1 and {predicate} \
+         and ($3 or sensitivity = '{{}}') order by recorded_at desc, id"
+    )))
+    .bind(profile_id)
+    .bind(as_of)
+    .bind(include_sensitive)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            use sqlx::Row;
+            let mut data = pyjson::row_to_json(row)?;
+            if lifecycle::left_after(row.try_get("superseded_at")?, as_of) {
+                data["status"] = Value::String("current".into());
+                data["status_reason"] = Value::Null;
+                data["superseded_at"] = Value::Null;
+            }
+            Ok(data)
+        })
+        .collect()
 }
 
 fn date_of(row: &Map<String, Value>, key: &str) -> Option<NaiveDate> {
