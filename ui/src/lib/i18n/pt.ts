@@ -36,6 +36,7 @@ export const pt: Table = {
 	cp_no_visits: "Não há consultas disponíveis para associar.",
 	cp_no_courses: "Não há tomas de suplementos atuais disponíveis para associar.",
 	cp_link_unavailable: "O registo associado está indisponível.",
+	cp_link_read_only: "Só quem pode ver todos os registos pode alterar esta ligação. Podes retirar esta versão e adicionar uma nova.",
 	cp_retract_note: "O registo e o teu motivo ficam no histórico de versões.",
 	cp_reason_required: "É necessário um motivo para retirar este registo.",
 	cp_required_appointment: "O título e a data e hora de início são obrigatórios.",

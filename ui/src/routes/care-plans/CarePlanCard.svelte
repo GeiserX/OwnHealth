@@ -4,7 +4,7 @@
 	import { listRecords } from '#lib/api/manage';
 	import type { ProfileSummary, RecordOut } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
-	import { Loader } from '#lib/components/pages1/util.svelte';
+	import { errText, Loader } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { linkedId, linkTargets, splitVersions } from './care-plans';
@@ -101,7 +101,7 @@
 					{@render field('cp_start_date', row.starts_on ? dateOnly.format(new Date(row.starts_on)) : null)}
 					{@render field('me_f_end', row.ends_on ? dateOnly.format(new Date(row.ends_on)) : null)}
 				{/if}
-				{#if link && (target || !links.loading)}
+				{#if link && (target || (!links.loading && !links.error))}
 					<div>
 						<dt>{t(isAppointment ? 'cp_linked_visit' : 'cp_linked_course')}</dt>
 						<dd>
@@ -143,6 +143,12 @@
 	{:else if rows.loading && !rows.data}
 		<div class="dim" role="status">{t('loading')}</div>
 	{:else if rows.data}
+		{#if links.error}
+			<div class="p2row">
+				<span class="p2err" role="alert">{errText(links.error)}</span>
+				<button type="button" class="btn sm" onclick={loadLinks}>{t('retry')}</button>
+			</div>
+		{/if}
 		{#if appointments}
 			<section aria-labelledby="care-planned">
 				<h3 id="care-planned">{t('cp_planned_appointments')}</h3>
@@ -186,6 +192,7 @@
 					{kind}
 					row={editor.row}
 					retracting={editor.retracting ?? false}
+					canChangeLink={!editor.row || editSensitive}
 					{targets}
 					loadingLinks={links.loading}
 					linkError={links.error}

@@ -80,7 +80,13 @@ const SOURCES: &[(&str, Source)] = &[
     ("session_report", |_| Box::pin(async { session_report_words() })),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
-    ("care_plans", |_| Box::pin(async { dict_words("cp_") })),
+    ("care_plans", |_| {
+        Box::pin(async {
+            let mut words = dict_words("cp_")?;
+            words.push(ownhealth_api::routes::care_plans::phrases());
+            Ok(words)
+        })
+    }),
     ("mcp_v2_review", |_| {
         Box::pin(async {
             let mut words = dict_words("i2_mc_")?;

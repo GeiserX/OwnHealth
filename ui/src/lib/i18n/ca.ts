@@ -36,6 +36,7 @@ export const ca: Table = {
 	cp_no_visits: "No hi ha visites disponibles per vincular.",
 	cp_no_courses: "No hi ha preses de suplements disponibles per vincular.",
 	cp_link_unavailable: "El registre vinculat no està disponible.",
+	cp_link_read_only: "Només qui pot veure tots els registres pot canviar aquest enllaç. Pots retirar aquesta versió i afegir-ne una de nova.",
 	cp_retract_note: "El registre i el teu motiu es conserven a l’historial de versions.",
 	cp_reason_required: "Cal un motiu per retirar aquest registre.",
 	cp_required_appointment: "El títol i la data i hora d’inici són obligatoris.",

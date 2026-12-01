@@ -36,6 +36,7 @@ export const de: Table = {
 	cp_no_visits: "Keine Besuche zum Verknüpfen verfügbar.",
 	cp_no_courses: "Keine aktuellen Einnahmen zum Verknüpfen verfügbar.",
 	cp_link_unavailable: "Der verknüpfte Eintrag ist nicht verfügbar.",
+	cp_link_read_only: "Nur wer alle Einträge sehen kann, kann diese Verknüpfung ändern. Du kannst diese Version zurückziehen und eine neue hinzufügen.",
 	cp_retract_note: "Der Eintrag und deine Begründung bleiben im Versionsverlauf.",
 	cp_reason_required: "Zum Zurückziehen des Eintrags ist eine Begründung erforderlich.",
 	cp_required_appointment: "Titel, Startdatum und Uhrzeit sind erforderlich.",

@@ -59,6 +59,13 @@ pub fn router() -> Router<Runtime> {
 
 type Answer = Result<(StatusCode, Json<Value>), ApiError>;
 
+const LINK_READ_ONLY: &str =
+    "Only someone who can see every record can change this link. You can retract this version and add a new one.";
+
+pub fn phrases() -> Value {
+    json!({"link_read_only": LINK_READ_ONLY})
+}
+
 fn bad_input(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad_input", message)
 }
@@ -262,6 +269,21 @@ fn correction_link(
     key: &str,
     include_sensitive: bool,
 ) -> Result<CarePlanCorrection, ApiError> {
+    if !include_sensitive {
+        // Decide from the caller's permission and request alone, without inspecting the old link.
+        if body.contains_key("visit_id") || body.contains_key("course_id") {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "care_plan_link_read_only",
+                LINK_READ_ONLY,
+            ));
+        }
+        return Ok(CarePlanCorrection {
+            include_sensitive,
+            keep_link: true,
+        });
+    }
+
     let keep_link = match body.get("keep_link") {
         None | Some(Value::Bool(false)) => false,
         Some(Value::Bool(true)) if !body.contains_key(key) => true,
@@ -527,10 +549,10 @@ async fn correct_appointment(
     let previous = cp::get_appointment_for_profile(&mut tx, id, perm.profile.id, sensitive)
         .await?
         .ok_or_else(|| unknown("No such appointment."))?;
+    let correction = correction_link(&body, "visit_id", sensitive)?;
     let input = parse_appointment(perm.profile.id, &body, Some(&previous))?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let src = manual_src(&caller.0, perm.profile.id);
-    let correction = correction_link(&body, "visit_id", sensitive)?;
     let committed = cp::supersede_appointment(&mut tx, id, &input, &src, "person", &reason, correction).await?;
     let ids = [id.to_string(), committed.id.to_string()];
     audit(&mut tx, &caller.0, &perm, "correct", "appointment", &ids).await?;
@@ -661,10 +683,10 @@ async fn correct_supplement_plan(
     let previous = cp::get_supplement_plan_for_profile(&mut tx, id, perm.profile.id, sensitive)
         .await?
         .ok_or_else(|| unknown("No such supplement plan."))?;
+    let correction = correction_link(&body, "course_id", sensitive)?;
     let input = parse_supplement_plan(perm.profile.id, &body, Some(&previous))?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let src = manual_src(&caller.0, perm.profile.id);
-    let correction = correction_link(&body, "course_id", sensitive)?;
     let committed = cp::supersede_supplement_plan(&mut tx, id, &input, &src, "person", &reason, correction).await?;
     let ids = [id.to_string(), committed.id.to_string()];
     audit(&mut tx, &caller.0, &perm, "correct", "supplement_plan", &ids).await?;

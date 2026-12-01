@@ -26,6 +26,14 @@ export function linkTargets(kind: CarePlanKind, records: RecordOut[]) {
 	};
 }
 
+export function targetDate(target: RecordOut, locale: string): string | null {
+	const date = target.kind === 'visit' ? target.detail.period_start : target.detail.started;
+	if (typeof date !== 'string') return null;
+	if (target.kind !== 'visit') return date.slice(0, 10);
+	const instant = new Date(date);
+	return Number.isNaN(instant.getTime()) ? null : new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(instant);
+}
+
 export function linkedId(row: CarePlan): string | null {
 	return row.kind === 'appointment' ? row.visit_id : row.course_id;
 }

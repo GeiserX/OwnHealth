@@ -36,6 +36,7 @@ export const fr: Table = {
 	cp_no_visits: "Aucune consultation à associer.",
 	cp_no_courses: "Aucune cure de complément en cours à associer.",
 	cp_link_unavailable: "Le dossier associé est indisponible.",
+	cp_link_read_only: "Seule une personne qui peut voir tous les dossiers peut modifier ce lien. Vous pouvez retirer cette version et en ajouter une nouvelle.",
 	cp_retract_note: "Le dossier et votre motif restent dans l’historique des versions.",
 	cp_reason_required: "Un motif est nécessaire pour retirer ce dossier.",
 	cp_required_appointment: "Le titre, la date et l’heure de début sont obligatoires.",
