@@ -20,7 +20,7 @@ use crate::textlayer::{PWord, PageModel, group_lines, union};
 
 pub const REQUIRED: [&str; 3] = ["name", "value", "unit"];
 
-pub const GENERIC_HEADERS: [(&str, &[&str]); 5] = [
+pub const GENERIC_HEADERS: [(&str, &[&str]); 6] = [
     (
         "name",
         &[
@@ -30,6 +30,10 @@ pub const GENERIC_HEADERS: [(&str, &[&str]); 5] = [
             "determinacion",
             "parametro",
             "magnitud",
+            "magnitudes",
+            "nombre",
+            "determinaciones",
+            "serologia",
             "test",
             "tests",
             "analyte",
@@ -48,6 +52,9 @@ pub const GENERIC_HEADERS: [(&str, &[&str]); 5] = [
     (
         "value",
         &[
+            "valor hallado",
+            "valor obtenido",
+            "valor actual",
             "resultado",
             "resultados",
             "result",
@@ -78,9 +85,16 @@ pub const GENERIC_HEADERS: [(&str, &[&str]); 5] = [
         "ref_range",
         &[
             "valores de referencia",
+            "valor de referencia",
+            "valores de normalidad",
+            "valores normales",
+            "rangos",
             "intervalo de referencia",
             "rango de referencia",
             "v. referencia",
+            "val. referencia",
+            "v.referencia",
+            "v.de referencia",
             "referencia",
             "reference range",
             "reference interval",
@@ -99,9 +113,21 @@ pub const GENERIC_HEADERS: [(&str, &[&str]); 5] = [
         ],
     ),
     (
+        "annotation",
+        &[
+            "validacion",
+            "firma",
+            "estado",
+            "valor s.i.",
+            "valor anterior",
+            "valor previo",
+        ],
+    ),
+    (
         "flag",
         &[
             "indicador",
+            "a",
             "marca",
             "flag",
             "flags",
@@ -163,8 +189,10 @@ const PENDING: [&str; 12] = [
     "a suivre",
     "resultat a suivre",
 ];
-pub const SKIP_PREFIXES: [&str; 11] = [
+pub const SKIP_PREFIXES: [&str; 13] = [
     "comentario",
+    "metodo:",
+    "interpretacion:",
     "nota:",
     "observaciones",
     "comment",
@@ -176,10 +204,11 @@ pub const SKIP_PREFIXES: [&str; 11] = [
     "remarque",
     "commentaire",
 ];
-pub const STOP_PREFIXES: [&str; 12] = [
+pub const STOP_PREFIXES: [&str; 13] = [
     "documento sintetico",
     "validado por",
     "fin del informe",
+    "pagina ",
     "synthetic document",
     "validated by",
     "end of report",
@@ -228,7 +257,7 @@ fn rx(p: &str) -> Regex {
 static VALUE_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^[<>≤≥=]{0,2}\s*[-+]?\d"));
 static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"[-+]?\d+(?:[.,']\d+)*"));
 static NUMBER_FULL: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:[-+]?\d+(?:[.,']\d+)*)$"));
-static GLUED_FLAG: LazyLock<Regex> = LazyLock::new(|| rx(r"^([<>≤≥]?[-+]?\d[\d.,]*)(\*{1,2}|H|L)$"));
+static GLUED_FLAG: LazyLock<Regex> = LazyLock::new(|| rx(r"^([<>≤≥=]{0,2}[-+]?\d[\d.,]*)(\*{1,2}|H|L)$"));
 static THREE_DIGITS: LazyLock<Regex> = LazyLock::new(|| rx(r"^\d{3}$"));
 
 const COL_MARGIN: f64 = 6.0;
@@ -371,6 +400,7 @@ pub struct Header {
     pub top: f64,
     pub bottom: f64,
     pub regions: Vec<Region>,
+    implicit_columns: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -378,6 +408,7 @@ pub struct PageResult {
     pub rows: Vec<Row>,
     pub headers: usize,
     pub lines_in_tables: usize,
+    pub first_header: Option<f64>,
 }
 
 fn region_get(r: &Region, kind: &str) -> Option<f64> {
@@ -418,12 +449,21 @@ fn phrase_hits(words: &[PWord], phrases: &[String]) -> Vec<(usize, usize)> {
     spans
 }
 
+/// A result separated from its test name and before the next known column.
+fn separated_result(row: &[PWord], right_edge: f64) -> Option<f64> {
+    row.windows(2).enumerate().find_map(|(i, pair)| {
+        let (before, after) = (&pair[0], &pair[1]);
+        let cell = &row[i + 1..row.partition_point(|w| w.x0 < right_edge).max(i + 1)];
+        (after.x0 - before.x1 >= 24.0 && is_value(&text_of(cell))).then_some(after.x0)
+    })
+}
+
 pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Header)> {
     let mut found = Vec::new();
     for (li, line) in lines.iter().enumerate() {
         let mut hits: Vec<(f64, &str)> = Vec::new();
         let mut used: BTreeSet<usize> = BTreeSet::new();
-        for kind in ["ref_range", "name", "value", "unit", "flag"] {
+        for kind in ["ref_range", "name", "value", "unit", "flag", "annotation"] {
             // multiword kinds first
             for (a, b) in phrase_hits(line, spec.header(kind)) {
                 if (a..b).any(|i| used.contains(&i)) {
@@ -433,15 +473,87 @@ pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Heade
                 hits.push((line[a].x0, kind));
             }
         }
-        let kinds: Vec<&str> = hits.iter().map(|(_, k)| *k).collect();
-        if !kinds.contains(&"name") || !kinds.contains(&"value") {
-            continue;
-        }
-        // every word of a header line is a header word (a result row never is)
+        // Every word of a header line is a header word (a result row never is).
         if used.len() < line.len() {
             continue;
         }
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+        let validation_only = matches!(line.as_slice(), [w] if fold(&w.text) == "validacion")
+            && lines[..li]
+                .iter()
+                .take(8)
+                .any(|head| fold(&text_of(head)).contains("informe de resultados de pruebas de laboratorio"));
+        if validation_only
+            && lines
+                .get(li + 1)
+                .is_some_and(|row| phrase_hits(row, spec.header("unit")).is_empty())
+            && let Some((name_x, value_x)) = lines.iter().skip(li + 1).take(5).find_map(|row| {
+                let x = separated_result(row, line[0].x0)?;
+                let cell: Vec<_> = row.iter().filter(|w| w.x0 >= x && w.x0 < line[0].x0).cloned().collect();
+                (!VALUE_RE.is_match(&fold(&text_of(&cell)))).then(|| (row[0].x0, x))
+            })
+        {
+            hits.extend([(name_x, "name"), (value_x, "value")]);
+        }
+        let kinds: Vec<&str> = hits.iter().map(|(_, k)| *k).collect();
+        let implicit_columns = validation_only || !kinds.contains(&"name") || !kinds.contains(&"value");
+        if !kinds.contains(&"value") {
+            if !kinds.contains(&"name") || !kinds.contains(&"unit") || !kinds.contains(&"ref_range") {
+                continue;
+            }
+            let name_x = line[0].x0;
+            let unit_x = hits.iter().find(|(_, k)| *k == "unit").map_or(0.0, |(x, _)| *x);
+            let Some(value_x) = lines
+                .iter()
+                .skip(li + 1)
+                .take(9)
+                .filter(|row| (row[0].x0 - name_x).abs() <= 30.0)
+                .filter_map(|row| separated_result(row, unit_x - COL_MARGIN))
+                .min_by(f64::total_cmp)
+            else {
+                continue;
+            };
+            for preceding in lines[..li].iter().rev().take(2) {
+                if let [label] = preceding.as_slice()
+                    && label.x0 > unit_x
+                    && fold(&label.text) == "validacion"
+                {
+                    hits.push((label.x0, "annotation"));
+                    break;
+                }
+            }
+            hits.push((value_x, "value"));
+        }
+        if !kinds.contains(&"name") {
+            // Some tables leave the analyte column unlabelled. Require a reference heading
+            // and a result row that actually uses the space to the left of the result heading.
+            let value_x = hits.iter().find(|(_, k)| *k == "value").map_or(0.0, |(x, _)| *x);
+            let value_end = hits
+                .iter()
+                .filter_map(|&(x, _)| (x > value_x).then_some(x))
+                .min_by(f64::total_cmp)
+                .unwrap_or(f64::INFINITY);
+            let Some(name_x) = lines
+                .iter()
+                .skip(li + 1)
+                .take(12)
+                .find_map(|row| {
+                    let (left, right) = row.split_at(row.partition_point(|w| w.x0 < value_x - COL_MARGIN));
+                    let first = right.first()?;
+                    let last = left.last()?;
+                    (first.x0 < value_end && first.x0 - last.x1 >= COL_MARGIN && is_value(&text_of(right)))
+                        .then(|| left[0].x0)
+                })
+                .filter(|_| kinds.contains(&"ref_range"))
+            else {
+                continue;
+            };
+            hits.push((name_x, "name"));
+        }
+        hits.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then((b.1 == "name").cmp(&(a.1 == "name")))
+                .then(a.1.cmp(b.1))
+        });
         let mut regions: Vec<Region> = Vec::new();
         for (x, kind) in hits {
             let new = kind == "name" || regions.last().is_none_or(|r| region_get(r, kind).is_some());
@@ -459,7 +571,15 @@ pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Heade
         if !regions.is_empty() {
             let top = line.iter().map(|w| w.top).fold(f64::INFINITY, f64::min);
             let bottom = line.iter().map(|w| w.bottom).fold(f64::NEG_INFINITY, f64::max);
-            found.push((li, Header { top, bottom, regions }));
+            found.push((
+                li,
+                Header {
+                    top,
+                    bottom,
+                    regions,
+                    implicit_columns,
+                },
+            ));
         }
     }
     found
@@ -529,7 +649,11 @@ pub fn text_of(words: &[PWord]) -> String {
 pub fn is_value(text: &str) -> bool {
     let f = fold(text);
     let f = strip(&f);
-    VALUE_RE.is_match(f) || TEXT_RESULTS.iter().any(|t| f == *t || f.starts_with(&format!("{t} ")))
+    VALUE_RE.is_match(f)
+        || TEXT_RESULTS.iter().any(|t| {
+            f.strip_prefix(t)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '(', ':', '.']))
+        })
 }
 
 pub fn is_pending(text: &str) -> bool {
@@ -538,7 +662,7 @@ pub fn is_pending(text: &str) -> bool {
     PENDING.iter().any(|p| f == *p || f.starts_with(p))
 }
 
-const COMPARATORS: [&str; 6] = ["<", ">", "≤", "≥", "<=", ">="];
+const COMPARATORS: [&str; 8] = ["<", ">", "≤", "≥", "<=", ">=", "=<", "=>"];
 
 /// Split a value cell into (value words, unit words, flag words, spilled name words).
 #[allow(clippy::type_complexity)]
@@ -556,15 +680,26 @@ fn split_value(words: &[PWord], spec: &TableSpec) -> (Vec<PWord>, Vec<PWord>, Ve
     }
     // a word before the number that is not part of a value spilled over from the name column
     let mut lead: Vec<PWord> = Vec::new();
-    while ws.len() > 1 && !is_value(&ws[0].text) && is_value(&text_of(&ws[1..])) {
-        lead.push(ws.remove(0));
+    // Find the value after a spilled name, without mistaking a detached comparator or
+    // the first word of a multi-word result ("No detectado") for part of the name.
+    if !is_value(&text_of(&ws))
+        && let Some(start) = (1..ws.len()).find(|&i| is_value(&text_of(&ws[i..])))
+    {
+        lead.extend(ws.drain(..start));
     }
     let mut units: Vec<PWord> = Vec::new();
-    if !ws.is_empty() && VALUE_RE.is_match(&fold(&ws[0].text)) {
+    if VALUE_RE.is_match(&fold(&text_of(&ws))) {
         // comparator split from its number: "<" "0,5"
         let mut head = 1;
         if COMPARATORS.contains(&ws[0].text.as_str()) && ws.len() > 1 {
             head = 2;
+        }
+        // A titre may have its slash or colon in a separate PDF word.
+        if let Some([separator, denominator]) = ws.get(head..head + 2)
+            && matches!(separator.text.as_str(), "/" | ":")
+            && NUMBER_FULL.is_match(&denominator.text)
+        {
+            head += 2;
         }
         // a flag glued to the number: "6,2*" or "6,2H"
         let w = ws[head - 1].clone();
@@ -643,7 +778,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
                 })
                 .filter(|s| !s.is_empty())
                 .collect();
-            let (region_rows, n) = rows_in_region(&segs, cols, spec, page.page_no);
+            let (region_rows, n) = rows_in_region(&segs, cols, spec, page.page_no, header.implicit_columns);
             rows.extend(region_rows);
             in_tables += n;
         }
@@ -652,10 +787,151 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
         rows,
         headers: headers.len(),
         lines_in_tables: in_tables,
+        first_header: headers.first().map(|(_, h)| h.top),
     }
 }
 
-fn rows_in_region(segs: &[Vec<PWord>], cols: &Region, spec: &TableSpec, page_no: i32) -> (Vec<Row>, usize) {
+/// A numeric result and a separated reference range give evidence of a table with no labels.
+/// A repeated alignment is required before reading any other lines in the same columns.
+#[derive(Clone, Copy)]
+struct RowAlignment {
+    line: usize,
+    name_x: f64,
+    value_x: f64,
+    value_right: f64,
+    unit_x: Option<f64>,
+    range_x: Option<f64>,
+}
+
+impl RowAlignment {
+    fn matches(self, other: Self) -> bool {
+        (self.name_x - other.name_x).abs() <= 36.0
+            && ((self.value_x - other.value_x).abs() <= 20.0 || (self.value_right - other.value_right).abs() <= 12.0)
+            && match (self.range_x, other.range_x) {
+                (Some(a), Some(b)) => (a - b).abs() <= 36.0,
+                _ => true,
+            }
+    }
+}
+
+static NUMERIC_CELL: LazyLock<Regex> = LazyLock::new(|| rx(r"^[<>≤≥=]{0,2}\s*[-+]?\d+(?:[.,']\d+)*\*{0,2}$"));
+static RANGE_START: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"^\(?\s*(?:[<>≤≥=]{1,2}\s*[-+]?\d|[-+]?\d[\d.,]*\s*(?:[-–—]|\ba\b)\s*[-+]?\d)"));
+
+fn row_alignment(i: usize, line: &[PWord]) -> Option<RowAlignment> {
+    for start in 1..line.len() {
+        let value = &line[start..];
+        if value[0].x0 - line[start - 1].x1 < 12.0 {
+            continue;
+        }
+        let count = if COMPARATORS.contains(&value[0].text.as_str()) {
+            2
+        } else {
+            1
+        };
+        let Some(head) = value.get(..count) else { continue };
+        if !NUMERIC_CELL.is_match(&text_of(head)) {
+            continue;
+        }
+        let range = (count..value.len())
+            .find(|&j| value[j].x0 - value[j - 1].x1 >= 6.0 && RANGE_START.is_match(&fold(&text_of(&value[j..]))));
+        let unit = value
+            .get(count..range.unwrap_or(value.len()))
+            .filter(|ws| !ws.is_empty());
+        let known_unit = unit.is_some_and(|ws| ownhealth_normalize::to_ucum(&text_of(ws)).is_some());
+        if range.is_some() || known_unit {
+            return Some(RowAlignment {
+                line: i,
+                name_x: line[0].x0,
+                value_x: value[0].x0,
+                value_right: head[count - 1].x1,
+                unit_x: unit.map(|ws| ws[0].x0),
+                range_x: range.map(|j| value[j].x0),
+            });
+        }
+    }
+    None
+}
+
+pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64>) -> Option<Vec<Row>> {
+    let mut lines = group_lines(&page.visible(), 0.5);
+    if let Some(top) = before {
+        lines.retain(|line| min_top(line) < top);
+    }
+    // Some multi-page lab reports omit the labels on every page, including the pages
+    // with a single test. Require the printed lab title as well as a separated unit there.
+    let lab_title = lines.iter().take(10).any(|line| {
+        let text = fold(&text_of(line));
+        text.contains("analisis clinicos") && (text.contains("hematologia") || text.contains("laboratorio"))
+    });
+    let seeds: Vec<RowAlignment> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| row_alignment(i, line))
+        .collect();
+    let anchor = seeds
+        .iter()
+        .max_by_key(|a| seeds.iter().filter(|b| a.matches(**b)).count())?;
+    let aligned: Vec<_> = seeds.iter().filter(|s| anchor.matches(**s)).collect();
+    let (first, last) = (aligned.first()?, aligned.last()?);
+    if aligned.len() < 2 && !(lab_title && anchor.unit_x.is_some()) {
+        return None;
+    }
+
+    let value_x = aligned.iter().map(|a| a.value_x).fold(f64::INFINITY, f64::min);
+    let range_x = aligned.iter().filter_map(|a| a.range_x).fold(f64::INFINITY, f64::min);
+    let mut cols = vec![("name".into(), 0.0), ("value".into(), value_x)];
+    if range_x.is_finite() {
+        cols.push(("ref_range".into(), range_x));
+    }
+    if let Some(unit_x) = aligned.iter().filter_map(|a| a.unit_x).min_by(f64::total_cmp) {
+        cols.push(("unit".into(), unit_x));
+    }
+
+    // Read rows with the same name alignment, including ambiguous results bracketed by
+    // recognised rows. End matter and prose in the right-hand columns are not test rows.
+    let mut body = Vec::new();
+    for (i, line) in lines.iter().enumerate().skip(first.line.saturating_sub(4)) {
+        let left = line.first()?;
+        if left.top > page.height - 36.0 {
+            break;
+        }
+        let value_start = line.iter().position(|w| w.x0 >= value_x - COL_MARGIN);
+        match value_start {
+            None if section_like(line) && left.x0 <= anchor.name_x + 40.0 => body.push(line.clone()),
+            Some(0) if left.x0 >= range_x - COL_MARGIN && i <= last.line + 2 => body.push(line.clone()),
+            Some(start) if start > 0 && (left.x0 - anchor.name_x).abs() <= 36.0 => {
+                let value = &line[start..];
+                let detached_flag = start > 1 && spec.is_flag(&line[start - 1].text);
+                let clear_gap = value[0].x0 - line[start - 1].x1 >= COL_MARGIN || detached_flag;
+                let nearby = min_top(line) - max_bottom(&lines[last.line]) <= 48.0;
+                let has_range = value
+                    .iter()
+                    .position(|w| w.x0 >= range_x - COL_MARGIN)
+                    .is_some_and(|j| RANGE_START.is_match(&fold(&text_of(&value[j..]))));
+                if clear_gap
+                    && (i <= last.line
+                        || (nearby && has_range)
+                        || is_value(&text_of(value))
+                        || is_pending(&text_of(value)))
+                {
+                    body.push(line.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let (rows, _) = rows_in_region(&body, &cols, spec, page.page_no, true);
+    (!rows.is_empty()).then_some(rows)
+}
+
+fn rows_in_region(
+    segs: &[Vec<PWord>],
+    cols: &Region,
+    spec: &TableSpec,
+    page_no: i32,
+    implicit_columns: bool,
+) -> (Vec<Row>, usize) {
     let mut items: Vec<(&str, Vec<PWord>, Parts)> = Vec::new();
     let mut last_bottom: Option<f64> = None;
     let mut pitch: Option<f64> = None;
@@ -681,7 +957,23 @@ fn rows_in_region(segs: &[Vec<PWord>], cols: &Region, spec: &TableSpec, page_no:
             continue;
         }
         let parts = assign(seg, cols);
-        let value_text = text_of(part(&parts, "value"));
+        let value = part(&parts, "value");
+        let name = part(&parts, "name");
+        if implicit_columns {
+            if region_get(cols, "name").is_some_and(|x| x > 0.0 && seg[0].x0 > x + 36.0)
+                && region_get(cols, "value").is_some_and(|x| seg[0].x0 < x - COL_MARGIN)
+            {
+                continue;
+            }
+            if let (Some(n), Some(v)) = (name.last(), value.first())
+                && v.x0 - n.x1 < COL_MARGIN
+                && !is_value(&text_of(value))
+            {
+                items.push(("note", seg.clone(), Vec::new()));
+                continue;
+            }
+        }
+        let value_text = text_of(value);
         let has_name = !part(&parts, "name").is_empty();
         let others: Vec<&str> = parts.iter().map(|(k, _)| k.as_str()).filter(|k| *k != "name").collect();
         let kind = if has_name && !value_text.is_empty() && is_pending(&value_text) {
@@ -698,10 +990,10 @@ fn rows_in_region(segs: &[Vec<PWord>], cols: &Region, spec: &TableSpec, page_no:
         } else {
             "orphan"
         };
+        let has_range_or_unit = has_part(&parts, "unit") || has_part(&parts, "ref_range");
         let clean = kind == "pending"
             || (kind == "result"
-                && is_value(&value_text)
-                && (has_part(&parts, "unit") || has_part(&parts, "ref_range")));
+                && (has_range_or_unit || (is_value(&value_text) && region_get(cols, "unit").is_none())));
         if after_gap && !clean {
             continue;
         }
@@ -798,6 +1090,19 @@ fn rows_in_region(segs: &[Vec<PWord>], cols: &Region, spec: &TableSpec, page_no:
             };
         }
         let mut row = make_row(kind, seg, parts, cols, spec, page_no, &pending_prefix);
+        let max_conf = if row.words.iter().any(PWord::has_unmapped) {
+            0.5
+        } else if implicit_columns {
+            0.9
+        } else {
+            1.0
+        };
+        if max_conf < 1.0
+            && let Some(mut cell) = row.cells.get("value").cloned()
+        {
+            cell.conf = cell.conf.min(max_conf);
+            row.cells.set("value", cell);
+        }
         pending_prefix.clear();
         row.specimen = specimen_of(section.as_deref());
         row.section = section.clone();
@@ -819,8 +1124,16 @@ fn make_row(
     let mut words: Vec<PWord> = seg.to_vec();
     words.extend(prefix.iter().cloned());
     let value_part = part(parts, "value");
-    let name_part = part(parts, "name");
+    let mut name_part = part(parts, "name");
     let (value_words, unit_words, mut flag_words, spilled) = split_value(value_part, spec);
+    if let [.., previous, flag] = name_part
+        && !value_words.is_empty()
+        && spec.is_flag(&flag.text)
+        && flag.x0 - previous.x1 > FLAG_GAP
+    {
+        flag_words.push(flag.clone());
+        name_part = &name_part[..name_part.len() - 1];
+    }
     let mut name_words: Vec<PWord> = prefix.to_vec();
     name_words.extend(name_part.iter().cloned());
     name_words.extend(spilled.iter().cloned());

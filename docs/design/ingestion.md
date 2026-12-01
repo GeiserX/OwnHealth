@@ -139,7 +139,7 @@ Most lab PDFs from hospital groups and large labs are born digital. Their text l
 A page's text layer is usable when all hold:
 - at least 150 characters on the page;
 - at least 50% of tokens of 3+ letters are found in the es/en/de/fr word lists;
-- no `(cid:NN)` glyph runs, and fewer than 5% of characters in the Private Use Area (fonts without a ToUnicode map).
+- no runs of undecoded glyphs, and fewer than 5% of characters in the Private Use Area (fonts without a ToUnicode map). A few isolated undecoded glyphs can coexist with a readable table. Rows containing them go to review.
 
 | Library | Licence | Use |
 |---|---|---|
