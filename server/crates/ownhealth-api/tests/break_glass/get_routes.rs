@@ -35,6 +35,7 @@ const GET_ROUTES: &[&str] = &[
     "/genome/carrier-couple",
     "/household",
     "/ics/{file}",
+    "/imports/review/{proposal_id}",
     "/inboxes",
     "/inboxes/health",
     "/inboxes/quarantine",
@@ -189,6 +190,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{p}", "alex")
             .replace("{document_id}", &doc)
             .replace("{item_id}", &item)
+            .replace("{proposal_id}", &unavailable)
             .replace("{src_id}", &plain.src_id)
             .replace("{key}", key)
             .replace("{page_no}", "1")
