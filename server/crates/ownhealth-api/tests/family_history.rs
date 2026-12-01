@@ -502,7 +502,7 @@ async fn the_pedigree_audit_row_carries_the_time_the_read_began() -> R {
 
 #[tokio::test]
 async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_branches() -> anyhow::Result<()> {
-    let a = App::new().await?;
+    let a = app().await?;
     // 1. Add paternal grandfather (flat catalog -2, degree 2, paternal) and great-grandparent (PRN).
     let (s, pgpa) = send(
         &a,
