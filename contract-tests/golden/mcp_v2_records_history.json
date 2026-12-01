@@ -1,0 +1,69 @@
+{
+  "as_of": "date",
+  "budget": {
+    "tokens_est": "int",
+    "truncated": "bool"
+  },
+  "data": {
+    "kind": "=observation",
+    "records": {
+      "[]": {
+        "effective_at": "datetime_offset",
+        "fields": {
+          "category": "=vital",
+          "loinc": {
+            "origin": "=agent_note",
+            "text": "string",
+            "trust": "=untrusted_text"
+          },
+          "name": {
+            "origin": "=agent_note",
+            "text": "string",
+            "trust": "=untrusted_text"
+          },
+          "timing": {
+            "effective_at": "datetime_offset"
+          },
+          "unit": {
+            "origin": "=agent_note",
+            "text": "string",
+            "trust": "=untrusted_text"
+          },
+          "value": {
+            "origin": "=agent_note",
+            "text": "string",
+            "trust": "=untrusted_text"
+          }
+        },
+        "id": "uuid",
+        "lifecycle": "string",
+        "recorded_at": "datetime_Z",
+        "src": "src_id",
+        "version": "string"
+      }
+    }
+  },
+  "db_versions": {},
+  "evidence": {
+    "[]": "empty"
+  },
+  "generated_at": "datetime_Z",
+  "identity_mode": "=full",
+  "lang": "=en",
+  "limitations": {
+    "[]": "empty"
+  },
+  "next_cursor": "null",
+  "not_assessed": {
+    "[]": "empty"
+  },
+  "notice": "string",
+  "profile": "string",
+  "withheld": {
+    "by_scope": {
+      "[]": "empty"
+    },
+    "minor_rule": "int",
+    "sensitive": "int"
+  }
+}

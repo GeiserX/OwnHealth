@@ -157,9 +157,19 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
     if !READ_SCOPES.iter().any(|s| perm.has(s)) {
         return Err(unknown().into());
     }
+    let kind = resolved.src.get("kind").and_then(Value::as_str);
+    let provider_bound = kind == Some("device")
+        || (kind == Some("agent_proposal")
+            && resolved
+                .facts
+                .iter()
+                .any(|fact| fact.get("table").and_then(Value::as_str) == Some("observation")));
+    if provider_bound && !super::records::providers_allow_sources(call.conn, &perm, &[src_id.to_string()]).await? {
+        return Err(unknown().into());
+    }
     call.perm = Some(perm.clone());
     let g = call.gate()?;
-    let hidden = gate::hidden_reasons(&mut *call.conn, &perm, g, &[src_id.to_string()]).await?;
+    let hidden = gate::hidden_reasons_for(&mut *call.conn, &perm, g, &[src_id.to_string()], true).await?;
     if let Some(why) = hidden.get(src_id) {
         if let Why::Scope(label) = why
             && label != "genome"

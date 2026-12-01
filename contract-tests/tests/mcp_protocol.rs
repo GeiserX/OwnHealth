@@ -311,6 +311,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
                 "get_source",
                 "get_trend",
                 "list_profiles",
+                "list_records",
                 "search_observations",
             ],
         ),
@@ -342,7 +343,12 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
         ),
         (
             &["read:wearables"],
-            &["get_source", "get_trend", "search_observations"],
+            &[
+                "get_source",
+                "get_trend",
+                "list_records",
+                "search_observations",
+            ],
         ),
     ];
     for (scopes, want) in cases {
