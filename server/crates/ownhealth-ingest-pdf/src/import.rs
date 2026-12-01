@@ -6,7 +6,7 @@ use std::sync::RwLock;
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
-use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, failed_reasons};
+use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, failed_reasons};
 use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
@@ -208,7 +208,7 @@ async fn import_inner(
     opts: ImportOptions,
     ocr_in: Option<&OcrPages>,
 ) -> Result<ImportSummary> {
-    let threshold = opts.threshold;
+    let threshold = opts.threshold.max(MIN_THRESHOLD);
     let doc = lock_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;

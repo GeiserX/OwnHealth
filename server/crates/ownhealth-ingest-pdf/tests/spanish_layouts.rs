@@ -780,16 +780,28 @@ fn readable_result_table_with_an_isolated_unmapped_symbol() -> anyhow::Result<()
         611.0,
         &[(56.0, "Anticuerpo"), (245.0, "(cid:41)"), (433.0, "Negativo")],
     );
+    line(
+        &mut w,
+        593.0,
+        &[
+            (56.0, "Creatinina"),
+            (245.0, "0,9"),
+            (340.0, "mg/dL"),
+            (433.0, "< 1,2 (cid:41)"),
+        ],
+    );
     let ext = checked(w)?;
     assert_eq!(
         cells(&ext),
         [
             ["Glucosa", "88", "mg/dL", "< 105"],
-            ["Anticuerpo", "(cid:41)", "", "Negativo"]
+            ["Anticuerpo", "(cid:41)", "", "Negativo"],
+            ["Creatinina", "0,9", "mg/dL", "< 1,2 (cid:41)"],
         ]
     );
-    let (spec, row) = ext.results()[1];
-    assert!(row.conf(spec.prior) <= 0.5);
+    for (spec, row) in &ext.results()[1..] {
+        assert!(row.conf(spec.prior) <= 0.5);
+    }
     Ok(())
 }
 
@@ -919,5 +931,263 @@ async fn pdf_comparators_and_spanish_decimal_separators_reach_normalization() ->
         assert_eq!(row["value_num"].to_string(), number);
         assert_eq!(row["interpretation"], interpretation);
     }
+    Ok(())
+}
+
+fn result_header(w: &mut Writer, y: f64) {
+    line(
+        w,
+        y,
+        &[
+            (56.0, "Prueba"),
+            (245.0, "Resultado"),
+            (340.0, "Unidades"),
+            (415.0, "Referencia"),
+            (545.0, "Validación"),
+        ],
+    );
+}
+
+#[test]
+fn recognized_metadata_is_never_a_result_row() -> anyhow::Result<()> {
+    for labelled in [false, true] {
+        let mut w = report("Informe de resultados de pruebas de laboratorio");
+        if labelled {
+            result_header(&mut w, 665.0);
+        }
+        line(
+            &mut w,
+            647.0,
+            &[(56.0, "Glucosa"), (245.0, "95"), (340.0, "mg/dL"), (415.0, "70 - 110")],
+        );
+        for (i, (label, value)) in [
+            ("NHC:", "00482910"),
+            ("DNI:", "12345678A"),
+            ("Nombre del titular:", "Carmen Ortega"),
+            ("Edad:", "42"),
+            ("Médico solicitante:", "Carmen Ortega"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            line(&mut w, 629.0 - 18.0 * i as f64, &[(56.0, label), (245.0, value)]);
+        }
+        line(
+            &mut w,
+            539.0,
+            &[(56.0, "Sodio"), (245.0, "141"), (340.0, "mmol/L"), (415.0, "135 - 145")],
+        );
+        assert_eq!(
+            cells(&checked(w)?),
+            [
+                ["Glucosa", "95", "mg/dL", "70 - 110"],
+                ["Sodio", "141", "mmol/L", "135 - 145"]
+            ],
+            "labelled: {labelled}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn validation_annotation_is_kept_out_of_the_metadata_check() -> anyhow::Result<()> {
+    let mut w = report("Informe de resultados de pruebas de laboratorio");
+    result_header(&mut w, 647.0);
+    for (y, name, annotation) in [
+        (629.0, "Glucosa", "18/06/2026"),
+        (611.0, "Glucosa de control", "Firma digital"),
+    ] {
+        line(
+            &mut w,
+            y,
+            &[
+                (56.0, name),
+                (245.0, "95"),
+                (340.0, "mg/dL"),
+                (415.0, "70 - 110"),
+                (545.0, annotation),
+            ],
+        );
+    }
+    line(&mut w, 593.0, &[(545.0, "Firma digital")]);
+    assert_eq!(
+        cells(&checked(w)?),
+        [
+            ["Glucosa", "95", "mg/dL", "70 - 110"],
+            ["Glucosa de control", "95", "mg/dL", "70 - 110"]
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn unmapped_glyph_in_a_continuation_caps_the_completed_row() -> anyhow::Result<()> {
+    let mut w = report("Informe de resultados de pruebas de laboratorio");
+    result_header(&mut w, 647.0);
+    line(
+        &mut w,
+        629.0,
+        &[(56.0, "Glucosa"), (245.0, "95"), (340.0, "mg/dL"), (415.0, "70 - 110")],
+    );
+    line(&mut w, 617.0, &[(415.0, "Mujeres: (cid:41) 65 - 105")]);
+    line(
+        &mut w,
+        593.0,
+        &[(56.0, "Glucosa"), (245.0, "92"), (340.0, "mg/dL"), (415.0, "70 - 110")],
+    );
+    line(&mut w, 581.0, &[(56.0, "en plasma (cid:42)")]);
+    let ext = checked(w)?;
+    assert_eq!(
+        cells(&ext),
+        [
+            ["Glucosa", "95", "mg/dL", "70 - 110 Mujeres: (cid:41) 65 - 105"],
+            ["Glucosa en plasma (cid:42)", "92", "mg/dL", "70 - 110"],
+        ]
+    );
+    for (spec, row) in ext.results() {
+        assert!(row.conf(spec.prior) <= 0.5, "{:?}", row.cells);
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_numeric_line_does_not_stall_unlabelled_extraction() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let mut words = Vec::new();
+        for (top, name, value, range) in [
+            (100.0, "Glucosa", "95", "70 - 110"),
+            (130.0, "Creatinina", "0,9", "0,5 - 1,2"),
+        ] {
+            words.extend([
+                PWord::new(name, 56.0, top, 105.0, top + 10.0),
+                PWord::new(value, 245.0, top, 260.0, top + 10.0),
+                PWord::new("mg/dL", 340.0, top, 370.0, top + 10.0),
+                PWord::new(range, 415.0, top, 465.0, top + 10.0),
+            ]);
+        }
+        words.extend((0..1500).map(|i| {
+            let x = 56.0 + f64::from(i) * 20.0;
+            PWord::new("95", x, 115.0, x + 6.0, 125.0)
+        }));
+        let page = PageModel {
+            page_no: 1,
+            width: 31_000.0,
+            height: 840.0,
+            words,
+            text_layer_ok: true,
+            flags: Default::default(),
+        };
+        send.send(extract_unlabelled(&page, &GENERIC, None))
+            .expect("test receiver");
+    });
+    let rows = receive
+        .recv_timeout(Duration::from_secs(3))
+        .expect("extraction should finish within 3 seconds")
+        .expect("valid rows surrounding the oversized line");
+    assert_eq!(
+        rows.iter().map(|r| r.text("name")).collect::<Vec<_>>(),
+        ["Glucosa", "Creatinina"]
+    );
+}
+
+#[tokio::test]
+async fn inferred_duplicate_at_a_subminimum_threshold_requires_review() -> anyhow::Result<()> {
+    fn document(sample: &str, labelled: bool) -> Vec<u8> {
+        let mut w = Writer::new();
+        line(&mut w, 770.0, &[(56.0, "LabNorte. Informe de análisis clínicos")]);
+        line(
+            &mut w,
+            750.0,
+            &[(56.0, "Paciente: Alex Rivera   Fecha de nacimiento: 14/05/1979")],
+        );
+        line(
+            &mut w,
+            730.0,
+            &[(56.0, "Fecha de toma: 18/06/2026 08:15"), (350.0, sample)],
+        );
+        line(
+            &mut w,
+            if labelled { 647.0 } else { 575.0 },
+            &[
+                (56.0, "Prueba"),
+                (245.0, "Resultado"),
+                (340.0, "Unidades"),
+                (415.0, "Valores de referencia"),
+            ],
+        );
+        line(
+            &mut w,
+            629.0,
+            &[(56.0, "Glucosa"), (245.0, "95"), (340.0, "mg/dL"), (415.0, "70 - 110")],
+        );
+        if !labelled {
+            line(
+                &mut w,
+                611.0,
+                &[(56.0, "Sodio"), (245.0, "142"), (340.0, "mmol/L"), (415.0, "135 - 145")],
+            );
+            line(
+                &mut w,
+                593.0,
+                &[
+                    (56.0, "Potasio"),
+                    (245.0, "4,2"),
+                    (340.0, "mmol/L"),
+                    (415.0, "3,5 - 5,1"),
+                ],
+            );
+            line(
+                &mut w,
+                557.0,
+                &[
+                    (56.0, "Creatinina"),
+                    (245.0, "0,9"),
+                    (340.0, "mg/dL"),
+                    (415.0, "0,5 - 1,2"),
+                ],
+            );
+        }
+        w.finish().pdf
+    }
+
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let first = e
+        .store_pdf(&mut c, &document("Muestra: LN-SYN-D1", true), "original.pdf")
+        .await?;
+    let opts = ImportOptions {
+        threshold: 0.85,
+        ocr: false,
+    };
+    let original = import_pdf_opts(&mut c, &e.blobs, first, false, opts).await?;
+    assert_eq!(original.accepted, 1, "{}", original.to_value());
+
+    let inferred = document("Muestra: LN-SYN-D2", false);
+    let ext = extract(&inferred)?;
+    assert_eq!(ext.template.as_ref().map(|t| t.id.as_str()), Some("es/labnorte"));
+    let (spec, row) = ext.results()[0];
+    assert_eq!(row.text("name"), "Glucosa");
+    assert_eq!(spec.extractor, GENERIC.extractor);
+    assert_eq!(row.conf(spec.prior), 0.854);
+    let second = e.store_pdf(&mut c, &inferred, "inferred.pdf").await?;
+    let summary = import_pdf_opts(&mut c, &e.blobs, second, false, opts).await?;
+    let links: i64 = sqlx::query_scalar("select count(*) from observation_link where document_id = $1")
+        .bind(second)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(links, 0, "{}", summary.to_value());
+    let pending = items(&mut c, second, Some("candidate_row")).await?;
+    assert!(
+        pending
+            .iter()
+            .any(|item| item["payload"]["observation"]["printed_name"] == "Glucosa"
+                && item["reasons"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|reason| reason == "duplicate"))),
+        "{pending:?}"
+    );
     Ok(())
 }
