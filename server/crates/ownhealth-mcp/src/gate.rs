@@ -293,6 +293,20 @@ pub(crate) async fn hidden_v2_reasons(
     Ok(hidden)
 }
 
+/// Apply the v2 source gate to stored record sources outside the read pipeline.
+pub(crate) async fn hidden_record_sources(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    src_ids: &[String],
+) -> Result<HashMap<String, Why>> {
+    if src_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let majority = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
+    let policy = genome_gate(perm, ownhealth_core::access::today(), majority);
+    hidden_v2_reasons(conn, perm, policy, src_ids, None).await
+}
+
 fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option<&'h Why> {
     let node = node.as_object()?;
     let cited = |field| {

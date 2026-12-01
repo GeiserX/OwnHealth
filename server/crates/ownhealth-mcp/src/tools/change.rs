@@ -264,6 +264,10 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     }
     let change = (domain.prepare)(&mut *call.conn, &context, draft).await?;
     let based_on = change.draft.based_on.clone();
+    let mut payload = serde_json::to_value(&change).map_err(ownhealth_core::Error::from)?;
+    if care_plan_link_recheck(&change) && !permission.may_read_sensitive(&change.category) {
+        payload["allow_hidden_link_review"] = json!(true);
+    }
     let proposal_id = create_item(
         &mut *call.conn,
         &ReviewItemIn {
@@ -272,7 +276,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
             profile_id: Some(profile_id),
             proposed_by_token: Some(token_id),
             context_src_ids: (!based_on.is_empty()).then_some(based_on.clone()),
-            payload: serde_json::to_value(&change).map_err(ownhealth_core::Error::from)?,
+            payload,
             ..ReviewItemIn::default()
         },
     )
@@ -424,6 +428,40 @@ fn procedure_schema() -> Value {
     })
 }
 
+pub(super) fn record_source(row: &Map<String, Value>) -> Option<String> {
+    row.get("src_id").and_then(Value::as_str).map(str::to_owned)
+}
+
+pub(super) async fn target_is_visible(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    row: &Map<String, Value>,
+) -> ToolResult<bool> {
+    let Some(src) = record_source(row) else {
+        return Ok(false);
+    };
+    let recorded_at = row
+        .get("recorded_at")
+        .and_then(Value::as_str)
+        .and_then(crate::v2_contract::instant);
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *conn).await?;
+    Ok(row["status"] != "provisional"
+        && recorded_at.is_some_and(|at| at <= now)
+        && crate::gate::hidden_record_sources(conn, perm, &[src]).await?.is_empty())
+}
+
+pub(super) async fn sources_require_sensitive_review(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    sources: &[String],
+) -> ToolResult<bool> {
+    let mut without_sensitive = perm.clone();
+    without_sensitive.scopes.remove("read:sensitive");
+    Ok(!crate::gate::hidden_record_sources(conn, &without_sensitive, sources)
+        .await?
+        .is_empty())
+}
+
 async fn procedure_target(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
@@ -449,6 +487,9 @@ async fn procedure_target(
         .filter(|r| r["profile_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(profile_id))
         .filter(|r| !sensitive(r.get("sensitivity")) || ctx.permission.may_read_sensitive("read:records"))
         .ok_or_else(unknown)?;
+    if !target_is_visible(conn, ctx.permission, &row).await? {
+        return Err(unknown().into());
+    }
     Ok(Some((id, row)))
 }
 
@@ -473,6 +514,7 @@ struct ProcedureChange {
     record: Option<ownhealth_core::records::RecordIn>,
     before: Map<String, Value>,
     sensitive: bool,
+    sources: Vec<String>,
 }
 
 async fn prepare_procedure(
@@ -519,7 +561,14 @@ async fn prepare_procedure(
         }
         before.retain(|key, _| patch.contains_key(key) || matches!(key.as_str(), "text" | "performed"));
     }
-    let is_sensitive = was_sensitive || sensitive(model.get("sensitivity"));
+    let sources: Vec<_> = old
+        .as_ref()
+        .and_then(|(_, row)| record_source(row))
+        .into_iter()
+        .collect();
+    let is_sensitive = was_sensitive
+        || sensitive(model.get("sensitivity"))
+        || sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
     let record = if draft.op == ownhealth_core::review::ChangeOp::Retract {
         None
     } else {
@@ -531,6 +580,7 @@ async fn prepare_procedure(
         record,
         before,
         sensitive: is_sensitive,
+        sources,
     })
 }
 
@@ -550,7 +600,11 @@ async fn apply_procedure(
             .await?;
     }
     let candidate = prepare_procedure(&mut *conn, &ctx.proposer, &change.draft).await?;
-    if candidate.sensitive && !ctx.reviewer_permission.may_read_sensitive("read:records") {
+    if (candidate.sensitive && !ctx.reviewer_permission.may_read_sensitive("read:records"))
+        || !crate::gate::hidden_record_sources(conn, ctx.reviewer_permission, &candidate.sources)
+            .await?
+            .is_empty()
+    {
         return Err(crate::v2_contract::scope_missing().into());
     }
     let reason = change.draft.reason.as_deref().unwrap_or_default();
@@ -580,6 +634,10 @@ async fn apply_procedure(
         ids: vec![id],
         src_ids: vec![src],
     })
+}
+
+fn care_plan_link_recheck(change: &McpChange) -> bool {
+    matches!(change.draft.record_kind.as_str(), "appointment" | "supplement_plan") && change.sensitive && !change.manage
 }
 
 pub async fn accept_queued(
@@ -634,11 +692,10 @@ pub async fn accept_queued(
     let proposer_permission = lock_own_permission(&mut *conn, &proposer, profile_id)
         .await
         .map_err(changed_grant)?;
-    // A care plan can carry a sensitive link through an unrelated correction or retraction.
-    // Its domain rechecks access to the target and every explicit link change below.
-    let recheck_care_plan = matches!(domain.kind, "appointment" | "supplement_plan")
-        && change.sensitive
-        && !change.manage
+    // The domain rechecks the target and any supplied link. A previously hidden link can
+    // require sensitive review even when the proposer had no sensitive access to lose.
+    let recheck_care_plan = care_plan_link_recheck(&change)
+        && item.payload["allow_hidden_link_review"].as_bool() == Some(true)
         && proposer_permission.has(&change.category);
     if !proposer_permission.has("write:propose")
         || (!recheck_care_plan && !shows_mcp_change(&item, &proposer_permission))

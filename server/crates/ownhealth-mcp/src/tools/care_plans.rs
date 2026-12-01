@@ -9,9 +9,10 @@
 //! (`SUPPLEMENT_PLAN_ALWAYS_REQUIRES_REVIEW`) and never alter the clinical medication list or drug
 //! check.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use ownhealth_core::access::Permission;
 use ownhealth_core::care_plans::{
     self as cp, APPOINTMENT_STATUSES, AppointmentIn, CarePlanKind, CarePlanOptions, MAX_PREP_LEN, MAX_TEXT_LEN,
     SUPPLEMENT_DECISIONS, SUPPLEMENT_PLAN_ALWAYS_REQUIRES_REVIEW, SupplementPlanIn,
@@ -21,12 +22,13 @@ use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use super::change::{AppliedChange, ChangeContext, ChangeDomain, ReviewContext};
+use super::change::{self, AppliedChange, ChangeContext, ChangeDomain, ReviewContext};
 use super::{Answer, Call, Fail, Keyset, ToolResult, source, visible_v2_rows};
 use crate::envelope::ToolError;
+use crate::gate::{self, GenomeGate};
 use crate::v2_contract as v2;
 
 fn unknown_record() -> ToolError {
@@ -51,6 +53,114 @@ fn sensitive(value: Option<&Value>) -> bool {
 
 fn linked_id(row: &Map<String, Value>, field: &str) -> Option<Uuid> {
     row.get(field).and_then(Value::as_str).and_then(|id| id.parse().ok())
+}
+
+fn linked_record(kind: CarePlanKind) -> (&'static str, &'static str) {
+    match kind {
+        CarePlanKind::Appointment => ("encounter", "visit"),
+        CarePlanKind::SupplementPlan => ("medication_statement", "medication"),
+    }
+}
+
+/// Include unavailable links when classifying a change for review.
+async fn linked_sources(
+    conn: &mut PgConnection,
+    kind: CarePlanKind,
+    profile: Uuid,
+    ids: &[Uuid],
+    include_unavailable: bool,
+    cutoff: Option<DateTime<Utc>>,
+) -> ToolResult<Vec<(Uuid, String)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (table, _) = linked_record(kind);
+    let sql = format!(
+        "select id, src_id from {table} where profile_id = $1 and id = any($2)
+         and ($3 or (status in ('current', 'superseded') and recorded_at <= coalesce($4, now())))"
+    );
+    Ok(sqlx::query_as(AssertSqlSafe(sql))
+        .bind(profile)
+        .bind(ids)
+        .bind(include_unavailable)
+        .bind(cutoff)
+        .fetch_all(conn)
+        .await?)
+}
+
+async fn visible_link_ids(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: GenomeGate,
+    kind: CarePlanKind,
+    ids: &[Uuid],
+    cutoff: Option<DateTime<Utc>>,
+) -> ToolResult<HashSet<Uuid>> {
+    let rows = linked_sources(&mut *conn, kind, perm.profile.id, ids, false, cutoff).await?;
+    let sources: Vec<_> = rows.iter().map(|(_, src)| src.clone()).collect();
+    let hidden = gate::hidden_v2_reasons(conn, perm, policy, &sources, None).await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, src)| !hidden.contains_key(src))
+        .map(|(id, _)| id)
+        .collect())
+}
+
+async fn link_is_visible(conn: &mut PgConnection, perm: &Permission, kind: CarePlanKind, id: Uuid) -> ToolResult<bool> {
+    let rows = linked_sources(&mut *conn, kind, perm.profile.id, &[id], false, None).await?;
+    let Some((_, src)) = rows.into_iter().next() else {
+        return Ok(false);
+    };
+    Ok(gate::hidden_record_sources(conn, perm, &[src]).await?.is_empty())
+}
+
+async fn resolve_link_handle(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    kind: CarePlanKind,
+    handle: &str,
+) -> ToolResult<Uuid> {
+    let (table, record_kind) = linked_record(kind);
+    let id = if ctx.principal.identity_mode == "full" {
+        Uuid::parse_str(handle).ok()
+    } else {
+        let sql = format!(
+            "select id from {table} where profile_id = $1 and status in ('current', 'superseded')
+             and recorded_at <= now() and ($2 or cardinality(sensitivity) = 0)"
+        );
+        let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(ctx.permission.profile.id)
+            .bind(ctx.permission.may_read_sensitive("read:records"))
+            .fetch_all(&mut *conn)
+            .await?;
+        ids.into_iter()
+            .find(|id| v2::record_handle(&ctx.runtime.settings.secret_key, ctx.principal, record_kind, *id) == handle)
+    }
+    .ok_or_else(unknown_change_target)?;
+    if !link_is_visible(conn, ctx.permission, kind, id).await? {
+        return Err(unknown_change_target().into());
+    }
+    Ok(id)
+}
+
+async fn care_change_sources(
+    conn: &mut PgConnection,
+    kind: CarePlanKind,
+    profile: Uuid,
+    target: Option<&(Uuid, Map<String, Value>)>,
+    links: &[Uuid],
+) -> ToolResult<Vec<String>> {
+    let mut sources: Vec<_> = target
+        .and_then(|(_, row)| change::record_source(row))
+        .into_iter()
+        .collect();
+    sources.extend(
+        linked_sources(conn, kind, profile, links, true, None)
+            .await?
+            .into_iter()
+            .map(|(_, src)| src),
+    );
+    Ok(sources)
 }
 
 fn parse_date_range(call: &Call<'_>) -> ToolResult<(Option<NaiveDate>, Option<NaiveDate>)> {
@@ -174,11 +284,14 @@ pub async fn list_appointments(call: &mut Call<'_>) -> ToolResult<Answer> {
     .await?;
 
     let visit_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.visit_id).collect();
-    let visible_visits = cp::visible_visit_ids(
+    let perm = call.perm()?.clone();
+    let policy = call.gate()?;
+    let visible_visits = visible_link_ids(
         &mut *call.conn,
-        profile,
+        &perm,
+        policy,
+        CarePlanKind::Appointment,
         &visit_ids,
-        include_sensitive,
         call.as_of.at_utc(),
     )
     .await?;
@@ -341,11 +454,14 @@ pub async fn list_supplement_plans(call: &mut Call<'_>) -> ToolResult<Answer> {
     .await?;
 
     let course_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.course_id).collect();
-    let visible_courses = cp::visible_course_ids(
+    let perm = call.perm()?.clone();
+    let policy = call.gate()?;
+    let visible_courses = visible_link_ids(
         &mut *call.conn,
-        profile,
+        &perm,
+        policy,
+        CarePlanKind::SupplementPlan,
         &course_ids,
-        include_sensitive,
         call.as_of.at_utc(),
     )
     .await?;
@@ -481,40 +597,6 @@ fn appointment_schema() -> Value {
     })
 }
 
-async fn resolve_visit_handle(conn: &mut PgConnection, ctx: &ChangeContext<'_>, handle: &str) -> ToolResult<Uuid> {
-    let profile_id = ctx.permission.profile.id;
-    let include_sensitive = ctx.permission.may_read_sensitive("read:records");
-    let id = if ctx.principal.identity_mode == "full" {
-        Uuid::parse_str(handle).ok()
-    } else {
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "select id from encounter where profile_id = $1 and status in ('current', 'superseded') and recorded_at <= now() \
-             and ($2 or cardinality(sensitivity) = 0)",
-        )
-        .bind(profile_id)
-        .bind(include_sensitive)
-        .fetch_all(&mut *conn)
-        .await?;
-        ids.into_iter()
-            .find(|id| v2::record_handle(&ctx.runtime.settings.secret_key, ctx.principal, "visit", *id) == handle)
-    }
-    .ok_or_else(unknown_change_target)?;
-
-    let ok: Option<i32> = sqlx::query_scalar(
-        "select 1 from encounter where id = $1 and profile_id = $2 and status in ('current', 'superseded') and recorded_at <= now() \
-         and ($3 or cardinality(sensitivity) = 0)",
-    )
-    .bind(id)
-    .bind(profile_id)
-    .bind(include_sensitive)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if ok.is_none() {
-        return Err(unknown_change_target().into());
-    }
-    Ok(id)
-}
-
 async fn appointment_target(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
@@ -542,6 +624,9 @@ async fn appointment_target(
     let row = cp::get_appointment_for_profile(conn, id, profile_id, include_sensitive)
         .await?
         .ok_or_else(unknown_change_target)?;
+    if !change::target_is_visible(conn, ctx.permission, &row).await? {
+        return Err(unknown_change_target().into());
+    }
     Ok(Some((id, row)))
 }
 
@@ -557,18 +642,12 @@ async fn appointment_permission(
     if sensitive(new_labels) && !ctx.permission.may_read_sensitive("read:records") {
         return Err(v2::scope_missing().into());
     }
-    let target = appointment_target(&mut *conn, ctx, draft).await?;
+    appointment_target(&mut *conn, ctx, draft).await?;
     if let Some(visit_val) = draft.fields.as_ref().and_then(|fields| fields.get("visit_id")) {
-        if !ctx.permission.may_read_sensitive("read:records")
-            && let Some(previous) = target.as_ref().and_then(|(_, row)| linked_id(row, "visit_id"))
-            && cp::has_sensitive_link(conn, CarePlanKind::Appointment, ctx.permission.profile.id, &[previous]).await?
-        {
-            return Err(unknown_change_target().into());
-        }
         match visit_val {
             Value::Null => {}
             Value::String(handle) => {
-                resolve_visit_handle(&mut *conn, ctx, handle).await?;
+                resolve_link_handle(&mut *conn, ctx, CarePlanKind::Appointment, handle).await?;
             }
             _ => return Err(v2::bad_input().into()),
         }
@@ -581,6 +660,7 @@ struct AppointmentChange {
     record: Option<AppointmentIn>,
     before: Map<String, Value>,
     sensitive: bool,
+    sources: Vec<String>,
     explicit_visit_id: Option<Uuid>,
 }
 
@@ -591,7 +671,6 @@ async fn prepare_appointment(
 ) -> ToolResult<AppointmentChange> {
     let old = appointment_target(&mut *conn, ctx, draft).await?;
     let profile_id = ctx.permission.profile.id;
-    let include_sensitive = ctx.permission.may_read_sensitive("read:records");
 
     let previous_visit_id = old.as_ref().and_then(|(_, row)| linked_id(row, "visit_id"));
     let mut before = Map::new();
@@ -623,14 +702,11 @@ async fn prepare_appointment(
                         before.insert("status".into(), value.clone());
                     }
                     "visit_id" => {
-                        if let Some(vid) = previous_visit_id {
-                            let vis =
-                                cp::visible_visit_ids(&mut *conn, profile_id, &[vid], include_sensitive, None).await?;
-                            if vis.contains(&vid) {
-                                let h =
-                                    v2::record_handle(&ctx.runtime.settings.secret_key, ctx.principal, "visit", vid);
-                                before.insert("visit_id".into(), json!(h));
-                            }
+                        if let Some(vid) = previous_visit_id
+                            && link_is_visible(&mut *conn, ctx.permission, CarePlanKind::Appointment, vid).await?
+                        {
+                            let h = v2::record_handle(&ctx.runtime.settings.secret_key, ctx.principal, "visit", vid);
+                            before.insert("visit_id".into(), json!(h));
                         }
                     }
                     other => {
@@ -711,7 +787,7 @@ async fn prepare_appointment(
                         model.insert("visit_id".into(), Value::Null);
                     }
                     Value::String(handle) => {
-                        let resolved = resolve_visit_handle(&mut *conn, ctx, handle).await?;
+                        let resolved = resolve_link_handle(&mut *conn, ctx, CarePlanKind::Appointment, handle).await?;
                         explicit_visit_id = Some(resolved);
                         model.insert("visit_id".into(), json!(resolved));
                     }
@@ -735,9 +811,10 @@ async fn prepare_appointment(
     }
 
     let links: Vec<_> = previous_visit_id.into_iter().chain(explicit_visit_id).collect();
+    let sources = care_change_sources(conn, CarePlanKind::Appointment, profile_id, old.as_ref(), &links).await?;
     let is_sensitive = was_sensitive
         || sensitive(model.get("sensitivity"))
-        || cp::has_sensitive_link(conn, CarePlanKind::Appointment, profile_id, &links).await?;
+        || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
     let record = if draft.op == ChangeOp::Retract {
         None
     } else {
@@ -751,6 +828,7 @@ async fn prepare_appointment(
         record,
         before,
         sensitive: is_sensitive,
+        sources,
         explicit_visit_id,
     })
 }
@@ -768,24 +846,18 @@ async fn apply_appointment(
     }
     let candidate = prepare_appointment(&mut *conn, &ctx.proposer, &change.draft).await?;
     let reviewer_sens = ctx.reviewer_permission.may_read_sensitive("read:records");
-    if candidate.sensitive && !reviewer_sens {
+    if (candidate.sensitive && !reviewer_sens)
+        || !gate::hidden_record_sources(&mut *conn, ctx.reviewer_permission, &candidate.sources)
+            .await?
+            .is_empty()
+    {
         return Err(v2::scope_missing().into());
     }
     let profile_id = ctx.proposer.permission.profile.id;
-    if let Some(vid) = candidate.explicit_visit_id {
-        let vis = cp::visible_visit_ids(&mut *conn, profile_id, &[vid], reviewer_sens, None).await?;
-        if !vis.contains(&vid) {
-            return Err(v2::scope_missing().into());
-        }
-    }
-    // If visit_id was explicitly proposed, both proposer and reviewer have already been verified
-    // above; if visit_id was inherited unchanged on a correction by a caller without
-    // read:sensitive, pass true so the existing link is preserved without leaking its existence.
-    let link_include_sensitive = if candidate.explicit_visit_id.is_some() {
-        ctx.proposer.permission.may_read_sensitive("read:records") && reviewer_sens
-    } else {
-        true
-    };
+    // The proposer and reviewer passed the link's source gate. An inherited link can be preserved
+    // even when only the reviewer can see it.
+    let link_include_sensitive = candidate.explicit_visit_id.is_none()
+        || (ctx.proposer.permission.may_read_sensitive("read:records") && reviewer_sens);
     let reason = change.draft.reason.as_deref().unwrap_or_default();
     let source = SrcIn {
         actor_kind: "token".into(),
@@ -892,40 +964,6 @@ fn supplement_plan_schema() -> Value {
     })
 }
 
-async fn resolve_course_handle(conn: &mut PgConnection, ctx: &ChangeContext<'_>, handle: &str) -> ToolResult<Uuid> {
-    let profile_id = ctx.permission.profile.id;
-    let include_sensitive = ctx.permission.may_read_sensitive("read:records");
-    let id = if ctx.principal.identity_mode == "full" {
-        Uuid::parse_str(handle).ok()
-    } else {
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "select id from medication_statement where profile_id = $1 and status in ('current', 'superseded') and recorded_at <= now() \
-             and ($2 or cardinality(sensitivity) = 0)",
-        )
-        .bind(profile_id)
-        .bind(include_sensitive)
-        .fetch_all(&mut *conn)
-        .await?;
-        ids.into_iter()
-            .find(|id| v2::record_handle(&ctx.runtime.settings.secret_key, ctx.principal, "medication", *id) == handle)
-    }
-    .ok_or_else(unknown_change_target)?;
-
-    let ok: Option<i32> = sqlx::query_scalar(
-        "select 1 from medication_statement where id = $1 and profile_id = $2 and status in ('current', 'superseded') and recorded_at <= now() \
-         and ($3 or cardinality(sensitivity) = 0)",
-    )
-    .bind(id)
-    .bind(profile_id)
-    .bind(include_sensitive)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if ok.is_none() {
-        return Err(unknown_change_target().into());
-    }
-    Ok(id)
-}
-
 async fn supplement_plan_target(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
@@ -953,6 +991,9 @@ async fn supplement_plan_target(
     let row = cp::get_supplement_plan_for_profile(conn, id, profile_id, include_sensitive)
         .await?
         .ok_or_else(unknown_change_target)?;
+    if !change::target_is_visible(conn, ctx.permission, &row).await? {
+        return Err(unknown_change_target().into());
+    }
     Ok(Some((id, row)))
 }
 
@@ -968,24 +1009,12 @@ async fn supplement_plan_permission(
     if sensitive(new_labels) && !ctx.permission.may_read_sensitive("read:records") {
         return Err(v2::scope_missing().into());
     }
-    let target = supplement_plan_target(&mut *conn, ctx, draft).await?;
+    supplement_plan_target(&mut *conn, ctx, draft).await?;
     if let Some(course_val) = draft.fields.as_ref().and_then(|fields| fields.get("course_id")) {
-        if !ctx.permission.may_read_sensitive("read:records")
-            && let Some(previous) = target.as_ref().and_then(|(_, row)| linked_id(row, "course_id"))
-            && cp::has_sensitive_link(
-                conn,
-                CarePlanKind::SupplementPlan,
-                ctx.permission.profile.id,
-                &[previous],
-            )
-            .await?
-        {
-            return Err(unknown_change_target().into());
-        }
         match course_val {
             Value::Null => {}
             Value::String(handle) => {
-                resolve_course_handle(&mut *conn, ctx, handle).await?;
+                resolve_link_handle(&mut *conn, ctx, CarePlanKind::SupplementPlan, handle).await?;
             }
             _ => return Err(v2::bad_input().into()),
         }
@@ -998,6 +1027,7 @@ struct SupplementPlanChange {
     record: Option<SupplementPlanIn>,
     before: Map<String, Value>,
     sensitive: bool,
+    sources: Vec<String>,
     explicit_course_id: Option<Uuid>,
 }
 
@@ -1008,7 +1038,6 @@ async fn prepare_supplement_plan(
 ) -> ToolResult<SupplementPlanChange> {
     let old = supplement_plan_target(&mut *conn, ctx, draft).await?;
     let profile_id = ctx.permission.profile.id;
-    let include_sensitive = ctx.permission.may_read_sensitive("read:records");
 
     let previous_course_id = old.as_ref().and_then(|(_, row)| linked_id(row, "course_id"));
     let mut before = Map::new();
@@ -1026,14 +1055,11 @@ async fn prepare_supplement_plan(
             if let Some(value) = row.get(*col) {
                 model.insert((*col).into(), value.clone());
                 if *col == "course_id" {
-                    if let Some(cid) = previous_course_id {
-                        let vis =
-                            cp::visible_course_ids(&mut *conn, profile_id, &[cid], include_sensitive, None).await?;
-                        if vis.contains(&cid) {
-                            let h =
-                                v2::record_handle(&ctx.runtime.settings.secret_key, ctx.principal, "medication", cid);
-                            before.insert("course_id".into(), json!(h));
-                        }
+                    if let Some(cid) = previous_course_id
+                        && link_is_visible(&mut *conn, ctx.permission, CarePlanKind::SupplementPlan, cid).await?
+                    {
+                        let h = v2::record_handle(&ctx.runtime.settings.secret_key, ctx.principal, "medication", cid);
+                        before.insert("course_id".into(), json!(h));
                     }
                 } else {
                     before.insert((*col).into(), value.clone());
@@ -1103,7 +1129,8 @@ async fn prepare_supplement_plan(
                         model.insert("course_id".into(), Value::Null);
                     }
                     Value::String(handle) => {
-                        let resolved = resolve_course_handle(&mut *conn, ctx, handle).await?;
+                        let resolved =
+                            resolve_link_handle(&mut *conn, ctx, CarePlanKind::SupplementPlan, handle).await?;
                         explicit_course_id = Some(resolved);
                         model.insert("course_id".into(), json!(resolved));
                     }
@@ -1127,9 +1154,10 @@ async fn prepare_supplement_plan(
     }
 
     let links: Vec<_> = previous_course_id.into_iter().chain(explicit_course_id).collect();
+    let sources = care_change_sources(conn, CarePlanKind::SupplementPlan, profile_id, old.as_ref(), &links).await?;
     let is_sensitive = was_sensitive
         || sensitive(model.get("sensitivity"))
-        || cp::has_sensitive_link(conn, CarePlanKind::SupplementPlan, profile_id, &links).await?;
+        || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
     let record = if draft.op == ChangeOp::Retract {
         None
     } else {
@@ -1143,6 +1171,7 @@ async fn prepare_supplement_plan(
         record,
         before,
         sensitive: is_sensitive,
+        sources,
         explicit_course_id,
     })
 }
@@ -1160,21 +1189,18 @@ async fn apply_supplement_plan(
     }
     let candidate = prepare_supplement_plan(&mut *conn, &ctx.proposer, &change.draft).await?;
     let reviewer_sens = ctx.reviewer_permission.may_read_sensitive("read:records");
-    if candidate.sensitive && !reviewer_sens {
+    if (candidate.sensitive && !reviewer_sens)
+        || !gate::hidden_record_sources(&mut *conn, ctx.reviewer_permission, &candidate.sources)
+            .await?
+            .is_empty()
+    {
         return Err(v2::scope_missing().into());
     }
     let profile_id = ctx.proposer.permission.profile.id;
-    if let Some(cid) = candidate.explicit_course_id {
-        let vis = cp::visible_course_ids(&mut *conn, profile_id, &[cid], reviewer_sens, None).await?;
-        if !vis.contains(&cid) {
-            return Err(v2::scope_missing().into());
-        }
-    }
-    let link_include_sensitive = if candidate.explicit_course_id.is_some() {
-        ctx.proposer.permission.may_read_sensitive("read:records") && reviewer_sens
-    } else {
-        true
-    };
+    // The proposer and reviewer passed the link's source gate. An inherited link can be preserved
+    // even when only the reviewer can see it.
+    let link_include_sensitive = candidate.explicit_course_id.is_none()
+        || (ctx.proposer.permission.may_read_sensitive("read:records") && reviewer_sens);
     let reason = change.draft.reason.as_deref().unwrap_or_default();
     let source = SrcIn {
         actor_kind: "token".into(),
