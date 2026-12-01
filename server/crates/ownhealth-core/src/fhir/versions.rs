@@ -1,0 +1,148 @@
+//! Identity and version resolution for FHIR imports and review decisions.
+
+use serde_json::Value;
+use sqlx::{AssertSqlSafe, PgConnection};
+use uuid::Uuid;
+
+use crate::access::{Principal, lock_own_permission};
+use crate::error::{Error, Result};
+use crate::review::ReviewItem;
+
+pub struct ResourceIdentity<'a> {
+    pub table: &'static str,
+    pub tail: &'a str,
+    pub resource: &'a Value,
+    /// The name and code resolved through a Medication reference.
+    pub medicine: Option<(&'a str, Option<&'a str>)>,
+}
+
+pub fn reference_pattern(tail: &str) -> String {
+    format!(
+        "%/{}",
+        tail.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    )
+}
+
+#[derive(sqlx::FromRow)]
+pub struct ResourceVersion {
+    pub id: Uuid,
+    pub same_json: bool,
+    pub same_issuer: bool,
+    document_id: Option<Uuid>,
+    sensitive: bool,
+    category: Option<String>,
+}
+
+pub async fn resource_versions(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    document_id: Uuid,
+    issuer: Option<&str>,
+    identity: &ResourceIdentity<'_>,
+    lock: bool,
+) -> Result<Vec<ResourceVersion>> {
+    let table = identity.table;
+    let category = if table == "observation" {
+        "f.category"
+    } else if table == crate::family::TABLE || crate::records::KINDS.iter().any(|(_, t)| *t == table) {
+        "null::text"
+    } else {
+        return Err(Error::Invalid(format!("unknown FHIR projection table {table}")));
+    };
+    let same_medicine = if identity.medicine.is_some() {
+        " and f.name = $6 and f.code is not distinct from $7"
+    } else {
+        ""
+    };
+    let row_lock = if lock { " for update of f" } else { "" };
+    let sql = format!(
+        "select f.id, coalesce(f.fhir = $5{same_medicine}, false) as same_json,
+         coalesce(s.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4), false)
+            as same_issuer,
+         s.document_id, cardinality(f.sensitivity) > 0 as sensitive, {category} as category
+         from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id
+         where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ('current', 'provisional')
+            and s.import_ref like $2
+         order by f.recorded_at desc, f.id{row_lock}"
+    );
+    let mut query = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+        .bind(profile_id)
+        .bind(reference_pattern(identity.tail))
+        .bind(document_id)
+        .bind(issuer)
+        .bind(identity.resource);
+    if let Some((name, code)) = identity.medicine {
+        query = query.bind(name).bind(code);
+    }
+    Ok(query.fetch_all(conn).await?)
+}
+
+pub async fn lock_versions(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
+    // Concurrent imports and approvals must see each other's committed versions, including
+    // when both start with no current row. One lock per profile covers the whole bundle.
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("ownhealth.fhir_versions:{profile_id}"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub enum Version {
+    Unchanged,
+    Changed(Uuid),
+    New,
+}
+
+/// Resolve identity only at review time and only against versions the reviewer can read.
+/// The caller holds the profile version lock so concurrent decisions also see newly added facts.
+pub async fn reviewed_version(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    identity: &ResourceIdentity<'_>,
+    edited: bool,
+) -> Result<Version> {
+    let (Some(document_id), Some(household_id), Some(profile_id)) =
+        (item.document_id, item.household_id, item.profile_id)
+    else {
+        return Ok(Version::New);
+    };
+    let issuer: Option<Option<String>> = sqlx::query_scalar(
+        "select flags->>'fhir_issuer' from document
+         where id = $1 and flags->'reviewed_ingest' = 'true'::jsonb",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(issuer) = issuer else {
+        return Ok(Version::New);
+    };
+    let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
+    let candidates = resource_versions(conn, profile_id, document_id, issuer.as_deref(), identity, true).await?;
+    let mut version = Version::New;
+    for candidate in candidates {
+        let unchanged = candidate.same_json && !edited;
+        if !unchanged && !candidate.same_issuer {
+            continue;
+        }
+        let scope = candidate
+            .category
+            .as_deref()
+            .map_or("read:records", crate::observations::category_scope);
+        if !permission.has(scope) || candidate.sensitive && !permission.may_read_sensitive(scope) {
+            continue;
+        }
+        if let Some(source) = candidate.document_id
+            && !crate::documents::file_opens(conn, &permission, source).await?
+        {
+            continue;
+        }
+        if unchanged {
+            return Ok(Version::Unchanged);
+        }
+        if matches!(version, Version::New) {
+            version = Version::Changed(candidate.id);
+        }
+    }
+    Ok(version)
+}

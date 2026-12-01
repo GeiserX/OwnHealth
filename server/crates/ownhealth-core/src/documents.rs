@@ -1069,9 +1069,10 @@ pub(super) async fn dispatch_upload_with_policy(
                 }
                 let id = enqueue(&mut *conn, job, &payload, EnqueueOptions::dedupe(&key)).await?;
                 let id = if reviewed && id.is_none() {
+                    // A running worker may already have skipped a retracted document.
                     let retained = sqlx::query_scalar(
                         "select id from job where dedupe_key = $1 and kind = $2
-                         and state in ('queued', 'running') and payload->'reviewed_ingest' = 'true'::jsonb
+                         and state = 'queued' and payload->'reviewed_ingest' = 'true'::jsonb
                          and payload->'document_id' is not distinct from $3::jsonb for share",
                     )
                     .bind(&key)

@@ -1255,3 +1255,130 @@ async fn reviewed_fhir_acceptance_resolves_condition_identity_and_versions() -> 
     }
     Ok(())
 }
+
+async fn reviewed_fhir_projection_versions(table: &str, resource: Value, changed: Value) -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let fixture: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
+    let patient = fixture["entry"]
+        .as_array()
+        .expect("fixture entries")
+        .iter()
+        .find(|e| e["resource"]["resourceType"] == "Patient")
+        .expect("synthetic Patient");
+    let rows = resource["component"].as_array().map_or(1, Vec::len);
+    let current_sql = format!(
+        "select f.id, f.supersedes, f.fhir from {table} f join src s on f.src_id = s.id
+         where f.status = 'current' order by s.import_ref, f.id"
+    );
+    let mut new = changed.clone();
+    new["id"] = json!("synthetic-new-resource");
+    let mut original = Vec::new();
+    let mut corrections = Vec::new();
+    for (mode, resource) in [
+        ("prior", &resource),
+        ("unchanged", &resource),
+        ("changed", &changed),
+        ("new", &new),
+    ] {
+        let bundle = json!({
+            "resourceType": "Bundle", "id": mode, "type": "collection",
+            "entry": [patient, {"resource": resource}],
+        });
+        let doc = store_doc(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            &serde_json::to_vec(&bundle)?,
+            "synthetic.json",
+            JSON,
+        )
+        .await?;
+        if mode == "prior" {
+            assert_eq!(import_fhir(&mut tx, &env.blobs, doc).await?.accepted, rows as i64);
+            original = sqlx::query_as::<_, (Uuid, Option<Uuid>, Value)>(sqlx::AssertSqlSafe(current_sql.as_str()))
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect();
+            continue;
+        }
+        ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
+        let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+        assert_eq!((summary.accepted, summary.queued), (0, rows as i64));
+        let mut items = items(&mut tx, doc, None).await?;
+        items.sort_by_key(|item| {
+            item.payload["src"]["import_ref"]
+                .as_str()
+                .expect("FHIR import reference")
+                .to_owned()
+        });
+        assert_eq!(items.len(), rows);
+        let mut result = Vec::new();
+        for item in items {
+            assert!(item.payload["supersedes"].is_null());
+            result.extend(review::accept(&mut tx, item.id, fam.user("alex"), None).await?);
+        }
+        let current = sqlx::query_as::<_, (Uuid, Option<Uuid>, Value)>(sqlx::AssertSqlSafe(current_sql.as_str()))
+            .fetch_all(&mut *tx)
+            .await?;
+        match mode {
+            "unchanged" => {
+                assert!(result.is_empty(), "{table}: an unchanged resource creates no facts");
+                assert_eq!(current.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(), original);
+            }
+            "changed" => {
+                assert_eq!(result.len(), rows);
+                assert_eq!(current.len(), rows);
+                for (i, (id, old, fhir)) in current.iter().enumerate() {
+                    assert_eq!((*id, *old, fhir), (result[i], Some(original[i]), resource));
+                }
+                corrections = result;
+            }
+            "new" => {
+                assert_eq!(result.len(), rows);
+                assert_eq!(current.len(), rows * 2);
+                for (id, old, fhir) in &current {
+                    if result.contains(id) {
+                        assert_eq!((*old, fhir), (None, resource));
+                    } else {
+                        assert!(corrections.contains(id));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_fhir_observation_acceptance_resolves_component_versions() -> R {
+    let bundle: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
+    let bp = bundle["entry"]
+        .as_array()
+        .expect("fixture entries")
+        .iter()
+        .find(|e| e["resource"]["id"] == "alex-bp-1")
+        .expect("synthetic blood pressure Observation")["resource"]
+        .clone();
+    let mut changed = bp.clone();
+    changed["component"][0]["valueQuantity"]["value"] = json!(123);
+    reviewed_fhir_projection_versions("observation", bp, changed).await
+}
+
+#[tokio::test]
+async fn reviewed_fhir_family_acceptance_resolves_member_versions() -> R {
+    let member = json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-mother", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "MTH"}]},
+        "bornDate": "1962",
+    });
+    let mut changed = member.clone();
+    changed["bornDate"] = json!("1963");
+    reviewed_fhir_projection_versions("family_member", member, changed).await
+}
