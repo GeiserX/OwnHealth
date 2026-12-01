@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
+use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, reviewed_version};
 use crate::observations::{CommitOptions, ObservationIn, commit_observation, supersede_observation};
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
@@ -529,18 +530,41 @@ async fn accept_candidate(
     src_json.insert("actor_kind".into(), json!("user"));
     src_json.insert("actor_id".into(), json!(user_id.to_string()));
     let src: SrcIn = serde_json::from_value(Value::Object(src_json)).map_err(|e| Error::Invalid(e.to_string()))?;
-    let src = SrcRef::New(src.validate()?);
-    let mut committed = None;
-    if let Some(old) = payload
+    let src = src.validate()?;
+    let version = if let Some(old) = payload
         .get("supersedes")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
+        Version::Changed(Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?)
+    } else if src.kind == "fhir_import"
+        && let Some(resource) = received.get("fhir").filter(|r| r["resourceType"] == "Observation")
+        && let Some((_, suffix)) = src.import_ref.as_deref().and_then(|r| r.rsplit_once("/Observation/"))
+    {
+        // The source reference distinguishes components of the same received resource.
+        let identity = ResourceIdentity {
+            table: "observation",
+            tail: &format!("Observation/{suffix}"),
+            resource,
+            medicine: None,
+        };
+        lock_versions(conn, obs.profile_id).await?;
+        reviewed_version(conn, item, user_id, &identity, !edited.is_empty()).await?
+    } else {
+        Version::New
+    };
+    let previous = match version {
+        Version::Unchanged => return Ok(Vec::new()),
+        Version::New => None,
+        Version::Changed(old) => Some(old),
+    };
+    let src = SrcRef::New(src);
+    let mut committed = None;
+    if let Some(old) = previous {
         // A changed upstream version replaces the value it corrects; if that one left the current
         // view meanwhile (retracted), the correction is committed as a new fact. Any other refusal
         // (superseded by another correction, missing, another profile) stands: falling back there
         // would leave the fact with two current versions.
-        let old = Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?;
         match supersede_observation(
             &mut *conn,
             old,
