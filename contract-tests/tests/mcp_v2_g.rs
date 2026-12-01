@@ -495,6 +495,20 @@ async fn v2_genome_comparisons_datasets_events_gating_and_audit() -> anyhow::Res
             .unwrap_or(0)
             >= 1
     );
+    // The withheld counts must not depend on the release bound, or varying it would
+    // reveal when the withheld sensitive event happened.
+    for bound in ["1900-01-01", "2999-12-31"] {
+        let bounded = mcp_full
+            .call(
+                "list_genome_comparisons",
+                json!({"profile": &p, "view": "events", "from_release": bound}),
+            )
+            .await?;
+        assert_eq!(
+            bounded.sc["withheld"], no_sens_reply.sc["withheld"],
+            "withheld counts changed with from_release={bound}"
+        );
+    }
 
     let mut visible_event_ids = Vec::new();
     for modern in [false, true] {
@@ -620,9 +634,14 @@ async fn v2_genome_comparisons_datasets_events_gating_and_audit() -> anyhow::Res
             e["tool"] == "list_genome_comparisons"
                 && e["profile"] == p
                 && e["resource_type"] == "genome_event"
-                && e["resource_ids"]
-                    .as_array()
-                    .is_some_and(|ids| ids.len() == visible_event_ids.len())
+                && e["resource_ids"].as_array().is_some_and(|ids| {
+                    let mut got: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
+                    let mut want: Vec<&str> =
+                        visible_event_ids.iter().map(String::as_str).collect();
+                    got.sort_unstable();
+                    want.sort_unstable();
+                    !want.is_empty() && got == want
+                })
         })
         .context("genome_event audit row")?;
     assert_eq!(ev_audit["result_kind"], "ok");

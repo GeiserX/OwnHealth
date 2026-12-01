@@ -2,7 +2,7 @@
 //! events (docs/design/mcp-v2.md lane G). Requires `read:genome`; events apply the same sensitivity
 //! and minor gates as `get_genome_findings` and never expose raw genotypes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::SecondsFormat;
 use ownhealth_genome::clinvar::{DatasetComparison, list_dataset_comparisons};
@@ -336,12 +336,10 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
     let from_release_str = from_release.map(|date| date.to_string());
     let mut event_rows = Vec::with_capacity(rows.len());
     let mut event_backing = HashMap::new();
+    // The release bound applies after every gate and withheld count, so the counts
+    // never depend on it and cannot reveal when a withheld event happened.
+    let mut before_bound = HashSet::new();
     for row in rows {
-        if let Some(bound) = from_release_str.as_deref()
-            && row.release_to.as_str() < bound
-        {
-            continue;
-        }
         if gate.minor && (row.sensitive || row.adult_onset || row.carrier) {
             withheld.minor_rule += 1;
             continue;
@@ -352,11 +350,18 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
         }
         let handle = v2::record_handle(&secret, call.principal, "genome_event", row.id);
         let dataset_handle = v2::record_handle(&secret, call.principal, "genome_dataset", row.dataset_id);
+        if from_release_str
+            .as_deref()
+            .is_some_and(|bound| row.release_to.as_str() < bound)
+        {
+            before_bound.insert(handle.clone());
+        }
         event_rows.push(event_view(&row, &handle, &dataset_handle));
         event_backing.insert(handle, row.id);
     }
     let (mut events, extra_withheld) = visible_v2_rows(call, event_rows).await?;
     withheld.merge(Some(&Value::Object(extra_withheld.as_map())));
+    events.retain(|row| !row["id"].as_str().is_some_and(|id| before_bound.contains(id)));
     events.retain(|row| {
         let (when, id) = event_sort_key(row);
         after.as_ref().is_none_or(|(after_when, after_id)| {
