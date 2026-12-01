@@ -13,7 +13,7 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, draftAfterSave, fieldText, fieldsOf, inlineComparator, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -139,9 +139,11 @@
 	let valueInput = $state<HTMLInputElement | undefined>();
 	let rangeSubmitted = $state(false);
 	const selectedCmp = $derived(normalizeComparator(fieldText(f.value_cmp)));
-	const valueInlineCmp = $derived(kind === 'observation' && !correcting ? inlineComparator(fieldText(f.value) ?? '') : null);
-	const effectiveCmp = $derived<Comparator | ''>(selectedCmp ?? valueInlineCmp ?? '');
-	const parsedObs = $derived(kind === 'observation' && !correcting ? parseManualValue(fieldText(f.value) ?? '', selectedCmp) : null);
+	const rawObs = $derived(fieldText(f.value) ?? '');
+	const parsedObs = $derived(kind === 'observation' && !correcting ? parseManualValue(rawObs, selectedCmp) : null);
+	const effectiveCmp = $derived(parsedObs
+		? (parsedObs.kind === 'qualitative' ? '' : parsedObs.comparator ?? '')
+		: (rawObs.trim() ? null : selectedCmp ?? ''));
 	const isTextObs = $derived(parsedObs?.kind === 'qualitative' || parsedObs?.kind === 'titre');
 	const isQualObs = $derived(parsedObs?.kind === 'qualitative');
 	const refMode = $derived<'number' | 'text'>(isTextObs ? 'text' : f.ref_mode === 'text' ? 'text' : 'number');
@@ -158,26 +160,24 @@
 	const refTextErr = $derived(showRangeErr && !rangeCheck.ok && rangeCheck.field === 'ref_text' ? t(rangeCheck.errKey) : null);
 	$effect(() => {
 		if (!valueInput || kind !== 'observation' || correcting) return;
-		const raw = (fieldText(f.value) ?? '').trim();
-		const p = raw ? parseManualValue(raw, selectedCmp) : null;
-		valueInput.setCustomValidity(raw && p == null ? t('err_obs_value') : '');
+		valueInput.setCustomValidity(rawObs.trim() && parsedObs == null ? t('err_obs_value') : '');
 	});
 	function pickCmp(c: Comparator | '') {
-		const raw = fieldText(f.value) ?? '';
-		if (inlineComparator(raw)) {
-			f.value = stripInlineComparator(raw);
-		}
-		f.value_cmp = c;
+		const stripped = stripInlineComparator(rawObs);
+		const labelled = c ? applyLabelledTitreComparator(stripped, c) : null;
+		f.value = labelled ?? stripped;
+		f.value_cmp = labelled ? '' : c;
 		error = null;
 	}
 	function checkValue(e: Event) {
 		const el = e.currentTarget as HTMLInputElement;
-		const raw = el.value.trim();
-		const p = raw ? parseManualValue(raw, selectedCmp) : null;
-		if (p?.kind === 'qualitative' && f.value_cmp) f.value_cmp = '';
+		const raw = el.value;
+		const typed = parseManualValue(raw);
+		if (typed?.kind === 'qualitative' || (typed && stripInlineComparator(raw) !== raw)) f.value_cmp = '';
+		const p = parseManualValue(raw, normalizeComparator(fieldText(f.value_cmp)));
 		if (p && (p.kind === 'qualitative' || p.kind === 'titre')) f.ref_mode = 'text';
 		else if (p?.kind === 'number' && !fieldText(f.ref_text)) f.ref_mode = 'number';
-		el.setCustomValidity(raw && p == null ? t('err_obs_value') : '');
+		el.setCustomValidity(raw.trim() && p == null ? t('err_obs_value') : '');
 	}
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
@@ -228,7 +228,7 @@
 				const p = obsParsed!;
 				id = (await addManualObservation(profile, {
 					name: val('name')!,
-					value: p.kind === 'number' ? p.value : p.text,
+					value: p.kind === 'number' ? p.value : rawObs,
 					value_cmp: p.kind === 'qualitative' ? null : p.comparator,
 					unit: p.kind === 'number' ? val('unit') : null,
 					ref_low: obsRange?.ref_low ?? null,
@@ -290,6 +290,7 @@
 							type="text"
 							bind:value={f[k]}
 							required={req}
+							maxlength={MANUAL_RESULT_MAX_LENGTH}
 							oninput={checkValue}
 							aria-describedby="{uid}-val-hint"
 						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
@@ -348,7 +349,7 @@
 				</div>
 			{:else}
 				<div>
-					<label>{t('me_f_ref_text')}<input class="p2in" type="text" bind:value={f.ref_text} placeholder={t('me_ref_text_ph')} maxlength="100" aria-invalid={Boolean(refTextErr) || undefined} aria-describedby={refTextErr ? `${uid}-ref-text-err` : undefined} /></label>
+					<label>{t('me_f_ref_text')}<input class="p2in" type="text" bind:value={f.ref_text} placeholder={t('me_ref_text_ph')} maxlength={MANUAL_RESULT_MAX_LENGTH} aria-invalid={Boolean(refTextErr) || undefined} aria-describedby={refTextErr ? `${uid}-ref-text-err` : undefined} /></label>
 					{#if refTextErr}<div class="p2err" id="{uid}-ref-text-err" role="alert">{refTextErr}</div>{/if}
 				</div>
 			{/if}

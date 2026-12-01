@@ -1,8 +1,9 @@
 // Entering records by hand: no date is made up, a medicine can be marked as no longer taken without an
 // end date, a procedure has its own form, and a half-typed form survives a switch of kind.
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 const today = '2026-11-10';
@@ -337,4 +338,29 @@ test('validateRefRange validates numeric bounds and text ranges', () => {
 	assert.equal(displayComparator('>'), '>');
 	assert.equal(displayComparator('>=' ), '≥');
 	assert.equal(displayComparator(null), '');
+});
+
+test('manual values match the shared grammar vectors', () => {
+	const path = new URL('../../fixtures/manual-result-grammar.json', import.meta.url);
+	const cases: [string, string | null, string | null][] = JSON.parse(readFileSync(path, 'utf8'));
+	for (const [raw, kind, comparator] of cases) {
+		const got = parseManualValue(raw);
+		assert.equal(got?.kind ?? null, kind, raw);
+		assert.equal(got && got.kind !== 'qualitative' ? got.comparator : null, comparator, raw);
+	}
+});
+
+test('the form rejects overlength results and ranges before folding them', () => {
+	const wrapped = '('.repeat(MANUAL_RESULT_MAX_LENGTH - 'Negativo'.length) + 'Negativo';
+	assert.equal(parseManualValue(wrapped)?.kind, 'qualitative');
+	assert.equal(parseManualValue('(' + wrapped), null);
+	assert.equal(parseManualValue(wrapped + ' '), null);
+	assert.equal(validateRefRange('text', '', '', '(' + wrapped, true).ok, false);
+});
+
+test('changing a titre comparator preserves the label, dilution and flag', () => {
+	assert.equal(stripInlineComparator('Negativo (≤ 1/80)*'), 'Negativo (1/80)*');
+	assert.equal(applyLabelledTitreComparator('Negativo (1/80)*', '>'), 'Negativo (>1/80)*');
+	assert.equal(stripInlineComparator('=1/80'), '1/80');
+	assert.equal(parseManualValue('=1/80', '<'), null);
 });

@@ -29,7 +29,9 @@ use ownhealth_core::pyjson::pydantic_datetime_utc;
 
 use crate::validate::pydantic_datetimes;
 use ownhealth_core::records::{self as rec, RecordIn, RecordOptions};
-use ownhealth_ingest_structured::manual::{ManualBuildIn, normalize_comparator, prepare_manual_observation};
+use ownhealth_ingest_structured::manual::{
+    MANUAL_RESULT_MAX_LENGTH, ManualBuildIn, normalize_comparator, prepare_manual_observation,
+};
 use ownhealth_normalize as normalize;
 use ownhealth_rules::calc::cardio::{SMOKING, SMOKING_LOINC};
 use rust_decimal::Decimal;
@@ -1006,10 +1008,10 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         }
     };
     let name = text("name", true, 1, 200, true);
-    let value = text("value", true, 1, 100, true);
+    let value = text("value", false, 1, MANUAL_RESULT_MAX_LENGTH, true);
     let value_cmp_raw = text("value_cmp", true, 0, 4, false);
     let unit = text("unit", false, 0, 50, false);
-    let ref_text = text("ref_text", true, 0, 100, false).filter(|s| !s.is_empty());
+    let ref_text = text("ref_text", false, 0, MANUAL_RESULT_MAX_LENGTH, false);
     let note = text("note", false, 0, 4000, false);
     let reason = text("reason", false, 0, 500, false);
     let category = text("category", false, 0, usize::MAX, false);
@@ -1285,7 +1287,7 @@ async fn manual_observation(
             profile_id: perm.profile.id,
             user_id,
             name: body.name.trim(),
-            value: body.value.trim(),
+            value: &body.value,
             value_cmp: body.value_cmp.as_deref(),
             unit: body.unit.as_deref(),
             ref_low: body.ref_low,

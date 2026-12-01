@@ -215,11 +215,15 @@
 	let tip = $state<{ i: number; x: number; y: number } | null>(null);
 	const fmt = (v: number) => fmtNum(v);
 	const pctFmt = (v: number) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${fmtNum(Math.abs(v), 1)}%`;
-	const change = $derived(
-		pts.length > 1 && pts[pts.length - 1].value != null && pts[pts.length - 2].value != null
-			? pts[pts.length - 1].value! - pts[pts.length - 2].value!
-			: null
-	);
+	const change = $derived.by(() => {
+		const newest = pts.at(-1);
+		if (!newest || newest.value == null || newest.comparator) return null;
+		for (let i = pts.length - 2; i >= 0; i--) {
+			const previous = pts[i];
+			if (previous.value != null && !previous.comparator) return newest.value - previous.value;
+		}
+		return null;
+	});
 	// The printed range is in the lab's unit. In another unit the range comes from the converted numbers,
 	// while text/titre ranges have no unit to convert and stay as printed.
 	const converted = $derived(unitIdx > 0);

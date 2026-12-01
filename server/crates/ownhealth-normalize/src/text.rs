@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use ownhealth_core::observations::Observation;
 use regex::{Captures, Regex};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
@@ -54,31 +55,15 @@ const COMPARATORS: [(&str, &str); 20] = [
     ("greater than", ">"),
 ];
 
-pub fn text_code(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "negativo" | "negativa" | "negatiu" | "negative" | "negativ" | "negatif" | "neg" | "-" | "no reactivo"
-        | "no reactiva" | "non-reactive" | "nonreactive" | "non reactive" | "nicht reaktiv" | "non reactif"
-        | "no reactiu" | "non reattivo" | "non reattiva" | "nao reativo" | "nao reativa" => "negative",
-        "positivo" | "positiva" | "positiu" | "positive" | "positiv" | "positif" | "pos" | "+" | "++" | "+++"
-        | "++++" | "reactivo" | "reactiva" | "reactive" | "reaktiv" | "reactif" | "reactiu" | "reattivo"
-        | "reattiva" | "reativo" | "reativa" | "detectado" | "detectable" | "detected" | "nachweisbar" | "detecte"
-        | "detectat" | "rilevato" | "detetado" | "presente" | "present" => "positive",
-        "indetectable" | "indetetavel" | "indetectavel" | "no detectado" | "no detectable" | "no detectat"
-        | "not detected" | "undetectable" | "nicht nachweisbar" | "non detecte" | "non rilevato" | "non rilevabile"
-        | "nao detetado" | "nao detectado" | "absence" | "absent" | "ausencia" | "ausente" | "assente" => {
-            "not_detected"
-        }
-        "trazas" | "indicios" | "trace" | "traces" | "spuren" | "tracce" | "vestigios" | "tracos" => "trace",
-        _ => return None,
-    })
-}
+use ownhealth_core::titre::manual_text_code;
+pub use ownhealth_core::titre::qualitative_code as text_code;
 
 /// HL7 ObservationInterpretation (N or A) for a titre value against a titre or qualitative range.
 /// Higher dilution denominator means higher antibody concentration (`1/160` > `1/80`).
 pub fn interpret_titre(printed_value: &str, printed_range: &str) -> Option<&'static str> {
     let v = parse_titre(printed_value)?;
     let (v_cmp, v_den) = (v.comparator, v.denominator);
-    if let Some(r) = parse_titre(printed_range) {
+    if let Some(r) = range_titre(printed_range) {
         let (r_cmp, r_den) = (r.comparator, r.denominator);
         if matches!(r_cmp, Some("<" | "<=") | None) {
             let hi_inclusive = matches!(r_cmp, Some("<=") | None);
@@ -110,8 +95,11 @@ pub fn interpret_titre(printed_value: &str, printed_range: &str) -> Option<&'sta
         }
         return None;
     }
-    let rf = fold(printed_range);
-    let expected = text_code(strip_chars(rf.trim(), "() "))?;
+    let expected = manual_text_code(printed_range)?;
+    if let Some(label) = v.label {
+        let same = same_text_code(label, expected);
+        return Some(if same { "N" } else { "A" });
+    }
     if is_negative_code(expected) {
         return match v_cmp {
             Some("<" | "<=") => None,
@@ -161,6 +149,10 @@ pub fn parse_manual_decimal(raw: &str) -> Option<Decimal> {
         return None;
     }
     py_decimal(&format!("{sign}{normalized}"))
+}
+
+fn same_text_code(a: &str, b: &str) -> bool {
+    a == b || (is_negative_code(a) && is_negative_code(b))
 }
 
 fn is_negative_code(c: &str) -> bool {
@@ -361,7 +353,7 @@ const PREG: &str = r"embarazo|embarazada|gestacion|pregnan\w*|schwanger\w*|gross
 const ADULT: &str = r"adultos|adults?|erwachsene|adultes";
 const CHILD: &str = r"ninos|children|kinder|enfants";
 const YEARS: &str = r"(?:anos|years?|y|jahre|ans)\b";
-const NUM: &str = r"[+-]?\d[\d.,]*";
+const NUM: &str = r"[+-]?(?:\d[\d.,]*|[.,]\d+)";
 
 re!(
     LABEL,
@@ -426,8 +418,7 @@ pub fn parse_manual_range(printed: &str) -> Option<RefRange> {
     if parse_titre(t).is_some() {
         return Some(range(None, None, t, Map::new()));
     }
-    let folded = fold(t);
-    if let Some(code) = text_code(strip_chars(folded.trim(), "() ")) {
+    if let Some(code) = manual_text_code(t) {
         let mut r = range(None, None, t, Map::new());
         r.text_code = Some(code.into());
         return Some(r);
@@ -450,6 +441,34 @@ pub fn parse_manual_range(printed: &str) -> Option<RefRange> {
         return Some(range(Some(lo), Some(hi), t, Map::new()));
     }
     None
+}
+
+/// Recover the inclusivity of the selected printed range without changing the stored bounds.
+pub fn stored_numeric_range(row: &Observation, locale: &str) -> RefRange {
+    let printed = row.printed_ref_range.as_deref().unwrap_or_default();
+    let applies = row
+        .ref_applies
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut stored = range(row.ref_low, row.ref_high, printed, applies);
+    let matches = |candidate: &RefRange| {
+        candidate.low == stored.low && candidate.high == stored.high && candidate.applies_to == stored.applies_to
+    };
+    let manual = parse_manual_range(printed);
+    let parsed = match manual {
+        Some(candidate) if matches(&candidate) => Some(candidate),
+        _ => {
+            let ucum = row.printed_unit.as_deref().and_then(crate::to_ucum);
+            parse_range(printed, locale, ucum.as_deref()).into_iter().find(matches)
+        }
+    };
+    if let Some(parsed) = parsed {
+        stored.low_inclusive = parsed.low_inclusive;
+        stored.high_inclusive = parsed.high_inclusive;
+    }
+    stored
 }
 
 /// A printed reference range into one range per condition ("Mujeres: 12-16 Hombres: 13-17").
@@ -531,6 +550,11 @@ fn cut(t: &str, start: usize, end: usize) -> String {
     strip_chars(&joined, " ,:").to_string()
 }
 
+fn range_titre(text: &str) -> Option<ParsedTitre> {
+    let t = text.trim();
+    parse_titre(t).or_else(|| parse_titre(t.strip_prefix('(')?.strip_suffix(')')?))
+}
+
 fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: bool) -> Option<RefRange> {
     let mut t = strip_chars(text, " ,:").to_string();
     if let Some(m) = AGE_SPAN.captures(&t) {
@@ -557,7 +581,7 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
         return None;
     }
     let label = strip_chars(text, " ,:");
-    if parse_titre(strip_chars(&t, "() ")).is_some() {
+    if range_titre(&t).is_some() {
         return Some(range(None, None, label, applies));
     }
     if let Some(m) = SPAN.captures(&t) {
@@ -632,9 +656,12 @@ pub fn pick_range<'r>(ranges: &'r [RefRange], sex: Option<&str>, age_years: Opti
     let best = fits.iter().map(|(_, n)| *n).max()?;
     let top: Vec<&RefRange> = fits.iter().filter(|(_, n)| *n == best).map(|(r, _)| *r).collect();
     let first = top[0];
+    let bounds = |r: &RefRange| (r.low, r.high, r.low_inclusive, r.high_inclusive);
+    let first_titre = range_titre(&first.text);
     if top
         .iter()
-        .any(|r| (r.low, r.high, &r.text_code) != (first.low, first.high, &first.text_code))
+        .skip(1)
+        .any(|r| bounds(r) != bounds(first) || r.text_code != first.text_code || range_titre(&r.text) != first_titre)
     {
         return None;
     }
@@ -651,7 +678,7 @@ pub fn interpret(
     let r = r?;
     if let Some(expected) = r.text_code.as_deref() {
         let tc = text_code?;
-        let same = tc == expected || (is_negative_code(tc) && is_negative_code(expected));
+        let same = same_text_code(tc, expected);
         return Some(if same { "N" } else { "A" });
     }
     let value = value?;
@@ -786,6 +813,47 @@ mod tests {
             parse_manual_range("Negativo").and_then(|r| r.text_code),
             Some("negative".into())
         );
+    }
+
+    #[test]
+    fn report_bounds_accept_leading_decimal_points() {
+        let ranges = parse_range("Adultos: <.5", "es", None);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].high, Some(Decimal::new(5, 1)));
+        assert!(!ranges[0].high_inclusive);
+    }
+
+    #[test]
+    fn report_titre_ranges_keep_label_parentheses_and_compare_semantically() {
+        for raw in ["Negative (<1/80)", "(Negative (<1/80))"] {
+            let ranges = parse_range(raw, "en", None);
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(ranges[0].high, None, "{raw}");
+            assert_eq!(interpret_titre("1/160", &ranges[0].text), Some("A"), "{raw}");
+        }
+        let conflicting = parse_range("<1/80; <1/160", "en", None);
+        assert!(pick_range(&conflicting, None, None).is_none());
+        let equivalent = parse_range("<1/80; <1:80", "en", None);
+        assert!(pick_range(&equivalent, None, None).is_some());
+    }
+
+    #[test]
+    fn a_titre_label_decides_interpretation_against_qualitative_references() {
+        for (value, expected, flag) in [
+            ("Negativo 1/40", "Negativo", "N"),
+            ("Negativo (<1/80)", "Negativo", "N"),
+            ("Negativo (<1/80)", "Positivo", "A"),
+            ("Positivo (<1/80)", "Negativo", "A"),
+            ("Positivo (>1/80)", "Positivo", "N"),
+            ("Negativo 1/40", "No detectado", "N"),
+        ] {
+            assert_eq!(
+                interpret_titre(value, expected),
+                Some(flag),
+                "{value} against {expected}"
+            );
+        }
+        assert_eq!(interpret_titre("<1/80", "Negativo"), None);
     }
 
     #[test]
