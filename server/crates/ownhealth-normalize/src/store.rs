@@ -194,8 +194,16 @@ async fn normalize_with_previous(
         }
     }
 
+    let literal_result = is_literal_result(row.printed_value);
     if let Some(old) = previous {
         range = judging_range(old, range, range_lang, row.printed_unit)?;
+    } else if pv.value.is_none()
+        && (pv.text_code.is_some() || literal_result)
+        && let Some(r) = &mut range
+    {
+        // Numeric reference limits on a qualitative slip are only printed context.
+        r.low = None;
+        r.high = None;
     }
     let (derived, _res, dchecks) = derive(
         Some(&mut *conn),
@@ -223,7 +231,7 @@ async fn normalize_with_previous(
     let text_allowed = match scale.map(|code| code.scale.as_str()) {
         Some("Ord" | "Nom") => has_text || pv.text_code.is_some(),
         Some(_) => false,
-        None => pv.text_code.is_some() || is_literal_result(row.printed_value),
+        None => pv.text_code.is_some() || literal_result,
     };
     let unparsed = pv.value.is_none() && pv.reason.is_none() && !value_is_range;
     // Derive already flags coded text on quantitative LOINCs.
