@@ -499,3 +499,239 @@ async fn the_pedigree_audit_row_carries_the_time_the_read_began() -> R {
     assert_eq!(ped["nodes"].as_array().map(Vec::len), Some(2));
     Ok(())
 }
+
+#[tokio::test]
+async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_branches() -> anyhow::Result<()> {
+    let a = App::new().await?;
+    // 1. Add paternal grandfather (flat catalog -2, degree 2, paternal) and great-grandparent (PRN).
+    let (s, pgpa) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PGRFTH", "display_name": "Mateo"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{pgpa}");
+    let pgpa_id = pgpa["id"].as_str().unwrap().to_string();
+
+    let (s, ggpa) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PRN", "display_name": "Esteban", "sex_at_birth": "male"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{ggpa}");
+    let ggpa_id = ggpa["id"].as_str().unwrap().to_string();
+
+    let (s, gggpa) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PRN", "display_name": "Aurelio", "sex_at_birth": "male"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{gggpa}");
+    let gggpa_id = gggpa["id"].as_str().unwrap().to_string();
+
+    // Without edges, flat pedigree keeps exact catalog generation/union.
+    let (s, ped_flat) = send(&a, "alex", "GET", "/profiles/alex/pedigree", None).await?;
+    assert_eq!(s, StatusCode::OK);
+    let pgpa_flat = ped_flat["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == pgpa_id)
+        .unwrap();
+    assert_eq!(pgpa_flat["generation"], -2);
+    assert_eq!(pgpa_flat["union"], "pgp");
+    assert_eq!(ped_flat["edges"], json!([]));
+
+    // 2. Link ggpa -> pgpa and gggpa -> ggpa via parent_of edges.
+    let (s, e1) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": ggpa_id, "to_id": pgpa_id, "relationship": "parent_of"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{e1}");
+    let e1_id = e1["id"].as_str().unwrap().to_string();
+
+    let (s, e2) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": gggpa_id, "to_id": ggpa_id, "relationship": "parent_of"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{e2}");
+
+    // Self-edge and cycle are rejected with 422.
+    let (s, _) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": pgpa_id, "to_id": pgpa_id})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (s, _) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": pgpa_id, "to_id": gggpa_id})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Pedigree derives generation -3 / -4, degree 3 / 4, side paternal, and returns edges.
+    let (s, ped) = send(&a, "alex", "GET", "/profiles/alex/pedigree", None).await?;
+    assert_eq!(s, StatusCode::OK, "{ped}");
+    let nodes = ped["nodes"].as_array().unwrap();
+    let ggpa_node = nodes.iter().find(|n| n["id"] == ggpa_id).unwrap();
+    let gggpa_node = nodes.iter().find(|n| n["id"] == gggpa_id).unwrap();
+    assert_eq!(
+        (
+            ggpa_node["generation"].as_i64(),
+            ggpa_node["degree"].as_i64(),
+            ggpa_node["side"].as_str()
+        ),
+        (Some(-3), Some(3), Some("paternal"))
+    );
+    assert_eq!(
+        (
+            gggpa_node["generation"].as_i64(),
+            gggpa_node["degree"].as_i64(),
+            gggpa_node["side"].as_str()
+        ),
+        (Some(-4), Some(4), Some("paternal"))
+    );
+    assert_eq!(ped["edges"].as_array().map(Vec::len), Some(2));
+
+    // 3. Superseding ggpa re-points its edges to the new member ID.
+    let (s, ggpa_v2) = send(
+        &a,
+        "alex",
+        "PUT",
+        &format!("/profiles/alex/family/{ggpa_id}"),
+        Some(
+            json!({"relationship": "PRN", "display_name": "Esteban Rivera", "sex_at_birth": "male", "born_year": 1910}),
+        ),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{ggpa_v2}");
+    let ggpa_v2_id = ggpa_v2["id"].as_str().unwrap().to_string();
+    assert_ne!(ggpa_v2_id, ggpa_id);
+    let (s, edges_res) = send(&a, "alex", "GET", "/profiles/alex/family/edges", None).await?;
+    assert_eq!(s, StatusCode::OK);
+    let edge_items = edges_res["items"].as_array().unwrap();
+    assert_eq!(edge_items.len(), 2);
+    assert!(
+        edge_items
+            .iter()
+            .any(|e| e["from_id"] == ggpa_v2_id && e["to_id"] == pgpa_id)
+    );
+    assert!(
+        edge_items
+            .iter()
+            .any(|e| e["from_id"] == gggpa_id && e["to_id"] == ggpa_v2_id)
+    );
+
+    // 4. Hidden-branch isolation: a sensitive maternal grandmother linked to a great-grandmother
+    // does not leak maternal/-3 to Sam (who has viewer without read:sensitive on Alex).
+    let (s, mgma) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "MGRMTH", "display_name": "Clara", "sensitivity": ["mental_health"]})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{mgma}");
+    let mgma_id = mgma["id"].as_str().unwrap().to_string();
+
+    let (s, mggma) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PRN", "display_name": "Rosa", "sex_at_birth": "female"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{mggma}");
+    let mggma_id = mggma["id"].as_str().unwrap().to_string();
+
+    let (s, _) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": mggma_id, "to_id": mgma_id})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // Alex (with read:sensitive) sees Rosa at generation -3, maternal.
+    let (_, ped_alex) = send(&a, "alex", "GET", "/profiles/alex/pedigree", None).await?;
+    let rosa_alex = ped_alex["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == mggma_id)
+        .unwrap();
+    assert_eq!(
+        (rosa_alex["generation"].as_i64(), rosa_alex["side"].as_str()),
+        (Some(-3), Some("maternal"))
+    );
+
+    // Sam (viewer without read:sensitive on Alex) does not see Clara, does not see the edge, and sees Rosa unlinked (own, -1).
+    let (s, ped_sam) = send(&a, "sam", "GET", "/profiles/alex/pedigree", None).await?;
+    assert_eq!(s, StatusCode::OK, "{ped_sam}");
+    assert!(!ped_sam["nodes"].as_array().unwrap().iter().any(|n| n["id"] == mgma_id));
+    assert!(
+        !ped_sam["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["to_id"] == mgma_id)
+    );
+    let rosa_sam = ped_sam["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == mggma_id)
+        .unwrap();
+    assert_eq!(
+        (rosa_sam["generation"].as_i64(), rosa_sam["side"].as_str()),
+        (Some(-1), Some("own"))
+    );
+
+    // 5. Retracting an edge works and leaves the relatives intact.
+    let current_e1 = edge_items
+        .iter()
+        .find(|e| e["from_id"] == ggpa_v2_id && e["to_id"] == pgpa_id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    assert_ne!(current_e1, e1_id);
+    let (s, r) = send(
+        &a,
+        "alex",
+        "DELETE",
+        &format!("/profiles/alex/family/edges/{current_e1}?reason=wrong_branch"),
+        None,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["status"], "retracted");
+    Ok(())
+}

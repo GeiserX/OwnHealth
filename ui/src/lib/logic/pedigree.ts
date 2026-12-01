@@ -60,7 +60,7 @@ export interface Layout {
 	segs: Seg[];
 }
 
-const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
 
 function clip(s: string): string {
 	return s.length > MAX_CHARS ? s.slice(0, MAX_CHARS - 1).trimEnd() + '…' : s;
@@ -200,7 +200,14 @@ interface Item {
 	seq: number;
 }
 
-export function layout(ped: Pedigree, lang: Lang, hideNames: boolean, words: Words): Layout {
+export interface PedigreeEdge {
+	id: string;
+	from_id: string;
+	to_id: string | null;
+	relationship: string;
+}
+
+export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, hideNames: boolean, words: Words): Layout {
 	const items: Item[] = [
 		{ node: null, gen: 0, slot: ped.profile.slot, union: ped.profile.union, child_of: ped.profile.child_of, seq: -1 },
 		...ped.nodes.map((n, i) => ({ node: n, gen: n.generation, slot: n.slot, union: n.union, child_of: n.child_of, seq: i }))
@@ -294,6 +301,55 @@ export function layout(ped: Pedigree, lang: Lang, hideNames: boolean, words: Wor
 		if (drop) segs.push({ x1: drop.x, y1: drop.y, x2: drop.x, y2: barY });
 		if (hi > lo) segs.push({ x1: lo, y1: barY, x2: hi, y2: barY });
 		for (const x of cx) segs.push({ x1: x, y1: barY, x2: x, y2: cy - HALF });
+	}
+
+	// Explicit parent_of links (e.g. ancestors beyond grandparents) draw couple + sibship connectors
+	// for pairs not already connected by a catalog union.
+	const byChild = new Map<string, Item[]>();
+	const itemById = new Map<string, Item>();
+	let probandItem: Item | null = null;
+	for (const it of items) {
+		if (it.node) itemById.set(it.node.id, it);
+		else probandItem = it;
+	}
+	for (const e of ped.edges ?? []) {
+		if (e.relationship !== 'parent_of') continue;
+		const parent = itemById.get(e.from_id);
+		const child = e.to_id ? itemById.get(e.to_id) : probandItem;
+		if (!parent || !child) continue;
+		if (parent.union && child.child_of === parent.union) continue;
+		const key = e.to_id ?? '__proband__';
+		const list = byChild.get(key) ?? [];
+		if (!list.includes(parent)) list.push(parent);
+		byChild.set(key, list);
+	}
+	for (const [key, parents] of byChild) {
+		const child = key === '__proband__' ? probandItem : itemById.get(key);
+		if (!child || !parents.length) continue;
+		const cx = xs.get(child) ?? 0;
+		const cy = yOf(child.gen);
+		const barY = cy - HALF - 22;
+		const sameGen = parents.every((p) => p.gen === parents[0].gen);
+		if (parents.length >= 2 && sameGen) {
+			const py = yOf(parents[0].gen);
+			const px = parents.map((p) => xs.get(p) ?? 0);
+			const a = Math.min(...px);
+			const b = Math.max(...px);
+			segs.push({ x1: a + HALF, y1: py, x2: b - HALF, y2: py });
+			const mid = (a + b) / 2;
+			segs.push({ x1: mid, y1: py, x2: mid, y2: barY });
+			if (mid !== cx) segs.push({ x1: Math.min(mid, cx), y1: barY, x2: Math.max(mid, cx), y2: barY });
+			segs.push({ x1: cx, y1: barY, x2: cx, y2: cy - HALF });
+		} else {
+			for (const p of parents) {
+				const px = xs.get(p) ?? 0;
+				const pbox = nodes[items.indexOf(p)];
+				const dropY = pbox.y + 36 + (pbox.lines.length - 1) * 14 + 6;
+				segs.push({ x1: px, y1: dropY, x2: px, y2: barY });
+				if (px !== cx) segs.push({ x1: Math.min(px, cx), y1: barY, x2: Math.max(px, cx), y2: barY });
+				segs.push({ x1: cx, y1: barY, x2: cx, y2: cy - HALF });
+			}
+		}
 	}
 
 	const maxX = Math.max(...nodes.map((n) => n.x));
