@@ -2290,6 +2290,8 @@ async fn reviewed_transfer_stages_privately_and_discards_through_the_review_queu
     let other_token_id = transfer_token(&a).await?;
     let profile = a.family.profile("alex");
     let mut bytes = glucose_pdf("LN-TRANSFER");
+    let marker = b"synthetic-staged-upload-bytes";
+    bytes.extend_from_slice(marker);
     bytes.resize(100_000, b' ');
     let digest = Sha256::digest(&bytes)
         .iter()
@@ -2356,6 +2358,33 @@ async fn reviewed_transfer_stages_privately_and_discards_through_the_review_queu
     assert_eq!(a.count("select count(*) from document").await?, 0);
     assert_eq!(a.count("select count(*) from job where kind like 'import.%'").await?, 0);
     assert_eq!(a.count("select count(*) from observation").await?, 0);
+
+    let (code, _, body) = a
+        .send_raw(
+            Request::post("/profiles/alex/export")
+                .header(header::COOKIE, a.cookie("alex").await?)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"fmt":"zip"}"#))?,
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK);
+    let entries = ownhealth_auth::testing::unzip(&body)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&entries["export-manifest.json"])?;
+    for table in ["ownhealth/import_transfer", "ownhealth/import_transfer_chunk"] {
+        assert!(manifest["counts"].get(table).is_none(), "{table}");
+        assert!(!entries.contains_key(&format!("{table}.ndjson")), "{table}");
+    }
+    assert!(!entries.keys().any(|path| path.starts_with("files/")));
+    assert!(entries["fhir/DocumentReference.ndjson"].is_empty());
+    for contents in entries.values() {
+        assert!(!contents.windows(marker.len()).any(|window| window == marker));
+        assert!(
+            !contents
+                .windows(filename.len())
+                .any(|window| window == filename.as_bytes())
+        );
+    }
+    assert_eq!(manifest["counts"]["ownhealth/review_item"], 1);
 
     let review = format!("/review/{}", queued.proposal_id);
     let details = format!("/imports/review/{}", queued.proposal_id);

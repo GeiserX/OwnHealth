@@ -43,8 +43,9 @@ pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// hashes), SMART Health Links (v1.0: id hashes, passcode hashes, ciphertext), DICOM upload bookkeeping
 /// (v1.0: which stored zip each imaging import read; the studies themselves are `imaging_study`),
 /// break-glass contacts, requests and the owner's notices (v1.0: access control), and tables that only
-/// repeat the profile. MCP receipts are bookkeeping tied to an access token.
-const SKIP_RAW: [&str; 14] = [
+/// repeat the profile. MCP receipts and staged import transfers are tied to an access token.
+/// Staged bytes enter the profile record only through document intake.
+const SKIP_RAW: [&str; 16] = [
     "imaging_import",
     "profile",
     "break_glass_contact",
@@ -54,6 +55,8 @@ const SKIP_RAW: [&str; 14] = [
     "profile_key",
     "api_token",
     "mcp_receipt",
+    "import_transfer",
+    "import_transfer_chunk",
     "calendar_feed",
     "sender_rule",
     "shl",
