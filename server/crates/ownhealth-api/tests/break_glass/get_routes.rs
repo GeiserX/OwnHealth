@@ -49,6 +49,8 @@ const GET_ROUTES: &[&str] = &[
     "/oauth/consents",
     "/oauth/requests/{id}",
     "/profiles",
+    "/profiles/{p}/appointments",
+    "/profiles/{p}/appointments/{appointment_id}",
     "/profiles/{p}/break-glass",
     "/profiles/{p}/calculators",
     "/profiles/{p}/calendar-feeds",
@@ -75,6 +77,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/shl",
     "/profiles/{p}/shl/{id}/access",
     "/profiles/{p}/status",
+    "/profiles/{p}/supplement-plans",
+    "/profiles/{p}/supplement-plans/{plan_id}",
     "/profiles/{p}/timeline",
     "/profiles/{p}/trend",
     "/profiles/{p}/vendor-scores",
@@ -141,6 +145,53 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
     .fetch_one(&mut *tx)
     .await?;
     let medication = medication.to_string();
+    let appt_src = SrcRef::New(SrcIn {
+        profile_id: Some(profile),
+        label: Some("manual".into()),
+        ..SrcIn::manual(Some(b.env.user("alex")))
+    });
+    let appointment = ownhealth_core::care_plans::add_appointment(
+        &mut tx,
+        &ownhealth_core::care_plans::AppointmentIn {
+            profile_id: profile,
+            title: "Follow-up visit".into(),
+            starts_at: chrono::DateTime::parse_from_rfc3339("2027-02-12T10:30:00+01:00")?,
+            ends_at: None,
+            appointment_status: "planned".into(),
+            provider: Some("Dr. Rivera".into()),
+            location: None,
+            prep: Some("Bring lab printout.".into()),
+            visit_id: None,
+            effective_at: None,
+            sensitivity: Vec::new(),
+        },
+        &appt_src,
+        ownhealth_core::care_plans::CarePlanOptions::new("person", false),
+    )
+    .await?
+    .id
+    .to_string();
+    let supplement_plan = ownhealth_core::care_plans::add_supplement_plan(
+        &mut tx,
+        &ownhealth_core::care_plans::SupplementPlanIn {
+            profile_id: profile,
+            name: "Vitamin D3".into(),
+            decision: "planned".into(),
+            dose_text: Some("2000 IU".into()),
+            schedule_text: Some("daily".into()),
+            reason_text: None,
+            starts_on: None,
+            ends_on: None,
+            course_id: None,
+            effective_at: None,
+            sensitivity: Vec::new(),
+        },
+        &appt_src,
+        ownhealth_core::care_plans::CarePlanOptions::new("person", false),
+    )
+    .await?
+    .id
+    .to_string();
     let mut citation = SrcIn::new("document_region");
     citation.profile_id = Some(profile);
     citation.document_id = Some(doc);
@@ -203,6 +254,8 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{page}", "1.png")
             .replace("{kind}", "medication")
             .replace("{record_id}", &medication)
+            .replace("{appointment_id}", &appointment)
+            .replace("{plan_id}", &supplement_plan)
             .replace("{metric}", "resting_hr")
             .replace("{file}", file)
             .replace("{id}", &unavailable)
@@ -310,6 +363,10 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
 
     assert!(changed.contains(&("read:records", "/profiles/{p}/genome")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/records/{kind}/{record_id}")));
+    assert!(changed.contains(&("read:records", "/profiles/{p}/appointments")));
+    assert!(changed.contains(&("read:records", "/profiles/{p}/appointments/{appointment_id}")));
+    assert!(changed.contains(&("read:records", "/profiles/{p}/supplement-plans")));
+    assert!(changed.contains(&("read:records", "/profiles/{p}/supplement-plans/{plan_id}")));
     assert!(changed.contains(&("read:documents_text", "/profiles/{p}/documents")));
     assert!(changed.contains(&("read:wearables", "/jobs")));
     assert!(changed.contains(&("read:labs", "/jobs")));
