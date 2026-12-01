@@ -502,8 +502,8 @@ async fn add_links(
     .await?;
     let note_sources: Vec<_> = notes.iter().map(|note| note.src_id.clone()).collect();
     let policy = call.gate()?;
-    let hidden = crate::gate::hidden_v2_reasons(call.conn, perm, policy, &note_sources, None).await?;
-    notes.retain(|note| !hidden.contains_key(&note.src_id));
+    let visible = visible_note_source_ids(call.conn, perm, policy, &note_sources).await?;
+    notes.retain(|note| visible.contains(&note.src_id));
     for row in records {
         let Some(src) = row["src"].as_str() else { continue };
         let linked: Vec<_> = notes.iter().filter(|note| note.attach_to == src).collect();
@@ -694,6 +694,21 @@ async fn visible_source_ids(
         }
     }
     Ok(visible)
+}
+
+async fn visible_note_source_ids(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: crate::gate::GenomeGate,
+    ids: &[String],
+) -> ownhealth_core::Result<HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let hidden = crate::gate::hidden_v2_reasons(conn, perm, policy, ids, None).await?;
+    let allowed: Vec<_> = ids.iter().filter(|id| !hidden.contains_key(*id)).cloned().collect();
+    let sources = sources(conn, &allowed).await?;
+    visible_source_ids(conn, perm, &allowed, &sources, SourceDocumentGate::File).await
 }
 
 /// Apply provider withholding to a citation or evidence submitted by handle.
