@@ -984,3 +984,277 @@ async fn correcting_an_imported_observation_keeps_its_evidence() -> R {
     assert_eq!(sensitivity, row.sensitivity);
     Ok(())
 }
+
+#[tokio::test]
+async fn manual_observation_comparators_and_numeric_reference_flags() -> R {
+    use ownhealth_core::observations::get_observation;
+
+    let a = app().await?;
+    // "<10" against high of 14 -> in range (N), stores value_cmp = "<" and ref_high = 14
+    let (s, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic RF",
+            "value": "<10",
+            "unit": "IU/mL",
+            "ref_high": 14,
+            "date": "2026-03-01"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let id: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let row = get_observation(&mut conn, id).await?.expect("row");
+    assert_eq!(row.printed_value, "<10");
+    assert_eq!(row.value_cmp.as_deref(), Some("<"));
+    assert_eq!(row.value_num.map(|d| d.to_string()).as_deref(), Some("10"));
+    assert_eq!(row.ref_high.map(|d| d.to_string()).as_deref(), Some("14"));
+    assert_eq!(row.interpretation.as_deref(), Some("N"));
+    drop(conn);
+
+    // Separate value_cmp >= against high of 14 -> H
+    let (s, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic RF",
+            "value": "18",
+            "value_cmp": ">=",
+            "unit": "IU/mL",
+            "ref_high": "14",
+            "date": "2026-03-02"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let id2: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let row2 = get_observation(&mut conn, id2).await?.expect("row2");
+    assert_eq!(row2.printed_value, ">=18");
+    assert_eq!(row2.value_cmp.as_deref(), Some(">="));
+    assert_eq!(row2.interpretation.as_deref(), Some("H"));
+    drop(conn);
+
+    // "<10" against low=12..high=20 -> L
+    let (s, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic Ferritin",
+            "value": "<10",
+            "unit": "ng/mL",
+            "ref_low": 12,
+            "ref_high": 20,
+            "date": "2026-03-03"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let id3: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let row3 = get_observation(&mut conn, id3).await?.expect("row3");
+    assert_eq!(row3.interpretation.as_deref(), Some("L"));
+    drop(conn);
+
+    // Plain numeric values with ref_low and ref_high -> L, N, H
+    for (val, want) in [("65", "L"), ("95", "N"), ("125", "H")] {
+        let (s, body) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": "Synthetic Marker",
+                "value": val,
+                "unit": "mg/dL",
+                "ref_low": 70,
+                "ref_high": 110,
+                "date": "2026-03-04"
+            }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        let oid: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+        let mut conn = a.rt.pool.acquire().await?;
+        let r = get_observation(&mut conn, oid).await?.expect("r");
+        assert_eq!(r.interpretation.as_deref(), Some(want), "val={val}");
+    }
+
+    // Observations and trend expose comparator and flag
+    let (s, obs) = get(&a, "alex", "/profiles/alex/observations?q=Synthetic%20RF").await?;
+    assert_eq!(s, StatusCode::OK, "{obs}");
+    let items = obs["items"].as_array().expect("items");
+    assert!(
+        items
+            .iter()
+            .any(|i| i["comparator"] == "<" && i["interpretation"] == "N"),
+        "{obs}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i["comparator"] == ">=" && i["interpretation"] == "H"),
+        "{obs}"
+    );
+
+    let group = items[0]["alias_group"].as_str().expect("group");
+    let (s, tr) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
+    assert_eq!(s, StatusCode::OK, "{tr}");
+    let pts = tr["points"].as_array().expect("points");
+    assert_eq!(pts.len(), 2, "{tr}");
+    assert_eq!(pts[0]["comparator"], "<");
+    assert_eq!(pts[0]["flag"], "N");
+    assert_eq!(pts[1]["comparator"], ">=");
+    assert_eq!(pts[1]["flag"], "H");
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_observation_qualitative_and_titre_results() -> R {
+    use ownhealth_core::observations::get_observation;
+
+    let a = app().await?;
+    // Qualitative negative in Spanish with text range -> N, no numeric value, no unit
+    let (s, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic ANA",
+            "value": "Negativo",
+            "unit": "mg/dL",
+            "ref_text": "Negativo",
+            "date": "2026-03-01"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let id1: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let r1 = get_observation(&mut conn, id1).await?.expect("r1");
+    assert_eq!(r1.value_num, None);
+    assert_eq!(r1.value_canonical, None);
+    assert_eq!(r1.unit_canonical, None);
+    assert_eq!(r1.value_text.as_deref(), Some("Negativo"));
+    assert_eq!(r1.interpretation.as_deref(), Some("N"));
+    drop(conn);
+
+    // Titre 1/160 against <1/80 -> A, no numeric value
+    let (s, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic ANA",
+            "value": "1/160",
+            "ref_text": "<1/80",
+            "date": "2026-03-05"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let id2: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let r2 = get_observation(&mut conn, id2).await?.expect("r2");
+    assert_eq!(r2.value_num, None);
+    assert_eq!(r2.value_text.as_deref(), Some("1/160"));
+    assert_eq!(r2.interpretation.as_deref(), Some("A"));
+    drop(conn);
+
+    // Titre <1/80 against <1/80 -> N, with comparator "<"
+    let (s, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic ANA",
+            "value": "<1/80",
+            "ref_text": "<1/80",
+            "date": "2026-03-06"
+        }),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let id3: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let r3 = get_observation(&mut conn, id3).await?.expect("r3");
+    assert_eq!(r3.value_num, None);
+    assert_eq!(r3.value_cmp.as_deref(), Some("<"));
+    assert_eq!(r3.interpretation.as_deref(), Some("N"));
+    drop(conn);
+
+    // Multilingual qualitative values (ca, fr, de, it, pt)
+    for (val, ref_t, want) in [
+        ("Negatiu", "Negatiu", "N"),
+        ("Négatif", "Négatif", "N"),
+        ("Positiv", "Negativ", "A"),
+        ("Non rilevato", "Negativo", "N"),
+        ("Não detetado", "Negativo", "N"),
+    ] {
+        let (s, body) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": "Synthetic Qual",
+                "value": val,
+                "ref_text": ref_t,
+                "date": "2026-03-07"
+            }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "val={val}: {body}");
+        let oid: uuid::Uuid = serde_json::from_value(body["id"].clone())?;
+        let mut conn = a.rt.pool.acquire().await?;
+        let r = get_observation(&mut conn, oid).await?.expect("r");
+        assert_eq!(r.value_num, None, "val={val}");
+        assert_eq!(r.interpretation.as_deref(), Some(want), "val={val}");
+    }
+
+    // Trend view returns text points with value: null (never 0)
+    let group = body["alias_group"].as_str().expect("group");
+    let _ = group;
+    let (s, obs) = get(&a, "alex", "/profiles/alex/observations?q=Synthetic%20ANA").await?;
+    assert_eq!(s, StatusCode::OK, "{obs}");
+    let ana_group = obs["items"][0]["alias_group"].as_str().expect("ana_group");
+    let (s, tr) = get(&a, "alex", &format!("/profiles/alex/trend?code={ana_group}")).await?;
+    assert_eq!(s, StatusCode::OK, "{tr}");
+    let pts = tr["points"].as_array().expect("points");
+    assert_eq!(pts.len(), 3, "{tr}");
+    assert!(
+        pts.iter().all(|p| p["value"].is_null()),
+        "text results must not be plotted as 0: {tr}"
+    );
+    assert_eq!(pts[0]["printed"], "Negativo");
+    assert_eq!(pts[0]["flag"], "N");
+    assert_eq!(pts[1]["printed"], "1/160");
+    assert_eq!(pts[1]["flag"], "A");
+    assert_eq!(pts[2]["printed"], "<1/80");
+    assert_eq!(pts[2]["flag"], "N");
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_observation_rejects_nonsense_values_and_ranges() -> R {
+    let a = app().await?;
+    let cases = [
+        json!({"name": "X", "value": "nonsense_abc", "date": "2026-03-01"}),
+        json!({"name": "X", "value": "1/0", "date": "2026-03-01"}),
+        json!({"name": "X", "value": "Negativo", "value_cmp": "<", "date": "2026-03-01"}),
+        json!({"name": "X", "value": "<10", "value_cmp": ">", "date": "2026-03-01"}),
+        json!({"name": "X", "value": "10", "value_cmp": "==", "date": "2026-03-01"}),
+        json!({"name": "X", "value": "10", "ref_low": 20, "ref_high": 10, "date": "2026-03-01"}),
+        json!({"name": "X", "value": "10", "ref_high": 14, "ref_text": "Negativo", "date": "2026-03-01"}),
+        json!({"name": "X", "value": "Negativo", "ref_high": 14, "date": "2026-03-01"}),
+        json!({"name": "X", "value": "Negativo", "ref_text": "gibberish_range", "date": "2026-03-01"}),
+    ];
+    for bad in cases {
+        let (s, out) = post(&a, "alex", "/profiles/alex/manual-observations", bad.clone()).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "expected 422 for {bad}, got {out}");
+    }
+    Ok(())
+}

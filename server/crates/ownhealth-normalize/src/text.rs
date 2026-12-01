@@ -54,15 +54,96 @@ const COMPARATORS: [(&str, &str); 20] = [
 
 pub fn text_code(s: &str) -> Option<&'static str> {
     Some(match s {
-        "negativo" | "negativa" | "negative" | "negativ" | "negatif" | "neg" | "-" => "negative",
-        "positivo" | "positiva" | "positive" | "positiv" | "positif" | "pos" | "+" | "++" | "+++" | "++++" => {
-            "positive"
+        "negativo" | "negativa" | "negatiu" | "negative" | "negativ" | "negatif" | "neg" | "-" | "no reactivo"
+        | "no reactiva" | "non-reactive" | "nonreactive" | "non reactive" | "nicht reaktiv" | "non reactif"
+        | "no reactiu" | "non reattivo" | "non reattiva" | "nao reativo" | "nao reativa" => "negative",
+        "positivo" | "positiva" | "positiu" | "positive" | "positiv" | "positif" | "pos" | "+" | "++" | "+++"
+        | "++++" | "reactivo" | "reactiva" | "reactive" | "reaktiv" | "reactif" | "reactiu" | "reattivo"
+        | "reattiva" | "reativo" | "reativa" | "detectado" | "detectable" | "detected" | "nachweisbar" | "detecte"
+        | "detectat" | "rilevato" | "detetado" | "presente" | "present" => "positive",
+        "indetectable" | "indetetavel" | "indetectavel" | "no detectado" | "no detectable" | "no detectat"
+        | "not detected" | "undetectable" | "nicht nachweisbar" | "non detecte" | "non rilevato" | "non rilevabile"
+        | "nao detetado" | "nao detectado" | "absence" | "absent" | "ausencia" | "ausente" | "assente" => {
+            "not_detected"
         }
-        "indetectable" | "no detectado" | "no detectable" | "not detected" | "undetectable" | "nicht nachweisbar"
-        | "non detecte" | "absence" | "absent" | "ausencia" | "ausente" => "not_detected",
-        "trazas" | "indicios" | "trace" | "traces" | "spuren" => "trace",
+        "trazas" | "indicios" | "trace" | "traces" | "spuren" | "tracce" | "vestigios" | "tracos" => "trace",
         _ => return None,
     })
+}
+
+re!(TITRE, r"^(?P<op><=|>=|=<|=>|≤|≥|<|>)?\s*1\s*[/∶:]\s*(?P<den>[1-9]\d*)$");
+
+/// Parse a serology dilution titre such as `1/160`, `1:320`, `<1/80` or `≤ 1/40`.
+/// Returns `(normalized_comparator, denominator)` when the whole string is a titre.
+pub fn parse_titre(printed: &str) -> Option<(Option<&'static str>, u64)> {
+    let f = fold(printed);
+    let f = FLAG_TAIL.replace_all(&f, "");
+    let m = TITRE.captures(f.trim())?;
+    let op = m.name("op").map(|o| match o.as_str() {
+        "<=" | "=<" | "≤" => "<=",
+        ">=" | "=>" | "≥" => ">=",
+        "<" => "<",
+        ">" => ">",
+        _ => "<",
+    });
+    let den: u64 = m["den"].parse().ok()?;
+    Some((op, den))
+}
+
+/// HL7 ObservationInterpretation (N or A) for a titre value against a titre or qualitative range.
+/// Higher dilution denominator means higher antibody concentration (`1/160` > `1/80`).
+pub fn interpret_titre(printed_value: &str, printed_range: &str) -> Option<&'static str> {
+    let (v_cmp, v_den) = parse_titre(printed_value)?;
+    if let Some((r_cmp, r_den)) = parse_titre(printed_range) {
+        let hi_inclusive = matches!(r_cmp, Some("<=") | None);
+        if matches!(r_cmp, Some("<" | "<=") | None) {
+            return match v_cmp {
+                Some("<") => {
+                    if v_den <= r_den {
+                        Some("N")
+                    } else {
+                        None
+                    }
+                }
+                Some("<=") => {
+                    if v_den < r_den || (v_den == r_den && hi_inclusive) {
+                        Some("N")
+                    } else {
+                        None
+                    }
+                }
+                Some(">") => {
+                    if v_den >= r_den || (v_den == r_den && !hi_inclusive) {
+                        Some("A")
+                    } else {
+                        None
+                    }
+                }
+                Some(">=") => {
+                    if v_den > r_den || (v_den == r_den && !hi_inclusive) {
+                        Some("A")
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    let in_range = v_den < r_den || (v_den == r_den && hi_inclusive);
+                    Some(if in_range { "N" } else { "A" })
+                }
+                _ => None,
+            };
+        }
+        return None;
+    }
+    let rf = fold(printed_range);
+    let expected = text_code(strip_chars(rf.trim(), "() "))?;
+    if is_negative_code(expected) {
+        return match v_cmp {
+            Some("<" | "<=") => None,
+            _ => Some("A"),
+        };
+    }
+    None
 }
 
 fn is_negative_code(c: &str) -> bool {
@@ -400,6 +481,9 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
         return None;
     }
     let label = strip_chars(text, " ,:");
+    if parse_titre(&t).is_some() {
+        return Some(range(None, None, label, applies));
+    }
     if let Some(m) = SPAN.captures(&t) {
         let (lo, _) = parse_number(&m["lo"], locale, count);
         let (hi, _) = parse_number(&m["hi"], locale, count);

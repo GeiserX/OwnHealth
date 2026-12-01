@@ -384,7 +384,7 @@ async fn observations(
         let (value, unit) = shown(r, units)?;
         let name = non_empty(normalize::display_name(&r.alias_group, lang).as_deref())
             .map_or_else(|| r.printed_name.clone(), String::from);
-        items.push(json!({
+        let mut item = json!({
             "id": r.id,
             "src": r.src_id,
             "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
@@ -406,7 +406,11 @@ async fn observations(
             "lab": r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null),
             "accepted_by": r.accepted_by,
             "status": r.status,
-        }));
+        });
+        if let Some(cmp) = &r.value_cmp {
+            item["comparator"] = json!(cmp);
+        }
+        items.push(item);
     }
     let action = if text_q.is_some() { "search" } else { "read" };
     audit(&mut tx, &caller.0, &perm, action, &rows, text_q).await?;
@@ -791,7 +795,36 @@ async fn trend(
         }
     }
     for r in &rows {
-        let Some(num) = r.value_num else { continue };
+        let Some(num) = r.value_num else {
+            if r.value_text.is_some() || !r.printed_value.trim().is_empty() {
+                let day = day_of(r);
+                let lab = r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null);
+                let mut point = json!({
+                    "date": day.format("%Y-%m-%d").to_string(),
+                    "value": Value::Null,
+                    "unit": r.printed_unit,
+                    "printed": r.printed_value,
+                    "range": r.printed_ref_range,
+                    "ref_low": Value::Null,
+                    "ref_high": Value::Null,
+                    "flag": r.interpretation,
+                    "method": r.method,
+                    "loinc": r.loinc,
+                    "lab": lab,
+                    "method_change": false,
+                    "src": r.src_id,
+                    "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
+                    "status": Value::Null,
+                });
+                if let Some(cmp) = &r.value_cmp {
+                    point["comparator"] = json!(cmp);
+                }
+                if let Value::Object(m) = point {
+                    points.push(m);
+                }
+            }
+            continue;
+        };
         let ucum = r.unit_ucum.as_deref();
         let (value, lo, hi) = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => {
@@ -844,6 +877,10 @@ async fn trend(
             "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
             "status": if unassessed { Value::Null } else { statuses.get(&day).cloned().unwrap_or(Value::Null) },
         });
+        let mut point = point;
+        if let Some(cmp) = &r.value_cmp {
+            point["comparator"] = json!(cmp);
+        }
         if let Value::Object(m) = point {
             points.push(m);
         }
@@ -991,7 +1028,7 @@ async fn trend(
     let (mut last_vs_prev, mut exceeds_rcv) = (Value::Null, Value::Null);
     let value_at = |i: usize| points.get(i).and_then(|p| p.get("value")).and_then(Value::as_f64);
     // the last two results come from another method or lab: the change is not judged
-    let last_switched = points.len() >= 2 && keys.last() != keys.len().checked_sub(2).and_then(|i| keys.get(i));
+    let last_switched = keys.len() >= 2 && keys.last() != keys.len().checked_sub(2).and_then(|i| keys.get(i));
     if points.len() >= 2
         && let (Some(prev), Some(last)) = (value_at(points.len() - 2), value_at(points.len() - 1))
         && prev != 0.0

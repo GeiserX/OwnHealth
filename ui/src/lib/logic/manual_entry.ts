@@ -1,5 +1,6 @@
 // Entering records by hand (ManualEntry.svelte): the fields each kind asks for, the body a form sends,
 // and the half-typed forms kept per kind while the person switches between kinds.
+import { decimalText } from './format.ts';
 import { visitPeriod } from './visit.ts';
 
 export type EntryKind = 'observation' | 'medication' | 'condition' | 'allergy' | 'immunization' | 'visit' | 'procedure' | 'smoking';
@@ -237,4 +238,117 @@ export function observationEffectiveAt(date: string, time: string | null | undef
 	const oh = String(Math.floor(abs / 60)).padStart(2, '0');
 	const om = String(abs % 60).padStart(2, '0');
 	return `${date}T${hh}:${mm}:${ss}${sign}${oh}:${om}`;
+}
+
+export type Comparator = '<' | '<=' | '>' | '>=' ;
+
+export function normalizeComparator(s: string | null | undefined): Comparator | null {
+	switch (s?.trim()) {
+		case '<': return '<';
+		case '<=' : case '=<' : case '≤': return '<=' ;
+		case '>': return '>';
+		case '>=' : case '=>' : case '≥': return '>=' ;
+		default: return null;
+	}
+}
+
+export function displayComparator(c: string | null | undefined): string {
+	switch (normalizeComparator(c)) {
+		case '<': return '<';
+		case '<=' : return '≤';
+		case '>': return '>';
+		case '>=' : return '≥';
+		default: return '';
+	}
+}
+
+function foldWord(s: string): string {
+	return s
+		.normalize('NFD')
+		.replace(/[\u0300-\u036f]/g, '')
+		.toLowerCase()
+		.replace(/\s+/g, ' ')
+		.trim()
+		.replace(/^[() ]+|[() ]+$/g, '');
+}
+
+const QUALITATIVE_WORDS = new Set([
+	'negativo', 'negativa', 'negatiu', 'negative', 'negativ', 'negatif', 'neg', '-',
+	'no reactivo', 'no reactiva', 'non-reactive', 'nonreactive', 'non reactive',
+	'nicht reaktiv', 'non reactif', 'no reactiu', 'non reattivo', 'non reattiva',
+	'nao reativo', 'nao reativa',
+	'positivo', 'positiva', 'positiu', 'positive', 'positiv', 'positif', 'pos',
+	'+', '++', '+++', '++++',
+	'reactivo', 'reactiva', 'reactive', 'reaktiv', 'reactif', 'reactiu',
+	'reattivo', 'reattiva', 'reativo', 'reativa',
+	'detectado', 'detectable', 'detected', 'nachweisbar', 'detecte', 'detectat',
+	'rilevato', 'detetado', 'presente', 'present',
+	'indetectable', 'indetetavel', 'indetectavel', 'no detectado', 'no detectable',
+	'no detectat', 'not detected', 'undetectable', 'nicht nachweisbar', 'non detecte',
+	'non rilevato', 'non rilevabile', 'nao detetado', 'nao detectado',
+	'absence', 'absent', 'ausencia', 'ausente', 'assente',
+	'trazas', 'indicios', 'trace', 'traces', 'spuren', 'tracce', 'vestigios', 'tracos'
+]);
+
+const TITRE_RE = /^(<=|>=|=<|=>|≤|≥|<|>)?\s*1\s*[/∶:]\s*([1-9]\d*)$/;
+const CMP_PREFIX_RE = /^(<=|>=|=<|=>|≤|≥|<|>)\s*(.+)$/;
+const TEXT_RANGE_NUM_RE = /^(?:(?:<=|>=|=<|=>|≤|≥|<|>)\s*-?(?:\d+(?:[.,]\d+)?|[.,]\d+)|-?\d+(?:[.,]\d+)?\s*(?:-|–|—)\s*\d+(?:[.,]\d+)?)$/;
+
+export type ParsedManualValue =
+	| { kind: 'number'; value: string; comparator: Comparator | null }
+	| { kind: 'qualitative'; text: string }
+	| { kind: 'titre'; text: string; comparator: Comparator | null };
+
+/**
+ * Parse a hand-entered observation value: a number (with optional inline or separate comparator),
+ * a qualitative word in any shipped UI language, or a serology titre (`1/160`, `<1/80`).
+ */
+export function parseManualValue(raw: string, selectedCmp?: Comparator | null): ParsedManualValue | null {
+	const v = raw.trim();
+	if (!v) return null;
+	const extCmp = normalizeComparator(selectedCmp);
+	if (QUALITATIVE_WORDS.has(foldWord(v))) {
+		if (extCmp) return null;
+		return { kind: 'qualitative', text: v };
+	}
+	const titre = TITRE_RE.exec(v);
+	if (titre) {
+		const inlineCmp = normalizeComparator(titre[1]);
+		if (inlineCmp && extCmp && inlineCmp !== extCmp) return null;
+		const cmp = inlineCmp ?? extCmp;
+		const text = !inlineCmp && extCmp ? `${extCmp}${v}` : v;
+		return { kind: 'titre', text, comparator: cmp };
+	}
+	const m = CMP_PREFIX_RE.exec(v);
+	const inlineCmp = m ? normalizeComparator(m[1]) : null;
+	const rest = m ? m[2].trim() : v;
+	const dec = decimalText(rest);
+	if (dec == null) return null;
+	if (inlineCmp && extCmp && inlineCmp !== extCmp) return null;
+	return { kind: 'number', value: dec, comparator: inlineCmp ?? extCmp };
+}
+
+export type RefRangeCheck =
+	| { ok: true; ref_low: string | null; ref_high: string | null; ref_text: string | null }
+	| { ok: false; errKey: 'err_decimal' | 'err_ref_order' | 'err_ref_text' };
+
+export function validateRefRange(mode: 'number' | 'text', lowRaw: string, highRaw: string, textRaw: string): RefRangeCheck {
+	if (mode === 'text') {
+		const t = textRaw.trim();
+		if (!t) return { ok: true, ref_low: null, ref_high: null, ref_text: null };
+		if (QUALITATIVE_WORDS.has(foldWord(t)) || TITRE_RE.test(t) || TEXT_RANGE_NUM_RE.test(t)) {
+			return { ok: true, ref_low: null, ref_high: null, ref_text: t };
+		}
+		return { ok: false, errKey: 'err_ref_text' };
+	}
+	const loStr = lowRaw.trim();
+	const hiStr = highRaw.trim();
+	const lo = loStr ? decimalText(loStr) : null;
+	if (loStr && lo == null) return { ok: false, errKey: 'err_decimal' };
+	const hi = hiStr ? decimalText(hiStr) : null;
+	if (hiStr && hi == null) return { ok: false, errKey: 'err_decimal' };
+	if (lo != null && hi != null && Number(lo) >= Number(hi)) {
+		return { ok: false, errKey: 'err_ref_order' };
+	}
+	return { ok: true, ref_low: lo, ref_high: hi, ref_text: null };
 }
