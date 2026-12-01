@@ -943,6 +943,35 @@ async fn add_edge_serializes_behind_profile_lock_before_checks() -> R {
     lock_tx.commit().await?;
     let (s, created) = req_fut.await?;
     assert_eq!(s, StatusCode::CREATED, "{created}");
+
+    // A request with a missing endpoint must also wait on the profile lock before route checks run,
+    // distinguishing the early route lock from the later lock inside family::add_edge.
+    let mut lock_tx2 = a.db.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(a.family.profile("alex"))
+        .execute(&mut *lock_tx2)
+        .await?;
+
+    let missing_id = Uuid::new_v4().to_string();
+    let mut missing_fut = Box::pin(send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": ggp_id, "to_id": missing_id})),
+    ));
+
+    let missing_timed_out = tokio::time::timeout(std::time::Duration::from_millis(120), &mut missing_fut)
+        .await
+        .is_err();
+    assert!(
+        missing_timed_out,
+        "missing-endpoint add_edge must wait for the profile lock before returning 422"
+    );
+
+    lock_tx2.commit().await?;
+    let (s_missing, body_missing) = missing_fut.await?;
+    assert_eq!(s_missing, StatusCode::UNPROCESSABLE_ENTITY, "{body_missing}");
     Ok(())
 }
 
