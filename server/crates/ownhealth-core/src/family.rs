@@ -621,7 +621,7 @@ pub async fn add(
     }
     let member = member.clone().normalized()?;
     let profile_id = member.profile_id;
-    sqlx::query("select 1 from profile where id = $1 for update")
+    sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(profile_id)
         .execute(&mut *conn)
         .await?;
@@ -682,7 +682,7 @@ pub async fn supersede(
     link: LinkChange,
 ) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query("select 1 from profile where id = $1 for update")
+    sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(new.profile_id)
         .execute(&mut *tx)
         .await?;
@@ -712,7 +712,7 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
         .fetch_optional(&mut *tx)
         .await?
     {
-        sqlx::query("select 1 from profile where id = $1 for update")
+        sqlx::query("select 1 from profile where id = $1 for no key update")
             .bind(pid)
             .execute(&mut *tx)
             .await?;
@@ -872,7 +872,7 @@ pub async fn add_edge(
             "family_edge: a relative cannot be their own parent".into(),
         ));
     }
-    sqlx::query("select 1 from profile where id = $1 for update")
+    sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(edge.profile_id)
         .execute(&mut *conn)
         .await?;
@@ -928,7 +928,7 @@ pub async fn supersede_edge(
     reason: &str,
 ) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query("select 1 from profile where id = $1 for update")
+    sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(new.profile_id)
         .execute(&mut *tx)
         .await?;
@@ -974,7 +974,7 @@ pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) 
         .fetch_optional(&mut *tx)
         .await?
     {
-        sqlx::query("select 1 from profile where id = $1 for update")
+        sqlx::query("select 1 from profile where id = $1 for no key update")
             .bind(pid)
             .execute(&mut *tx)
             .await?;

@@ -510,6 +510,8 @@ async fn retract(
     }
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    lock_profile(&mut tx, perm.profile.id).await?;
+    check_edge_graph_visibility(&perm)?;
     let old = editable(&mut tx, &caller.0, &perm, &id, true).await?;
     family::retract(&mut tx, old.id, &reason).await?;
     audit(&mut tx, &caller.0, &perm, "retract", &[old.id.to_string()]).await?;
@@ -545,7 +547,7 @@ fn edge_in(profile_id: Uuid, body: &Map<String, Value>) -> Result<EdgeIn, ApiErr
 /// Serialize graph mutations and visibility checks against concurrent member or edge writes
 /// on the same profile, matching the profile lock order used in `ownhealth_core::family`.
 async fn lock_profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<(), ApiError> {
-    sqlx::query("select 1 from profile where id = $1 for update")
+    sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(profile_id)
         .execute(&mut *conn)
         .await?;
@@ -573,14 +575,9 @@ async fn edge_endpoint_visible(conn: &mut PgConnection, perm: &Permission, id: U
     Ok(m.is_some_and(|m| m.sensitivity.is_empty() || perm.own_only().may_read_sensitive("read:records")))
 }
 
-async fn check_edge_endpoint(
-    conn: &mut PgConnection,
-    perm: &Permission,
-    id: Uuid,
-    field: &str,
-) -> Result<(), ApiError> {
+async fn check_edge_endpoint(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<(), ApiError> {
     if !edge_endpoint_visible(&mut *conn, perm, id).await? {
-        return Err(bad_input(format!("{field}: no such current relative.")));
+        return Err(unknown());
     }
     Ok(())
 }
@@ -614,9 +611,9 @@ async fn add_edge(
     lock_profile(&mut tx, perm.profile.id).await?;
     check_edge_graph_visibility(&perm)?;
     let edge = edge_in(perm.profile.id, &body)?;
-    check_edge_endpoint(&mut tx, &perm, edge.from_member_id, "from_id").await?;
+    check_edge_endpoint(&mut tx, &perm, edge.from_member_id).await?;
     if let Some(to_id) = edge.to_member_id {
-        check_edge_endpoint(&mut tx, &perm, to_id, "to_id").await?;
+        check_edge_endpoint(&mut tx, &perm, to_id).await?;
     }
     let done = family::add_edge(&mut tx, &edge, &src(&caller.0, perm.profile.id), "person", None)
         .await
@@ -643,9 +640,9 @@ async fn update_edge(
     check_edge_graph_visibility(&perm)?;
     let old = editable_edge(&mut tx, &perm, &id).await?;
     let edge = edge_in(perm.profile.id, &body)?;
-    check_edge_endpoint(&mut tx, &perm, edge.from_member_id, "from_id").await?;
+    check_edge_endpoint(&mut tx, &perm, edge.from_member_id).await?;
     if let Some(to_id) = edge.to_member_id {
-        check_edge_endpoint(&mut tx, &perm, to_id, "to_id").await?;
+        check_edge_endpoint(&mut tx, &perm, to_id).await?;
     }
     let reason = body
         .get("reason")

@@ -37,19 +37,30 @@ async fn app() -> anyhow::Result<App> {
     })
 }
 
-async fn send(a: &App, who: &str, method: &str, uri: &str, body: Option<Value>) -> anyhow::Result<(StatusCode, Value)> {
-    let mut c = a.rt.pool.acquire().await?;
-    let secret = create_session(&mut c, a.family.user(who), None, None, "passkey").await?;
+async fn send_with_secret(
+    rt: Runtime,
+    secret: String,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> anyhow::Result<(StatusCode, Value)> {
     let req = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::COOKIE, format!("{COOKIE}={secret}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))?;
-    let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
+    let res = ownhealth_api::router().with_state(rt).oneshot(req).await?;
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
     Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+async fn send(a: &App, who: &str, method: &str, uri: &str, body: Option<Value>) -> anyhow::Result<(StatusCode, Value)> {
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, a.family.user(who), None, None, "passkey").await?;
+    drop(c);
+    send_with_secret(a.rt.clone(), secret, method, uri, body).await
 }
 
 fn manual(profile: Uuid) -> SrcRef {
@@ -348,7 +359,7 @@ async fn a_writer_who_cannot_read_the_linked_profile_can_still_unlink_or_remove_
     let a = app().await?;
     let member = mother(&a).await?;
     let mut c = a.db.pool.acquire().await?;
-    let cats = scope_set(["read:summary", "read:records"]);
+    let cats = scope_set(["read:summary", "read:records", "read:sensitive"]);
     set_grant(
         &mut c,
         a.family.user("sam"),
@@ -414,8 +425,17 @@ async fn a_sensitive_relative_is_hidden_without_read_sensitive() -> R {
     let (_, list) = send(&a, "sam", "GET", "/profiles/alex/family", None).await?;
     assert_eq!(list["items"], json!([]));
     let id = row["id"].as_str().unwrap_or_default();
-    let (s, _) = send(&a, "sam", "DELETE", &format!("/profiles/alex/family/{id}"), None).await?;
+    let (s, _) = send(
+        &a,
+        "sam",
+        "PUT",
+        &format!("/profiles/alex/family/{id}"),
+        Some(json!({"relationship": "BRO"})),
+    )
+    .await?;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = send(&a, "sam", "DELETE", &format!("/profiles/alex/family/{id}"), None).await?;
+    assert_eq!(s, StatusCode::FORBIDDEN);
     Ok(())
 }
 
@@ -897,6 +917,26 @@ async fn restricted_writer_gets_identical_403_with_or_without_sensitive_relative
     Ok(())
 }
 
+async fn wait_for_profile_lock_wait(pool: &sqlx::PgPool, blocker_pid: i32) -> R {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity              where wait_event_type = 'Lock'                and $1 = any(pg_blocking_pids(pid))                and query ilike '%from profile where id =%'",
+        )
+        .bind(blocker_pid)
+        .fetch_one(pool)
+        .await?;
+        if blocked > 0 {
+            return Ok(());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for profile lock wait behind pid {blocker_pid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
 #[tokio::test]
 async fn add_edge_serializes_behind_profile_lock_before_checks() -> R {
     let a = app().await?;
@@ -922,60 +962,92 @@ async fn add_edge_serializes_behind_profile_lock_before_checks() -> R {
     assert_eq!(s, StatusCode::CREATED, "{ggp}");
     let ggp_id = ggp["id"].as_str().expect("present").to_string();
 
+    // Create the session before acquiring the profile lock so the spawned requests only run the route.
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    drop(c);
+
     // Hold the profile row lock in another transaction while POST /family/edges runs.
     let mut lock_tx = a.db.pool.begin().await?;
-    sqlx::query("select 1 from profile where id = $1 for update")
+    let blocker_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *lock_tx)
+        .await?;
+    sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(a.family.profile("alex"))
         .execute(&mut *lock_tx)
         .await?;
 
-    let mut req_fut = Box::pin(send(
-        &a,
-        "alex",
+    let req_task = tokio::spawn(send_with_secret(
+        a.rt.clone(),
+        secret.clone(),
         "POST",
         "/profiles/alex/family/edges",
         Some(json!({"from_id": ggp_id, "to_id": gp_id})),
     ));
 
-    // While the profile lock is held, add_edge must block before running its checks/writes.
-    let timed_out = tokio::time::timeout(std::time::Duration::from_millis(120), &mut req_fut)
-        .await
-        .is_err();
-    assert!(timed_out, "add_edge must wait for the profile row lock");
+    // Observe the request's profile-lock query actively blocked by lock_tx before releasing.
+    wait_for_profile_lock_wait(&a.db.pool, blocker_pid).await?;
+    assert!(
+        !req_task.is_finished(),
+        "add_edge must remain blocked while lock is held"
+    );
 
     // Releasing the lock lets add_edge complete cleanly.
     lock_tx.commit().await?;
-    let (s, created) = req_fut.await?;
+    let (s, created) = req_task.await??;
     assert_eq!(s, StatusCode::CREATED, "{created}");
+    let edge_id = created["id"].as_str().expect("present").to_string();
 
     // A request with a missing endpoint must also wait on the profile lock before route checks run,
     // distinguishing the early route lock from the later lock inside family::add_edge.
     let mut lock_tx2 = a.db.pool.begin().await?;
-    sqlx::query("select 1 from profile where id = $1 for update")
+    let blocker_pid2: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *lock_tx2)
+        .await?;
+    sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(a.family.profile("alex"))
         .execute(&mut *lock_tx2)
         .await?;
 
     let missing_id = Uuid::new_v4().to_string();
-    let mut missing_fut = Box::pin(send(
-        &a,
-        "alex",
+    let missing_task = tokio::spawn(send_with_secret(
+        a.rt.clone(),
+        secret.clone(),
         "POST",
         "/profiles/alex/family/edges",
         Some(json!({"from_id": ggp_id, "to_id": missing_id})),
     ));
 
-    let missing_timed_out = tokio::time::timeout(std::time::Duration::from_millis(120), &mut missing_fut)
-        .await
-        .is_err();
+    wait_for_profile_lock_wait(&a.db.pool, blocker_pid2).await?;
     assert!(
-        missing_timed_out,
-        "missing-endpoint add_edge must wait for the profile lock before returning 422"
+        !missing_task.is_finished(),
+        "missing-endpoint add_edge must wait for the profile lock before returning 404"
     );
 
     lock_tx2.commit().await?;
-    let (s_missing, body_missing) = missing_fut.await?;
-    assert_eq!(s_missing, StatusCode::UNPROCESSABLE_ENTITY, "{body_missing}");
+    let (s_missing, body_missing) = missing_task.await??;
+    assert_eq!(s_missing, StatusCode::NOT_FOUND, "{body_missing}");
+
+    // PUT with a well-formed missing endpoint also returns 404, while malformed UUIDs remain 422.
+    let (s_put_missing, body_put_missing) = send_with_secret(
+        a.rt.clone(),
+        secret.clone(),
+        "PUT",
+        &format!("/profiles/alex/family/edges/{edge_id}"),
+        Some(json!({"from_id": ggp_id, "to_id": missing_id})),
+    )
+    .await?;
+    assert_eq!(s_put_missing, StatusCode::NOT_FOUND, "{body_put_missing}");
+
+    let (s_bad_uuid, body_bad_uuid) = send_with_secret(
+        a.rt.clone(),
+        secret,
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": ggp_id, "to_id": "not-a-uuid"})),
+    )
+    .await?;
+    assert_eq!(s_bad_uuid, StatusCode::UNPROCESSABLE_ENTITY, "{body_bad_uuid}");
     Ok(())
 }
 
@@ -1066,5 +1138,132 @@ async fn editable_edge_maps_inaccessible_endpoints_to_404_and_propagates_db_erro
     )
     .await?;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn retract_member_requires_read_sensitive_without_revealing_hidden_links() -> R {
+    let a = app().await?;
+    let (s, linked_member) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "PRN", "display_name": "Mateo", "sex_at_birth": "male"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{linked_member}");
+    let linked_id = linked_member["id"].as_str().expect("present").to_string();
+
+    let (s, unlinked_member) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "BRO", "display_name": "Tomas"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{unlinked_member}");
+    let unlinked_id = unlinked_member["id"].as_str().expect("present").to_string();
+
+    let (s, sens) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship": "MGRMTH", "display_name": "Elena", "sensitivity": ["mental_health"]})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{sens}");
+    let sens_id = sens["id"].as_str().expect("present").to_string();
+
+    let (s, edge) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family/edges",
+        Some(json!({"from_id": linked_id, "to_id": sens_id})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{edge}");
+    let edge_id = edge["id"].as_str().expect("present").to_string();
+
+    // Caregiver without read:sensitive gets the same 403 whether the member has hidden links or none.
+    let mut c = a.db.pool.acquire().await?;
+    let cats = scope_set(["read:summary", "read:records"]);
+    set_grant(
+        &mut c,
+        a.family.user("sam"),
+        a.family.profile("alex"),
+        "caregiver",
+        Some(&cats),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
+
+    let (s_with_link, body_with_link) =
+        send(&a, "sam", "DELETE", &format!("/profiles/alex/family/{linked_id}"), None).await?;
+    let (s_without_link, body_without_link) = send(
+        &a,
+        "sam",
+        "DELETE",
+        &format!("/profiles/alex/family/{unlinked_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s_with_link, StatusCode::FORBIDDEN, "{body_with_link}");
+    assert_eq!(s_without_link, s_with_link);
+    assert_eq!(body_without_link, body_with_link);
+
+    // Neither the member nor its hidden parent link was retracted.
+    let (s_list, fam) = send(&a, "alex", "GET", "/profiles/alex/family", None).await?;
+    assert_eq!(s_list, StatusCode::OK, "{fam}");
+    assert!(
+        fam["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .any(|m| m["id"] == linked_id),
+        "linked member must stay current after refused retract"
+    );
+    assert!(
+        fam["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .any(|e| e["id"] == edge_id),
+        "hidden edge must stay current after refused retract"
+    );
+
+    // Owner (with read:sensitive) atomically retracts both the member and its parent link.
+    let (s_ok, out) = send(
+        &a,
+        "alex",
+        "DELETE",
+        &format!("/profiles/alex/family/{linked_id}?reason=cleanup"),
+        None,
+    )
+    .await?;
+    assert_eq!(s_ok, StatusCode::OK, "{out}");
+    let (s_after, fam_after) = send(&a, "alex", "GET", "/profiles/alex/family", None).await?;
+    assert_eq!(s_after, StatusCode::OK, "{fam_after}");
+    assert!(
+        !fam_after["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .any(|m| m["id"] == linked_id),
+        "retracted member must leave current list"
+    );
+    assert!(
+        !fam_after["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .any(|e| e["id"] == edge_id),
+        "incident parent link must be retracted atomically with the member"
+    );
     Ok(())
 }
