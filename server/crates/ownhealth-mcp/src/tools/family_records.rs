@@ -483,7 +483,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 items.push(((code, Some((member_id, finding.map(str::to_owned)))), item));
             }
 
-            let mut answer = page(call, &view, items, Withheld::default(), &backing)?;
+            let mut answer = page(call, &view, items, member_withheld, &backing)?;
             answer.not_assessed = not_assessed;
             Ok(answer)
         }
@@ -959,6 +959,25 @@ async fn apply_member(
             .bind(old.id)
             .execute(&mut *conn)
             .await?;
+    }
+    // The reviewer must be able to see a newly claimed link before the duplicate-link
+    // check runs, or that check would tell masked links apart from free ones.
+    if let Some(Value::String(raw)) = change.draft.fields.as_ref().and_then(|f| f.get("linked_profile")) {
+        let secret = &ctx.proposer.runtime.settings.secret_key;
+        let household_id = ctx.proposer.permission.profile.household_id;
+        let lid = resolve_linked_profile(
+            &mut *conn,
+            ctx.proposer.principal,
+            secret,
+            household_id,
+            profile_id,
+            raw,
+        )
+        .await?;
+        let reviewer_links = readable_linked_handles(&mut *conn, ctx.reviewer, secret, household_id).await?;
+        if !reviewer_links.contains_key(&lid) {
+            return Err(v2::scope_missing().into());
+        }
     }
     let candidate = prepare_member(&mut *conn, &ctx.proposer, &change.draft).await?;
     if candidate.sensitive && !ctx.reviewer_permission.may_read_sensitive("read:records") {
