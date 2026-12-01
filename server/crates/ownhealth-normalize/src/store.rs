@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use crate::text::{looks_like_range, py_repr};
+use crate::text::{is_literal_result, looks_like_range, py_repr};
 use crate::{
     DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, parse_range, parse_value,
     pick_range, tables,
@@ -128,7 +128,14 @@ async fn normalize_with_previous(
         parse_value(row.printed_value, row.lang, row.printed_unit)?
     };
     let mut checks: Vec<Check> = Vec::new();
-    if let Some(reason) = &pv.reason {
+    let value_is_range = looks_like_range(row.printed_value);
+    if value_is_range {
+        checks.push(fail(
+            "value_is_range",
+            "value_is_range",
+            format!("the value {} looks like a range", py_repr(row.printed_value)),
+        ));
+    } else if let Some(reason) = &pv.reason {
         checks.push(fail(
             "value",
             reason,
@@ -140,19 +147,6 @@ async fn normalize_with_previous(
         ));
     }
     let is_titre = crate::text::parse_titre(row.printed_value).is_some();
-    if looks_like_range(row.printed_value) {
-        checks.push(fail(
-            "value_is_range",
-            "value_is_range",
-            format!("the value {} looks like a range", py_repr(row.printed_value)),
-        ));
-    } else if pv.value.is_none() && pv.text_code.is_none() && !is_titre {
-        checks.push(fail(
-            "value",
-            "implausible",
-            format!("no number or known result in {}", py_repr(row.printed_value)),
-        ));
-    }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
     // a correction reads the stored range in the language it was printed in, as rederive does; the
@@ -224,6 +218,22 @@ async fn normalize_with_previous(
     )
     .await?;
     checks.extend(dchecks);
+    let scale = derived.loinc.as_ref().and_then(|code| tables::loinc_codes().get(code));
+    let has_text = row.printed_value.chars().any(char::is_alphanumeric) && !row.printed_value.contains("(cid:");
+    let text_allowed = match scale.map(|code| code.scale.as_str()) {
+        Some("Ord" | "Nom") => has_text || pv.text_code.is_some(),
+        Some(_) => false,
+        None => pv.text_code.is_some() || is_literal_result(row.printed_value),
+    };
+    let unparsed = pv.value.is_none() && pv.reason.is_none() && !value_is_range;
+    // Derive already flags coded text on quantitative LOINCs.
+    if unparsed && !text_allowed && pv.text_code.is_none() && !is_titre {
+        checks.push(fail(
+            "value",
+            "implausible",
+            format!("no number or known result in {}", py_repr(row.printed_value)),
+        ));
+    }
     checks.extend(
         duplicates(
             &mut *conn,
@@ -252,9 +262,10 @@ async fn normalize_with_previous(
         value_cmp: pv.comparator.clone(),
         value_text: match unchanged_value {
             Some(old) => old.value_text.clone(),
-            None => (pv.text_code.is_some() || is_titre)
+            None if previous.is_some() => (pv.text_code.is_some() || is_titre)
                 .then(|| row.printed_value.trim().to_string())
                 .filter(|s| crate::text::is_meaningful_text(s)),
+            None => (unparsed && text_allowed && has_text).then(|| row.printed_value.to_string()),
         },
         value_code: pv.text_code.clone(),
         method: derived.method,
