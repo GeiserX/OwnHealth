@@ -7,7 +7,7 @@
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 
-use crate::observations::ObservationIn;
+use crate::observations::{EffectivePrecision, ObservationIn};
 use crate::pyjson::{py_date, py_isoformat, py_num};
 use crate::records::{AllergyIn, ConditionIn, ImmunizationIn, MedicationIn, ProcedureIn, VisitIn};
 
@@ -72,7 +72,7 @@ pub fn system_url(code_system: Option<&str>) -> Option<String> {
 }
 
 /// `status` is the row status (`provisional` gives `preliminary`, anything else `final`).
-pub fn observation(o: &ObservationIn, status: &str) -> Value {
+pub fn observation(o: &ObservationIn, status: &str, precision: EffectivePrecision) -> Value {
     let unit = o.printed_unit.as_deref();
     let mut value: Vec<(&str, Value)> = Vec::new();
     if o.value_num.is_some() {
@@ -115,6 +115,10 @@ pub fn observation(o: &ObservationIn, status: &str) -> Value {
         ("text", s(o.printed_ref_range.as_deref())),
     ]);
     let empty_ref = reference.as_object().is_none_or(Map::is_empty);
+    let effective = match precision {
+        EffectivePrecision::Date => py_date(&o.effective_at.date_naive()),
+        EffectivePrecision::Exact | EffectivePrecision::Unspecified => py_isoformat(&o.effective_at),
+    };
     let mut pairs: Vec<(&str, Value)> = vec![
         ("resourceType", json!("Observation")),
         (
@@ -133,7 +137,7 @@ pub fn observation(o: &ObservationIn, status: &str) -> Value {
             "code",
             code(Some("http://loinc.org"), o.loinc.as_deref(), &o.printed_name),
         ),
-        ("effectiveDateTime", Value::String(py_isoformat(&o.effective_at))),
+        ("effectiveDateTime", Value::String(effective)),
     ];
     pairs.extend(value);
     pairs.push((

@@ -9,7 +9,9 @@ use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::demo_pdf::{BBox, LabReport, LabRow, lab_report_pdf};
 use ownhealth_core::documents::{NewDocument, create_document};
-use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation, retract_observation};
+use ownhealth_core::observations::{
+    CommitOptions, EffectivePrecision, ObservationIn, commit_observation, retract_observation,
+};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::review::{self, CandidateIn};
 use ownhealth_core::testing::TestDb;
@@ -422,5 +424,81 @@ async fn every_raw_line_is_the_whole_row() -> R {
         (json!(62), json!("High"))
     );
     assert_eq!(manifest["counts"]["ownhealth/vendor_score"], json!(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut c, "Rivera (observation export)").await?;
+    let pid = family.profile("alex");
+    let manual = SrcRef::New(SrcIn::manual(Some(family.user("alex"))));
+    let mut input = obs(pid, "98", "2026-11-06")?;
+    input.effective_at = chrono::DateTime::parse_from_rfc3339("2026-11-06T12:00:00+00:00")?;
+    let dated = commit_observation(
+        &mut c,
+        &input,
+        &manual,
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+
+    input.effective_at = chrono::DateTime::parse_from_rfc3339("2026-11-06T00:30:00+02:00")?;
+    let timed = commit_observation(
+        &mut c,
+        &input,
+        &manual,
+        CommitOptions {
+            effective_precision: EffectivePrecision::Exact,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+
+    let supplied = json!({
+        "resourceType": "Observation",
+        "status": "final",
+        "code": {"text": "Synthetic imported observation"},
+        "effectiveDateTime": "2026-11",
+    });
+    input.fhir = Some(supplied.clone());
+    let imported = commit_observation(
+        &mut c,
+        &input,
+        &manual,
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("import")
+        },
+    )
+    .await?;
+    let stored: Value = sqlx::query_scalar("select fhir from observation where id = $1")
+        .bind(imported.id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(stored, supplied);
+
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let exported = ndjson(&read(&mut zip, "fhir/Observation.ndjson")?)?;
+    for (id, expected) in [
+        (dated.id, "2026-11-06"),
+        (timed.id, "2026-11-06T00:30:00+02:00"),
+        (imported.id, "2026-11"),
+    ] {
+        let id = id.to_string();
+        let resource = exported
+            .iter()
+            .find(|row| row["id"] == id)
+            .ok_or_else(|| anyhow::anyhow!("missing exported observation {id}"))?;
+        assert_eq!(resource["effectiveDateTime"], expected, "{resource}");
+    }
     Ok(())
 }
