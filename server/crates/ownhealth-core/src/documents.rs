@@ -868,6 +868,18 @@ pub async fn dispatch_upload_in_zone(
     _actor_user: Option<Uuid>,
     zone: Option<&str>,
 ) -> Result<Value> {
+    dispatch_upload_with_policy(conn, blobs, household_id, profile_id, files, zone, false).await
+}
+
+pub(super) async fn dispatch_upload_with_policy(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    household_id: Uuid,
+    profile_id: Uuid,
+    files: &[StoredFile],
+    zone: Option<&str>,
+    reviewed: bool,
+) -> Result<Value> {
     let mut kinds: Vec<(&StoredFile, UploadKind)> = Vec::new();
     for f in files {
         let (store, owner, sha, name) = (
@@ -936,6 +948,9 @@ pub async fn dispatch_upload_in_zone(
                 item.insert("duplicate".into(), json!(!(r.created || r.reactivated)));
                 // Images too: the PDF handler files them as pending_document items.
                 if r.created || r.reactivated {
+                    if reviewed {
+                        mark_reviewed_ingest(&mut *conn, r.id).await?;
+                    }
                     let mut payload = json!({
                         "document_id": r.id.to_string(),
                         "profile_id": profile_id.to_string(),
@@ -959,6 +974,9 @@ pub async fn dispatch_upload_in_zone(
                     "blob_sha256": f.sha256,
                     "filename": f.filename,
                 });
+                if reviewed {
+                    payload["reviewed_ingest"] = json!(true);
+                }
                 if *kind == "fhir_ndjson" {
                     payload["format"] = json!("ndjson");
                 }
@@ -986,6 +1004,29 @@ pub async fn dispatch_upload_in_zone(
         items.push(Value::Object(item));
     }
     Ok(json!({ "items": items }))
+}
+
+/// Keep extracted candidates in review even on retries, OCR passes and moves.
+pub async fn mark_reviewed_ingest(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
+    sqlx::query("update document set flags = flags || jsonb_build_object('reviewed_ingest', true) where id = $1")
+        .bind(document_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub async fn reviewed_ingest(conn: &mut PgConnection, document_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) from document where id = $1",
+    )
+    .bind(document_id)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The routing allowance preserves the candidate's confidence and checks for human review.
+pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
+    if reviewed { "agent" } else { allowance }
 }
 
 const SENSITIVE_FACT_TABLES: [&str; 7] = [
@@ -1107,6 +1148,164 @@ pub async fn file_opens(conn: &mut PgConnection, perm: &crate::access::Permissio
         perm.record_read(&[scope]);
     }
     Ok(visible)
+}
+
+/// The correctable metadata and the row revision used for optimistic locking.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct DocumentMetadata {
+    pub profile_id: Uuid,
+    pub revision: Uuid,
+    pub title: Option<String>,
+    pub report_date: Option<chrono::NaiveDate>,
+}
+
+#[derive(Debug, Default)]
+pub struct MetadataPatch {
+    /// None keeps the stored value. Some(None) clears it.
+    pub title: Option<Option<String>>,
+    pub report_date: Option<Option<chrono::NaiveDate>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct MetadataTarget {
+    revision: Uuid,
+    doc_type: Option<String>,
+    cgm: bool,
+    status: String,
+}
+
+/// Resolve a target for a mutation using the actor's own grant. Keep scope, sensitivity and
+/// profile ownership ahead of version and lifecycle errors.
+pub async fn document_change_permission(
+    conn: &mut PgConnection,
+    principal: &crate::access::Principal,
+    profile_id: Uuid,
+    document_id: Uuid,
+    action: &str,
+    expected: Option<Uuid>,
+) -> Result<crate::access::Permission> {
+    let unknown = || crate::Error::NotFound("Unknown document.".into());
+    let permission = crate::access::lock_own_permission(conn, principal, profile_id)
+        .await
+        .map_err(|error| {
+            if matches!(error, crate::Error::AccessDenied { .. }) {
+                unknown()
+            } else {
+                error
+            }
+        })?;
+    if !permission.can(action) {
+        return Err(unknown());
+    }
+    let target = sqlx::query_as::<_, MetadataTarget>(
+        "select revision, doc_type, flags ? 'cgm_csv' as cgm, status
+         from document where id = $1 and profile_id = $2 for update",
+    )
+    .bind(document_id)
+    .bind(profile_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(unknown)?;
+    let scope = match target.doc_type.as_deref() {
+        Some("genomics") => "read:genome",
+        kind => scope_for(kind, target.cgm),
+    };
+    if !permission.has(scope) {
+        return Err(unknown());
+    }
+    if document_is_sensitive(conn, document_id).await? {
+        if !permission.may_read_sensitive(scope) {
+            return Err(unknown());
+        }
+        if scope == "read:genome" && principal.token_id.is_some() {
+            let majority = crate::access::majority(conn, permission.profile.household_id).await?;
+            if !permission.profile.genome_sensitive_agents
+                || permission.profile.is_minor(crate::access::today(), majority)
+            {
+                return Err(unknown());
+            }
+        }
+    }
+    if expected.is_some_and(|revision| revision != target.revision) {
+        return Err(crate::Error::Lifecycle(
+            "The document changed after it was selected.".into(),
+        ));
+    }
+    if target.status != "active" {
+        return Err(crate::Error::Lifecycle("The document is already retracted.".into()));
+    }
+    Ok(permission)
+}
+
+/// Correct only the title or report date, keeping the source document and extraction timestamps.
+pub async fn correct_metadata(
+    conn: &mut PgConnection,
+    principal: &crate::access::Principal,
+    profile_id: Uuid,
+    document_id: Uuid,
+    expected: Uuid,
+    patch: &MetadataPatch,
+    reason: &str,
+) -> Result<DocumentMetadata> {
+    document_change_permission(conn, principal, profile_id, document_id, "write", Some(expected)).await?;
+    if patch.title.is_none() && patch.report_date.is_none() {
+        return Err(crate::Error::Invalid(
+            "Supply a title or report date to correct.".into(),
+        ));
+    }
+    let reason = document_reason(reason)?;
+    let title = patch.title.as_ref().and_then(|title| title.as_deref()).map(str::trim);
+    if title.is_some_and(|title| title.is_empty() || title.chars().count() > 500 || title.contains('\0')) {
+        return Err(crate::Error::Invalid(
+            "The title must be between 1 and 500 characters.".into(),
+        ));
+    }
+    let metadata = sqlx::query_as(
+        "update document set title = case when $2 then $3 else title end,
+                             report_date = case when $4 then $5 else report_date end
+         where id = $1 returning profile_id, revision, title, report_date",
+    )
+    .bind(document_id)
+    .bind(patch.title.is_some())
+    .bind(title)
+    .bind(patch.report_date.is_some())
+    .bind(patch.report_date.flatten())
+    .fetch_one(&mut *conn)
+    .await?;
+
+    // Keep the reason with provenance. Audit records only opaque references.
+    let src = crate::provenance::create_src(
+        conn,
+        &crate::provenance::SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(document_id),
+            actor_kind: principal.actor_kind().into(),
+            actor_id: principal.user_id,
+            import_ref: Some(format!("document_revision:{expected}")),
+            label: Some(reason.into()),
+            ..crate::provenance::SrcIn::new("manual")
+        },
+    )
+    .await?;
+    let mut event = crate::audit::AuditEvent::new(principal.actor_kind(), "ui", "document_metadata_correct");
+    event.profile_id = Some(profile_id);
+    event.actor_id = principal.user_id;
+    event.token_id = principal.token_id;
+    event.resource_type = Some("document".into());
+    event.resource_ids = Some(vec![document_id.to_string()]);
+    event.src_ids = Some(vec![src]);
+    crate::audit::write_audit(conn, &event).await?;
+    Ok(metadata)
+}
+
+pub fn document_reason(reason: &str) -> Result<&str> {
+    let reason = reason.trim();
+    if reason.is_empty() || reason.chars().count() > 500 || reason.contains('\0') {
+        return Err(crate::Error::Invalid(
+            "Supply a reason between 1 and 500 characters.".into(),
+        ));
+    }
+    Ok(reason)
 }
 
 /// The blobs of a document that moved, and the owner they were stored for before.

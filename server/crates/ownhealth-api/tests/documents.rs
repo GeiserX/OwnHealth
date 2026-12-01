@@ -1185,3 +1185,109 @@ async fn a_document_with_no_profile_waiting_two_days_keeps_its_key_through_the_s
     assert!(fresh.get_bytes(BlobOwner::Pending(doc), &sha)? == pdf);
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_metadata_correction_checks_visibility_before_revision_and_lifecycle() -> R {
+    use ownhealth_core::access::Principal;
+    use ownhealth_core::documents::{MetadataPatch, correct_metadata};
+
+    let a = app().await?;
+    let doc = imported(&a).await?;
+    let alex = a.fam.profile("alex");
+    let actor = |name| Principal::session(a.fam.user(name), a.fam.household_id);
+    let revision: Uuid = sqlx::query_scalar("select revision from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    sqlx::query(
+        "update profile_grant set role = 'caregiver', categories = array['read:labs']
+         where user_id = $1 and profile_id = $2",
+    )
+    .bind(a.fam.user("sam"))
+    .bind(alex)
+    .execute(&a.rt.pool)
+    .await?;
+    sqlx::query("update document set flags = flags || '{\"sensitive\": 1}' where id = $1")
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await?;
+    let report_date = chrono::NaiveDate::from_ymd_opt(2026, 9, 14).expect("valid synthetic report date");
+    let patch = MetadataPatch {
+        title: Some(Some("Corrected title".into())),
+        report_date: Some(Some(report_date)),
+    };
+    let mut tx = a.rt.pool.begin().await?;
+    let hidden = correct_metadata(
+        &mut tx,
+        &actor("sam"),
+        alex,
+        doc,
+        Uuid::nil(),
+        &patch,
+        "Synthetic correction",
+    )
+    .await
+    .expect_err("a hidden or missing document cannot be corrected");
+    let missing = correct_metadata(
+        &mut tx,
+        &actor("sam"),
+        alex,
+        Uuid::nil(),
+        Uuid::nil(),
+        &patch,
+        "Synthetic correction",
+    )
+    .await
+    .expect_err("a hidden or missing document cannot be corrected");
+    assert!(matches!(hidden, ownhealth_core::Error::NotFound(_)));
+    assert_eq!(hidden.to_string(), missing.to_string());
+
+    let metadata = correct_metadata(
+        &mut tx,
+        &actor("alex"),
+        alex,
+        doc,
+        revision,
+        &patch,
+        "Synthetic correction",
+    )
+    .await?;
+    assert_ne!(metadata.revision, revision);
+    assert_eq!(metadata.title.as_deref(), Some("Corrected title"));
+    assert_eq!(metadata.report_date, Some(report_date));
+    let stale = correct_metadata(
+        &mut tx,
+        &actor("alex"),
+        alex,
+        doc,
+        revision,
+        &patch,
+        "Synthetic correction",
+    )
+    .await;
+    assert!(matches!(stale, Err(ownhealth_core::Error::Lifecycle(_))));
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_lifecycle_move_requires_import_on_the_destination() -> R {
+    let a = app().await?;
+    let doc = imported(&a).await?;
+    let alex = a.fam.profile("alex");
+    let lucia = a.fam.profile("lucia");
+    sqlx::query("update profile_grant set role = 'viewer' where user_id = $1 and profile_id = $2")
+        .bind(a.fam.user("alex"))
+        .bind(lucia)
+        .execute(&a.rt.pool)
+        .await?;
+    let path = format!("/documents/{doc}/assign");
+    let denied = post(&a, "alex", &path, json!({"profile": "lucia"})).await?;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.json());
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(owner, alex);
+    Ok(())
+}

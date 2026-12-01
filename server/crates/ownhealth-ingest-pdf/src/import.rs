@@ -87,12 +87,14 @@ struct Doc {
     created_at: DateTime<Utc>,
     /// The locked original of an email PDF (`flags.encrypted`); its unlocked copy is the one read.
     encrypted: bool,
+    reviewed_ingest: bool,
 }
 
 async fn lock_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
     let row = sqlx::query(
         "select id, household_id, profile_id, status, mime, blob_sha256, doc_type, created_at, \
-         coalesce(flags->>'encrypted' = 'true', false) as encrypted from document where id = $1 for update",
+         coalesce(flags->>'encrypted' = 'true', false) as encrypted, \
+         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest from document where id = $1 for update",
     )
     .bind(document_id)
     .fetch_optional(conn)
@@ -108,6 +110,7 @@ async fn lock_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Opt
             doc_type: r.try_get("doc_type")?,
             created_at: r.try_get("created_at")?,
             encrypted: r.try_get("encrypted")?,
+            reviewed_ingest: r.try_get("reviewed_ingest")?,
         })
     })
     .transpose()
@@ -271,12 +274,20 @@ async fn import_inner(
     };
     let owner = BlobOwner::of_document(doc.profile_id, doc.id);
     store_pages(&mut *conn, blobs, owner, document_id, &ext, ocr_in).await?;
-    let near = near_duplicate(&mut *conn, blobs, &doc).await?;
+    let near = if doc.reviewed_ingest {
+        None
+    } else {
+        near_duplicate(&mut *conn, blobs, &doc).await?
+    };
     let cls = &ext.cls;
-    let household_rows = sqlx::query("select id, display_name, birth_date from profile where household_id = $1")
-        .bind(profile.household_id)
-        .fetch_all(&mut *conn)
-        .await?;
+    let household_rows = if doc.reviewed_ingest {
+        Vec::new()
+    } else {
+        sqlx::query("select id, display_name, birth_date from profile where household_id = $1")
+            .bind(profile.household_id)
+            .fetch_all(&mut *conn)
+            .await?
+    };
     let members: Vec<(Uuid, String, Option<chrono::NaiveDate>)> = household_rows
         .into_iter()
         .map(|r| Ok((r.try_get("id")?, r.try_get("display_name")?, r.try_get("birth_date")?)))
@@ -416,6 +427,9 @@ async fn import_inner(
             ..n.observation
         };
         let mut checks = n.checks;
+        if doc.reviewed_ingest {
+            checks.retain(|check| !matches!(check.name.as_str(), "duplicate" | "conflict"));
+        }
         if let Some(page) = pages.get(&row.page_no) {
             checks.extend(row_checks(row, page));
         }
@@ -430,16 +444,22 @@ async fn import_inner(
     }
 
     let groups: BTreeSet<String> = normalized.iter().map(|(_, _, _, o, _)| o.alias_group.clone()).collect();
-    let earlier = earlier_edition(
-        &mut *conn,
-        &doc,
-        profile_id,
-        &ext,
-        sample_hash.as_deref(),
-        &effective_at,
-        &groups,
-    )
-    .await?;
+    // A reviewed intake describes the submitted file. Earlier editions and near matches can
+    // otherwise expose a value, document or profile outside the permissions of that review.
+    let earlier = if doc.reviewed_ingest {
+        None
+    } else {
+        earlier_edition(
+            &mut *conn,
+            &doc,
+            profile_id,
+            &ext,
+            sample_hash.as_deref(),
+            &effective_at,
+            &groups,
+        )
+        .await?
+    };
     // an edition of an earlier report is linked row by row below; only a document nothing else
     // recognised gets the "probably the same as" review
     if earlier.is_none() {
@@ -467,6 +487,14 @@ async fn import_inner(
             observation: obs,
             checks,
         };
+        if doc.reviewed_ingest {
+            let result = submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?;
+            summary.queued += 1;
+            for reason in &result.reasons {
+                bump(&mut summary, reason);
+            }
+            continue;
+        }
         if let Some(old) = old_rows.get(&cand.observation.alias_group) {
             if same_value(old, &cand.observation) {
                 insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;

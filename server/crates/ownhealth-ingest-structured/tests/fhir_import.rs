@@ -1138,3 +1138,27 @@ async fn a_bundle_labelled_sensitive_with_no_resource_is_a_sensitive_document() 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_fhir_holds_structured_observations_and_records() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let original = fhir_file("ips-alex.json");
+    let previous = store_doc(&mut tx, &env.blobs, &fam, "alex", &original, "previous.json", JSON).await?;
+    assert_eq!(import_fhir(&mut tx, &env.blobs, previous).await?.accepted, 9);
+    let mut upload: Value = serde_json::from_slice(&original)?;
+    upload["id"] = json!("reviewed-synthetic-ips");
+    let upload = serde_json::to_vec(&upload)?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &upload, "ips.json", JSON).await?;
+    ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!(summary.accepted, 0, "{summary:?}");
+    assert_eq!(summary.queued, 11, "{summary:?}");
+    assert_eq!(obs(&mut tx, fam.profile("alex")).await?.len(), 3);
+    assert_eq!(records(&mut tx, "condition", fam.profile("alex")).await?.len(), 1);
+    let held = items(&mut tx, doc, None).await?;
+    assert!(held.iter().any(|item| item.kind == "candidate_row"));
+    assert!(held.iter().any(|item| item.payload["projection"] == "record"));
+    Ok(())
+}

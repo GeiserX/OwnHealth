@@ -217,13 +217,19 @@ pub(crate) fn summary_from(v: &Value) -> ImportSummary {
 
 /// A FHIR/IPS bundle (json or ndjson) already stored as a blob.
 pub async fn import_fhir(conn: &mut PgConnection, blobs: &BlobStore, document_id: Uuid) -> Result<ImportSummary> {
-    let (profile_id, sha, mime, filename, flags): (Option<Uuid>, String, String, Option<String>, Value) =
+    let (profile_id, sha, mime, filename, flags, active): (Option<Uuid>, String, String, Option<String>, Value, bool) =
         sqlx::query_as(
-            "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags from document where id = $1",
+            "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags, status = 'active'
+             from document where id = $1 for update",
         )
         .bind(document_id)
         .fetch_one(&mut *conn)
         .await?;
+    if !active {
+        let mut summary = ImportSummary::new(document_id.to_string());
+        summary.reasons.insert("not_assigned_or_retracted".into(), 1);
+        return Ok(summary);
+    }
     if let Some(done) = flags.get("import").filter(|d| truthy(Some(d))) {
         return Ok(summary_from(done)); // the job ran before (a retry, or the same bytes uploaded again)
     }
@@ -652,6 +658,7 @@ async fn import_with(
         report_keys,
         issuer,
         summary: ImportSummary::new(document_id.to_string()),
+        reviewed_ingest: ownhealth_core::documents::reviewed_ingest(&mut *conn, document_id).await?,
         pull,
         tally: Tally::default(),
     };
@@ -744,6 +751,7 @@ struct Run<'a> {
     report_keys: HashMap<String, String>,
     issuer: Option<String>,
     summary: ImportSummary,
+    reviewed_ingest: bool,
     /// Set for a connector pull: the `source_item` ledger and grouped unmapped resources.
     pull: Option<Pull<'a>>,
     tally: Tally,
@@ -788,7 +796,11 @@ impl Run<'_> {
         .bind(self.profile.id)
         .bind(like(tail))
         .bind(self.document_id)
-        .bind(&self.issuer)
+        .bind(if self.reviewed_ingest {
+            None
+        } else {
+            self.issuer.as_deref()
+        })
         .fetch_optional(conn)
         .await?;
         Ok(hit.is_some())
@@ -809,6 +821,11 @@ impl Run<'_> {
     ) -> Result<(bool, Option<Uuid>)> {
         if self.pending(&mut *conn, tail).await? {
             return Ok((true, None));
+        }
+        // An assistant-supplied bundle cannot use a candidate's payload to discover a
+        // previous protected resource or its identifier.
+        if self.reviewed_ingest {
+            return Ok((false, None));
         }
         let same_medicine = if medicine.is_some() {
             " and f.name = $6 and f.code is not distinct from $7"
@@ -1168,12 +1185,16 @@ impl Run<'_> {
         let base_tail = tail.split('#').next().unwrap_or(tail);
         let (obs, norm_checks) = self.normalize(&mut *conn, row, resource, base_tail).await?;
         let names: BTreeSet<String> = checks.iter().map(|c| c.name.clone()).collect();
-        checks.extend(norm_checks.into_iter().filter(|c| !names.contains(&c.name)));
+        checks.extend(norm_checks.into_iter().filter(|check| {
+            !names.contains(&check.name)
+                && !(self.reviewed_ingest && matches!(check.name.as_str(), "duplicate" | "conflict"))
+        }));
         let allowance = if checks.iter().all(|c| c.ok) {
             "structured_valid"
         } else {
             "structured_partial"
         };
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let src = self.src(reference, row.effective_at);
         let mut extra = Map::new();
         extra.insert("json_pointer".into(), json!(e.pointer));
@@ -1304,6 +1325,7 @@ impl Run<'_> {
         } else {
             "structured_partial"
         };
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
         let src = self.src(reference, record.common().effective_at);
         if decision.auto {
@@ -1366,6 +1388,7 @@ impl Run<'_> {
         } else {
             "structured_partial"
         };
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
         let src = self.src(reference, None);
         if decision.auto {

@@ -60,7 +60,7 @@ pub async fn document_of_type(
     let size = blobs.size(owner, sha).map_err(|e| JobError::from(Error::from(e)))? as i64;
     let filename = payload.get("filename").and_then(Value::as_str);
     let doc = create_document(
-        conn,
+        &mut *conn,
         &NewDocument {
             filename,
             channel,
@@ -69,6 +69,9 @@ pub async fn document_of_type(
         },
     )
     .await?;
+    if payload.get("reviewed_ingest").and_then(Value::as_bool) == Some(true) {
+        ownhealth_core::documents::mark_reviewed_ingest(conn, doc.id).await?;
+    }
     Ok(doc.id)
 }
 
