@@ -413,12 +413,12 @@ async fn sensitivity_hides_rows_and_linked_ids() -> R {
             .is_some()
     );
     assert!(
-        cp::visible_visit_ids(&mut c, alex, &[sensitive_visit.id], false)
+        cp::visible_visit_ids(&mut c, alex, &[sensitive_visit.id], false, None)
             .await?
             .is_empty()
     );
     assert!(
-        cp::visible_visit_ids(&mut c, alex, &[sensitive_visit.id], true)
+        cp::visible_visit_ids(&mut c, alex, &[sensitive_visit.id], true, None)
             .await?
             .contains(&sensitive_visit.id)
     );

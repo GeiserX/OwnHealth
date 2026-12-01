@@ -634,7 +634,15 @@ pub async fn accept_queued(
     let proposer_permission = lock_own_permission(&mut *conn, &proposer, profile_id)
         .await
         .map_err(changed_grant)?;
-    if !proposer_permission.has("write:propose") || !shows_mcp_change(&item, &proposer_permission) {
+    // A care plan can carry a sensitive link through an unrelated correction or retraction.
+    // Its domain rechecks access to the target and every explicit link change below.
+    let recheck_care_plan = matches!(domain.kind, "appointment" | "supplement_plan")
+        && change.sensitive
+        && !change.manage
+        && proposer_permission.has(&change.category);
+    if !proposer_permission.has("write:propose")
+        || (!recheck_care_plan && !shows_mcp_change(&item, &proposer_permission))
+    {
         return Err(v2::scope_missing().into());
     }
     let proposer_context = ChangeContext {

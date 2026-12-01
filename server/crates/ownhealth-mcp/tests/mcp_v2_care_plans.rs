@@ -595,3 +595,593 @@ async fn care_plan_validation_rejects_bad_ranges_and_missing_scopes() -> R {
 
     Ok(())
 }
+
+const CARE_LINKS: [(&str, &str, &str, &str); 2] = [
+    ("appointment", "visit", "visit_id", "encounter"),
+    ("supplement_plan", "medication", "course_id", "medication_statement"),
+];
+
+fn care_fields(kind: &str) -> serde_json::Value {
+    match kind {
+        "appointment" => json!({"title": "Synthetic appointment", "starts_at": "2027-01-10T09:00:00Z"}),
+        _ => json!({"name": "Synthetic plan", "decision": "planned", "starts_on": "2027-01-10"}),
+    }
+}
+
+async fn seed_link(w: &World, profile: &str, kind: &str, sensitive: bool) -> anyhow::Result<Uuid> {
+    let mut conn = w.conn().await?;
+    let mut fields = match kind {
+        "visit" => json!({"class": "AMB", "period_start": "2026-10-01T09:00:00Z"}),
+        _ => json!({"name": "Synthetic course", "med_status": "active"}),
+    };
+    fields["profile_id"] = json!(w.pid(profile));
+    if sensitive {
+        fields["sensitivity"] = json!(["mental_health"]);
+    }
+    Ok(add_record(
+        &mut conn,
+        &RecordIn::from_json(kind, fields)?,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        RecordOptions::new("person"),
+    )
+    .await?
+    .id)
+}
+
+async fn accept_candidate(w: &World, reviewer: &Principal, proposal: Uuid) -> anyhow::Result<Uuid> {
+    let mut tx = w.db.pool.begin().await?;
+    let ids = change::accept_queued(&mut tx, &w.rt, reviewer, proposal, None)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    tx.commit().await?;
+    assert_eq!(ids.len(), 1);
+    Ok(ids[0])
+}
+
+async fn care_target(mcp: &Client, kind: &str, id: Uuid) -> anyhow::Result<serde_json::Value> {
+    let listed = mcp
+        .call("list_records", json!({"profile": "alex", "kind": kind, "id": id}))
+        .await?
+        .ok();
+    let row = &listed["data"]["records"][0];
+    Ok(json!({"id": row["id"], "version": row["version"]}))
+}
+
+fn care_add(kind: &str, fields: serde_json::Value) -> serde_json::Value {
+    json!({
+        "profile": "alex", "request_id": Uuid::new_v4(),
+        "record_kind": kind, "op": "add", "fields": fields
+    })
+}
+
+fn care_correct(kind: &str, target: &serde_json::Value, fields: serde_json::Value) -> serde_json::Value {
+    json!({
+        "profile": "alex", "request_id": Uuid::new_v4(),
+        "record_kind": kind, "op": "correct", "target": target,
+        "reason": "Synthetic correction", "fields": fields
+    })
+}
+
+#[tokio::test]
+async fn sensitive_care_links_hide_proposals_and_prevent_review_acceptance() -> R {
+    use ownhealth_core::access::{effective_permission, set_grant};
+    use ownhealth_core::review::lock_mcp_change;
+
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let reviewer = Principal::session(w.user("sam"), w.family.household_id);
+    let mut conn = w.conn().await?;
+    set_grant(
+        &mut conn,
+        w.user("sam"),
+        w.pid("alex"),
+        "caregiver",
+        Some(&scope_set(["read:records"])),
+        Some(w.user("alex")),
+        None,
+    )
+    .await?;
+    let perm = effective_permission(&mut conn, &reviewer, w.pid("alex")).await?;
+    assert!(perm.can("review") && perm.can("write") && perm.has("read:records"));
+    assert!(!perm.may_read_sensitive("read:records"));
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut disclosed = Vec::new();
+
+    for (kind, linked_kind, link, _) in CARE_LINKS {
+        let protected = seed_link(&w, "alex", linked_kind, true).await?;
+        let ordinary = seed_link(&w, "alex", linked_kind, false).await?;
+        let unlinked =
+            accept_candidate(&w, &owner, proposed_id(&mcp, care_add(kind, care_fields(kind))).await?).await?;
+        let unlinked = care_target(&mcp, kind, unlinked).await?;
+        let mut linked_fields = care_fields(kind);
+        linked_fields[link] = json!(protected);
+        let protected_add = proposed_id(&mcp, care_add(kind, linked_fields.clone())).await?;
+        let seed = proposed_id(&mcp, care_add(kind, linked_fields)).await?;
+        let linked = accept_candidate(&w, &owner, seed).await?;
+        let linked = care_target(&mcp, kind, linked).await?;
+
+        let proposals = [
+            ("add", protected_add),
+            (
+                "correct to sensitive",
+                proposed_id(&mcp, care_correct(kind, &unlinked, json!({link: protected}))).await?,
+            ),
+            (
+                "clear",
+                proposed_id(&mcp, care_correct(kind, &linked, json!({link: null}))).await?,
+            ),
+            (
+                "replace",
+                proposed_id(&mcp, care_correct(kind, &linked, json!({link: ordinary}))).await?,
+            ),
+            (
+                "retract",
+                proposed_id(
+                    &mcp,
+                    json!({
+                        "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind,
+                        "op": "retract", "target": linked, "reason": "Synthetic retraction"
+                    }),
+                )
+                .await?,
+            ),
+        ];
+        for (op, proposal) in proposals {
+            let mut tx = w.db.pool.begin().await?;
+            let item = lock_mcp_change(&mut tx, proposal).await?;
+            if ownhealth_mcp::review_shown::visible(&item, &perm) {
+                disclosed.push(format!("{kind} {op} visible"));
+            }
+            if !matches!(
+                change::accept_queued(&mut tx, &w.rt, &reviewer, proposal, None).await,
+                Err(Fail::Tool(err)) if err.code == "scope_missing"
+            ) {
+                disclosed.push(format!("{kind} {op} accepted or returned the wrong error"));
+            }
+            tx.rollback().await?;
+        }
+    }
+    assert!(disclosed.is_empty(), "{disclosed:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn correcting_hidden_care_links_is_indistinguishable_from_a_missing_link() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mcp = w.connect(&w.tok().await?).await?;
+    let limited = w
+        .connect(&w.tok_scopes(scope_set(["read:records", "write:propose"])).await?)
+        .await?;
+    let mut exposed = Vec::new();
+
+    for (kind, linked_kind, link, _) in CARE_LINKS {
+        let hidden = seed_link(&w, "alex", linked_kind, true).await?;
+        let replacement = seed_link(&w, "alex", linked_kind, false).await?;
+        let mut fields = care_fields(kind);
+        fields[link] = json!(hidden);
+        let id = accept_candidate(&w, &owner, proposed_id(&mcp, care_add(kind, fields)).await?).await?;
+        let target = care_target(&limited, kind, id).await?;
+        let mut missing_fields = care_fields(kind);
+        missing_fields[link] = json!(Uuid::new_v4());
+        let missing = limited
+            .call_tool("propose_change", care_add(kind, missing_fields))
+            .await?
+            .err();
+        assert_eq!(missing["code"], "unknown");
+
+        for (op, value) in [("clear", serde_json::Value::Null), ("replace", json!(replacement))] {
+            let reply = limited
+                .call_tool("propose_change", care_correct(kind, &target, json!({link: value})))
+                .await?;
+            if !reply.is_error || reply.sc != missing {
+                exposed.push(format!("{kind} {op}: unexpected error or queued"));
+            }
+        }
+    }
+    assert!(exposed.is_empty(), "{exposed:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn links_retracted_or_recorded_after_as_of_are_omitted() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    let mut exposed = Vec::new();
+
+    for (kind, linked_kind, link, table) in CARE_LINKS {
+        let retracted = seed_link(&w, "alex", linked_kind, false).await?;
+        let mut fields = care_fields(kind);
+        fields[link] = json!(retracted);
+        let id = accept_candidate(&w, &owner, proposed_id(&mcp, care_add(kind, fields)).await?).await?;
+        ownhealth_core::records::retract_record(&mut conn, linked_kind, retracted, "Synthetic retraction").await?;
+        let rows = mcp
+            .call("list_records", json!({"profile": "alex", "kind": kind, "id": id}))
+            .await?
+            .ok();
+        let row = &rows["data"]["records"][0];
+        assert_eq!(row["id"], json!(id));
+        if row["fields"].get(link).is_some() {
+            exposed.push(format!("{kind}: retracted {link}"));
+        }
+
+        let linked = seed_link(&w, "alex", linked_kind, false).await?;
+        let mut fields = care_fields(kind);
+        fields[link] = json!(linked);
+        let later = accept_candidate(&w, &owner, proposed_id(&mcp, care_add(kind, fields)).await?).await?;
+        let mut leader = care_fields(kind);
+        if kind == "appointment" {
+            leader["starts_at"] = json!("2027-02-10T09:00:00Z");
+        }
+        let first = accept_candidate(&w, &owner, proposed_id(&mcp, care_add(kind, leader)).await?).await?;
+        let page_args = json!({"profile": "alex", "kind": kind, "from": "2027-01-01", "limit": 1});
+        // Include the newer appointment first, then both January rows from the same snapshot.
+        let page = mcp.call("list_records", page_args.clone()).await?.ok();
+        assert_eq!(page["data"]["records"][0]["id"], json!(first));
+        let mut cursor = page["next_cursor"].clone();
+        assert!(cursor.is_string());
+
+        // The next page uses its original as_of. Only the linked fixture moves past that cutoff.
+        w.exec(&format!(
+            "alter table {table} disable trigger user;
+             update {table} set recorded_at = clock_timestamp() where id = '{linked}';
+             alter table {table} enable trigger user;"
+        ))
+        .await?;
+        let mut found = false;
+        while cursor.is_string() {
+            let mut args = page_args.clone();
+            args["cursor"] = cursor;
+            let page = mcp.call("list_records", args).await?.ok();
+            let row = &page["data"]["records"][0];
+            if row["id"] == json!(later) {
+                found = true;
+                if row["fields"].get(link).is_some() {
+                    exposed.push(format!("{kind}: {link} recorded after cursor snapshot"));
+                }
+            }
+            cursor = page["next_cursor"].clone();
+        }
+        assert!(found, "{kind} missing from next pages");
+    }
+    assert!(exposed.is_empty(), "{exposed:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrelated_corrections_preserve_retracted_care_links() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mcp = w.connect(&w.tok().await?).await?;
+    let limited = w
+        .connect(&w.tok_scopes(scope_set(["read:records", "write:propose"])).await?)
+        .await?;
+    let mut conn = w.conn().await?;
+    let mut rejected = Vec::new();
+
+    for (kind, linked_kind, link, _) in CARE_LINKS {
+        let linked = seed_link(&w, "alex", linked_kind, false).await?;
+        let mut fields = care_fields(kind);
+        fields[link] = json!(linked);
+        let id = accept_candidate(&w, &owner, proposed_id(&mcp, care_add(kind, fields)).await?).await?;
+        ownhealth_core::records::retract_record(&mut conn, linked_kind, linked, "Synthetic retraction").await?;
+        let target = care_target(&limited, kind, id).await?;
+        let patch = if kind == "appointment" {
+            json!({"prep": "New prep"})
+        } else {
+            json!({"dose_text": "New dose"})
+        };
+        let proposal = proposed_id(&limited, care_correct(kind, &target, patch)).await?;
+        match accept_candidate(&w, &owner, proposal).await {
+            Ok(id) => {
+                let row = if kind == "appointment" {
+                    get_appointment(&mut conn, id).await?
+                } else {
+                    get_supplement_plan(&mut conn, id).await?
+                }
+                .context("corrected row")?;
+                assert_eq!(row[link], json!(linked));
+            }
+            Err(err) => rejected.push(format!("{kind}: {err}")),
+        }
+    }
+    assert!(rejected.is_empty(), "{rejected:?}");
+    Ok(())
+}
+
+async fn seed_care_row(
+    conn: &mut sqlx::PgConnection,
+    profile: Uuid,
+    kind: &str,
+    mut fields: serde_json::Value,
+    src: &SrcRef,
+) -> anyhow::Result<ownhealth_core::observations::Committed> {
+    fields["profile_id"] = json!(profile);
+    let opts = CarePlanOptions::new("person", true);
+    Ok(if kind == "appointment" {
+        add_appointment(conn, &serde_json::from_value(fields)?, src, opts).await?
+    } else {
+        add_supplement_plan(conn, &serde_json::from_value(fields)?, src, opts).await?
+    })
+}
+
+#[tokio::test]
+async fn source_hidden_care_rows_do_not_affect_filters_pages_or_audit() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let token = w.tok_scopes(scope_set(["read:records", "write:propose"])).await?;
+    let token_id = w.token_id(&token).await?;
+    let mcp = w.connect(&token).await?;
+    let privileged = w.connect(&w.tok().await?).await?;
+    let src = SrcRef::New(manual(pid));
+    let mut conn = w.conn().await?;
+    let hidden_src = add_record_json(
+        &mut conn,
+        "visit",
+        json!({
+            "profile_id": pid, "class": "AMB", "period_start": "2026-10-01T09:00:00Z",
+            "sensitivity": ["mental_health"]
+        }),
+        pid,
+    )
+    .await?;
+
+    for (kind, _, _, _) in CARE_LINKS {
+        // Both visible rows tie on starts_at (appointment) or transaction-recorded_at (plan).
+        let mut tx = w.db.pool.begin().await?;
+        let mut tied_ids = [
+            seed_care_row(&mut tx, pid, kind, care_fields(kind), &src).await?.id,
+            seed_care_row(&mut tx, pid, kind, care_fields(kind), &src).await?.id,
+        ];
+        tx.commit().await?;
+        tied_ids.sort_unstable();
+        let page_args = json!({"profile": "alex", "kind": kind, "from": "2027-01-01", "to": "2027-02-28", "lifecycle": "current", "limit": 1});
+        let baseline = mcp.call("list_records", page_args.clone()).await?.ok();
+        assert_eq!(baseline["data"]["records"][0]["id"], json!(tied_ids[0]));
+        assert!(baseline["next_cursor"].is_string());
+
+        // This unlabelled care row is hidden only because its source also backs a sensitive fact.
+        let mut hidden_fields = care_fields(kind);
+        if kind == "appointment" {
+            hidden_fields["starts_at"] = json!("2027-02-10T09:00:00Z");
+        } else {
+            hidden_fields["starts_on"] = json!("2027-02-10");
+        }
+        let hidden = seed_care_row(&mut conn, pid, kind, hidden_fields, &SrcRef::Id(hidden_src.clone())).await?;
+        let control = privileged.call("list_records", page_args.clone()).await?.ok();
+        assert_eq!(control["data"]["records"][0]["id"], json!(hidden.id));
+        assert_eq!(control["data"]["records"][0]["fields"]["sensitivity"], json!([]));
+
+        let page1 = mcp.call("list_records", page_args.clone()).await?.ok();
+        assert_eq!(page1["data"], baseline["data"]);
+        assert!(page1["next_cursor"].is_string());
+        let mut excluded_by_to = page_args.clone();
+        excluded_by_to["to"] = json!("2027-01-31");
+        let january = mcp.call("list_records", excluded_by_to).await?.ok();
+        assert_eq!(january["data"], baseline["data"]);
+        let mut feb_args = page_args.clone();
+        feb_args["from"] = json!("2027-02-01");
+        let feb = mcp.call("list_records", feb_args).await?.ok();
+        assert_eq!(feb["data"]["records"], json!([]));
+        assert!(feb["next_cursor"].is_null());
+
+        let mut next = page_args;
+        next["cursor"] = page1["next_cursor"].clone();
+        w.exec(&format!("delete from {kind} where id = '{}'", tied_ids[0]))
+            .await?;
+        let page2 = mcp.call("list_records", next).await?.ok();
+        assert_eq!(page2["data"]["records"].as_array().map(Vec::len), Some(1));
+        assert_eq!(page2["data"]["records"][0]["id"], json!(tied_ids[1]));
+        assert!(page2["next_cursor"].is_null());
+
+        let missing = Uuid::new_v4();
+        for lifecycle in ["current", "history"] {
+            let hidden_res = mcp
+                .call_tool(
+                    "list_records",
+                    json!({
+                        "profile": "alex", "kind": kind, "id": hidden.id, "lifecycle": lifecycle
+                    }),
+                )
+                .await?;
+            let missing_res = mcp
+                .call_tool(
+                    "list_records",
+                    json!({
+                        "profile": "alex", "kind": kind, "id": missing, "lifecycle": lifecycle
+                    }),
+                )
+                .await?;
+            assert_eq!(hidden_res.err(), missing_res.err());
+            if lifecycle == "current" {
+                ownhealth_core::lifecycle::retract(&mut conn, kind, hidden.id, "Synthetic retraction").await?;
+            }
+        }
+        let audit: Vec<Vec<String>> = sqlx::query_scalar(
+            "select resource_ids from audit_event where tool = 'list_records' and token_id = $1
+             and resource_type = $2 and resource_ids is not null order by id",
+        )
+        .bind(token_id)
+        .bind(kind)
+        .fetch_all(&mut *conn)
+        .await?;
+        assert_eq!(
+            audit,
+            vec![
+                vec![tied_ids[0].to_string()],
+                vec![tied_ids[0].to_string()],
+                vec![tied_ids[0].to_string()],
+                Vec::new(),
+                vec![tied_ids[1].to_string()],
+            ]
+        );
+
+        for result in [&page1, &page2, &january, &feb] {
+            assert_eq!(result["withheld"], baseline["withheld"], "{kind} hidden-source count");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn care_plan_cross_profile_probes_match_missing_records_links_and_sources() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let foreign_pid = w.pid("sam");
+    let mut conn = w.conn().await?;
+    for (kind, linked_kind, link, _) in CARE_LINKS {
+        let foreign = seed_care_row(
+            &mut conn,
+            foreign_pid,
+            kind,
+            care_fields(kind),
+            &SrcRef::New(manual(foreign_pid)),
+        )
+        .await?;
+        let foreign_link = seed_link(&w, "sam", linked_kind, false).await?;
+        let missing = Uuid::new_v4();
+        for (tool, foreign_args, missing_args) in [
+            (
+                "list_records",
+                json!({"profile": "alex", "kind": kind, "id": foreign.id}),
+                json!({"profile": "alex", "kind": kind, "id": missing}),
+            ),
+            (
+                "propose_change",
+                care_correct(kind, &json!({"id": foreign.id, "version": "bogus"}), care_fields(kind)),
+                care_correct(kind, &json!({"id": missing, "version": "bogus"}), care_fields(kind)),
+            ),
+            (
+                "propose_change",
+                care_add(kind, json!({link: foreign_link})),
+                care_add(kind, json!({link: missing})),
+            ),
+            (
+                "get_source",
+                json!({"src_id": foreign.src_id}),
+                json!({"src_id": ownhealth_core::ids::new_src_id()}),
+            ),
+        ] {
+            let foreign_err = mcp.call_tool(tool, foreign_args).await?.err();
+            let missing_err = mcp.call_tool(tool, missing_args).await?.err();
+            assert_eq!(foreign_err["code"], "unknown", "{kind} {tool}");
+            assert_eq!(foreign_err, missing_err, "{kind} {tool}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn care_plan_links_round_trip_as_token_bound_handles_in_private_identity_modes() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mut conn = w.conn().await?;
+    for (kind, linked_kind, link, _) in CARE_LINKS {
+        let linked = seed_link(&w, "alex", linked_kind, false).await?;
+        let mut fields = care_fields(kind);
+        fields[link] = json!(linked);
+        seed_care_row(
+            &mut conn,
+            w.pid("alex"),
+            kind,
+            fields,
+            &SrcRef::New(manual(w.pid("alex"))),
+        )
+        .await?;
+        let mut earlier_handle = None;
+        for mode in ["pseudonymous", "minimal"] {
+            let mcp = w
+                .connect(
+                    &w.token(Tok {
+                        identity_mode: mode,
+                        ..Tok::default()
+                    })
+                    .await?,
+                )
+                .await?;
+            let listed = mcp
+                .call("list_records", json!({"profile": "alex", "kind": kind}))
+                .await?
+                .ok();
+            let row = &listed["data"]["records"][0];
+            let handle = row["fields"][link].as_str().context("linked handle")?;
+            assert!(handle.starts_with(&format!("record_{linked_kind}_")));
+            assert!(!dumps(&listed).contains(&linked.to_string()));
+            if let Some(earlier) = earlier_handle {
+                let mut fields = care_fields(kind);
+                fields[link] = json!(earlier);
+                let err = mcp.call_tool("propose_change", care_add(kind, fields)).await?.err();
+                assert_eq!(err["code"], "unknown");
+            }
+            let mut fields = care_fields(kind);
+            fields[link] = json!(handle);
+            let proposal = proposed_id(&mcp, care_add(kind, fields)).await?;
+            let id = accept_candidate(&w, &owner, proposal).await?;
+            let row = if kind == "appointment" {
+                get_appointment(&mut conn, id).await?
+            } else {
+                get_supplement_plan(&mut conn, id).await?
+            }
+            .context("created care row")?;
+            assert_eq!(row[link], json!(linked));
+            earlier_handle = Some(handle.to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn supplement_plan_correction_retraction_and_history_use_distinct_versions() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mcp = w.connect(&w.tok().await?).await?;
+    let kind = "supplement_plan";
+    let added = proposed_id(&mcp, care_add(kind, care_fields(kind))).await?;
+    let id = accept_candidate(&w, &owner, added).await?;
+    let target = care_target(&mcp, kind, id).await?;
+    let correction = proposed_id(&mcp, care_correct(kind, &target, json!({"decision": "taking"}))).await?;
+    let competing = proposed_id(&mcp, care_correct(kind, &target, json!({"decision": "paused"}))).await?;
+    let revised = accept_candidate(&w, &owner, correction).await?;
+    let mut tx = w.db.pool.begin().await?;
+    assert!(matches!(
+        change::accept_queued(&mut tx, &w.rt, &owner, competing, None).await,
+        Err(Fail::Tool(err)) if err.code == "stale_version"
+    ));
+    tx.rollback().await?;
+    let revised_target = care_target(&mcp, kind, revised).await?;
+    assert_ne!(target["version"], revised_target["version"]);
+    let retract = proposed_id(
+        &mcp,
+        json!({
+            "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": kind, "op": "retract",
+            "target": revised_target, "reason": "Synthetic retraction"
+        }),
+    )
+    .await?;
+    assert_eq!(accept_candidate(&w, &owner, retract).await?, revised);
+    let current = mcp
+        .call("list_records", json!({"profile": "alex", "kind": kind}))
+        .await?
+        .ok();
+    assert_eq!(current["data"]["records"], json!([]));
+    let history = mcp
+        .call(
+            "list_records",
+            json!({"profile": "alex", "kind": kind, "lifecycle": "history"}),
+        )
+        .await?
+        .ok();
+    let rows = history["data"]["records"].as_array().context("plan history")?;
+    assert_eq!(rows.len(), 2);
+    for (row, (id, lifecycle, decision)) in rows
+        .iter()
+        .zip([(revised, "retracted", "taking"), (id, "superseded", "planned")])
+    {
+        assert_eq!(row["id"], json!(id));
+        assert_eq!(row["lifecycle"], lifecycle);
+        assert_eq!(row["fields"]["decision"], decision);
+    }
+    Ok(())
+}

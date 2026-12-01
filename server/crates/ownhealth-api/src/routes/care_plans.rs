@@ -392,6 +392,7 @@ async fn appointments_out(
         perm.profile.id,
         &visit_ids,
         perm.may_read_sensitive("read:records"),
+        None,
     )
     .await?;
     Ok(rows.iter().map(|r| appointment_out(r, &visible)).collect())
@@ -412,6 +413,7 @@ async fn supplement_plans_out(
         perm.profile.id,
         &course_ids,
         perm.may_read_sensitive("read:records"),
+        None,
     )
     .await?;
     Ok(rows.iter().map(|r| supplement_plan_out(r, &visible)).collect())
