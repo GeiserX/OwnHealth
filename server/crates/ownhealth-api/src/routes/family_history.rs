@@ -105,6 +105,19 @@ async fn audit(
     Ok(())
 }
 
+async fn audit_edge(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &Permission,
+    action: &str,
+    ids: &[String],
+) -> Result<(), ApiError> {
+    let mut e = event(principal, perm, action, ids);
+    e.resource_type = Some("family_edge".into());
+    write_audit(conn, &e).await?;
+    Ok(())
+}
+
 fn event(principal: &Principal, perm: &Permission, action: &str, ids: &[String]) -> AuditEvent {
     let via = if principal.kind == ownhealth_core::access::PrincipalKind::Token {
         "api"
@@ -189,6 +202,9 @@ impl Shown {
 
 async fn shown(conn: &mut PgConnection, principal: &Principal, perm: &Permission) -> Result<Vec<Shown>, ApiError> {
     let rows = family::list(&mut *conn, perm.profile.id, perm.may_read_sensitive("read:records")).await?;
+    if rows.iter().any(|m| !m.sensitivity.is_empty()) {
+        perm.record_read(&["read:sensitive"]);
+    }
     let mut out = Vec::with_capacity(rows.len());
     for member in rows {
         let linked = match member.linked_profile_id {
@@ -365,12 +381,18 @@ fn placements_for(
 
 async fn list(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) -> Answer {
     let mut tx = rt.pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let read_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let rows = shown(&mut tx, &caller.0, &perm).await?;
     let all_edges = family::list_edges(&mut tx, perm.profile.id).await?;
     let edges = visible_edges(&rows, &all_edges);
     let ids: Vec<String> = rows.iter().map(|r| r.member.id.to_string()).collect();
-    audit(&mut tx, &caller.0, &perm, "read", &ids).await?;
+    tx.commit().await?;
+    let mut tx = rt.pool.begin().await?;
+    write_audit_at(&mut tx, &event(&caller.0, &perm, "read", &ids), Some(read_at)).await?;
     tx.commit().await?;
     let cat = family::catalog()?;
     let placed = placements_for(&rows, &edges, cat);
@@ -522,6 +544,28 @@ fn edge_in(profile_id: Uuid, body: &Map<String, Value>) -> Result<EdgeIn, ApiErr
 
 /// Ensure an endpoint relative is current, belongs to `perm.profile`, and is visible to the caller
 /// (sensitive rows require `read:sensitive` on the caller's own grant).
+/// A caller without `read:sensitive` cannot mutate the parent graph when sensitive relatives exist,
+/// preventing cycle validation from acting as an oracle over hidden paths.
+async fn check_edge_graph_visibility(conn: &mut PgConnection, perm: &Permission) -> Result<(), ApiError> {
+    if perm.own_only().may_read_sensitive("read:records") {
+        return Ok(());
+    }
+    let has_sensitive: bool = sqlx::query_scalar(
+        "select exists (select 1 from family_member where profile_id = $1 and status = 'current'          and cardinality(sensitivity) > 0)",
+    )
+    .bind(perm.profile.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_sensitive {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Editing parent links on a pedigree with sensitive relatives requires read:sensitive.",
+        ));
+    }
+    Ok(())
+}
+
 async fn check_edge_endpoint(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -566,6 +610,7 @@ async fn add_edge(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    check_edge_graph_visibility(&mut tx, &perm).await?;
     let edge = edge_in(perm.profile.id, &body)?;
     check_edge_endpoint(&mut tx, &perm, edge.from_member_id, "from_id").await?;
     if let Some(to_id) = edge.to_member_id {
@@ -577,7 +622,7 @@ async fn add_edge(
             ownhealth_core::Error::Invalid(m) => bad_input(m),
             other => other.into(),
         })?;
-    audit(&mut tx, &caller.0, &perm, "write", &[done.id.to_string()]).await?;
+    audit_edge(&mut tx, &caller.0, &perm, "write", &[done.id.to_string()]).await?;
     let created = family::get_edge(&mut tx, done.id).await?.ok_or_else(unknown)?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(edge_out(&created))))
@@ -592,6 +637,7 @@ async fn update_edge(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    check_edge_graph_visibility(&mut tx, &perm).await?;
     let old = editable_edge(&mut tx, &perm, &id).await?;
     let edge = edge_in(perm.profile.id, &body)?;
     check_edge_endpoint(&mut tx, &perm, edge.from_member_id, "from_id").await?;
@@ -604,6 +650,9 @@ async fn update_edge(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("edited");
+    if reason.chars().count() > 500 {
+        return Err(bad_input("reason: at most 500 characters"));
+    }
     let done = family::supersede_edge(
         &mut tx,
         old.id,
@@ -617,7 +666,7 @@ async fn update_edge(
         ownhealth_core::Error::Invalid(m) => bad_input(m),
         other => other.into(),
     })?;
-    audit(&mut tx, &caller.0, &perm, "write", &[done.id.to_string()]).await?;
+    audit_edge(&mut tx, &caller.0, &perm, "write", &[done.id.to_string()]).await?;
     let created = family::get_edge(&mut tx, done.id).await?.ok_or_else(unknown)?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(edge_out(&created))))
@@ -629,7 +678,14 @@ async fn retract_edge(
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Answer {
-    let reason = q.get("reason").map(String::as_str).unwrap_or("removed");
+    let reason = q
+        .get("reason")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("removed");
+    if reason.chars().count() > 500 {
+        return Err(bad_input("reason: at most 500 characters"));
+    }
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
     let old = editable_edge(&mut tx, &perm, &id).await?;
@@ -639,7 +695,7 @@ async fn retract_edge(
             ownhealth_core::Error::Invalid(m) => bad_input(m),
             other => other.into(),
         })?;
-    audit(&mut tx, &caller.0, &perm, "write", &[old.id.to_string()]).await?;
+    audit_edge(&mut tx, &caller.0, &perm, "write", &[old.id.to_string()]).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({"id": old.id, "status": "retracted"}))))
 }

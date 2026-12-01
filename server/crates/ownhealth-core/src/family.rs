@@ -678,6 +678,10 @@ pub async fn supersede(
     link: LinkChange,
 ) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(new.profile_id)
+        .execute(&mut *tx)
+        .await?;
     let old = lifecycle::lock_current(&mut tx, TABLE, old_id).await?;
     if old.get("profile_id").and_then(Value::as_str) != Some(new.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle(
@@ -699,6 +703,16 @@ pub async fn supersede(
 /// Withdraw a relative (entered in error, removed by a person). Reason required; nothing is deleted.
 pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    if let Some(pid) = sqlx::query_scalar::<_, Uuid>("select profile_id from family_member where id = $1")
+        .bind(member_id)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        sqlx::query("select 1 from profile where id = $1 for update")
+            .bind(pid)
+            .execute(&mut *tx)
+            .await?;
+    }
     lifecycle::retract(&mut tx, TABLE, member_id, reason).await?;
     sqlx::query(
         "update family_edge set status = 'retracted', status_reason = $2, superseded_at = now()          where status = 'current' and (from_member_id = $1 or to_member_id = $1)",
@@ -854,6 +868,10 @@ pub async fn add_edge(
             "family_edge: a relative cannot be their own parent".into(),
         ));
     }
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(edge.profile_id)
+        .execute(&mut *conn)
+        .await?;
     ensure_current_member(&mut *conn, edge.profile_id, edge.from_member_id, "from_id").await?;
     if let Some(to_id) = edge.to_member_id {
         ensure_current_member(&mut *conn, edge.profile_id, to_id, "to_id").await?;
@@ -1170,17 +1188,30 @@ pub fn derive_placements(
                 }
             }
 
-            if let Some((generation, deg, mut side, slot)) = best {
+            if let Some((generation, mut deg, mut side, slot)) = best {
                 if tied_sides.len() > 1 {
                     side = "own".into();
                 }
+                if rel.is_some_and(|r| r.side == "partner") {
+                    deg = 0;
+                    side = "partner".into();
+                }
+                let same_gen = rel.is_some_and(|r| r.generation == generation);
                 let next = DerivedPlacement {
                     generation,
                     degree: deg,
                     side,
                     slot,
-                    union: None,
-                    child_of: None,
+                    union: if same_gen {
+                        rel.and_then(|r| r.union.clone())
+                    } else {
+                        None
+                    },
+                    child_of: if same_gen {
+                        rel.and_then(|r| r.child_of.clone())
+                    } else {
+                        None
+                    },
                     derived: true,
                 };
                 if out.get(&parent_id) != Some(&next) {

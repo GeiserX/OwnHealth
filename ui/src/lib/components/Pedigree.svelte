@@ -198,6 +198,7 @@
 		const wantParentOf = d.parent_of;
 		act(async () => {
 			const saved = m ? await updateFamilyMember(slug, m.id, body) : await addFamilyMember(slug, body);
+			editing = saved;
 			const prevTarget = existingEdge ? (existingEdge.to_id ?? '__self__') : '';
 			if (wantParentOf === prevTarget) return;
 			if (!wantParentOf && existingEdge) {
@@ -388,15 +389,13 @@
 						{#each linkable as p (p.slug)}<option value={p.slug}>{p.display_name}</option>{/each}
 					</select>
 				</label>
-				{#if items.some((x) => x.id !== editing?.id)}
-					<label>{t('fam_rel')} →
-						<select class="p2in" bind:value={draft.parent_of}>
-							<option value="">—</option>
-							<option value="__self__">{hideNames ? t('fam_proband') : profile.display_name}</option>
-							{#each items.filter((x) => x.id !== editing?.id) as other (other.id)}<option value={other.id}>{cap(relLabel(other.relationship))}{!hideNames && other.name ? ` · ${other.name}` : ''}</option>{/each}
-						</select>
-					</label>
-				{/if}
+				<label>→ {t('fam_proband')}
+					<select class="p2in" bind:value={draft.parent_of}>
+						<option value="">—</option>
+						<option value="__self__">{hideNames ? t('fam_proband') : profile.display_name}</option>
+						{#each items.filter((x) => x.id !== editing?.id) as other (other.id)}<option value={other.id}>{cap(relLabel(other.relationship))}{!hideNames && other.name ? ` · ${other.name}` : ''}</option>{/each}
+					</select>
+				</label>
 			</div>
 			<fieldset>
 				<legend>{t('fam_conds')}</legend>
