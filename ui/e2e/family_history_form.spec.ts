@@ -160,3 +160,70 @@ for (const c of CASES) {
 		expect(errors).toEqual([]);
 	});
 }
+
+
+test('the parent selector disables while Save is pending and retries finish an interrupted edge deletion', async ({ page }) => {
+	const c = CASES[0];
+	await page.goto('/family?lang=en');
+	await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+
+	// Add a synthetic parent linked to Alex.
+	await page.getByRole('button', { name: c.add, exact: true }).click();
+	const form = page.locator('form.drawer');
+	await form.getByLabel(c.rel).selectOption('PRN');
+	await form.getByLabel(c.sex).selectOption('male');
+	const parentSel = form.getByLabel('→ this profile');
+	await parentSel.selectOption('__self__');
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+
+	// Reopen the relative and clear the parent link; delay the member PUT and fail the first edge DELETE.
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /^Parent/ }).first().click();
+	await expect(parentSel).toHaveValue('__self__');
+	await parentSel.selectOption('');
+
+	let putCount = 0;
+	let releasePut!: () => void;
+	const putGate = new Promise<void>((r) => { releasePut = r; });
+	await page.route('**/api/profiles/alex/family/*', async (route) => {
+		if (route.request().method() === 'PUT' && !route.request().url().includes('/edges/')) {
+			putCount++;
+			await putGate;
+		}
+		await route.continue();
+	});
+	let deleteAttempts = 0;
+	await page.route('**/api/profiles/alex/family/edges/*', async (route) => {
+		if (route.request().method() === 'DELETE') {
+			deleteAttempts++;
+			if (deleteAttempts === 1) {
+				await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'boom', message: 'transient delete failure' }) });
+				return;
+			}
+		}
+		await route.continue();
+	});
+
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	// While Save is pending, the parent selector must be disabled.
+	await expect(parentSel).toBeDisabled();
+	releasePut();
+
+	// First DELETE fails: drawer stays open with error alert and selector re-enabled.
+	await expect(form.getByRole('alert')).toBeVisible();
+	await expect(parentSel).toBeEnabled();
+	expect(putCount).toBe(1);
+	expect(deleteAttempts).toBe(1);
+
+	// Retry Save: must NOT resubmit member PUT, must retry DELETE, and close cleanly.
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+	expect(putCount).toBe(1);
+	expect(deleteAttempts).toBe(2);
+
+	await page.unrouteAll({ behavior: 'ignoreErrors' });
+	// Clean up the synthetic parent.
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /^Parent/ }).first().click();
+	await form.getByRole('button', { name: c.remove }).click();
+	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
+});

@@ -393,7 +393,7 @@
 					</select>
 				</label>
 				<label>→ {t('fam_proband')}
-					<select class="p2in" bind:value={draft.parent_of}>
+					<select class="p2in" bind:value={draft.parent_of} disabled={busy}>
 						<option value="">—</option>
 						<option value="__self__">{hideNames ? t('fam_proband') : profile.display_name}</option>
 						{#each items.filter((x) => x.id !== editing?.id) as other (other.id)}<option value={other.id}>{cap(relLabel(other.relationship))}{!hideNames && other.name ? ` · ${other.name}` : ''}</option>{/each}
