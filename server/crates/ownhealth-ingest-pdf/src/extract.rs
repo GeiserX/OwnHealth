@@ -8,7 +8,7 @@
 use ownhealth_core::Result;
 use sha2::{Digest, Sha256};
 
-use crate::classify::{Classification, classify};
+use crate::classify::{Classification, SPANISH_LOCALE, classify};
 use crate::py::py_round3;
 use crate::tables::{GENERIC, Row, TableSpec, extract_page, extract_unlabelled};
 use crate::templates::{Template, load_templates, match_template};
@@ -110,7 +110,7 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
         pending_pages: Vec::new(),
         no_table_pages: Vec::new(),
     };
-    let spanish_lab = ext.cls.doc_type == "lab_report" && ext.locale() == "es";
+    let spanish_lab = ext.cls.doc_type == "lab_report" && ext.locale() == SPANISH_LOCALE;
     let mut recovered_spanish_lab = false;
     for page in &ext.pdf.pages {
         if !page.text_layer_ok {
@@ -126,7 +126,7 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
         let page_is_spanish_lab = || {
             let lines: Vec<_> = page.text(true).lines().map(String::from).collect();
             let cls = classify(&lines);
-            cls.doc_type == "lab_report" && cls.language.as_deref() == Some("es")
+            cls.doc_type == "lab_report" && cls.language.as_deref() == Some(SPANISH_LOCALE)
         };
         let mut has_rows = !result.rows.is_empty();
         if (spanish_lab || (matches!(ext.cls.doc_type.as_str(), "lab_report" | "other") && page_is_spanish_lab()))
@@ -157,7 +157,7 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
     if ext.pages.iter().any(|p| !p.rows.is_empty()) && ext.cls.doc_type == "other" {
         ext.cls.doc_type = "lab_report".into();
         if recovered_spanish_lab && ext.template.is_none() {
-            ext.cls.language = Some("es".into());
+            ext.cls.language = Some(SPANISH_LOCALE.into());
         }
     }
     Ok(ext)
