@@ -26,6 +26,8 @@ use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
 use crate::provenance::{SrcIn, SrcRef, ensure_src};
 
 pub const TABLE: &str = "family_member";
+pub const EDGE_TABLE: &str = "family_edge";
+pub const EDGE_PARENT_OF: &str = "parent_of";
 pub const ROLE_CODE: &str = "http://terminology.hl7.org/CodeSystem/v3-RoleCode";
 pub const GENDER: &str = "http://hl7.org/fhir/administrative-gender";
 pub const SNOMED: &str = "http://snomed.info/sct";
@@ -689,13 +691,24 @@ pub async fn supersede(
     };
     lifecycle::mark_superseded(&mut tx, TABLE, old_id, Some(reason)).await?;
     let committed = add(&mut tx, new, src, accepted_by, Some(old_id), linked).await?;
+    repoint_edges_for_member(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
     tx.commit().await?;
     Ok(committed)
 }
 
 /// Withdraw a relative (entered in error, removed by a person). Reason required; nothing is deleted.
 pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
-    lifecycle::retract(conn, TABLE, member_id, reason).await
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    lifecycle::retract(&mut tx, TABLE, member_id, reason).await?;
+    sqlx::query(
+        "update family_edge set status = 'retracted', status_reason = $2, superseded_at = now()          where status = 'current' and (from_member_id = $1 or to_member_id = $1)",
+    )
+    .bind(member_id)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn linked_profile(conn: &mut PgConnection, member_id: Uuid) -> Result<Option<Uuid>> {
@@ -731,6 +744,453 @@ pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: 
         .bind(include_sensitive)
         .fetch_all(conn)
         .await?)
+}
+
+// --------------------------------------------------------------- parent edges ----
+
+/// One directed parent link (`from_member_id` is a parent of `to_member_id`, or of the subject when
+/// `to_member_id` is `None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct FamilyEdge {
+    pub id: Uuid,
+    pub profile_id: Uuid,
+    pub from_member_id: Uuid,
+    pub to_member_id: Option<Uuid>,
+    pub relationship: String,
+    pub src_id: String,
+    pub accepted_by: String,
+    pub status: String,
+    pub status_reason: Option<String>,
+    pub supersedes: Option<Uuid>,
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// Input for adding or correcting a parent link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeIn {
+    pub profile_id: Uuid,
+    pub from_member_id: Uuid,
+    #[serde(default)]
+    pub to_member_id: Option<Uuid>,
+    #[serde(default = "default_edge_relationship")]
+    pub relationship: String,
+}
+
+fn default_edge_relationship() -> String {
+    EDGE_PARENT_OF.into()
+}
+
+const EDGE_COLUMNS: &str = "id, profile_id, from_member_id, to_member_id, relationship, src_id,                             accepted_by, status, status_reason, supersedes, recorded_at";
+
+async fn ensure_current_member(conn: &mut PgConnection, profile_id: Uuid, member_id: Uuid, field: &str) -> Result<()> {
+    let ok: Option<i32> =
+        sqlx::query_scalar("select 1 from family_member where id = $1 and profile_id = $2 and status = 'current'")
+            .bind(member_id)
+            .bind(profile_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if ok.is_none() {
+        return Err(Error::Invalid(format!(
+            "{field}: must reference a current relative of this profile"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns true if adding `from -> to` would introduce a cycle among `edges` (excluding `ignore_id`).
+pub fn would_cycle(
+    edges: &[(Uuid, Uuid, Option<Uuid>)],
+    from: Uuid,
+    to: Option<Uuid>,
+    ignore_id: Option<Uuid>,
+) -> bool {
+    let Some(target) = to else {
+        return false;
+    };
+    if from == target {
+        return true;
+    }
+    let mut stack = vec![target];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == from {
+            return true;
+        }
+        if !seen.insert(cur) {
+            continue;
+        }
+        for &(id, f, t) in edges {
+            if Some(id) == ignore_id {
+                continue;
+            }
+            if f == cur
+                && let Some(next) = t
+            {
+                stack.push(next);
+            }
+        }
+    }
+    false
+}
+
+/// Insert a new `parent_of` edge. Rejects self-edges, cycles, duplicates, and cross-profile endpoints.
+pub async fn add_edge(
+    conn: &mut PgConnection,
+    edge: &EdgeIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    supersedes: Option<Uuid>,
+) -> Result<Committed> {
+    if !ACCEPTED_BY.contains(&accepted_by) {
+        return Err(Error::Invalid(format!("accepted_by: unknown value {accepted_by:?}")));
+    }
+    if edge.relationship != EDGE_PARENT_OF {
+        return Err(Error::Invalid(format!(
+            "relationship: only {EDGE_PARENT_OF:?} is supported"
+        )));
+    }
+    if edge.to_member_id == Some(edge.from_member_id) {
+        return Err(Error::Invalid(
+            "family_edge: a relative cannot be their own parent".into(),
+        ));
+    }
+    ensure_current_member(&mut *conn, edge.profile_id, edge.from_member_id, "from_id").await?;
+    if let Some(to_id) = edge.to_member_id {
+        ensure_current_member(&mut *conn, edge.profile_id, to_id, "to_id").await?;
+    }
+    let existing: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select id, from_member_id, to_member_id from family_edge          where profile_id = $1 and status = 'current'",
+    )
+    .bind(edge.profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if existing
+        .iter()
+        .any(|&(id, f, t)| Some(id) != supersedes && f == edge.from_member_id && t == edge.to_member_id)
+    {
+        return Err(Error::Invalid("family_edge: this parent link already exists".into()));
+    }
+    if would_cycle(&existing, edge.from_member_id, edge.to_member_id, supersedes) {
+        return Err(Error::Invalid("family_edge: parent link would create a cycle".into()));
+    }
+    let src = match src {
+        SrcRef::New(s) if s.profile_id.is_none() => SrcRef::New(SrcIn {
+            profile_id: Some(edge.profile_id),
+            ..s.clone()
+        }),
+        other => other.clone(),
+    };
+    let src_id = ensure_src(&mut *conn, &src, Some(edge.profile_id)).await?;
+    let id: Uuid = sqlx::query_scalar(
+        "insert into family_edge (profile_id, from_member_id, to_member_id, relationship,          src_id, accepted_by, supersedes)          values ($1, $2, $3, $4, $5, $6, $7) returning id",
+    )
+    .bind(edge.profile_id)
+    .bind(edge.from_member_id)
+    .bind(edge.to_member_id)
+    .bind(&edge.relationship)
+    .bind(&src_id)
+    .bind(accepted_by)
+    .bind(supersedes)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Committed { id, src_id })
+}
+
+/// Supersede a current parent link with a corrected version.
+pub async fn supersede_edge(
+    conn: &mut PgConnection,
+    old_id: Uuid,
+    new: &EdgeIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    reason: &str,
+) -> Result<Committed> {
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let row: Option<(Uuid, String)> =
+        sqlx::query_as("select profile_id, status from family_edge where id = $1 for update")
+            .bind(old_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((profile_id, status)) = row else {
+        return Err(Error::Lifecycle(format!("{EDGE_TABLE} {old_id} not found")));
+    };
+    if status != "current" && status != "provisional" {
+        return Err(Error::Lifecycle(format!(
+            "{EDGE_TABLE} {old_id} is {status}, not current"
+        )));
+    }
+    if profile_id != new.profile_id {
+        return Err(Error::Lifecycle(
+            "a correction cannot move a parent link to another profile".into(),
+        ));
+    }
+    sqlx::query(
+        "update family_edge set status = 'superseded', status_reason = $2, superseded_at = now()          where id = $1",
+    )
+    .bind(old_id)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+    let committed = add_edge(&mut tx, new, src, accepted_by, Some(old_id)).await?;
+    tx.commit().await?;
+    Ok(committed)
+}
+
+/// Retract a current parent link with a required reason.
+pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) -> Result<()> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(Error::Invalid("reason: required to retract a parent link".into()));
+    }
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let status: Option<String> = sqlx::query_scalar("select status from family_edge where id = $1 for update")
+        .bind(edge_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(status) = status else {
+        return Err(Error::Lifecycle(format!("{EDGE_TABLE} {edge_id} not found")));
+    };
+    if status != "current" && status != "provisional" {
+        return Err(Error::Lifecycle(format!(
+            "{EDGE_TABLE} {edge_id} is {status}, not current"
+        )));
+    }
+    sqlx::query(
+        "update family_edge set status = 'retracted', status_reason = $2, superseded_at = now()          where id = $1",
+    )
+    .bind(edge_id)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Re-point current edges when a relative is superseded by a new version so current edges stay
+/// attached to current member IDs.
+async fn repoint_edges_for_member(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    old_member_id: Uuid,
+    new_member_id: Uuid,
+    reason: &str,
+) -> Result<()> {
+    let rows: Vec<FamilyEdge> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {EDGE_COLUMNS} from family_edge          where profile_id = $1 and status = 'current'          and (from_member_id = $2 or to_member_id = $2) for update"
+    )))
+    .bind(profile_id)
+    .bind(old_member_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in rows {
+        let from_id = if row.from_member_id == old_member_id {
+            new_member_id
+        } else {
+            row.from_member_id
+        };
+        let to_id = match row.to_member_id {
+            Some(id) if id == old_member_id => Some(new_member_id),
+            other => other,
+        };
+        sqlx::query(
+            "update family_edge set status = 'superseded', status_reason = $2, superseded_at = now()              where id = $1",
+        )
+        .bind(row.id)
+        .bind(reason)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "insert into family_edge (profile_id, from_member_id, to_member_id, relationship,              src_id, accepted_by, supersedes)              values ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(row.profile_id)
+        .bind(from_id)
+        .bind(to_id)
+        .bind(&row.relationship)
+        .bind(&row.src_id)
+        .bind(&row.accepted_by)
+        .bind(row.id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn get_edge(conn: &mut PgConnection, edge_id: Uuid) -> Result<Option<FamilyEdge>> {
+    let sql = format!("select {EDGE_COLUMNS} from family_edge where id = $1");
+    Ok(sqlx::query_as::<_, FamilyEdge>(sqlx::AssertSqlSafe(sql))
+        .bind(edge_id)
+        .fetch_optional(conn)
+        .await?)
+}
+
+pub async fn list_edges(conn: &mut PgConnection, profile_id: Uuid) -> Result<Vec<FamilyEdge>> {
+    let sql = format!(
+        "select {EDGE_COLUMNS} from family_edge where profile_id = $1 and status = 'current'          order by recorded_at, id"
+    );
+    Ok(sqlx::query_as::<_, FamilyEdge>(sqlx::AssertSqlSafe(sql))
+        .bind(profile_id)
+        .fetch_all(conn)
+        .await?)
+}
+
+/// Effective generation, degree, branch (`side`), and pedigree placement for one visible relative.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedPlacement {
+    pub generation: i32,
+    pub degree: i32,
+    pub side: String,
+    pub slot: i32,
+    pub union: Option<String>,
+    pub child_of: Option<String>,
+    pub derived: bool,
+}
+
+/// Derive generation, degree, and branch from the visible `parent_of` graph.
+///
+/// Only edges whose endpoints are both present in `members` (or whose target is `None`, the subject)
+/// are considered, so hidden/sensitive branches never influence visible relatives. When no visible
+/// edges exist, every relative keeps its exact catalog placement.
+pub fn derive_placements(
+    members: &[Member],
+    edges: &[FamilyEdge],
+    cat: &Catalog,
+) -> std::collections::BTreeMap<Uuid, DerivedPlacement> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let visible: BTreeMap<Uuid, &Member> = members.iter().map(|m| (m.id, m)).collect();
+    let mut out: BTreeMap<Uuid, DerivedPlacement> = BTreeMap::new();
+    for m in members {
+        if let Some(rel) = cat.relationship(&m.relationship) {
+            out.insert(
+                m.id,
+                DerivedPlacement {
+                    generation: rel.generation,
+                    degree: rel.degree,
+                    side: rel.side.clone(),
+                    slot: rel.slot,
+                    union: rel.union.clone(),
+                    child_of: rel.child_of.clone(),
+                    derived: false,
+                },
+            );
+        }
+    }
+
+    let vis_edges: Vec<&FamilyEdge> = edges
+        .iter()
+        .filter(|e| {
+            e.relationship == EDGE_PARENT_OF
+                && visible.contains_key(&e.from_member_id)
+                && e.to_member_id.is_none_or(|t| visible.contains_key(&t))
+        })
+        .collect();
+    if vis_edges.is_empty() {
+        return out;
+    }
+
+    // Group outgoing parent_of edges by parent and incoming by child so we can assign stable slots.
+    let mut parents_of: BTreeMap<Option<Uuid>, Vec<Uuid>> = BTreeMap::new();
+    let mut children_of: BTreeMap<Uuid, Vec<Option<Uuid>>> = BTreeMap::new();
+    for e in &vis_edges {
+        parents_of.entry(e.to_member_id).or_default().push(e.from_member_id);
+        children_of.entry(e.from_member_id).or_default().push(e.to_member_id);
+    }
+
+    // Nodes with no outgoing parent_of edge remain anchored to their catalog placement.
+    // Iteratively relax parents from their anchored/derived children.
+    let mut changed = true;
+    let max_iters = members.len().saturating_add(1);
+    for _ in 0..max_iters {
+        if !changed {
+            break;
+        }
+        changed = false;
+        for (&parent_id, targets) in &children_of {
+            let Some(parent_member) = visible.get(&parent_id) else {
+                continue;
+            };
+            let rel = cat.relationship(&parent_member.relationship);
+            let mut best: Option<(i32, i32, String, i32)> = None;
+            let mut tied_sides: BTreeSet<String> = BTreeSet::new();
+
+            for &target in targets {
+                let (generation, deg, side, base_slot) = match target {
+                    None => {
+                        let s = match rel.map(|r| r.side.as_str()) {
+                            Some("paternal") => "paternal",
+                            Some("maternal") => "maternal",
+                            _ => match parent_member.sex_at_birth.as_deref() {
+                                Some("male") => "paternal",
+                                Some("female") => "maternal",
+                                _ => "own",
+                            },
+                        };
+                        let slot = match s {
+                            "paternal" => 15,
+                            "maternal" => 35,
+                            _ => 25,
+                        };
+                        (-1, 1, s.to_string(), slot)
+                    }
+                    Some(child_id) => {
+                        let Some(c) = out.get(&child_id) else {
+                            continue;
+                        };
+                        let deg = if c.degree > 0 { c.degree + 1 } else { 0 };
+                        let siblings = parents_of.get(&Some(child_id)).map(Vec::as_slice).unwrap_or(&[]);
+                        let idx = siblings.iter().position(|&id| id == parent_id).unwrap_or(0);
+                        let offset = match parent_member.sex_at_birth.as_deref() {
+                            Some("male") => -4,
+                            Some("female") => 4,
+                            _ => {
+                                if idx % 2 == 0 {
+                                    -4
+                                } else {
+                                    4
+                                }
+                            }
+                        };
+                        (c.generation - 1, deg, c.side.clone(), c.slot + offset)
+                    }
+                };
+                match &best {
+                    None => {
+                        tied_sides.insert(side.clone());
+                        best = Some((generation, deg, side, base_slot));
+                    }
+                    Some((bg, _, _, _)) if generation.abs() < bg.abs() => {
+                        tied_sides.clear();
+                        tied_sides.insert(side.clone());
+                        best = Some((generation, deg, side, base_slot));
+                    }
+                    Some((bg, _, _, _)) if generation.abs() == bg.abs() => {
+                        tied_sides.insert(side);
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some((generation, deg, mut side, slot)) = best {
+                if tied_sides.len() > 1 {
+                    side = "own".into();
+                }
+                let next = DerivedPlacement {
+                    generation,
+                    degree: deg,
+                    side,
+                    slot,
+                    union: None,
+                    child_of: None,
+                    derived: true,
+                };
+                if out.get(&parent_id) != Some(&next) {
+                    out.insert(parent_id, next);
+                    changed = true;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -794,5 +1254,119 @@ mod tests {
         let mut bad = m;
         bad.born_year = Some(1700);
         assert!(bad.normalized().is_err());
+    }
+
+    fn fake_member(id: Uuid, rel: &str, sex: Option<&str>) -> Member {
+        Member {
+            id,
+            profile_id: Uuid::nil(),
+            relationship: rel.into(),
+            display_name: None,
+            sex_at_birth: sex.map(str::to_string),
+            born_year: None,
+            deceased: false,
+            death_age: None,
+            conditions: Json(Vec::new()),
+            sensitivity: Vec::new(),
+            src_id: "src:test".into(),
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            recorded_at: Utc::now(),
+            linked_profile_id: None,
+        }
+    }
+
+    fn fake_edge(id: Uuid, from: Uuid, to: Option<Uuid>) -> FamilyEdge {
+        FamilyEdge {
+            id,
+            profile_id: Uuid::nil(),
+            from_member_id: from,
+            to_member_id: to,
+            relationship: EDGE_PARENT_OF.into(),
+            src_id: "src:test".into(),
+            accepted_by: "person".into(),
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            recorded_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn derive_placements_keeps_flat_pedigrees_and_derives_deeper_ancestors() {
+        let cat = catalog().expect("catalog");
+        let pgpa = Uuid::new_v4();
+        let ggpa = Uuid::new_v4();
+        let gggpa = Uuid::new_v4();
+        let unlinked = Uuid::new_v4();
+        let members = vec![
+            fake_member(pgpa, "PGRFTH", Some("male")),
+            fake_member(ggpa, "PRN", Some("male")),
+            fake_member(gggpa, "PRN", Some("female")),
+            fake_member(unlinked, "MAUNT", Some("female")),
+        ];
+
+        // Without edges, every relative keeps its exact catalog placement.
+        let flat = derive_placements(&members, &[], cat);
+        assert_eq!(flat[&pgpa].generation, -2);
+        assert_eq!(flat[&pgpa].union.as_deref(), Some("pgp"));
+        assert!(!flat[&pgpa].derived);
+        assert_eq!(flat[&ggpa].generation, -1);
+
+        // With parent_of edges, great-grandparent (-3, degree 3, paternal) and great-great-grandparent
+        // (-4, degree 4, paternal) are derived while unlinked relatives stay untouched.
+        let edges = vec![
+            fake_edge(Uuid::new_v4(), ggpa, Some(pgpa)),
+            fake_edge(Uuid::new_v4(), gggpa, Some(ggpa)),
+        ];
+        let deep = derive_placements(&members, &edges, cat);
+        assert_eq!(
+            (deep[&pgpa].generation, deep[&pgpa].degree, deep[&pgpa].side.as_str()),
+            (-2, 2, "paternal")
+        );
+        assert_eq!(
+            (deep[&ggpa].generation, deep[&ggpa].degree, deep[&ggpa].side.as_str()),
+            (-3, 3, "paternal")
+        );
+        assert!(deep[&ggpa].derived && deep[&ggpa].union.is_none());
+        assert_eq!(
+            (deep[&gggpa].generation, deep[&gggpa].degree, deep[&gggpa].side.as_str()),
+            (-4, 4, "paternal")
+        );
+        assert_eq!(
+            (
+                deep[&unlinked].generation,
+                deep[&unlinked].degree,
+                deep[&unlinked].side.as_str()
+            ),
+            (-1, 2, "maternal")
+        );
+        assert!(!deep[&unlinked].derived);
+
+        // Hidden-branch isolation: if pgpa is omitted from visible members, ggpa does not inherit paternal/-3.
+        let visible_without_pgpa = vec![
+            fake_member(ggpa, "PRN", Some("male")),
+            fake_member(gggpa, "PRN", Some("female")),
+        ];
+        let masked = derive_placements(&visible_without_pgpa, &edges, cat);
+        assert_eq!((masked[&ggpa].generation, masked[&ggpa].side.as_str()), (-1, "own"));
+        assert_eq!((masked[&gggpa].generation, masked[&gggpa].side.as_str()), (-2, "own"));
+    }
+
+    #[test]
+    fn would_cycle_rejects_self_and_ancestor_loops() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let e1 = Uuid::new_v4();
+        let e2 = Uuid::new_v4();
+        let edges = vec![(e1, a, Some(b)), (e2, b, Some(c))];
+        assert!(would_cycle(&edges, a, Some(a), None));
+        assert!(would_cycle(&edges, c, Some(a), None));
+        assert!(!would_cycle(&edges, a, Some(c), None));
+        assert!(!would_cycle(&edges, c, None, None));
+        // Replacing e1 with b -> a is allowed when e1 is ignored.
+        assert!(!would_cycle(&edges, b, Some(a), Some(e1)));
     }
 }
