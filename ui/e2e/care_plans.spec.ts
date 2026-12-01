@@ -97,7 +97,7 @@ test.describe('phone', () => {
 	test('add an appointment with preparation, then record completion separately', async ({ page, profile }, testInfo) => {
 		const appointments = profile + '/appointments';
 		const visit = await create(page, profile + '/records/visit', {
-			period_start: '2027-02-12T10:30:00+01:00', reason_text: 'Synthetic completed visit', provider_name: 'Demo North Clinic'
+			period_start: '2027-02-11T23:30:00Z', reason_text: 'Synthetic completed visit', provider_name: 'Demo North Clinic'
 		});
 		await page.goto('/care-plans?lang=en');
 		const title = 'Synthetic appointment';
@@ -126,7 +126,9 @@ test.describe('phone', () => {
 		await plannedRow.getByRole('button', { name: 'Correct' }).click();
 		await expect(dialog.getByLabel('Preparation')).toHaveValue(prep);
 		await dialog.getByRole('combobox', { name: 'Status', exact: true }).selectOption('completed');
-		await dialog.getByRole('combobox', { name: 'Linked visit', exact: true }).selectOption(visit.id);
+		const visits = dialog.getByRole('combobox', { name: 'Linked visit', exact: true });
+		await expect(visits.getByRole('option', { name: 'Synthetic completed visit · 12 Feb 2027' })).toHaveCount(1);
+		await visits.selectOption(visit.id);
 		await dialog.getByRole('button', { name: 'Save as new version' }).click();
 		const completedRow = completed.getByRole('article', { name: title });
 		await expect(completedRow.getByRole('link', { name: 'Synthetic completed visit' })).toHaveAttribute('href', '/timeline');
@@ -141,4 +143,92 @@ test.describe('phone', () => {
 			visit_id: visit.id, appointment_status: 'completed', starts_at: '2027-02-12T09:30:00Z', prep
 		});
 	});
+});
+
+test('a restricted caregiver corrects a plan without seeing or sending its hidden link', async ({ browser, baseURL, page: owner, profile }, testInfo) => {
+	const plans = profile + '/supplement-plans';
+	const courseName = 'Synthetic private supplement course';
+	const course = await create(owner, profile + '/records/medication', {
+		kind: 'supplement', name: courseName, sensitivity: ['mental_health']
+	});
+	const title = 'Synthetic caregiver supplement plan';
+	const original = await create(owner, plans, { name: title, decision: 'planned', course_id: course.id });
+	const slug = profile.split('/').at(-1)!;
+	const headers = { Origin: baseURL! };
+	const invite = await owner.request.post('/api/household/invites', {
+		headers, data: { display_name: 'Pat Rivera', locale: 'en' }
+	});
+	expect(invite.status(), await invite.text()).toBe(201);
+	const { user_id, code } = await invite.json();
+	const grant = await owner.request.put('/api/grants', {
+		headers, data: { user_id, profile: slug, role: 'caregiver', categories: ['read:records'] }
+	});
+	expect(grant.status(), await grant.text()).toBe(200);
+
+	const context = await browser.newContext({ baseURL, colorScheme: 'dark', timezoneId: 'Europe/Madrid' });
+	try {
+		const enrolled = await context.request.post('/api/auth/enroll/password', {
+			headers, data: { code, password: 'synthetic-pass-phrase-54' }
+		});
+		expect(enrolled.status(), await enrolled.text()).toBe(200);
+		await context.addInitScript((slug) => localStorage.setItem('oh.profile', slug), slug);
+		const page = await context.newPage();
+		await page.goto('/care-plans?lang=en');
+		const row = page.getByRole('article', { name: title });
+		await expect(row).toBeVisible();
+		expect(await page.content()).not.toContain(course.id);
+		expect(await page.content()).not.toContain(courseName);
+
+		await row.getByRole('button', { name: 'Correct' }).click();
+		const dialog = page.getByRole('dialog');
+		await expect(dialog.getByRole('combobox', { name: 'Linked supplement course' })).toHaveCount(0);
+		await expect(dialog.getByText('Only someone who can see every record can change this link.', { exact: false })).toBeVisible();
+		expect(await page.content()).not.toContain(course.id);
+		expect(await page.content()).not.toContain(courseName);
+		await dialog.getByRole('combobox', { name: 'Decision', exact: true }).selectOption('taking');
+		await page.screenshot({ path: testInfo.outputPath('care-plans-caregiver-dark.png'), animations: 'disabled', fullPage: true });
+
+		const sent = page.waitForRequest((request) => request.url().endsWith(`${plans}/${original.id}/correct`) && request.method() === 'POST');
+		await dialog.getByRole('button', { name: 'Save as new version' }).click();
+		const payload = (await sent).postDataJSON();
+		expect(payload).not.toHaveProperty('course_id');
+		expect(payload).not.toHaveProperty('keep_link');
+		await expect(dialog).toBeHidden();
+		await expect(row.getByText('Taking', { exact: true })).toBeVisible();
+		await page.getByText('Version history', { exact: true }).click();
+		await expect(row.getByText('Corrected', { exact: true })).toBeVisible();
+		expect(await page.content()).not.toContain(course.id);
+		expect(await page.content()).not.toContain(courseName);
+
+		const response = await owner.request.get(plans);
+		expect(response.ok(), await response.text()).toBe(true);
+		expect((await response.json()).items).toEqual([
+			expect.objectContaining({ supersedes: original.id, course_id: course.id, decision: 'taking' })
+		]);
+	} finally {
+		await context.close();
+	}
+});
+
+test('a care plan card shows a link-loading error and retries', async ({ page, profile }) => {
+	const visit = await create(page, profile + '/records/visit', {
+		period_start: '2027-02-12T10:30:00Z', reason_text: 'Synthetic follow-up visit'
+	});
+	await create(page, profile + '/appointments', {
+		title: 'Synthetic linked appointment', starts_at: '2027-02-12T10:30:00Z',
+		appointment_status: 'completed', visit_id: visit.id
+	});
+	let attempts = 0;
+	await page.route(`**${profile}/records/visit?*`, (route) => ++attempts === 1
+		? route.fulfill({ status: 503, json: { detail: { code: 'test_link_load', message: 'Demo visit list failed to load.' } } })
+		: route.continue());
+
+	await page.goto('/care-plans?lang=en');
+	const card = page.getByRole('region', { name: 'Appointments', exact: true });
+	await expect(card.getByRole('alert')).toHaveText('Demo visit list failed to load.');
+	await expect(card.getByText('The linked record is unavailable.')).toHaveCount(0);
+	await card.getByRole('button', { name: 'Retry', exact: true }).click();
+	await expect(card.getByRole('link', { name: 'Synthetic follow-up visit' })).toBeVisible();
+	await expect(card.getByRole('alert')).toHaveCount(0);
+	expect(attempts).toBe(2);
 });

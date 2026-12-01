@@ -9,17 +9,19 @@
 	import type { RecordOut } from '#lib/api/types';
 	import { errText, tf } from '#lib/components/pages1/util.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
-	import { t } from '#lib/i18n/index.svelte';
-	import { appointmentTime, linkChange, linkedId, localTime, MAX_PREP, MAX_TEXT, type linkTargets } from './care-plans';
+	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { intlLocale } from '#lib/i18n/langs';
+	import { appointmentTime, linkChange, linkedId, localTime, MAX_PREP, MAX_TEXT, targetDate, type linkTargets } from './care-plans';
 
 	let {
-		profile, kind, row, retracting, targets, loadingLinks, linkError, busy = $bindable(),
+		profile, kind, row, retracting, canChangeLink, targets, loadingLinks, linkError, busy = $bindable(),
 		onretrylinks, onstale, onsaved, oncancel
 	}: {
 		profile: string;
 		kind: CarePlanKind;
 		row: CarePlan | null;
 		retracting: boolean;
+		canChangeLink: boolean;
 		targets: ReturnType<typeof linkTargets>;
 		loadingLinks: boolean;
 		linkError: Error | null;
@@ -66,9 +68,9 @@
 	const optional = (text: string) => text.trim() || null;
 
 	function targetName(target: RecordOut) {
-		const date = appointments ? target.detail.period_start : target.detail.started;
+		const date = targetDate(target, intlLocale(i18n.lang));
 		const name = target.title || t('h1_ty_visit');
-		return typeof date === 'string' ? name + ' · ' + date.slice(0, 10) : name;
+		return date ? name + ' · ' + date : name;
 	}
 
 	async function submit(event: SubmitEvent) {
@@ -108,7 +110,7 @@
 					provider: optional(appointment.provider),
 					location: optional(appointment.location),
 					prep: optional(appointment.prep),
-					...linkChange('visit_id', selected, previous),
+					...(canChangeLink && linkChange('visit_id', selected, previous)),
 					effective_at: effective && Date.parse(effective) !== Date.parse(previous.starts_at) ? effective : undefined,
 					reason: optional(reason) ?? undefined
 				}, previous?.id));
@@ -129,7 +131,7 @@
 					reason_text: optional(supplement.reason),
 					starts_on: optional(supplement.start),
 					ends_on: optional(supplement.end),
-					...linkChange('course_id', selected, row),
+					...(canChangeLink && linkChange('course_id', selected, row)),
 					effective_at: row?.effective_at,
 					reason: optional(reason) ?? undefined
 				}, row?.id));
@@ -140,6 +142,8 @@
 				stale = true;
 				error = t('cp_stale');
 				onstale();
+			} else if (err instanceof ApiError && err.code === 'care_plan_link_read_only') {
+				error = t('cp_link_read_only');
 			} else if (err instanceof ApiError && err.status === 422) {
 				const unavailable = /^(visit_id|course_id):/.test(err.message);
 				error = t(unavailable ? 'cp_link_unavailable' : 'cp_invalid');
@@ -196,7 +200,9 @@
 					<label>{t('me_f_end')}<input class="p2in" type="date" bind:value={supplement.end} /></label>
 				</div>
 			{/if}
-			{#if !appointments || appointment.status === 'completed' || previousLink || selected}
+			{#if !canChangeLink}
+				<span class="dim">{t('cp_link_read_only')}</span>
+			{:else if !appointments || appointment.status === 'completed' || previousLink || selected}
 				<label>
 					{t(appointments ? 'cp_linked_visit' : 'cp_linked_course')}
 					<select class="p2in" bind:value={selected} disabled={loadingLinks}>

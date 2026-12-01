@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Appointment, SupplementPlan } from '../src/lib/api/care-plans.ts';
 import type { RecordOut } from '../src/lib/api/types.ts';
-import { appointmentTime, linkChange, linkTargets, localTime, splitVersions } from '../src/routes/care-plans/care-plans.ts';
+import { appointmentTime, linkChange, linkTargets, localTime, splitVersions, targetDate } from '../src/routes/care-plans/care-plans.ts';
 
 const version = {
 	id: 'sample',
@@ -85,4 +85,22 @@ test('an unchanged appointment time retains its exact instant, and edited times 
 	assert.equal(appointmentTime(localTime(appointment.starts_at), appointment.starts_at), appointment.starts_at);
 	assert.equal(appointmentTime('2030-01-04T08:31', appointment.starts_at), new Date(2030, 0, 4, 8, 31).toISOString());
 	assert.equal(appointmentTime('', null), null);
+});
+
+test('a visit picker shows the local date and a course date stays on its calendar day', () => {
+	const previousTz = process.env.TZ;
+	process.env.TZ = 'Europe/Madrid';
+	try {
+		const visit: RecordOut = {
+			...version, kind: 'visit', title: 'Synthetic visit',
+			detail: { period_start: '2027-02-12T23:30:00Z' }, src: 'manual'
+		};
+		const course = medication('Synthetic course', 'supplement');
+		course.detail.started = '2027-02-12';
+		assert.equal(targetDate(visit, 'en-GB'), '13 Feb 2027');
+		assert.equal(targetDate(course, 'en-GB'), '2027-02-12');
+	} finally {
+		if (previousTz === undefined) delete process.env.TZ;
+		else process.env.TZ = previousTz;
+	}
 });

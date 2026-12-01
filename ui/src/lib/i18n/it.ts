@@ -36,6 +36,7 @@ export const it: Table = {
 	cp_no_visits: "Nessuna visita da collegare.",
 	cp_no_courses: "Nessun ciclo di assunzione corrente da collegare.",
 	cp_link_unavailable: "Il dato collegato non è disponibile.",
+	cp_link_read_only: "Solo chi può vedere tutti i dati può modificare questo collegamento. Puoi ritirare questa versione e aggiungerne una nuova.",
 	cp_retract_note: "Il dato e il motivo restano nella cronologia delle versioni.",
 	cp_reason_required: "Serve un motivo per ritirare questo dato.",
 	cp_required_appointment: "Il titolo, la data e l’ora di inizio sono obbligatori.",

@@ -483,7 +483,7 @@ async fn profile_deletion_cleans_up_linked_appointments_and_supplement_plans() -
 }
 
 #[tokio::test]
-async fn corrections_can_keep_links_the_writer_cannot_see() -> R {
+async fn restricted_corrections_preserve_links_without_an_existence_oracle() -> R {
     let a = app().await?;
     {
         let mut c = a.rt.pool.acquire().await?;
@@ -499,14 +499,127 @@ async fn corrections_can_keep_links_the_writer_cannot_see() -> R {
         .await?;
     }
 
-    for (route, record_route, field, record, create, edit) in [
+    let mut refusal = None;
+    for (route, record_route, field, record, create, edit) in care_plan_cases() {
+        let records = format!("/profiles/alex/records/{record_route}");
+        let mut hidden = record.clone();
+        hidden["sensitivity"] = json!(["mental_health"]);
+        let (st, hidden) = post(&a, "alex", &records, hidden).await?;
+        assert_eq!(st, StatusCode::CREATED, "{hidden}");
+        let (st, visible) = post(&a, "alex", &records, record).await?;
+        assert_eq!(st, StatusCode::CREATED, "{visible}");
+        let hidden_id = hidden["id"].as_str().expect("id string");
+        let path = format!("/profiles/alex/{route}");
+
+        let mut correction_shape = None;
+        for stored_link in [&hidden["id"], &visible["id"], &Value::Null] {
+            let mut initial = create.clone();
+            initial[field] = stored_link.clone();
+            let (st, before) = post(&a, "alex", &path, initial).await?;
+            assert_eq!(st, StatusCode::CREATED, "{before}");
+            let reader_link = if stored_link == &hidden["id"] {
+                &Value::Null
+            } else {
+                stored_link
+            };
+            let mut current = before;
+            for keep_link in [None, Some(json!(false)), Some(json!(true)), Some(Value::Null)] {
+                let id = current["id"].as_str().expect("id string");
+                let mut payload = edit.clone();
+                if let Some(keep) = keep_link {
+                    payload["keep_link"] = keep;
+                }
+                let (st, corrected) = post(&a, "sam", &format!("{path}/{id}/correct"), payload).await?;
+                assert_eq!(st, StatusCode::CREATED, "{corrected}");
+                assert_eq!(corrected["supersedes"], id);
+                assert_eq!(&corrected[field], reader_link);
+                assert!(!corrected.to_string().contains(hidden_id));
+                let mut shape = corrected.as_object().expect("object").clone();
+                // Each correction creates a fresh version and source. Visible links stay visible.
+                for varying in ["id", "recorded_at", "src", "supersedes", field] {
+                    shape.shift_remove(varying);
+                }
+                assert_eq!(&shape, correction_shape.get_or_insert_with(|| shape.clone()));
+                let id = corrected["id"].as_str().expect("id string");
+                let (st, owner) = get(&a, "alex", &format!("{path}/{id}")).await?;
+                assert_eq!(st, StatusCode::OK, "{owner}");
+                assert_eq!(
+                    &owner[field], stored_link,
+                    "{route}: correction changed the stored {field}"
+                );
+                current = corrected;
+            }
+
+            let id = current["id"].as_str().expect("id string");
+            let detail = format!("{path}/{id}");
+            for explicit in [&Value::Null, &visible["id"], &hidden["id"], &json!("bad UUID")] {
+                let mut payload = edit.clone();
+                payload[field] = explicit.clone();
+                let answer = post(&a, "sam", &format!("{detail}/correct"), payload.clone()).await?;
+                assert_eq!(answer.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", answer.1);
+                assert_eq!(answer.1["detail"]["code"], "care_plan_link_read_only");
+                assert!(!answer.1.to_string().contains(hidden_id));
+                payload["keep_link"] = json!(true);
+                assert_eq!(post(&a, "sam", &format!("{detail}/correct"), payload).await?, answer);
+                assert_eq!(&answer, refusal.get_or_insert_with(|| answer.clone()));
+                let (st, owner) = get(&a, "alex", &detail).await?;
+                assert_eq!(st, StatusCode::OK, "{owner}");
+                assert_eq!(owner["status"], "current");
+                assert_eq!(&owner[field], stored_link);
+            }
+        }
+
+        let (st, history) = get(&a, "sam", &format!("{path}?history=true")).await?;
+        assert_eq!(st, StatusCode::OK, "{history}");
+        assert_eq!(history["items"].as_array().expect("items").len(), 15);
+        assert!(!history.to_string().contains(hidden_id), "{history}");
+        let events: Vec<Value> = sqlx::query_scalar(
+            "select to_jsonb(audit_event) from audit_event where actor_id = $1 and tool = 'care_plans'",
+        )
+        .bind(a.family.user("sam"))
+        .fetch_all(&a.rt.pool)
+        .await?;
+        assert!(events.iter().any(|event| event["action"] == "read"));
+        assert!(events.iter().any(|event| event["action"] == "correct"));
+        assert!(events.iter().all(|event| !event.to_string().contains(hidden_id)));
+
+        // Restricted writers can still add a care plan linked to a visible record.
+        let mut linked = create;
+        linked[field] = visible["id"].clone();
+        let (st, added) = post(&a, "sam", &path, linked).await?;
+        assert_eq!(st, StatusCode::CREATED, "{added}");
+        assert_eq!(added[field], visible["id"]);
+
+        // The owner can keep, clear or replace the same link.
+        let mut current = added;
+        for (change, expected) in [
+            (json!({"keep_link": true}), &visible["id"]),
+            (json!({(field): null}), &Value::Null),
+            (json!({(field): hidden["id"]}), &hidden["id"]),
+        ] {
+            let id = current["id"].as_str().expect("id string");
+            let mut payload = edit.clone();
+            payload
+                .as_object_mut()
+                .expect("object")
+                .extend(change.as_object().expect("object").clone());
+            let (st, corrected) = post(&a, "alex", &format!("{path}/{id}/correct"), payload).await?;
+            assert_eq!(st, StatusCode::CREATED, "{corrected}");
+            assert_eq!(&corrected[field], expected);
+            current = corrected;
+        }
+    }
+    Ok(())
+}
+
+fn care_plan_cases() -> [(&'static str, &'static str, &'static str, Value, Value, Value); 2] {
+    [
         (
             "appointments",
             "visit",
             "visit_id",
             json!({
                 "period_start": "2027-02-20T14:00:00Z", "reason_text": "Synthetic private visit",
-                "sensitivity": ["mental_health"]
             }),
             json!({
                 "title": "Synthetic appointment", "starts_at": "2027-02-20T14:00:00Z",
@@ -523,51 +636,60 @@ async fn corrections_can_keep_links_the_writer_cannot_see() -> R {
             "course_id",
             json!({
                 "kind": "supplement", "name": "Synthetic private course",
-                "sensitivity": ["mental_health"]
             }),
             json!({"name": "Synthetic plan", "decision": "planned"}),
             json!({"name": "Synthetic plan", "decision": "taking"}),
         ),
-    ] {
-        let records = format!("/profiles/alex/records/{record_route}");
-        let (st, target) = post(&a, "alex", &records, record).await?;
-        assert_eq!(st, StatusCode::CREATED, "{target}");
+    ]
+}
+
+#[tokio::test]
+async fn cross_profile_care_plan_ids_match_missing_and_stale_versions_conflict() -> R {
+    let a = app().await?;
+    let missing = uuid::Uuid::new_v4();
+    for (route, records, field, record, add, edit) in care_plan_cases() {
         let path = format!("/profiles/alex/{route}");
-        let mut create = create;
-        create[field] = target["id"].clone();
-        let (st, previous) = post(&a, "alex", &path, create).await?;
-        assert_eq!(st, StatusCode::CREATED, "{previous}");
-        let previous_id = previous["id"].as_str().expect("id string");
-        let detail = format!("{path}/{previous_id}");
-        let (st, visible) = get(&a, "sam", &detail).await?;
-        assert_eq!(st, StatusCode::OK, "{visible}");
-        assert_eq!(visible[field], Value::Null);
+        let foreign_path = format!("/profiles/sam/{route}");
+        let (st, foreign) = post(&a, "sam", &foreign_path, add.clone()).await?;
+        assert_eq!(st, StatusCode::CREATED, "{foreign}");
+        let foreign_id = foreign["id"].as_str().expect("id string");
+        let (st, foreign_link) = post(&a, "sam", &format!("/profiles/sam/records/{records}"), record).await?;
+        assert_eq!(st, StatusCode::CREATED, "{foreign_link}");
 
-        let mut explicit = edit.clone();
-        explicit[field] = target["id"].clone();
-        let correct = format!("{detail}/correct");
-        let (st, response) = post(&a, "sam", &correct, explicit.clone()).await?;
-        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
-        explicit["keep_link"] = json!(true);
-        let (st, response) = post(&a, "sam", &correct, explicit).await?;
-        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        let absent = format!("{path}/{missing}");
+        let other = format!("{path}/{foreign_id}");
+        let missing_read = get(&a, "alex", &absent).await?;
+        assert_eq!(missing_read.0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&a, "alex", &other).await?, missing_read);
+        let retract = json!({"reason": "synthetic correction"});
+        for (suffix, payload) in [("correct", &edit), ("retract", &retract)] {
+            let missing_answer = post(&a, "alex", &format!("{absent}/{suffix}"), payload.clone()).await?;
+            assert_eq!(missing_answer.0, StatusCode::NOT_FOUND);
+            assert_eq!(
+                post(&a, "alex", &format!("{other}/{suffix}"), payload.clone()).await?,
+                missing_answer
+            );
+        }
 
-        let mut preserve = edit.clone();
-        preserve["keep_link"] = json!(true);
-        let (st, corrected) = post(&a, "sam", &correct, preserve).await?;
+        let (st, current) = post(&a, "alex", &path, add.clone()).await?;
+        assert_eq!(st, StatusCode::CREATED, "{current}");
+        let id = current["id"].as_str().expect("id string");
+        let correct = format!("{path}/{id}/correct");
+        for (endpoint, mut payload) in [(&path, add), (&correct, edit.clone())] {
+            payload[field] = json!(missing);
+            let missing_answer = post(&a, "alex", endpoint, payload.clone()).await?;
+            assert_eq!(missing_answer.0, StatusCode::UNPROCESSABLE_ENTITY);
+            payload[field] = foreign_link["id"].clone();
+            assert_eq!(post(&a, "alex", endpoint, payload).await?, missing_answer);
+        }
+
+        let (st, corrected) = post(&a, "alex", &correct, edit.clone()).await?;
         assert_eq!(st, StatusCode::CREATED, "{corrected}");
-        assert_eq!(corrected["supersedes"], previous_id);
-        assert_eq!(corrected[field], Value::Null);
-        let new_id = corrected["id"].as_str().expect("id string");
-        let (st, owner) = get(&a, "alex", &format!("{path}/{new_id}")).await?;
-        assert_eq!(st, StatusCode::OK, "{owner}");
-        assert_eq!(owner[field], target["id"]);
-
-        let mut unlink = edit;
-        unlink[field] = Value::Null;
-        let (st, unlinked) = post(&a, "alex", &format!("{path}/{new_id}/correct"), unlink).await?;
-        assert_eq!(st, StatusCode::CREATED, "{unlinked}");
-        assert_eq!(unlinked[field], Value::Null);
+        assert_eq!(post(&a, "alex", &correct, edit).await?.0, StatusCode::CONFLICT);
+        assert_eq!(
+            post(&a, "alex", &format!("{path}/{id}/retract"), retract).await?.0,
+            StatusCode::CONFLICT
+        );
     }
     Ok(())
 }
