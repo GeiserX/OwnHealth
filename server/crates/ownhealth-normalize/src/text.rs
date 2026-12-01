@@ -40,6 +40,18 @@ fn is_titre(text: &str) -> bool {
     TITRE.is_match(text) || LABELLED_TITRE.is_match(text)
 }
 
+/// Printed results that carry information beyond a bare qualitative code.
+pub(crate) fn is_literal_result(printed: &str) -> bool {
+    let folded = fold(printed);
+    let trimmed = FLAG_TAIL.replace_all(&folded, "");
+    let text = trimmed.trim();
+    is_titre(text)
+        || text
+            .strip_suffix(')')
+            .and_then(|s| s.split_once('('))
+            .is_some_and(|(token, qualifier)| text_code(token.trim_end()).is_some() && !qualifier.trim().is_empty())
+}
+
 /// folded prefix -> comparator, longest first where they overlap
 const COMPARATORS: [(&str, &str); 20] = [
     ("<=", "<="),
