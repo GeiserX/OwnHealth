@@ -71,6 +71,7 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/pedigree",
     "/profiles/{p}/prevention-answers",
     "/profiles/{p}/records/{kind}",
+    "/profiles/{p}/records/{kind}/{record_id}",
     "/profiles/{p}/shl",
     "/profiles/{p}/shl/{id}/access",
     "/profiles/{p}/status",
@@ -133,6 +134,13 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
     let item = candidate(b, Some(doc)).await?;
 
     let mut tx = b.env.pool().begin().await?;
+    let medication: Uuid = sqlx::query_scalar(
+        "select id from medication_statement where profile_id = $1 and sensitivity = '{}' order by id limit 1",
+    )
+    .bind(profile)
+    .fetch_one(&mut *tx)
+    .await?;
+    let medication = medication.to_string();
     let mut citation = SrcIn::new("document_region");
     citation.profile_id = Some(profile);
     citation.document_id = Some(doc);
@@ -194,6 +202,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{page_no}", "1")
             .replace("{page}", "1.png")
             .replace("{kind}", "medication")
+            .replace("{record_id}", &medication)
             .replace("{metric}", "resting_hr")
             .replace("{file}", file)
             .replace("{id}", &unavailable)
@@ -300,6 +309,7 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     }
 
     assert!(changed.contains(&("read:records", "/profiles/{p}/genome")));
+    assert!(changed.contains(&("read:records", "/profiles/{p}/records/{kind}/{record_id}")));
     assert!(changed.contains(&("read:documents_text", "/profiles/{p}/documents")));
     assert!(changed.contains(&("read:wearables", "/jobs")));
     assert!(changed.contains(&("read:labs", "/jobs")));
