@@ -693,7 +693,20 @@ async fn parent_edges_derive_deeper_ancestors_reject_cycles_and_hide_sensitive_b
         (Some(-3), Some("maternal"))
     );
 
-    // Sam (viewer without read:sensitive on Alex) does not see Clara, does not see the edge, and sees Rosa unlinked (own, -1).
+    // Sam (viewer with read:records but without read:sensitive on Alex) does not see Clara, does not see the edge, and sees Rosa unlinked (own, -1).
+    let mut c = a.db.pool.acquire().await?;
+    let cats = scope_set(["read:summary", "read:records"]);
+    set_grant(
+        &mut c,
+        a.family.user("sam"),
+        a.family.profile("alex"),
+        "viewer",
+        Some(&cats),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
     let (s, ped_sam) = send(&a, "sam", "GET", "/profiles/alex/pedigree", None).await?;
     assert_eq!(s, StatusCode::OK, "{ped_sam}");
     assert!(
