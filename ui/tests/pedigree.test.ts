@@ -469,3 +469,56 @@ test('explicit connector separates from overlapping catalog connector on the sam
 	assert.ok(l.segs.some((s) => s.y1 === explicitBarY && s.y2 === explicitBarY && s.x1 === Math.min(alt.x, proband.x) && s.x2 === Math.max(alt.x, proband.x)));
 	assert.ok(l.segs.some((s) => s.x1 === proband.x && s.x2 === proband.x && s.y1 === explicitBarY && s.y2 === proband.y - 18));
 });
+
+test('saveMemberAndParentLink preserves tracked edge across multiple member saves after listEdges fails', async () => {
+	const session = { edgeId: 'e-ab-1', edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: null };
+	let editing: { id: string } | null = { id: 'A1' };
+	let version = 1;
+	let failFirstList = true;
+	const deleted: string[] = [];
+
+	// Server state: only current edges are returned by listEdges, with supersedes pointing to the prior version.
+	let currentEdges = [
+		{ id: 'e-ac-1', from_id: 'A1', to_id: 'C', relationship: 'parent_of', supersedes: null as string | null },
+		{ id: 'e-ab-1', from_id: 'A1', to_id: 'B', relationship: 'parent_of', supersedes: null as string | null }
+	];
+
+	const ops = {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => {
+			version++;
+			const nextMemberId = `A${version}`;
+			currentEdges = currentEdges.map((e) => ({
+				...e,
+				supersedes: e.id,
+				id: e.id.replace(/\d+$/, String(version)),
+				from_id: nextMemberId
+			}));
+			return { id: nextMemberId };
+		},
+		listEdges: async () => {
+			if (failFirstList) {
+				failFirstList = false;
+				throw new Error('temporary network error');
+			}
+			return currentEdges.map((e) => ({ ...e }));
+		},
+		createEdge: async () => { throw new Error('unexpected create'); },
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async (edgeId: string) => { deleted.push(edgeId); },
+		onMemberSaved: (m: { id: string }) => { editing = m; }
+	};
+
+	// Attempt 1: clear A->B and save; member PUT creates A2 + e-ab-2, then listEdges fails.
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"v1"}', '', ops), /temporary network error/);
+	assert.equal(editing?.id, 'A2');
+	assert.equal(session.edgeId, 'e-ab-1');
+	assert.equal(session.edgeNeedsSuccessor, true);
+
+	// Attempt 2: user edits a member field before retrying; must resolve e-ab-2 before PUT A2->A3, then delete e-ab-3.
+	await saveMemberAndParentLink(session, editing, '{"n":"v2"}', '', ops);
+	assert.equal(editing?.id, 'A3');
+	assert.deepEqual(deleted, ['e-ab-3']);
+	assert.equal(session.edgeId, null);
+	assert.equal(session.confirmedParentOf, '');
+});
