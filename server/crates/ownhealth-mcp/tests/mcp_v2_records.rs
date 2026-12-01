@@ -541,3 +541,64 @@ async fn copied_journal_note_keeps_provenance_on_a_distinct_source() -> R {
     assert_eq!(history["data"]["records"][0]["src"], json!(original.src_id));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_code_only_ordinal_correction_repairs_the_stored_code() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let original = observation(
+        &w,
+        json!({
+            "category": "laboratory", "source_kind": "clinical", "printed_value": "positive",
+            "value_text": "positive", "value_code": "negative", "printed_ref_range": "negative",
+            "interpretation": "N",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, original.id, json!({"value_code": "positive"}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected ordinal"))?;
+    assert_eq!(saved.printed_value, "positive");
+    assert_eq!(saved.value_code.as_deref(), Some("positive"));
+    assert_eq!(saved.interpretation.as_deref(), Some("A"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cross_locale_correction_keeps_reference_bound_inclusivity() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    for (printed_range, interpret) in [("< 1,200", "H"), ("<= 1,200", "N")] {
+        let original = observation(
+            &w,
+            json!({
+                "category": "laboratory", "source_kind": "clinical",
+                "printed_name": "Glucosa", "printed_value": "1,200", "printed_unit": "mg/dL",
+                "value_num": "1.2", "loinc": "2345-7", "interpretation": interpret,
+                "ref_high": "1.2", "printed_ref_range": printed_range,
+            }),
+            SrcIn::manual(Some(w.user("alex"))),
+        )
+        .await?;
+        let queued = propose_correction(&mcp, original.id, json!({"name": "Glucose"}))
+            .await?
+            .ok();
+        let id = accept_correction(&w, queued).await?;
+        let saved = get_observation(&mut *w.conn().await?, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("corrected measurement"))?;
+        assert_eq!(
+            saved.ref_high.map(|v| v.normalize().to_string()).as_deref(),
+            Some("1.2")
+        );
+        assert_eq!(saved.interpretation.as_deref(), Some(interpret), "{printed_range}");
+    }
+    Ok(())
+}
