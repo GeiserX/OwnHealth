@@ -278,3 +278,36 @@ test('a pattern names the detail of the conditions it rests on, and only those',
 	assert.equal(patternWho({ members: ['m', 'a'], rel: ['MTH', 'MAUNT'], kinds: ['hereditary_variant'] }, nodes, rel, kind), 'mother · maternal aunt · gene variant (BRCA2)');
 	assert.equal(patternWho({ members: ['f'], rel: ['FTH'], kinds: ['mi'] }, nodes, rel, kind), 'father · MI');
 });
+
+test('explicit parent_of edges render deeper ancestor generations with couple and drop lines', () => {
+	const ped = {
+		...rivera,
+		nodes: [
+			node({ id: 'fth', relationship: 'FTH', label: { en: 'father', es: 'padre' }, generation: -1, slot: 15, union: 'parents', child_of: 'pgp', sex_at_birth: 'male' }),
+			node({ id: 'pgpa', relationship: 'PGRFTH', label: { en: 'paternal grandfather', es: 'abuelo paterno' }, generation: -2, slot: 10, union: 'pgp', child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'ggpa', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 6, union: null, child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'ggma', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 14, union: null, child_of: null, sex_at_birth: 'female' }),
+			node({ id: 'gggpa', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -4, slot: 2, union: null, child_of: null, sex_at_birth: 'male' })
+		],
+		edges: [
+			{ id: 'e1', from_id: 'ggpa', to_id: 'pgpa', relationship: 'parent_of' },
+			{ id: 'e2', from_id: 'ggma', to_id: 'pgpa', relationship: 'parent_of' },
+			{ id: 'e3', from_id: 'gggpa', to_id: 'ggpa', relationship: 'parent_of' }
+		]
+	};
+	const l = layout(ped, 'en', true, words);
+	assert.deepEqual(
+		l.gens.map((g) => g.label),
+		['I', 'II', 'III', 'IV', 'V']
+	);
+	const gggpa = l.nodes.find((n) => n.id === 'gggpa')!;
+	const ggpa = l.nodes.find((n) => n.id === 'ggpa')!;
+	const ggma = l.nodes.find((n) => n.id === 'ggma')!;
+	const pgpa = l.nodes.find((n) => n.id === 'pgpa')!;
+	assert.ok(gggpa.y < ggpa.y && ggpa.y === ggma.y && ggpa.y < pgpa.y);
+	// Couple bar between ggpa and ggma at generation -3
+	assert.ok(l.segs.some((s) => s.y1 === ggpa.y && s.y2 === ggpa.y && s.x1 < s.x2));
+	// Vertical drop into pgpa and ggpa
+	assert.ok(l.segs.some((s) => s.x1 === pgpa.x && s.x2 === pgpa.x && s.y2 === pgpa.y - 18));
+	assert.ok(l.segs.some((s) => s.x1 === ggpa.x && s.x2 === ggpa.x && s.y2 === ggpa.y - 18));
+});
