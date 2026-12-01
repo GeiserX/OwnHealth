@@ -15,10 +15,11 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-2";
+pub const CODE_VERSION: &str = "b-3";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
+    // A page can have both a rules-based and a template-based table.
     pub page_no: i32,
     pub spec: TableSpec,
     pub rows: Vec<Row>,
@@ -121,18 +122,25 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
             spec = &GENERIC;
             result = extract_page(page, spec);
         }
-        let mut rows = result.rows;
-        if spanish_lab && let Some(aligned) = extract_unlabelled(page, &GENERIC, result.first_header) {
-            // Confidence is capped because the column meanings were inferred from alignment.
-            rows.splice(..0, aligned);
+        if spanish_lab && let Some(mut aligned) = extract_unlabelled(page, &GENERIC, result.first_header) {
+            if spec.extractor == GENERIC.extractor {
+                aligned.append(&mut result.rows);
+                result.rows = aligned;
+            } else {
+                ext.pages.push(PageRows {
+                    page_no: page.page_no,
+                    spec: GENERIC.clone(),
+                    rows: aligned,
+                });
+            }
         }
-        if rows.is_empty() && result.headers == 0 {
+        if result.rows.is_empty() && result.headers == 0 {
             ext.no_table_pages.push(page.page_no);
         }
         ext.pages.push(PageRows {
             page_no: page.page_no,
             spec: spec.clone(),
-            rows,
+            rows: result.rows,
         });
     }
     if ext.pages.iter().any(|p| !p.rows.is_empty()) && ext.cls.doc_type == "other" {
