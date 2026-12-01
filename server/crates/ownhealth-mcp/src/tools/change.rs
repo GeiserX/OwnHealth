@@ -549,7 +549,7 @@ pub async fn accept_queued(
     item_id: Uuid,
     edits: Option<&Value>,
 ) -> ToolResult<Vec<Uuid>> {
-    use ownhealth_core::access::{live_mcp_principal, lock_own_permission};
+    use ownhealth_core::access::{lock_own_permission, review_mcp_principal};
     use ownhealth_core::review::{lock_mcp_change, mark_mcp_change_accepted, shows_mcp_change};
 
     use crate::v2_contract as v2;
@@ -588,7 +588,7 @@ pub async fn accept_queued(
         return Err(ownhealth_core::Error::Review("This proposal is no longer open.".into()).into());
     }
     let token_id = item.proposed_by_token.ok_or_else(v2::scope_missing)?;
-    let proposer = live_mcp_principal(&mut *conn, token_id)
+    let proposer = review_mcp_principal(&mut *conn, token_id)
         .await?
         .ok_or_else(v2::scope_missing)?;
     let proposer_permission = lock_own_permission(&mut *conn, &proposer, profile_id)

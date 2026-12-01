@@ -8,6 +8,8 @@ mod common;
 
 use std::sync::Arc;
 
+use anyhow::Context;
+
 use axum::Router;
 use axum::body::Body;
 use axum::routing::get;
@@ -113,7 +115,7 @@ async fn approved_code(w: &World, app: &Router, client_id: &str, scopes: &[&str]
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
             ("state", "st-1"),
-            ("scope", "read:summary read:labs write:propose"),
+            ("scope", "read:summary read:labs read:records write:propose"),
             ("resource", MCP),
         ],
     )
@@ -749,5 +751,94 @@ async fn on_plain_http_there_is_no_authorization_server() -> R {
     // PATs keep working exactly as before
     let tok = w.tok().await?;
     assert_eq!(mcp_status(&app, &tok).await?, 200);
+    Ok(())
+}
+
+#[tokio::test]
+async fn proposal_approval_uses_current_oauth_consent_and_profile_grant() -> R {
+    use ownhealth_core::access::{Principal, revoke_grant, set_grant};
+    use ownhealth_mcp::tools::{Fail, change};
+
+    let w = world().await?;
+    let app = app_at(&w, BASE);
+    let client_id = serve_cimd(&[CB]).await?;
+    let code = approved_code(&w, &app, &client_id, &["read:records", "write:propose"]).await?;
+    let response = exchange(&app, &client_id, &code).await?;
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    let access = body["access_token"].as_str().context("OAuth access token")?;
+    let mcp = Client::connect(app.clone(), Some(access), "2026-07-28").await?;
+    let reviewer = Principal::session(w.user("sam"), w.family.household_id);
+    let profile = w.pid("alex");
+    let mut conn = w.conn().await?;
+    set_grant(&mut conn, w.user("sam"), profile, "owner", None, None, None).await?;
+    let token_id = oauth::verify_access_token(&mut conn, access, MCP)
+        .await?
+        .and_then(|principal| principal.token_id)
+        .context("OAuth token ID")?;
+    let mut proposals = Vec::new();
+    for text in [
+        "Synthetic valid grant",
+        "Synthetic revoked grant",
+        "Synthetic revoked consent",
+    ] {
+        let reply = mcp
+            .call(
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "procedure",
+                    "op": "add", "fields": {"text": text}
+                }),
+            )
+            .await?
+            .ok();
+        proposals.push(
+            reply["data"]["proposal_id"]
+                .as_str()
+                .context("proposal ID")?
+                .parse::<Uuid>()?,
+        );
+    }
+
+    sqlx::query("update api_token set expires_at = now() - interval '1 minute' where id = $1")
+        .bind(token_id)
+        .execute(&mut *conn)
+        .await?;
+    assert_eq!(mcp_status(&app, access).await?, 401);
+    let mut tx = w.db.pool.begin().await?;
+    let accepted = change::accept_queued(&mut tx, &w.rt, &reviewer, proposals[0], None)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert_eq!(accepted.len(), 1);
+    tx.commit().await?;
+
+    assert!(revoke_grant(&mut conn, w.user("alex"), profile).await?);
+    let mut tx = w.db.pool.begin().await?;
+    let denied = change::accept_queued(&mut tx, &w.rt, &reviewer, proposals[1], None)
+        .await
+        .expect_err("the proposer lost the profile grant");
+    assert!(matches!(denied, Fail::Tool(error) if error.code == "scope_missing"));
+    tx.rollback().await?;
+
+    set_grant(&mut conn, w.user("alex"), profile, "owner", None, None, None).await?;
+    // Change only the consent so the test does not pass by also revoking the token.
+    sqlx::query(
+        "update oauth_consent set revoked_at = now() where id = (select consent_id from api_token where id = $1)",
+    )
+    .bind(token_id)
+    .execute(&mut *conn)
+    .await?;
+    let mut tx = w.db.pool.begin().await?;
+    let denied = change::accept_queued(&mut tx, &w.rt, &reviewer, proposals[2], None)
+        .await
+        .expect_err("the proposer lost OAuth consent");
+    assert!(matches!(denied, Fail::Tool(error) if error.code == "scope_missing"));
+    tx.rollback().await?;
+
+    let open: i64 = sqlx::query_scalar("select count(*) from review_item where id = any($1) and status = 'open'")
+        .bind(&proposals[1..])
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(open, 2);
     Ok(())
 }
