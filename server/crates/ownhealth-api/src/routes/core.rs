@@ -16,11 +16,11 @@ use ownhealth_core::access::{
     Permission, Principal, accessible_profiles, effective_permission, env_majority, majority,
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::provenance::resolve_src;
+use ownhealth_core::provenance::{ResolvedSrc, resolve_src};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::gate::{self, Why};
 use serde_json::{Map, Value, json};
-use sqlx::Row;
+use sqlx::{AssertSqlSafe, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -151,8 +151,154 @@ async fn profiles(State(rt): State<Runtime>, caller: crate::Caller) -> Result<Js
     Ok(Json(Value::Array(summaries(&perms, &caller.0, aom))))
 }
 
+const SUPERSEDABLE_FACT_TABLES: [&str; 13] = [
+    "observation",
+    "condition",
+    "medication_statement",
+    "allergy",
+    "immunization",
+    "procedure",
+    "encounter",
+    "genome_finding",
+    "note",
+    "family_member",
+    "family_edge",
+    "care_directive",
+    "cycle_entry",
+];
+
 fn unknown_source() -> Fail {
     Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown source."))
+}
+
+struct AuthorizedSource {
+    resolved: ResolvedSrc,
+    profile_id: Uuid,
+    perm: Permission,
+    document_id: Option<Uuid>,
+}
+
+enum SourceAccess {
+    Allowed(Box<AuthorizedSource>),
+    Denied(Fail),
+}
+
+async fn authorize_http_source(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    src_id: &str,
+) -> ownhealth_core::Result<SourceAccess> {
+    let Some(resolved) = resolve_src(&mut *conn, src_id).await? else {
+        return Ok(SourceAccess::Denied(unknown_source()));
+    };
+    let Some(profile_id) = resolved.profile_id else {
+        return Ok(SourceAccess::Denied(unknown_source()));
+    };
+    let perm = match effective_permission(&mut *conn, principal, profile_id).await {
+        Ok(p) => p,
+        Err(Error::AccessDenied { .. } | Error::NotFound(_)) => {
+            return Ok(SourceAccess::Denied(unknown_source()));
+        }
+        Err(e) => return Err(e),
+    };
+    // the scope of the fact behind the source decides, as in MCP get_source (mcp.md 5.7)
+    if !gate::READ_SCOPES.iter().any(|s| perm.has(s)) {
+        return Ok(SourceAccess::Denied(unknown_source()));
+    }
+    let g = gate::genome_gate(
+        &perm,
+        ownhealth_core::access::today(),
+        majority(&mut *conn, perm.profile.household_id).await?,
+    );
+    let hidden = gate::hidden_reasons(&mut *conn, &perm, g, &[src_id.to_string()]).await?;
+    match hidden.get(src_id) {
+        Some(Why::Scope(label)) if label != "genome" => {
+            return Ok(SourceAccess::Denied(
+                Error::access_denied("insufficient_scope", format!("This needs read:{label}.")).into(),
+            ));
+        }
+        Some(_) => return Ok(SourceAccess::Denied(unknown_source())),
+        None => {}
+    }
+    let document_id = resolved
+        .src
+        .get("document_id")
+        .and_then(Value::as_str)
+        .and_then(|d| Uuid::parse_str(d).ok());
+    if let Some(doc_id) = document_id {
+        let Some(doc_profile_id) = resolved
+            .document
+            .as_ref()
+            .and_then(|d| d.get("profile_id"))
+            .and_then(Value::as_str)
+            .and_then(|d| Uuid::parse_str(d).ok())
+        else {
+            return Ok(SourceAccess::Denied(unknown_source()));
+        };
+        let doc_perm = match effective_permission(&mut *conn, principal, doc_profile_id).await {
+            Ok(p) => p,
+            Err(Error::AccessDenied { .. } | Error::NotFound(_)) => {
+                return Ok(SourceAccess::Denied(unknown_source()));
+            }
+            Err(e) => return Err(e),
+        };
+        if (doc_profile_id != profile_id || resolved.facts.is_empty())
+            && !super::documents::file_opens(&mut *conn, &doc_perm, doc_id).await?
+        {
+            return Ok(SourceAccess::Denied(unknown_source()));
+        }
+    }
+    Ok(SourceAccess::Allowed(Box::new(AuthorizedSource {
+        resolved,
+        profile_id,
+        perm,
+        document_id,
+    })))
+}
+
+async fn redact_hidden_source_fact_reasons(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    facts: &mut [Map<String, Value>],
+) -> ownhealth_core::Result<()> {
+    for fact in facts {
+        if fact.get("status").and_then(Value::as_str) != Some("superseded") {
+            continue;
+        }
+        if fact.get("status_reason").is_none_or(Value::is_null) {
+            continue;
+        }
+        let Some(table) = fact
+            .get("table")
+            .and_then(Value::as_str)
+            .and_then(|t| SUPERSEDABLE_FACT_TABLES.iter().find(|k| **k == t).copied())
+        else {
+            continue;
+        };
+        let Some(fid) = fact
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        let sql = format!("select src_id from {table} where supersedes = $1");
+        let by: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(fid)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let visible = match by.flatten() {
+            Some(by_src) => matches!(
+                authorize_http_source(&mut *conn, principal, &by_src).await?,
+                SourceAccess::Allowed(_)
+            ),
+            None => false,
+        };
+        if !visible {
+            fact.insert("status_reason".into(), Value::Null);
+        }
+    }
+    Ok(())
 }
 
 /// Provenance of one value: document, page, bbox, extraction, and the facts that cite it.
@@ -167,62 +313,18 @@ async fn source(
     let include_text = bool_param(&q, "include_text", false)?;
     let principal = &caller.0;
     let mut tx = rt.pool.begin().await?;
-    let resolved = match resolve_src(&mut tx, &src_id).await? {
-        Some(r) => r,
-        None => return Err(unknown_source()),
+    let AuthorizedSource {
+        mut resolved,
+        profile_id,
+        perm,
+        document_id,
+    } = match authorize_http_source(&mut tx, principal, &src_id).await? {
+        SourceAccess::Allowed(ok) => *ok,
+        SourceAccess::Denied(fail) => return Err(fail),
     };
-    let Some(profile_id) = resolved.profile_id else {
-        return Err(unknown_source());
-    };
-    let perm = match effective_permission(&mut tx, principal, profile_id).await {
-        Ok(p) => p,
-        Err(Error::AccessDenied { .. }) => return Err(unknown_source()),
-        Err(e) => return Err(e.into()),
-    };
-    // the scope of the fact behind the source decides, as in MCP get_source (mcp.md 5.7)
-    if !gate::READ_SCOPES.iter().any(|s| perm.has(s)) {
-        return Err(unknown_source());
-    }
-    let g = gate::genome_gate(
-        &perm,
-        ownhealth_core::access::today(),
-        majority(&mut tx, perm.profile.household_id).await?,
-    );
-    let hidden = gate::hidden_reasons(&mut tx, &perm, g, std::slice::from_ref(&src_id)).await?;
-    match hidden.get(&src_id) {
-        Some(Why::Scope(label)) if label != "genome" => {
-            return Err(Error::access_denied("insufficient_scope", format!("This needs read:{label}.")).into());
-        }
-        Some(_) => return Err(unknown_source()),
-        None => {}
-    }
-    let s = &resolved.src;
-    let document_id = s
-        .get("document_id")
-        .and_then(Value::as_str)
-        .and_then(|d| Uuid::parse_str(d).ok());
-    if let Some(doc_id) = document_id {
-        let Some(doc_profile_id) = resolved
-            .document
-            .as_ref()
-            .and_then(|d| d.get("profile_id"))
-            .and_then(Value::as_str)
-            .and_then(|d| Uuid::parse_str(d).ok())
-        else {
-            return Err(unknown_source());
-        };
-        let doc_perm = match effective_permission(&mut tx, principal, doc_profile_id).await {
-            Ok(p) => p,
-            Err(Error::AccessDenied { .. } | Error::NotFound(_)) => return Err(unknown_source()),
-            Err(e) => return Err(e.into()),
-        };
-        if (doc_profile_id != profile_id || resolved.facts.is_empty())
-            && !super::documents::file_opens(&mut tx, &doc_perm, doc_id).await?
-        {
-            return Err(unknown_source());
-        }
-    }
+    redact_hidden_source_fact_reasons(&mut tx, principal, &mut resolved.facts).await?;
     perm.read_scopes();
+    let s = &resolved.src;
     let page_no = s.get("page_no").and_then(Value::as_i64).filter(|n| *n != 0);
     let mut page_text: Option<String> = None;
     if include_text

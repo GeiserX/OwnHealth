@@ -1206,3 +1206,51 @@ async fn get_source_hides_superseded_by_and_reason_for_hidden_successor() -> R {
     assert_eq!(env["data"]["reason"]["text"], "Sensitive diagnosis update");
     Ok(())
 }
+
+#[tokio::test]
+async fn get_source_hides_same_profile_lab_citation_without_read_labs() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+        .bind(w.doc_id)
+        .execute(&mut *conn)
+        .await?;
+    let quote_src = create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(w.doc_id),
+            page_no: Some(1),
+            bbox: Some(w.boxes[0]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    drop(conn);
+
+    let no_labs = w
+        .connect(&w.tok_scopes(scopes(&["read:summary", "read:records"])).await?)
+        .await?;
+    for include_text in [false, true] {
+        let missing = no_labs
+            .call(
+                "get_source",
+                json!({"src_id": "src_neverexisted", "include_text": include_text}),
+            )
+            .await?
+            .err();
+        let hidden = no_labs
+            .call("get_source", json!({"src_id": quote_src, "include_text": include_text}))
+            .await?
+            .err();
+        assert_eq!(hidden, missing);
+    }
+
+    let with_labs = w.connect(&w.tok().await?).await?;
+    let ok = with_labs.call("get_source", json!({"src_id": quote_src})).await?.ok();
+    assert_eq!(ok["data"]["src_id"], quote_src);
+    Ok(())
+}

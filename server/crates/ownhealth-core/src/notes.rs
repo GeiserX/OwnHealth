@@ -390,6 +390,10 @@ async fn validate_links(
     Ok(())
 }
 
+fn fold_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 async fn resolve_quote_documents(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -399,8 +403,8 @@ async fn resolve_quote_documents(
     let mut doc_ids = Vec::with_capacity(quotes.len());
     for q in quotes {
         let unknown = || Error::NotFound("Referenced quote source is not available.".into());
-        let doc_id: Uuid = sqlx::query_scalar(
-            "select d.id from src s join document d on d.id = s.document_id \
+        let (doc_id, pages): (Uuid, Option<i32>) = sqlx::query_as(
+            "select d.id, d.pages from src s join document d on d.id = s.document_id \
              where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active'",
         )
         .bind(&q.src_id)
@@ -410,6 +414,49 @@ async fn resolve_quote_documents(
         .ok_or_else(unknown)?;
         if !crate::documents::file_opens(&mut *conn, &own, doc_id).await? {
             return Err(unknown());
+        }
+        if let Some(page_count) = pages
+            && q.page_no > page_count
+        {
+            return Err(Error::Invalid(format!(
+                "quote page_no {} exceeds document page count ({page_count}).",
+                q.page_no
+            )));
+        }
+        let page: Option<(bool, String, Option<String>)> = sqlx::query_as(
+            "select text_layer_ok, word_layer, text_content from document_page \
+             where document_id = $1 and page_no = $2",
+        )
+        .bind(doc_id)
+        .bind(q.page_no)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match page {
+            Some((text_layer_ok, word_layer, text_content)) => {
+                let has_layer =
+                    word_layer != "none" && (text_layer_ok || matches!(word_layer.as_str(), "ocr" | "paperless_ocr"));
+                if has_layer
+                    && let Some(stored) = text_content
+                    && !fold_whitespace(&stored).contains(&fold_whitespace(&q.quoted_text))
+                {
+                    return Err(Error::Invalid(
+                        "quote quoted_text does not appear in the cited page text.".into(),
+                    ));
+                }
+            }
+            None => {
+                let has_pages: bool =
+                    sqlx::query_scalar("select exists(select 1 from document_page where document_id = $1)")
+                        .bind(doc_id)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                if has_pages {
+                    return Err(Error::Invalid(format!(
+                        "quote page_no {} does not exist in the cited document.",
+                        q.page_no
+                    )));
+                }
+            }
         }
         doc_ids.push(doc_id);
     }

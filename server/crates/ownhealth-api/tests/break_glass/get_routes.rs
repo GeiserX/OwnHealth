@@ -257,7 +257,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
                 "quotes": [{
                     "src_id": &plain.src_id,
                     "page_no": 1,
-                    "quoted_text": "Synthetic lab report excerpt.",
+                    "quoted_text": "LabNorte sampleword 97 mg/dL",
                 }],
             }),
         )

@@ -727,5 +727,51 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
     assert_eq!(manifest["counts"]["ownhealth/note_quote"], 1);
     assert_eq!(rows.len(), 1);
     assert_eq!(serde_json::from_value::<NoteQuote>(rows[0].clone())?, staying_quote);
+
+    let provenance = ndjson(&read(&mut zip, "fhir/Provenance.ndjson")?)?;
+    let find_prov = |src_id: &str| {
+        provenance
+            .iter()
+            .find(|p| p["id"] == json!(src_id.replace('_', "-")))
+            .cloned()
+            .expect("provenance entry")
+    };
+    let staying_prov = find_prov(&cits[0]);
+    let moved_prov = find_prov(&cits[1]);
+    let retracted_prov = find_prov(&cits[2]);
+
+    assert_eq!(
+        staying_prov["entity"][0]["what"]["reference"],
+        format!("DocumentReference/{}", docs[0])
+    );
+    assert!(
+        staying_prov["extension"]
+            .as_array()
+            .expect("ext")
+            .iter()
+            .any(|e| e["url"] == "urn:ownhealth:location"),
+        "{staying_prov}"
+    );
+    assert_eq!(
+        retracted_prov["entity"][0]["what"]["reference"],
+        format!("DocumentReference/{}", docs[2])
+    );
+
+    assert!(
+        moved_prov.get("entity").is_none(),
+        "moved document provenance must omit DocumentReference entity: {moved_prov}"
+    );
+    assert!(
+        moved_prov["extension"]
+            .as_array()
+            .expect("ext")
+            .iter()
+            .all(|e| e["url"] != "urn:ownhealth:location"),
+        "moved document provenance must omit location extension: {moved_prov}"
+    );
+    assert!(
+        !moved_prov.to_string().contains(&docs[1].to_string()),
+        "moved document provenance leaked document id: {moved_prov}"
+    );
     Ok(())
 }

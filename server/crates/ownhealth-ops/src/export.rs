@@ -501,6 +501,7 @@ pub async fn export_profile<W: Write + Seek>(
         }
     }
     counts.insert("DocumentReference".into(), json!(docs.len()));
+    let exported_docs: HashSet<Uuid> = docs.iter().map(|d| d.0).collect();
 
     // provenance: one per src id of the profile
     w.touch("fhir/Provenance.ndjson");
@@ -535,7 +536,7 @@ pub async fn export_profile<W: Write + Seek>(
             );
             let mut ext = vec![json!({"url": "urn:ownhealth:src", "valueString": id})];
             let mut entity = None;
-            if let Some(doc) = document_id {
+            if let Some(doc) = document_id.filter(|d| exported_docs.contains(d)) {
                 entity = Some(json!([{"role": "source", "what": {"reference": format!("DocumentReference/{doc}")}}]));
                 ext.push(
                     json!({"url": "urn:ownhealth:location", "valueString": location(doc, page_no, bbox.as_deref())}),

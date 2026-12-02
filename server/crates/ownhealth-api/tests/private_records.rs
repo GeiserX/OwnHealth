@@ -2296,6 +2296,33 @@ async fn hidden_successor_omits_correction_reason_on_note_and_directive() -> R {
     )
     .await?;
     assert_eq!(owner_d["status_reason"], "Sensitive directive reason");
+
+    let note_v1_src = owner_n["src"].as_str().expect("note src");
+    let dir_v1_src = owner_d["src"].as_str().expect("directive src");
+
+    let (sns, dns) = req_as(&a, "sam", Method::GET, &format!("/sources/{note_v1_src}"), None).await?;
+    assert_eq!(sns, StatusCode::OK, "{dns}");
+    assert_eq!(dns["facts"][0]["status"], "superseded", "{dns}");
+    assert!(
+        dns["facts"][0]["status_reason"].is_null(),
+        "hidden note successor leaked reason via /api/sources: {dns}"
+    );
+
+    let (sds, dds) = req_as(&a, "sam", Method::GET, &format!("/sources/{dir_v1_src}"), None).await?;
+    assert_eq!(sds, StatusCode::OK, "{dds}");
+    assert_eq!(dds["facts"][0]["status"], "superseded", "{dds}");
+    assert!(
+        dds["facts"][0]["status_reason"].is_null(),
+        "hidden directive successor leaked reason via /api/sources: {dds}"
+    );
+
+    let (ons, odn) = req_as(&a, "alex", Method::GET, &format!("/sources/{note_v1_src}"), None).await?;
+    assert_eq!(ons, StatusCode::OK, "{odn}");
+    assert_eq!(odn["facts"][0]["status_reason"], "Sensitive note reason");
+
+    let (ods, odd) = req_as(&a, "alex", Method::GET, &format!("/sources/{dir_v1_src}"), None).await?;
+    assert_eq!(ods, StatusCode::OK, "{odd}");
+    assert_eq!(odd["facts"][0]["status_reason"], "Sensitive directive reason");
     Ok(())
 }
 
@@ -2331,5 +2358,254 @@ async fn http_source_resolves_directive_and_cycle_as_current() -> R {
         assert_eq!(body["facts"][0]["table"], table, "{body}");
         assert_eq!(body["facts"][0]["status"], "current", "{body}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_quotes_validate_page_number_and_page_text() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+
+    let mut bytes_layered = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+    bytes_layered.extend_from_slice(b"\n% layered quote validation fixture\n");
+    let sha_layered =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), &bytes_layered)?;
+    let layered_doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'layered.pdf', 'application/pdf', $4, 2, 'other', 'active') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(profile_id)
+    .bind(sha_layered)
+    .bind(i64::try_from(bytes_layered.len())?)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, word_layer, text_content) \
+         values ($1, 1, 595, 842, true, 'text_layer', $2), \
+                ($1, 2, 595, 842, false, 'ocr', $3)",
+    )
+    .bind(layered_doc)
+    .bind("LDL   cholesterol\nwas 142 mg/dL")
+    .bind("Follow-up\t in  6 weeks")
+    .execute(&a.rt.pool)
+    .await?;
+    let layered_src = create_src(
+        &mut *a.rt.pool.acquire().await?,
+        &SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(layered_doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+
+    let mut bytes_scan = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+    bytes_scan.extend_from_slice(b"\n% no-layer scan quote fixture\n");
+    let sha_scan =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), &bytes_scan)?;
+    let scan_doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'scan.pdf', 'application/pdf', $4, 1, 'other', 'active') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(profile_id)
+    .bind(sha_scan)
+    .bind(i64::try_from(bytes_scan.len())?)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, word_layer, text_content) \
+         values ($1, 1, 595, 842, false, 'none', null)",
+    )
+    .bind(scan_doc)
+    .execute(&a.rt.pool)
+    .await?;
+    let scan_src = create_src(
+        &mut *a.rt.pool.acquire().await?,
+        &SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(scan_doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note", "body": "Synthetic note",
+            "quotes": [{"src_id": layered_src, "page_no": 3, "quoted_text": "LDL cholesterol"}]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note", "body": "Synthetic note",
+            "quotes": [{"src_id": layered_src, "page_no": 1, "quoted_text": "Not on this page"}]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note", "body": "Synthetic note",
+            "quotes": [{"src_id": layered_src, "page_no": 2, "quoted_text": "Wrong OCR text"}]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (st, created) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note", "body": "Synthetic note",
+            "quotes": [
+                {"src_id": layered_src, "page_no": 1, "quoted_text": "LDL cholesterol was 142"},
+                {"src_id": layered_src, "page_no": 2, "quoted_text": "Follow-up in 6 weeks"},
+                {"src_id": scan_src, "page_no": 1, "quoted_text": "Manual transcription"}
+            ]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let note_id = created["id"].as_str().expect("note id");
+
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{note_id}/correct"),
+        Some(json!({
+            "kind": "note", "body": "Corrected note", "reason": "Synthetic fix",
+            "quotes": [{"src_id": scan_src, "page_no": 2, "quoted_text": "Manual transcription"}]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{note_id}/correct"),
+        Some(json!({
+            "kind": "note", "body": "Corrected note", "reason": "Synthetic fix",
+            "quotes": [{"src_id": layered_src, "page_no": 1, "quoted_text": "Invented line"}]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cycle_entry_rejects_out_of_range_date_and_allows_historical() -> R {
+    let a = app().await?;
+
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "-5000-01-01", "flow": "light"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (st, hist) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "1995-04-12", "flow": "medium"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{hist}");
+
+    let (st, ord) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "2026-09-02", "flow": "light"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{ord}");
+    let id = ord["id"].as_str().expect("cycle id");
+
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/cycle/{id}/correct"),
+        Some(json!({"date": "-5000-01-01", "flow": "heavy", "reason": "Synthetic correction"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (st, corr) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/cycle/{id}/correct"),
+        Some(json!({"date": "1995-04-13", "flow": "heavy", "reason": "Synthetic backfill"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{corr}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_source_hides_same_profile_lab_citation_without_read_labs() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let (_, lab_note) = quoted_note(&a, "lab_report", json!({})).await?;
+    let lab_src: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(lab_note)
+        .fetch_one(&a.rt.pool)
+        .await?;
+
+    let missing = req_as(&a, "sam", Method::GET, "/sources/src_neverexisted", None).await?;
+    let hidden = req_as(&a, "sam", Method::GET, &format!("/sources/{lab_src}"), None).await?;
+    let hidden_text = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/sources/{lab_src}?include_text=true"),
+        None,
+    )
+    .await?;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(hidden, missing);
+    assert_eq!(hidden_text, missing);
+
+    let (ok_status, ok_body) = req_as(&a, "alex", Method::GET, &format!("/sources/{lab_src}"), None).await?;
+    assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
     Ok(())
 }

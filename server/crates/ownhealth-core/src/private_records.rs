@@ -537,6 +537,13 @@ const CYCLE_COLS: &str = "id, profile_id, entry_date, flow, pain, symptoms, note
                           supersedes, superseded_at, sensitivity";
 
 fn validate_cycle_entry(input: &CycleEntryIn) -> Result<(Option<String>, Vec<String>, Vec<String>)> {
+    let min_date = NaiveDate::from_ymd_opt(1, 1, 1).unwrap_or(NaiveDate::MIN);
+    let max_date = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap_or(NaiveDate::MAX);
+    if input.date < min_date || input.date > max_date {
+        return Err(Error::Invalid(
+            "cycle date must be between 0001-01-01 and 9999-12-31.".into(),
+        ));
+    }
     if let Some(flow) = &input.flow
         && !CYCLE_FLOWS.contains(&flow.as_str())
     {
