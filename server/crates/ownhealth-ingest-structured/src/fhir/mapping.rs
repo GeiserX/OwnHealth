@@ -1105,7 +1105,7 @@ fn recorded_decision(r: &Value) -> (Option<String>, Option<String>, Option<Naive
 
 /// An age (`Age`: UCUM units `a`, `mo`, `d`), converted and floored to completed whole years
 /// to match `years_since`. Negative values are rejected.
-fn years(v: Option<&Value>) -> Option<i32> {
+fn years_f64(v: Option<&Value>) -> Option<f64> {
     let v = v?;
     let n = v.get("value")?.as_f64()?;
     if !n.is_finite() || n < 0.0 {
@@ -1122,7 +1122,22 @@ fn years(v: Option<&Value>) -> Option<i32> {
         "d" | "day" | "days" => n / 365.25,
         _ => return None,
     };
-    (0.0..=130.0).contains(&years).then(|| years.floor() as i32)
+    (0.0..=130.0).contains(&years).then_some(years)
+}
+
+fn years(v: Option<&Value>) -> Option<i32> {
+    years_f64(v).map(|y| y.floor() as i32)
+}
+
+/// Whether a FHIR R4 Range represents 0 completed years (< 1 year), e.g. low 0 a and high 1 a.
+fn is_sub_year_range(v: Option<&Value>) -> bool {
+    let Some(v) = v else {
+        return false;
+    };
+    matches!(
+        (years_f64(v.get("low")), years_f64(v.get("high"))),
+        (Some(low), Some(high)) if low == 0.0 && high > 0.0 && high <= 1.0
+    )
 }
 
 /// FamilyMemberHistory -> one relative. The relationship must be an HL7 v3 RoleCode family code we
@@ -1173,7 +1188,7 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             .and_then(|s| s.get(..4))
             .and_then(|y| y.parse().ok());
     }
-    m.death_age = years(r.get("deceasedAge"));
+    m.death_age = years(r.get("deceasedAge")).or_else(|| is_sub_year_range(r.get("deceasedRange")).then_some(0));
     family::read_member_notes(&mut m, list(Some(r), "note"));
     m.deceased = m.death_age.is_some()
         || r.get("deceasedBoolean").and_then(Value::as_bool).unwrap_or(false)
@@ -1212,8 +1227,9 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             .and_then(Value::as_str)
             .and_then(|s| s.trim().strip_prefix(family::APPROX))
             .and_then(|n| n.trim().parse::<i32>().ok());
+        let exact_onset = years(c.get("onsetAge")).or_else(|| is_sub_year_range(c.get("onsetRange")).then_some(0));
         let range = c.get("onsetRange").and_then(|r| years(r.get("low")));
-        let (onset_age, onset_approx) = match (years(c.get("onsetAge")), approx.or(range)) {
+        let (onset_age, onset_approx) = match (exact_onset, approx.or(range)) {
             (Some(a), _) => (Some(a), false),
             (None, Some(a)) => (Some(a), true),
             _ => (None, false),

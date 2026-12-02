@@ -1688,3 +1688,102 @@ async fn test_document_identity_accept_and_profile_delete_do_not_deadlock() -> R
     );
     Ok(())
 }
+
+/// Rejecting an Alex `document_identity` item, moving its PDF to Lucía, and reopening the item:
+/// approval must lock the document's current owner (Lucía) before locking the document row,
+/// rather than only locking the item's previous profile (Alex).
+#[tokio::test]
+async fn test_document_identity_reopened_after_move_locks_current_owner() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let f = &a.family;
+    let alex = f.profile("alex");
+    let lucia = f.profile("lucia");
+    let mut tx = a.rt.pool.begin().await?;
+    let (doc, _) = lab_document(&mut tx, &a, "alex").await?;
+    let id = create_item(
+        &mut tx,
+        &ReviewItemIn {
+            household_id: Some(f.household_id),
+            profile_id: Some(alex),
+            document_id: Some(doc),
+            kind: "document_identity".into(),
+            payload: json!({
+                "document_id": doc.to_string(),
+                "uploaded_to": alex.to_string(),
+                "suggested_profile_id": lucia.to_string(),
+            }),
+            reasons: vec!["identity_mismatch".into()],
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    // 1. Reject the Alex identity item.
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{id}/reject"),
+            Some(json!({"reason": "will move manually"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // 2. Move its PDF from Alex to Lucía.
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/documents/{doc}/assign"),
+            Some(json!({"profile": "lucia"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // 3. Reopen the identity item.
+    let (s, v) = a.post("alex", &format!("/review/{id}/reopen"), None).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // 4. Hold Lucía's profile FOR NO KEY UPDATE (e.g., concurrent import or profile delete).
+    let mut hold_tx = a.rt.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for no key update")
+        .bind(lucia)
+        .execute(&mut *hold_tx)
+        .await?;
+
+    let uri = format!("/review/{id}/accept");
+    let accept_fut = a.post("alex", &uri, Some(json!({})));
+    let hold_fut = async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_locks l join pg_stat_activity act on act.pid = l.pid \
+                 where not l.granted and act.datname = current_database()",
+            )
+            .fetch_one(&a.rt.pool)
+            .await?;
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "accept never blocked on the current owner's held profile lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        // Because accept must lock Lucía before locking the document, the document row is still
+        // unlocked and NOWAIT succeeds immediately without deadlocking.
+        sqlx::query("select 1 from document where id = $1 for update nowait")
+            .bind(doc)
+            .execute(&mut *hold_tx)
+            .await?;
+        hold_tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let (accept_res, hold_res) = tokio::join!(accept_fut, hold_fut);
+    hold_res?;
+    let (s, v) = accept_res?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    Ok(())
+}

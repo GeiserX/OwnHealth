@@ -183,11 +183,20 @@ struct ReadInfo {
     not_imported: Vec<(String, i64)>,
 }
 
-struct TempFile(PathBuf);
+struct TempFile {
+    path: PathBuf,
+    _held: Option<std::fs::File>,
+}
+
+impl TempFile {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -204,10 +213,12 @@ pub(crate) struct ParsedExport {
     ecg_count: usize,
 }
 
-fn parse_export_sync(path: &Path) -> Result<ParsedExport> {
+fn parse_export_sync(path: &Path, temp_path: PathBuf) -> Result<ParsedExport> {
     let m = members(path)?;
-    let temp_path = std::env::temp_dir().join(format!("ownhealth-ah-{}.tsv", Uuid::new_v4()));
-    let samples_file = TempFile(temp_path);
+    let mut samples_file = TempFile {
+        path: temp_path,
+        _held: None,
+    };
     let mut devices: Vec<String> = Vec::new();
     let mut device_indices: BTreeMap<String, usize> = BTreeMap::new();
     let mut metrics: BTreeSet<String> = BTreeSet::new();
@@ -216,7 +227,10 @@ fn parse_export_sync(path: &Path) -> Result<ParsedExport> {
         let mut z = open_zip(path)?;
         let f = z.by_index(m.export).map_err(unreadable)?;
         let mut reader = ExportReader::new(BufReader::with_capacity(64 * 1024, f));
-        let out = std::fs::File::create(&samples_file.0)?;
+        let out = ownhealth_core::blobs::create_private(samples_file.path())?;
+        // Hold a file lock while live so BlobStore::sweep_tmp leaves this file alone while
+        // still sweeping leftovers from killed workers.
+        out.lock()?;
         let mut writer = BufWriter::with_capacity(64 * 1024, out);
         while let Some(s) = reader.next_sample().map_err(unreadable)? {
             let dev_idx = match device_indices.get(&s.device) {
@@ -240,7 +254,8 @@ fn parse_export_sync(path: &Path) -> Result<ParsedExport> {
             )?;
             staged += 1;
         }
-        writer.flush()?;
+        let out = writer.into_inner().map_err(|e| e.into_error())?;
+        samples_file._held = Some(out);
         ReadInfo {
             birth_date: reader.birth_date(),
             export_date: reader.export_date.clone(),
@@ -274,7 +289,8 @@ fn parse_export_sync(path: &Path) -> Result<ParsedExport> {
 pub(crate) async fn parse_export(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<ParsedExport> {
     let copy = blobs.with_local_copy(owner, sha)?;
     let path = copy.path().to_path_buf();
-    let parsed = tokio::task::spawn_blocking(move || parse_export_sync(&path))
+    let temp_path = blobs.staging_path(&format!("copy-ah-{}.tsv", Uuid::new_v4()))?;
+    let parsed = tokio::task::spawn_blocking(move || parse_export_sync(&path, temp_path))
         .await
         .map_err(unreadable)??;
     drop(copy);
@@ -477,7 +493,7 @@ async fn stage_parsed_samples(
     if parsed.staged == 0 {
         return Ok(sources);
     }
-    let file = tokio::fs::File::open(&parsed.samples_file.0).await?;
+    let file = tokio::fs::File::open(parsed.samples_file.path()).await?;
     let mut lines = tokio::io::BufReader::with_capacity(64 * 1024, file).lines();
     let mut text = String::with_capacity(BATCH * 96);
     let mut buffered = 0usize;
@@ -647,5 +663,63 @@ mod tests {
             Err(Error::Upload(m)) => assert!(m.starts_with("a: over"), "{m}"),
             other => panic!("expected the size refusal, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn apple_health_samples_temp_file_is_private_in_blob_tmp_and_swept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::new(dir.path())?;
+        let pid = Uuid::new_v4();
+        let owner = BlobOwner::Profile(pid);
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><HealthData><Record type=\"HKQuantityTypeIdentifierHeartRate\" sourceName=\"Watch\" unit=\"count/min\" startDate=\"2026-11-01 08:00:00 +0000\" endDate=\"2026-11-01 08:00:00 +0000\" value=\"64\"/></HealthData>";
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            z.start_file(
+                "apple_health_export/export.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .map_err(unreadable)?;
+            z.write_all(xml)?;
+            z.finish().map_err(unreadable)?;
+        }
+        let sha = blobs.put_bytes(owner, &buf.into_inner())?;
+        let parsed = parse_export(&blobs, owner, &sha).await?;
+        let tmp_dir = dir.path().join("tmp");
+        let path = parsed.samples_file.path().to_path_buf();
+        assert!(
+            path.starts_with(&tmp_dir),
+            "samples temp file must sit inside blob store tmp dir, got {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "samples temp file must be 0600, got {mode:o}");
+        }
+        // An old copy held by a live import stays; an unlocked leftover from a killed worker is swept.
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(two_hours_ago)?;
+        let one_hour = std::time::Duration::from_secs(3600);
+        assert_eq!(blobs.sweep_tmp(one_hour)?, 0, "live samples file must not be swept");
+        let leftover = tmp_dir
+            .join(path.file_name().expect("file name"))
+            .with_file_name(format!(
+                "{}-killed",
+                path.file_name().expect("file name").to_string_lossy()
+            ));
+        std::fs::copy(&path, &leftover)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&leftover)?
+            .set_modified(two_hours_ago)?;
+        assert_eq!(blobs.sweep_tmp(one_hour)?, 1, "leftover samples file must be swept");
+        drop(parsed);
+        assert!(!path.exists(), "samples temp file must be removed on drop");
+        Ok(())
     }
 }

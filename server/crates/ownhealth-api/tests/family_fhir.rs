@@ -322,7 +322,7 @@ async fn a_1_0_1_archive_restores_a_coded_other_condition() -> anyhow::Result<()
             "tag": [{"system": "urn:ownhealth:lifecycle", "code": "current"}]
         },
         "condition": [{
-            "code": {"coding": [{"system": "http://hl7.org/fhir/sid/icd-10", "code": "J45.9"}], "text": "asthma"}
+            "code": {"coding": [{"system": "http://hl7.org/fhir/sid/icd-10", "code": "J45.9"}], "text": "hypertension"}
         }]
     });
     let ndjson = format!("{patient}\n{relative}\n");
@@ -334,7 +334,7 @@ async fn a_1_0_1_archive_restores_a_coded_other_condition() -> anyhow::Result<()
         restored[0].conditions.0,
         [FamilyCondition {
             kind: "other".into(),
-            text: Some("asthma".into()),
+            text: Some("hypertension".into()),
             code_system: Some("icd10".into()),
             code: Some("J45.9".into()),
             onset_age: None,
@@ -764,7 +764,117 @@ async fn fractional_sub_year_deceased_age_never_emits_zero_after_notes_edit() ->
         stored_fhir.get("deceasedAge").is_none(),
         "FHIR R4 Age.value must be positive; must never emit deceasedAge=0: {stored_fhir}"
     );
-    assert_eq!(stored_fhir["deceasedBoolean"], json!(true));
+    assert!(stored_fhir.get("deceasedBoolean").is_none());
+    assert_eq!(stored_fhir["deceasedRange"]["low"]["value"], 0);
+    assert_eq!(stored_fhir["deceasedRange"]["high"]["value"], 1);
     tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sub_year_death_and_onset_age_zero_round_trip_through_fhir_export_and_import() -> anyhow::Result<()> {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let hh = create_household(&mut tx, "Synthetic").await?;
+    let alex = create_profile(
+        &mut tx,
+        &ProfileIn {
+            household_id: hh,
+            slug: "alex".into(),
+            display_name: "Alex Synthetic".into(),
+            relationship: Some("self".into()),
+            birth_date: Some(chrono::NaiveDate::from_ymd_opt(1985, 6, 1).expect("date")),
+            sex_at_birth: Some("female".into()),
+            country: Some("ES".into()),
+            user_id: None,
+            unit_pref: None,
+        },
+    )
+    .await?;
+
+    let mut brother = MemberIn::new(alex, "BRO");
+    brother.display_name = Some("Fictional Infant Brother".into());
+    brother.deceased = true;
+    brother.death_age = Some(0);
+    brother.conditions = vec![
+        FamilyCondition {
+            kind: "other".into(),
+            text: Some("synthetic septal defect".into()),
+            code_system: None,
+            code: None,
+            onset_age: Some(0),
+            onset_approx: false,
+            source_note: None,
+            contributed_to_death: Some(true),
+        },
+        FamilyCondition {
+            kind: "hypertension".into(),
+            text: None,
+            code_system: None,
+            code: None,
+            onset_age: Some(0),
+            onset_approx: true,
+            source_note: None,
+            contributed_to_death: None,
+        },
+    ];
+    family::add(
+        &mut tx,
+        &brother,
+        &SrcRef::New(SrcIn::new("manual").validate()?),
+        "person",
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+
+    let (patient_bytes, fmh_bytes) = export_family(&db, &blobs, alex).await?;
+    let exported = lines(&fmh_bytes)?;
+    assert_eq!(exported.len(), 1, "{exported:?}");
+    let r = &exported[0];
+    assert!(r.get("deceasedAge").is_none(), "FHIR R4 Age must be positive: {r}");
+    assert!(
+        r.get("deceasedBoolean").is_none(),
+        "expected deceasedRange, not deceasedBoolean: {r}"
+    );
+    assert_eq!(r["deceasedRange"]["low"]["value"], 0, "{r}");
+    assert_eq!(r["deceasedRange"]["low"]["code"], "a", "{r}");
+    assert_eq!(r["deceasedRange"]["high"]["value"], 1, "{r}");
+    assert_eq!(r["deceasedRange"]["high"]["code"], "a", "{r}");
+
+    let conds = r["condition"].as_array().expect("conditions");
+    assert_eq!(conds.len(), 2, "{r}");
+    assert!(conds[0].get("onsetAge").is_none(), "FHIR R4 Age must be positive: {r}");
+    assert_eq!(conds[0]["onsetRange"]["low"]["value"], 0, "{r}");
+    assert_eq!(conds[0]["onsetRange"]["low"]["code"], "a", "{r}");
+    assert_eq!(conds[0]["onsetRange"]["high"]["value"], 1, "{r}");
+    assert_eq!(conds[0]["onsetRange"]["high"]["code"], "a", "{r}");
+    assert_eq!(conds[1]["onsetString"], "~0", "{r}");
+
+    let mut c = db.pool.acquire().await?;
+    let mut ndjson = patient_bytes;
+    ndjson.extend_from_slice(&fmh_bytes);
+    let (fresh, summary) = import_fresh(&mut c, &blobs, alex, "Sub-year restore", &ndjson).await?;
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.skipped),
+        (1, 0, 0),
+        "{summary:?}"
+    );
+
+    let back = family::list(&mut c, fresh, true).await?;
+    let now = family::list(&mut c, alex, true).await?;
+    assert_eq!(back.len(), 1);
+    assert!(back[0].deceased);
+    assert_eq!(back[0].death_age, Some(0));
+    assert_eq!(back[0].death_date, None);
+    assert_eq!(back[0].conditions.len(), 2);
+    assert_eq!(back[0].conditions[0].onset_age, Some(0));
+    assert!(!back[0].conditions[0].onset_approx);
+    assert_eq!(back[0].conditions[1].onset_age, Some(0));
+    assert!(back[0].conditions[1].onset_approx);
+    assert_eq!(essence(&back), essence(&now));
     Ok(())
 }

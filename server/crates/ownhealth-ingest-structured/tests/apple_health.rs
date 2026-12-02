@@ -821,16 +821,15 @@ async fn apple_health_parses_zip_before_taking_profile_lock() -> R {
     let mut setup_tx = env.db.pool.begin().await?;
     let fam = family(&mut setup_tx).await?;
     let alex = fam.profile("alex");
-    let doc = store_doc(
-        &mut setup_tx,
-        &env.blobs,
-        &fam,
-        "alex",
-        b"not a zip file",
-        "bad.zip",
-        ZIP,
-    )
-    .await?;
+    let mut bad_zip = Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut bad_zip);
+        z.start_file("apple_health_export/export.xml", SimpleFileOptions::default())?;
+        z.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><HealthData><Record broken")?;
+        z.finish()?;
+    }
+    let bad_zip = bad_zip.into_inner();
+    let doc = store_doc(&mut setup_tx, &env.blobs, &fam, "alex", &bad_zip, "bad-xml.zip", ZIP).await?;
     setup_tx.commit().await?;
 
     // Hold Alex's profile FOR UPDATE without releasing it.

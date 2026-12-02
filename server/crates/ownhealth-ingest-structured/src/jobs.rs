@@ -242,6 +242,19 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
                 py::py_str(job.payload.get("filename"))
             ))
         })?;
+    // Return a stored import summary before inflating/parsing the archive, matching the document-id path.
+    let existing: Option<(String, Value)> =
+        sqlx::query_as("select status, flags from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')")
+            .bind(profile_id)
+            .bind(sha)
+            .fetch_optional(&ctx.pool)
+            .await?;
+    if let Some((status, flags)) = existing
+        && status == "active"
+        && let Some(done) = flags.get("import").filter(|d| py::truthy(Some(d)))
+    {
+        return Ok(Some(crate::fhir::summary_from(done).to_value()));
+    }
     // Parse the ZIP before taking the profile lock so the lock covers only database writes.
     let parsed = crate::apple_health::parse_export(&ctx.blobs, owner, sha)
         .await

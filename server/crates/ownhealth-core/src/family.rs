@@ -657,6 +657,14 @@ fn age(value: i32) -> Value {
     json!({"value": value, "unit": "a", "system": UCUM, "code": "a"})
 }
 
+/// FHIR R4 Age.value must be positive, so represent 0 completed years (< 1 year) as a Range [0 a, 1 a].
+fn sub_year_range() -> Value {
+    json!({
+        "low": {"value": 0, "unit": "a", "system": UCUM, "code": "a"},
+        "high": {"value": 1, "unit": "a", "system": UCUM, "code": "a"},
+    })
+}
+
 /// Build the conditions of a locally generated FamilyMemberHistory from the stored projection.
 pub fn fhir_conditions(conditions: &[FamilyCondition]) -> Result<Vec<Value>> {
     let cat = catalog()?;
@@ -702,6 +710,9 @@ pub fn fhir_conditions(conditions: &[FamilyCondition]) -> Result<Vec<Value>> {
                 }
                 (Some(a), false) if a > 0 => {
                     out.insert("onsetAge".into(), age(a));
+                }
+                (Some(0), false) => {
+                    out.insert("onsetRange".into(), sub_year_range());
                 }
                 _ => {}
             }
@@ -763,8 +774,11 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
         (None, _, Some(a)) if a > 0 => {
             r.insert("deceasedAge".into(), age(a));
         }
-        (None, true, _) | (None, false, Some(0)) => {
-            // FHIR R4 Age.value must be positive; omit deceasedAge for age 0 and emit deceasedBoolean.
+        (None, _, Some(0)) => {
+            // FHIR R4 Age.value must be positive; represent 0 completed years as a Range [0 a, 1 a].
+            r.insert("deceasedRange".into(), sub_year_range());
+        }
+        (None, true, None) => {
             r.insert("deceasedBoolean".into(), json!(true));
         }
         _ => {}

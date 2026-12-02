@@ -403,19 +403,71 @@ async fn accept(
         && item.kind == "document_identity"
         && let Some(d) = item.document_id
     {
-        let profile_missing = if let Some(profile_id) = item.profile_id {
-            !ownhealth_core::access::lock_profile_for_share(&mut tx, profile_id).await?
-        } else {
-            false
-        };
-        if profile_missing {
-            found = None;
-        } else {
+        let item_profile = item.profile_id;
+        let mut doc_owner_hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
+            .bind(d)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+        let mut attempts = 0usize;
+        loop {
+            let mut profiles: Vec<Uuid> = [item_profile, doc_owner_hint].into_iter().flatten().collect();
+            profiles.sort_unstable();
+            profiles.dedup();
+            let mut sp = tx.begin().await?;
+            let mut missing_item_profile = false;
+            let mut missing_doc_owner = false;
+            for pid in profiles {
+                if !ownhealth_core::access::lock_profile_for_share(&mut sp, pid).await? {
+                    if Some(pid) == item_profile {
+                        missing_item_profile = true;
+                    } else {
+                        missing_doc_owner = true;
+                    }
+                    break;
+                }
+            }
+            if missing_item_profile {
+                sp.rollback().await?;
+                found = None;
+                break;
+            }
+            if missing_doc_owner {
+                sp.rollback().await?;
+                attempts += 1;
+                if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+                    return Err(Error::Lifecycle(format!(
+                        "document {d} was reassigned repeatedly during review approval"
+                    ))
+                    .into());
+                }
+                doc_owner_hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
+                    .bind(d)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .flatten();
+                continue;
+            }
             // a CGM export's lock before its row, as the assign route takes them
-            ownhealth_ingest_structured::retract::lock_export_of(&mut tx, d).await?;
-            if ownhealth_core::documents::lock_owner(&mut tx, d).await?.is_some() {
+            ownhealth_ingest_structured::retract::lock_export_of(&mut sp, d).await?;
+            let locked_owner = ownhealth_core::documents::lock_owner(&mut sp, d).await?;
+            if locked_owner != doc_owner_hint {
+                sp.rollback().await?;
+                attempts += 1;
+                if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+                    return Err(Error::Lifecycle(format!(
+                        "document {d} was reassigned repeatedly during review approval"
+                    ))
+                    .into());
+                }
+                doc_owner_hint = locked_owner;
+                continue;
+            }
+            if locked_owner.is_some() {
                 source_document = Some(d);
             }
+            sp.commit().await?;
+            break;
         }
     }
     use ownhealth_core::documents::import_transfer;

@@ -1291,3 +1291,59 @@ async fn reviewed_lifecycle_move_requires_import_on_the_destination() -> R {
     assert_eq!(owner, alex);
     Ok(())
 }
+
+#[tokio::test]
+async fn assign_locks_profile_before_document_and_never_deadlocks_with_import() -> R {
+    let a = app().await?;
+    let doc = imported(&a).await?;
+    let alex = a.fam.profile("alex");
+    let lucia = a.fam.profile("lucia");
+
+    // Hold Alex's profile FOR NO KEY UPDATE, as blob-backed Apple Health / C-CDA imports do
+    // before reactivating or locking the document row.
+    let mut import_tx = a.rt.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for no key update")
+        .bind(alex)
+        .execute(&mut *import_tx)
+        .await?;
+
+    let path = format!("/documents/{doc}/assign");
+    let assign_fut = post(&a, "alex", &path, json!({"profile": "lucia"}));
+    let import_fut = async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_locks l join pg_stat_activity act on act.pid = l.pid \
+                 where not l.granted and act.datname = current_database()",
+            )
+            .fetch_one(&a.rt.pool)
+            .await?;
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "assign never blocked on the held profile lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        // Locking the document row now must not deadlock (40P01) against assign.
+        sqlx::query("select 1 from document where id = $1 for update")
+            .bind(doc)
+            .execute(&mut *import_tx)
+            .await?;
+        import_tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let (resp, import_res) = tokio::join!(assign_fut, import_fut);
+    import_res?;
+    let resp = resp?;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.json());
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(owner, lucia);
+    Ok(())
+}

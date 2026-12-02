@@ -314,3 +314,69 @@ async fn lock_profile_then_document_releases_old_profile_lock_and_bounds_retries
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn blob_backed_apple_health_retry_returns_stored_summary_without_parsing() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.db.pool.begin().await?;
+    let fam = common::family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let raw = b"not a valid zip archive";
+    let sha = env
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), raw)?;
+    let doc = ownhealth_core::documents::create_document(
+        &mut tx,
+        &ownhealth_core::documents::NewDocument {
+            filename: Some("export.zip"),
+            channel: "apple_health",
+            ..ownhealth_core::documents::NewDocument::upload(
+                fam.household_id,
+                Some(alex),
+                &sha,
+                "application/zip",
+                raw.len() as i64,
+            )
+        },
+    )
+    .await?;
+    let stored = json!({
+        "document_id": doc.id.to_string(),
+        "accepted": 7,
+        "queued": 0,
+        "skipped": 1,
+        "unmapped": 0,
+        "reasons": {}
+    });
+    sqlx::query("update document set flags = jsonb_set(flags, '{import}', $1) where id = $2")
+        .bind(&stored)
+        .bind(doc.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let settings = Arc::new(env.db.settings(env.dir.path())?);
+    let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+    let job = Job {
+        id: 1,
+        queue: "core".into(),
+        kind: "import.apple_health".into(),
+        payload: json!({
+            "household_id": fam.household_id.to_string(),
+            "profile_id": alex.to_string(),
+            "blob_sha256": sha,
+            "filename": "export.zip",
+        }),
+        attempts: 2,
+        max_attempts: 3,
+        dedupe_key: None,
+    };
+    let out = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job)
+        .await
+        .expect("retry with stored summary must return it without parsing the archive")
+        .expect("summary value");
+    assert_eq!(out["accepted"], 7);
+    assert_eq!(out["skipped"], 1);
+    assert_eq!(out["document_id"], doc.id.to_string());
+    Ok(())
+}

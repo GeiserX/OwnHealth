@@ -383,7 +383,7 @@ fn link_file(path: &Path, link: &Path) -> io::Result<()> {
 }
 
 /// A new file only this user may read, for spools and decrypted copies.
-fn create_private(path: &Path) -> io::Result<File> {
+pub fn create_private(path: &Path) -> io::Result<File> {
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]

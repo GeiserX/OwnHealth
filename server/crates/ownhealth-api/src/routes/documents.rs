@@ -42,6 +42,7 @@ pub use ownhealth_core::documents::{document_scope, file_opens};
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
 use ownhealth_core::{Error, Runtime};
 use serde_json::{Map, Value, json};
+use sqlx::Connection as _;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
@@ -733,21 +734,53 @@ pub async fn reassign_document(
     document_id: Uuid,
     profile: &str,
 ) -> R<Value> {
-    // Take the CGM or Garmin export lock before the row, in the order its importer uses.
-    ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
-    // A move running at the same time commits before the owner is read here, so permission and
-    // re-keying both see the owner it left.
-    ownhealth_core::documents::lock_owner(&mut *conn, document_id).await?;
-    let mut doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
-    doc.may_change("import", "import on this profile")?;
-    doc.perm = lock_own_permission(&mut *conn, principal, doc.perm.profile.id).await?;
-    doc.may_change("import", "import on this profile")?;
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
-    let target = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
-    let target = lock_own_permission(&mut *conn, principal, target.profile.id).await?;
-    if !target.can("import") {
-        return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
-    }
+    let mut attempts = 0usize;
+    let target = loop {
+        // Read current and destination owners without locking, then lock both profiles in ascending
+        // UUID order before taking the export and document locks (profile-before-document order).
+        let mut doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
+        doc.may_change("import", "import on this profile")?;
+        let source_id = doc.perm.profile.id;
+        let target_hint = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
+        let target_id = target_hint.profile.id;
+
+        let mut sp = conn.begin().await?;
+        let (source_perm, target_perm) = if source_id == target_id {
+            let perm = lock_own_permission(&mut sp, principal, source_id).await?;
+            (perm.clone(), perm)
+        } else if source_id < target_id {
+            let src = lock_own_permission(&mut sp, principal, source_id).await?;
+            let dst = lock_own_permission(&mut sp, principal, target_id).await?;
+            (src, dst)
+        } else {
+            let dst = lock_own_permission(&mut sp, principal, target_id).await?;
+            let src = lock_own_permission(&mut sp, principal, source_id).await?;
+            (src, dst)
+        };
+        doc.perm = source_perm;
+        doc.may_change("import", "import on this profile")?;
+        if !target_perm.can("import") {
+            return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
+        }
+        // Take the CGM or Garmin export lock before the row, in the order its importer uses.
+        ownhealth_ingest_structured::retract::lock_export_of(&mut sp, document_id).await?;
+        // A move running at the same time commits before the owner is read here, so permission and
+        // re-keying both see the owner it left.
+        let locked_owner = ownhealth_core::documents::lock_owner(&mut sp, document_id).await?;
+        if locked_owner != Some(source_id) {
+            sp.rollback().await?;
+            attempts += 1;
+            if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+                return Err(
+                    Error::Lifecycle(format!("document {document_id} was reassigned repeatedly during move")).into(),
+                );
+            }
+            continue;
+        }
+        sp.commit().await?;
+        break target_perm;
+    };
     let job_id = ownhealth_ingest_pdf::assign_document(
         &mut *conn,
         blobs,
