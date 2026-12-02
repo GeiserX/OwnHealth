@@ -203,6 +203,37 @@ async fn every_row_of_a_scan_gets_exactly_one_outcome() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn reviewed_ocr_keeps_high_confidence_rows_in_review() -> anyhow::Result<()> {
+    let _turn = TURN.lock().await;
+    let e = setup().await?;
+    let mut c = e.conn().await?;
+    let (pdf, truth) = generate::render(&generate::labnorte_3p(), None);
+    let doc = e
+        .store(&mut c, &scan(&pdf), "alex", "application/pdf", "reviewed-scan.pdf")
+        .await?;
+    ownhealth_core::documents::mark_reviewed_ingest(&mut c, doc).await?;
+    reader_on(&pdf, 0.995);
+    let summary = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        doc,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: true,
+        },
+    )
+    .await?;
+    assert_eq!(summary.reasons.get("ocr_queued"), Some(&1));
+    run_ocr_queue(&e).await?;
+    use_reader(None);
+    let o = eval::outcomes(&mut c, "labnorte", doc, &truth).await?;
+    assert!(o.truth >= 30, "{o:?}");
+    assert_eq!((o.accepted, o.review), (0, o.truth), "{o:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_unsure_recognizer_sends_every_row_to_review() -> anyhow::Result<()> {
     let _turn = TURN.lock().await;
     let e = setup().await?;

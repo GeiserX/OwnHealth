@@ -32,6 +32,9 @@ use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept};
 use ownhealth_core::access::{Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
+use ownhealth_core::fhir::versions::{
+    ResourceIdentity, Version, lock_versions, reference_pattern, resource_versions, reviewed_version,
+};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::ObservationIn;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -42,7 +45,7 @@ use ownhealth_normalize as normalize;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::py::{self, truthy};
@@ -217,15 +220,33 @@ pub(crate) fn summary_from(v: &Value) -> ImportSummary {
 
 /// A FHIR/IPS bundle (json or ndjson) already stored as a blob.
 pub async fn import_fhir(conn: &mut PgConnection, blobs: &BlobStore, document_id: Uuid) -> Result<ImportSummary> {
-    let (profile_id, sha, mime, filename, flags): (Option<Uuid>, String, String, Option<String>, Value) =
+    import_fhir_for_profile(conn, blobs, document_id, None).await
+}
+
+pub(crate) async fn import_fhir_for_profile(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    approved_profile: Option<Uuid>,
+) -> Result<ImportSummary> {
+    let (profile_id, sha, mime, filename, flags, active): (Option<Uuid>, String, String, Option<String>, Value, bool) =
         sqlx::query_as(
-            "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags from document where id = $1",
+            "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags, status = 'active'
+             from document where id = $1 for update",
         )
         .bind(document_id)
         .fetch_one(&mut *conn)
         .await?;
+    if !active || approved_profile.is_some() && profile_id != approved_profile {
+        let mut summary = ImportSummary::new(document_id.to_string());
+        summary.reasons.insert("not_assigned_or_retracted".into(), 1);
+        return Ok(summary);
+    }
     if let Some(done) = flags.get("import").filter(|d| truthy(Some(d))) {
         return Ok(summary_from(done)); // the job ran before (a retry, or the same bytes uploaded again)
+    }
+    if approved_profile.is_some() {
+        ownhealth_core::documents::mark_reviewed_ingest(&mut *conn, document_id).await?;
     }
     let profile_id =
         profile_id.ok_or_else(|| Error::Invalid("assign the document to a profile before importing it".into()))?;
@@ -641,6 +662,7 @@ async fn import_with(
     .bind(document_id)
     .execute(&mut *conn)
     .await?;
+    lock_versions(&mut *conn, profile.id).await?;
     let mut run = Run {
         profile,
         document_id,
@@ -652,6 +674,7 @@ async fn import_with(
         report_keys,
         issuer,
         summary: ImportSummary::new(document_id.to_string()),
+        reviewed_ingest: ownhealth_core::documents::reviewed_ingest(&mut *conn, document_id).await?,
         pull,
         tally: Tally::default(),
     };
@@ -726,13 +749,6 @@ pub fn issuer_key(entries: &[Entry]) -> Option<String> {
     key.map(|k| hex::encode(Sha256::digest(k.as_bytes()))[..16].to_string())
 }
 
-fn like(tail: &str) -> String {
-    format!(
-        "%/{}",
-        tail.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-    )
-}
-
 struct Run<'a> {
     profile: &'a Profile,
     document_id: Uuid,
@@ -744,6 +760,7 @@ struct Run<'a> {
     report_keys: HashMap<String, String>,
     issuer: Option<String>,
     summary: ImportSummary,
+    reviewed_ingest: bool,
     /// Set for a connector pull: the `source_item` ledger and grouped unmapped resources.
     pull: Option<Pull<'a>>,
     tally: Tally,
@@ -786,22 +803,27 @@ impl Run<'_> {
              and (ri.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4)) limit 1",
         )
         .bind(self.profile.id)
-        .bind(like(tail))
+        .bind(reference_pattern(tail))
         .bind(self.document_id)
-        .bind(&self.issuer)
+        .bind(if self.reviewed_ingest {
+            None
+        } else {
+            self.issuer.as_deref()
+        })
         .fetch_optional(conn)
         .await?;
         Ok(hit.is_some())
     }
 
-    /// (skip, superseded candidate). Same JSON imported before: skip. Changed at the same issuer: a
-    /// conflict check naming the version it would replace. Another issuer's id: a separate fact.
+    /// (skip, superseded candidate). Same JSON from the same issuer: skip. Changed at the same issuer: a
+    /// conflict check naming the version it would replace, even when another issuer already holds the
+    /// new JSON. Same JSON only from another issuer: skip. Another issuer's id otherwise: a separate fact.
     /// `medicine` is the (name, code) a medication read from the Medication it references: the stored
     /// JSON is the request alone, so a changed Medication behind an unchanged request is a change too.
     async fn dedupe(
         &self,
         conn: &mut PgConnection,
-        table: &str,
+        table: &'static str,
         tail: &str,
         resource: &Value,
         medicine: Option<(&str, Option<&str>)>,
@@ -810,46 +832,38 @@ impl Run<'_> {
         if self.pending(&mut *conn, tail).await? {
             return Ok((true, None));
         }
-        let same_medicine = if medicine.is_some() {
-            " and f.name = $6 and f.code is not distinct from $7"
-        } else {
-            ""
-        };
-        let (json_field, shared_join) = if table == family::TABLE {
-            (
-                "coalesce(ar.received_fhir, f.fhir)",
-                " left join family_ancestor a on a.id = f.ancestor_id
-                  left join family_ancestor_revision ar on ar.id = a.revision_id",
-            )
-        } else {
-            ("f.fhir", "")
-        };
-        let sql = format!(
-            "select f.id, {json_field} = $5{same_medicine} as same_json, (s.document_id = $3 or (cast($4 as text) is not null \
-             and d.flags->>'fhir_issuer' = $4)) as same_issuer \
-             from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id{shared_join} \
-             where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ('current', 'provisional') \
-             and s.import_ref like $2"
-        );
-        let mut query = sqlx::query_as::<_, (Uuid, Option<bool>, Option<bool>)>(AssertSqlSafe(sql.as_str()))
-            .bind(self.profile.id)
-            .bind(like(tail))
-            .bind(self.document_id)
-            .bind(&self.issuer)
-            .bind(resource);
-        if let Some((name, code)) = medicine {
-            query = query.bind(name).bind(code);
+        // An assistant-supplied bundle cannot use a candidate's payload to discover a
+        // previous protected resource or its identifier.
+        if self.reviewed_ingest {
+            return Ok((false, None));
         }
-        let existing = query.fetch_all(conn).await?;
-        if existing.iter().any(|(_, same, _)| *same == Some(true)) {
+        let existing = resource_versions(
+            conn,
+            self.profile.id,
+            self.document_id,
+            self.issuer.as_deref(),
+            &ResourceIdentity {
+                table,
+                tail,
+                resource,
+                medicine,
+            },
+            false,
+        )
+        .await?;
+        // the issuer's own versions decide first: another issuer's copy never hides its update
+        if existing.iter().any(|version| version.same_issuer && version.same_json) {
             return Ok((true, None));
         }
-        if let Some((id, _, _)) = existing.iter().find(|(_, _, same_issuer)| *same_issuer == Some(true)) {
+        if let Some(version) = existing.iter().find(|version| version.same_issuer) {
             checks.push(Check {
                 detail: Some("changed since import".into()),
                 ..Check::fail("upstream_version", "conflict")
             });
-            return Ok((false, Some(*id)));
+            return Ok((false, Some(version.id)));
+        }
+        if existing.iter().any(|version| version.same_json) {
+            return Ok((true, None));
         }
         Ok((false, None))
     }
@@ -1177,12 +1191,16 @@ impl Run<'_> {
         let base_tail = tail.split('#').next().unwrap_or(tail);
         let (obs, norm_checks) = self.normalize(&mut *conn, row, resource, base_tail).await?;
         let names: BTreeSet<String> = checks.iter().map(|c| c.name.clone()).collect();
-        checks.extend(norm_checks.into_iter().filter(|c| !names.contains(&c.name)));
+        checks.extend(norm_checks.into_iter().filter(|check| {
+            !names.contains(&check.name)
+                && !(self.reviewed_ingest && matches!(check.name.as_str(), "duplicate" | "conflict"))
+        }));
         let allowance = if checks.iter().all(|c| c.ok) {
             "structured_valid"
         } else {
             "structured_partial"
         };
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let src = self.src(reference, row.effective_at);
         let mut extra = Map::new();
         extra.insert("json_pointer".into(), json!(e.pointer));
@@ -1297,10 +1315,7 @@ impl Run<'_> {
         tail: &str,
         reference: &str,
     ) -> Result<bool> {
-        let medicine = match record {
-            RecordIn::Medication(m) if by_reference(&e.resource) => Some((m.name.as_str(), m.code.as_deref())),
-            _ => None,
-        };
+        let medicine = record_medicine(record, &e.resource);
         let (skip, previous) = self
             .dedupe(&mut *conn, record.table(), tail, &e.resource, medicine, &mut checks)
             .await?;
@@ -1313,6 +1328,7 @@ impl Run<'_> {
         } else {
             "structured_partial"
         };
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
         let src = self.src(reference, record.common().effective_at);
         if decision.auto {
@@ -1375,6 +1391,7 @@ impl Run<'_> {
         } else {
             "structured_partial"
         };
+        let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
         let src = self.src(reference, None);
         if decision.auto {
@@ -1456,6 +1473,42 @@ pub fn record_json(record: &RecordIn) -> Result<Value> {
 
 // ----------------------------------------------------------- review accept ----
 
+fn record_medicine<'a>(record: &'a RecordIn, resource: &Value) -> Option<(&'a str, Option<&'a str>)> {
+    match record {
+        RecordIn::Medication(m) if by_reference(resource) => Some((m.name.as_str(), m.code.as_deref())),
+        _ => None,
+    }
+}
+
+async fn held_version(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    table: &'static str,
+    received: Option<&Value>,
+    medicine: Option<(&str, Option<&str>)>,
+    edited: bool,
+) -> Result<Version> {
+    if let Some(old) = item.payload.get("supersedes").and_then(Value::as_str) {
+        return Ok(Version::Changed(
+            Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?,
+        ));
+    }
+    let Some(resource) = received else {
+        return Ok(Version::New);
+    };
+    let Some(resource_type) = resource["resourceType"].as_str() else {
+        return Ok(Version::New);
+    };
+    let identity = ResourceIdentity {
+        table,
+        tail: &format!("{resource_type}/{}", resource_id(resource)),
+        resource,
+        medicine,
+    };
+    reviewed_version(conn, item, user_id, &identity, edited).await
+}
+
 /// A held record becomes a record (a correction when it changed upstream). A resource we do not
 /// project cannot be accepted: it stays stored, and the person dismisses the item.
 async fn accept_fhir_item(
@@ -1466,7 +1519,7 @@ async fn accept_fhir_item(
 ) -> Result<Vec<Uuid>> {
     let payload = &item.payload;
     if payload.get("projection").and_then(Value::as_str) == Some("family_member") {
-        return accept_family_item(conn, payload, user_id, edits).await;
+        return accept_family_item(conn, item, user_id, edits).await;
     }
     if payload.get("projection").and_then(Value::as_str) != Some("record") {
         return Err(Error::Review(
@@ -1483,9 +1536,15 @@ async fn accept_fhir_item(
         .cloned()
         .unwrap_or_default();
     let received = data.clone();
+    // a reviewer edits columns, never the resource itself
     if let Some(Value::Object(e)) = edits {
-        data.extend(e.clone());
+        data.extend(
+            e.iter()
+                .filter(|(k, _)| k.as_str() != "fhir")
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
     }
+    let edited = data != received;
     let mut record = RecordIn::from_json(kind, Value::Object(data))?;
     // a visit whose period was edited: the stored resource carries the edited period, so the export
     // never says a date the visit's columns do not
@@ -1500,13 +1559,23 @@ async fn accept_fhir_item(
             resource.insert("period".into(), period);
         }
     }
-    let src = held_src(payload, user_id)?;
-    let committed = match payload.get("supersedes").and_then(Value::as_str) {
-        Some(old) => {
-            let old = Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?;
-            supersede_record(conn, old, &record, &SrcRef::New(src), "person", "updated at the source").await?
-        }
-        None => add_record(conn, &record, &SrcRef::New(src), RecordOptions::new("person")).await?,
+    let src = SrcRef::New(held_src(payload, user_id)?);
+    lock_versions(conn, record.common().profile_id).await?;
+    let received = received.get("fhir");
+    let version = held_version(
+        conn,
+        item,
+        user_id,
+        record.table(),
+        received,
+        received.and_then(|resource| record_medicine(&record, resource)),
+        edited,
+    )
+    .await?;
+    let committed = match version {
+        Version::Unchanged => return Ok(Vec::new()),
+        Version::Changed(old) => supersede_record(conn, old, &record, &src, "person", "updated at the source").await?,
+        Version::New => add_record(conn, &record, &src, RecordOptions::new("person")).await?,
     };
     Ok(vec![committed.id])
 }
@@ -1527,15 +1596,18 @@ fn held_src(payload: &Value, user_id: Uuid) -> Result<SrcIn> {
 /// A held relative becomes a family_member version (a correction when it changed upstream).
 async fn accept_family_item(
     conn: &mut PgConnection,
-    payload: &Value,
+    item: &ReviewItem,
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
+    let payload = &item.payload;
     let mut data = payload
         .get("member")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let received = data.clone();
+    // a reviewer edits columns, never the resource itself
     if let Some(Value::Object(e)) = edits {
         if e.contains_key("born_year") && !e.contains_key("born_date") && e.get("born_year") != data.get("born_year") {
             data.shift_remove("born_date");
@@ -1553,19 +1625,40 @@ async fn accept_family_item(
                 data.shift_remove("death_age");
             }
         }
-        data.extend(e.clone());
-        // the edited fields, not the received resource, are what the stored FHIR must say
+        data.extend(
+            e.iter()
+                .filter(|(k, _)| k.as_str() != "fhir")
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+    }
+    let edited = data != received;
+    if edited {
         data.shift_remove("fhir");
     }
     let member: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;
     let src = SrcRef::New(held_src(payload, user_id)?);
-    let shared_import = member.deceased && payload.pointer("/member/fhir").is_some_and(family::ancestors::tagged);
-    let committed = match payload.get("supersedes").and_then(Value::as_str) {
-        Some(old) => {
-            let old = Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?;
+    let shared_import = member.deceased && received.get("fhir").is_some_and(family::ancestors::tagged);
+    lock_versions(conn, member.profile_id).await?;
+    sqlx::query("select 1 from profile where id = $1 for no key update")
+        .bind(member.profile_id)
+        .execute(&mut *conn)
+        .await?;
+    let version = held_version(conn, item, user_id, family::TABLE, received.get("fhir"), None, edited).await?;
+    let committed = match version {
+        Version::Unchanged => return Ok(Vec::new()),
+        Version::Changed(old) => {
             if let Some(row) = family::get(conn, old).await?
                 && row.ancestor_id.is_some()
             {
+                let household = item.household_id.ok_or_else(family::ancestors::unknown)?;
+                let principal = ownhealth_core::access::Principal::session(user_id, household);
+                let permission =
+                    ownhealth_core::access::lock_own_permission(conn, &principal, member.profile_id).await?;
+                if !permission.has("read:records")
+                    || (!row.sensitivity.is_empty() && !permission.may_read_sensitive("read:records"))
+                {
+                    return Err(family::ancestors::unknown());
+                }
                 family::ancestors::correct(conn, &row, &member, user_id).await?;
                 return Ok(vec![old]);
             }
@@ -1580,8 +1673,10 @@ async fn accept_family_item(
             )
             .await?
         }
-        None if shared_import => family::ancestors::create(conn, &member, &src, "person", Some(user_id)).await?,
-        None => family::add(conn, &member, &src, "person", None, None).await?,
+        Version::New if shared_import => {
+            family::ancestors::create(conn, &member, &src, "person", Some(user_id)).await?
+        }
+        Version::New => family::add(conn, &member, &src, "person", None, None).await?,
     };
     Ok(vec![committed.id])
 }

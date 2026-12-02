@@ -754,6 +754,16 @@ pub async fn restore_studies(conn: &mut PgConnection, document_id: Uuid, profile
 
 /// Insert a document or return the existing one for the same profile and bytes.
 pub async fn create_document(conn: &mut PgConnection, d: &NewDocument<'_>) -> Result<DocumentRef> {
+    store_document(conn, d, true).await
+}
+
+/// Store a file approved before it had a document. A document that appeared in the meantime
+/// keeps its current lifecycle, even if the file has the same hash.
+pub async fn create_document_without_reactivation(conn: &mut PgConnection, d: &NewDocument<'_>) -> Result<DocumentRef> {
+    store_document(conn, d, false).await
+}
+
+async fn store_document(conn: &mut PgConnection, d: &NewDocument<'_>, reactivate: bool) -> Result<DocumentRef> {
     let sha = sha256_hex_to_bytes(d.blob_sha256)?;
     if let Some(p) = d.profile_id {
         lock_blob(&mut *conn, p, d.blob_sha256, true).await?;
@@ -768,7 +778,7 @@ pub async fn create_document(conn: &mut PgConnection, d: &NewDocument<'_>) -> Re
     .await?;
     // The same bytes uploaded again after a retraction bring the document back; its import runs
     // again (the retraction cleared the import flags).
-    let reactivated = row.as_ref().is_some_and(|(_, s)| s == "retracted");
+    let reactivated = reactivate && row.as_ref().is_some_and(|(_, s)| s == "retracted");
     if reactivated && let Some((id, _)) = &row {
         sqlx::query("update document set status = 'active', status_reason = null where id = $1")
             .bind(id)
@@ -815,6 +825,23 @@ pub async fn create_document(conn: &mut PgConnection, d: &NewDocument<'_>) -> Re
             }
         }
     };
+    if !reactivate && !created {
+        let active: bool = sqlx::query_scalar(
+            "select status = 'active' and profile_id is not distinct from $2
+             from document where id = $1 for update",
+        )
+        .bind(id)
+        .bind(d.profile_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !active {
+            return Ok(DocumentRef {
+                id,
+                created,
+                reactivated,
+            });
+        }
+    }
     sqlx::query("insert into document_source (document_id, channel, source_ref, source_id) values ($1, $2, $3, $4)")
         .bind(id)
         .bind(d.channel)
@@ -868,6 +895,34 @@ pub async fn dispatch_upload_in_zone(
     _actor_user: Option<Uuid>,
     zone: Option<&str>,
 ) -> Result<Value> {
+    dispatch_upload_with_policy(
+        conn,
+        blobs,
+        household_id,
+        profile_id,
+        files,
+        zone,
+        IntakePolicy::Ordinary,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum IntakePolicy {
+    Ordinary,
+    Reviewed { existing: Option<Uuid> },
+}
+
+pub(super) async fn dispatch_upload_with_policy(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    household_id: Uuid,
+    profile_id: Uuid,
+    files: &[StoredFile],
+    zone: Option<&str>,
+    policy: IntakePolicy,
+) -> Result<Value> {
+    let reviewed = matches!(policy, IntakePolicy::Reviewed { .. });
     let mut kinds: Vec<(&StoredFile, UploadKind)> = Vec::new();
     for f in files {
         let (store, owner, sha, name) = (
@@ -936,6 +991,9 @@ pub async fn dispatch_upload_in_zone(
                 item.insert("duplicate".into(), json!(!(r.created || r.reactivated)));
                 // Images too: the PDF handler files them as pending_document items.
                 if r.created || r.reactivated {
+                    if reviewed {
+                        mark_reviewed_ingest(&mut *conn, r.id).await?;
+                    }
                     let mut payload = json!({
                         "document_id": r.id.to_string(),
                         "profile_id": profile_id.to_string(),
@@ -959,6 +1017,9 @@ pub async fn dispatch_upload_in_zone(
                     "blob_sha256": f.sha256,
                     "filename": f.filename,
                 });
+                if reviewed {
+                    payload["reviewed_ingest"] = json!(true);
+                }
                 if *kind == "fhir_ndjson" {
                     payload["format"] = json!("ndjson");
                 }
@@ -979,13 +1040,81 @@ pub async fn dispatch_upload_in_zone(
                         .collect();
                     payload["files"] = Value::Object(attached);
                 }
+                if job == "import.fhir_bundle"
+                    && let IntakePolicy::Reviewed { existing } = policy
+                {
+                    // Bind a known document. For new bytes the worker publishes the document
+                    // only after the FHIR import has checked it for sensitive content.
+                    payload["document_id"] = json!(existing);
+                    if existing.is_some() {
+                        // This approval is an explicit re-upload and may restore a document
+                        // that was already retracted when the reviewer approved it.
+                        let mime = if *kind == "fhir_ndjson" {
+                            "application/fhir+ndjson"
+                        } else {
+                            "application/fhir+json"
+                        };
+                        let doc = create_document(
+                            &mut *conn,
+                            &NewDocument {
+                                filename: Some(&f.filename),
+                                channel: "fhir",
+                                doc_type: Some("other"),
+                                ..NewDocument::upload(household_id, Some(profile_id), &f.sha256, mime, f.size)
+                            },
+                        )
+                        .await?;
+                        item.insert("document_id".into(), json!(doc.id));
+                    }
+                }
                 let id = enqueue(&mut *conn, job, &payload, EnqueueOptions::dedupe(&key)).await?;
+                let id = if reviewed && id.is_none() {
+                    // A running worker may already have skipped a retracted document.
+                    let retained = sqlx::query_scalar(
+                        "select id from job where dedupe_key = $1 and kind = $2
+                         and state = 'queued' and payload->'reviewed_ingest' = 'true'::jsonb
+                         and payload->'document_id' is not distinct from $3::jsonb for share",
+                    )
+                    .bind(&key)
+                    .bind(job)
+                    .bind(payload.get("document_id"))
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    Some(retained.ok_or_else(|| {
+                        Error::Review("A matching import could not be reused for review. Try approving again.".into())
+                    })?)
+                } else {
+                    id
+                };
                 item.insert("job_id".into(), job_id_json(id));
             }
         }
         items.push(Value::Object(item));
     }
     Ok(json!({ "items": items }))
+}
+
+/// Keep extracted candidates in review even on retries, OCR passes and moves.
+pub async fn mark_reviewed_ingest(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
+    sqlx::query("update document set flags = flags || jsonb_build_object('reviewed_ingest', true) where id = $1")
+        .bind(document_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub async fn reviewed_ingest(conn: &mut PgConnection, document_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) from document where id = $1",
+    )
+    .bind(document_id)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The routing allowance preserves the candidate's confidence and checks for human review.
+pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
+    if reviewed { "agent" } else { allowance }
 }
 
 const SENSITIVE_FACT_TABLES: [&str; 7] = [
@@ -1107,6 +1236,164 @@ pub async fn file_opens(conn: &mut PgConnection, perm: &crate::access::Permissio
         perm.record_read(&[scope]);
     }
     Ok(visible)
+}
+
+/// The correctable metadata and the row revision used for optimistic locking.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct DocumentMetadata {
+    pub profile_id: Uuid,
+    pub revision: Uuid,
+    pub title: Option<String>,
+    pub report_date: Option<chrono::NaiveDate>,
+}
+
+#[derive(Debug, Default)]
+pub struct MetadataPatch {
+    /// None keeps the stored value. Some(None) clears it.
+    pub title: Option<Option<String>>,
+    pub report_date: Option<Option<chrono::NaiveDate>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct MetadataTarget {
+    revision: Uuid,
+    doc_type: Option<String>,
+    cgm: bool,
+    status: String,
+}
+
+/// Resolve a target for a mutation using the actor's own grant. Keep scope, sensitivity and
+/// profile ownership ahead of version and lifecycle errors.
+pub async fn document_change_permission(
+    conn: &mut PgConnection,
+    principal: &crate::access::Principal,
+    profile_id: Uuid,
+    document_id: Uuid,
+    action: &str,
+    expected: Option<Uuid>,
+) -> Result<crate::access::Permission> {
+    let unknown = || crate::Error::NotFound("Unknown document.".into());
+    let permission = crate::access::lock_own_permission(conn, principal, profile_id)
+        .await
+        .map_err(|error| {
+            if matches!(error, crate::Error::AccessDenied { .. }) {
+                unknown()
+            } else {
+                error
+            }
+        })?;
+    if !permission.can(action) {
+        return Err(unknown());
+    }
+    let target = sqlx::query_as::<_, MetadataTarget>(
+        "select revision, doc_type, flags ? 'cgm_csv' as cgm, status
+         from document where id = $1 and profile_id = $2 for update",
+    )
+    .bind(document_id)
+    .bind(profile_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(unknown)?;
+    let scope = match target.doc_type.as_deref() {
+        Some("genomics") => "read:genome",
+        kind => scope_for(kind, target.cgm),
+    };
+    if !permission.has(scope) {
+        return Err(unknown());
+    }
+    if document_is_sensitive(conn, document_id).await? {
+        if !permission.may_read_sensitive(scope) {
+            return Err(unknown());
+        }
+        if scope == "read:genome" && principal.token_id.is_some() {
+            let majority = crate::access::majority(conn, permission.profile.household_id).await?;
+            if !permission.profile.genome_sensitive_agents
+                || permission.profile.is_minor(crate::access::today(), majority)
+            {
+                return Err(unknown());
+            }
+        }
+    }
+    if expected.is_some_and(|revision| revision != target.revision) {
+        return Err(crate::Error::Lifecycle(
+            "The document changed after it was selected.".into(),
+        ));
+    }
+    if target.status != "active" {
+        return Err(crate::Error::Lifecycle("The document is already retracted.".into()));
+    }
+    Ok(permission)
+}
+
+/// Correct only the title or report date, keeping the source document and extraction timestamps.
+pub async fn correct_metadata(
+    conn: &mut PgConnection,
+    principal: &crate::access::Principal,
+    profile_id: Uuid,
+    document_id: Uuid,
+    expected: Uuid,
+    patch: &MetadataPatch,
+    reason: &str,
+) -> Result<DocumentMetadata> {
+    document_change_permission(conn, principal, profile_id, document_id, "write", Some(expected)).await?;
+    if patch.title.is_none() && patch.report_date.is_none() {
+        return Err(crate::Error::Invalid(
+            "Supply a title or report date to correct.".into(),
+        ));
+    }
+    let reason = document_reason(reason)?;
+    let title = patch.title.as_ref().and_then(|title| title.as_deref()).map(str::trim);
+    if title.is_some_and(|title| title.is_empty() || title.chars().count() > 500 || title.contains('\0')) {
+        return Err(crate::Error::Invalid(
+            "The title must be between 1 and 500 characters.".into(),
+        ));
+    }
+    let metadata = sqlx::query_as(
+        "update document set title = case when $2 then $3 else title end,
+                             report_date = case when $4 then $5 else report_date end
+         where id = $1 returning profile_id, revision, title, report_date",
+    )
+    .bind(document_id)
+    .bind(patch.title.is_some())
+    .bind(title)
+    .bind(patch.report_date.is_some())
+    .bind(patch.report_date.flatten())
+    .fetch_one(&mut *conn)
+    .await?;
+
+    // Keep the reason with provenance. Audit records only opaque references.
+    let src = crate::provenance::create_src(
+        conn,
+        &crate::provenance::SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(document_id),
+            actor_kind: principal.actor_kind().into(),
+            actor_id: principal.user_id,
+            import_ref: Some(format!("document_revision:{expected}")),
+            label: Some(reason.into()),
+            ..crate::provenance::SrcIn::new("manual")
+        },
+    )
+    .await?;
+    let mut event = crate::audit::AuditEvent::new(principal.actor_kind(), "ui", "document_metadata_correct");
+    event.profile_id = Some(profile_id);
+    event.actor_id = principal.user_id;
+    event.token_id = principal.token_id;
+    event.resource_type = Some("document".into());
+    event.resource_ids = Some(vec![document_id.to_string()]);
+    event.src_ids = Some(vec![src]);
+    crate::audit::write_audit(conn, &event).await?;
+    Ok(metadata)
+}
+
+pub fn document_reason(reason: &str) -> Result<&str> {
+    let reason = reason.trim();
+    if reason.is_empty() || reason.chars().count() > 500 || reason.contains('\0') {
+        return Err(crate::Error::Invalid(
+            "Supply a reason between 1 and 500 characters.".into(),
+        ));
+    }
+    Ok(reason)
 }
 
 /// The blobs of a document that moved, and the owner they were stored for before.

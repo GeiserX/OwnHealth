@@ -139,7 +139,7 @@ async fn records_wearables_and_timeline() -> anyhow::Result<()> {
         )
         .await?;
     }
-    // The demo's samples age out of the summary and series windows as the clock advances.
+    // The demo seed ends on this date. Keep the rolling windows tied to the fixture.
     let as_of = "2026-11-07";
     let summary = check(
         &c,

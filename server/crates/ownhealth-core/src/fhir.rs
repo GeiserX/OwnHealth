@@ -11,6 +11,8 @@ use crate::observations::{EffectivePrecision, ObservationIn};
 use crate::pyjson::{py_date, py_isoformat, py_num};
 use crate::records::{AllergyIn, ConditionIn, ImmunizationIn, MedicationIn, ProcedureIn, VisitIn};
 
+pub mod versions;
+
 pub const UCUM: &str = "http://unitsofmeasure.org";
 
 /// `_drop_none`: leave out None, [] and {}.

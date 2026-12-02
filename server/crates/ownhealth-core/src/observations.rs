@@ -424,6 +424,29 @@ pub async fn supersede_observation_with_precision(
     reviewed_by: Option<Uuid>,
     effective_precision: EffectivePrecision,
 ) -> Result<Committed> {
+    supersede_observation_with_options(
+        conn,
+        old_id,
+        new,
+        src,
+        reason,
+        &CommitOptions {
+            reviewed_by,
+            effective_precision,
+            ..CommitOptions::new(accepted_by)
+        },
+    )
+    .await
+}
+
+pub(crate) async fn supersede_observation_with_options(
+    conn: &mut PgConnection,
+    old_id: Uuid,
+    new: &ObservationIn,
+    src: &SrcRef,
+    reason: &str,
+    options: &CommitOptions<'_>,
+) -> Result<Committed> {
     // One transaction (a savepoint inside the caller's): a failed insert must not leave the old
     // row superseded with nothing replacing it, and the row lock must hold until the update.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
@@ -439,11 +462,8 @@ pub async fn supersede_observation_with_precision(
         new,
         src,
         CommitOptions {
-            accepted_by,
-            status: "current",
-            reviewed_by,
             supersedes: Some(old_id),
-            effective_precision,
+            ..*options
         },
     )
     .await?;
