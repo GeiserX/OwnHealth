@@ -470,6 +470,7 @@ pub async fn match_observation(
     let date_only = |at: DateTime<Utc>| at.time() == chrono::NaiveTime::MIN;
     let mine = obs.effective_at.with_timezone(&Utc);
     let my_titre = crate::titre::parse_titre(&obs.printed_value);
+    let mut titre_review = None;
     for r in &rows {
         let their_lab: Option<String> = r.try_get("provider_name")?;
         if let (Some(a), Some(b)) = (lab, their_lab.as_deref())
@@ -525,38 +526,37 @@ pub async fn match_observation(
             .value_cmp
             .as_deref()
             .or_else(|| my_titre.as_ref().and_then(|t| t.comparator));
-        if their_cmp != my_cmp {
-            return Ok(ObservationMatch::Review {
-                observation_id: id,
-                reason: "comparator_differs".into(),
-            });
-        }
-        if same_time {
-            if my_titre.is_some() && their_titre.is_some() {
-                let their_range: Option<&str> = r.try_get("printed_ref_range")?;
-                let my_range = obs.printed_ref_range.as_deref();
-                let parse_titre = crate::titre::parse_titre;
-                let same_range = their_range == my_range
-                    || their_range
-                        .and_then(parse_titre)
-                        .zip(my_range.and_then(parse_titre))
-                        .is_some_and(|(a, b)| a == b);
-                let their_interpretation: Option<&str> = r.try_get("interpretation")?;
-                if !same_range || their_interpretation != obs.interpretation.as_deref() {
-                    return Ok(ObservationMatch::Review {
-                        observation_id: id,
-                        reason: "range_or_interpretation_differs".into(),
-                    });
-                }
+        let reason = if their_cmp != my_cmp {
+            "comparator_differs"
+        } else if !same_time {
+            "collection_time_unknown"
+        } else if my_titre.is_some() && their_titre.is_some() {
+            let their_range: Option<&str> = r.try_get("printed_ref_range")?;
+            let my_range = obs.printed_ref_range.as_deref();
+            let parse_titre = crate::titre::parse_titre;
+            let same_range = their_range == my_range
+                || their_range
+                    .and_then(parse_titre)
+                    .zip(my_range.and_then(parse_titre))
+                    .is_some_and(|(a, b)| a == b);
+            let their_interpretation: Option<&str> = r.try_get("interpretation")?;
+            if same_range && their_interpretation == obs.interpretation.as_deref() {
+                return Ok(ObservationMatch::Same { observation_id: id });
             }
+            "range_or_interpretation_differs"
+        } else {
             return Ok(ObservationMatch::Same { observation_id: id });
-        }
-        return Ok(ObservationMatch::Review {
+        };
+        let review = ObservationMatch::Review {
             observation_id: id,
-            reason: "collection_time_unknown".into(),
-        });
+            reason: reason.into(),
+        };
+        if my_titre.is_none() {
+            return Ok(review);
+        }
+        titre_review.get_or_insert(review);
     }
-    Ok(ObservationMatch::New)
+    Ok(titre_review.unwrap_or(ObservationMatch::New))
 }
 
 /// Add one more provenance link to an observation (level 3 "same"). Idempotent.
