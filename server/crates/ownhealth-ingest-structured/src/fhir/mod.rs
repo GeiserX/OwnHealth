@@ -815,8 +815,9 @@ impl Run<'_> {
         Ok(hit.is_some())
     }
 
-    /// (skip, superseded candidate). Same JSON imported before: skip. Changed at the same issuer: a
-    /// conflict check naming the version it would replace. Another issuer's id: a separate fact.
+    /// (skip, superseded candidate). Same JSON from the same issuer: skip. Changed at the same issuer: a
+    /// conflict check naming the version it would replace, even when another issuer already holds the
+    /// new JSON. Same JSON only from another issuer: skip. Another issuer's id otherwise: a separate fact.
     /// `medicine` is the (name, code) a medication read from the Medication it references: the stored
     /// JSON is the request alone, so a changed Medication behind an unchanged request is a change too.
     async fn dedupe(
@@ -850,7 +851,8 @@ impl Run<'_> {
             false,
         )
         .await?;
-        if existing.iter().any(|version| version.same_json) {
+        // the issuer's own versions decide first: another issuer's copy never hides its update
+        if existing.iter().any(|version| version.same_issuer && version.same_json) {
             return Ok((true, None));
         }
         if let Some(version) = existing.iter().find(|version| version.same_issuer) {
@@ -859,6 +861,9 @@ impl Run<'_> {
                 ..Check::fail("upstream_version", "conflict")
             });
             return Ok((false, Some(version.id)));
+        }
+        if existing.iter().any(|version| version.same_json) {
+            return Ok((true, None));
         }
         Ok((false, None))
     }
@@ -1527,8 +1532,13 @@ async fn accept_fhir_item(
         .cloned()
         .unwrap_or_default();
     let received = data.clone();
+    // a reviewer edits columns, never the resource itself
     if let Some(Value::Object(e)) = edits {
-        data.extend(e.clone());
+        data.extend(
+            e.iter()
+                .filter(|(k, _)| k.as_str() != "fhir")
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
     }
     let edited = data != received;
     let mut record = RecordIn::from_json(kind, Value::Object(data))?;
@@ -1593,8 +1603,13 @@ async fn accept_family_item(
         .cloned()
         .unwrap_or_default();
     let received = data.clone();
+    // a reviewer edits columns, never the resource itself
     if let Some(Value::Object(e)) = edits {
-        data.extend(e.clone());
+        data.extend(
+            e.iter()
+                .filter(|(k, _)| k.as_str() != "fhir")
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
     }
     let edited = data != received;
     if edited {
