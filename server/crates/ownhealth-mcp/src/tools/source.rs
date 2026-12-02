@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
+use super::records::{SourceDocumentGate, providers_allow_sources};
 use super::{Answer, Call, ToolResult, ToolSpec, parse_iso_datetime};
 use crate::envelope::{ToolError, z_time};
 use crate::gate::{self, PageRefusal, READ_SCOPES, Why};
@@ -142,6 +143,14 @@ pub(crate) fn is_profile_source(id: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
+fn requires_provider_gate(kind: Option<&str>, has_document: bool, facts: &[Map<String, Value>]) -> bool {
+    matches!(kind, Some("device" | "apple_health"))
+        || has_document
+        || facts
+            .iter()
+            .any(|fact| fact.get("table").and_then(Value::as_str) == Some("observation"))
+}
+
 pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) -> ToolResult<Answer> {
     if is_profile_source(src_id) {
         return super::profiles::resolve_source(call, src_id).await;
@@ -175,9 +184,21 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
             return Err(unknown().into());
         }
     }
+    let kind = resolved.src.get("kind").and_then(Value::as_str);
+    if requires_provider_gate(kind, resolved.document.is_some(), &resolved.facts) {
+        // Device and proposal citations also require file access. Other citations use the
+        // source's category and page-text checks below.
+        let documents = match kind {
+            Some("device" | "agent_proposal") => SourceDocumentGate::File,
+            _ => SourceDocumentGate::Provider,
+        };
+        if !providers_allow_sources(call.conn, &perm, &[src_id.to_string()], documents).await? {
+            return Err(unknown().into());
+        }
+    }
     call.perm = Some(perm.clone());
     let g = call.gate()?;
-    let hidden = gate::hidden_reasons(&mut *call.conn, &perm, g, &[src_id.to_string()]).await?;
+    let hidden = gate::hidden_reasons_for(&mut *call.conn, &perm, g, &[src_id.to_string()], true).await?;
     if let Some(why) = hidden.get(src_id) {
         if let Why::Scope(label) = why
             && label != "genome"
@@ -444,4 +465,30 @@ pub async fn get_source(call: &mut Call<'_>) -> ToolResult<Answer> {
     let src_id = call.arg_str("src_id").unwrap_or_default().to_string();
     let include_text = call.args.get("include_text").is_some_and(crate::envelope::truthy);
     source_data(call, &src_id, include_text).await
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[test]
+    fn observation_citations_always_require_provider_policy() {
+        let observation = [Map::from_iter([("table".into(), json!("observation"))])];
+        for kind in ["agent_proposal", "manual", "fhir_import", "device"] {
+            assert!(requires_provider_gate(Some(kind), false, &observation), "{kind}");
+        }
+        assert!(requires_provider_gate(Some("device"), false, &[]));
+        assert!(!requires_provider_gate(
+            Some("manual"),
+            false,
+            &[Map::from_iter([("table".into(), json!("note"))])]
+        ));
+    }
+
+    #[test]
+    fn apple_health_clinical_sources_check_the_provider_policy() {
+        let clinical_fact = [Map::from_iter([("table".into(), json!("condition"))])];
+        assert!(!requires_provider_gate(Some("manual"), false, &clinical_fact));
+        assert!(requires_provider_gate(Some("apple_health"), false, &clinical_fact));
+    }
 }

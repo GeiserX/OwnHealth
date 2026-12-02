@@ -155,6 +155,7 @@ async fn tools_list_follows_scopes() -> R {
                 "get_source",
                 "get_timeline",
                 "list_profiles",
+                "list_records",
                 "search_observations",
                 "get_trend",
                 "check_drug",

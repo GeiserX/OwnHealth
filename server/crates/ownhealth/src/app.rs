@@ -104,9 +104,7 @@ pub async fn sweep_unkeyed(rt: &Runtime) {
     }
 }
 
-/// `sweep_spools` and `sweep_unkeyed` every 10 minutes until `stop`: a spool a killed process left
-/// goes about an hour later, not only at the next start, and a sealed file landed after its key went
-/// within 10 minutes.
+/// Clean abandoned spools, unkeyed files and expired assistant staging every 10 minutes.
 pub fn spool_sweeper(rt: &Runtime, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
     let rt = rt.clone();
     tokio::spawn(async move {
@@ -117,6 +115,13 @@ pub fn spool_sweeper(rt: &Runtime, mut stop: watch::Receiver<bool>) -> JoinHandl
                 _ = every.tick() => {
                     sweep_spools(&rt);
                     sweep_unkeyed(&rt).await;
+                    let cleared = async {
+                        let mut conn = rt.pool.acquire().await?;
+                        ownhealth_core::documents::import_transfer::clear_expired(&mut conn, None).await
+                    };
+                    if let Err(error) = cleared.await {
+                        tracing::warn!(%error, "could not clear expired import transfers");
+                    }
                 }
                 _ = stop.changed() => return,
             }

@@ -1,19 +1,42 @@
-//! The v2 procedure view and its proposal targets.
+//! Clinical record versions and structured observations on the v2 read and review surfaces.
 
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+mod changes;
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{NaiveDate, SecondsFormat};
+use ownhealth_core::access::{Permission, Principal};
+use ownhealth_core::lifecycle::VersionView;
+use ownhealth_core::observations::{Observation, category_scope, list_observation_versions};
+use ownhealth_core::records::{editable_fields, list_record_versions, visible_labels_at};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source, visible_v2_rows};
 use crate::v2_contract as v2;
 
+pub(super) use changes::DOMAINS;
+
+const CLINICAL_SCOPE: &str = "read:records";
+const OBSERVATION_SCOPES: &[&str] = &["read:labs", "read:vitals", "read:wearables"];
+const KINDS: &[&str] = &[
+    "condition",
+    "medication",
+    "allergy",
+    "immunization",
+    "procedure",
+    "visit",
+    "observation",
+];
+
 pub static SPEC: ToolSpec = ToolSpec {
     name: "list_records",
     title: "Clinical records",
-    description: "List or read procedures with their current revision and source citation.",
+    description: "List or read clinical records and observations with their revisions and source citations.",
     input_schema,
-    any_scope: &["read:records"],
+    any_scope: &[CLINICAL_SCOPE, "read:labs", "read:vitals", "read:wearables"],
     all_scopes: &[],
     profile_bound: true,
     read_only: true,
@@ -23,7 +46,7 @@ fn input_schema() -> Value {
     let mut properties = v2::collection_properties();
     properties.extend([
         ("profile".into(), v2::id_schema()),
-        ("kind".into(), json!({"type": "string", "enum": ["procedure"]})),
+        ("kind".into(), json!({"type": "string", "enum": KINDS})),
         ("id".into(), v2::id_schema()),
         ("from".into(), json!({"type": "string", "format": "date"})),
         ("to".into(), json!({"type": "string", "format": "date"})),
@@ -45,7 +68,7 @@ pub fn data_schema() -> Value {
         "type": "object",
         "required": ["kind", "records"],
         "properties": {
-            "kind": {"const": "procedure"},
+            "kind": {"enum": KINDS},
             "records": {
                 "type": "array",
                 "items": {
@@ -68,46 +91,219 @@ pub fn data_schema() -> Value {
     })
 }
 
-#[derive(sqlx::FromRow)]
-struct ProcedureRow {
-    id: Uuid,
-    text: String,
-    code_system: Option<String>,
-    code: Option<String>,
-    performed: Option<NaiveDate>,
-    effective_at: Option<DateTime<Utc>>,
-    recorded_at: DateTime<Utc>,
-    lifecycle: String,
-    sensitivity: Vec<String>,
-    src_id: String,
-    src_kind: String,
+fn unknown() -> crate::envelope::ToolError {
+    crate::envelope::ToolError::fix(
+        "unknown",
+        "This record or source is unavailable.",
+        "Use a record or source this token can read.",
+    )
 }
 
-impl ProcedureRow {
-    fn view(&self, handle: &str, version: String) -> ToolResult<Value> {
-        let origin = source::origin_for_kind(Some(&self.src_kind));
-        let mut fields = Map::from_iter([
-            ("text".into(), untrusted(Some(&self.text), origin)?),
-            ("performed".into(), json!(self.performed)),
-            ("sensitivity".into(), json!(self.sensitivity)),
-        ]);
-        for (key, value) in [("code_system", &self.code_system), ("code", &self.code)] {
-            if let Some(value) = value {
-                fields.insert(key.into(), untrusted(Some(value), origin)?);
+fn observation_access(perm: &Permission) -> bool {
+    OBSERVATION_SCOPES.iter().any(|scope| perm.has(scope))
+}
+
+fn wire_category(category: &str) -> &'static str {
+    match category_scope(category) {
+        "read:vitals" => "vital",
+        "read:wearables" => "wearable",
+        _ => "lab",
+    }
+}
+
+fn text_field(value: &Value, origin: &str) -> ToolResult<Value> {
+    if let Some(text) = value.as_str() {
+        return Ok(untrusted(Some(text), origin)?);
+    }
+    Ok(value.clone())
+}
+
+fn clinical_fields(kind: &str, row: &Map<String, Value>, origin: &str) -> ToolResult<Map<String, Value>> {
+    let mut fields = Map::new();
+    for key in editable_fields(kind)? {
+        let Some(value) = row.get(key) else { continue };
+        let shown = match key {
+            "effective_at" => continue, // Common row metadata.
+            "clinical_status"
+                if !value.as_str().is_some_and(|status| {
+                    let statuses = if kind == "condition" {
+                        ownhealth_core::records::CONDITION_STATUSES
+                    } else {
+                        ownhealth_core::records::ALLERGY_STATUSES
+                    };
+                    statuses.contains(&status)
+                }) =>
+            {
+                text_field(value, origin)?
             }
+            "verification_status"
+                if kind == "allergy"
+                    && !value
+                        .as_str()
+                        .is_some_and(|status| ownhealth_core::fhir::ALLERGY_VERIFICATION.contains(&status)) =>
+            {
+                text_field(value, origin)?
+            }
+            "kind"
+            | "clinical_status"
+            | "verification_status"
+            | "med_status"
+            | "criticality"
+            | "decision"
+            | "sensitivity"
+            | "dose_number"
+            | "period_start"
+            | "period_end"
+            | "onset"
+            | "abatement"
+            | "started"
+            | "stopped"
+            | "decision_on"
+            | "occurred"
+            | "performed" => value.clone(),
+            "codes" if value.is_array() => {
+                let codes = value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|code| {
+                        code.as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter(|(name, _)| matches!(name.as_str(), "system" | "code" | "display"))
+                            .map(|(name, value)| Ok((name.clone(), text_field(value, origin)?)))
+                            .collect::<ToolResult<Map<_, _>>>()
+                            .map(Value::Object)
+                    })
+                    .collect::<ToolResult<Vec<_>>>()?;
+                json!(codes)
+            }
+            _ => text_field(value, origin)?,
+        };
+        if !shown.is_null() || key == "performed" {
+            fields.insert(key.into(), shown);
         }
-        let mut view = json!({
-            "id": handle,
-            "version": version,
-            "lifecycle": self.lifecycle,
-            "recorded_at": self.recorded_at.to_rfc3339_opts(SecondsFormat::Micros, true),
-            "fields": fields,
-            "src": self.src_id,
-        });
-        if let Some(time) = self.effective_at {
-            view["effective_at"] = json!(time);
+    }
+    Ok(fields)
+}
+
+fn observation_timing(row: &Observation) -> Value {
+    row.effective_at_with_offset().map_or_else(
+        || json!({"date": row.local_date()}),
+        |instant| json!({"effective_at": instant}),
+    )
+}
+
+fn observation_fields(row: &Observation, origin: &str) -> ToolResult<Value> {
+    let mut fields = json!({
+        "name": untrusted(Some(&row.printed_name), origin)?,
+        "value": untrusted(Some(&row.printed_value), origin)?,
+        "category": wire_category(&row.category),
+        "timing": observation_timing(row),
+    });
+    for (key, text) in [
+        ("unit", row.printed_unit.as_deref()),
+        ("loinc", row.loinc.as_deref()),
+        ("value_code", row.value_code.as_deref()),
+    ] {
+        if let Some(text) = text {
+            fields[key] = untrusted(Some(text), origin)?;
         }
-        Ok(view)
+    }
+    if let Some(value) = row.value_canonical {
+        fields["value_canonical"] = json!(value.to_string());
+    }
+    if let Some(unit) = &row.unit_canonical {
+        fields["unit_canonical"] = json!(unit);
+    }
+    Ok(fields)
+}
+
+#[derive(sqlx::FromRow)]
+struct RecordSource {
+    id: String,
+    kind: String,
+    document_id: Option<Uuid>,
+    import_ref: Option<String>,
+}
+
+async fn sources(conn: &mut PgConnection, ids: &[String]) -> ownhealth_core::Result<HashMap<String, RecordSource>> {
+    let rows =
+        sqlx::query_as::<_, RecordSource>("select id, kind, document_id, import_ref from src where id = any($1)")
+            .bind(ids)
+            .fetch_all(conn)
+            .await?;
+    Ok(rows.into_iter().map(|row| (row.id.clone(), row)).collect())
+}
+
+async fn document_provider_visible(conn: &mut PgConnection, document_id: Uuid) -> ownhealth_core::Result<bool> {
+    let document: Option<(bool, Option<String>)> = sqlx::query_as(
+        "select coalesce(doc_type = 'wearables' or flags ? 'cgm_csv', false),          coalesce(flags #>> '{cgm_csv,vendor}', flags->>'provider',          case when flags ? 'fit' then 'fit' when flags ? 'gadgetbridge' then 'gadgetbridge' end)          from document where id = $1",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((wearable, provider)) = document else {
+        return Ok(false);
+    };
+    if !wearable {
+        return Ok(true);
+    }
+    if provider
+        .as_deref()
+        .is_some_and(|provider| !ownhealth_core::providers::served(provider))
+    {
+        return Ok(false);
+    }
+    let providers: Vec<String> = sqlx::query_scalar(
+        "select distinct s.provider from wearable_sample w join wearable_source s on s.id = w.source_id          where w.document_id = $1",
+    )
+    .bind(document_id)
+    .fetch_all(conn)
+    .await?;
+    Ok((provider.is_some() || !providers.is_empty()) && providers.iter().all(|p| ownhealth_core::providers::served(p)))
+}
+
+pub(crate) async fn document_visible(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    document_id: Uuid,
+) -> ownhealth_core::Result<bool> {
+    Ok(
+        ownhealth_core::documents::file_opens(&mut *conn, perm, document_id).await?
+            && document_provider_visible(conn, document_id).await?,
+    )
+}
+
+fn source_provider_visible(source: &RecordSource, device: bool, document_id: Option<Uuid>) -> bool {
+    if source.kind == "apple_health" {
+        return ownhealth_core::providers::served("apple_health");
+    }
+    if source.kind != "device" && !device {
+        return true;
+    }
+    match source
+        .import_ref
+        .as_deref()
+        .and_then(|reference| reference.split([':', '#', '/']).next())
+    {
+        Some(provider) if ownhealth_core::providers::policy().providers.contains_key(provider) => {
+            ownhealth_core::providers::served(provider)
+        }
+        _ => document_id.is_some(),
+    }
+}
+
+struct RecordView {
+    id: Uuid,
+    src: String,
+    date: Option<NaiveDate>,
+    row: Value,
+}
+
+impl RecordView {
+    fn new(id: Uuid, src: String, date: Option<NaiveDate>, row: Value) -> Self {
+        Self { id, src, date, row }
     }
 }
 
@@ -120,6 +316,216 @@ fn sort_key(row: &Value) -> (&str, &str) {
 
 fn key(row: &Value) -> Value {
     json!([row["recorded_at"], row["id"]])
+}
+
+fn handle(secret: &str, principal: &Principal, kind: &str, id: Uuid) -> String {
+    v2::record_handle(secret, principal, kind, id)
+}
+
+fn field_date(value: Option<&Value>) -> Option<NaiveDate> {
+    let text = value?.as_str()?;
+    v2::date(text).or_else(|| v2::instant(text).map(|time| time.date_naive()))
+}
+
+async fn clinical_views(call: &mut Call<'_>, kind: &str, perm: &Permission) -> ToolResult<Vec<RecordView>> {
+    let rows = list_record_versions(
+        &mut *call.conn,
+        kind,
+        perm.profile.id,
+        call.as_of.at_utc(),
+        perm.may_read_sensitive(CLINICAL_SCOPE),
+        VersionView::All,
+    )
+    .await?;
+    let src_ids: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row["src_id"].as_str().map(str::to_owned))
+        .collect();
+    let sources = sources(call.conn, &src_ids).await?;
+    let secret = &call.rt.settings.secret_key;
+    let effective_field = match kind {
+        "condition" => "onset",
+        "medication" => "started",
+        "immunization" => "occurred",
+        "procedure" => "performed",
+        "visit" => "period_start",
+        _ => "effective_at",
+    };
+    let mut views = Vec::with_capacity(rows.len());
+    let mut docs = HashMap::new();
+    for row in rows {
+        let id = serde_json::from_value(row["id"].clone()).map_err(ownhealth_core::Error::from)?;
+        let Some(src) = row["src_id"].as_str().and_then(|id| sources.get(id)) else {
+            continue;
+        };
+        if !visible_source_doc(call.conn, Some(perm), src.document_id, &mut docs).await?
+            || !source_provider_visible(src, false, src.document_id)
+        {
+            continue;
+        }
+        let recorded = row["recorded_at"]
+            .as_str()
+            .and_then(v2::instant)
+            .ok_or_else(|| ownhealth_core::Error::Invalid("Invalid stored record timestamp".into()))?;
+        let date = field_date(row.get(effective_field))
+            .or_else(|| field_date(row.get("effective_at")))
+            .or_else(|| (kind != "procedure").then(|| recorded.date_naive()));
+        let mut view = json!({
+            "id": handle(secret, call.principal, kind, id),
+            "version": v2::record_version(secret, call.principal, kind, id),
+            "lifecycle": row["status"],
+            "recorded_at": recorded.to_rfc3339_opts(SecondsFormat::Micros, true),
+            "fields": clinical_fields(kind, &row, source::origin_for_kind(Some(&src.kind)))?,
+            "src": src.id,
+        });
+        if !row["effective_at"].is_null() {
+            view["effective_at"] = row["effective_at"].clone();
+        }
+        if let Some(document) = src.document_id {
+            view["fields"]["document_id"] = json!(handle(secret, call.principal, "document", document));
+        }
+        views.push(RecordView::new(id, src.id.clone(), date, view));
+    }
+    Ok(views)
+}
+
+async fn visible_source_doc(
+    conn: &mut PgConnection,
+    file_permission: Option<&Permission>,
+    id: Option<Uuid>,
+    cache: &mut HashMap<Uuid, bool>,
+) -> ownhealth_core::Result<bool> {
+    let Some(id) = id else { return Ok(true) };
+    if let Some(visible) = cache.get(&id) {
+        return Ok(*visible);
+    }
+    let visible = match file_permission {
+        Some(perm) => document_visible(conn, perm, id).await?,
+        None => document_provider_visible(conn, id).await?,
+    };
+    cache.insert(id, visible);
+    Ok(visible)
+}
+
+async fn observation_views(call: &mut Call<'_>, perm: &Permission) -> ToolResult<Vec<RecordView>> {
+    let rows = list_observation_versions(call.conn, perm, call.as_of.at_utc(), VersionView::All).await?;
+    let ids: Vec<_> = rows.iter().map(|row| row.src_id.clone()).collect();
+    let sources = sources(call.conn, &ids).await?;
+    let secret = &call.rt.settings.secret_key;
+    let mut views = Vec::with_capacity(rows.len());
+    let visible = visible_source_ids(call.conn, perm, &ids, &sources, SourceDocumentGate::File).await?;
+    for row in rows {
+        let Some(src) = sources.get(&row.src_id) else { continue };
+        if !visible.contains(&row.src_id) {
+            continue;
+        }
+        let mut view = json!({
+            "id": handle(secret, call.principal, "observation", row.id),
+            "version": v2::record_version(secret, call.principal, "observation", row.id),
+            "lifecycle": row.status,
+            "recorded_at": row.recorded_at.to_rfc3339_opts(SecondsFormat::Micros, true),
+            "fields": observation_fields(&row, source::origin_for_kind(Some(&src.kind)))?,
+            "src": row.src_id,
+        });
+        if let Some(time) = row.effective_at_with_offset() {
+            view["effective_at"] = json!(time);
+        }
+        if let Some(document) = row.document_id.or(src.document_id) {
+            view["fields"]["document_id"] = json!(handle(secret, call.principal, "document", document));
+        }
+        let date = row.local_date();
+        views.push(RecordView::new(row.id, row.src_id, Some(date), view));
+    }
+    Ok(views)
+}
+
+#[derive(sqlx::FromRow)]
+struct LinkedNote {
+    id: Uuid,
+    attach_to: String,
+    body: String,
+    author_kind: String,
+    src_id: String,
+}
+
+async fn add_links(
+    call: &mut Call<'_>,
+    perm: &Permission,
+    kind: &str,
+    records: &mut [Value],
+    backing: &HashMap<String, (Uuid, Option<NaiveDate>, String)>,
+) -> ToolResult<()> {
+    let secret = &call.rt.settings.secret_key;
+    if kind == "medication" {
+        let ids: Vec<_> = records
+            .iter()
+            .filter_map(|row| backing.get(row["id"].as_str()?))
+            .map(|row| row.0)
+            .collect();
+        let labels: HashMap<_, _> = visible_labels_at(call.conn, perm, &ids, call.as_of.at_utc())
+            .await?
+            .into_iter()
+            .collect();
+        for row in records.iter_mut() {
+            let Some((id, _, _)) = row["id"].as_str().and_then(|id| backing.get(id)) else {
+                continue;
+            };
+            let mut handles = Vec::new();
+            for &doc in labels.get(id).into_iter().flatten() {
+                if document_provider_visible(call.conn, doc).await? {
+                    handles.push(handle(secret, call.principal, "document", doc));
+                }
+            }
+            if !handles.is_empty() {
+                row["fields"]["label_document_ids"] = json!(handles);
+            }
+        }
+    }
+    if !perm.has("read:summary") || records.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = records
+        .iter()
+        .filter_map(|row| backing.get(row["id"].as_str()?))
+        .map(|row| &row.2)
+        .collect();
+    let mut notes = sqlx::query_as::<_, LinkedNote>(
+        "select id, attach_to, body, author_kind, src_id from note \
+         where profile_id = $1 and attach_to = any($2) and src_id is not null and status = 'current' \
+         and recorded_at <= $3 and ($4 or sensitivity = '{}') order by recorded_at desc, id",
+    )
+    .bind(perm.profile.id)
+    .bind(&ids)
+    .bind(call.as_of.at_utc())
+    .bind(perm.may_read_sensitive("read:summary"))
+    .fetch_all(&mut *call.conn)
+    .await?;
+    let note_sources: Vec<_> = notes.iter().map(|note| note.src_id.clone()).collect();
+    let policy = call.gate()?;
+    let visible = visible_note_source_ids(call.conn, perm, policy, &note_sources).await?;
+    notes.retain(|note| visible.contains(&note.src_id));
+    for row in records {
+        let Some(src) = row["src"].as_str() else { continue };
+        let linked: Vec<_> = notes.iter().filter(|note| note.attach_to == src).collect();
+        if kind == "observation"
+            && let Some(note) = linked.first()
+        {
+            let origin = match note.author_kind.as_str() {
+                "agent" => "agent_note",
+                "person" => "person_note",
+                _ => "fhir_note",
+            };
+            row["fields"]["note"] = untrusted(Some(&note.body), origin)?;
+        }
+        let handles: Vec<_> = linked
+            .into_iter()
+            .map(|note| handle(secret, call.principal, "note", note.id))
+            .collect();
+        if !handles.is_empty() {
+            row["fields"]["note_ids"] = json!(handles);
+        }
+    }
+    Ok(())
 }
 
 pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
@@ -138,39 +544,38 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
         .map(serde_json::from_value)
         .transpose()
         .map_err(|_| v2::bad_cursor())?;
-    let perm = call.perm()?;
-    let profile = perm.profile.id;
-    let include_sensitive = perm.may_read_sensitive("read:records");
-    let rows = sqlx::query_as::<_, ProcedureRow>(
-        "select p.id, p.text, p.code_system, p.code, p.performed, p.effective_at, p.recorded_at, \
-         case when p.superseded_at > $2 then 'current' else p.status end as lifecycle, \
-         p.sensitivity, p.src_id, s.kind as src_kind \
-         from procedure p join src s on s.id = p.src_id \
-         where p.profile_id = $1 and p.recorded_at <= $2 and p.status <> 'provisional' \
-         and ($3 or cardinality(p.sensitivity) = 0)",
-    )
-    .bind(profile)
-    .bind(call.as_of.at_utc())
-    .bind(include_sensitive)
-    .fetch_all(&mut *call.conn)
-    .await?;
+    let perm = call.perm()?.clone();
+    let kind = KINDS
+        .iter()
+        .copied()
+        .find(|kind| Some(*kind) == call.arg_str("kind"))
+        .ok_or_else(v2::bad_input)?;
+    let views = if kind == "observation" {
+        if !observation_access(&perm) {
+            return Err(v2::scope_missing().into());
+        }
+        observation_views(call, &perm).await?
+    } else {
+        if !perm.has(CLINICAL_SCOPE) {
+            return Err(v2::scope_missing().into());
+        }
+        clinical_views(call, kind, &perm).await?
+    };
 
-    let secret = &call.rt.settings.secret_key;
-    let mut records = Vec::with_capacity(rows.len());
-    let mut backing = std::collections::HashMap::new();
-    for row in rows {
-        let handle = v2::record_handle(secret, call.principal, "procedure", row.id);
-        let version = v2::record_version(secret, call.principal, "procedure", row.id);
-        records.push(row.view(&handle, version)?);
-        let date = row.performed.or_else(|| row.effective_at.map(|time| time.date_naive()));
-        backing.insert(handle, (row.id, date));
+    let mut backing = HashMap::new();
+    let mut rows = Vec::with_capacity(views.len());
+    for view in views {
+        if let Some(handle) = view.row["id"].as_str() {
+            backing.insert(handle.to_owned(), (view.id, view.date, view.src));
+            rows.push(view.row);
+        }
     }
-    let (mut records, withheld) = visible_v2_rows(call, records).await?;
+    let (mut records, withheld) = visible_v2_rows(call, rows).await?;
     let wanted = call.arg_str("id");
     let lifecycle = call.arg_str("lifecycle").unwrap_or("current");
     records.retain(|row| {
         let (when, id) = sort_key(row);
-        let date = backing.get(id).and_then(|(_, date)| *date);
+        let date = backing.get(id).and_then(|(_, date, _)| *date);
         wanted.is_none_or(|wanted| wanted == id)
             && (lifecycle == "all" || (lifecycle == "current") == (row["lifecycle"] == "current"))
             && from.is_none_or(|from| date.is_some_and(|date| date >= from))
@@ -180,12 +585,7 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
             })
     });
     if wanted.is_some() && records.is_empty() {
-        return Err(crate::envelope::ToolError::fix(
-            "unknown",
-            "This record is unavailable.",
-            "Use a record ID from list_records.",
-        )
-        .into());
+        return Err(unknown().into());
     }
     records.sort_unstable_by(|a, b| {
         let (a_when, a_id) = sort_key(a);
@@ -195,16 +595,17 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
     let limit = v2::collection_limit(&call.args);
     let more = records.len() > limit;
     records.truncate(limit);
+    add_links(call, &perm, kind, &mut records, &backing).await?;
     let audit = records
         .iter()
         .filter_map(|row| {
             let handle = row["id"].as_str()?;
-            backing.get(handle).map(|(id, _)| (handle.to_owned(), *id))
+            backing.get(handle).map(|(id, _, _)| (handle.to_owned(), *id))
         })
         .collect();
 
     let mut answer = Answer::new(Map::from_iter([
-        ("kind".into(), json!("procedure")),
+        ("kind".into(), json!(kind)),
         ("records".into(), json!(records)),
     ]));
     answer.pageable = Some("records");
@@ -213,4 +614,111 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
     answer.withheld = Some(Value::Object(withheld.as_map()));
     answer.prune = false;
     Ok(answer)
+}
+
+#[derive(sqlx::FromRow)]
+struct RetainedObservationSource {
+    root: String,
+    source_id: String,
+    document_id: Option<Uuid>,
+    source_kind: String,
+    supersedes: Option<Uuid>,
+    kind: String,
+    source_document: Option<Uuid>,
+    import_ref: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SourceDocumentGate {
+    File,
+    Provider,
+}
+
+async fn visible_source_ids(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    ids: &[String],
+    sources: &HashMap<String, RecordSource>,
+    document_gate: SourceDocumentGate,
+) -> ownhealth_core::Result<HashSet<String>> {
+    let file_permission = matches!(document_gate, SourceDocumentGate::File).then_some(perm);
+    // A device correction can have its own proposal source and no document. The original
+    // device provider still decides visibility, even after more than one correction.
+    let retained = sqlx::query_as::<_, RetainedObservationSource>(
+        "with recursive retained as ( \
+           select o.src_id as root, o.src_id as source_id, o.document_id, o.source_kind, o.supersedes, \
+                  s.kind, s.document_id as source_document, s.import_ref \
+             from observation o join src s on s.id = o.src_id where o.src_id = any($1) and o.profile_id = $2 \
+           union all \
+           select r.root, o.src_id, o.document_id, o.source_kind, o.supersedes, s.kind, s.document_id, s.import_ref \
+             from retained r join observation o on o.id = r.supersedes join src s on s.id = o.src_id \
+            where o.profile_id = $2 and r.source_kind = 'device' and r.kind in ('agent_proposal', 'manual') \
+         ) select * from retained",
+    )
+    .bind(ids)
+    .bind(perm.profile.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut visible = HashSet::new();
+    let mut checked_docs = HashMap::new();
+    for src in sources.values() {
+        if source_provider_visible(src, false, src.document_id)
+            && visible_source_doc(conn, file_permission, src.document_id, &mut checked_docs).await?
+        {
+            visible.insert(src.id.clone());
+        }
+    }
+    for row in retained {
+        if !visible.contains(&row.root) {
+            continue;
+        }
+        let source = RecordSource {
+            id: row.source_id,
+            kind: row.kind,
+            document_id: row.source_document,
+            import_ref: row.import_ref,
+        };
+        let delegates = row.source_kind == "device"
+            && matches!(source.kind.as_str(), "agent_proposal" | "manual")
+            && row.supersedes.is_some();
+        if (!delegates
+            && !source_provider_visible(
+                &source,
+                row.source_kind == "device",
+                row.document_id.or(source.document_id),
+            ))
+            || !visible_source_doc(conn, file_permission, source.document_id, &mut checked_docs).await?
+            || !visible_source_doc(conn, file_permission, row.document_id, &mut checked_docs).await?
+        {
+            visible.remove(&row.root);
+        }
+    }
+    Ok(visible)
+}
+
+async fn visible_note_source_ids(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: crate::gate::GenomeGate,
+    ids: &[String],
+) -> ownhealth_core::Result<HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let hidden = crate::gate::hidden_v2_reasons(conn, perm, policy, ids, None).await?;
+    let allowed: Vec<_> = ids.iter().filter(|id| !hidden.contains_key(*id)).cloned().collect();
+    let sources = sources(conn, &allowed).await?;
+    visible_source_ids(conn, perm, &allowed, &sources, SourceDocumentGate::File).await
+}
+
+/// Apply provider withholding to a citation or evidence submitted by handle.
+pub(super) async fn providers_allow_sources(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    ids: &[String],
+    document_gate: SourceDocumentGate,
+) -> ownhealth_core::Result<bool> {
+    let sources = sources(conn, ids).await?;
+    let visible = visible_source_ids(conn, perm, ids, &sources, document_gate).await?;
+    Ok(sources.keys().all(|id| visible.contains(id)))
 }

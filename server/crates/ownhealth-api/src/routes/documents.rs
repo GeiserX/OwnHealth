@@ -32,7 +32,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ownhealth_core::access::{Permission, Principal, ProfileRef, effective_permission, require};
+use ownhealth_core::access::{Permission, Principal, ProfileRef, effective_permission, lock_own_permission, require};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{document_is_sensitive, scope_for, scope_sql, sensitive_document_sql};
@@ -46,7 +46,7 @@ use uuid::Uuid;
 
 use crate::Caller;
 use crate::error::ApiError;
-use crate::routes::auth::{Fail, R};
+use crate::routes::auth::R;
 use crate::validate::{Errors, Params, body_str, json_object, param, uuid_path};
 
 pub fn router() -> Router<Runtime> {
@@ -696,20 +696,46 @@ async fn assign(
     let mut e = Errors::new();
     let profile = body_str(&mut e, &body, "profile");
     e.done()?;
-    let profile = profile.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
-    // Take the CGM or Garmin export lock before the row, in the order its importer uses.
-    ownhealth_ingest_structured::retract::lock_export_of(&mut tx, document_id).await?;
-    // The row lock first: a move running at the same time commits before the owner is read here, so
-    // the permission check and the re-key (in assign_document) both see the owner it left.
-    ownhealth_core::documents::lock_owner(&mut tx, document_id).await?;
-    let doc = visible_document(&mut tx, principal, document_id, None, false).await?;
-    doc.may_change("import", "import on this profile")?;
-    let target = caller.require(&mut tx, &profile, None, Some("import")).await?;
-    // it re-keys the files and queues the removal of the old copies in this transaction
-    let job_id = ownhealth_ingest_pdf::assign_document(
+    let result = reassign_document(
         &mut tx,
         &rt.blobs,
+        principal,
+        document_id,
+        profile.as_deref().unwrap_or_default(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(result))
+}
+
+/// Move a document with import authority on both profiles and keep the blob rekey and job in the
+/// caller's transaction.
+pub async fn reassign_document(
+    conn: &mut PgConnection,
+    blobs: &ownhealth_core::blobs::BlobStore,
+    principal: &Principal,
+    document_id: Uuid,
+    profile: &str,
+) -> R<Value> {
+    // Take the CGM or Garmin export lock before the row, in the order its importer uses.
+    ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
+    // A move running at the same time commits before the owner is read here, so permission and
+    // re-keying both see the owner it left.
+    ownhealth_core::documents::lock_owner(&mut *conn, document_id).await?;
+    let mut doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
+    doc.may_change("import", "import on this profile")?;
+    doc.perm = lock_own_permission(&mut *conn, principal, doc.perm.profile.id).await?;
+    doc.may_change("import", "import on this profile")?;
+    let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
+    let target = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
+    let target = lock_own_permission(&mut *conn, principal, target.profile.id).await?;
+    if !target.can("import") {
+        return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
+    }
+    let job_id = ownhealth_ingest_pdf::assign_document(
+        &mut *conn,
+        blobs,
         document_id,
         target.profile.id,
         principal.user_id.unwrap_or_default(),
@@ -717,7 +743,7 @@ async fn assign(
     )
     .await?;
     audit(
-        &mut tx,
+        conn,
         principal,
         target.profile.id,
         "POST /api/documents/{id}/assign",
@@ -725,10 +751,7 @@ async fn assign(
         "import",
     )
     .await?;
-    tx.commit().await?;
-    Ok(Json(
-        json!({"document_id": document_id, "profile": target.profile.slug, "job_id": job_id}),
-    ))
+    Ok(json!({"document_id": document_id, "profile": target.profile.slug, "job_id": job_id}))
 }
 
 /// Whether the caller may retract, or bring back, an imaging study of `profile_id`: `write` there,
@@ -792,20 +815,26 @@ async fn retract(
     let reason = body_str(&mut e, &body, "reason");
     e.done()?;
     let mut tx = rt.pool.begin().await?;
+    let result = retract_document(&mut tx, &principal, document_id, reason.as_deref().unwrap_or_default()).await?;
+    tx.commit().await?;
+    Ok(Json(result))
+}
+
+/// Retract the source and its dependent facts using the browser's lifecycle rules.
+pub async fn retract_document(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    document_id: Uuid,
+    reason: &str,
+) -> R<Value> {
     // As in assign: take the export lock, then the row lock, then read the owner. A move that
     // commits while this waits gives the document its new owner, and the permission is checked on it.
-    ownhealth_ingest_structured::retract::lock_export_of(&mut tx, document_id).await?;
-    ownhealth_core::documents::lock_owner(&mut tx, document_id).await?;
-    let doc = visible_document(&mut tx, &principal, document_id, None, false).await?;
+    ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
+    ownhealth_core::documents::lock_owner(&mut *conn, document_id).await?;
+    let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
     doc.may_change("write", "change this profile")?;
-    let reason = reason.unwrap_or_default().trim().to_string();
-    if reason.is_empty() {
-        return Err(Fail::Api(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "bad_input",
-            "A retraction needs a reason.",
-        )));
-    }
+    let reason = ownhealth_core::documents::document_reason(reason)
+        .map_err(|error| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad_input", error.to_string()))?;
     if doc.str("status") == Some("retracted") {
         return Err(ApiError::new(StatusCode::CONFLICT, "conflict", "The document is already retracted.").into());
     }
@@ -820,14 +849,14 @@ async fn retract(
          and status in ('current', 'provisional') order by id for update",
     )
     .bind(document_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     let study_profiles: BTreeSet<Uuid> = linked.iter().map(|(_, p)| *p).collect();
     for profile_id in &study_profiles {
-        may_retract_study(&mut tx, &principal, *profile_id).await?;
+        may_retract_study(&mut *conn, principal, *profile_id).await?;
     }
     let why = format!("{}{reason}", ownhealth_core::documents::RETRACTED_WITH_DOCUMENT);
-    let mut out = ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, document_id, &why).await?;
+    let mut out = ownhealth_ingest_structured::retract::retract_document_facts(&mut *conn, document_id, &why).await?;
     let ids: Vec<Uuid> = linked.iter().map(|(id, _)| *id).collect();
     let studies: Vec<Uuid> = sqlx::query_scalar(
         "update imaging_study set status = 'retracted', status_reason = $2, retracted_from = status \
@@ -835,7 +864,7 @@ async fn retract(
     )
     .bind(&ids)
     .bind(&why)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     if !studies.is_empty()
         && let Some(records) = out.get_mut("records").and_then(Value::as_object_mut)
@@ -847,14 +876,14 @@ async fn retract(
     }
     // A ClinVar alert of this file moves to another current file of the person that shows the same
     // change; only an alert no other file stands for is dismissed below.
-    ownhealth_genome::clinvar::hand_over_alerts(&mut tx, document_id).await?;
+    ownhealth_genome::clinvar::hand_over_alerts(&mut *conn, document_id).await?;
     let open: Vec<Uuid> = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
         .bind(document_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *conn)
         .await?;
     for item_id in open {
         ownhealth_core::review::dismiss(
-            &mut tx,
+            &mut *conn,
             item_id,
             principal.user_id.unwrap_or_default(),
             Some("document retracted"),
@@ -862,13 +891,13 @@ async fn retract(
         .await?;
     }
     sqlx::query("update document set status = 'retracted', status_reason = $1 where id = $2")
-        .bind(&reason)
+        .bind(reason)
         .bind(document_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     audit(
-        &mut tx,
-        &principal,
+        &mut *conn,
+        principal,
         doc.perm.profile.id,
         "POST /api/documents/{id}/retract",
         vec![document_id.to_string()],
@@ -894,14 +923,13 @@ async fn retract(
             .collect();
         e.rows_out = Some(i32::try_from(mine.len()).unwrap_or(i32::MAX));
         e.resource_ids = Some(mine);
-        write_audit(&mut tx, &e).await?;
+        write_audit(&mut *conn, &e).await?;
     }
-    tx.commit().await?;
-    Ok(Json(json!({
+    Ok(json!({
         "document_id": document_id,
         "status": "retracted",
         "retracted_observations": out.get("observations").cloned().unwrap_or_else(|| json!([])),
         "retracted_records": out.get("records").cloned().unwrap_or_else(|| json!({})),
         "deleted_wearable_samples": out.get("wearable_samples").cloned().unwrap_or_else(|| json!(0)),
-    })))
+    }))
 }

@@ -400,11 +400,24 @@ async fn accept(
             source_document = Some(d);
         }
     }
-    let item = check(&mut tx, principal, found, true).await?;
+    use ownhealth_core::documents::import_transfer;
+    let is_transfer = found.as_ref().is_some_and(|item| {
+        item.kind == review::MCP_CHANGE_KIND && item.ref_table.as_deref() == Some(import_transfer::REF_TABLE)
+    });
+    let item = if is_transfer {
+        found.ok_or_else(no_item)?
+    } else {
+        check(&mut tx, principal, found, true).await?
+    };
     if item.kind == review::MCP_CHANGE_KIND {
         let mut apply = (*tx).begin().await?;
-        let result =
-            ownhealth_mcp::tools::change::accept_queued(&mut apply, &rt, principal, item_id, edits.as_ref()).await;
+        let result = if is_transfer {
+            import_transfer::approve(&mut apply, &rt.blobs, principal, item_id, edits.as_ref())
+                .await
+                .map_err(ownhealth_mcp::tools::Fail::Core)
+        } else {
+            ownhealth_mcp::tools::change::accept_queued(&mut apply, &rt, principal, item_id, edits.as_ref()).await
+        };
         let created = match result {
             Ok(ids) => {
                 apply.commit().await?;
@@ -412,6 +425,9 @@ async fn accept(
             }
             Err(error) => {
                 apply.rollback().await?;
+                if is_transfer && matches!(error, ownhealth_mcp::tools::Fail::Core(Error::NotFound(_))) {
+                    return Err(no_item());
+                }
                 let mut event = review_audit(principal, "mcp_change_accept_conflict");
                 event.profile_id = item.profile_id;
                 event.resource_type = Some("proposal".into());

@@ -690,12 +690,22 @@ pub async fn add_label(conn: &mut PgConnection, medication_id: Uuid, document_id
 /// The label photos of each medication version, newest first, leaving out retracted documents:
 /// `(medication_id, [document_id])`.
 pub async fn labels_of(conn: &mut PgConnection, medication_ids: &[Uuid]) -> Result<Vec<(Uuid, Vec<Uuid>)>> {
+    labels_of_at(conn, medication_ids, None).await
+}
+
+async fn labels_of_at(
+    conn: &mut PgConnection,
+    medication_ids: &[Uuid],
+    cutoff: Option<DateTime<Utc>>,
+) -> Result<Vec<(Uuid, Vec<Uuid>)>> {
     Ok(sqlx::query_as(
         "select l.medication_id, array_agg(l.document_id order by l.created_at desc, l.document_id) \
          from medication_label l join document d on d.id = l.document_id \
-         where l.medication_id = any($1) and d.status = 'active' group by l.medication_id",
+         where l.medication_id = any($1) and d.status = 'active' \
+         and ($2::timestamptz is null or l.created_at <= $2) group by l.medication_id",
     )
     .bind(medication_ids)
+    .bind(cutoff)
     .fetch_all(conn)
     .await?)
 }
@@ -706,7 +716,17 @@ pub async fn visible_labels(
     permission: &Permission,
     medication_ids: &[Uuid],
 ) -> Result<Vec<(Uuid, Vec<Uuid>)>> {
-    let mut labels = labels_of(conn, medication_ids).await?;
+    visible_labels_at(conn, permission, medication_ids, None).await
+}
+
+/// Label photos from links already present at the cutoff, using current document permissions.
+pub async fn visible_labels_at(
+    conn: &mut PgConnection,
+    permission: &Permission,
+    medication_ids: &[Uuid],
+    cutoff: Option<DateTime<Utc>>,
+) -> Result<Vec<(Uuid, Vec<Uuid>)>> {
+    let mut labels = labels_of_at(conn, medication_ids, cutoff).await?;
     for (_, documents) in &mut labels {
         let mut visible = Vec::with_capacity(documents.len());
         for &document_id in documents.iter() {
