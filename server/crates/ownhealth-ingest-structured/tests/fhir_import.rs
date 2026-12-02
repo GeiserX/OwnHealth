@@ -1429,6 +1429,64 @@ async fn hold_reviewed_resource(
 }
 
 #[tokio::test]
+async fn edited_shared_family_review_matches_reimports_against_the_latest_received_resource() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-lab-a";
+    let v1 = json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-fmh-1", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+        "deceasedDate": "1951",
+        "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
+    });
+    let actor = fam.user("alex");
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v1", issuer, &v1).await?;
+    let created = review::accept(&mut tx, first.id, actor, None).await?;
+    let [link] = created.as_slice() else {
+        anyhow::bail!("expected one shared family member, got {created:?}");
+    };
+
+    let mut v2 = v1.clone();
+    v2["deceasedDate"] = json!("1954");
+    let second = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v2", issuer, &v2).await?;
+    let edits = json!({"notes": "Verified against the fictional register."});
+    assert_eq!(
+        review::accept(&mut tx, second.id, actor, Some(&edits)).await?,
+        vec![*link]
+    );
+    let member = ownhealth_core::family::get(&mut tx, *link)
+        .await?
+        .expect("accepted ancestor link");
+    assert_eq!(
+        member.notes.as_deref(),
+        Some("Verified against the fictional register.")
+    );
+    let revision = member.ancestor_revision.expect("shared revision");
+
+    let mut outcomes = Vec::new();
+    // Check both re-imports against the same edited version.
+    for (export, resource) in [("synthetic-v2-repeat", &v2), ("synthetic-v1-repeat", &v1)] {
+        let item = hold_reviewed_resource(&mut tx, &env, &fam, export, issuer, resource).await?;
+        let mut approval = sqlx::Connection::begin(&mut *tx).await?;
+        outcomes.push(review::accept(&mut approval, item.id, actor, None).await?);
+        approval.rollback().await?;
+    }
+    assert_eq!(
+        outcomes,
+        [vec![], vec![*link]],
+        "current v2 is unchanged and stale v1 is changed"
+    );
+    let received: Value = sqlx::query_scalar("select received_fhir from family_ancestor_revision where id = $1")
+        .bind(revision)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(received, v2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn reviewed_fhir_reexport_preserves_observation_correction() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;

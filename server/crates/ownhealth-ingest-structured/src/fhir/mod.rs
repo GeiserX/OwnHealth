@@ -1659,6 +1659,11 @@ async fn accept_family_item(
                 {
                     return Err(family::ancestors::unknown());
                 }
+                // The shared revision stores the received resource separately from the edited facts.
+                let member = MemberIn {
+                    fhir: received.get("fhir").filter(|value| !value.is_null()).cloned(),
+                    ..member
+                };
                 family::ancestors::correct(conn, &row, &member, user_id).await?;
                 return Ok(vec![old]);
             }
