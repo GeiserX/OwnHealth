@@ -2478,3 +2478,60 @@ async fn deleting_a_profile_with_imaging_on_queues_the_orthanc_sweep() -> R {
     assert_eq!(env.scalar_i64(sweeps).await?, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn deleting_a_profile_shreds_staged_evidence_and_keeps_attached_evidence() -> R {
+    let mut env = Env::new(true).await?;
+    env.settings.secrets_key = Some(KEY.into());
+    env.rt = Runtime::with_pool(env.settings.clone(), env.db.pool.clone())?;
+    let profile = env.profile("alex");
+    let user = env.user("alex");
+    let ancestor: Uuid = sqlx::query_scalar("insert into family_ancestor (household_id) values ($1) returning id")
+        .bind(env.fam().household_id)
+        .fetch_one(env.pool())
+        .await?;
+    let staged = Uuid::new_v4();
+    let attached = Uuid::new_v4();
+    let bytes = b"synthetic evidence of a shared ancestor";
+    let sha = env.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
+    for (id, ancestor, profile) in [(staged, None, Some(profile)), (attached, Some(ancestor), None)] {
+        assert_eq!(env.rt.blobs.put_bytes(BlobOwner::Pending(id), bytes)?, sha);
+        sqlx::query(
+            "insert into family_ancestor_document
+                (id, ancestor_id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+             values ($1, $2, $3, $4, decode($5, 'hex'), 'application/octet-stream', $6)",
+        )
+        .bind(id)
+        .bind(ancestor)
+        .bind(profile)
+        .bind(user)
+        .bind(&sha)
+        .bind(bytes.len() as i64)
+        .execute(env.pool())
+        .await?;
+    }
+
+    let staged_dir = env
+        .rt
+        .settings
+        .blobs_path()
+        .join("pending")
+        .join(staged.simple().to_string());
+    assert!(staged_dir.is_dir());
+    let mut me = env.as_user(user).await?;
+    let r = me.delete("/api/profiles/alex?confirm=alex").await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+
+    let live: Vec<Uuid> = sqlx::query_scalar("select item_id from pending_key where wrapped_dek is not null")
+        .fetch_all(env.pool())
+        .await?;
+    assert_eq!(live, vec![attached]);
+    assert!(!staged_dir.exists());
+    assert_eq!(
+        env.scalar_i64("select count(*) from family_ancestor_document").await?,
+        1
+    );
+    assert_eq!(env.rt.blobs.get_bytes(BlobOwner::Pending(attached), &sha)?, bytes);
+    assert!(stored(&env.rt.settings.blobs_path()).contains(&sha));
+    Ok(())
+}
