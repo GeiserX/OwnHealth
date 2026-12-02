@@ -1356,6 +1356,18 @@ async fn family_documents_hide_existing_sensitive_attachments() -> R {
     let (_, visible) = send(&a, "alex", "GET", &picker, None).await?;
     assert_eq!(visible["items"][0]["id"], json!(doc));
 
+    for (actor, ids) in [("alex", vec![doc.to_string()]), ("sam", vec![])] {
+        let audited: Vec<Vec<String>> = sqlx::query_scalar(
+            "select resource_ids from audit_event where profile_id = $1 and actor_id = $2
+             and action = 'read' and tool = 'family' and resource_type = 'document' order by id",
+        )
+        .bind(pid)
+        .bind(a.family.user(actor))
+        .fetch_all(&a.db.pool)
+        .await?;
+        assert_eq!(audited, vec![ids]);
+    }
+
     // Correcting a readable relative must carry forward their invisible attachments.
     let mut corrected = body;
     corrected["notes"] = json!("Receipt filed.");
@@ -1564,6 +1576,17 @@ async fn shared_ancestor_download_and_corrections_follow_the_descendant_link_and
     tx.commit().await?;
     assert_eq!(send(&a, "sam", "DELETE", &update, None).await?.0, StatusCode::OK);
     assert_eq!(send(&a, "sam", "GET", &local_file, None).await?, unrelated);
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from family_ancestor_editor where user_id = $1",
+            a.family.user("sam")
+        )
+        .await?,
+        0,
+    );
+    let my_file = format!("/profiles/alex/family/{id}/documents/{doc}");
+    assert_eq!(send(&a, "alex", "GET", &my_file, None).await?.0, StatusCode::OK);
     let mut tx = a.db.pool.begin().await?;
     let mut removed = Cursor::new(Vec::new());
     let manifest =
@@ -1573,5 +1596,265 @@ async fn shared_ancestor_download_and_corrections_follow_the_descendant_link_and
     assert_eq!(manifest["counts"]["ownhealth/family_ancestor_document"], 0);
     tx.commit().await?;
 
+    Ok(())
+}
+
+/// Evidence deliberately has both a sealed item copy and a legacy plain copy.
+async fn shared_with_evidence(a: &App) -> anyhow::Result<(Value, Uuid, String)> {
+    use ownhealth_core::blobs::BlobOwner;
+    let id = Uuid::new_v4();
+    let bytes = b"Fictional family register page";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Pending(id), bytes)?;
+    assert_eq!(a.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?, sha);
+    sqlx::query(
+        "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+         values ($1, $2, $3, decode($4, 'hex'), 'application/octet-stream', $5)",
+    )
+    .bind(id)
+    .bind(a.family.profile("alex"))
+    .bind(a.family.user("alex"))
+    .bind(&sha)
+    .bind(bytes.len() as i64)
+    .execute(&a.db.pool)
+    .await?;
+    let (status, row) = send(
+        a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship":"GGRFTH", "shared":true, "deceased":true, "attach_document_ids":[id]})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{row}");
+    Ok((row, id, sha))
+}
+
+async fn assert_evidence_retired(a: &App, id: Uuid, sha: &str) -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    ownhealth_auth::register();
+    let live = count(
+        a,
+        "select count(*) from pending_key where item_id = $1 and wrapped_dek is not null",
+        id,
+    )
+    .await?;
+    assert_eq!(live, 0, "revoked evidence left a readable key");
+    let live = count(
+        a,
+        "select count(*) from family_ancestor_document where id = $1 and revoked_at is null",
+        id,
+    )
+    .await?;
+    assert_eq!(live, 0, "evidence still holds a blob");
+    let pending_dir = a.rt.settings.blobs_path().join("pending").join(id.simple().to_string());
+    let context = a.rt.job_context();
+    ownhealth_core::jobs::drain(
+        &context,
+        "core",
+        5,
+        Some(&[ownhealth_auth::household::UNLINK_JOB.to_string()]),
+    )
+    .await?;
+    assert!(!pending_dir.exists(), "the sealed file stayed on disk");
+    assert!(
+        !a.rt.blobs.exists(BlobOwner::Reference, sha),
+        "the plain file stayed on disk"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retracting_the_last_descendant_retires_ancestor_evidence() -> R {
+    let a = app().await?;
+    let (row, doc, sha) = shared_with_evidence(&a).await?;
+    let member = row["id"].as_str().expect("shared member ID");
+    let path = format!("/profiles/alex/family/{member}");
+    assert_eq!(send(&a, "alex", "DELETE", &path, None).await?.0, StatusCode::OK);
+    assert_evidence_retired(&a, doc, &sha).await?;
+    let historical = family::get(&mut *a.db.pool.acquire().await?, member.parse()?)
+        .await?
+        .expect("historical member");
+    assert_eq!(historical.status, "retracted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_the_last_descendant_profile_retires_ancestor_evidence() -> R {
+    let a = app().await?;
+    let (_, doc, sha) = shared_with_evidence(&a).await?;
+    let mut tx = a.db.pool.begin().await?;
+    ownhealth_auth::household::delete_profile(&mut tx, a.family.profile("alex")).await?;
+    tx.commit().await?;
+    assert_evidence_retired(&a, doc, &sha).await
+}
+
+#[tokio::test]
+async fn detaching_evidence_retires_its_copies_without_retracting_the_ancestor() -> R {
+    let a = app().await?;
+    let (row, doc, sha) = shared_with_evidence(&a).await?;
+    let member = row["id"].as_str().expect("shared member ID");
+    let path = format!("/profiles/alex/family/{member}");
+    let (status, edited) = send(
+        &a, "alex", "PUT", &path,
+        Some(json!({"relationship":"GGRFTH", "deceased":true, "shared_revision":row["shared_revision"], "detach_document_ids":[doc]})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["id"], row["id"]);
+    assert_eq!(edited["documents"], json!([]));
+    assert_evidence_retired(&a, doc, &sha).await
+}
+
+async fn share_with_sam_as_editor(a: &App, row: &Value) -> R {
+    let member = row["id"].as_str().expect("shared member ID");
+    let (status, response) = send(
+        a,
+        "alex",
+        "POST",
+        &format!("/profiles/alex/family/{member}/descendants"),
+        Some(json!({"profile":"sam", "relationship":"GGRFTH", "editor":true})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_listed_editor_cannot_change_the_editor_list() -> R {
+    let a = app().await?;
+    let (row, _, _) = shared_with_evidence(&a).await?;
+    share_with_sam_as_editor(&a, &row).await?;
+    let (_, sam) = send(&a, "sam", "GET", "/profiles/sam/family", None).await?;
+    assert_eq!(sam["items"][0]["can_edit_shared"], true);
+    let sam_link = sam["items"][0]["id"].as_str().expect("Sam's link");
+    let (status, _) = send(
+        &a,
+        "sam",
+        "POST",
+        &format!("/profiles/sam/family/{sam_link}/descendants"),
+        Some(json!({"profile":"alex", "relationship":"GGRFTH", "editor":true})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a listed editor changed the editor list");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_a_descendant_profile_removes_its_editor_grant_and_keeps_shared_evidence() -> R {
+    let a = app().await?;
+    let (row, doc, _) = shared_with_evidence(&a).await?;
+    share_with_sam_as_editor(&a, &row).await?;
+    let mut tx = a.db.pool.begin().await?;
+    ownhealth_auth::household::delete_profile(&mut tx, a.family.profile("sam")).await?;
+    tx.commit().await?;
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from family_ancestor_editor where user_id = $1",
+            a.family.user("sam")
+        )
+        .await?,
+        0,
+    );
+    let member = row["id"].as_str().expect("shared member ID");
+    let file = format!("/profiles/alex/family/{member}/documents/{doc}");
+    assert_eq!(send(&a, "alex", "GET", &file, None).await?.0, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_download_requires_access_to_the_ancestors_current_sensitivity() -> R {
+    let a = app().await?;
+    let (row, doc, _) = shared_with_evidence(&a).await?;
+    let (status, no_evidence) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship":"GGRMTH", "shared":true, "deceased":true})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{no_evidence}");
+    set_grant(
+        &mut *a.db.pool.acquire().await?,
+        a.family.user("sam"),
+        a.family.profile("alex"),
+        "viewer",
+        Some(&scope_set(["read:records"])),
+        None,
+        None,
+    )
+    .await?;
+    let uri = |member: &Value| {
+        format!(
+            "/profiles/alex/family/{}/documents/{doc}",
+            member["id"].as_str().expect("shared member ID")
+        )
+    };
+    let no_link = send(&a, "sam", "GET", &uri(&no_evidence), None).await?;
+    assert_eq!(no_link.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&a, "sam", "GET", &uri(&row), None).await?.0, StatusCode::OK);
+
+    let path = format!(
+        "/profiles/alex/family/{}",
+        row["id"].as_str().expect("shared member ID")
+    );
+    let (status, response) = send(&a, "alex", "PUT", &path, Some(json!({
+        "relationship":"GGRFTH", "deceased":true, "shared_revision":row["shared_revision"], "sensitivity":["mental_health"]
+    }))).await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(send(&a, "sam", "GET", &uri(&row), None).await?, no_link);
+    assert_eq!(send(&a, "alex", "GET", &uri(&row), None).await?.0, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn withdrawing_a_descendant_link_removes_its_editor_even_while_other_links_remain() -> R {
+    let a = app().await?;
+    let (row, _, _) = shared_with_evidence(&a).await?;
+    share_with_sam_as_editor(&a, &row).await?;
+    let (_, family) = send(&a, "sam", "GET", "/profiles/sam/family", None).await?;
+    let link = family["items"][0]["id"].as_str().expect("Sam's link");
+    let uri = format!("/profiles/sam/family/{link}");
+    assert_eq!(send(&a, "sam", "DELETE", &uri, None).await?.0, StatusCode::OK);
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from family_ancestor_editor where user_id = $1",
+            a.family.user("sam")
+        )
+        .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_staged_evidence_picker_audits_its_returned_ids() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let user = a.family.user("alex");
+    let sha = "a".repeat(64);
+    let staged: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_document (staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+         values ($1, $2, decode($3, 'hex'), 'application/octet-stream', 1) returning id",
+    )
+    .bind(profile)
+    .bind(user)
+    .bind(sha)
+    .fetch_one(&a.db.pool)
+    .await?;
+    let (status, response) = send(&a, "alex", "GET", "/profiles/alex/family/evidence", None).await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["items"][0]["id"], json!(staged));
+    let audited: Vec<Vec<String>> = sqlx::query_scalar(
+        "select resource_ids from audit_event where profile_id = $1 and actor_id = $2
+         and action = 'read' and resource_type = 'family_ancestor_document' order by id",
+    )
+    .bind(profile)
+    .bind(user)
+    .fetch_all(&a.db.pool)
+    .await?;
+    assert_eq!(audited, vec![vec![staged.to_string()]]);
     Ok(())
 }

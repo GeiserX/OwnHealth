@@ -538,13 +538,16 @@ pub(crate) async fn relatives(
             let Some(row) = ownhealth_core::family::get_at(conn, id, Some(day_end(as_of))).await? else {
                 continue;
             };
+            // Historical facts remain available through current links only.
             if row.status != "current" {
                 continue;
             }
             let own = effective_permission(&mut *conn, principal, profile_id)
                 .await?
                 .own_only();
-            if !own.has("read:records") || (!row.sensitivity.is_empty() && !own.may_read_sensitive("read:records")) {
+            if !own.has("read:records")
+                || (!row.sensitivity.is_empty() && (!sensitive || !own.may_read_sensitive("read:records")))
+            {
                 continue;
             }
             sex = row.sex_at_birth;
@@ -1280,4 +1283,53 @@ fn render_hint(rules: &HintRules, h: &Value) -> Value {
     m.insert("title".into(), t("title"));
     m.insert("why".into(), t("why"));
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod shared_history_tests {
+    use super::*;
+    use ownhealth_core::family::{self, MemberIn, ancestors};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::testing::TestDb;
+
+    #[tokio::test]
+    async fn report_sensitivity_applies_to_the_shared_revision_at_cutoff() -> anyhow::Result<()> {
+        let db = TestDb::new().await?;
+        let mut conn = db.pool.acquire().await?;
+        let household = ownhealth_core::demo::create_rivera_family(&mut conn, "Fenreach report fixture").await?;
+        let alex = household.profile("alex");
+        let sam = household.profile("sam");
+        let actor = household.user("sam");
+        let owner = Principal::session(household.user("alex"), household.household_id);
+        let day = ownhealth_core::access::today_utc().succ_opt().expect("next day");
+        let before = relatives(&mut conn, &owner, alex, false, day, LinkedAccess::Ordinary).await?;
+        let src = SrcRef::New(SrcIn::manual(Some(actor)));
+        let mut member = MemberIn::new(sam, "GGRFTH");
+        member.deceased = true;
+        member.sensitivity.push("mental_health".into());
+        let added = ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
+        let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
+        ancestors::link_descendant(&mut conn, &shared, alex, "GGRFTH", actor, &src).await?;
+        let link = family::list(&mut conn, alex, true)
+            .await?
+            .into_iter()
+            .find(|row| row.ancestor_id == shared.ancestor_id)
+            .expect("Alex's descendant link");
+        member.sensitivity.clear();
+        let current = ancestors::correct(&mut conn, &shared, &member, actor).await?;
+        sqlx::query("update family_ancestor_revision set recorded_at = $2 where id = $1")
+            .bind(current)
+            .bind(day_end(day) + chrono::Duration::seconds(1))
+            .execute(&mut *conn)
+            .await?;
+
+        let report = relatives(&mut conn, &owner, alex, false, day, LinkedAccess::Ordinary).await?;
+        assert_eq!(
+            report.iter().map(|row| row.id).collect::<Vec<_>>(),
+            before.iter().map(|row| row.id).collect::<Vec<_>>()
+        );
+        let authorized = relatives(&mut conn, &owner, alex, true, day, LinkedAccess::Ordinary).await?;
+        assert!(authorized.iter().any(|row| row.id == link.id));
+        Ok(())
+    }
 }

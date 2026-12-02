@@ -921,7 +921,7 @@ pub async fn shred_pending_orphans(conn: &mut PgConnection) -> Result<u64, KeyEr
          where k.wrapped_dek is not null and k.created_at < now() - interval '1 day' \
          and not exists (select 1 from quarantine_item q where q.id = k.item_id and q.status = 'held') \
          and not exists (select 1 from document d where d.id = k.item_id and d.profile_id is null) \
-         and not exists (select 1 from family_ancestor_document d where d.id = k.item_id)",
+         and not exists (select 1 from family_ancestor_document d where d.id = k.item_id and d.revoked_at is null)",
     )
     .execute(conn)
     .await?
