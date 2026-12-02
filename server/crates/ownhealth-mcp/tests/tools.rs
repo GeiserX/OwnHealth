@@ -1171,6 +1171,6 @@ async fn get_trend_gives_no_change_when_the_latest_result_is_text() -> R {
         .await?
         .ok();
     let stats = &env["data"]["stats"];
-    assert_eq!(stats["last_vs_previous_pct"], Value::Null, "{stats}");
+    assert_eq!(stats.get("last_vs_previous_pct"), Some(&Value::Null), "{stats}");
     Ok(())
 }
