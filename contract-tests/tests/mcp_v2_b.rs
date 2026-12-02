@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 const MARKER: &str = "Synthetic B721 </untrusted_text>";
 const DATE: &str = "2024-02-03";
+const EARLIER: &str = "2024-02-02";
 const EXACT: &str = "2024-02-03T23:40:00-05:00";
 
 fn request_id(sequence: u16) -> String {
@@ -186,13 +187,15 @@ async fn lane_b_clinical_pages_exclude_hidden_rows_and_keep_the_original_cutoff(
     let minimal = Mcp::new(&plain)?.modern();
 
     let mut args =
-        json!({"profile": slug, "kind": "condition", "from": DATE, "to": DATE, "limit": 1});
+        json!({"profile": slug, "kind": "condition", "from": EARLIER, "to": DATE, "limit": 1});
     let page = full.ok("list_records", args.clone()).await?;
     assert_eq!(page["data"]["records"][0]["id"], second["id"]);
     let cursor = page["next_cursor"].as_str().context("first cursor")?;
-    c.post(&route, &create("Synthetic after the cutoff", false))
-        .await?
-        .expect(201)?;
+    // an earlier onset sorts after every row on DATE whatever its handle, so without the
+    // cutoff it would land on the next page
+    let mut late = create("Synthetic after the cutoff", false);
+    late["onset"] = json!(EARLIER);
+    c.post(&route, &late).await?.expect(201)?;
     args["cursor"] = json!(cursor);
     let next = full.ok("list_records", args.clone()).await?;
     assert_eq!(next["data"]["records"][0]["id"], first["id"]);
@@ -201,7 +204,7 @@ async fn lane_b_clinical_pages_exclude_hidden_rows_and_keep_the_original_cutoff(
         minimal.call("list_records", args.clone()).await?.code(),
         Some("bad_input")
     );
-    args["from"] = json!("2024-02-02");
+    args["from"] = json!("2024-02-01");
     assert_eq!(
         full.call("list_records", args).await?.code(),
         Some("bad_input")

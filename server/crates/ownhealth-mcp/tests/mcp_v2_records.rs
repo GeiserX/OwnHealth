@@ -973,3 +973,50 @@ async fn explicit_null_cannot_clear_an_ordinal_observation_code() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_numeric_correction_must_read_as_a_number() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let number = observation(&w, json!({"value_num": 7}), SrcIn::manual(Some(w.user("alex")))).await?;
+    for value in ["1e2", "1E2"] {
+        assert_eq!(
+            propose_correction(&mcp, number.id, json!({"value": value}))
+                .await?
+                .err()["code"],
+            "bad_input",
+            "{value}"
+        );
+    }
+    let queued = propose_correction(&mcp, number.id, json!({"value": "8"})).await?.ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review");
+    Ok(())
+}
+
+#[tokio::test]
+async fn copied_journal_notes_keep_their_recorded_time() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let row = observation(&w, json!({"value_num": 7}), source.clone()).await?;
+    attach_journal(
+        &w,
+        &row.src_id,
+        "Synthetic first note",
+        Some(source.clone().into()),
+        false,
+    )
+    .await?;
+    attach_journal(&w, &row.src_id, "Synthetic second note", Some(source.into()), false).await?;
+    let queued = propose_correction(&mcp, row.id, json!({"value": "8"})).await?.ok();
+    let saved = accept_correction(&w, queued).await?;
+    let sql = "select n.body, n.recorded_at from note n join observation o on o.src_id = n.attach_to \
+               where o.id = $1 order by n.body";
+    let before: Vec<(String, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as(sql).bind(row.id).fetch_all(&w.db.pool).await?;
+    let after: Vec<(String, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as(sql).bind(saved).fetch_all(&w.db.pool).await?;
+    assert_eq!(before.len(), 2);
+    assert_eq!(after, before, "copied notes took the correction's time");
+    Ok(())
+}
