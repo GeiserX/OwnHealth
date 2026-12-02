@@ -506,15 +506,21 @@ pub async fn derive(conn: Option<&mut PgConnection>, x: &DeriveIn<'_>) -> Result
             checks.push(ok("unit_dimension"));
         }
     }
-    if let Some(c) = c
-        && quantitative
-        && text_result
-    {
-        checks.push(fail(
-            "plausibility",
-            "implausible",
-            format!("a text result on quantitative LOINC {}", c.code),
-        ));
+    let titre_result = x.value.is_none() && x.printed_value.is_some_and(|v| parse_titre(v).is_some());
+    if let Some(c) = c {
+        if titre_result && c.property != "Titr" {
+            checks.push(fail(
+                "plausibility",
+                "implausible",
+                format!("a titre result on LOINC {} with property {}", c.code, c.property),
+            ));
+        } else if !titre_result && quantitative && text_result {
+            checks.push(fail(
+                "plausibility",
+                "implausible",
+                format!("a text result on quantitative LOINC {}", c.code),
+            ));
+        }
     }
     let canonical_u = canonical_unit(&res.alias_group).filter(|u| !u.is_empty());
     let mut canonical_v = None;

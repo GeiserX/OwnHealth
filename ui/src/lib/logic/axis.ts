@@ -114,6 +114,24 @@ export function buildBars(annotations: Annotation[], clampX: (d: string) => numb
 	return bars;
 }
 
+type Measurement = { lab?: string | null; loinc?: string | null; method?: string | null; method_change?: boolean };
+
+export function changeMarkLabel(
+	a: Measurement,
+	b: Measurement,
+	t: (key: string) => string,
+	methodLabel: (method: string) => string
+): string {
+	// The server compares method and lab without case or spacing.
+	if (b.method_change === false) return '';
+	const parts = [];
+	if ((a.lab ?? '') !== (b.lab ?? '')) parts.push(t('h1_lab_change'));
+	if ((a.loinc ?? '') !== (b.loinc ?? '') || (a.method ?? '') !== (b.method ?? '')) {
+		parts.push(b.method ? methodLabel(b.method) : t('h1_code_change'));
+	}
+	return parts.join(' · ') || (b.method_change ? t('h1_change') : '');
+}
+
 export type Mark = { x: number; label: string };
 export type PlacedMark = Mark & { row: number; anchor: 'start' | 'end'; tx: number };
 

@@ -514,6 +514,24 @@ async fn test_clean_row_auto_accepts_through_route_fact() -> R {
 }
 
 #[tokio::test]
+async fn a_titre_in_a_quantitative_glucose_row_goes_to_review() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let src = SrcIn::manual(None);
+    let n = row(&mut tx, &f, "Glucosa", "1:23", "mg/dL", Some("70 - 110")).await?;
+    assert!(n.observation.value_num.is_none());
+    let res = route_fact(
+        &mut tx,
+        RouteFact::new(&n.observation, &src, &n.checks, 0.99, "structured_valid", "matched"),
+    )
+    .await?;
+    assert_eq!(res.state, "in_review");
+    assert!(res.reasons.iter().any(|reason| reason == "implausible"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_a_partial_name_and_a_text_on_a_quantity_go_to_review() -> R {
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
