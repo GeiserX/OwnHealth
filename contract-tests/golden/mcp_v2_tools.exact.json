@@ -1,5 +1,186 @@
 [
   {
+    "name": "get_family_history",
+    "title": "Family history",
+    "description": "Read a profile's family history: relatives, parent-link pedigree edges, or derived clinical family patterns. Sensitive branches and edges touching them are visible only with read:sensitive.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "profile"
+      ],
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 25
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "view": {
+          "enum": [
+            "members",
+            "pedigree",
+            "patterns"
+          ],
+          "default": "members"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 4
+        }
+      },
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": [
+        "profile",
+        "as_of",
+        "generated_at",
+        "lang",
+        "identity_mode",
+        "data",
+        "withheld",
+        "budget",
+        "notice"
+      ],
+      "properties": {
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "as_of": {
+          "type": "string"
+        },
+        "generated_at": {
+          "type": "string"
+        },
+        "lang": {
+          "enum": [
+            "es",
+            "en"
+          ]
+        },
+        "identity_mode": {
+          "enum": [
+            "full",
+            "pseudonymous",
+            "minimal"
+          ]
+        },
+        "data": {
+          "type": "object",
+          "required": [
+            "view",
+            "items"
+          ],
+          "properties": {
+            "view": {
+              "enum": [
+                "members",
+                "pedigree",
+                "patterns"
+              ]
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "evidence": {
+          "type": "array"
+        },
+        "limitations": {
+          "type": "array"
+        },
+        "not_assessed": {
+          "type": "array"
+        },
+        "withheld": {
+          "type": "object",
+          "required": [
+            "sensitive",
+            "by_scope",
+            "minor_rule"
+          ],
+          "properties": {
+            "sensitive": {
+              "type": "integer"
+            },
+            "by_scope": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "minor_rule": {
+              "type": "integer"
+            },
+            "vendor_terms": {
+              "type": "integer"
+            }
+          }
+        },
+        "db_versions": {
+          "type": "object"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "budget": {
+          "type": "object",
+          "required": [
+            "tokens_est",
+            "truncated"
+          ],
+          "properties": {
+            "tokens_est": {
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          }
+        },
+        "notice": {
+          "type": "string"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Family history",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "get_timeline",
     "title": "Dated history",
     "description": "Dated events of a profile: lab draws, conditions, medications, immunizations, procedures, visits, imaging studies and documents, each with its source citation and the handle of the record behind it. Events are derived views: read or correct the record by its handle.",
@@ -932,6 +1113,8 @@
           "enum": [
             "allergy",
             "condition",
+            "family_edge",
+            "family_member",
             "immunization",
             "medication",
             "observation",
@@ -1150,6 +1333,155 @@
                   }
                 },
                 "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "family_edge"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "from_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "to_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "relationship": {
+                    "enum": [
+                      "parent_of"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "family_member"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "relationship": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "display_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "sex_at_birth": {
+                    "enum": [
+                      "female",
+                      "male",
+                      "unknown",
+                      null
+                    ]
+                  },
+                  "born_year": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1850,
+                    "maximum": 2100
+                  },
+                  "deceased": {
+                    "type": "boolean"
+                  },
+                  "death_age": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "maximum": 130
+                  },
+                  "linked_profile": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "conditions": {
+                    "type": "array",
+                    "maxItems": 40,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "condition_kind"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "condition_kind": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64
+                        },
+                        "detail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "minLength": 1,
+                          "maxLength": 200
+                        },
+                        "onset_age": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "maximum": 130
+                        },
+                        "onset_approx": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  },
+                  "sensitivity": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "enum": [
+                        "mental_health",
+                        "reproductive",
+                        "sexual_health"
+                      ]
+                    }
+                  }
+                }
               }
             }
           }
@@ -1546,7 +1878,6 @@
             "properties": {
               "fields": {
                 "type": "object",
-                "additionalProperties": false,
                 "properties": {
                   "text": {
                     "type": "string",
@@ -1594,7 +1925,8 @@
                       ]
                     }
                   }
-                }
+                },
+                "additionalProperties": false
               }
             }
           }
