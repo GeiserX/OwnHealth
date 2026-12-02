@@ -20,6 +20,7 @@
 	import { buildBars, labsOf, layoutEventLabels, layoutMarks, measKey, niceStep } from '#lib/logic/axis';
 	import { calcUnit, forGroup, rowsForCard } from '#lib/logic/calc';
 	import { refRange, sourceLabel } from '#lib/logic/format';
+	import { displayComparator } from '#lib/logic/manual_entry';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const profile = $derived(currentProfile());
@@ -88,6 +89,7 @@
 
 	const tr = $derived(trends.data?.[Math.min(unitIdx, (trends.data?.length ?? 1) - 1)] ?? null);
 	const pts = $derived((tr?.points ?? []) as TrendPointStatus[]);
+	const numPts = $derived(pts.filter((p): p is TrendPointStatus & { value: number } => p.value != null));
 	const last = $derived(pts.length ? pts[pts.length - 1] : null);
 	// the labs in the order first seen; a point entered by hand (no lab) has its own shape but is no lab
 	const labInfo = $derived(labsOf(pts));
@@ -103,10 +105,12 @@
 	// A point's colour: its status from lane E when present, else the lab's own flag (abnormal or not).
 	const ABN = new Set(['L', 'H', 'LL', 'HH', 'A']);
 	function ptColor(p: TrendPointStatus): string {
-		if (p.status) return C[p.status];
+		if (p.status && p.status !== 'nodata') return C[p.status];
 		if (p.flag && ABN.has(p.flag)) return C.out;
 		return p.flag === 'N' ? C.ok : C.accent;
 	}
+	const fmtObsVal = (o: ObservationOut) => (o.value != null ? `${displayComparator(o.comparator)}${fmtNum(o.value)}` : o.printed.value);
+	const fmtPtVal = (p: TrendPointStatus) => (p.value != null ? `${displayComparator(p.comparator)}${fmt(p.value)}` : p.printed);
 	const SHAPES = ['circle', 'square', 'diamond', 'triangle'] as const;
 	const GLYPH = { circle: '●', square: '■', diamond: '◆', triangle: '▲' };
 	const shapeOf = (lab: string | null | undefined) => SHAPES[Math.max(0, labs.indexOf(lab ?? null)) % SHAPES.length];
@@ -124,12 +128,12 @@
 	const iw = $derived(W - pl - pr);
 	const ih = H - pt - pb;
 	const geo = $derived.by(() => {
-		if (!pts.length || !tr) return null;
+		if (!numPts.length || !tr) return null;
 		const asOf = new Date().toISOString().slice(0, 10);
-		const x0 = Math.floor(yfrac(pts[0].date));
-		const x1 = Math.max(Math.ceil(yfrac(pts[pts.length - 1].date) + 0.01), Math.ceil(yfrac(asOf)));
+		const x0 = Math.floor(yfrac(numPts[0].date));
+		const x1 = Math.max(Math.ceil(yfrac(numPts[numPts.length - 1].date) + 0.01), Math.ceil(yfrac(asOf)));
 		const bl = tr.stats.baseline ?? null;
-		const vals = [...pts.flatMap((p) => [p.value, p.ref_low, p.ref_high]), bl?.low, bl?.high].filter((v): v is number => v != null);
+		const vals = [...numPts.flatMap((p) => [p.value, p.ref_low, p.ref_high]), bl?.low, bl?.high].filter((v): v is number => v != null);
 		const lo = Math.min(...vals);
 		const hi = Math.max(...vals);
 		const step = niceStep((hi - lo || Math.abs(hi) || 1) / 4);
@@ -141,11 +145,11 @@
 		for (let v = y0; v <= y1 + 1e-9; v += step) ticks.push(+v.toFixed(6));
 		const years: number[] = [];
 		for (let y = x0; y <= x1; y++) years.push(y);
-		const xy = pts.map((p) => [sx(yfrac(p.date)), sy(p.value)] as [number, number]);
+		const xy = numPts.map((p) => [sx(yfrac(p.date)), sy(p.value)] as [number, number]);
 		// Reference band as printed, one step per point: from halfway to the previous point to halfway to the next.
-		const band = pts.map((p, i) => {
+		const band = numPts.map((p, i) => {
 			const a = i === 0 ? sx(x0) : (xy[i - 1][0] + xy[i][0]) / 2;
-			const b = i === pts.length - 1 ? sx(x1) : (xy[i][0] + xy[i + 1][0]) / 2;
+			const b = i === numPts.length - 1 ? sx(x1) : (xy[i][0] + xy[i + 1][0]) / 2;
 			if (p.ref_low == null && p.ref_high == null) return null;
 			const top = sy(Math.min(p.ref_high ?? y1, y1));
 			const bot = sy(Math.max(p.ref_low ?? y0, y0));
@@ -153,9 +157,9 @@
 		});
 		// Dashed markers where the lab or the code changes between two points.
 		const marks: { x: number; label: string }[] = [];
-		for (let i = 1; i < pts.length; i++) {
-			const a = pts[i - 1];
-			const b = pts[i];
+		for (let i = 1; i < numPts.length; i++) {
+			const a = numPts[i - 1];
+			const b = numPts[i];
 			// the server compares method and lab without case or spacing; trust it when it answers
 			if (b.method_change === false) continue;
 			const parts = [];
@@ -211,10 +215,22 @@
 	let tip = $state<{ i: number; x: number; y: number } | null>(null);
 	const fmt = (v: number) => fmtNum(v);
 	const pctFmt = (v: number) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${fmtNum(Math.abs(v), 1)}%`;
-	const change = $derived(pts.length > 1 ? pts[pts.length - 1].value - pts[pts.length - 2].value : null);
-	// The printed range is in the lab's unit. In another unit the range comes from the converted numbers.
+	const change = $derived.by(() => {
+		const newest = pts.at(-1);
+		if (!newest || newest.value == null || newest.comparator) return null;
+		for (let i = pts.length - 2; i >= 0; i--) {
+			const previous = pts[i];
+			if (previous.value != null && !previous.comparator) return newest.value - previous.value;
+		}
+		return null;
+	});
+	// The printed range is in the lab's unit. In another unit the range comes from the converted numbers,
+	// while text/titre ranges have no unit to convert and stay as printed.
 	const converted = $derived(unitIdx > 0);
-	const rangeOf = (p: TrendPointStatus) => (!converted && p.range) || refRange(p.ref_low, p.ref_high, fmt);
+	const rangeOf = (p: TrendPointStatus) =>
+		converted && (p.ref_low != null || p.ref_high != null)
+			? refRange(p.ref_low, p.ref_high, fmt)
+			: (p.range || refRange(p.ref_low, p.ref_high, fmt));
 	const years = (a: string, b: string) => (a === b ? a : `${a}–${b}`);
 	// A number from the dashboard ('5.6') in the reader's language; words such as '7:14' stay as they are.
 	// a number in the reader's language; a censored value ('<5', '>=0.3') keeps its comparator
@@ -259,11 +275,11 @@
 						<tr>
 							<td><a href="/biomarkers?code={encodeURIComponent(g.latest.alias_group)}">{g.latest.name}</a></td>
 							<td class="num" style="font-weight:600" title={g.latest.printed.value + (g.latest.printed.unit ? ' ' + g.latest.printed.unit : '')}>
-								{#if g.latest.value != null}{fmtNum(g.latest.value)} <span class="muted" style="font-weight:400">{unitLabel(g.latest.unit ?? g.latest.printed.unit)}</span>
-								{:else}{g.latest.printed.value} <span class="muted" style="font-weight:400">{unitLabel(g.latest.printed.unit)}</span>{/if}
+								{fmtObsVal(g.latest)}{#if g.latest.value != null && (g.latest.unit ?? g.latest.printed.unit)} <span class="muted" style="font-weight:400">{unitLabel(g.latest.unit ?? g.latest.printed.unit)}</span>{:else if g.latest.value == null && g.latest.printed.unit} <span class="muted" style="font-weight:400">{unitLabel(g.latest.printed.unit)}</span>{/if}
 							</td>
 							<td>
 								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} />
+								{:else if g.latest.interpretation}<span class="flag" style={ABN.has(g.latest.interpretation) ? `color:${C.out};border-color:${C.out}` : g.latest.interpretation === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{g.latest.interpretation}</span>
 								{:else}<span class="dim">—</span>{/if}
 							</td>
 							<td class="mono muted ph-hide">{g.latest.printed.name}</td>
@@ -304,13 +320,13 @@
 		<div class="card"><NotReady error={trends.error} onretry={load} /></div>
 	{:else if tr && !pts.length}
 		<div class="card"><div class="empty">{t('h1_trend_none')}</div></div>
-	{:else if tr && geo && last}
+	{:else if tr && last}
 		<div class="bm">
 			<div>
 				<div class="card" style="padding:12px 14px 6px">
 					<div style="display:flex;align-items:center;gap:6px 16px;margin-bottom:4px;flex-wrap:wrap">
-						<div class="kv"><span class="big num">{fmt(last.value)}</span><span class="muted">{unitLabel(last.unit)}</span></div>
-						{#if marker}<StatusChip status={marker.status} />{:else if last.status}<StatusChip status={last.status} />{/if}
+						<div class="kv"><span class="big num">{fmtPtVal(last)}</span>{#if last.unit}<span class="muted">{unitLabel(last.unit)}</span>{/if}</div>
+						{#if marker}<StatusChip status={marker.status} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{/if}
 						<span class="muted" style="font-size:12px"><span class="num" style="white-space:nowrap">{last.date}</span> · <SourceChip label={last.src_label ?? last.src} src={last.src} onopen={openSource} /></span>
 						{#if (trends.data?.length ?? 0) > 1}
 							<div class="seg" role="group" aria-label={t('h1_th_value')} style="margin-left:auto">
@@ -320,6 +336,7 @@
 							</div>
 						{/if}
 					</div>
+					{#if geo && numPts.length}
 					<div class="legend" style="margin:2px 0 2px">
 						<span><i style="width:9px;height:9px;border-radius:50%;background:{C.ok}"></i>{t('h1_lg_ok')}</span>
 						<span><i style="width:9px;height:9px;border-radius:50%;background:{C.watch}"></i>{t('calc_lg_watch')}</span>
@@ -330,7 +347,7 @@
 					</div>
 					<!-- role=group, not img: its points are buttons a keyboard and a screen reader reach one by one. -->
 					<div bind:clientWidth={chartW}>
-					<svg width="100%" viewBox="0 0 {W} {H + extra}" role="group" aria-label={tp('h1_chart_label', pts.length, { name: tr.name, v: fmt(last.value), u: unitLabel(last.unit) })}>
+					<svg width="100%" viewBox="0 0 {W} {H + extra}" role="group" aria-label={tp('h1_chart_label', numPts.length, { name: tr.name, v: fmtPtVal(numPts[numPts.length - 1]), u: unitLabel(numPts[numPts.length - 1].unit) })}>
 						{#each geo.ticks as v (v)}
 							<line x1={pl} x2={W - pr} y1={geo.sy(v)} y2={geo.sy(v)} stroke={C.grid} />
 							<text x={pl - 7} y={geo.sy(v) + 4} fill={C.axis} font-size="11" text-anchor="end">{fmt(v)}</text>
@@ -355,7 +372,7 @@
 							<text x={m.tx} y={pt + 10 + m.row * 12} fill="#8a93a5" font-size="10" text-anchor={m.anchor}>{m.label}</text>
 						{/each}
 						<polyline points={geo.xy.map((p) => p.join(',')).join(' ')} fill="none" stroke="#8792a6" stroke-width="1.6" />
-						{#each pts as p, i (p.src + "|" + i)}
+						{#each numPts as p, i (p.src + "|" + i)}
 							{@const [x, y] = geo.xy[i]}
 							{@const shape = shapeOf(p.lab)}
 							<g
@@ -385,8 +402,8 @@
 								{:else if shape === 'diamond'}<path d="M{x} {y - 7}L{x + 7} {y}L{x} {y + 7}L{x - 7} {y}Z" />
 								{:else}<path d="M{x} {y - 6.5}L{x + 6.5} {y + 5}L{x - 6.5} {y + 5}Z" />{/if}
 							</g>
-							{#if i >= pts.length - 2}
-								<text {x} y={y - 11} fill="#e6e8ee" font-size="11" font-weight="600" text-anchor="middle">{fmt(p.value)}</text>
+							{#if i >= numPts.length - 2}
+								<text {x} y={y - 11} fill="#e6e8ee" font-size="11" font-weight="600" text-anchor="middle">{fmtPtVal(p)}</text>
 							{/if}
 						{/each}
 						{#if geo.bars.length}
@@ -417,6 +434,7 @@
 					{#if unlabelledEvents.length}
 						<div class="dim" style="font-size:11px;margin:0 0 6px {(pl / W) * 100}%;overflow-wrap:anywhere">{t('h1_ev_row')}: {unlabelledEvents.join('; ')}</div>
 					{/if}
+					{/if}
 				</div>
 
 				<div class="card" style="margin-top:12px;padding:6px 6px 2px;overflow-x:auto">
@@ -428,14 +446,14 @@
 							{#each pts.slice().reverse() as p, i (p.src + "|" + i)}
 								<tr>
 									<td class="num">{p.date}</td>
-									<td class="num" style="font-weight:600;color:{p.status && p.status !== 'ok' ? C[p.status] : 'inherit'}">{fmt(p.value)} <span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span></td>
+									<td class="num" style="font-weight:600;color:{p.status && p.status !== 'ok' && p.status !== 'nodata' ? C[p.status] : p.flag && ABN.has(p.flag) ? C.out : 'inherit'}">{fmtPtVal(p)}{#if p.unit} <span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span>{/if}</td>
 									<td class="mono muted">{p.printed}</td>
 									<td class="num">{rangeOf(p)}</td>
 									<td class="mono">{p.loinc ?? '—'}</td>
 									<td>{p.lab ?? '—'}</td>
 									<td>
-										{#if p.status}<StatusChip status={p.status} />
-										{:else if p.flag}<span class="flag" title={t('h1_lg_flags')}>{p.flag}</span>
+										{#if p.status && p.status !== 'nodata'}<StatusChip status={p.status} />
+										{:else if p.flag}<span class="flag" style={ABN.has(p.flag) ? `color:${C.out};border-color:${C.out}` : p.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{p.flag}</span>
 										{:else}<span class="dim">—</span>{/if}
 									</td>
 									<td><SourceChip label={p.src_label ?? p.src} src={p.src} onopen={openSource} /></td>
@@ -577,10 +595,10 @@
 	{/if}
 {/if}
 
-{#if tip && pts[tip.i]}
-	{@const p = pts[tip.i]}
+{#if tip && numPts[tip.i]}
+	{@const p = numPts[tip.i]}
 	<Tip x={tip.x} y={tip.y}>
-		<b>{fmt(p.value)} {unitLabel(p.unit)}</b>{#if p.status}&nbsp;·&nbsp;<StatusChip status={p.status} />{/if}<br />
+		<b>{fmtPtVal(p)}{#if p.unit} {unitLabel(p.unit)}{/if}</b>{#if p.status && p.status !== 'nodata'}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<span class="flag">{p.flag}</span>{/if}<br />
 		<span class="mono">{p.printed}</span><br />
 		<span class="num" style="white-space:nowrap">{p.date}</span> · {p.lab ?? '—'}{p.method ? ' · ' + methodLabel(p.method) : ''}<br />
 		<span class="dim">{t('h1_printed_range')} {rangeOf(p)}{p.loinc ? ' · LOINC ' + p.loinc : ''}</span><br />

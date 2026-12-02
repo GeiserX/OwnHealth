@@ -255,6 +255,7 @@ async fn derive_without_a_database() {
                 value: pv.value,
                 comparator: pv.comparator.as_deref(),
                 text_code: pv.text_code.as_deref(),
+                printed_value: Some(value),
                 range,
                 printed_flag: flag,
                 lang,

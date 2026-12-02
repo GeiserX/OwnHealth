@@ -65,6 +65,7 @@ pub struct Point {
     pub date: NaiveDate,
     /// value_num, the printed number parsed
     pub value: Option<Decimal>,
+    pub comparator: Option<String>,
     pub canonical: Option<Decimal>,
     pub canonical_unit: Option<String>,
     pub printed_value: String,
@@ -89,10 +90,16 @@ pub struct Point {
 
 impl Point {
     pub fn shown(&self) -> String {
-        self.value.as_ref().map_or_else(|| self.printed_value.clone(), num)
+        match self.value.as_ref() {
+            Some(v) => format!("{}{}", self.comparator.as_deref().unwrap_or(""), num(v)),
+            None => self.printed_value.clone(),
+        }
     }
 
     pub fn comparable(&self) -> Option<Decimal> {
+        if self.comparator.is_some() {
+            return None;
+        }
         self.canonical.or(self.value)
     }
 
@@ -299,7 +306,7 @@ async fn load_points(
         where_.push("(o.alias_group = any($4) or o.loinc = any($5))".into());
     }
     let sql = format!(
-        "select o.id, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_canonical, o.unit_canonical, \
+        "select o.id, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_cmp, o.value_canonical, o.unit_canonical, \
          o.printed_value, o.printed_unit, o.unit_ucum, o.printed_ref_range, o.ref_low, o.ref_high, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
          cardinality(o.sensitivity) > 0 as sensitive, s.label, s.kind as src_kind, d.provider_name as lab \
@@ -337,6 +344,7 @@ async fn load_points(
             id: r.try_get("id")?,
             date: effective.date_naive(),
             value: r.try_get("value_num")?,
+            comparator: r.try_get("value_cmp")?,
             canonical: r.try_get("value_canonical")?,
             canonical_unit: r.try_get("unit_canonical")?,
             printed_value: r.try_get("printed_value")?,
@@ -515,10 +523,8 @@ fn severity(rule: &Map<String, Value>, default: i64) -> i64 {
 
 /// `_rcv(rule, pts)`.
 pub fn rcv(rule: &Map<String, Value>, pts: &[Point]) -> Option<Map<String, Value>> {
-    if pts.len() < 2 {
-        return None;
-    }
-    let (a, b) = (&pts[pts.len() - 2], &pts[pts.len() - 1]);
+    let (b, before) = pts.split_last()?;
+    let a = before.iter().rev().find(|p| p.comparable().is_some())?;
     let (va, vb) = (a.comparable()?, b.comparable()?);
     // a lab or method switch is not judged as a change (the trend answers say so per point)
     if va.is_zero() || a.comparable_unit() != b.comparable_unit() || a.method_key() != b.method_key() {
@@ -556,6 +562,7 @@ pub fn rcv(rule: &Map<String, Value>, pts: &[Point]) -> Option<Map<String, Value
 
 /// `_trend(rule, pts)`.
 pub fn trend(rule: &Map<String, Value>, pts: &[Point]) -> Option<Map<String, Value>> {
+    pts.last()?.comparable()?;
     let n = usize::try_from(int(rule.get("points")).unwrap_or(3)).ok()?;
     let usable: Vec<&Point> = pts.iter().filter(|p| p.comparable().is_some()).collect();
     // one unit per series: a point the normalizer could not convert must not read as a jump; and one
@@ -912,7 +919,11 @@ pub async fn evaluate(
                 put(&mut markers, m);
                 continue;
             };
-            m.status = "ok";
+            m.status = if p.comparator.is_some() && p.flag.is_none() {
+                "nodata"
+            } else {
+                "ok"
+            };
             if let Some(win) = m.window_days
                 && (as_of - p.date).num_days() > win
             {
