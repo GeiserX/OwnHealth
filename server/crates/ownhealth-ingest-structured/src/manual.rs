@@ -438,6 +438,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         obs.ref_low = None;
         obs.ref_high = None;
         obs.ref_applies = None;
+        obs.printed_ref_range = None;
     }
 
     Ok(obs)
