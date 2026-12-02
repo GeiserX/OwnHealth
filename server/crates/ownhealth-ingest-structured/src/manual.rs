@@ -313,7 +313,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         };
         let range_lang = document_lang.as_deref().unwrap_or(&lang);
         let r = if prev.ref_low.is_some() || prev.ref_high.is_some() {
-            Some(normalize::stored_numeric_range(prev, None)?)
+            Some(normalize::stored_numeric_range(prev, None, range_lang)?)
         } else if let Some(pr_str) = pr.as_deref().filter(|s| !s.trim().is_empty()) {
             let manual = matches!(prev.source_kind.as_str(), "self_reported" | "agent_written")
                 .then(|| normalize::parse_manual_range(pr_str))

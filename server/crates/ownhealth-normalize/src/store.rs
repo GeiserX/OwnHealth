@@ -162,10 +162,10 @@ async fn normalize_with_previous(
 
     if let Some(old) = previous {
         range = if old.ref_low.is_some() || old.ref_high.is_some() {
-            Some(stored_numeric_range(old, range)?)
+            Some(stored_numeric_range(old, range, row.lang)?)
         } else {
             // a text or titre range has no bounds to misread, so it carries over
-            range.filter(|r| r.text_code.is_some() || crate::text::parse_titre(&r.text).is_some())
+            range.filter(|r| r.text_code.is_some() || crate::text::range_titre(&r.text).is_some())
         };
     }
     let (derived, _res, dchecks) = derive(
@@ -226,7 +226,12 @@ async fn normalize_with_previous(
         ref_low: range.as_ref().and_then(|r| r.low),
         ref_high: range.as_ref().and_then(|r| r.high),
         ref_applies: match previous {
-            Some(old) => old.ref_applies.clone(),
+            Some(old) if old.ref_low.is_some() || old.ref_high.is_some() => old.ref_applies.clone(),
+            // a carried text or titre range was picked again for this date: keep what it applies to
+            Some(_) => range
+                .as_ref()
+                .map(|r| r.applies_to.clone())
+                .filter(|a| a.as_object().is_some_and(|o| !o.is_empty())),
             None => ref_applies,
         },
         specimen: derived.specimen,
@@ -438,7 +443,8 @@ fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
     out
 }
 
-pub fn stored_numeric_range(row: &Observation, parsed: Option<RefRange>) -> Result<RefRange> {
+/// `lang` is the language the row was printed in: its reading wins over any other that also matches.
+pub fn stored_numeric_range(row: &Observation, parsed: Option<RefRange>, lang: &str) -> Result<RefRange> {
     let applies_to = row
         .ref_applies
         .clone()
@@ -453,6 +459,12 @@ pub fn stored_numeric_range(row: &Observation, parsed: Option<RefRange>) -> Resu
     // even if the correction's locale or unit reads the printed number differently.
     let text = row.printed_ref_range.as_deref().unwrap_or_default();
     if !text.is_empty() {
+        if let Some(range) = parse_range(text, lang, row.printed_unit.as_deref())?
+            .into_iter()
+            .find(matches_bounds)
+        {
+            return Ok(range);
+        }
         // a range typed by hand ("<.5", "<= 1,234") is read the way the form reads it
         if let Some(range) = crate::text::parse_manual_range(text).filter(matches_bounds) {
             return Ok(range);
@@ -537,7 +549,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .transpose()?
             .flatten();
         let range = if r.ref_low.is_some() || r.ref_high.is_some() {
-            Some(stored_numeric_range(r, parsed)?)
+            Some(stored_numeric_range(r, parsed, lang)?)
         } else {
             parsed
         };
