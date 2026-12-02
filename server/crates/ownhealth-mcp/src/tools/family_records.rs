@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::change::{AppliedChange, ChangeContext, ChangeDomain, ReviewContext};
+use super::change::{AppliedChange, ChangeContext, ChangeDomain, PreparedChange, ReviewContext};
 use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source};
 use crate::envelope::ToolError;
 use crate::gate::{self, Withheld};
@@ -502,13 +502,16 @@ pub static MEMBER_DOMAIN: ChangeDomain = ChangeDomain {
     prepare: |conn, ctx, draft| {
         Box::pin(async move {
             let candidate = prepare_member(conn, ctx, &draft).await?;
-            Ok(McpChange {
-                draft,
-                category: "read:records".into(),
-                sensitive: candidate.sensitive,
-                manage: false,
-                checks: Vec::new(),
-                previous_fields: candidate.before,
+            Ok(PreparedChange {
+                payload: McpChange {
+                    draft,
+                    category: "read:records".into(),
+                    sensitive: candidate.sensitive,
+                    manage: false,
+                    checks: Vec::new(),
+                    previous_fields: candidate.before,
+                },
+                document: None,
             })
         })
     },
@@ -524,13 +527,16 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
     prepare: |conn, ctx, draft| {
         Box::pin(async move {
             let candidate = prepare_edge(conn, ctx, &draft).await?;
-            Ok(McpChange {
-                draft,
-                category: "read:records".into(),
-                sensitive: true,
-                manage: false,
-                checks: Vec::new(),
-                previous_fields: candidate.before,
+            Ok(PreparedChange {
+                payload: McpChange {
+                    draft,
+                    category: "read:records".into(),
+                    sensitive: true,
+                    manage: false,
+                    checks: Vec::new(),
+                    previous_fields: candidate.before,
+                },
+                document: None,
             })
         })
     },
