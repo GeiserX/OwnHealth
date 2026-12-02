@@ -314,7 +314,12 @@ async fn a_caller_who_cannot_read_the_linked_profile_sees_no_name_and_no_conditi
         (&json!("MTH"), &json!(true), &Value::Null)
     );
     assert_eq!(node["conditions"], json!([]));
-    assert!(!ped.to_string().contains("Carmen") && !ped.to_string().contains("t2d"));
+    // The random source ID can contain t2d even when the condition is masked.
+    let pedigree_json = ped.to_string();
+    assert!(
+        !pedigree_json.contains("Carmen") && !pedigree_json.contains("\"t2d\""),
+        "{ped}"
+    );
     let (s, list) = send(&a, "sam", "GET", "/profiles/alex/family", None).await?;
     assert_eq!(s, StatusCode::OK);
     assert!(!list["items"].to_string().contains("Carmen") && list["items"][0]["born_year"].is_null());
