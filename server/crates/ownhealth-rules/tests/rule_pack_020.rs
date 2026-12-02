@@ -449,6 +449,28 @@ async fn piperine_shows_as_a_cyp2c9_inhibitor_on_a_warfarin_check() -> R {
 }
 
 #[test]
+fn trailing_qualitative_results_and_titres_stop_a_numeric_trend() -> R {
+    let slope = rule("trend.hba1c.rise")?;
+    let mut history = vec![
+        pt("2025-01-01", "70", None, None),
+        pt("2025-02-01", "80", None, None),
+        pt("2025-03-01", "90", None, None),
+    ];
+    assert!(trend(&slope, &history).is_some());
+    for printed in ["Negativo", "1/80"] {
+        history.push(Point {
+            value: None,
+            canonical: None,
+            printed_value: printed.into(),
+            ..pt("2025-04-01", "0", None, None)
+        });
+        assert!(trend(&slope, &history).is_none(), "{printed}");
+        history.pop();
+    }
+    Ok(())
+}
+
+#[test]
 fn censored_points_do_not_drive_reference_change_baseline_or_slope() -> R {
     let ldl = rule("rcv.ldl_c")?;
     let slope = rule("trend.hba1c.rise")?;

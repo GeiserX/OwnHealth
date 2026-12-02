@@ -562,9 +562,7 @@ pub fn rcv(rule: &Map<String, Value>, pts: &[Point]) -> Option<Map<String, Value
 
 /// `_trend(rule, pts)`.
 pub fn trend(rule: &Map<String, Value>, pts: &[Point]) -> Option<Map<String, Value>> {
-    if pts.last()?.comparator.is_some() {
-        return None;
-    }
+    pts.last()?.comparable()?;
     let n = usize::try_from(int(rule.get("points")).unwrap_or(3)).ok()?;
     let usable: Vec<&Point> = pts.iter().filter(|p| p.comparable().is_some()).collect();
     // one unit per series: a point the normalizer could not convert must not read as a jump; and one

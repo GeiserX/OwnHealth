@@ -43,13 +43,28 @@ async fn a_typed_loinc_sets_the_alias_group() -> R {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct GrammarVectors {
+    values: Vec<(String, Option<String>, Option<String>)>,
+    reference_ranges: Vec<(String, bool)>,
+}
+
+fn grammar_vectors() -> GrammarVectors {
+    serde_json::from_str(include_str!("../../../../fixtures/manual-result-grammar.json"))
+        .expect("shared manual result grammar vectors")
+}
+
+#[test]
+fn manual_reference_ranges_match_the_shared_grammar_vectors() {
+    for (raw, valid) in grammar_vectors().reference_ranges {
+        assert_eq!(ownhealth_normalize::parse_manual_range(&raw).is_some(), valid, "{raw}");
+    }
+}
+
 #[test]
 fn manual_values_match_the_shared_grammar_vectors() {
     use ownhealth_ingest_structured::manual::{ManualValueKind, parse_manual_value};
-    let cases: Vec<(String, Option<String>, Option<String>)> =
-        serde_json::from_str(include_str!("../../../../fixtures/manual-result-grammar.json"))
-            .expect("shared manual result grammar vectors");
-    for (raw, kind, comparator) in cases {
+    for (raw, kind, comparator) in grammar_vectors().values {
         let got = parse_manual_value(&raw, None);
         let (actual_kind, actual_cmp) = match got {
             Ok(ManualValueKind::Numeric { comparator, .. }) => (Some("number"), comparator),

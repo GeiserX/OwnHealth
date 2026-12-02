@@ -1045,14 +1045,16 @@ async fn trend(
         .len()
         .checked_sub(1)
         .and_then(|last| points[..last].iter().rposition(|p| measured_value(p).is_some()));
-    let last_switched = previous.is_some_and(|i| {
-        point_keys[i].is_some()
-            && point_keys
-                .last()
-                .is_some_and(|key| key.is_some() && *key != point_keys[i])
-    });
+    let last = points.last().and_then(measured_value);
+    let last_switched = last.is_some()
+        && previous.is_some_and(|i| {
+            point_keys[i].is_some()
+                && point_keys
+                    .last()
+                    .is_some_and(|key| key.is_some() && *key != point_keys[i])
+        });
     if let Some(prev) = previous.and_then(|i| measured_value(&points[i]))
-        && let Some(last) = points.last().and_then(measured_value)
+        && let Some(last) = last
         && prev != 0.0
     {
         let change = (last - prev) / prev * 100.0;
@@ -1069,9 +1071,7 @@ async fn trend(
     // the person's usual level before the last point, from the earlier points of the same key
     let baseline = match (rule_for("baseline"), rcv_rule, series.split_last()) {
         // no chart unit (a last result printed with none): nothing to compare the history in
-        (Some(rule), Some(cvs), Some(((key, v), earlier)))
-            if points.last().and_then(measured_value).is_some() && target_set.is_some() =>
-        {
+        (Some(rule), Some(cvs), Some(((key, v), earlier))) if last.is_some() && target_set.is_some() => {
             let earlier: Vec<_> = earlier.iter().filter(|(k, _)| k == key).map(|(_, x)| *x).collect();
             ownhealth_rules::engine::baseline_band(rule, cvs, &earlier).map(|b| {
                 let f = |d| decimal_to_f64(&ownhealth_rules::num::quantize(d, 2));

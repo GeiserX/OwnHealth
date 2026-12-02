@@ -173,7 +173,10 @@
 		const el = e.currentTarget as HTMLInputElement;
 		const raw = el.value;
 		const typed = parseManualValue(raw);
-		if (typed?.kind === 'qualitative' || (typed && stripInlineComparator(raw) !== raw)) f.value_cmp = '';
+		if (
+			typed?.kind === 'qualitative' || (typed?.kind === 'titre' && typed.comparator === null) ||
+			(typed && stripInlineComparator(raw) !== raw)
+		) f.value_cmp = '';
 		const p = parseManualValue(raw, normalizeComparator(fieldText(f.value_cmp)));
 		if (p && (p.kind === 'qualitative' || p.kind === 'titre')) f.ref_mode = 'text';
 		else if (p?.kind === 'number' && !fieldText(f.ref_text)) f.ref_mode = 'number';

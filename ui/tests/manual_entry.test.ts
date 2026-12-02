@@ -340,10 +340,19 @@ test('validateRefRange validates numeric bounds and text ranges', () => {
 	assert.equal(displayComparator(null), '');
 });
 
+const grammarVectors: {
+	values: [string, string | null, string | null][];
+	reference_ranges: [string, boolean][];
+} = JSON.parse(readFileSync(new URL('../../fixtures/manual-result-grammar.json', import.meta.url), 'utf8'));
+
+test('manual reference ranges match the shared grammar vectors', () => {
+	for (const [raw, valid] of grammarVectors.reference_ranges) {
+		assert.equal(validateRefRange('text', '', '', raw).ok, valid, raw);
+	}
+});
+
 test('manual values match the shared grammar vectors', () => {
-	const path = new URL('../../fixtures/manual-result-grammar.json', import.meta.url);
-	const cases: [string, string | null, string | null][] = JSON.parse(readFileSync(path, 'utf8'));
-	for (const [raw, kind, comparator] of cases) {
+	for (const [raw, kind, comparator] of grammarVectors.values) {
 		const got = parseManualValue(raw);
 		assert.equal(got?.kind ?? null, kind, raw);
 		assert.equal(got && got.kind !== 'qualitative' ? got.comparator : null, comparator, raw);

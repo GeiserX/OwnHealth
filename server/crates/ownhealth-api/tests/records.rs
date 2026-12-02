@@ -1355,6 +1355,76 @@ async fn corrections_keep_an_imported_exclusive_cutoff() -> R {
 }
 
 #[tokio::test]
+async fn corrections_keep_the_selected_imported_text_range() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_normalize::{RowIn, normalize_row};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let effective_at = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")?;
+    let mut conn = a.rt.pool.acquire().await?;
+    for (name, range, original_value, value) in [
+        ("Synthetic titre", "Niños: <1/40 Adultos: <1/80", "1/80", "1/40"),
+        (
+            "Synthetic qualitative result",
+            "Niños: Positivo Adultos: Negativo",
+            "Positivo",
+            "Negativo",
+        ),
+    ] {
+        let imported = normalize_row(
+            &mut conn,
+            &RowIn {
+                profile_id,
+                effective_at,
+                printed_name: name,
+                printed_value: original_value,
+                printed_unit: None,
+                printed_range: Some(range),
+                printed_flag: None,
+                lang: "es",
+                specimen: None,
+                provider: None,
+                loinc: None,
+                method: None,
+                document_id: None,
+            },
+        )
+        .await?
+        .observation;
+        assert_eq!(imported.ref_applies, Some(json!({"age_min": 18})));
+        let original = commit_observation(
+            &mut conn,
+            &imported,
+            &SrcRef::New(SrcIn {
+                import_ref: Some(format!("synthetic-import:{name}")),
+                ..SrcIn::new("fhir_import")
+            }),
+            CommitOptions::new("import"),
+        )
+        .await?;
+        let (status, body) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": name, "value": value, "date": "2026-03-01",
+                "corrects": original.id, "reason": "Synthetic correction"
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = serde_json::from_value(body["id"].clone())?;
+        let corrected = get_observation(&mut conn, id).await?.expect("HTTP correction");
+        assert_eq!(corrected.interpretation.as_deref(), Some("N"), "{name}");
+        assert_eq!(corrected.ref_applies, imported.ref_applies, "{name}");
+        assert_eq!(corrected.printed_ref_range.as_deref(), Some(range), "{name}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn structured_writer_corrections_keep_the_previous_range() -> R {
     use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
     let a = app().await?;

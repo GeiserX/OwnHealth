@@ -305,9 +305,11 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
             Some(normalize::text::stored_numeric_range(prev, range_lang))
         } else if let Some(pr_str) = pr.as_deref().filter(|s| !s.trim().is_empty()) {
             normalize::parse_manual_range(pr_str).or_else(|| {
+                let unconditional = json!({});
+                let selected = applies.as_ref().unwrap_or(&unconditional);
                 normalize::parse_range(pr_str, range_lang, prev.printed_unit.as_deref())
                     .ok()
-                    .and_then(|rs| rs.into_iter().next())
+                    .and_then(|rs| rs.into_iter().find(|r| r.applies_to == *selected))
             })
         } else {
             None
@@ -389,7 +391,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         method: derived.method,
         ref_low: if is_text_result { None } else { stored_low },
         ref_high: if is_text_result { None } else { stored_high },
-        ref_applies: if is_text_result { None } else { stored_applies },
+        ref_applies: stored_applies,
         specimen: derived.specimen,
         loinc,
         alias_group: derived.alias_group,

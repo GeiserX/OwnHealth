@@ -429,8 +429,8 @@ pub enum ObservationMatch {
     New,
     /// This observation already holds the fact: link the new source to it, commit nothing.
     Same { observation_id: Uuid },
-    /// Maybe the same fact, but a person must say: `reason` is `collection_time_unknown` or
-    /// `comparator_differs`.
+    /// Maybe the same fact, but a person must say: `reason` is `collection_time_unknown`,
+    /// `comparator_differs`, or `range_or_interpretation_differs`.
     Review { observation_id: Uuid, reason: String },
 }
 
@@ -452,7 +452,7 @@ pub async fn match_observation(
 ) -> Result<ObservationMatch> {
     let rows = sqlx::query(
         "select o.id, o.value_num, o.value_canonical, o.unit_ucum, o.unit_canonical, o.printed_value, o.value_cmp, \
-         o.method, o.effective_at, d.provider_name \
+         o.method, o.effective_at, o.printed_ref_range, o.interpretation, d.provider_name \
          from observation o left join document d on d.id = o.document_id \
          where o.profile_id = $1 and o.alias_group = $2 and o.status in ('current', 'provisional') \
            and abs((o.effective_at at time zone 'UTC')::date - ($3 at time zone 'UTC')::date) <= 1 \
@@ -532,6 +532,23 @@ pub async fn match_observation(
             });
         }
         if same_time {
+            if my_titre.is_some() && their_titre.is_some() {
+                let their_range: Option<&str> = r.try_get("printed_ref_range")?;
+                let my_range = obs.printed_ref_range.as_deref();
+                let parse_titre = crate::titre::parse_titre;
+                let same_range = their_range == my_range
+                    || their_range
+                        .and_then(parse_titre)
+                        .zip(my_range.and_then(parse_titre))
+                        .is_some_and(|(a, b)| a == b);
+                let their_interpretation: Option<&str> = r.try_get("interpretation")?;
+                if !same_range || their_interpretation != obs.interpretation.as_deref() {
+                    return Ok(ObservationMatch::Review {
+                        observation_id: id,
+                        reason: "range_or_interpretation_differs".into(),
+                    });
+                }
+            }
             return Ok(ObservationMatch::Same { observation_id: id });
         }
         return Ok(ObservationMatch::Review {
