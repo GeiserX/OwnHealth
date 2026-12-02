@@ -183,7 +183,10 @@ pub async fn opens_document(conn: &mut PgConnection, item: &ReviewItem, perm: &P
                 }
             }
             let sources = item.context_src_ids.as_deref().unwrap_or_default();
-            crate::tools::change::review_sources_visible(conn, &perm, sources).await
+            Ok(
+                crate::tools::change::review_sources_visible(&mut *conn, &perm, sources).await?
+                    && crate::tools::change::review_record_sources_visible(conn, &perm, &item.payload).await?,
+            )
         }
         ("fhir_unmapped_summary", Some(doc)) => ownhealth_core::documents::file_opens(conn, perm, doc).await,
         _ => Ok(true),

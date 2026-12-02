@@ -106,7 +106,7 @@ fn printed(table: &str, row: &Map<String, Value>, origin: &str) -> Value {
     if matches!(table, "family_member" | "family_edge") {
         return json!({"relationship": row.get("relationship").cloned().unwrap_or(Value::Null)});
     }
-    for col in ["name", "text", "substance", "vaccine", "description"] {
+    for col in ["name", "title", "text", "substance", "vaccine", "description"] {
         if let Some(v) = row.get(col).filter(|v| !v.is_null()) {
             return json!({"name": w(Some(v), origin)});
         }
@@ -183,7 +183,18 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
     }
     call.perm = Some(perm.clone());
     let g = call.gate()?;
-    let hidden = gate::hidden_reasons_for(&mut *call.conn, &perm, g, &[src_id.to_string()], true).await?;
+    let citations = [src_id.to_string()];
+    let care_plan = resolved.facts.iter().any(|fact| {
+        matches!(
+            fact.get("table").and_then(Value::as_str),
+            Some("appointment" | "supplement_plan")
+        )
+    });
+    let hidden = if care_plan {
+        gate::hidden_v2_record_sources(&mut *call.conn, &perm, g, &citations).await?
+    } else {
+        gate::hidden_reasons_for(&mut *call.conn, &perm, g, &citations, true).await?
+    };
     if let Some(why) = hidden.get(src_id) {
         if let Why::Scope(label) = why
             && label != "genome"

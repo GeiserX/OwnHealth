@@ -696,6 +696,52 @@ async fn cross_profile_care_plan_ids_match_missing_and_stale_versions_conflict()
 }
 
 #[tokio::test]
+async fn http_care_corrections_can_keep_retracted_links() -> R {
+    let a = app().await?;
+    for (route, record_kind, field, record, create, edit) in care_plan_cases() {
+        let records = format!("/profiles/alex/records/{record_kind}");
+        let (status, linked) = post(&a, "alex", &records, record).await?;
+        assert_eq!(status, StatusCode::CREATED, "{linked}");
+        let linked_id = linked["id"].as_str().expect("record id");
+
+        let path = format!("/profiles/alex/{route}");
+        let mut initial = create.clone();
+        initial[field] = json!(linked_id);
+        let (status, row) = post(&a, "alex", &path, initial).await?;
+        assert_eq!(status, StatusCode::CREATED, "{row}");
+        assert_eq!(row[field], linked_id);
+        let id = row["id"].as_str().expect("care plan id");
+        let correct = format!("{path}/{id}/correct");
+
+        let (status, retracted) = post(
+            &a,
+            "alex",
+            &format!("{records}/{linked_id}/retract"),
+            json!({"reason": "Synthetic retraction"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{retracted}");
+        assert_eq!(retracted["status"], "retracted");
+
+        // Inheriting a historical link is distinct from assigning it to a new version.
+        for (endpoint, mut payload) in [(&path, create), (&correct, edit.clone())] {
+            payload[field] = json!(Uuid::new_v4());
+            let missing = post(&a, "alex", endpoint, payload.clone()).await?;
+            assert_eq!(missing.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", missing.1);
+            payload[field] = json!(linked_id);
+            assert_eq!(post(&a, "alex", endpoint, payload).await?, missing);
+        }
+        let mut keep = edit;
+        keep["keep_link"] = json!(true);
+        let (status, corrected) = post(&a, "alex", &correct, keep).await?;
+        assert_eq!(status, StatusCode::CREATED, "{route}: {corrected}");
+        assert_eq!(corrected["supersedes"], id);
+        assert_eq!(corrected[field], linked_id);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn writers_without_read_records_cannot_link_or_see_links() -> R {
     let a = app().await?;
     {

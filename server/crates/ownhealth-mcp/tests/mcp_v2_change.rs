@@ -106,6 +106,75 @@ async fn approved_procedure_changes_preserve_history_and_refuse_a_moved_version(
     Ok(())
 }
 
+#[tokio::test]
+async fn source_hidden_procedure_targets_match_missing_targets() -> R {
+    let w = world().await?;
+    let profile = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let procedure = add_record(
+        &mut conn,
+        &RecordIn::from_json(
+            "procedure",
+            json!({"profile_id": profile, "text": "Synthetic procedure"}),
+        )?,
+        &SrcRef::New(manual(profile)),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let limited = w
+        .connect(
+            &w.tok_scopes(ownhealth_core::access::scope_set(["read:records", "write:propose"]))
+                .await?,
+        )
+        .await?;
+    let mut args = json!({
+        "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "procedure",
+        "op": "correct", "target": {"id": procedure.id, "version": "bogus"},
+        "reason": "Synthetic correction", "fields": {"text": "Synthetic update"}
+    });
+    assert_eq!(
+        limited.call_tool("propose_change", args.clone()).await?.err()["code"],
+        "stale_version"
+    );
+    add_record(
+        &mut conn,
+        &RecordIn::from_json(
+            "condition",
+            json!({
+                "profile_id": profile, "text": "Synthetic condition", "sensitivity": ["mental_health"]
+            }),
+        )?,
+        &SrcRef::Id(procedure.src_id),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let hidden = limited
+        .call_tool(
+            "list_records",
+            json!({"profile": "alex", "kind": "procedure", "id": procedure.id}),
+        )
+        .await?;
+    assert_eq!(hidden.err()["code"], "unknown");
+
+    for op in ["correct", "retract"] {
+        args["op"] = json!(op);
+        if op == "retract" {
+            args.as_object_mut()
+                .context("proposal arguments")?
+                .shift_remove("fields");
+        }
+        args["request_id"] = json!(Uuid::new_v4());
+        args["target"]["id"] = json!(procedure.id);
+        let hidden = limited.call_tool("propose_change", args.clone()).await?.err();
+        args["request_id"] = json!(Uuid::new_v4());
+        args["target"]["id"] = json!(Uuid::new_v4());
+        let missing = limited.call_tool("propose_change", args.clone()).await?.err();
+        assert_eq!(missing["code"], "unknown");
+        assert_eq!(hidden, missing, "{op}");
+    }
+    Ok(())
+}
+
 async fn procedure_target(mcp: &Client) -> anyhow::Result<serde_json::Value> {
     let answer = mcp
         .call("list_records", json!({"profile": "alex", "kind": "procedure"}))

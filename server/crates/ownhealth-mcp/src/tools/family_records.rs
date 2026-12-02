@@ -512,6 +512,7 @@ pub static MEMBER_DOMAIN: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                 },
                 document: None,
+                sources: Vec::new(),
             })
         })
     },
@@ -537,6 +538,7 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
                     previous_fields: candidate.before,
                 },
                 document: None,
+                sources: Vec::new(),
             })
         })
     },

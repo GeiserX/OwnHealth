@@ -55,6 +55,9 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
         prepare: |conn, ctx, mut draft| {
             Box::pin(async move {
                 let (candidate, before) = prepare(conn, ctx, &draft).await?;
+                let sources = procedure_sources(&draft, candidate.old.as_ref());
+                let sensitive = candidate.sensitive
+                    || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
                 if let Some(old) = &candidate.old
                     && !draft.based_on.iter().any(|source| source == old.src())
                 {
@@ -63,10 +66,11 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                 }
                 Ok(PreparedChange {
                     document: candidate.label,
+                    sources,
                     payload: McpChange {
                         draft,
                         category: candidate.scope.into(),
-                        sensitive: candidate.sensitive,
+                        sensitive,
                         manage: false,
                         checks: Vec::new(),
                         previous_fields: before,
@@ -193,6 +197,14 @@ impl Target {
     }
 }
 
+fn procedure_sources(draft: &ChangeDraft, target: Option<&Target>) -> Vec<String> {
+    target
+        .filter(|_| draft.record_kind == "procedure")
+        .map(|target| target.src().to_owned())
+        .into_iter()
+        .collect()
+}
+
 fn has_labels(value: Option<&Value>) -> bool {
     value.and_then(Value::as_array).is_some_and(|labels| !labels.is_empty())
 }
@@ -259,6 +271,9 @@ async fn target(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &Change
         let row = get_record_for_profile(conn, kind, id, perm.profile.id, perm.may_read_sensitive(CLINICAL_SCOPE))
             .await?
             .ok_or_else(unknown)?;
+        if kind == "procedure" && !change::record_is_available(conn, &row).await? {
+            return Err(unknown().into());
+        }
         Target::Clinical { id, row }
     };
     if target.status() == "provisional"
@@ -667,6 +682,12 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     let auth = authorize(conn, proposer, draft).await?;
     check_version(proposer, draft, auth.old.as_ref())?;
     let reviewer_auth = authorize(conn, &reviewer, draft).await?;
+    let sources = procedure_sources(draft, auth.old.as_ref());
+    if !reviewer.permission.may_read_sensitive(CLINICAL_SCOPE)
+        && change::sources_require_sensitive_review(conn, proposer.permission, &sources).await?
+    {
+        return Err(v2::scope_missing().into());
+    }
     if let Some(label) = auth.label {
         ownhealth_core::documents::lock_owner(conn, label).await?;
         if label_document(conn, proposer, draft).await? != Some(label)
