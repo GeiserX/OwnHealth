@@ -1576,3 +1576,117 @@ async fn reviewed_fhir_family_no_op_edits_keep_received_resource() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn another_issuers_identical_copy_does_not_hide_an_update() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let mut data: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
+    let d1 = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        data.to_string().as_bytes(),
+        "a.json",
+        JSON,
+    )
+    .await?;
+    import_fhir(&mut tx, &env.blobs, d1).await?;
+    let old_id: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '4548-4'")
+        .bind(p)
+        .fetch_one(&mut *tx)
+        .await?;
+    correct_a1c(&mut data);
+    let updated = data["entry"]
+        .as_array()
+        .expect("fixture entries")
+        .iter()
+        .find(|e| e["resource"]["id"] == "alex-rivera-hba1c")
+        .expect("synthetic A1c")["resource"]
+        .clone();
+    // another lab's file already carries the exact updated resource, under the same id
+    let other = json!({"resourceType": "Bundle", "id": "other-lab-1", "type": "collection",
+        "entry": [{"resource": updated}]});
+    let d_other = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        other.to_string().as_bytes(),
+        "o.json",
+        JSON,
+    )
+    .await?;
+    import_fhir(&mut tx, &env.blobs, d_other).await?;
+    for item in items(&mut tx, d_other, None).await? {
+        review::accept(&mut tx, item.id, fam.user("alex"), None).await?;
+    }
+    assert!(
+        a1c_values(&mut tx, p)
+            .await?
+            .contains(&("6.4".to_string(), "current".to_string()))
+    );
+    let doc2 = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        data.to_string().as_bytes(),
+        "b.json",
+        JSON,
+    )
+    .await?;
+    import_fhir(&mut tx, &env.blobs, doc2).await?;
+    let held: Vec<ReviewItem> = items(&mut tx, doc2, Some("candidate_row"))
+        .await?
+        .into_iter()
+        .filter(|i| i.reasons.iter().any(|r| r == "conflict"))
+        .collect();
+    assert_eq!(
+        held.len(),
+        1,
+        "the first issuer's update was skipped as another issuer's duplicate"
+    );
+    assert_eq!(held[0].payload["supersedes"], json!(old_id.to_string()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewer_edits_never_replace_the_received_resource() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let forged = json!({"fhir": {"resourceType": "Condition", "id": "synthetic-forged"}});
+    let condition = ips_resource("alex-rivera-htn")?;
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "cond", "urn:labnorte", &condition).await?;
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&forged)).await?[0];
+    let fhir: Value = sqlx::query_scalar("select fhir from condition where id = $1")
+        .bind(created)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(fhir, condition, "an edit replaced the received condition resource");
+    let again = hold_reviewed_resource(&mut tx, &env, &fam, "cond-again", "urn:labnorte", &condition).await?;
+    assert!(review::accept(&mut tx, again.id, reviewer, None).await?.is_empty());
+
+    let member = json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-mother", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "MTH"}]},
+        "bornDate": "1962",
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "member", "urn:labnorte", &member).await?;
+    let edits = json!({"fhir": {"resourceType": "FamilyMemberHistory"}});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let fhir: Value = sqlx::query_scalar("select fhir from family_member where id = $1")
+        .bind(created)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(fhir, member, "an edit replaced the received family resource");
+    let again = hold_reviewed_resource(&mut tx, &env, &fam, "member-again", "urn:labnorte", &member).await?;
+    assert!(review::accept(&mut tx, again.id, reviewer, None).await?.is_empty());
+    Ok(())
+}
