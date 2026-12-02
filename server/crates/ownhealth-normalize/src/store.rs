@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use crate::text::{looks_like_range, py_repr};
+use crate::text::{is_literal_result, looks_like_range, py_repr};
 use crate::{
     DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, parse_range, parse_value,
     pick_range, tables,
@@ -60,7 +60,14 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
     let prof = profile(&mut *conn, row.profile_id).await?;
     let pv = parse_value(row.printed_value, row.lang, row.printed_unit)?;
     let mut checks: Vec<Check> = Vec::new();
-    if let Some(reason) = &pv.reason {
+    let value_is_range = looks_like_range(row.printed_value);
+    if value_is_range {
+        checks.push(fail(
+            "value_is_range",
+            "value_is_range",
+            format!("the value {} looks like a range", py_repr(row.printed_value)),
+        ));
+    } else if let Some(reason) = &pv.reason {
         checks.push(fail(
             "value",
             reason,
@@ -71,20 +78,6 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
             ),
         ));
     }
-    if looks_like_range(row.printed_value) {
-        checks.push(fail(
-            "value_is_range",
-            "value_is_range",
-            format!("the value {} looks like a range", py_repr(row.printed_value)),
-        ));
-    } else if pv.value.is_none() && pv.text_code.is_none() {
-        checks.push(fail(
-            "value",
-            "implausible",
-            format!("no number or known result in {}", py_repr(row.printed_value)),
-        ));
-    }
-
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
     let ranges = match printed_range {
         Some(r) => parse_range(r, row.lang, row.printed_unit)?,
@@ -125,6 +118,14 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
         }
     }
 
+    let literal_result = is_literal_result(row.printed_value);
+    if (pv.text_code.is_some() || literal_result)
+        && let Some(r) = &mut range
+    {
+        // Numeric reference limits on a qualitative slip are only printed context.
+        r.low = None;
+        r.high = None;
+    }
     let (derived, _res, dchecks) = derive(
         Some(&mut *conn),
         &DeriveIn {
@@ -145,6 +146,22 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
     )
     .await?;
     checks.extend(dchecks);
+    let scale = derived.loinc.as_ref().and_then(|code| tables::loinc_codes().get(code));
+    let has_text = row.printed_value.chars().any(char::is_alphanumeric) && !row.printed_value.contains("(cid:");
+    let text_allowed = match scale.map(|code| code.scale.as_str()) {
+        Some("Ord" | "Nom") => has_text || pv.text_code.is_some(),
+        Some(_) => false,
+        None => pv.text_code.is_some() || literal_result,
+    };
+    let unparsed = pv.value.is_none() && pv.reason.is_none() && !value_is_range;
+    // Derive already flags coded text on quantitative LOINCs.
+    if unparsed && !text_allowed && pv.text_code.is_none() {
+        checks.push(fail(
+            "value",
+            "implausible",
+            format!("no number or known result in {}", py_repr(row.printed_value)),
+        ));
+    }
     checks.extend(
         duplicates(
             &mut *conn,
@@ -171,7 +188,7 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
         printed_flag: row.printed_flag.map(String::from),
         value_num: pv.value,
         value_cmp: pv.comparator.clone(),
-        value_text: pv.text_code.as_ref().map(|_| row.printed_value.to_string()),
+        value_text: (unparsed && text_allowed && has_text).then(|| row.printed_value.to_string()),
         value_code: pv.text_code.clone(),
         method: derived.method,
         ref_low: range.as_ref().and_then(|r| r.low),
