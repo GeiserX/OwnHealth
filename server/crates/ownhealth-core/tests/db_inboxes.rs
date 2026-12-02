@@ -571,6 +571,22 @@ async fn matching_titres_need_review_when_the_range_or_interpretation_differs() 
             "{range}, {interpretation}"
         );
     }
+    incoming.printed_ref_range = Some("<1/40".into());
+    incoming.interpretation = Some("A".into());
+    let matching = commit_observation(
+        &mut c,
+        &incoming,
+        &SrcRef::New(manual_src()),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    incoming.printed_ref_range = Some("<1:40".into());
+    assert_eq!(
+        match_observation(&mut c, &incoming, None, true).await?,
+        ObservationMatch::Same {
+            observation_id: matching.id
+        }
+    );
     Ok(())
 }
 

@@ -1432,8 +1432,14 @@ async fn an_age_qualified_text_range_judges_a_titre_by_its_code() -> R {
     let profile_id = a.family.profile("alex");
     let effective_at = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")?;
     let mut conn = a.rt.pool.acquire().await?;
-    let range = "18-65 years: Negative; under 18 years: Positive";
-    for (value, want) in [("Negativo 1/40", "N"), ("1/160", "A")] {
+    for (adult_range, value, want) in [
+        ("Negative", "Negativo 1/40", "N"),
+        ("Negative", "1/160", "A"),
+        ("Not detected", "Negative 1/40", "N"),
+        ("Not detected", "Positive 1/160", "A"),
+        ("Trace", "Negative 1/40", "A"),
+    ] {
+        let range = format!("18-65 years: {adult_range}; under 18 years: Positive");
         let o = normalize_row(
             &mut conn,
             &RowIn {
@@ -1442,7 +1448,7 @@ async fn an_age_qualified_text_range_judges_a_titre_by_its_code() -> R {
                 printed_name: "Synthetic titre",
                 printed_value: value,
                 printed_unit: None,
-                printed_range: Some(range),
+                printed_range: Some(&range),
                 printed_flag: None,
                 lang: "en",
                 specimen: None,
@@ -1462,6 +1468,20 @@ async fn an_age_qualified_text_range_judges_a_titre_by_its_code() -> R {
 
 #[tokio::test]
 async fn a_correction_leaves_an_ambiguous_imported_range_uninterpreted() -> R {
+    check_imported_titre_correction("<1/80; <1/160", "1/100", None).await
+}
+
+#[tokio::test]
+async fn a_correction_accepts_agreeing_imported_ranges() -> R {
+    check_imported_titre_correction("<1/80; <1/80", "1/40", Some("N")).await
+}
+
+#[tokio::test]
+async fn a_correction_keeps_conflicting_qualified_ranges_uninterpreted() -> R {
+    check_imported_titre_correction("18-65 years: <1/80; 21-60 years: <1/160; <1/320", "1/100", None).await
+}
+
+async fn check_imported_titre_correction(range: &str, value: &str, want: Option<&str>) -> R {
     use ownhealth_core::observations::{CommitOptions, commit_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_normalize::{RowIn, normalize_row};
@@ -1470,7 +1490,6 @@ async fn a_correction_leaves_an_ambiguous_imported_range_uninterpreted() -> R {
     let profile_id = a.family.profile("alex");
     let effective_at = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")?;
     let mut conn = a.rt.pool.acquire().await?;
-    let range = "<1/80; <1/160";
     let imported = normalize_row(
         &mut conn,
         &RowIn {
@@ -1492,7 +1511,7 @@ async fn a_correction_leaves_an_ambiguous_imported_range_uninterpreted() -> R {
     .await?
     .observation;
     assert_eq!(imported.ref_applies, None);
-    assert_eq!(imported.interpretation, None);
+    assert_eq!(imported.interpretation.as_deref(), want, "{range} at import");
     let original = commit_observation(
         &mut conn,
         &imported,
@@ -1508,7 +1527,7 @@ async fn a_correction_leaves_an_ambiguous_imported_range_uninterpreted() -> R {
         "alex",
         "/profiles/alex/manual-observations",
         json!({
-            "name": "Synthetic titre", "value": "1/100", "date": "2026-03-01",
+            "name": "Synthetic titre", "value": value, "date": "2026-03-01",
             "corrects": original.id, "reason": "Synthetic correction"
         }),
     )
@@ -1516,10 +1535,10 @@ async fn a_correction_leaves_an_ambiguous_imported_range_uninterpreted() -> R {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = serde_json::from_value(body["id"].clone())?;
     let corrected = get_observation(&mut conn, id).await?.expect("HTTP correction");
-    assert_eq!(
-        corrected.interpretation, None,
-        "two equal ranges must not pick the first"
-    );
+    assert_eq!(corrected.printed_ref_range.as_deref(), Some(range));
+    assert_eq!(corrected.interpretation.as_deref(), want, "{range} after correction");
+    let mut tx = a.rt.pool.begin().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile_id), None).await?, 0);
     Ok(())
 }
 

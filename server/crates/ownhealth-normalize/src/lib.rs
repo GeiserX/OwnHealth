@@ -43,7 +43,7 @@ pub mod tables;
 pub mod text;
 pub mod units;
 
-pub use store::{AliasIn, add_alias, normalize_row, rederive, register};
+pub use store::{AliasIn, add_alias, age_at, normalize_row, rederive, register};
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
 
@@ -543,12 +543,7 @@ pub async fn derive(conn: Option<&mut PgConnection>, x: &DeriveIn<'_>) -> Result
         && x.value.is_none()
         && let (Some(pv), Some(r)) = (x.printed_value, x.range)
     {
-        // an age- or sex-qualified qualitative range keeps its qualifier in the text: judge by its code
-        interp = r
-            .text_code
-            .as_deref()
-            .and_then(|code| interpret_titre(pv, code))
-            .or_else(|| interpret_titre(pv, &r.text));
+        interp = text::interpret_titre_with_code(pv, &r.text, r.text_code.as_deref());
     }
     let flag = text::printed_flag_code(x.printed_flag);
     if let Some(f @ ("HH" | "LL")) = flag

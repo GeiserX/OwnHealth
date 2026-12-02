@@ -2,7 +2,7 @@
 //! never the auto-accept rule. A correction is a new version that supersedes the old one; nothing is
 //! overwritten.
 
-use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, Utc};
 use ownhealth_core::observations::{
     CommitOptions, Committed, Observation, ObservationIn, commit_observation, get_observation_for_profile,
     supersede_observation,
@@ -245,13 +245,14 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         .await?
         .flatten();
     let lang = lang.filter(|l| !l.is_empty()).unwrap_or_else(|| "es".into());
-    let household_id: Option<Uuid> = sqlx::query_scalar("select household_id from profile where id = $1")
-        .bind(input.profile_id)
-        .fetch_optional(&mut *conn)
-        .await?;
+    let (household_id, sex, birth_date): (Option<Uuid>, Option<String>, Option<NaiveDate>) =
+        sqlx::query_as("select household_id, sex_at_birth, birth_date from profile where id = $1")
+            .bind(input.profile_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or_default();
 
-    // Resolve the authoritative reference range: explicit ref_text, explicit ref_low/ref_high,
-    // or the previous observation's stored range verbatim when correcting without a new range.
+    // Corrections without an explicit range keep the previous printed range and stored numeric bounds.
     let (effective_range, printed_range, stored_low, stored_high, stored_applies) = if let Some(rt) = ref_text {
         let Some(parsed_r) = normalize::parse_manual_range(rt) else {
             return Err(Error::Invalid("Reference range could not be understood.".into()));
@@ -290,7 +291,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         (Some(r), Some(printed), input.ref_low, input.ref_high, None)
     } else if let Some(prev) = input.previous {
         let pr = prev.printed_ref_range.clone();
-        let applies = prev.ref_applies.clone().filter(|v| !v.is_null());
+        let mut applies = prev.ref_applies.clone().filter(|v| !v.is_null());
         let document_lang: Option<String> = if let Some(id) = prev.document_id {
             sqlx::query_scalar("select language from document where id = $1")
                 .bind(id)
@@ -304,18 +305,22 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         let r = if prev.ref_low.is_some() || prev.ref_high.is_some() {
             Some(normalize::text::stored_numeric_range(prev, range_lang))
         } else if let Some(pr_str) = pr.as_deref().filter(|s| !s.trim().is_empty()) {
-            normalize::parse_manual_range(pr_str).or_else(|| {
-                let unconditional = json!({});
-                let selected = applies.as_ref().unwrap_or(&unconditional);
-                normalize::parse_range(pr_str, range_lang, prev.printed_unit.as_deref())
-                    .ok()
-                    .and_then(|rs| {
-                        // two ranges fitting the same person is ambiguous: no range, as at import
-                        let mut fits = rs.into_iter().filter(|r| r.applies_to == *selected);
-                        let first = fits.next();
-                        if fits.next().is_some() { None } else { first }
-                    })
-            })
+            let manual = matches!(prev.source_kind.as_str(), "self_reported" | "agent_written")
+                .then(|| normalize::parse_manual_range(pr_str))
+                .flatten();
+            let selected = if let Some(range) = manual {
+                Some(range)
+            } else {
+                let ranges = normalize::parse_range(pr_str, range_lang, prev.printed_unit.as_deref())?;
+                let age = normalize::age_at(birth_date, input.effective_at.date_naive());
+                normalize::pick_range(&ranges, sex.as_deref(), age).cloned()
+            };
+            applies = selected
+                .as_ref()
+                .map(|r| &r.applies_to)
+                .filter(|a| a.as_object().is_some_and(|o| !o.is_empty()))
+                .cloned();
+            selected
         } else {
             None
         };

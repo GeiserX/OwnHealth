@@ -61,8 +61,25 @@ pub use ownhealth_core::titre::qualitative_code as text_code;
 /// HL7 ObservationInterpretation (N or A) for a titre value against a titre or qualitative range.
 /// Higher dilution denominator means higher antibody concentration (`1/160` > `1/80`).
 pub fn interpret_titre(printed_value: &str, printed_range: &str) -> Option<&'static str> {
+    interpret_titre_with_code(printed_value, printed_range, None)
+}
+
+pub(crate) fn interpret_titre_with_code(
+    printed_value: &str,
+    printed_range: &str,
+    expected_code: Option<&str>,
+) -> Option<&'static str> {
     let v = parse_titre(printed_value)?;
     let (v_cmp, v_den) = (v.comparator, v.denominator);
+    if let Some(expected) = expected_code.or_else(|| manual_text_code(printed_range)) {
+        if let Some(label) = v.label {
+            return Some(if same_text_code(label, expected) { "N" } else { "A" });
+        }
+        return match v_cmp {
+            Some("<" | "<=") => None,
+            _ => is_negative_code(expected).then_some("A"),
+        };
+    }
     if let Some(r) = range_titre(printed_range) {
         let (r_cmp, r_den) = (r.comparator, r.denominator);
         if matches!(r_cmp, Some("<" | "<=") | None) {
@@ -93,18 +110,6 @@ pub fn interpret_titre(printed_value: &str, printed_range: &str) -> Option<&'sta
                 _ => None,
             };
         }
-        return None;
-    }
-    let expected = manual_text_code(printed_range)?;
-    if let Some(label) = v.label {
-        let same = same_text_code(label, expected);
-        return Some(if same { "N" } else { "A" });
-    }
-    if is_negative_code(expected) {
-        return match v_cmp {
-            Some("<" | "<=") => None,
-            _ => Some("A"),
-        };
     }
     None
 }

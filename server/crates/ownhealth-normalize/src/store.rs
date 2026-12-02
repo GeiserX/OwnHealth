@@ -48,7 +48,8 @@ async fn profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<ProfileFac
     )
 }
 
-fn age(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
+/// Age in completed calendar years on the observation date.
+pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
     let b = birth?;
     Some(on.year() - b.year() - i32::from((on.month(), on.day()) < (b.month(), b.day())))
 }
@@ -95,7 +96,7 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
     let mut range: Option<RefRange> = if ranges.is_empty() {
         None
     } else {
-        pick_range(&ranges, prof.sex_at_birth.as_deref(), age(prof.birth_date, on)).cloned()
+        pick_range(&ranges, prof.sex_at_birth.as_deref(), age_at(prof.birth_date, on)).cloned()
     };
     if let Some(pr) = printed_range.filter(|r| !r.trim().is_empty()) {
         if ranges.is_empty() {
@@ -436,7 +437,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             _ => "en",
         };
         let sex = row.sex_at_birth.as_deref();
-        let age_then = age(row.birth_date, row.effective_date);
+        let age_then = age_at(row.birth_date, row.effective_date);
         let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
         let range = if r.ref_low.is_some() || r.ref_high.is_some() {
             Some(crate::text::stored_numeric_range(r, lang))
