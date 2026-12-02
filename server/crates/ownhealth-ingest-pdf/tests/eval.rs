@@ -60,3 +60,78 @@ async fn exit_criteria_with_lane_a() -> anyhow::Result<()> {
     gates(&results, &tot);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_final_titre_with_a_changed_range_supersedes_the_preliminary_result() -> anyhow::Result<()> {
+    use ownhealth_core::review::accept;
+    use ownhealth_ingest_pdf::import_pdf;
+    use support::env::{items, obs, uuid};
+
+    let _turn = TURN.lock().await;
+    ownhealth_ingest_pdf::use_normalizer(None);
+    let e = env().await?;
+    let mut conn = e.conn().await?;
+    let layout = generate::Layout {
+        lab: "LabNorte".into(),
+        status: "preliminary",
+        sample: "TITRE-1".into(),
+        analytes: vec!["glucose", "hemoglobin", "creatinine"],
+        ..generate::Layout::new("preliminary-titre", "es")
+    };
+    let pdf_with_titre = |layout: &generate::Layout, value: &str, range: &str| {
+        generate::render(
+            layout,
+            Some(&|w, _, y| {
+                w.plain(layout.xs[0], y, "ANA sintético");
+                w.plain(layout.xs[1], y, value);
+                w.plain(layout.xs[3], y, range);
+            }),
+        )
+        .0
+    };
+    let first = pdf_with_titre(&layout, "1/160", "<1/80");
+    let preliminary = e.store_pdf(&mut conn, &first, "preliminary.pdf").await?;
+    import_pdf(&mut conn, &e.blobs, preliminary, false).await?;
+    let original = obs(&mut conn, preliminary)
+        .await?
+        .into_iter()
+        .find(|r| r["printed_value"] == "1/160");
+    let old_id = if let Some(row) = original {
+        uuid(&row["id"])
+    } else {
+        let review = items(&mut conn, preliminary, None)
+            .await?
+            .into_iter()
+            .find(|r| r["payload"]["observation"]["printed_value"] == "1/160")
+            .ok_or_else(|| anyhow::anyhow!("no preliminary titre candidate"))?;
+        accept(&mut conn, uuid(&review["id"]), e.fam.user("alex"), None).await?[0]
+    };
+    let original = ownhealth_core::observations::get_observation(&mut conn, old_id)
+        .await?
+        .expect("preliminary titre");
+    assert_eq!(original.printed_ref_range.as_deref(), Some("<1/80"));
+    assert_eq!(original.interpretation.as_deref(), Some("A"));
+    assert_eq!(original.status, "provisional");
+
+    let layout = generate::Layout {
+        status: "final",
+        ..layout
+    };
+    let last = pdf_with_titre(&layout, "1:160", "<=1/160");
+    let final_report = e.store_pdf(&mut conn, &last, "final.pdf").await?;
+    import_pdf(&mut conn, &e.blobs, final_report, false).await?;
+    let review = items(&mut conn, final_report, Some("amended_report"))
+        .await?
+        .into_iter()
+        .find(|r| r["observation_id"] == old_id.to_string())
+        .ok_or_else(|| anyhow::anyhow!("the changed titre range must be routed as an amendment"))?;
+    let updated_id = accept(&mut conn, uuid(&review["id"]), e.fam.user("alex"), None).await?[0];
+    let updated = ownhealth_core::observations::get_observation(&mut conn, updated_id)
+        .await?
+        .expect("final titre");
+    assert_eq!(updated.supersedes, Some(old_id));
+    assert_eq!(updated.status, "current");
+    assert_eq!(updated.printed_ref_range.as_deref(), Some("<=1/160"));
+    assert_eq!(updated.interpretation.as_deref(), Some("N"));
+    Ok(())
+}

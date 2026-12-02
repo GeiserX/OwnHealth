@@ -13,8 +13,7 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import { decimalText } from '#lib/logic/format';
-	import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, draftAfterSave, fieldText, fieldsOf, observationEffectiveAt, pendingKind, recordBody, switchKind, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -62,7 +61,7 @@
 	// A saved date stays available for the next entry of that kind and is part of its baseline.
 	const savedDates: Partial<Record<'observation' | 'smoking', string>> = {};
 	const baseline = (k: EntryKind): Fields => {
-		if (k === 'observation') return { date: savedDates[k] ?? date ?? today, time: '', note };
+		if (k === 'observation') return { date: savedDates[k] ?? date ?? today, time: '', value_cmp: '', ref_mode: 'number', ref_low: '', ref_high: '', ref_text: '', note };
 		if (k === 'smoking') return { date: savedDates[k] ?? today, code: '' };
 		return k === 'medication' ? { kind: 'medication' } : { ...FRESH_CHOICES[k] };
 	};
@@ -135,11 +134,54 @@
 	// the bounds, or imported as it came), so a correction of the name or the day still saves.
 	const bounded = (k: string) => !correcting || val(k) !== fieldText(correcting.detail?.[k] as string | number | null);
 	const uid = $props.id();
-	// The value of an observation is a number: say so in the reader's language before anything is sent.
+	const COMPARATOR_OPTS: readonly [Comparator | '', string][] = [['', '='], ['<', '<'], ['<=' , '≤'], ['>', '>'], ['>=' , '≥']];
 	const isValue = (k: string) => kind === 'observation' && k === 'value';
+	let valueInput = $state<HTMLInputElement | undefined>();
+	let rangeSubmitted = $state(false);
+	const selectedCmp = $derived(normalizeComparator(fieldText(f.value_cmp)));
+	const rawObs = $derived(fieldText(f.value) ?? '');
+	const parsedObs = $derived(kind === 'observation' && !correcting ? parseManualValue(rawObs, selectedCmp) : null);
+	const effectiveCmp = $derived(parsedObs
+		? (parsedObs.kind === 'qualitative' ? '' : parsedObs.comparator ?? '')
+		: (rawObs.trim() ? null : selectedCmp ?? ''));
+	const isTextObs = $derived(parsedObs?.kind === 'qualitative' || parsedObs?.kind === 'titre');
+	const isQualObs = $derived(parsedObs?.kind === 'qualitative');
+	const refMode = $derived<'number' | 'text'>(isTextObs ? 'text' : f.ref_mode === 'text' ? 'text' : 'number');
+	const rangeCheck = $derived(
+		kind === 'observation' && !correcting
+			? validateRefRange(refMode, fieldText(f.ref_low) ?? '', fieldText(f.ref_high) ?? '', fieldText(f.ref_text) ?? '', isTextObs)
+			: ({ ok: true, ref_low: null, ref_high: null, ref_text: null } as const)
+	);
+	const showRangeErr = $derived(
+		!rangeCheck.ok && (rangeSubmitted || Boolean(fieldText(f.ref_low) || fieldText(f.ref_high) || fieldText(f.ref_text)))
+	);
+	const refLowErr = $derived(showRangeErr && !rangeCheck.ok && (rangeCheck.field === 'ref_low' || rangeCheck.field === 'ref_bounds') ? t(rangeCheck.errKey) : null);
+	const refHighErr = $derived(showRangeErr && !rangeCheck.ok && (rangeCheck.field === 'ref_high' || rangeCheck.field === 'ref_bounds') ? t(rangeCheck.errKey) : null);
+	const refTextErr = $derived(showRangeErr && !rangeCheck.ok && rangeCheck.field === 'ref_text' ? t(rangeCheck.errKey) : null);
+	$effect(() => {
+		if (!valueInput || kind !== 'observation' || correcting) return;
+		valueInput.setCustomValidity(rawObs.trim() && parsedObs == null ? t('err_obs_value') : '');
+	});
+	function pickCmp(c: Comparator | '') {
+		const stripped = stripInlineComparator(rawObs);
+		const labelled = c ? applyLabelledTitreComparator(stripped, c) : null;
+		f.value = labelled ?? stripped;
+		f.value_cmp = labelled ? '' : c;
+		error = null;
+	}
 	function checkValue(e: Event) {
 		const el = e.currentTarget as HTMLInputElement;
-		el.setCustomValidity(el.value.trim() && decimalText(el.value) == null ? t('err_decimal') : '');
+		const raw = el.value;
+		const typed = parseManualValue(raw);
+		const chosen = normalizeComparator(fieldText(f.value_cmp));
+		// keep the chosen comparator unless the value states its own or cannot take one
+		if (typed && (stripInlineComparator(raw) !== raw || (chosen && parseManualValue(raw, chosen) == null))) {
+			f.value_cmp = '';
+		}
+		const p = parseManualValue(raw, normalizeComparator(fieldText(f.value_cmp)));
+		if (p && (p.kind === 'qualitative' || p.kind === 'titre')) f.ref_mode = 'text';
+		else if (p?.kind === 'number' && !fieldText(f.ref_text)) f.ref_mode = 'number';
+		el.setCustomValidity(raw.trim() && p == null ? t('err_obs_value') : '');
 	}
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
@@ -150,9 +192,21 @@
 			error = t('calc_smk_pick');
 			return;
 		}
-		if (kind === 'observation' && !correcting && decimalText(fieldText(f.value) ?? '') == null) {
-			error = t('err_decimal');
-			return;
+		let obsParsed: ReturnType<typeof parseManualValue> = null;
+		let obsRange: Extract<ReturnType<typeof validateRefRange>, { ok: true }> | null = null;
+		if (kind === 'observation' && !correcting) {
+			obsParsed = parseManualValue(fieldText(f.value) ?? '', selectedCmp);
+			if (!obsParsed) {
+				error = t('err_obs_value');
+				return;
+			}
+			const rc = validateRefRange(refMode, fieldText(f.ref_low) ?? '', fieldText(f.ref_high) ?? '', fieldText(f.ref_text) ?? '', isTextObs);
+			if (!rc.ok) {
+				rangeSubmitted = true;
+				return;
+			}
+			rangeSubmitted = false;
+			obsRange = rc;
 		}
 		busy = true;
 		const k = kind;
@@ -175,10 +229,15 @@
 					effective_at: submittedDate
 				})).id;
 			} else if (kind === 'observation') {
+				const p = obsParsed!;
 				id = (await addManualObservation(profile, {
 					name: val('name')!,
-					value: decimalText(fieldText(f.value) ?? '')!,
-					unit: val('unit'),
+					value: p.kind === 'number' ? p.value : rawObs,
+					value_cmp: p.kind === 'qualitative' ? null : p.comparator,
+					unit: p.kind === 'number' ? val('unit') : null,
+					ref_low: obsRange?.ref_low ?? null,
+					ref_high: obsRange?.ref_high ?? null,
+					ref_text: obsRange?.ref_text ?? null,
 					effective_at: observationTime ?? submittedDate,
 					note: val('note')
 				})).id;
@@ -230,16 +289,19 @@
 			<div>
 				<label
 					>{t(key)}{#if isValue(k)}<input
+							bind:this={valueInput}
 							class="p2in"
 							type="text"
-							inputmode="decimal"
-							pattern={'-?(\\d+([.,]\\d+)?|[.,]\\d+)'}
 							bind:value={f[k]}
 							required={req}
+							maxlength={MANUAL_RESULT_MAX_LENGTH}
 							oninput={checkValue}
-						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
+							aria-describedby="{uid}-val-hint"
+						/>{:else}<input class="p2in" {type} bind:value={f[k]} required={req} disabled={kind === 'observation' && k === 'unit' && isTextObs} readonly={k === 'abatement' && f.clinical_status === 'active'} min={type === 'number' && bounded(k) ? 1 : undefined} max={type === 'number' ? (bounded(k) ? 99 : undefined) : maxDate(k)} aria-invalid={timeInvalid || undefined} aria-describedby={timeInvalid || hint(k) ? `${uid}-${k}` : undefined} />{/if}</label
 				>
-				{#if timeInvalid}
+				{#if isValue(k)}
+					<div class="dim mehint" id="{uid}-val-hint">{t('me_val_hint')}</div>
+				{:else if timeInvalid}
 					<div class="p2err" id="{uid}-{k}" role="alert">{t('err_local_time')}</div>
 				{:else if hint(k)}
 					<div class="dim mehint" id="{uid}-{k}">{hint(k)}</div>
@@ -262,6 +324,40 @@
 		</div>
 	{/each}
 	{#if kind === 'observation' && !correcting}
+		<div class="meobs-extras">
+			<div class="mechoice">
+				<span aria-hidden="true">{t('me_f_cmp')}</span>
+				<div class="seg" role="group" aria-label={t('me_f_cmp')}>
+					{#each COMPARATOR_OPTS as [code, sym] (code)}
+						<button type="button" class:on={effectiveCmp === code} aria-pressed={effectiveCmp === code} disabled={busy || (isQualObs && code !== '')} title={code === '' ? t('me_cmp_eq') : sym} onclick={() => pickCmp(code)}>{sym}</button>
+					{/each}
+				</div>
+			</div>
+			<div class="mechoice">
+				<span aria-hidden="true">{t('me_f_range')}</span>
+				<div class="seg" role="group" aria-label={t('me_f_range')}>
+					<button type="button" class:on={refMode === 'number'} aria-pressed={refMode === 'number'} disabled={busy || isTextObs} onclick={() => (f.ref_mode = 'number')}>{t('me_ref_num')}</button>
+					<button type="button" class:on={refMode === 'text'} aria-pressed={refMode === 'text'} disabled={busy} onclick={() => (f.ref_mode = 'text')}>{t('me_ref_text_mode')}</button>
+				</div>
+			</div>
+		</div>
+		<div class="mefields">
+			{#if refMode === 'number'}
+				<div>
+					<label>{t('me_f_ref_low')}<input class="p2in" type="text" inputmode="decimal" bind:value={f.ref_low} aria-invalid={Boolean(refLowErr) || undefined} aria-describedby={refLowErr ? `${uid}-ref-low-err` : undefined} /></label>
+					{#if refLowErr}<div class="p2err" id="{uid}-ref-low-err" role="alert">{refLowErr}</div>{/if}
+				</div>
+				<div>
+					<label>{t('me_f_ref_high')}<input class="p2in" type="text" inputmode="decimal" bind:value={f.ref_high} aria-invalid={Boolean(refHighErr) || undefined} aria-describedby={refHighErr ? `${uid}-ref-high-err` : undefined} /></label>
+					{#if refHighErr}<div class="p2err" id="{uid}-ref-high-err" role="alert">{refHighErr}</div>{/if}
+				</div>
+			{:else}
+				<div>
+					<label>{t('me_f_ref_text')}<input class="p2in" type="text" bind:value={f.ref_text} placeholder={t('me_ref_text_ph')} maxlength={MANUAL_RESULT_MAX_LENGTH} aria-invalid={Boolean(refTextErr) || undefined} aria-describedby={refTextErr ? `${uid}-ref-text-err` : undefined} /></label>
+					{#if refTextErr}<div class="p2err" id="{uid}-ref-text-err" role="alert">{refTextErr}</div>{/if}
+				</div>
+			{/if}
+		</div>
 		<label>{t('me_f_note')}<input class="p2in" bind:value={f.note} maxlength="4000" /></label>
 	{/if}
 	{#if correcting}
@@ -291,6 +387,12 @@
 	.mehint {
 		font-size: 11px;
 		margin-top: 3px;
+	}
+	.meobs-extras {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px 16px;
+		align-items: end;
 	}
 	.mechoice {
 		display: grid;

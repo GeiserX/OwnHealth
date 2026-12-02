@@ -1,0 +1,73 @@
+{
+  "alias_group": "string",
+  "annotations": {
+    "[]": "empty"
+  },
+  "codes": {
+    "[]": "empty"
+  },
+  "limitations": {
+    "[]": "string"
+  },
+  "name": "string",
+  "points": {
+    "[]": {
+      "<src>": "string",
+      "comparator": {
+        "|": [
+          "absent",
+          "string"
+        ]
+      },
+      "date": "date",
+      "flag": "string",
+      "lab": "null",
+      "loinc": "null",
+      "method": "null",
+      "method_change": "bool",
+      "printed": "string",
+      "range": "string",
+      "ref_high": {
+        "|": [
+          "float",
+          "null"
+        ]
+      },
+      "ref_low": "null",
+      "src": "src_id",
+      "status": {
+        "|": [
+          "=ok",
+          "null"
+        ]
+      },
+      "unit": {
+        "|": [
+          "null",
+          "string"
+        ]
+      },
+      "value": {
+        "|": [
+          "float",
+          "null"
+        ]
+      }
+    }
+  },
+  "stats": {
+    "baseline": "null",
+    "cv_a": "null",
+    "cv_i": "null",
+    "exceeds_rcv": "null",
+    "last_vs_previous_pct": "null",
+    "method_change": "bool",
+    "n": "int",
+    "rcv_cite": "null",
+    "rcv_pct": "null"
+  },
+  "unit": "string",
+  "unit_options": {
+    "[]": "empty"
+  }
+}

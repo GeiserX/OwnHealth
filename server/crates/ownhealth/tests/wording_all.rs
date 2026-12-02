@@ -110,6 +110,9 @@ const SOURCES: &[(&str, Source)] = &[
     ("smart_poller", |_| {
         Box::pin(async { Ok(vec![ownhealth_ingest_structured::smart::phrases()]) })
     }),
+    ("manual_entry_results", |_| {
+        Box::pin(async { manual_entry_results_words() })
+    }),
 ];
 
 /// The UI string files the gate reads: dict.ts (en, es) and one file per other registry language.
@@ -134,6 +137,40 @@ fn fitbit_takeout_words() -> anyhow::Result<Vec<Value>> {
             .then(|| serde_json::from_str(value.trim().trim_end_matches(',')).map_err(anyhow::Error::from))
         })
         .collect()
+}
+
+fn manual_entry_results_words() -> anyhow::Result<Vec<Value>> {
+    const KEYS: [&str; 13] = [
+        "me_f_cmp",
+        "me_cmp_eq",
+        "me_val_hint",
+        "me_f_range",
+        "me_ref_num",
+        "me_ref_text_mode",
+        "me_f_ref_low",
+        "me_f_ref_high",
+        "me_f_ref_text",
+        "me_ref_text_ph",
+        "err_obs_value",
+        "err_ref_order",
+        "err_ref_text",
+    ];
+    let mut words = Vec::new();
+    for line in UI_TABLES.iter().flat_map(|t| t.lines()) {
+        let Some((key, value)) = line.trim_start().split_once(':') else {
+            continue;
+        };
+        if KEYS.contains(&key.trim()) {
+            words.push(serde_json::from_str(value.trim().trim_end_matches(','))?);
+        }
+    }
+    anyhow::ensure!(
+        words.len() >= KEYS.len() * LANGS.len(),
+        "manual_entry_results wording keys missing: got {}, expected at least {}",
+        words.len(),
+        KEYS.len() * LANGS.len()
+    );
+    Ok(words)
 }
 
 fn session_report_words() -> anyhow::Result<Vec<Value>> {

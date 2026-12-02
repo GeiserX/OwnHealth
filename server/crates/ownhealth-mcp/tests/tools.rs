@@ -154,7 +154,7 @@ async fn trend_keeps_both_codes_stats_and_annotations() -> R {
     assert!(
         strs(&env["limitations"])
             .iter()
-            .any(|x| x.starts_with("A point with method_change") && x.ends_with("still use every point."))
+            .any(|x| x.starts_with("A point with method_change") && x.ends_with("Trend statistics exclude bounds."))
     );
     // a monthly answer has no per-point marker, so its limitation names the switch for the series
     let month = c
@@ -169,7 +169,8 @@ async fn trend_keeps_both_codes_stats_and_annotations() -> R {
     assert!(!lim.iter().any(|x| x.contains("method_change")), "{lim:?}");
     assert!(
         lim.iter()
-            .any(|x| x.starts_with("The series changes method or lab") && x.ends_with("still use every point.")),
+            .any(|x| x.starts_with("The series changes method or lab")
+                && x.ends_with("Trend statistics exclude bounds.")),
         "{lim:?}"
     );
     let c = w.connect(&w.tok_scopes(scopes(&["read:labs"])).await?).await?;
@@ -948,5 +949,228 @@ async fn trend_stats_never_mix_a_point_without_a_canonical_value() -> R {
     assert_eq!(arr(&d["points"]).len(), 9);
     assert_eq!(d["stats"]["n"], 8, "{}", d["stats"]);
     assert_eq!(d["stats"]["last_vs_previous_pct"], json!(py_round_pct(97.0, 118.0)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_trend_carries_comparator() -> R {
+    let w = world().await?;
+    let o = obs(
+        "Colesterol LDL",
+        "10",
+        Some("mg/dL"),
+        "ldl_c",
+        Some("13457-7"),
+        "2026-10-21",
+    )
+    .printed("value_cmp", json!("<"))
+    .printed("printed_value", json!("<10"));
+    add_obs(&mut *w.conn().await?, w.pid("alex"), o, None).await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "LOINC:13457-7", "window": "P6Y"}),
+        )
+        .await?
+        .ok();
+    let pts = arr(&env["data"]["points"]);
+    let last = pts.last().expect("last point");
+    assert_eq!(last["cmp"], json!("<"), "{last}");
+    // a censored result is a bound: it never enters the trend statistics
+    let d = &env["data"];
+    let measured = pts
+        .iter()
+        .filter(|p| p.get("cmp").is_none() && p.get("canonical").is_some())
+        .count();
+    assert_eq!(d["stats"]["n"], json!(measured), "{}", d["stats"]);
+    let censored = pts
+        .iter()
+        .find(|p| p.get("cmp").is_some())
+        .and_then(|p| p["canonical"].as_f64())
+        .expect("censored point in the chart unit");
+    assert!(
+        d["stats"]["min"].as_f64().is_some_and(|m| m > censored),
+        "{}",
+        d["stats"]
+    );
+    assert_eq!(
+        d["stats"].get("last_vs_previous_pct"),
+        Some(&Value::Null),
+        "{}",
+        d["stats"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_trend_buckets_only_include_measured_rows() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let exact = obs(
+        "Colesterol LDL",
+        "100",
+        Some("mg/dL"),
+        "ldl_c",
+        Some("13457-7"),
+        "2026-10-19",
+    );
+    let src = add_obs(&mut conn, pid, exact, None).await?;
+    let bound = obs(
+        "Colesterol LDL",
+        "10",
+        Some("mg/dL"),
+        "ldl_c",
+        Some("13457-7"),
+        "2026-10-21",
+    )
+    .printed("value_cmp", json!("<"))
+    .printed("printed_value", json!("<10"));
+    add_obs(&mut conn, pid, bound, None).await?;
+    drop(conn);
+
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "13457-7", "window": "P90D", "resolution": "month"}),
+        )
+        .await?
+        .ok();
+    let points = arr(&env["data"]["points"]);
+    let october = points
+        .iter()
+        .find(|p| p["date"] == "2026-10-01")
+        .expect("October bucket");
+    assert_eq!(october["n"], 1, "{october}");
+    assert_eq!(october["src"], src, "{october}");
+    assert_eq!(october["min"], october["value"], "{october}");
+    assert_eq!(october["max"], october["value"], "{october}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_trend_bounds_do_not_choose_the_unit() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let exact = obs(
+        "Synthetic marker",
+        "2.7",
+        Some("mmol/L"),
+        "synthetic_marker",
+        None,
+        "2026-10-19",
+    );
+    add_obs(&mut conn, pid, exact, None).await?;
+    for day in ["2026-10-20", "2026-10-21"] {
+        let bound = obs("Synthetic marker", "10", Some("mg/dL"), "synthetic_marker", None, day)
+            .printed("value_cmp", json!("<"))
+            .printed("printed_value", json!("<10"));
+        add_obs(&mut conn, pid, bound, None).await?;
+    }
+    drop(conn);
+
+    let c = w
+        .connect(
+            &w.token(Tok {
+                units: "as_reported",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    let env = c
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "synthetic_marker", "window": "P90D", "resolution": "raw"}),
+        )
+        .await?
+        .ok();
+    let data = &env["data"];
+    assert_eq!(arr(&data["points"]).len(), 3, "{data}");
+    assert_eq!(data["canonical_unit"], "mmol/L", "{data}");
+    assert_eq!(data["stats"]["n"], 1, "{data}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_trend_bound_only_switch_adds_no_method_limitation() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    for (day, value, method, bound) in [
+        ("2026-10-19", "90", "calculated", false),
+        ("2026-10-20", "10", "direct", true),
+        ("2026-10-21", "99", "calculated", false),
+    ] {
+        let mut o = obs("Synthetic marker", value, Some("mg/dL"), "synthetic_marker", None, day)
+            .printed("method", json!(method));
+        if bound {
+            o = o
+                .printed("value_cmp", json!("<"))
+                .printed("printed_value", json!("<10"));
+        }
+        add_obs(&mut conn, pid, o, None).await?;
+    }
+    drop(conn);
+
+    let c = w
+        .connect(
+            &w.token(Tok {
+                units: "as_reported",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    for resolution in ["raw", "month"] {
+        let env = c
+            .call(
+                "get_trend",
+                json!({"profile": "alex", "code": "synthetic_marker", "window": "P90D", "resolution": resolution}),
+            )
+            .await?
+            .ok();
+        let points = arr(&env["data"]["points"]);
+        assert!(!points.is_empty(), "{env}");
+        if resolution == "raw" {
+            assert_eq!(points[1]["cmp"], "<");
+            assert_eq!(points[1]["method_change"], true);
+            assert_eq!(env["data"]["stats"]["last_vs_previous_pct"], 10);
+        }
+        let limitations = strs(&env["limitations"]);
+        assert!(
+            !limitations.iter().any(|s| s.contains("method or lab")),
+            "{resolution} {limitations:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_trend_gives_no_change_when_the_latest_result_is_text() -> R {
+    let w = world().await?;
+    let o = obs(
+        "Colesterol LDL",
+        "0",
+        Some("mg/dL"),
+        "ldl_c",
+        Some("13457-7"),
+        "2026-10-21",
+    )
+    .text("Negativo");
+    add_obs(&mut *w.conn().await?, w.pid("alex"), o, None).await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "LOINC:13457-7", "window": "P6Y"}),
+        )
+        .await?
+        .ok();
+    let stats = &env["data"]["stats"];
+    assert_eq!(stats.get("last_vs_previous_pct"), Some(&Value::Null), "{stats}");
     Ok(())
 }

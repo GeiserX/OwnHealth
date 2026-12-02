@@ -400,6 +400,33 @@ async fn a_lab_switch_is_not_judged_as_a_change() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_censored_latest_result_adds_no_lab_switch_limitation() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    lab_row(&mut tx, &a.family, "LabNorte", "2026-03-10", "90").await?;
+    lab_row(&mut tx, &a.family, "Hospital Norte", "2026-04-10", "<180").await?;
+    tx.commit().await?;
+
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c&lang=en").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    let point = trend["points"].as_array().and_then(|p| p.last()).expect("latest point");
+    assert_eq!(point["comparator"], "<");
+    assert_eq!(point["method_change"], true);
+    let stats = &trend["stats"];
+    assert!(stats["rcv_pct"].is_number(), "{stats}");
+    assert!(stats["last_vs_previous_pct"].is_null(), "{stats}");
+    assert!(stats["exceeds_rcv"].is_null(), "{stats}");
+    assert_eq!(stats["method_change"], false, "{stats}");
+    assert!(
+        trend["limitations"].as_array().is_some_and(|limitations| limitations
+            .iter()
+            .all(|entry| !entry.as_str().is_some_and(|s| s.contains("different method or lab")))),
+        "{trend}"
+    );
+    Ok(())
+}
+
 /// The usual level reads every earlier result of the same lab and method, as the state flag does,
 /// whatever window the chart asks for.
 #[tokio::test]

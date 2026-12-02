@@ -238,3 +238,226 @@ export function observationEffectiveAt(date: string, time: string | null | undef
 	const om = String(abs % 60).padStart(2, '0');
 	return `${date}T${hh}:${mm}:${ss}${sign}${oh}:${om}`;
 }
+
+export type Comparator = '<' | '<=' | '>' | '>=' ;
+
+export function normalizeComparator(s: string | null | undefined): Comparator | null {
+	switch (s?.trim()) {
+		case '<': return '<';
+		case '<=' : case '=<' : case '≤': return '<=' ;
+		case '>': return '>';
+		case '>=' : case '=>' : case '≥': return '>=' ;
+		default: return null;
+	}
+}
+
+export function displayComparator(c: string | null | undefined): string {
+	switch (normalizeComparator(c)) {
+		case '<': return '<';
+		case '<=' : return '≤';
+		case '>': return '>';
+		case '>=' : return '≥';
+		default: return '';
+	}
+}
+
+export const MANUAL_RESULT_MAX_LENGTH = 100;
+
+const WHITESPACE = /\p{White_Space}/u;
+
+function trimEdges(s: string, member: (c: string) => boolean): string {
+	let start = 0;
+	let end = s.length;
+	while (start < end && member(s[start])) start++;
+	while (end > start && member(s[end - 1])) end--;
+	return s.slice(start, end);
+}
+
+function trimSpace(s: string): string {
+	return trimEdges(s, (c) => WHITESPACE.test(c));
+}
+
+function foldResult(s: string): string {
+	return trimSpace(s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/\p{White_Space}+/gu, ' '));
+}
+
+function foldWord(s: string): string {
+	const text = trimEdges(foldResult(s), (c) => ' .:*'.includes(c));
+	return trimEdges(text, (c) => '() '.includes(c));
+}
+
+const QUALITATIVE_WORDS = new Set([
+	'negativo', 'negativa', 'negatiu', 'negative', 'negativ', 'negatif', 'neg', '-',
+	'no reactivo', 'no reactiva', 'non-reactive', 'nonreactive', 'non reactive',
+	'nicht reaktiv', 'non reactif', 'no reactiu', 'non reattivo', 'non reattiva',
+	'nao reativo', 'nao reativa',
+	'positivo', 'positiva', 'positiu', 'positive', 'positiv', 'positif', 'pos',
+	'+', '++', '+++', '++++',
+	'reactivo', 'reactiva', 'reactive', 'reaktiv', 'reactif', 'reactiu',
+	'reattivo', 'reattiva', 'reativo', 'reativa',
+	'detectado', 'detectable', 'detected', 'nachweisbar', 'detecte', 'detectat',
+	'rilevato', 'detetado', 'presente', 'present',
+	'indetectable', 'indetetavel', 'indetectavel', 'no detectado', 'no detectable',
+	'no detectat', 'not detected', 'undetectable', 'nicht nachweisbar', 'non detecte',
+	'non rilevato', 'non rilevabile', 'nao detetado', 'nao detectado',
+	'absence', 'absent', 'ausencia', 'ausente', 'assente',
+	'trazas', 'indicios', 'trace', 'traces', 'spuren', 'tracce', 'vestigios', 'tracos'
+]);
+
+const BARE_TITRE_RE = /^(<=|>=|=<|=>|≤|≥|<|>|=)? *1 *[/∶:] *([1-9]\d*)$/;
+const LABELLED_TITRE_RE = /^([\p{L} -]+?) *:? *(\()? *(<=|>=|=<|=>|≤|≥|<|>|=)? *1 *[/∶:] *([1-9]\d*) *(\))?$/u;
+const TITRE_FLAG_TAIL = / *(?:\*+|[↑↓]|\([hl+-]\)|\b[hl]\b) *$/;
+const NON_TITRE_WORDS = new Set(['-', 'trazas', 'indicios', 'trace', 'traces', 'spuren', 'tracce', 'vestigios', 'tracos']);
+const CMP_PREFIX_RE = /^(<=|>=|=<|=>|≤|≥|<|>)([\s\S]*)$/;
+const TITRE_VALUE_RE = /(?:(?:<=|>=|=<|=>|≤|≥|<|>|=)\p{White_Space}*)?(1\p{White_Space}*[/∶:]\p{White_Space}*[1-9]\d*)/u;
+const MANUAL_NUM_RE = /^[+-−]?(?:\d+(?:[.,]\d*)?|[.,]\d+)$/;
+const TEXT_RANGE_NUM_SRC = '[+-−]?(?:\\d+(?:[.,]\\d+)?|[.,]\\d+)';
+const TEXT_RANGE_ONE_RE = new RegExp('^(<=|>=|=<|=>|≤|≥|<|>)\\p{White_Space}*(' + TEXT_RANGE_NUM_SRC + ')$', 'u');
+const TEXT_RANGE_SPAN_RE = new RegExp('^(' + TEXT_RANGE_NUM_SRC + ')\\p{White_Space}*(?:-|–|—)\\p{White_Space}*(' + TEXT_RANGE_NUM_SRC + ')$', 'u');
+
+function manualDecimal(raw: string): string | null {
+	const text = trimSpace(raw);
+	if (!MANUAL_NUM_RE.test(text)) return null;
+	const normalized = text.replace(/^\+/, '').replace('−', '-').replace(',', '.');
+	const [whole, fraction = ''] = normalized.split('.');
+	const digits = whole.replace('-', '') + fraction;
+	if (fraction.length > 28 || BigInt(digits) > 79228162514264337593543950335n) return null;
+	return normalized.endsWith('.') ? whole : normalized;
+}
+
+function decimalOrder(low: string, high: string): boolean {
+	const scale = Math.max(low.split('.')[1]?.length ?? 0, high.split('.')[1]?.length ?? 0);
+	const scaled = (s: string) => {
+		const [whole, fraction = ''] = s.split('.');
+		return BigInt(whole + fraction.padEnd(scale, '0'));
+	};
+	return scaled(low) < scaled(high);
+}
+
+function fitsTitreDenominator(den: string): boolean {
+	const max = '18446744073709551615';
+	return den.length < max.length || (den.length === max.length && den <= max);
+}
+
+function parseTitreUi(raw: string): { labelled: boolean; operator: string | undefined } | null {
+	const f = trimSpace(foldResult(raw).replace(TITRE_FLAG_TAIL, ''));
+	const bare = BARE_TITRE_RE.exec(f);
+	if (bare && fitsTitreDenominator(bare[2])) return { labelled: false, operator: bare[1] };
+	const lab = LABELLED_TITRE_RE.exec(f);
+	if (lab && Boolean(lab[2]) === Boolean(lab[5]) && fitsTitreDenominator(lab[4])) {
+		const label = lab[1].trim();
+		if (QUALITATIVE_WORDS.has(label) && !NON_TITRE_WORDS.has(label)) {
+			return { labelled: true, operator: lab[3] };
+		}
+	}
+	return null;
+}
+
+/** The comparator typed into the value box, including inside a labelled titre. */
+export function inlineComparator(raw: string): Comparator | null {
+	if (raw.length > MANUAL_RESULT_MAX_LENGTH) return null;
+	const v = trimSpace(raw);
+	const titre = parseTitreUi(v);
+	if (titre) return normalizeComparator(titre.operator);
+	return normalizeComparator(CMP_PREFIX_RE.exec(v)?.[1]);
+}
+
+/** Remove the typed comparator before a selector change, keeping the titre label and flag. */
+export function stripInlineComparator(raw: string): string {
+	if (raw.length > MANUAL_RESULT_MAX_LENGTH) return raw;
+	const v = trimSpace(raw);
+	if (parseTitreUi(v)?.operator) return v.replace(TITRE_VALUE_RE, '$1');
+	const m = CMP_PREFIX_RE.exec(v);
+	return m ? trimSpace(m[2]) : raw;
+}
+
+/** A labelled titre carries the selector's operator next to the dilution in the printed text. */
+export function applyLabelledTitreComparator(raw: string, comparator: Comparator): string | null {
+	if (raw.length > MANUAL_RESULT_MAX_LENGTH || !parseTitreUi(raw)?.labelled) return null;
+	return raw.replace(TITRE_VALUE_RE, (_match, dilution: string) => comparator + dilution);
+}
+
+export type ParsedManualValue =
+	| { kind: 'number'; value: string; comparator: Comparator | null }
+	| { kind: 'qualitative'; text: string }
+	| { kind: 'titre'; text: string; comparator: Comparator | null };
+
+/**
+ * Parse a hand-entered observation value: a number (with optional inline or separate comparator),
+ * a qualitative word in any shipped UI language, or a serology titre (`1/160`, `<1/80`, `Positivo 1/320`).
+ */
+export function parseManualValue(raw: string, selectedCmp?: Comparator | null): ParsedManualValue | null {
+	if (raw.length > MANUAL_RESULT_MAX_LENGTH) return null;
+	const v = trimSpace(raw);
+	if (!v) return null;
+	const extCmp = normalizeComparator(selectedCmp);
+	if (QUALITATIVE_WORDS.has(foldWord(v))) {
+		if (extCmp) return null;
+		return { kind: 'qualitative', text: v };
+	}
+	const titre = parseTitreUi(v);
+	if (titre) {
+		const inlineCmp = normalizeComparator(titre.operator);
+		if (extCmp && (titre.operator === '=' || (titre.labelled && !inlineCmp))) return null;
+		if (inlineCmp && extCmp && inlineCmp !== extCmp) return null;
+		const cmp = inlineCmp ?? extCmp;
+		const text = !inlineCmp && extCmp ? extCmp + v : v;
+		return { kind: 'titre', text, comparator: cmp };
+	}
+	const m = CMP_PREFIX_RE.exec(v);
+	const inlineCmp = m ? normalizeComparator(m[1]) : null;
+	const rest = m ? trimSpace(m[2]) : v;
+	const dec = manualDecimal(rest);
+	if (dec == null) return null;
+	if (inlineCmp && extCmp && inlineCmp !== extCmp) return null;
+	return { kind: 'number', value: dec, comparator: inlineCmp ?? extCmp };
+}
+
+export type RefRangeCheck =
+	| { ok: true; ref_low: string | null; ref_high: string | null; ref_text: string | null }
+	| { ok: false; errKey: 'err_decimal' | 'err_ref_order' | 'err_ref_text'; field: 'ref_low' | 'ref_high' | 'ref_bounds' | 'ref_text' };
+
+export function validateRefRange(
+	mode: 'number' | 'text',
+	lowRaw: string,
+	highRaw: string,
+	textRaw: string,
+	isTextResult = false
+): RefRangeCheck {
+	if (mode === 'text') {
+		if (textRaw.length > MANUAL_RESULT_MAX_LENGTH) {
+			return { ok: false, errKey: 'err_ref_text', field: 'ref_text' };
+		}
+		const t = trimSpace(textRaw);
+		if (!t) return { ok: true, ref_low: null, ref_high: null, ref_text: null };
+		if (QUALITATIVE_WORDS.has(foldWord(t)) || parseTitreUi(t) != null) {
+			return { ok: true, ref_low: null, ref_high: null, ref_text: t };
+		}
+		if (!isTextResult) {
+			const one = TEXT_RANGE_ONE_RE.exec(t);
+			if (one && manualDecimal(one[2]) != null) {
+				return { ok: true, ref_low: null, ref_high: null, ref_text: t };
+			}
+			const span = TEXT_RANGE_SPAN_RE.exec(t);
+			if (span) {
+				const lo = manualDecimal(span[1]);
+				const hi = manualDecimal(span[2]);
+				if (lo != null && hi != null) {
+					if (!decimalOrder(lo, hi)) return { ok: false, errKey: 'err_ref_order', field: 'ref_text' };
+					return { ok: true, ref_low: null, ref_high: null, ref_text: t };
+				}
+			}
+		}
+		return { ok: false, errKey: 'err_ref_text', field: 'ref_text' };
+	}
+	const loStr = lowRaw.trim();
+	const hiStr = highRaw.trim();
+	const lo = loStr ? manualDecimal(loStr) : null;
+	if (loStr && lo == null) return { ok: false, errKey: 'err_decimal', field: 'ref_low' };
+	const hi = hiStr ? manualDecimal(hiStr) : null;
+	if (hiStr && hi == null) return { ok: false, errKey: 'err_decimal', field: 'ref_high' };
+	if (lo != null && hi != null && !decimalOrder(lo, hi)) {
+		return { ok: false, errKey: 'err_ref_order', field: 'ref_bounds' };
+	}
+	return { ok: true, ref_low: lo, ref_high: hi, ref_text: null };
+}

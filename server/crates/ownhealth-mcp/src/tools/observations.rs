@@ -1158,7 +1158,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             a.push(json!("records"));
         }
         withheld = Some(w);
-        rows.sort_by_key(|r| r.effective_at);
+        rows.sort_by_key(|r| (r.effective_at, r.recorded_at, r.id));
         let cans: Vec<Option<(Decimal, Option<String>)>> = if call.units == "as_reported" {
             rows.iter()
                 .map(|r| r.value_canonical.map(|v| (v, r.unit_canonical.clone())))
@@ -1177,11 +1177,20 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
                 .collect()
         };
         // the most common unit; Python broke ties by set order, here the first one seen wins
-        let units: Vec<Option<String>> = cans.iter().flatten().map(|(_, u)| u.clone()).collect();
+        let mut units: Vec<&Option<String>> = rows
+            .iter()
+            .zip(&cans)
+            .filter(|(r, _)| r.value_cmp.is_none())
+            .filter_map(|(_, c)| c.as_ref().map(|(_, u)| u))
+            .collect();
+        if units.is_empty() {
+            // With no measurements to summarize, bounds can still share a display unit.
+            units.extend(cans.iter().flatten().map(|(_, u)| u));
+        }
         let canonical_unit: Option<Option<String>> = {
             let mut best: Option<(&Option<String>, usize)> = None;
-            for u in &units {
-                let c = units.iter().filter(|x| *x == u).count();
+            for &u in &units {
+                let c = units.iter().filter(|&&x| x == u).count();
                 if best.is_none_or(|(_, bc)| c > bc) {
                     best = Some((u, c));
                 }
@@ -1216,6 +1225,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             for (k, v) in [
                 ("date", p.get("date").cloned()),
                 ("value", p.get("value").cloned()),
+                ("cmp", p.get("cmp").cloned()),
                 ("unit", p.get("unit").cloned()),
                 ("canonical", in_unit(c).map(|d| py_num(&d))),
                 ("range", p.get("range").cloned()),
@@ -1252,18 +1262,26 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         if resolution == "auto" {
             resolution = if raw_points.len() <= MAX_POINTS { "raw" } else { "month" }.into();
         }
-        if (0..rows.len()).any(switched) {
-            // only raw points carry method_change; an aggregated answer names the switch for the series
+        let mut measured_keys = rows
+            .iter()
+            .zip(&cans)
+            .zip(&keys)
+            .filter(|((r, c), _)| r.value_cmp.is_none() && in_unit(c).is_some())
+            .map(|(_, key)| key);
+        if measured_keys
+            .next()
+            .is_some_and(|first| measured_keys.any(|k| k != first))
+        {
             limitations.push(if resolution == "raw" {
                 json!(
-                    "A point with method_change comes from another method or lab than the point before it; \
-                     the change between them is not judged against the reference change value. The trend \
-                     statistics still use every point."
+                    "A point with method_change comes from another method or lab than the point before it. \
+                     The reference change value applies only between measurements with the same method and lab. \
+                     Trend statistics exclude bounds."
                 )
             } else {
                 json!(
-                    "The series changes method or lab; a change across a switch is not judged against the \
-                     reference change value. The trend statistics still use every point."
+                    "The series changes method or lab. The reference change value applies only between \
+                     measurements with the same method and lab. Trend statistics exclude bounds."
                 )
             });
         }
@@ -1280,6 +1298,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             let pts: Vec<Pt> = rows
                 .iter()
                 .zip(&cans)
+                .filter(|(r, _)| r.value_cmp.is_none())
                 .map(|(r, c)| Pt {
                     date: r.effective_at.date_naive(),
                     v: in_unit(c).map(|d| dec_f64(&d)),
@@ -1293,14 +1312,23 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         };
         // stats only over values in canonical_unit: a raw point without one is printed in another unit
         let stat_key = if resolution == "raw" { "canonical" } else { "value" };
-        let series: Vec<(NaiveDate, f64)> = points
+        // stats count measured values only: a censored raw point carries cmp
+        let measured: Vec<Value> = points.iter().filter(|p| p.get("cmp").is_none()).cloned().collect();
+        let series: Vec<(NaiveDate, f64)> = measured
             .iter()
             .filter_map(|p| {
                 let d = parse_iso_date(p.get("date")?.as_str()?)?;
                 Some((d, p.get(stat_key)?.as_f64()?))
             })
             .collect();
-        let stats = stats_follow_points(stats_of(series), &points, stat_key);
+        let mut stats = stats_follow_points(stats_of(series), &measured, stat_key);
+        // as on the HTTP chart: no change when the latest result is a bound or not a number
+        if rows
+            .last()
+            .is_some_and(|r| r.value_cmp.is_some() || r.value_num.is_none())
+        {
+            stats["last_vs_previous_pct"] = Value::Null;
+        }
         let with_canonical = raw_points.iter().filter(|p| p.contains_key("canonical")).count();
         let name = match rows.last() {
             Some(r) => json!(r.alias_group),

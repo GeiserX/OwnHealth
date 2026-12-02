@@ -474,3 +474,180 @@ test('a manual observation sends an exact timestamp when Time is filled and a da
 	const datedPayload = datedRes.request().postDataJSON() as { effective_at: string };
 	expect(datedPayload.effective_at).toBe('2025-02-04');
 });
+
+
+test('manual observation accepts comparator with range, qualitative text, and titre, and renders them without plotting text as 0', async ({ page }) => {
+	await page.goto('/biomarkers?lang=es');
+	await page.getByRole('button', { name: 'Añadir un valor' }).click();
+	const form = page.getByRole('form', { name: 'Añadir a mano' });
+	const save = form.getByRole('button', { name: 'Guardar', exact: true });
+	const isManual = (r: import('@playwright/test').Response) => r.url().includes('/manual-observations') && r.request().method() === 'POST';
+
+	const cmpGroup = form.getByRole('group', { name: 'Comparador' });
+
+	// 1. Typing and changing a comparator, plus a one-sided range.
+	await expect(form.getByLabel('Nombre tal como aparece')).toBeFocused();
+	await form.getByLabel('Nombre tal como aparece').fill('Factor reumatoide sintético');
+	await cmpGroup.getByRole('button', { name: '>', exact: true }).click();
+	await form.getByLabel('Valor', { exact: true }).fill('<10');
+	await cmpGroup.getByRole('button', { name: '<', exact: true }).click();
+	await expect(cmpGroup.getByRole('button', { name: '<', exact: true })).toHaveAttribute('aria-pressed', 'true');
+	await expect(form.getByLabel('Valor', { exact: true })).toHaveValue('10');
+	await expect(form.getByLabel('Valor', { exact: true })).toHaveJSProperty('validity.valid', true);
+	await form.getByLabel('Unidad').fill('UI/mL');
+	await form.getByLabel('Fecha').fill('2025-03-01');
+	// Decimal-comma bound order error sits under the field with aria-invalid + aria-describedby
+	await form.getByLabel('Mín. ref.').fill('2,5');
+	await form.getByLabel('Máx. ref.').fill('1,5');
+	await expect(form.getByLabel('Mín. ref.')).toHaveAttribute('aria-invalid', 'true');
+	const lowErrId = await form.getByLabel('Mín. ref.').getAttribute('aria-describedby');
+	expect(lowErrId).toBeTruthy();
+	await expect(form.locator(`#${lowErrId}`)).toBeVisible();
+	await form.getByLabel('Mín. ref.').fill('');
+	await form.getByLabel('Máx. ref.').fill('14');
+	let done = page.waitForResponse(isManual);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+
+	// 2. Qualitative "Negativo" with text reference range "Negativo" -> N, unit disabled and omitted
+	await form.getByLabel('Nombre tal como aparece').fill('ANA sintético cualitativo');
+	await form.getByLabel('Valor', { exact: true }).fill('Negativo');
+	await expect(form.getByLabel('Unidad')).toBeDisabled();
+	await form.getByLabel('Rango en texto').fill('Negativo');
+	await form.getByLabel('Fecha').fill('2025-03-02');
+	done = page.waitForResponse(isManual);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+
+	// 3. Titre "1/160" with text range "<1/80" -> abnormal flag A
+	await form.getByLabel('Nombre tal como aparece').fill('ANA sintético título');
+	await form.getByLabel('Valor', { exact: true }).fill('1/160');
+	await expect(form.getByLabel('Unidad')).toBeDisabled();
+	await form.getByLabel('Rango en texto').fill('<1/80');
+	await form.getByLabel('Fecha').fill('2025-03-03');
+	done = page.waitForResponse(isManual);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+
+	// 4. Exact decimal in es account with count unit: "1,234" in 10*3/uL with ref high 2 -> 1.234, flag N (not 1234 H)
+	await form.getByLabel('Nombre tal como aparece').fill('Leucocitos');
+	await form.getByLabel('Valor', { exact: true }).fill('1,234');
+	await form.getByLabel('Unidad').fill('10*3/uL');
+	await form.getByLabel('Máx. ref.').fill('2');
+	await form.getByLabel('Fecha').fill('2025-03-04');
+	done = page.waitForResponse(isManual);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+
+	// Verify Biomarkers list asserts the status/flag cell itself (td.nth(2)), not whole-row substring
+	const rfRow = page.locator('table.bml tbody tr', { hasText: 'Factor reumatoide sintético' });
+	await expect(rfRow.locator('td').nth(1)).toContainText('<10');
+	await expect(rfRow.locator('td').nth(2)).toHaveText('N');
+
+	const anaQualRow = page.locator('table.bml tbody tr', { hasText: 'ANA sintético cualitativo' });
+	await expect(anaQualRow.locator('td').nth(1)).toHaveText('Negativo');
+	await expect(anaQualRow.locator('td').nth(2)).toHaveText('N');
+
+	const anaTitreRow = page.locator('table.bml tbody tr', { hasText: 'ANA sintético título' });
+	await expect(anaTitreRow.locator('td').nth(1)).toHaveText('1/160');
+	await expect(anaTitreRow.locator('td').nth(2)).toHaveText('A');
+
+	// Verify qualitative observation stored printed_unit=null and unit_ucum=null, and Leucocitos stored 1.234 N
+	const obsApi = await page.request.get('/api/profiles/lucia/observations?limit=500');
+	expect(obsApi.ok()).toBe(true);
+	const obsItems = (await obsApi.json()).items as Array<{
+		value: number | null;
+		unit: string | null;
+		interpretation: string | null;
+		printed: { name: string; value: string; unit: string | null };
+	}>;
+	const qualItem = obsItems.find((i) => i.printed.name === 'ANA sintético cualitativo');
+	expect(qualItem).toBeDefined();
+	expect(qualItem!.printed.unit).toBeNull();
+	expect(qualItem!.unit).toBeNull();
+	const leucoItem = obsItems.find((i) => i.printed.name === 'Leucocitos' && i.printed.value === '1.234');
+	expect(leucoItem).toBeDefined();
+	expect(leucoItem!.value).toBe(1.234);
+	expect(leucoItem!.interpretation).toBe('N');
+
+	// Add an earlier measurement so treating the current bound as a measurement would show a change.
+	await form.getByLabel('Nombre tal como aparece').fill('Factor reumatoide sintético');
+	await form.getByLabel('Valor', { exact: true }).fill('5');
+	await form.getByLabel('Unidad').fill('UI/mL');
+	await form.getByLabel('Fecha').fill('2025-02-01');
+	done = page.waitForResponse(isManual);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+
+	// Open trend view for "<10" -> shows <10, range ≤ 14, and in-range status chip in the status cell
+	await rfRow.getByRole('link').click();
+	await expect(page.locator('.kv .big')).toHaveText('<10');
+	await expect(page.locator('table tbody tr').first()).toContainText('≤ 14');
+	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('En rango');
+	const changeCard = page.locator('.card', { has: page.getByRole('heading', { name: '¿Es real el último cambio?' }) });
+	await expect(changeCard).toBeVisible();
+	await expect(changeCard.getByText('Cambio', { exact: true })).toHaveCount(0);
+
+	// Open trend view for "Negativo" -> shows Negativo as text, NO numeric svg chart plotted as 0
+	await page.locator('a.btn[href="/biomarkers"]').click();
+	await page.locator('table.bml tbody tr', { hasText: 'ANA sintético cualitativo' }).getByRole('link').click();
+	await expect(page.locator('.kv .big')).toHaveText('Negativo');
+	await expect(page.locator('main svg[role="group"]')).toHaveCount(0);
+	await expect(page.locator('table tbody tr').first()).toContainText('Negativo');
+	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('N');
+
+	// Open trend view for titre "1/160" -> shows 1/160, range <1/80, flag A, NO numeric svg chart
+	await page.locator('a.btn[href="/biomarkers"]').click();
+	await page.locator('table.bml tbody tr', { hasText: 'ANA sintético título' }).getByRole('link').click();
+	await expect(page.locator('.kv .big')).toHaveText('1/160');
+	await expect(page.locator('main svg[role="group"]')).toHaveCount(0);
+	await expect(page.locator('table tbody tr').first()).toContainText('<1/80');
+	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('A');
+});
+
+test('the comparator controls follow a labelled titre', async ({ page }) => {
+	await page.goto('/biomarkers?lang=es');
+	await page.getByRole('button', { name: 'Añadir un valor' }).click();
+	const form = page.getByRole('form', { name: 'Añadir a mano' });
+	const value = form.getByLabel('Valor', { exact: true });
+	const cmp = (name: string) => form.getByRole('group', { name: 'Comparador' })
+		.getByRole('button', { name, exact: true });
+	await expect(value).toHaveAttribute('maxlength', '100');
+	await value.fill('Negativo (<1/80)');
+	await expect(cmp('<')).toHaveAttribute('aria-pressed', 'true');
+	await cmp('>').click();
+	await expect(value).toHaveValue('Negativo (>1/80)');
+	await expect(cmp('>')).toHaveAttribute('aria-pressed', 'true');
+	await cmp('=').click();
+	await expect(value).toHaveValue('Negativo (1/80)');
+	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
+	await value.fill('80');
+	await cmp('>').click();
+	await value.fill('Negativo (1/80)');
+	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
+	await expect(form.getByLabel('Unidad')).toBeDisabled();
+	await value.fill('80');
+	await cmp('>').click();
+	await value.fill('=1/80');
+	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
+	await cmp('<').click();
+	await expect(value).toHaveValue('1/80');
+	// editing a bare titre keeps the comparator the person chose
+	await value.fill('1/160');
+	await expect(cmp('<')).toHaveAttribute('aria-pressed', 'true');
+	await value.fill('Negativo');
+	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
+	await expect(cmp('>')).toBeDisabled();
+	await expect(form.getByLabel('Unidad')).toBeDisabled();
+
+	await value.fill('Negativo (<1/80)');
+	await cmp('>').click();
+	await form.getByLabel('Nombre tal como aparece').fill('Anticuerpo sintético con etiqueta');
+	await form.getByLabel('Rango en texto').fill('Negativo');
+	await form.getByLabel('Fecha').fill('2025-03-06');
+	const done = page.waitForResponse((r) => r.url().includes('/manual-observations') && r.request().method() === 'POST');
+	await form.getByRole('button', { name: 'Guardar', exact: true }).click();
+	const response = await done;
+	expect(response.ok()).toBe(true);
+	expect(response.request().postDataJSON()).toMatchObject({ value: 'Negativo (>1/80)', value_cmp: '>' });
+});

@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
@@ -29,9 +29,12 @@ use ownhealth_core::pyjson::pydantic_datetime_utc;
 
 use crate::validate::pydantic_datetimes;
 use ownhealth_core::records::{self as rec, RecordIn, RecordOptions};
-use ownhealth_ingest_structured::manual::{future as manual_future, refusal as manual_refusal};
+use ownhealth_ingest_structured::manual::{
+    MANUAL_RESULT_MAX_LENGTH, ManualBuildIn, normalize_comparator, prepare_manual_observation,
+};
 use ownhealth_normalize as normalize;
 use ownhealth_rules::calc::cardio::{SMOKING, SMOKING_LOINC};
+use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -898,7 +901,11 @@ async fn add_label(
 struct ManualIn {
     name: String,
     value: String,
+    value_cmp: Option<String>,
     unit: Option<String>,
+    ref_low: Option<Decimal>,
+    ref_high: Option<Decimal>,
+    ref_text: Option<String>,
     effective_at: Option<DateTime<FixedOffset>>,
     effective_precision: EffectivePrecision,
     note: Option<String>,
@@ -1001,8 +1008,10 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         }
     };
     let name = text("name", true, 1, 200, true);
-    let value = text("value", true, 1, 100, true);
+    let value = text("value", false, 1, MANUAL_RESULT_MAX_LENGTH, true);
+    let value_cmp_raw = text("value_cmp", true, 0, 4, false);
     let unit = text("unit", false, 0, 50, false);
+    let ref_text = text("ref_text", false, 0, MANUAL_RESULT_MAX_LENGTH, false);
     let note = text("note", false, 0, 4000, false);
     let reason = text("reason", false, 0, 500, false);
     let category = text("category", false, 0, usize::MAX, false);
@@ -1010,6 +1019,52 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
     let value_code = text("value_code", true, 1, 40, false);
     let corrects = text("corrects", false, 0, usize::MAX, false);
     let precision_raw = text("effective_precision", true, 1, 20, false);
+    let value_cmp = match value_cmp_raw.as_deref().filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match normalize_comparator(raw) {
+            Some(c) => Some(c.to_string()),
+            None => {
+                err(
+                    "literal_error",
+                    "value_cmp",
+                    "Comparator must be <, <=, >, or >=",
+                    json!(raw),
+                );
+                None
+            }
+        },
+    };
+    let mut decimal_field = |field: &str| -> Option<Decimal> {
+        match body.get(field) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) => match normalize::parse_manual_decimal(s) {
+                Some(d) => Some(d),
+                None => {
+                    err("decimal_parsing", field, "Input should be a valid number", json!(s));
+                    None
+                }
+            },
+            Some(Value::Number(n)) => match n.to_string().parse::<Decimal>() {
+                Ok(d) => Some(d),
+                Err(_) => {
+                    err(
+                        "decimal_parsing",
+                        field,
+                        "Input should be a valid number",
+                        Value::Number(n.clone()),
+                    );
+                    None
+                }
+            },
+            Some(other) => {
+                err("decimal_type", field, "Input should be a valid number", other.clone());
+                None
+            }
+        }
+    };
+    let ref_low = decimal_field("ref_low");
+    let ref_high = decimal_field("ref_high");
     let requested_precision = match precision_raw.as_deref() {
         None => None,
         Some("date") => Some(EffectivePrecision::Date),
@@ -1183,7 +1238,11 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
     Ok(ManualIn {
         name,
         value,
+        value_cmp,
         unit,
+        ref_low,
+        ref_high,
+        ref_text,
         effective_at,
         effective_precision,
         note,
@@ -1207,13 +1266,9 @@ async fn manual_observation(
     let Some(effective_at) = body.effective_at else {
         return Err(bad_input("effective_at needs a UTC offset.").into());
     };
-    let why = match body.value_code {
-        Some(_) => manual_future(effective_at, Utc::now()),
-        None => manual_refusal(body.value.trim(), effective_at, Utc::now()),
+    let Some(user_id) = caller.0.user_id else {
+        return Err(ApiError::unauthenticated().into());
     };
-    if let Some(why) = why {
-        return Err(bad_input(why).into());
-    }
     let previous = if let Some(id) = body.corrects {
         let row = get_observation_for_profile(&mut tx, perm.profile.id, id)
             .await?
@@ -1226,57 +1281,31 @@ async fn manual_observation(
     } else {
         None
     };
-    let Some(user_id) = caller.0.user_id else {
-        return Err(ApiError::unauthenticated().into());
-    };
-    let unit = body.unit.as_deref().map(str::trim).filter(|u| !u.is_empty());
-    let lang: Option<String> = sqlx::query_scalar("select locale from app_user where id = $1")
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .flatten();
-    let lang = lang.filter(|l| !l.is_empty()).unwrap_or_else(|| "es".into());
-    let mut obs = normalize::normalize_row(
+    let obs = match prepare_manual_observation(
         &mut tx,
-        &normalize::RowIn {
+        &ManualBuildIn {
             profile_id: perm.profile.id,
-            printed_name: body.name.trim(),
-            printed_value: body.value.trim(),
-            printed_unit: unit,
-            printed_range: previous.as_ref().and_then(|row| row.printed_ref_range.as_deref()),
-            printed_flag: None,
+            user_id,
+            name: body.name.trim(),
+            value: &body.value,
+            value_cmp: body.value_cmp.as_deref(),
+            unit: body.unit.as_deref(),
+            ref_low: body.ref_low,
+            ref_high: body.ref_high,
+            ref_text: body.ref_text.as_deref(),
             effective_at,
-            lang: &lang,
-            specimen: previous.as_ref().and_then(|row| row.specimen.as_deref()),
-            provider: None,
+            category: body.category.as_deref(),
             loinc: body.loinc.as_deref(),
-            method: previous.as_ref().and_then(|row| row.method.as_deref()),
-            document_id: previous.as_ref().and_then(|row| row.document_id),
+            value_code: body.value_code.as_deref(),
+            previous: previous.as_ref(),
         },
     )
-    .await?
-    .observation;
-    obs.source_kind = "self_reported".into();
-    obs.document_id = None;
-    obs.candidate_row_id = None;
-    let category = body
-        .category
-        .as_deref()
-        .or_else(|| previous.as_ref().map(|row| row.category.as_str()));
-    if let Some(category) = category {
-        obs.category = category.into();
-    }
-    if let Some(l) = body.loinc.as_deref().filter(|l| !l.is_empty()) {
-        obs.loinc = Some(l.into());
-    }
-    if let Some(code) = body.value_code.as_deref() {
-        obs.value_code = Some(code.into());
-        obs.value_num = None;
-        obs.value_cmp = None;
-        obs.value_canonical = None;
-        obs.unit_canonical = None;
-        obs.interpretation = None;
-    }
+    .await
+    {
+        Ok(obs) => obs,
+        Err(ownhealth_core::Error::Invalid(msg)) => return Err(bad_input(&msg).into()),
+        Err(e) => return Err(e.into()),
+    };
     let src = SrcRef::New(SrcIn {
         profile_id: Some(perm.profile.id),
         label: Some("manual".into()),
@@ -1310,6 +1339,12 @@ async fn manual_observation(
         .await?
         .ok_or_else(|| unknown("No such observation."))?;
     if let Some(note) = body.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        let lang: Option<String> = sqlx::query_scalar("select locale from app_user where id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+        let lang = lang.filter(|l| !l.is_empty()).unwrap_or_else(|| "es".into());
         let text: String = note.chars().take(4000).collect();
         sqlx::query(
             "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity) \

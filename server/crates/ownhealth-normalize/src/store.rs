@@ -48,7 +48,8 @@ async fn profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<ProfileFac
     )
 }
 
-fn age(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
+/// Age in completed calendar years on the observation date.
+pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
     let b = birth?;
     Some(on.year() - b.year() - i32::from((on.month(), on.day()) < (b.month(), b.day())))
 }
@@ -104,13 +105,14 @@ async fn normalize_with_previous(
             ),
         ));
     }
+    let is_titre = crate::text::parse_titre(row.printed_value).is_some();
     if looks_like_range(row.printed_value) {
         checks.push(fail(
             "value_is_range",
             "value_is_range",
             format!("the value {} looks like a range", py_repr(row.printed_value)),
         ));
-    } else if pv.value.is_none() && pv.text_code.is_none() {
+    } else if pv.value.is_none() && pv.text_code.is_none() && !is_titre {
         checks.push(fail(
             "value",
             "implausible",
@@ -127,7 +129,7 @@ async fn normalize_with_previous(
     let mut range: Option<RefRange> = if ranges.is_empty() {
         None
     } else {
-        pick_range(&ranges, prof.sex_at_birth.as_deref(), age(prof.birth_date, on)).cloned()
+        pick_range(&ranges, prof.sex_at_birth.as_deref(), age_at(prof.birth_date, on)).cloned()
     };
     if let Some(pr) = printed_range.filter(|r| !r.trim().is_empty()) {
         if ranges.is_empty() {
@@ -173,6 +175,7 @@ async fn normalize_with_previous(
             value: pv.value,
             comparator: pv.comparator.as_deref(),
             text_code: pv.text_code.as_deref(),
+            printed_value: Some(row.printed_value),
             range: range.as_ref(),
             printed_flag: row.printed_flag,
             lang: row.lang,
@@ -213,7 +216,9 @@ async fn normalize_with_previous(
         value_cmp: pv.comparator.clone(),
         value_text: match unchanged_value {
             Some(old) => old.value_text.clone(),
-            None => pv.text_code.as_ref().map(|_| row.printed_value.to_string()),
+            None => (pv.text_code.is_some() || is_titre)
+                .then(|| row.printed_value.trim().to_string())
+                .filter(|s| crate::text::is_meaningful_text(s)),
         },
         value_code: pv.text_code.clone(),
         method: derived.method,
@@ -447,6 +452,10 @@ fn stored_numeric_range(row: &Observation, parsed: Option<RefRange>) -> Result<R
     // even if the correction's locale or unit reads the printed number differently.
     let text = row.printed_ref_range.as_deref().unwrap_or_default();
     if !text.is_empty() {
+        // a range typed by hand ("<.5", "<= 1,234") is read the way the form reads it
+        if let Some(range) = crate::text::parse_manual_range(text).filter(matches_bounds) {
+            return Ok(range);
+        }
         for lang in tables::LANGS {
             if let Some(range) = parse_range(text, lang, row.printed_unit.as_deref())?
                 .into_iter()
@@ -520,7 +529,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             _ => "en",
         };
         let sex = row.sex_at_birth.as_deref();
-        let age_then = age(row.birth_date, row.effective_date);
+        let age_then = age_at(row.birth_date, row.effective_date);
         let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
         let parsed = printed_range
             .map(|pr| reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then))
@@ -556,6 +565,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 value: r.value_num,
                 comparator: r.value_cmp.as_deref(),
                 text_code: r.value_code.as_deref(),
+                printed_value: Some(&r.printed_value),
                 range: range.as_ref(),
                 printed_flag: r.printed_flag.as_deref(),
                 lang,

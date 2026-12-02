@@ -429,8 +429,8 @@ pub enum ObservationMatch {
     New,
     /// This observation already holds the fact: link the new source to it, commit nothing.
     Same { observation_id: Uuid },
-    /// Maybe the same fact, but a person must say: `reason` is `collection_time_unknown` or
-    /// `comparator_differs`.
+    /// Maybe the same fact, but a person must say: `reason` is `collection_time_unknown`,
+    /// `comparator_differs`, or `range_or_interpretation_differs`.
     Review { observation_id: Uuid, reason: String },
 }
 
@@ -452,7 +452,7 @@ pub async fn match_observation(
 ) -> Result<ObservationMatch> {
     let rows = sqlx::query(
         "select o.id, o.value_num, o.value_canonical, o.unit_ucum, o.unit_canonical, o.printed_value, o.value_cmp, \
-         o.method, o.effective_at, d.provider_name \
+         o.method, o.effective_at, o.printed_ref_range, o.interpretation, d.provider_name \
          from observation o left join document d on d.id = o.document_id \
          where o.profile_id = $1 and o.alias_group = $2 and o.status in ('current', 'provisional') \
            and abs((o.effective_at at time zone 'UTC')::date - ($3 at time zone 'UTC')::date) <= 1 \
@@ -469,6 +469,8 @@ pub async fn match_observation(
     // ones, only on their own date or instant.
     let date_only = |at: DateTime<Utc>| at.time() == chrono::NaiveTime::MIN;
     let mine = obs.effective_at.with_timezone(&Utc);
+    let my_titre = crate::titre::parse_titre(&obs.printed_value);
+    let mut titre_review = None;
     for r in &rows {
         let their_lab: Option<String> = r.try_get("provider_name")?;
         if let (Some(a), Some(b)) = (lab, their_lab.as_deref())
@@ -485,28 +487,24 @@ pub async fn match_observation(
         });
         let num = same_number(obs.value_num, r.try_get("value_num")?)
             .map(|eq| eq && obs.unit_ucum == r.try_get::<Option<String>, _>("unit_ucum").ok().flatten());
+        let their_printed: String = r.try_get("printed_value").unwrap_or_default();
+        let their_titre = crate::titre::parse_titre(&their_printed);
         let same_value = canon.or(num).unwrap_or_else(|| {
-            fold(&obs.printed_value) == fold(&r.try_get::<String, _>("printed_value").unwrap_or_default())
+            if let (Some(a), Some(b)) = (&my_titre, &their_titre) {
+                a.label == b.label && a.denominator == b.denominator
+            } else {
+                fold(&obs.printed_value) == fold(&their_printed)
+            }
         });
         if !same_value {
             continue;
-        }
-        let id: Uuid = r.try_get("id")?;
-        let cmp: Option<String> = r.try_get("value_cmp")?;
-        if cmp != obs.value_cmp {
-            return Ok(ObservationMatch::Review {
-                observation_id: id,
-                reason: "comparator_differs".into(),
-            });
         }
         let method: Option<String> = r.try_get("method")?;
         if method.as_deref().map(fold) != obs.method.as_deref().map(fold) {
             continue;
         }
         let at: DateTime<Utc> = r.try_get("effective_at")?;
-        if time_known && at == mine {
-            return Ok(ObservationMatch::Same { observation_id: id });
-        }
+        let same_time = time_known && at == mine;
         let maybe_same_draw = match (time_known, date_only(at)) {
             // date-only against date-only: the same printed date
             (false, true) => at.date_naive() == mine.date_naive(),
@@ -516,14 +514,47 @@ pub async fn match_observation(
             (true, true) => at.date_naive() == obs.effective_at.date_naive(),
             (true, false) => false,
         };
-        if maybe_same_draw {
-            return Ok(ObservationMatch::Review {
-                observation_id: id,
-                reason: "collection_time_unknown".into(),
-            });
+        if !same_time && !maybe_same_draw {
+            continue;
         }
+        let id: Uuid = r.try_get("id")?;
+        let cmp: Option<String> = r.try_get("value_cmp")?;
+        let their_cmp = cmp
+            .as_deref()
+            .or_else(|| their_titre.as_ref().and_then(|t| t.comparator));
+        let my_cmp = obs
+            .value_cmp
+            .as_deref()
+            .or_else(|| my_titre.as_ref().and_then(|t| t.comparator));
+        let reason = if their_cmp != my_cmp {
+            "comparator_differs"
+        } else if !same_time {
+            "collection_time_unknown"
+        } else if my_titre.is_some() && their_titre.is_some() {
+            let their_range: Option<&str> = r.try_get("printed_ref_range")?;
+            let my_range = obs.printed_ref_range.as_deref();
+            let parse_titre = crate::titre::parse_titre;
+            let same_range = their_range == my_range
+                || their_range
+                    .and_then(parse_titre)
+                    .zip(my_range.and_then(parse_titre))
+                    .is_some_and(|(a, b)| a == b);
+            let their_interpretation: Option<&str> = r.try_get("interpretation")?;
+            if same_range && their_interpretation == obs.interpretation.as_deref() {
+                return Ok(ObservationMatch::Same { observation_id: id });
+            }
+            "range_or_interpretation_differs"
+        } else {
+            return Ok(ObservationMatch::Same { observation_id: id });
+        };
+        let review = ObservationMatch::Review {
+            observation_id: id,
+            reason: reason.into(),
+        };
+        // a later exact match wins over an earlier difference, so keep looking
+        titre_review.get_or_insert(review);
     }
-    Ok(ObservationMatch::New)
+    Ok(titre_review.unwrap_or(ObservationMatch::New))
 }
 
 /// Add one more provenance link to an observation (level 3 "same"). Idempotent.

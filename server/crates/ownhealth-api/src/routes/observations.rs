@@ -384,7 +384,7 @@ async fn observations(
         let (value, unit) = shown(r, units)?;
         let name = non_empty(normalize::display_name(&r.alias_group, lang).as_deref())
             .map_or_else(|| r.printed_name.clone(), String::from);
-        items.push(json!({
+        let mut item = json!({
             "id": r.id,
             "src": r.src_id,
             "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
@@ -406,7 +406,11 @@ async fn observations(
             "lab": r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null),
             "accepted_by": r.accepted_by,
             "status": r.status,
-        }));
+        });
+        if let Some(cmp) = &r.value_cmp {
+            item["comparator"] = json!(cmp);
+        }
+        items.push(item);
     }
     let action = if text_q.is_some() { "search" } else { "read" };
     audit(&mut tx, &caller.0, &perm, action, &rows, text_q).await?;
@@ -774,11 +778,14 @@ async fn trend(
     let mut converted: BTreeSet<String> = BTreeSet::new();
     let mut statuses: HashMap<NaiveDate, Value> = HashMap::new();
     // each drawn point's method and lab: a change is judged only between equal keys
-    let mut keys: Vec<MethodKey> = Vec::new();
+    let mut previous_key: Option<MethodKey> = None;
+    let mut point_keys = Vec::new();
     // every result in the chart's unit with its key, the ones before the window first
     let mut series = Vec::new();
     for r in &before_window {
-        let Some(num) = r.value_num else { continue };
+        let Some(num) = r.value_num.filter(|_| r.value_cmp.is_none()) else {
+            continue;
+        };
         let ucum = r.unit_ucum.as_deref();
         let value = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => normalize::convert(num, u, t, &group).ok().flatten(),
@@ -791,7 +798,37 @@ async fn trend(
         }
     }
     for r in &rows {
-        let Some(num) = r.value_num else { continue };
+        let Some(num) = r.value_num else {
+            if r.value_text.is_some() || !r.printed_value.trim().is_empty() {
+                let day = day_of(r);
+                let lab = r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null);
+                let mut point = json!({
+                    "date": day.format("%Y-%m-%d").to_string(),
+                    "value": Value::Null,
+                    "unit": r.printed_unit,
+                    "printed": r.printed_value,
+                    "range": r.printed_ref_range,
+                    "ref_low": Value::Null,
+                    "ref_high": Value::Null,
+                    "flag": r.interpretation,
+                    "method": r.method,
+                    "loinc": r.loinc,
+                    "lab": lab,
+                    "method_change": false,
+                    "src": r.src_id,
+                    "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
+                    "status": Value::Null,
+                });
+                if let Some(cmp) = &r.value_cmp {
+                    point["comparator"] = json!(cmp);
+                }
+                if let Value::Object(m) = point {
+                    points.push(m);
+                    point_keys.push(None);
+                }
+            }
+            continue;
+        };
         let ucum = r.unit_ucum.as_deref();
         let (value, lo, hi) = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => {
@@ -812,16 +849,21 @@ async fn trend(
             continue;
         };
         let day = day_of(r);
-        // a first value with no printed range and no lab flag has nothing to be compared with
-        let unassessed = points.is_empty() && r.ref_low.is_none() && r.ref_high.is_none() && r.interpretation.is_none();
+        // a first value with no printed range and no lab flag, or an undecidable comparator with no flag,
+        // has nothing to be judged as in-range
+        let unassessed =
+            (previous_key.is_none() && r.ref_low.is_none() && r.ref_high.is_none() && r.interpretation.is_none())
+                || (r.value_cmp.is_some() && r.interpretation.is_none());
         if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(day) {
             slot.insert(status(&mut tx, profile_id, &group, day).await?);
         }
         let lab = r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null);
         let key = method_key(r.method.as_deref(), r.loinc.as_deref(), lab.as_str());
-        let method_change = keys.last().is_some_and(|k| *k != key);
-        series.push((key.clone(), value));
-        keys.push(key);
+        let method_change = previous_key.as_ref().is_some_and(|k| *k != key);
+        if r.value_cmp.is_none() {
+            series.push((key.clone(), value));
+        }
+        previous_key = Some(key.clone());
         let printed: Vec<&str> = [Some(r.printed_value.as_str()), r.printed_unit.as_deref()]
             .into_iter()
             .flatten()
@@ -844,8 +886,13 @@ async fn trend(
             "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
             "status": if unassessed { Value::Null } else { statuses.get(&day).cloned().unwrap_or(Value::Null) },
         });
+        let mut point = point;
+        if let Some(cmp) = &r.value_cmp {
+            point["comparator"] = json!(cmp);
+        }
         if let Value::Object(m) = point {
             points.push(m);
+            point_keys.push(Some(key));
         }
     }
     let codes: Vec<String> = rows
@@ -989,11 +1036,25 @@ async fn trend(
     let rcv_rule = rule_for("rcv");
     let rcv_pct: Option<f64> = rcv_rule.and_then(|r| ownhealth_rules::engine::rcv_percent(r).parse::<f64>().ok());
     let (mut last_vs_prev, mut exceeds_rcv) = (Value::Null, Value::Null);
-    let value_at = |i: usize| points.get(i).and_then(|p| p.get("value")).and_then(Value::as_f64);
-    // the last two results come from another method or lab: the change is not judged
-    let last_switched = points.len() >= 2 && keys.last() != keys.len().checked_sub(2).and_then(|i| keys.get(i));
-    if points.len() >= 2
-        && let (Some(prev), Some(last)) = (value_at(points.len() - 2), value_at(points.len() - 1))
+    let measured_value = |p: &Map<String, Value>| {
+        p.get("value")
+            .filter(|_| !p.contains_key("comparator"))
+            .and_then(Value::as_f64)
+    };
+    let previous = points
+        .len()
+        .checked_sub(1)
+        .and_then(|last| points[..last].iter().rposition(|p| measured_value(p).is_some()));
+    let last = points.last().and_then(measured_value);
+    let last_switched = last.is_some()
+        && previous.is_some_and(|i| {
+            point_keys[i].is_some()
+                && point_keys
+                    .last()
+                    .is_some_and(|key| key.is_some() && *key != point_keys[i])
+        });
+    if let Some(prev) = previous.and_then(|i| measured_value(&points[i]))
+        && let Some(last) = last
         && prev != 0.0
     {
         let change = (last - prev) / prev * 100.0;
@@ -1010,7 +1071,7 @@ async fn trend(
     // the person's usual level before the last point, from the earlier points of the same key
     let baseline = match (rule_for("baseline"), rcv_rule, series.split_last()) {
         // no chart unit (a last result printed with none): nothing to compare the history in
-        (Some(rule), Some(cvs), Some(((key, v), earlier))) if !points.is_empty() && target_set.is_some() => {
+        (Some(rule), Some(cvs), Some(((key, v), earlier))) if last.is_some() && target_set.is_some() => {
             let earlier: Vec<_> = earlier.iter().filter(|(k, _)| k == key).map(|(_, x)| *x).collect();
             ownhealth_rules::engine::baseline_band(rule, cvs, &earlier).map(|b| {
                 let f = |d| decimal_to_f64(&ownhealth_rules::num::quantize(d, 2));

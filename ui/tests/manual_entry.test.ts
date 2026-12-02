@@ -1,8 +1,9 @@
 // Entering records by hand: no date is made up, a medicine can be marked as no longer taken without an
 // end date, a procedure has its own form, and a half-typed form survives a switch of kind.
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, conditionEndMax, draftAfterSave, fieldText, fieldsOf, medStatus, observationEffectiveAt, pendingKind, recordBody, statusParts, switchKind, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 const today = '2026-11-10';
@@ -282,4 +283,93 @@ test('manual observations reject local times in a daylight saving gap', () => {
 		if (tz === undefined) delete process.env.TZ;
 		else process.env.TZ = tz;
 	}
+});
+
+test('parseManualValue accepts numbers, comparators, multilingual qualitative results and titres, and rejects nonsense', () => {
+	assert.deepEqual(parseManualValue('5,4'), { kind: 'number', value: '5.4', comparator: null });
+	assert.deepEqual(parseManualValue('<10'), { kind: 'number', value: '10', comparator: '<' });
+	assert.deepEqual(parseManualValue('≤ 14,5'), { kind: 'number', value: '14.5', comparator: '<=' });
+	assert.deepEqual(parseManualValue('10', '<'), { kind: 'number', value: '10', comparator: '<' });
+	assert.deepEqual(parseManualValue('>=0.3'), { kind: 'number', value: '0.3', comparator: '>=' });
+
+	for (const w of ['Negativo', 'Positivo', 'Negative', 'Positive', 'Negativ', 'Négatif', 'Negatiu', 'Non rilevato', 'Não detetado', 'Trazas', 'Indetectable']) {
+		assert.deepEqual(parseManualValue(w), { kind: 'qualitative', text: w }, w);
+	}
+
+	assert.deepEqual(parseManualValue('1/160'), { kind: 'titre', text: '1/160', comparator: null });
+	assert.deepEqual(parseManualValue('1:320'), { kind: 'titre', text: '1:320', comparator: null });
+	assert.deepEqual(parseManualValue('<1/80'), { kind: 'titre', text: '<1/80', comparator: '<' });
+	assert.deepEqual(parseManualValue('1/80', '<'), { kind: 'titre', text: '<1/80', comparator: '<' });
+
+	assert.equal(parseManualValue('abc'), null);
+	assert.equal(parseManualValue('1/0'), null);
+	assert.equal(parseManualValue('10 - 20'), null);
+	assert.equal(parseManualValue('Negativo', '<'), null);
+	assert.equal(parseManualValue('<10', '>'), null);
+});
+
+test('validateRefRange validates numeric bounds and text ranges', () => {
+	assert.deepEqual(validateRefRange('number', '70', '110', ''), { ok: true, ref_low: '70', ref_high: '110', ref_text: null });
+	assert.deepEqual(validateRefRange('number', '', '14', ''), { ok: true, ref_low: null, ref_high: '14', ref_text: null });
+	assert.deepEqual(validateRefRange('number', '3,5', '', ''), { ok: true, ref_low: '3.5', ref_high: null, ref_text: null });
+	assert.deepEqual(validateRefRange('number', '20', '10', ''), { ok: false, errKey: 'err_ref_order', field: 'ref_bounds' });
+	assert.deepEqual(validateRefRange('number', '2,5', '1,5', ''), { ok: false, errKey: 'err_ref_order', field: 'ref_bounds' });
+	assert.deepEqual(validateRefRange('number', 'abc', '', ''), { ok: false, errKey: 'err_decimal', field: 'ref_low' });
+	assert.deepEqual(validateRefRange('number', '', 'abc', ''), { ok: false, errKey: 'err_decimal', field: 'ref_high' });
+
+	assert.deepEqual(validateRefRange('text', '', '', 'Negativo'), { ok: true, ref_low: null, ref_high: null, ref_text: 'Negativo' });
+	assert.deepEqual(validateRefRange('text', '', '', '<1/80'), { ok: true, ref_low: null, ref_high: null, ref_text: '<1/80' });
+	assert.deepEqual(validateRefRange('text', '', '', '>=1/80'), { ok: true, ref_low: null, ref_high: null, ref_text: '>=1/80' });
+	assert.deepEqual(validateRefRange('text', '', '', '<.5', false), { ok: true, ref_low: null, ref_high: null, ref_text: '<.5' });
+	assert.deepEqual(validateRefRange('text', '', '', 'junk <14', false), { ok: false, errKey: 'err_ref_text', field: 'ref_text' });
+	assert.deepEqual(validateRefRange('text', '', '', '3-9', true), { ok: false, errKey: 'err_ref_text', field: 'ref_text' });
+	assert.deepEqual(validateRefRange('text', '', '', 'gibberish'), { ok: false, errKey: 'err_ref_text', field: 'ref_text' });
+
+	assert.deepEqual(parseManualValue('Positivo 1/320'), { kind: 'titre', text: 'Positivo 1/320', comparator: null });
+	assert.deepEqual(parseManualValue('Negativo (<1/80)'), { kind: 'titre', text: 'Negativo (<1/80)', comparator: '<' });
+	assert.equal(parseManualValue('<>1/80'), null);
+	assert.equal(inlineComparator('<10'), '<');
+	assert.equal(inlineComparator('≤ 1/80'), '<=');
+	assert.equal(inlineComparator('10'), null);
+	assert.equal(stripInlineComparator('<10'), '10');
+
+	assert.equal(displayComparator('<'), '<');
+	assert.equal(displayComparator('<=' ), '≤');
+	assert.equal(displayComparator('>'), '>');
+	assert.equal(displayComparator('>=' ), '≥');
+	assert.equal(displayComparator(null), '');
+});
+
+const grammarVectors: {
+	values: [string, string | null, string | null][];
+	reference_ranges: [string, boolean][];
+} = JSON.parse(readFileSync(new URL('../../fixtures/manual-result-grammar.json', import.meta.url), 'utf8'));
+
+test('manual reference ranges match the shared grammar vectors', () => {
+	for (const [raw, valid] of grammarVectors.reference_ranges) {
+		assert.equal(validateRefRange('text', '', '', raw).ok, valid, raw);
+	}
+});
+
+test('manual values match the shared grammar vectors', () => {
+	for (const [raw, kind, comparator] of grammarVectors.values) {
+		const got = parseManualValue(raw);
+		assert.equal(got?.kind ?? null, kind, raw);
+		assert.equal(got && got.kind !== 'qualitative' ? got.comparator : null, comparator, raw);
+	}
+});
+
+test('the form rejects overlength results and ranges before folding them', () => {
+	const wrapped = '('.repeat(MANUAL_RESULT_MAX_LENGTH - 'Negativo'.length) + 'Negativo';
+	assert.equal(parseManualValue(wrapped)?.kind, 'qualitative');
+	assert.equal(parseManualValue('(' + wrapped), null);
+	assert.equal(parseManualValue(wrapped + ' '), null);
+	assert.equal(validateRefRange('text', '', '', '(' + wrapped, true).ok, false);
+});
+
+test('changing a titre comparator preserves the label, dilution and flag', () => {
+	assert.equal(stripInlineComparator('Negativo (≤ 1/80)*'), 'Negativo (1/80)*');
+	assert.equal(applyLabelledTitreComparator('Negativo (1/80)*', '>'), 'Negativo (>1/80)*');
+	assert.equal(stripInlineComparator('=1/80'), '1/80');
+	assert.equal(parseManualValue('=1/80', '<'), null);
 });
