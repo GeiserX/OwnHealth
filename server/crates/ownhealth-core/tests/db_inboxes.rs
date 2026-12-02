@@ -537,6 +537,44 @@ async fn the_same_fact_from_a_second_source_is_one_observation_with_two_links() 
 }
 
 #[tokio::test]
+async fn matching_titres_need_review_when_the_range_or_interpretation_differs() -> R {
+    use ownhealth_core::observations::ObservationIn;
+
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let first = ObservationIn::from_json(json!({
+        "profile_id": f.profile("alex"), "category": "laboratory",
+        "printed_name": "Synthetic titre", "alias_group": "synthetic_titre",
+        "printed_value": "1/160", "printed_ref_range": "<1/80", "interpretation": "A",
+        "derivation_version": "test", "effective_at": "2026-03-01T08:00:00Z"
+    }))?;
+    let original = commit_observation(&mut c, &first, &SrcRef::New(manual_src()), CommitOptions::new("person")).await?;
+    let mut incoming = first;
+    incoming.printed_value = "1:160".into();
+    incoming.printed_ref_range = Some("<1:80".into());
+    assert_eq!(
+        match_observation(&mut c, &incoming, None, true).await?,
+        ObservationMatch::Same {
+            observation_id: original.id
+        }
+    );
+    for (range, interpretation) in [("<1/40", "A"), ("<1/80", "N")] {
+        incoming.printed_ref_range = Some(range.into());
+        incoming.interpretation = Some(interpretation.into());
+        assert_eq!(
+            match_observation(&mut c, &incoming, None, true).await?,
+            ObservationMatch::Review {
+                observation_id: original.id,
+                reason: "range_or_interpretation_differs".into()
+            },
+            "{range}, {interpretation}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_date_only_fact_finds_the_same_value_stored_just_after_local_midnight() -> R {
     let db = TestDb::new().await?;
     let mut c = db.pool.acquire().await?;

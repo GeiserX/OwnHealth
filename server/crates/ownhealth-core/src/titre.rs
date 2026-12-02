@@ -29,7 +29,7 @@ static BARE_TITRE: LazyLock<Regex> = LazyLock::new(|| {
 
 static LABELLED_TITRE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?P<label>[\p{L} -]+?)\s*[: ]?\s*(?:(?P<lp>\()\s*)?(?P<op><=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*(?P<den>[1-9][0-9]*)(?:\s*(?P<rp>\)))?$",
+        r"^(?P<label>[ -]*\p{L}[\p{L} -]*?)\s*[: ]?\s*(?:(?P<lp>\()\s*)?(?P<op><=|>=|=<|=>|≤|≥|<|>|=)?\s*1\s*[/∶:]\s*(?P<den>[1-9][0-9]*)(?:\s*(?P<rp>\)))?$",
     )
     .expect("static regex")
 });

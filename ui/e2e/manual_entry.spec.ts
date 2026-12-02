@@ -605,7 +605,7 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('A');
 });
 
-test('the comparator controls follow a labelled titre and clear for a qualitative result', async ({ page }) => {
+test('the comparator controls follow a labelled titre', async ({ page }) => {
 	await page.goto('/biomarkers?lang=es');
 	await page.getByRole('button', { name: 'Añadir un valor' }).click();
 	const form = page.getByRole('form', { name: 'Añadir a mano' });
@@ -621,6 +621,11 @@ test('the comparator controls follow a labelled titre and clear for a qualitativ
 	await cmp('=').click();
 	await expect(value).toHaveValue('Negativo (1/80)');
 	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
+	await value.fill('80');
+	await cmp('>').click();
+	await value.fill('Negativo (1/80)');
+	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
+	await expect(form.getByLabel('Unidad')).toBeDisabled();
 	await value.fill('80');
 	await cmp('>').click();
 	await value.fill('=1/80');

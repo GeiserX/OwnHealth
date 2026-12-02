@@ -310,10 +310,10 @@ const TITRE_FLAG_TAIL = / *(?:\*+|[↑↓]|\([hl+-]\)|\b[hl]\b) *$/;
 const NON_TITRE_WORDS = new Set(['-', 'trazas', 'indicios', 'trace', 'traces', 'spuren', 'tracce', 'vestigios', 'tracos']);
 const CMP_PREFIX_RE = /^(<=|>=|=<|=>|≤|≥|<|>)([\s\S]*)$/;
 const TITRE_VALUE_RE = /(?:(?:<=|>=|=<|=>|≤|≥|<|>|=)\p{White_Space}*)?(1\p{White_Space}*[/∶:]\p{White_Space}*[1-9]\d*)/u;
-const MANUAL_NUM_SRC = '[+-−]?(?:\\d+(?:[.,]\\d*)?|[.,]\\d+)';
-const MANUAL_NUM_RE = new RegExp('^' + MANUAL_NUM_SRC + '$');
-const TEXT_RANGE_ONE_RE = new RegExp('^(<=|>=|=<|=>|≤|≥|<|>)\\p{White_Space}*(' + MANUAL_NUM_SRC + ')$', 'u');
-const TEXT_RANGE_SPAN_RE = new RegExp('^(' + MANUAL_NUM_SRC + ')\\p{White_Space}*(?:-|–|—)\\p{White_Space}*(' + MANUAL_NUM_SRC + ')$', 'u');
+const MANUAL_NUM_RE = /^[+-−]?(?:\d+(?:[.,]\d*)?|[.,]\d+)$/;
+const TEXT_RANGE_NUM_SRC = '[+-−]?(?:\\d+(?:[.,]\\d+)?|[.,]\\d+)';
+const TEXT_RANGE_ONE_RE = new RegExp('^(<=|>=|=<|=>|≤|≥|<|>)\\p{White_Space}*(' + TEXT_RANGE_NUM_SRC + ')$', 'u');
+const TEXT_RANGE_SPAN_RE = new RegExp('^(' + TEXT_RANGE_NUM_SRC + ')\\p{White_Space}*(?:-|–|—)\\p{White_Space}*(' + TEXT_RANGE_NUM_SRC + ')$', 'u');
 
 function manualDecimal(raw: string): string | null {
 	const text = trimSpace(raw);

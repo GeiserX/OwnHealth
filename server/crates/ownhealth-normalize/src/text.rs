@@ -582,7 +582,7 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
     }
     let label = strip_chars(text, " ,:");
     if range_titre(&t).is_some() {
-        return Some(range(None, None, label, applies));
+        return Some(range(None, None, &t, applies));
     }
     if let Some(m) = SPAN.captures(&t) {
         let (lo, _) = parse_number(&m["lo"], locale, count);
@@ -821,6 +821,17 @@ mod tests {
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].high, Some(Decimal::new(5, 1)));
         assert!(!ranges[0].high_inclusive);
+    }
+
+    #[test]
+    fn report_titre_ranges_interpret_the_cutoff_after_age_qualifiers() {
+        let ranges = parse_range("18-65 years: <1/80; under 18 years: <1/40", "en", None);
+        let adult = pick_range(&ranges, None, Some(30)).expect("adult range");
+        let child = pick_range(&ranges, None, Some(12)).expect("child range");
+        assert_eq!(adult.applies_to, serde_json::json!({"age_min": 18, "age_max": 65}));
+        assert_eq!(child.applies_to, serde_json::json!({"age_max": 17}));
+        assert_eq!(interpret_titre("1/40", &adult.text), Some("N"), "adult cutoff");
+        assert_eq!(interpret_titre("1/40", &child.text), Some("A"), "child cutoff");
     }
 
     #[test]
