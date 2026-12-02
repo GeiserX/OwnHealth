@@ -976,5 +976,22 @@ async fn get_trend_carries_comparator() -> R {
     let pts = arr(&env["data"]["points"]);
     let last = pts.last().expect("last point");
     assert_eq!(last["cmp"], json!("<"), "{last}");
+    // a censored result is a bound: it never enters the trend statistics
+    let d = &env["data"];
+    let measured = pts
+        .iter()
+        .filter(|p| p.get("cmp").is_none() && p.get("canonical").is_some())
+        .count();
+    assert_eq!(d["stats"]["n"], json!(measured), "{}", d["stats"]);
+    let censored = pts
+        .iter()
+        .find(|p| p.get("cmp").is_some())
+        .and_then(|p| p["canonical"].as_f64())
+        .expect("censored point in the chart unit");
+    assert!(
+        d["stats"]["min"].as_f64().is_some_and(|m| m > censored),
+        "{}",
+        d["stats"]
+    );
     Ok(())
 }

@@ -309,7 +309,12 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
                 let selected = applies.as_ref().unwrap_or(&unconditional);
                 normalize::parse_range(pr_str, range_lang, prev.printed_unit.as_deref())
                     .ok()
-                    .and_then(|rs| rs.into_iter().find(|r| r.applies_to == *selected))
+                    .and_then(|rs| {
+                        // two ranges fitting the same person is ambiguous: no range, as at import
+                        let mut fits = rs.into_iter().filter(|r| r.applies_to == *selected);
+                        let first = fits.next();
+                        if fits.next().is_some() { None } else { first }
+                    })
             })
         } else {
             None
