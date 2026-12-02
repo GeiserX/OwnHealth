@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use super::{Member, MemberIn, add_version};
 use crate::error::{Error, Result};
+use crate::jobs::{EnqueueOptions, enqueue};
 use crate::observations::Committed;
 use crate::provenance::SrcRef;
 
@@ -52,7 +53,7 @@ pub async fn hydrate(conn: &mut PgConnection, member: &mut Member, cutoff: Optio
          join profile p on p.id = $2 and a.household_id = p.household_id
          join family_ancestor_revision r on r.ancestor_id = a.id
          where a.id = $1 and (($3::timestamptz is null and r.id = a.revision_id) or r.recorded_at <= $3)
-         order by r.recorded_at desc, r.id desc limit 1",
+         order by r.recorded_at desc, (r.id = a.revision_id) desc, r.id desc limit 1",
     )
     .bind(ancestor)
     .bind(member.profile_id)
@@ -106,8 +107,11 @@ async fn write_revision(
     member: &MemberIn,
 ) -> Result<Uuid> {
     let revision: Uuid = sqlx::query_scalar(
-        "insert into family_ancestor_revision (ancestor_id, previous_id, facts, changed_by, received_fhir)
-         values ($1, $2, $3, $4, $5) returning id",
+        "insert into family_ancestor_revision (ancestor_id, previous_id, facts, changed_by, received_fhir, recorded_at)
+         values ($1, $2, $3, $4, $5,
+             greatest(clock_timestamp(), (select recorded_at + interval '1 microsecond'
+                                          from family_ancestor_revision where id = $2)))
+         returning id",
     )
     .bind(ancestor)
     .bind(previous)
@@ -241,6 +245,73 @@ pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn
     Ok(revision)
 }
 
+/// Serialize changes to shared evidence and descendant links after locking any affected profiles.
+pub async fn lock(conn: &mut PgConnection, ancestors: &[Uuid]) -> Result<()> {
+    if !ancestors.is_empty() {
+        sqlx::query("select id from family_ancestor where id = any($1) order by id for no key update")
+            .bind(ancestors)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Lock a profile and its shared ancestors before removing its family member rows.
+pub async fn lock_profile_links(conn: &mut PgConnection, profile: Uuid) -> Result<Vec<Uuid>> {
+    lock_profile(&mut *conn, profile).await?;
+    let ancestors: Vec<Uuid> = sqlx::query_scalar(
+        "select ancestor_id from family_member where profile_id = $1 and status = 'current' and ancestor_id is not null",
+    )
+    .bind(profile)
+    .fetch_all(&mut *conn)
+    .await?;
+    lock(conn, &ancestors).await?;
+    Ok(ancestors)
+}
+
+/// Remove editor grants whose owner no longer has a current descendant link. When the last link
+/// goes, keep the historical member and revisions for provenance and retire all evidence.
+pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household: Uuid) -> Result<()> {
+    if ancestors.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "delete from family_ancestor_editor e where e.ancestor_id = any($1)
+         and not exists (
+             select 1 from family_member m join profile p on p.id = m.profile_id
+             where m.ancestor_id = e.ancestor_id and m.status = 'current' and p.user_id = e.user_id
+         )",
+    )
+    .bind(ancestors)
+    .execute(&mut *conn)
+    .await?;
+    let revoked = sqlx::query_as(
+        "update family_ancestor_document d set revoked_at = now()
+         where d.ancestor_id = any($1) and d.revoked_at is null
+         and not exists (select 1 from family_member m where m.ancestor_id = d.ancestor_id and m.status = 'current')
+         returning d.id, encode(d.blob_sha256, 'hex')",
+    )
+    .bind(ancestors)
+    .fetch_all(&mut *conn)
+    .await?;
+    dispose_evidence(conn, household, revoked).await
+}
+
+async fn dispose_evidence(conn: &mut PgConnection, household: Uuid, revoked: Vec<(Uuid, String)>) -> Result<()> {
+    if !revoked.is_empty() {
+        let (ids, hashes): (Vec<_>, Vec<_>) = revoked.into_iter().unzip();
+        crate::keys::shred_pending(&mut *conn, &ids).await?;
+        enqueue(
+            conn,
+            crate::blobs::UNLINK_JOB,
+            &serde_json::json!({"household_id": household, "mail": ids, "blobs": hashes}),
+            EnqueueOptions::default(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// The actor has read/write access to the source link and can edit this ancestor. The recipient
 /// may be outside the actor's profile grants. No read of the recipient's personal data is needed.
 pub async fn link_descendant(
@@ -257,9 +328,10 @@ pub async fn link_descendant(
     let ancestor = current.ancestor_id.ok_or_else(unknown)?;
     let mut tx = sqlx::Connection::begin(conn).await?;
     let household = lock_profile(&mut tx, target).await?;
+    lock(&mut tx, &[ancestor]).await?;
     let exists: Option<Uuid> = sqlx::query_scalar(
         "select a.id from family_ancestor a join family_member m on m.ancestor_id = a.id
-         where a.id = $1 and a.household_id = $2 and m.id = $3 and m.status = 'current' for no key update of a",
+         where a.id = $1 and a.household_id = $2 and m.id = $3 and m.status = 'current'",
     )
     .bind(ancestor)
     .bind(household)
@@ -293,10 +365,11 @@ pub async fn set_editor(
     profile_id: Uuid,
     edit: bool,
 ) -> Result<()> {
+    lock(&mut *conn, &[ancestor]).await?;
     let user: Option<Uuid> = sqlx::query_scalar(
         "select p.user_id from family_ancestor a join profile p on p.household_id = a.household_id
          join family_member m on m.profile_id = p.id and m.ancestor_id = a.id and m.status = 'current'
-         where a.id = $1 and a.created_by = $2 and p.id = $3 and p.user_id is not null for update of a",
+         where a.id = $1 and a.created_by = $2 and p.id = $3 and p.user_id is not null",
     )
     .bind(ancestor)
     .bind(actor)
@@ -321,25 +394,45 @@ pub struct Document {
     pub sha: String,
 }
 
-pub async fn documents(conn: &mut PgConnection, ancestor: Uuid, sensitive: bool) -> Result<Vec<super::FamilyDocument>> {
+pub async fn documents(
+    conn: &mut PgConnection,
+    ancestor: Uuid,
+    sensitive: bool,
+    cutoff: Option<DateTime<Utc>>,
+) -> Result<Vec<super::FamilyDocument>> {
     Ok(sqlx::query_as(
         "select id, filename, null::timestamptz as collected_at
          from family_ancestor_document where ancestor_id = $1 and revoked_at is null
-         and ($2 or not sensitivity) order by created_at, id",
+         and ($2 or not sensitivity) and ($3::timestamptz is null or coalesce(attached_at, created_at) <= $3)
+         order by created_at, id",
     )
     .bind(ancestor)
     .bind(sensitive)
+    .bind(cutoff)
     .fetch_all(conn)
     .await?)
 }
 
-pub async fn document(conn: &mut PgConnection, ancestor: Uuid, id: Uuid, sensitive: bool) -> Result<Option<Document>> {
+pub async fn document(
+    conn: &mut PgConnection,
+    member: Uuid,
+    profile: Uuid,
+    id: Uuid,
+    sensitive: bool,
+) -> Result<Option<Document>> {
     Ok(sqlx::query_as(
-        "select id, mime, encode(blob_sha256, 'hex') as sha
-         from family_ancestor_document where ancestor_id = $1 and id = $2
-         and revoked_at is null and ($3 or not sensitivity)",
+        "select d.id, d.mime, encode(d.blob_sha256, 'hex') as sha
+         from family_ancestor_document d
+         join family_member m on m.ancestor_id = d.ancestor_id
+         join family_ancestor a on a.id = d.ancestor_id
+         join profile p on p.id = m.profile_id and p.household_id = a.household_id
+         join family_ancestor_revision r on r.id = a.revision_id
+         where m.id = $1 and p.id = $2 and m.status = 'current'
+         and d.id = $3 and d.revoked_at is null
+         and ($4 or (not d.sensitivity and r.facts->'sensitivity' = '[]'::jsonb))",
     )
-    .bind(ancestor)
+    .bind(member)
+    .bind(profile)
     .bind(id)
     .bind(sensitive)
     .fetch_optional(conn)
@@ -370,7 +463,7 @@ pub async fn staged_documents(
 /// Own profile access is required even while the file is staged. An ancestor's sensitive labels
 /// always apply to every file once it has been linked.
 pub async fn evidence_opens(conn: &mut PgConnection, perm: &crate::access::Permission, doc: Uuid) -> Result<bool> {
-    evidence_scope(conn, perm, doc, None).await
+    evidence_scope(conn, perm, doc, None, None).await
 }
 
 pub async fn evidence_for_proposer(
@@ -378,8 +471,9 @@ pub async fn evidence_for_proposer(
     perm: &crate::access::Permission,
     doc: Uuid,
     actor: Uuid,
+    detach_from: Option<Uuid>,
 ) -> Result<bool> {
-    evidence_scope(conn, perm, doc, Some(actor)).await
+    evidence_scope(conn, perm, doc, Some(actor), detach_from).await
 }
 
 async fn evidence_scope(
@@ -387,6 +481,7 @@ async fn evidence_scope(
     perm: &crate::access::Permission,
     doc: Uuid,
     actor: Option<Uuid>,
+    detach_from: Option<Uuid>,
 ) -> Result<bool> {
     let perm = perm.own_only();
     if !perm.has("read:records") {
@@ -396,20 +491,22 @@ async fn evidence_scope(
         "select exists (
            select 1 from family_ancestor_document d
            where d.id = $1 and d.revoked_at is null and ($3 or not d.sensitivity)
-           and ((d.staged_profile_id = $2 and ($4::uuid is null or d.uploaded_by = $4)) or exists (
+           and (($5::uuid is null and d.staged_profile_id = $2 and ($4::uuid is null or d.uploaded_by = $4))
+                or (($4 is null or d.ancestor_id = $5) and exists (
              select 1 from family_member m
              join family_ancestor a on a.id = m.ancestor_id
              join profile p on p.id = m.profile_id and p.household_id = a.household_id
              join family_ancestor_revision r on r.id = a.revision_id
              where m.profile_id = $2 and m.status = 'current' and a.id = d.ancestor_id
                 and ($3 or r.facts->'sensitivity' = '[]'::jsonb)
-           ))
+           )))
          )",
     )
     .bind(doc)
     .bind(perm.profile.id)
     .bind(perm.may_read_sensitive("read:records"))
     .bind(actor)
+    .bind(detach_from)
     .fetch_one(conn)
     .await?)
 }
@@ -427,7 +524,7 @@ pub async fn change_documents(
     let sens = perm.own_only().may_read_sensitive("read:records");
     for &id in attach {
         let changed = sqlx::query(
-            "update family_ancestor_document set ancestor_id = $2, staged_profile_id = null
+            "update family_ancestor_document set ancestor_id = $2, staged_profile_id = null, attached_at = clock_timestamp()
              where id = $1 and staged_profile_id = $3 and uploaded_by = $4 and revoked_at is null
              and ($5 or not sensitivity)",
         )
@@ -442,19 +539,20 @@ pub async fn change_documents(
             return Err(unknown());
         }
     }
+    let mut revoked = Vec::with_capacity(detach.len());
     for &id in detach {
-        let changed = sqlx::query(
+        let row = sqlx::query_as(
             "update family_ancestor_document set revoked_at = now()
-             where id = $1 and ancestor_id = $2 and revoked_at is null and ($3 or not sensitivity)",
+             where id = $1 and ancestor_id = $2 and revoked_at is null and ($3 or not sensitivity)
+             returning id, encode(blob_sha256, 'hex')",
         )
         .bind(id)
         .bind(ancestor)
         .bind(sens)
-        .execute(&mut *conn)
-        .await?;
-        if changed.rows_affected() != 1 {
-            return Err(unknown());
-        }
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(unknown)?;
+        revoked.push(row);
     }
-    Ok(())
+    dispose_evidence(conn, perm.profile.household_id, revoked).await
 }

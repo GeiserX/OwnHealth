@@ -46,11 +46,11 @@ pub const MAX_CONDITION_DETAIL_CHARS: usize = 200;
 pub const MAX_PLACE_CHARS: usize = 200;
 pub const MAX_NOTES_CHARS: usize = 2000;
 pub const MAX_DOCUMENT_CHANGES: usize = 40;
-const BIRTH_PLACE_NOTE: &str = "Birth place: ";
-const DEATH_PLACE_NOTE: &str = "Death place: ";
-const DEATH_AGE_NOTE: &str = "Age at death: ";
-const CONDITION_SOURCE_NOTE: &str = "Source: ";
-const MEMBER_NOTE_ESCAPE: &str = "Note: ";
+const BIRTH_PLACE_NOTE: &str = "OwnHealth birth place: ";
+const DEATH_PLACE_NOTE: &str = "OwnHealth death place: ";
+const DEATH_AGE_NOTE: &str = "OwnHealth age at death: ";
+const CONDITION_SOURCE_NOTE: &str = "OwnHealth source: ";
+const MEMBER_NOTE_ESCAPE: &str = "OwnHealth note: ";
 const SEXES: [&str; 3] = ["female", "male", "unknown"];
 const MAX_CONDITIONS: usize = 40;
 
@@ -796,7 +796,18 @@ fn annotation(note: &Value) -> Option<String> {
 }
 
 fn joined_notes(parts: Vec<String>) -> Option<String> {
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+    let mut notes = String::new();
+    let mut length = 0;
+    for part in parts {
+        let separator = if notes.is_empty() { "" } else { "\n\n" };
+        let next_length = length + separator.len() + part.chars().count();
+        if next_length <= MAX_NOTES_CHARS {
+            notes.push_str(separator);
+            notes.push_str(&part);
+            length = next_length;
+        }
+    }
+    (!notes.is_empty()).then_some(notes)
 }
 
 /// Map FHIR annotations from this app and from external records to member notes and places.
@@ -1032,17 +1043,26 @@ pub async fn supersede(
 /// Withdraw a relative (entered in error, removed by a person). Reason required; nothing is deleted.
 pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    if let Some(pid) = sqlx::query_scalar::<_, Uuid>("select profile_id from family_member where id = $1")
-        .bind(member_id)
-        .fetch_optional(&mut *tx)
-        .await?
-    {
-        sqlx::query("select 1 from profile where id = $1 for no key update")
-            .bind(pid)
-            .execute(&mut *tx)
+    let link =
+        sqlx::query_as::<_, (Uuid, Option<Uuid>)>("select profile_id, ancestor_id from family_member where id = $1")
+            .bind(member_id)
+            .fetch_optional(&mut *tx)
             .await?;
+    let mut shared = None;
+    if let Some((profile, ancestor)) = link {
+        let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1 for no key update")
+            .bind(profile)
+            .fetch_one(&mut *tx)
+            .await?;
+        if let Some(ancestor) = ancestor {
+            ancestors::lock(&mut tx, &[ancestor]).await?;
+            shared = Some((ancestor, household));
+        }
     }
     lifecycle::retract(&mut tx, TABLE, member_id, reason).await?;
+    if let Some((ancestor, household)) = shared {
+        ancestors::prune_links(&mut tx, &[ancestor], household).await?;
+    }
     sqlx::query(
         "update family_edge set status = 'retracted', status_reason = $2, superseded_at = now()          where status = 'current' and (from_member_id = $1 or to_member_id = $1)",
     )

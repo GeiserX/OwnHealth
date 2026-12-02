@@ -1272,3 +1272,262 @@ async fn staged_evidence_pages_and_audits_only_the_uploaders_visible_files() -> 
     }
     Ok(())
 }
+
+async fn shared_for_test(w: &World, relationship: &str) -> anyhow::Result<family::Member> {
+    let alex = w.pid("alex");
+    let mut member = MemberIn::new(alex, relationship);
+    member.deceased = true;
+    member.notes = Some("Original fictional register".into());
+    let mut conn = w.conn().await?;
+    let added =
+        family::ancestors::create(&mut conn, &member, &manual_src(alex), "person", Some(w.user("alex"))).await?;
+    family::get(&mut conn, added.id).await?.context("shared relative")
+}
+
+async fn shared_edit_fixture(w: &World) -> anyhow::Result<family::Member> {
+    let relative = shared_for_test(w, "GGRFTH").await?;
+    let alex = w.pid("alex");
+    let sam = w.pid("sam");
+    let mut conn = w.conn().await?;
+    ownhealth_core::access::set_grant(&mut conn, w.user("sam"), alex, "caregiver", None, None, None).await?;
+    family::ancestors::link_descendant(&mut conn, &relative, sam, "GGRFTH", w.user("alex"), &manual_src(sam)).await?;
+    Ok(relative)
+}
+
+async fn sam_editor_client(w: &World) -> anyhow::Result<Client> {
+    let token = w
+        .token(Tok {
+            user: "sam",
+            profiles: vec!["alex"],
+            ..Tok::default()
+        })
+        .await?;
+    w.connect(&token).await
+}
+
+async fn shared_correction(agent: &Client, member: &family::Member) -> anyhow::Result<Value> {
+    let answer = family_view(agent, json!({"profile":"alex", "id":member.id})).await?;
+    Ok(member_change(
+        "correct",
+        Some(&answer["data"]["items"][0]),
+        json!({"notes": "Amended fictional register"}),
+    ))
+}
+
+#[tokio::test]
+async fn a_non_editor_cannot_propose_a_shared_correction() -> R {
+    let w = world().await?;
+    let member = shared_edit_fixture(&w).await?;
+    let agent = sam_editor_client(&w).await?;
+    let refused = agent
+        .call("propose_change", shared_correction(&agent, &member).await?)
+        .await?
+        .err();
+    assert_eq!(refused["code"], "unknown", "a non-editor proposed: {refused}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_non_editor_cannot_review_a_shared_correction() -> R {
+    let w = world().await?;
+    let member = shared_edit_fixture(&w).await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let proposed = proposal(&agent, shared_correction(&agent, &member).await?).await?;
+    let other = Principal::session(w.user("sam"), w.family.household_id);
+    let refused = review(&w, &other, proposed).await?;
+    assert!(
+        matches!(&refused, Err(Fail::Tool(e)) if e.code == "unknown"),
+        "a non-editor reviewed: {refused:?}"
+    );
+
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    assert_eq!(
+        review(&w, &owner, proposed)
+            .await?
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?,
+        vec![member.id]
+    );
+    let amended = family_view(&agent, json!({"profile":"alex", "id":member.id})).await?;
+    assert_eq!(
+        amended["data"]["items"][0]["fields"]["notes"]["text"],
+        "Amended fictional register"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoking_the_proposers_editor_grant_stops_shared_approval() -> R {
+    let w = world().await?;
+    let member = shared_edit_fixture(&w).await?;
+    let ancestor = member.ancestor_id.context("ancestor")?;
+    let mut conn = w.conn().await?;
+    let author = w.user("alex");
+    let sam = w.pid("sam");
+    family::ancestors::set_editor(&mut conn, ancestor, author, sam, true).await?;
+    let agent = sam_editor_client(&w).await?;
+    let proposed = proposal(&agent, shared_correction(&agent, &member).await?).await?;
+    family::ancestors::set_editor(&mut conn, ancestor, author, sam, false).await?;
+
+    let owner = Principal::session(author, w.family.household_id);
+    let refused = review(&w, &owner, proposed).await?;
+    assert!(refused.is_err(), "a revoked editor's proposal was applied: {refused:?}");
+    let unchanged = family::get(&mut conn, member.id).await?.context("shared relative")?;
+    assert_eq!(unchanged.ancestor_revision, member.ancestor_revision);
+    Ok(())
+}
+
+#[tokio::test]
+async fn proposals_reject_evidence_of_another_shared_ancestor() -> R {
+    let w = world().await?;
+    let target = shared_for_test(&w, "GGRFTH").await?;
+    let other = shared_for_test(&w, "GGRMTH").await?;
+    let file: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_document (ancestor_id, blob_sha256, mime, size_bytes)
+         select $1, blob_sha256, mime, size_bytes from document where id = $2 returning id",
+    )
+    .bind(other.ancestor_id)
+    .bind(w.doc_id)
+    .fetch_one(&w.db.pool)
+    .await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let result = family_view(&agent, json!({"profile":"alex", "id":target.id})).await?;
+    let target = &result["data"]["items"][0];
+    let other_visible = family_view(&agent, json!({"profile":"alex", "id":other.id})).await?;
+    assert_eq!(
+        other_visible["data"]["items"][0]["fields"]["documents"][0]["id"],
+        json!(file)
+    );
+    let mut outcomes = Vec::new();
+    for field in ["attach_document_ids", "detach_document_ids"] {
+        let draft = member_change("correct", Some(target), json!({(field):[file]}));
+        let result = agent.call("propose_change", draft).await?;
+        outcomes.push((field, result.sc["code"].clone()));
+    }
+    assert_eq!(
+        outcomes,
+        vec![
+            ("attach_document_ids", json!("unknown")),
+            ("detach_document_ids", json!("unknown"))
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_evidence_as_of_excludes_later_adoptions() -> R {
+    let w = world().await?;
+    let first = shared_for_test(&w, "FTH").await?;
+    let member = shared_for_test(&w, "GGRFTH").await?;
+    let ancestor = member.ancestor_id.context("ancestor")?;
+    let stage = || {
+        sqlx::query_scalar::<_, Uuid>(
+            "insert into family_ancestor_document (staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+             select $1, $2, blob_sha256, mime, size_bytes from document where id = $3 returning id",
+        )
+        .bind(member.profile_id)
+        .bind(w.user("alex"))
+        .bind(w.doc_id)
+        .fetch_one(&w.db.pool)
+    };
+    let early = stage().await?;
+    let late = stage().await?;
+    let adopt = |id: Uuid| {
+        sqlx::query(
+            "update family_ancestor_document
+             set ancestor_id = $1, staged_profile_id = null, attached_at = clock_timestamp()
+             where id = $2",
+        )
+        .bind(ancestor)
+        .bind(id)
+        .execute(&w.db.pool)
+    };
+    adopt(early).await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let mut args = json!({"profile":"alex", "limit":1});
+    let first_page = family_view(&agent, args.clone()).await?;
+    assert_eq!(first_page["data"]["items"][0]["id"], json!(first.id));
+    args["cursor"] = first_page["next_cursor"].clone();
+    assert!(args["cursor"].is_string());
+
+    adopt(late).await?;
+    let next_page = family_view(&agent, args).await?;
+    let row = &next_page["data"]["items"][0];
+    assert_eq!(row["id"], json!(member.id));
+    let docs = row["fields"]["documents"].as_array().context("visible evidence")?;
+    assert_eq!(
+        docs.iter().map(|doc| &doc["id"]).collect::<Vec<_>>(),
+        vec![&json!(early)]
+    );
+    let current = family_view(&agent, json!({"profile":"alex", "id":member.id})).await?;
+    assert_eq!(
+        current["data"]["items"][0]["fields"]["documents"]
+            .as_array()
+            .context("current evidence")?
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_revision_at_a_tied_timestamp_prefers_current_version() -> R {
+    let w = world().await?;
+    let member = shared_for_test(&w, "GGRFTH").await?;
+    let current = member.ancestor_revision.context("current revision")?;
+    let at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "insert into family_ancestor_revision (id, ancestor_id, facts, recorded_at)
+         select 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid, ancestor_id,
+                jsonb_set(facts, '{notes}', to_jsonb('Earlier fictional register'::text)), recorded_at
+         from family_ancestor_revision where id = $1 returning recorded_at",
+    )
+    .bind(current)
+    .fetch_one(&w.db.pool)
+    .await?;
+    let mut conn = w.conn().await?;
+    let reread = family::get_at(&mut conn, member.id, Some(at))
+        .await?
+        .context("revision at timestamp")?;
+    assert_eq!(reread.ancestor_revision, Some(current));
+    assert_eq!(reread.notes, member.notes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_correction_is_recorded_after_its_predecessor_even_in_an_older_transaction() -> R {
+    let w = world().await?;
+    let first = shared_for_test(&w, "GGRFTH").await?;
+    let actor = w.user("alex");
+    let mut waiting = w.db.pool.begin().await?;
+    let _: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *waiting).await?;
+    let mut other = w.conn().await?;
+    let mut corrected = MemberIn::new(first.profile_id, &first.relationship);
+    corrected.notes = Some("First fictional correction".into());
+    let previous = family::ancestors::correct(&mut other, &first, &corrected, actor).await?;
+    let current = family::get(&mut waiting, first.id).await?.context("shared relative")?;
+    assert_eq!(current.ancestor_revision, Some(previous));
+    corrected.notes = Some("Second fictional correction".into());
+    let newest = family::ancestors::correct(&mut waiting, &current, &corrected, actor).await?;
+    waiting.commit().await?;
+
+    let (previous_at, newest_at): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "select a.recorded_at, b.recorded_at from family_ancestor_revision a,
+                       family_ancestor_revision b where a.id = $1 and b.id = $2",
+    )
+    .bind(previous)
+    .bind(newest)
+    .fetch_one(&w.db.pool)
+    .await?;
+    assert!(
+        previous_at < newest_at,
+        "the two corrections were recorded out of order"
+    );
+    let history = family::get_at(&mut other, first.id, Some(previous_at))
+        .await?
+        .context("historical relative")?;
+    assert_eq!(history.ancestor_revision, Some(previous));
+    let latest = family::get_at(&mut other, first.id, Some(newest_at))
+        .await?
+        .context("latest revision")?;
+    assert_eq!(latest.ancestor_revision, Some(newest));
+    Ok(())
+}

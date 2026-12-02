@@ -475,7 +475,9 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                     .is_none_or(|id| linked_handles.contains_key(&id))
                 {
                     match row.member.ancestor_id {
-                        Some(ancestor) => ancestors::documents(&mut *call.conn, ancestor, include_sensitive).await?,
+                        Some(ancestor) => {
+                            ancestors::documents(&mut *call.conn, ancestor, include_sensitive, Some(cutoff)).await?
+                        }
                         None => family::visible_documents(&mut *call.conn, &perm, id).await?,
                     }
                 } else {
@@ -827,6 +829,7 @@ async fn document_ids(
     draft: &ChangeDraft,
     key: &str,
     shared: bool,
+    ancestor: Option<Uuid>,
 ) -> ToolResult<Vec<Uuid>> {
     let Some(value) = draft.fields.as_ref().and_then(|fields| fields.get(key)) else {
         return Ok(Vec::new());
@@ -841,7 +844,12 @@ async fn document_ids(
         if shared {
             let id = Uuid::parse_str(&handle).map_err(|_| unknown_record())?;
             let actor = ctx.principal.user_id.ok_or_else(unknown_record)?;
-            if !ancestors::evidence_for_proposer(&mut *conn, perm, id, actor).await? {
+            let detach_from = if key == "detach_document_ids" {
+                Some(ancestor.ok_or_else(unknown_record)?)
+            } else {
+                None
+            };
+            if !ancestors::evidence_for_proposer(&mut *conn, perm, id, actor, detach_from).await? {
                 return Err(unknown_record().into());
             }
             ids.push(id);
@@ -920,15 +928,16 @@ async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draf
         )
         .await?;
     }
-    let shared = row.is_some_and(|row| row.ancestor_id.is_some())
+    let ancestor = row.as_ref().and_then(|row| row.ancestor_id);
+    let shared = ancestor.is_some()
         || draft
             .fields
             .as_ref()
             .and_then(|fields| fields.get("ancestor_record"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    document_ids(&mut *conn, ctx, draft, "attach_document_ids", shared).await?;
-    document_ids(conn, ctx, draft, "detach_document_ids", shared).await?;
+    document_ids(&mut *conn, ctx, draft, "attach_document_ids", shared, ancestor).await?;
+    document_ids(conn, ctx, draft, "detach_document_ids", shared, ancestor).await?;
     Ok(())
 }
 
@@ -1208,6 +1217,7 @@ async fn prepare_member(
     }
     let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
     before.retain(|k, _| patch.contains_key(k) || matches!(k.as_str(), "relationship" | "display_name"));
+    let ancestor = old.as_ref().and_then(|row| row.ancestor_id);
     Ok(MemberChange {
         target: old.as_ref().map(|r| r.id),
         member: Some(member),
@@ -1217,8 +1227,8 @@ async fn prepare_member(
         sensitive: is_sensitive,
         keep_documents: !masked_old,
         shared,
-        attach: document_ids(&mut *conn, ctx, draft, "attach_document_ids", shared).await?,
-        detach: document_ids(conn, ctx, draft, "detach_document_ids", shared).await?,
+        attach: document_ids(&mut *conn, ctx, draft, "attach_document_ids", shared, ancestor).await?,
+        detach: document_ids(conn, ctx, draft, "detach_document_ids", shared, ancestor).await?,
     })
 }
 
@@ -1317,6 +1327,7 @@ async fn apply_member(
             }
             let proposer = ctx.proposer.principal.user_id.ok_or_else(unknown_record)?;
             if let Some(ancestor) = row.ancestor_id {
+                ancestors::lock(conn, &[ancestor]).await?;
                 let reviewer = ctx.reviewer.user_id.ok_or_else(unknown_record)?;
                 if !ancestors::can_edit(conn, ancestor, reviewer).await? {
                     return Err(unknown_record().into());

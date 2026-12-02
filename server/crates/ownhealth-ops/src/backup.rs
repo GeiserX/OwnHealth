@@ -276,7 +276,7 @@ async fn referenced_blobs(conn: &mut PgConnection) -> Result<Vec<(BlobOwner, Str
         .fetch_one(&mut *conn)
         .await?
     {
-        parts.push("select null::uuid, id, blob_sha256 from family_ancestor_document".into());
+        parts.push("select null::uuid, id, blob_sha256 from family_ancestor_document where revoked_at is null".into());
     }
     parts.push("select profile_id, null::uuid, zip_blob from imaging_import".into());
     let q = format!(

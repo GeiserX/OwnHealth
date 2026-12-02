@@ -512,7 +512,7 @@ async fn family_vital_details_and_sources_round_trip_through_a_profile_archive()
     assert_eq!(resources[0]["deceasedDate"], "1963");
     assert_eq!(resources[0]["condition"][0]["contributedToDeath"], true);
     assert_eq!(resources[0]["patient"]["reference"], format!("Patient/{alex}"));
-    assert_eq!(resources[0]["note"][0]["text"], "Birth place: Brindle Fen");
+    assert_eq!(resources[0]["note"][0]["text"], "OwnHealth birth place: Brindle Fen");
     let mut tx = db.pool.begin().await?;
     let mut out = Cursor::new(Vec::new());
     let manifest = export_profile(&mut tx, &blobs, alex, &mut out, "zip").await?;
@@ -576,5 +576,111 @@ async fn tagged_fhir_import_restores_a_shared_record_in_the_selected_household()
     assert!(rows[0].ancestor_id.is_some());
     assert_ne!(rows[0].ancestor_id, originally.ancestor_id);
     assert_eq!(rows[0].notes, member.notes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_review_cannot_update_a_shared_ancestor_for_a_non_editor() -> anyhow::Result<()> {
+    use ownhealth_core::access::set_grant;
+    use ownhealth_core::demo::create_rivera_family;
+    use ownhealth_core::review::{ReviewItemIn, accept, create_item};
+    use serde_json::json;
+    ownhealth_ingest_structured::register();
+    let db = TestDb::new().await?;
+    let mut conn = db.pool.acquire().await?;
+    let demo = create_rivera_family(&mut conn, "Fenreach synthetic household").await?;
+    let alex = demo.profile("alex");
+    let owner = demo.user("alex");
+    let reviewer = demo.user("sam");
+    set_grant(&mut conn, reviewer, alex, "caregiver", None, None, None).await?;
+    let src = SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(owner))
+    };
+    let mut member = MemberIn::new(alex, "GGRMTH");
+    member.deceased = true;
+    member.notes = Some("Fictional original note".into());
+    let added = family::ancestors::create(&mut conn, &member, &SrcRef::New(src.clone()), "person", Some(owner)).await?;
+    member.notes = Some("Fictional supplied correction".into());
+    let item = create_item(
+        &mut conn,
+        &ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            profile_id: Some(alex),
+            household_id: Some(demo.household_id),
+            payload: json!({"projection":"family_member", "supersedes":added.id, "member":member, "src":src}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+
+    {
+        let mut tx = db.pool.begin().await?;
+        let error = accept(&mut tx, item, reviewer, None).await;
+        assert!(matches!(error, Err(ownhealth_core::Error::NotFound(_))), "{error:?}");
+        tx.rollback().await?;
+    }
+    let before = family::get(&mut conn, added.id).await?.expect("shared relative");
+    assert_eq!(before.notes.as_deref(), Some("Fictional original note"));
+    assert_eq!(accept(&mut conn, item, owner, None).await?, vec![added.id]);
+    let after = family::get(&mut conn, added.id)
+        .await?
+        .expect("updated shared relative");
+    assert_eq!(after.notes.as_deref(), Some("Fictional supplied correction"));
+    Ok(())
+}
+
+#[test]
+fn ordinary_and_legacy_fhir_annotations_keep_their_meaning() -> anyhow::Result<()> {
+    use ownhealth_ingest_structured::fhir::mapping::{Mapped, family_member_history};
+    use serde_json::json;
+    let mut member = MemberIn::new(Uuid::nil(), "FTH");
+    member.conditions.push(FamilyCondition {
+        kind: "mi".into(),
+        ..FamilyCondition::default()
+    });
+    let mut resource = family::fhir(&member)?;
+    resource["deceasedBoolean"] = json!(false);
+    resource["note"] = json!([{"text":"Death place: no entry in the fictional register"}]);
+    resource["condition"][0]["note"] = json!([{"text":"Source: fictional hospital register"}]);
+    let Mapped::Family { member, .. } = family_member_history(&resource, Uuid::nil()) else {
+        anyhow::bail!("legacy example must map");
+    };
+    assert!(!member.deceased);
+    assert_eq!(member.death_place, None);
+    assert_eq!(
+        member.notes.as_deref(),
+        Some("Death place: no entry in the fictional register")
+    );
+    assert_eq!(
+        member.conditions[0].text.as_deref(),
+        Some("Source: fictional hospital register")
+    );
+    assert_eq!(member.conditions[0].source_note, None);
+    Ok(())
+}
+
+#[test]
+fn oversized_external_fhir_annotations_do_not_discard_the_relative() -> anyhow::Result<()> {
+    use ownhealth_ingest_structured::fhir::mapping::{Mapped, family_member_history};
+    use serde_json::json;
+    let text = "a".repeat(family::MAX_NOTES_CHARS + 1);
+    let resource = json!({
+        "resourceType": "FamilyMemberHistory", "status":"completed",
+        "relationship":{"coding":[{"system":family::ROLE_CODE, "code":"FTH"}]},
+        "note": [{"text":text}, {"text":"Fictional member note"}],
+        "condition": [{"code":{"text":"Fictional condition example"},
+                       "note":[{"text":text}, {"text":"Fictional condition source"}]}]
+    });
+    let mapped = family_member_history(&resource, Uuid::nil());
+    let Mapped::Family { member, .. } = mapped else {
+        anyhow::bail!("oversized annotations must not make the whole relative unmappable: {mapped:?}");
+    };
+    assert_eq!(member.fhir.as_ref(), Some(&resource));
+    assert_eq!(member.notes.as_deref(), Some("Fictional member note"));
+    assert_eq!(
+        member.conditions[0].source_note.as_deref(),
+        Some("Fictional condition source")
+    );
     Ok(())
 }

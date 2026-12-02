@@ -692,7 +692,11 @@ pub async fn set_identity(
 /// and in [`HOUSEHOLD_BLOB_COLUMNS`].
 pub const BLOB_COLUMNS: &[(&str, &[&str], &str)] = &[
     ("document", &["blob_sha256"], "profile_id = $1"),
-    ("family_ancestor_document", &["blob_sha256"], "staged_profile_id = $1"),
+    (
+        "family_ancestor_document",
+        &["blob_sha256"],
+        "staged_profile_id = $1 and revoked_at is null",
+    ),
     (
         "document_page",
         &["words_blob", "image_blob"],
@@ -762,7 +766,7 @@ fn owned(table: &str) -> &'static str {
 }
 
 /// The job that retries removing the files a profile delete could not remove at once.
-pub const UNLINK_JOB: &str = "blobs.unlink";
+pub use ownhealth_core::blobs::UNLINK_JOB;
 /// Blob columns that never belong to one profile, so a profile delete leaves them alone. None yet.
 pub const HOUSEHOLD_BLOB_COLUMNS: &[(&str, &str)] = &[];
 /// `profile_key` is not deleted but shredded (`keys::shred`), so a key write that races the delete
@@ -858,7 +862,12 @@ pub async fn held_by(conn: &mut PgConnection, profile_id: Uuid, sha: &str) -> Re
 pub async fn still_referenced(conn: &mut PgConnection, sha: &[u8]) -> Result<bool> {
     for (table, cols, _) in BLOB_COLUMNS {
         let cond: Vec<String> = cols.iter().map(|c| format!("{c} = $1")).collect();
-        let sql = format!("select 1 from {table} where {} limit 1", cond.join(" or "));
+        let live = if *table == "family_ancestor_document" {
+            "and revoked_at is null"
+        } else {
+            ""
+        };
+        let sql = format!("select 1 from {table} where ({}) {live} limit 1", cond.join(" or "));
         let hit: Option<i32> = sqlx::query_scalar(AssertSqlSafe(sql))
             .bind(sha)
             .fetch_optional(&mut *conn)
@@ -910,6 +919,7 @@ impl Deleted {
 /// The audit log keeps its events (ids only, no payloads). Tokens drop the profile; a token left with
 /// no profile is deleted.
 pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthResult<Deleted> {
+    let ancestors = ownhealth_core::family::ancestors::lock_profile_links(&mut *conn, profile_id).await?;
     let candidates = profile_blobs(&mut *conn, profile_id).await?;
     // The credentials the profile's inboxes keep (a mailbox password, a Nightscout token) and the PDF
     // passwords of the sender rules that file mail to it, as removing the inbox does: the source and
@@ -1097,6 +1107,7 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
         .bind(profile_id)
         .execute(&mut *conn)
         .await?;
+    ownhealth_core::family::ancestors::prune_links(&mut *conn, &ancestors, household_id).await?;
     let mut orphans = Vec::new();
     for sha in candidates {
         if !still_referenced(&mut *conn, &sha).await? {

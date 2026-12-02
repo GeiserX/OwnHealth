@@ -232,9 +232,6 @@ impl Shown {
 
 async fn shown(conn: &mut PgConnection, principal: &Principal, perm: &Permission) -> Result<Vec<Shown>, ApiError> {
     let rows = family::list(&mut *conn, perm.profile.id, perm.may_read_sensitive("read:records")).await?;
-    if rows.iter().any(|m| !m.sensitivity.is_empty()) {
-        perm.record_read(&["read:sensitive"]);
-    }
     let mut out = Vec::with_capacity(rows.len());
     for member in rows {
         let linked = match member.linked_profile_id {
@@ -246,6 +243,9 @@ async fn shown(conn: &mut PgConnection, principal: &Principal, perm: &Permission
                 || (!member.sensitivity.is_empty() && !perm.own_only().may_read_sensitive("read:records")))
         {
             continue;
+        }
+        if !member.sensitivity.is_empty() {
+            perm.record_read(&["read:sensitive"]);
         }
         let can_edit_shared = match (member.ancestor_id, principal.user_id) {
             (Some(id), Some(user)) if perm.can("write") => ancestors::can_edit(&mut *conn, id, user).await?,
@@ -415,7 +415,7 @@ async fn fill_documents(conn: &mut PgConnection, perm: &Permission, row: &mut Sh
     {
         row.documents = match row.member.ancestor_id {
             Some(id) if perm.own_scopes.contains("read:records") => {
-                ancestors::documents(conn, id, perm.own_only().may_read_sensitive("read:records")).await?
+                ancestors::documents(conn, id, perm.own_only().may_read_sensitive("read:records"), None).await?
             }
             Some(_) => Vec::new(),
             None => family::visible_documents(conn, perm, row.member.id).await?,
@@ -487,6 +487,7 @@ async fn document_choices(
     sqlx::query("set transaction isolation level repeatable read")
         .execute(&mut *tx)
         .await?;
+    let read_at = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = caller
         .require(&mut tx, &p, Some("read:records"), Some("write"))
         .await?
@@ -494,23 +495,56 @@ async fn document_choices(
     if !perm.has("read:records") {
         return Err(unknown());
     }
-    let candidates = sqlx::query_as::<_, FamilyDocument>(
-        "select id, filename, collected_at from document where profile_id = $1
-         and ($2 = '' or strpos(lower(filename), lower($2)) > 0) order by created_at desc, id",
-    )
-    .bind(perm.profile.id)
-    .bind(search)
-    .fetch_all(&mut *tx)
-    .await?;
     let mut documents = Vec::new();
-    for doc in candidates {
-        if ownhealth_core::documents::file_opens(&mut tx, &perm, doc.id).await? {
-            documents.push(doc);
-            if documents.len() == 30 {
-                break;
+    let mut before = None;
+    const BATCH_SIZE: usize = 64;
+    const CHOICES: usize = 30;
+    while documents.len() < CHOICES {
+        let candidates = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Option<String>,
+                Option<chrono::DateTime<chrono::Utc>>,
+                chrono::DateTime<chrono::Utc>,
+            ),
+        >(
+            "select id, filename, collected_at, created_at from document where profile_id = $1
+             and ($2 = '' or strpos(lower(filename), lower($2)) > 0)
+             and ($3::timestamptz is null or created_at < $3 or (created_at = $3 and id > $4))
+             order by created_at desc, id limit $5",
+        )
+        .bind(perm.profile.id)
+        .bind(search)
+        .bind(before.map(|(created_at, _)| created_at))
+        .bind(before.map(|(_, id)| id))
+        .bind(BATCH_SIZE as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        let last_batch = candidates.len() < BATCH_SIZE;
+        for (id, filename, collected_at, created_at) in candidates {
+            before = Some((created_at, id));
+            if ownhealth_core::documents::file_opens(&mut tx, &perm, id).await? {
+                documents.push(FamilyDocument {
+                    id,
+                    filename,
+                    collected_at,
+                });
+                if documents.len() == CHOICES {
+                    break;
+                }
             }
         }
+        if last_batch {
+            break;
+        }
     }
+    tx.commit().await?;
+    let ids: Vec<_> = documents.iter().map(|doc| doc.id.to_string()).collect();
+    let mut event = event(&caller.0, &perm, "read", &ids);
+    event.resource_type = Some("document".into());
+    let mut tx = rt.pool.begin().await?;
+    write_audit_at(&mut tx, &event, Some(read_at)).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({"items": documents}))))
 }
@@ -847,8 +881,11 @@ async fn upload_ancestor_document(
         .require(&mut tx, &p, Some("read:records"), Some("write"))
         .await?
         .own_only();
+    lock_profile(&mut tx, perm.profile.id).await?;
     let member = shared_for(&mut tx, &perm, &id).await?;
     let ancestor = member.ancestor_id.ok_or_else(unknown)?;
+    ancestors::lock(&mut tx, &[ancestor]).await?;
+    let member = shared_for(&mut tx, &perm, &id).await?;
     let user = caller.0.user_id.ok_or_else(unknown)?;
     let sensitive = query.get("sensitive").is_some_and(|s| s == "true");
     if (sensitive && !perm.may_read_sensitive("read:records")) || !ancestors::can_edit(&mut tx, ancestor, user).await? {
@@ -878,6 +915,10 @@ async fn staged_evidence(State(rt): State<Runtime>, caller: Caller, Path(p): Pat
         None,
     )
     .await?;
+    let ids: Vec<_> = docs.iter().map(|doc| doc.id.to_string()).collect();
+    let mut event = event(&caller.0, &own, "read", &ids);
+    event.resource_type = Some("family_ancestor_document".into());
+    write_audit(&mut tx, &event).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({"items": docs}))))
 }
@@ -946,8 +987,8 @@ async fn store_ancestor_document(
         .map_err(ownhealth_core::Error::from)?;
     sqlx::query(
         "insert into family_ancestor_document
-           (id, ancestor_id, staged_profile_id, blob_sha256, filename, mime, size_bytes, sensitivity, uploaded_by)
-         values ($1, $2, $3, decode($4, 'hex'), $5, 'application/octet-stream', $6, $7, $8)",
+           (id, ancestor_id, staged_profile_id, blob_sha256, filename, mime, size_bytes, sensitivity, uploaded_by, created_at)
+         values ($1, $2, $3, decode($4, 'hex'), $5, 'application/octet-stream', $6, $7, $8, clock_timestamp())",
     )
     .bind(id)
     .bind(ancestor)
@@ -976,18 +1017,26 @@ async fn ancestor_file(
         .require(&mut tx, &p, Some("read:records"), None)
         .await?
         .own_only();
-    let member = shared_for(&mut tx, &perm, &id).await?;
-    let ancestor = member.ancestor_id.ok_or_else(unknown)?;
+    if !perm.has("read:records") {
+        return Err(unknown());
+    }
+    let member = Uuid::parse_str(&id).map_err(|_| unknown())?;
     let id = Uuid::parse_str(&raw_doc).map_err(|_| unknown())?;
-    let doc = ancestors::document(&mut tx, ancestor, id, perm.may_read_sensitive("read:records"))
-        .await?
-        .ok_or_else(unknown)?;
+    let doc = ancestors::document(
+        &mut tx,
+        member,
+        perm.profile.id,
+        id,
+        perm.may_read_sensitive("read:records"),
+    )
+    .await?
+    .ok_or_else(unknown)?;
     let (file, size) = rt
         .blobs
         .open_async(ownhealth_core::blobs::BlobOwner::Pending(doc.id), &doc.sha)
         .await
         .map_err(ownhealth_core::Error::from)?;
-    audit(&mut tx, &caller.0, &perm, "read", &[member.id.to_string()]).await?;
+    audit(&mut tx, &caller.0, &perm, "read", &[member.to_string()]).await?;
     tx.commit().await?;
     let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
     Ok((

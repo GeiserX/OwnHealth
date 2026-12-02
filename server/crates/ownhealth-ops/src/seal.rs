@@ -144,7 +144,7 @@ fn owner_sql(lock: bool) -> [String; 5] {
         ),
         format!(
             "with held as (select id from quarantine_item where {} and status = 'held' order by id{lock_rows}), \
-             evidence as (select id from family_ancestor_document where {} order by id{lock_rows}) \
+             evidence as (select id from family_ancestor_document where {} and revoked_at is null order by id{lock_rows}) \
              select id from held union all select id from evidence",
             names("quarantine_item", ""),
             names("family_ancestor_document", "")
