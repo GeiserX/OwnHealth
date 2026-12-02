@@ -382,7 +382,12 @@ pub async fn review_sources_visible(
     }
     let majority = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
     let gate = crate::gate::genome_gate(perm, ownhealth_core::access::today(), majority);
-    if !crate::gate::hidden_reasons(&mut *conn, perm, gate, ids)
+    let citations: Vec<_> = ids
+        .iter()
+        .filter(|id| !super::source::is_profile_source(id))
+        .cloned()
+        .collect();
+    if !crate::gate::hidden_v2_record_sources(&mut *conn, perm, gate, &citations)
         .await?
         .is_empty()
     {
@@ -399,16 +404,6 @@ pub async fn review_sources_visible(
             return Ok(false);
         };
         if source.profile_id != Some(perm.profile.id) {
-            return Ok(false);
-        }
-        let doc = source
-            .document
-            .as_ref()
-            .and_then(|doc| doc.get("id"))
-            .and_then(Value::as_str);
-        if let Some(doc_id) = doc.and_then(|id| Uuid::parse_str(id).ok())
-            && !ownhealth_core::documents::file_opens(&mut *conn, perm, doc_id).await?
-        {
             return Ok(false);
         }
     }

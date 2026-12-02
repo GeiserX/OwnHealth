@@ -344,22 +344,63 @@ pub(crate) async fn hidden_v2_record_sources(
     policy: GenomeGate,
     src_ids: &[String],
 ) -> Result<HashMap<String, Why>> {
-    let mut hidden = hidden_v2_reasons(&mut *conn, perm, policy, src_ids, None).await?;
     if src_ids.is_empty() {
-        return Ok(hidden);
+        return Ok(HashMap::new());
     }
-    let documents: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
-        "select document_id, array_agg(id) from src
-         where id = any($1) and document_id is not null group by document_id",
+    // A proposal correction inherits fields from the previous version. Its own citation identifies
+    // the proposal, and the earlier citations still govern access to those inherited fields.
+    let inherited: Vec<(String, String)> = sqlx::query_as(
+        "with recursive
+         appointments(root, src_id, previous) as (
+             select src_id, src_id, supersedes from appointment
+             where src_id = any($1) and supersedes is not null
+             union
+             select a.root, p.src_id, p.supersedes from appointments a
+             join src s on s.id = a.src_id and s.kind = 'agent_proposal'
+             join appointment p on p.id = a.previous
+         ),
+         plans(root, src_id, previous) as (
+             select src_id, src_id, supersedes from supplement_plan
+             where src_id = any($1) and supersedes is not null
+             union
+             select a.root, p.src_id, p.supersedes from plans a
+             join src s on s.id = a.src_id and s.kind = 'agent_proposal'
+             join supplement_plan p on p.id = a.previous
+         )
+         select root, src_id from appointments where root <> src_id
+         union select root, src_id from plans where root <> src_id",
     )
     .bind(src_ids)
     .fetch_all(&mut *conn)
     .await?;
+    let sources: BTreeSet<_> = src_ids
+        .iter()
+        .chain(inherited.iter().map(|(_, ancestor)| ancestor))
+        .cloned()
+        .collect();
+    let sources: Vec<_> = sources.into_iter().collect();
+    let mut hidden = hidden_v2_reasons(&mut *conn, perm, policy, &sources, None).await?;
+    let documents: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
+        "select document_id, array_agg(id) from src
+         where id = any($1) and document_id is not null group by document_id",
+    )
+    .bind(&sources)
+    .fetch_all(&mut *conn)
+    .await?;
+    let document_ids: Vec<_> = documents.iter().map(|(id, _)| *id).collect();
+    let open = ownhealth_core::documents::files_open(&mut *conn, perm, &document_ids).await?;
     for (document, sources) in documents {
-        if !ownhealth_core::documents::file_opens(&mut *conn, perm, document).await? {
+        if !open.contains(&document) {
             hidden.extend(sources.into_iter().map(|id| (id, Why::Foreign)));
         }
     }
+    for (source, ancestor) in inherited {
+        if hidden.contains_key(&ancestor) {
+            hidden.insert(source, Why::Foreign);
+        }
+    }
+    let roots: BTreeSet<_> = src_ids.iter().collect();
+    hidden.retain(|source, _| roots.contains(source));
     Ok(hidden)
 }
 

@@ -1146,6 +1146,98 @@ async fn document_hidden_change_targets_match_missing_targets() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn care_plan_citations_require_the_document_permission() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let limited_token = w.tok_scopes(scope_set(["read:records"])).await?;
+    let owner_token = w.tok().await?;
+    w.set_limit(&limited_token, "rate_per_min", 6000).await?;
+    w.set_limit(&owner_token, "rate_per_min", 6000).await?;
+    let limited = w.connect(&limited_token).await?;
+    let owner = w.connect(&owner_token).await?;
+    let missing = limited
+        .call_tool("get_source", json!({"src_id": ownhealth_core::ids::new_src_id()}))
+        .await?;
+    assert_eq!(missing.err()["code"], "unknown");
+
+    for (doc_type, flags) in [("lab_report", json!({})), ("other", json!({"sensitive": true}))] {
+        sqlx::query("update document set doc_type = $1, flags = $2 where id = $3")
+            .bind(doc_type)
+            .bind(flags)
+            .bind(w.doc_id)
+            .execute(&mut *conn)
+            .await?;
+        for (kind, _, _, _) in CARE_LINKS {
+            let src = SrcRef::New(region(pid, w.doc_id, [0.1, 0.2, 0.3, 0.4]));
+            let row = seed_care_row(&mut conn, pid, kind, care_fields(kind), &src).await?;
+            let args = json!({"src_id": row.src_id});
+            let readable = owner.call_tool("get_source", args.clone()).await?.ok();
+            assert_eq!(readable["data"]["fact"]["table"], kind);
+            assert!(readable["data"]["printed"]["name"]["text"].is_string());
+            let hidden = limited.call_tool("get_source", args).await?;
+            assert_eq!(hidden.raw, missing.raw, "{kind} from {doc_type}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_care_plan_corrections_keep_the_original_source_gate() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let reviewer = Principal::session(w.user("alex"), w.family.household_id);
+    let mut conn = w.conn().await?;
+    let limited_token = w.tok_scopes(scope_set(["read:records", "write:propose"])).await?;
+    let owner_token = w.tok().await?;
+    w.set_limit(&limited_token, "rate_per_min", 6000).await?;
+    w.set_limit(&owner_token, "rate_per_min", 6000).await?;
+    let limited = w.connect(&limited_token).await?;
+    let owner = w.connect(&owner_token).await?;
+    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+        .bind(w.doc_id)
+        .execute(&mut *conn)
+        .await?;
+    for (kind, _, _, _) in CARE_LINKS {
+        for (src, protected) in [
+            (SrcRef::New(manual(pid)), false),
+            (SrcRef::New(region(pid, w.doc_id, [0.1, 0.2, 0.3, 0.4])), true),
+        ] {
+            let original = seed_care_row(&mut conn, pid, kind, care_fields(kind), &src).await?;
+            let mut previous = original.id;
+            for patch in [unrelated_patch(kind), unrelated_patch(kind)] {
+                let target = care_target(&owner, kind, previous).await?;
+                let proposal = proposed_id(&owner, care_correct(kind, &target, patch)).await?;
+                let corrected = accept_candidate(&w, &reviewer, proposal).await?;
+                let args = json!({"profile": "alex", "kind": kind, "id": corrected});
+                let owner_read = owner.call_tool("list_records", args.clone()).await?.ok();
+                let row = &owner_read["data"]["records"][0];
+                let name = if kind == "appointment" { "title" } else { "name" };
+                assert_eq!(row["fields"][name]["text"], care_fields(kind)[name]);
+
+                let limited_read = limited.call_tool("list_records", args).await?;
+                let citation = json!({"src_id": row["src"]});
+                let own_citation = owner.call_tool("get_source", citation.clone()).await?.ok();
+                assert_eq!(own_citation["data"]["kind"], "agent_proposal");
+                let limited_citation = limited.call_tool("get_source", citation).await?;
+                if protected {
+                    assert_eq!(limited_read.err()["code"], "unknown");
+                    assert_eq!(limited_citation.err()["code"], "unknown");
+                } else {
+                    assert_eq!(limited_read.ok()["data"]["records"][0]["id"], row["id"]);
+                    assert_eq!(
+                        limited_citation.ok()["data"]["printed"]["name"]["text"],
+                        care_fields(kind)[name]
+                    );
+                }
+                previous = corrected;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn propose_care_clearing_lab_link(w: &World, mcp: &Client) -> anyhow::Result<Vec<(Uuid, &'static str, Uuid)>> {
     use ownhealth_core::observations::{CommitOptions, commit_observation};
 

@@ -1096,17 +1096,59 @@ pub async fn document_scope(conn: &mut PgConnection, document_id: Uuid) -> Resul
 /// at its document (a pull's `fhir_unmapped_summary`) shows on the same terms, so an item a move left
 /// on the profile the document came from no longer shows through that profile's permission.
 pub async fn file_opens(conn: &mut PgConnection, perm: &crate::access::Permission, document_id: Uuid) -> Result<bool> {
-    let Some((profile, scope)) = document_profile_scope(&mut *conn, document_id).await? else {
-        return Ok(false);
+    Ok(files_open(conn, perm, &[document_id]).await?.contains(&document_id))
+}
+
+/// Among these documents, the ones the caller can open under the file route's permission rule.
+pub async fn files_open(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    document_ids: &[Uuid],
+) -> Result<BTreeSet<Uuid>> {
+    if document_ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let rows: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select d.id, d.doc_type, {CGM_SQL} from document d where d.id = any($1) and d.profile_id = $2"
+    )))
+    .bind(document_ids)
+    .bind(perm.profile.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let allowed_by_scope: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(id, doc_type, cgm)| {
+            let scope = scope_for(doc_type.as_deref(), cgm);
+            perm.has(scope).then_some((id, scope))
+        })
+        .collect();
+    let check_sensitive: Vec<_> = allowed_by_scope
+        .iter()
+        .filter_map(|&(id, scope)| (!perm.may_read_sensitive(scope)).then_some(id))
+        .collect();
+    let blocked: BTreeSet<Uuid> = if check_sensitive.is_empty() {
+        BTreeSet::new()
+    } else {
+        let sensitive = sensitive_document_sql("d.id");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select d.id from document d where d.id = any($1) and {sensitive}"
+        )))
+        .bind(&check_sensitive)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect()
     };
-    if profile != Some(perm.profile.id) || !perm.has(scope) {
-        return Ok(false);
-    }
-    let visible = perm.may_read_sensitive(scope) || !document_is_sensitive(conn, document_id).await?;
-    if visible {
-        perm.record_read(&[scope]);
-    }
-    Ok(visible)
+    Ok(allowed_by_scope
+        .into_iter()
+        .filter_map(|(id, scope)| {
+            if blocked.contains(&id) {
+                return None;
+            }
+            perm.record_read(&[scope]);
+            Some(id)
+        })
+        .collect())
 }
 
 /// The blobs of a document that moved, and the owner they were stored for before.

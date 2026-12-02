@@ -162,7 +162,18 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
     }
     call.perm = Some(perm.clone());
     let g = call.gate()?;
-    let hidden = gate::hidden_reasons(&mut *call.conn, &perm, g, &[src_id.to_string()]).await?;
+    let citations = [src_id.to_string()];
+    let care_plan = resolved.facts.iter().any(|fact| {
+        matches!(
+            fact.get("table").and_then(Value::as_str),
+            Some("appointment" | "supplement_plan")
+        )
+    });
+    let hidden = if care_plan {
+        gate::hidden_v2_record_sources(&mut *call.conn, &perm, g, &citations).await?
+    } else {
+        gate::hidden_reasons(&mut *call.conn, &perm, g, &citations).await?
+    };
     if let Some(why) = hidden.get(src_id) {
         if let Why::Scope(label) = why
             && label != "genome"
