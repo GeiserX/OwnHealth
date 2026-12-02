@@ -44,7 +44,7 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, add_alias, age_at, normalize_correction, normalize_row, range_language, rederive, register,
+    AliasIn, add_alias, age_at, judging_range, normalize_correction, normalize_row, range_language, rederive, register,
     stored_numeric_range,
 };
 

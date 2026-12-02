@@ -304,19 +304,24 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         let mut applies = prev.ref_applies.clone().filter(|v| !v.is_null());
         // the stored range is read in its own language, as MCP corrections and rederive read it
         let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
+        let printed = pr.as_deref().filter(|s| !s.trim().is_empty());
+        // the printed range picked again with the unit the row will carry, as MCP corrections and
+        // rederive pick it
+        let picked = match printed {
+            Some(pr_str) => {
+                let ranges = normalize::parse_range(pr_str, range_lang, unit)?;
+                let age = normalize::age_at(birth_date, input.effective_at.date_naive());
+                normalize::pick_range(&ranges, sex.as_deref(), age).cloned()
+            }
+            None => None,
+        };
         let r = if prev.ref_low.is_some() || prev.ref_high.is_some() {
-            Some(normalize::stored_numeric_range(prev, None, range_lang, unit)?)
-        } else if let Some(pr_str) = pr.as_deref().filter(|s| !s.trim().is_empty()) {
+            normalize::judging_range(prev, picked, range_lang, unit)?
+        } else if let Some(pr_str) = printed {
             let manual = matches!(prev.source_kind.as_str(), "self_reported" | "agent_written")
                 .then(|| normalize::parse_manual_range(pr_str))
                 .flatten();
-            let selected = if let Some(range) = manual {
-                Some(range)
-            } else {
-                let ranges = normalize::parse_range(pr_str, range_lang, prev.printed_unit.as_deref())?;
-                let age = normalize::age_at(birth_date, input.effective_at.date_naive());
-                normalize::pick_range(&ranges, sex.as_deref(), age).cloned()
-            };
+            let selected = manual.or(picked);
             applies = selected
                 .as_ref()
                 .map(|r| &r.applies_to)
