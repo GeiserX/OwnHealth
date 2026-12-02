@@ -3,6 +3,7 @@
 use futures::future::BoxFuture;
 use ownhealth_core::access::{Permission, Principal};
 use ownhealth_core::review::{ChangeDraft, McpChange};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -26,9 +27,29 @@ pub type AuthorizeChange =
     for<'a> fn(&'a mut PgConnection, &'a ChangeContext<'a>, &'a ChangeDraft) -> BoxFuture<'a, ToolResult<()>>;
 pub type PrepareChange =
     for<'a> fn(&'a mut PgConnection, &'a ChangeContext<'a>, ChangeDraft) -> BoxFuture<'a, ToolResult<PreparedChange>>;
+
 pub struct PreparedChange {
     pub payload: McpChange,
     pub document: Option<Uuid>,
+    pub sources: Vec<String>,
+}
+
+/// Internal authorization metadata removed from the serialized review item.
+pub const RECORD_SOURCE_ACCESS_FIELD: &str = "record_source_access";
+
+#[derive(Serialize, Deserialize)]
+struct RecordSourceAccess {
+    sources: Vec<String>,
+    readable_at_submission: Vec<String>,
+}
+
+impl RecordSourceAccess {
+    fn from_payload(payload: &Value) -> ownhealth_core::Result<Option<Self>> {
+        payload
+            .get(RECORD_SOURCE_ACCESS_FIELD)
+            .map(|value| serde_json::from_value(value.clone()).map_err(ownhealth_core::Error::from))
+            .transpose()
+    }
 }
 
 pub struct AppliedChange {
@@ -55,15 +76,17 @@ pub struct ChangeDomain {
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, RwLock};
 
-use serde_json::json;
+use serde_json::{Map, json};
 
 static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> = LazyLock::new(|| {
     let mut domains: BTreeMap<&'static str, &'static ChangeDomain> = super::records::DOMAINS
         .iter()
         .map(|domain| (domain.kind, *domain))
         .collect();
+    domains.insert("appointment", &super::care_plans::APPOINTMENT);
     domains.insert("family_edge", &super::family_records::EDGE_DOMAIN);
     domains.insert("family_member", &super::family_records::MEMBER_DOMAIN);
+    domains.insert("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN);
     RwLock::new(domains)
 });
 
@@ -272,8 +295,24 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     let PreparedChange {
         payload: change,
         document,
+        mut sources,
     } = (domain.prepare)(&mut *call.conn, &context, draft).await?;
     let based_on = change.draft.based_on.clone();
+    let mut payload = serde_json::to_value(&change).map_err(ownhealth_core::Error::from)?;
+    if care_plan_link_recheck(&change) && !permission.may_read_sensitive(&change.category) {
+        payload["allow_hidden_link_review"] = json!(true);
+    }
+    if !sources.is_empty() {
+        sources.sort_unstable();
+        sources.dedup();
+        let hidden = crate::gate::hidden_record_sources(&mut *call.conn, &permission, &sources).await?;
+        let readable_at_submission = sources.iter().filter(|id| !hidden.contains_key(*id)).cloned().collect();
+        payload[RECORD_SOURCE_ACCESS_FIELD] = serde_json::to_value(RecordSourceAccess {
+            sources,
+            readable_at_submission,
+        })
+        .map_err(ownhealth_core::Error::from)?;
+    }
     let proposal_id = create_item(
         &mut *call.conn,
         &ReviewItemIn {
@@ -283,7 +322,7 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
             proposed_by_token: Some(token_id),
             context_src_ids: (!based_on.is_empty()).then_some(based_on.clone()),
             context_documents: document.map(|id| vec![id]),
-            payload: serde_json::to_value(&change).map_err(ownhealth_core::Error::from)?,
+            payload,
             ..ReviewItemIn::default()
         },
     )
@@ -351,7 +390,12 @@ pub async fn review_sources_visible(
     }
     let majority = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
     let gate = crate::gate::genome_gate(perm, ownhealth_core::access::today(), majority);
-    if !crate::gate::hidden_reasons_for(&mut *conn, perm, gate, ids, true)
+    let citations: Vec<_> = ids
+        .iter()
+        .filter(|id| !super::source::is_profile_source(id))
+        .cloned()
+        .collect();
+    if !crate::gate::hidden_v2_record_sources(&mut *conn, perm, gate, &citations)
         .await?
         .is_empty()
     {
@@ -371,7 +415,63 @@ pub async fn review_sources_visible(
             return Ok(false);
         }
     }
-    super::records::providers_allow_sources(conn, perm, ids, super::records::SourceDocumentGate::File).await
+    Ok(true)
+}
+
+pub(crate) async fn review_record_sources_visible(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    payload: &Value,
+) -> ownhealth_core::Result<bool> {
+    let Some(access) = RecordSourceAccess::from_payload(payload)? else {
+        return Ok(true);
+    };
+    Ok(crate::gate::hidden_record_sources(conn, perm, &access.sources)
+        .await?
+        .is_empty())
+}
+
+pub(super) fn record_source(row: &Map<String, Value>) -> Option<String> {
+    row.get("src_id").and_then(Value::as_str).map(str::to_owned)
+}
+
+pub(super) async fn record_is_available(conn: &mut PgConnection, row: &Map<String, Value>) -> ToolResult<bool> {
+    let recorded_at = row
+        .get("recorded_at")
+        .and_then(Value::as_str)
+        .and_then(crate::v2_contract::instant);
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *conn).await?;
+    Ok(row["status"] != "provisional" && recorded_at.is_some_and(|at| at <= now))
+}
+
+pub(super) async fn target_is_visible(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    row: &Map<String, Value>,
+) -> ToolResult<bool> {
+    let Some(src) = record_source(row) else {
+        return Ok(false);
+    };
+    Ok(record_is_available(conn, row).await?
+        && crate::gate::hidden_record_sources(conn, perm, &[src]).await?.is_empty())
+}
+
+pub(super) async fn sources_require_sensitive_review(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    sources: &[String],
+) -> ToolResult<bool> {
+    // Classify against the same non-sensitive scopes for every proposer. Reviewers still
+    // need live access to every source, including its category and document permissions.
+    let mut baseline = perm.clone();
+    baseline.scopes = ownhealth_core::access::scope_set(crate::gate::READ_SCOPES);
+    Ok(!crate::gate::hidden_record_sources(conn, &baseline, sources)
+        .await?
+        .is_empty())
+}
+
+fn care_plan_link_recheck(change: &McpChange) -> bool {
+    matches!(change.draft.record_kind.as_str(), "appointment" | "supplement_plan") && change.sensitive && !change.manage
 }
 
 pub async fn accept_queued(
@@ -399,6 +499,7 @@ pub async fn accept_queued(
     if !permission.can("review")
         || !permission.can((domain.action)(&change.draft))
         || !shows_mcp_change(&item, &permission)
+        || !review_record_sources_visible(&mut *conn, &permission, &item.payload).await?
     {
         return Err(v2::scope_missing().into());
     }
@@ -426,7 +527,14 @@ pub async fn accept_queued(
     let proposer_permission = lock_own_permission(&mut *conn, &proposer, profile_id)
         .await
         .map_err(changed_grant)?;
-    if !proposer_permission.has("write:propose") || !shows_mcp_change(&item, &proposer_permission) {
+    // The domain rechecks the target and any supplied link. A previously hidden link can
+    // require sensitive review even when the proposer had no sensitive access to lose.
+    let recheck_care_plan = care_plan_link_recheck(&change)
+        && item.payload["allow_hidden_link_review"].as_bool() == Some(true)
+        && proposer_permission.has(&change.category);
+    if !proposer_permission.has("write:propose")
+        || (!recheck_care_plan && !shows_mcp_change(&item, &proposer_permission))
+    {
         return Err(v2::scope_missing().into());
     }
     let proposer_context = ChangeContext {
@@ -442,6 +550,15 @@ pub async fn accept_queued(
     (domain.authorize)(&mut *conn, &proposer_context, &change.draft).await?;
     authorize_sources(&mut *conn, &proposer_context, &change.draft.based_on).await?;
     authorize_sources(&mut *conn, &reviewer_context, &change.draft.based_on).await?;
+    // A proposer may edit a row with an inherited link they could never read. If they could
+    // read a source when they submitted the change, they must still be able to read it now.
+    if let Some(access) = RecordSourceAccess::from_payload(&item.payload)?
+        && !crate::gate::hidden_record_sources(&mut *conn, &proposer_permission, &access.readable_at_submission)
+            .await?
+            .is_empty()
+    {
+        return Err(v2::scope_missing().into());
+    }
     let review_context = ReviewContext {
         proposer: proposer_context,
         reviewer,

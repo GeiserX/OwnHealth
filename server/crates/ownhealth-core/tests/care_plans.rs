@@ -424,3 +424,61 @@ async fn sensitivity_hides_rows_and_linked_ids() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn live_care_link_reads_see_records_committed_after_transaction_start() -> R {
+    let db = TestDb::new().await?;
+    let mut writer = db.pool.acquire().await?;
+    let f = family(&mut writer).await?;
+    let pid = f.profile("alex");
+    let src = manual_src(&f, pid);
+    let mut reader = db.pool.begin().await?;
+    let clock: DateTime<chrono::Utc> = sqlx::query_scalar("select transaction_timestamp()")
+        .fetch_one(&mut *reader)
+        .await?;
+
+    let visit = add_record(
+        &mut writer,
+        &RecordIn::from_json(
+            "visit",
+            serde_json::json!({
+                "profile_id": pid, "period_start": "2027-02-20T14:00:00Z",
+            }),
+        )?,
+        &src,
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let course = add_record(
+        &mut writer,
+        &RecordIn::from_json(
+            "medication",
+            serde_json::json!({
+                "profile_id": pid, "name": "Synthetic supplement", "kind": "supplement", "med_status": "active",
+            }),
+        )?,
+        &src,
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let (at_visit, at_course): (DateTime<chrono::Utc>, DateTime<chrono::Utc>) = sqlx::query_as(
+        "select e.recorded_at, m.recorded_at from encounter e, medication_statement m where e.id = $1 and m.id = $2",
+    )
+    .bind(visit.id)
+    .bind(course.id)
+    .fetch_one(&mut *reader)
+    .await?;
+    assert!(at_visit > clock && at_course > clock);
+
+    assert!(
+        cp::visible_visit_ids(&mut reader, pid, &[visit.id], false)
+            .await?
+            .contains(&visit.id)
+    );
+    assert!(
+        cp::visible_course_ids(&mut reader, pid, &[course.id], false)
+            .await?
+            .contains(&course.id)
+    );
+    Ok(())
+}

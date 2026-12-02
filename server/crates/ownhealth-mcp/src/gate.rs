@@ -29,7 +29,7 @@ pub fn obs_category_scope(category: Option<&str>) -> &'static str {
     }
 }
 
-const RECORD_TABLES: [&str; 7] = [
+const RECORD_TABLES: [&str; 9] = [
     "condition",
     "medication_statement",
     "allergy",
@@ -37,6 +37,8 @@ const RECORD_TABLES: [&str; 7] = [
     "procedure",
     "encounter",
     "imaging_study",
+    "appointment",
+    "supplement_plan",
 ];
 
 pub const READ_SCOPES: [&str; 6] = [
@@ -348,6 +350,80 @@ pub(crate) async fn hidden_v2_reasons(
         }
     }
     Ok(hidden)
+}
+
+/// Record sources must also point only to documents the caller can open. An unreadable
+/// document contributes no withheld count, so it cannot reveal the existence of a record.
+pub(crate) async fn hidden_v2_record_sources(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: GenomeGate,
+    src_ids: &[String],
+) -> Result<HashMap<String, Why>> {
+    if src_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // A proposal correction inherits fields from the previous version. Its own citation identifies
+    // the proposal, and the earlier citations still govern access to those inherited fields.
+    let inherited: Vec<(String, String)> = sqlx::query_as(
+        "with recursive
+         appointments(root, src_id, previous) as (
+             select src_id, src_id, supersedes from appointment
+             where src_id = any($1) and supersedes is not null
+             union
+             select a.root, p.src_id, p.supersedes from appointments a
+             join src s on s.id = a.src_id and s.kind = 'agent_proposal'
+             join appointment p on p.id = a.previous
+         ),
+         plans(root, src_id, previous) as (
+             select src_id, src_id, supersedes from supplement_plan
+             where src_id = any($1) and supersedes is not null
+             union
+             select a.root, p.src_id, p.supersedes from plans a
+             join src s on s.id = a.src_id and s.kind = 'agent_proposal'
+             join supplement_plan p on p.id = a.previous
+         )
+         select root, src_id from appointments where root <> src_id
+         union select root, src_id from plans where root <> src_id",
+    )
+    .bind(src_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let sources: BTreeSet<_> = src_ids
+        .iter()
+        .chain(inherited.iter().map(|(_, ancestor)| ancestor))
+        .cloned()
+        .collect();
+    let sources: Vec<_> = sources.into_iter().collect();
+    let mut hidden = hidden_v2_reasons(&mut *conn, perm, policy, &sources, None).await?;
+    let visible = crate::tools::records::visible_record_source_ids(conn, perm, &sources).await?;
+    for id in sources {
+        if !visible.contains(&id) {
+            hidden.insert(id, Why::Foreign);
+        }
+    }
+    for (source, ancestor) in inherited {
+        if hidden.contains_key(&ancestor) {
+            hidden.insert(source, Why::Foreign);
+        }
+    }
+    let roots: BTreeSet<_> = src_ids.iter().collect();
+    hidden.retain(|source, _| roots.contains(source));
+    Ok(hidden)
+}
+
+/// Apply the record source gate outside the read pipeline.
+pub(crate) async fn hidden_record_sources(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    src_ids: &[String],
+) -> Result<HashMap<String, Why>> {
+    if src_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let majority = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
+    let policy = genome_gate(perm, ownhealth_core::access::today(), majority);
+    hidden_v2_record_sources(conn, perm, policy, src_ids).await
 }
 
 fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option<&'h Why> {

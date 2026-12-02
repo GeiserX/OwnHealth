@@ -173,6 +173,60 @@ async fn bare_document(
     .await?)
 }
 
+#[tokio::test]
+async fn file_permissions_are_batched_and_keep_profile_scope_and_sensitivity_rules() -> R {
+    use ownhealth_core::access::{Principal, effective_permission, scope_set};
+    use ownhealth_core::documents::{file_opens, files_open};
+
+    let db = TestDb::new().await?;
+    let mut conn = db.pool.acquire().await?;
+    let f = family(&mut conn).await?;
+    let alex = f.profile("alex");
+    let other = bare_document(&mut conn, f.household_id, alex).await?;
+    let lab = bare_document(&mut conn, f.household_id, alex).await?;
+    let sensitive = bare_document(&mut conn, f.household_id, alex).await?;
+    let cgm = bare_document(&mut conn, f.household_id, alex).await?;
+    let foreign = bare_document(&mut conn, f.household_id, f.profile("lucia")).await?;
+    let missing = uuid::Uuid::new_v4();
+    for (id, doc_type, flags) in [
+        (lab, "lab_report", json!({})),
+        (sensitive, "other", json!({"sensitive": true})),
+        (cgm, "other", json!({"cgm_csv": true})),
+    ] {
+        sqlx::query("update document set doc_type = $1, flags = $2 where id = $3")
+            .bind(doc_type)
+            .bind(flags)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    let principal = Principal::session(f.user("alex"), f.household_id);
+    let owner = effective_permission(&mut conn, &principal, alex).await?;
+    let docs = [other, lab, sensitive, cgm, foreign, missing, other];
+    let mut tx = db.pool.begin().await?;
+    // PostgreSQL counts each primitive index scan of an array lookup separately.
+    // Force sequential scans and count document table scans inside this transaction only.
+    sqlx::raw_sql("set local enable_indexscan = off; set local enable_bitmapscan = off;")
+        .execute(&mut *tx)
+        .await?;
+    let scans = "select seq_scan from pg_stat_xact_user_tables where relid = 'document'::regclass";
+    let before: i64 = sqlx::query_scalar(scans).fetch_one(&mut *tx).await?;
+    let open = files_open(&mut tx, &owner, &docs).await?;
+    assert_eq!(open, [other, lab, sensitive, cgm].into_iter().collect());
+    let after: i64 = sqlx::query_scalar(scans).fetch_one(&mut *tx).await?;
+    assert_eq!(after - before, 1, "all document metadata should use one scan");
+
+    let mut limited = owner;
+    limited.scopes = scope_set(["read:records"]);
+    let open = files_open(&mut tx, &limited, &docs).await?;
+    assert_eq!(open, std::collections::BTreeSet::from([other]));
+    for id in docs {
+        assert_eq!(file_opens(&mut tx, &limited, id).await?, open.contains(&id));
+    }
+    Ok(())
+}
+
 /// The bytes of a released upload that another row also names (an imaging zip, a rendered page, any
 /// blob column the backup and the seal job count) stay after the upload is removed: a row of the same
 /// profile keeps the profile's copy, a row of another profile keeps the plain copy. With no other row

@@ -29,12 +29,14 @@ const KINDS: &[&str] = &[
     "procedure",
     "visit",
     "observation",
+    "appointment",
+    "supplement_plan",
 ];
 
 pub static SPEC: ToolSpec = ToolSpec {
     name: "list_records",
     title: "Clinical records",
-    description: "List or read clinical records and observations with their revisions and source citations.",
+    description: "List or read clinical records, observations, appointments, and supplement plans with their revisions and source citations.",
     input_schema,
     any_scope: &[CLINICAL_SCOPE, "read:labs", "read:vitals", "read:wearables"],
     all_scopes: &[],
@@ -529,6 +531,14 @@ async fn add_links(
 }
 
 pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
+    match call.arg_str("kind") {
+        Some("appointment" | "supplement_plan") if !call.perm()?.has(CLINICAL_SCOPE) => {
+            return Err(v2::scope_missing().into());
+        }
+        Some("appointment") => return super::care_plans::list_appointments(call).await,
+        Some("supplement_plan") => return super::care_plans::list_supplement_plans(call).await,
+        _ => {}
+    }
     let date_arg = |name| {
         call.arg_str(name)
             .map(|value| v2::date(value).ok_or_else(|| super::Fail::from(v2::bad_input())))
@@ -709,6 +719,16 @@ async fn visible_note_source_ids(
     let allowed: Vec<_> = ids.iter().filter(|id| !hidden.contains_key(*id)).cloned().collect();
     let sources = sources(conn, &allowed).await?;
     visible_source_ids(conn, perm, &allowed, &sources, SourceDocumentGate::File).await
+}
+
+/// Sources readable through both the provider and file permission checks.
+pub(crate) async fn visible_record_source_ids(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    ids: &[String],
+) -> ownhealth_core::Result<HashSet<String>> {
+    let sources = sources(conn, ids).await?;
+    visible_source_ids(conn, perm, ids, &sources, SourceDocumentGate::File).await
 }
 
 /// Apply provider withholding to a citation or evidence submitted by handle.

@@ -10,6 +10,7 @@
 //! profile through `core::access::require` and drops any cited fact the caller cannot read.
 
 pub mod activity;
+pub mod care_plans;
 pub mod change;
 pub mod drug;
 pub mod family_records;
@@ -1118,7 +1119,7 @@ async fn run(
             &audit_profile_handles,
         ));
     } else if spec.name == records::SPEC.name {
-        e.resource_type = data["kind"].as_str().map(str::to_owned);
+        e.resource_type = Some(data.get("kind").and_then(Value::as_str).unwrap_or("record").into());
         e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
         if e.resource_type.as_deref() == Some("observation") {
             let categories: BTreeSet<_> = data["records"]
@@ -1194,6 +1195,20 @@ pub async fn visible_v2_rows(call: &mut Call<'_>, rows: Vec<Value>) -> ToolResul
     let rows = match data {
         Value::Array(rows) => rows,
         _ => Vec::new(),
+    };
+    Ok((rows, withheld))
+}
+
+/// Apply the record gate before using any rows or their linked identifiers.
+pub(super) async fn visible_record_rows(call: &mut Call<'_>, rows: Vec<Value>) -> ToolResult<(Vec<Value>, Withheld)> {
+    let perm = call.perm()?.clone();
+    let policy = call.gate()?;
+    let mut withheld = Withheld::default();
+    let data = Value::Array(rows);
+    let ids = envelope::collect_v2_src_ids(&data);
+    let hidden = gate::hidden_v2_record_sources(&mut *call.conn, &perm, policy, &ids).await?;
+    let Value::Array(rows) = gate::prune_v2(data, &hidden, &mut withheld) else {
+        unreachable!("pruning an array returns an array");
     };
     Ok((rows, withheld))
 }
