@@ -1699,3 +1699,65 @@ async fn a_detach_approval_replays_only_when_its_other_evidence_is_visible() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn clearing_death_date_drops_impossible_or_living_inherited_age() -> R {
+    let w = world().await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+
+    // Relative born 1900-01-01, death 1980-01-01 (derived age 80).
+    let added = proposal(
+        &agent,
+        member_change(
+            "add",
+            None,
+            json!({"relationship": "GGRFTH", "born_date": "1900-01-01", "death_date": "1980-01-01"}),
+        ),
+    )
+    .await?;
+    let id = review(&w, &owner, added).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let rows = family_view(&agent, json!({"profile": "alex", "id": id})).await?;
+    assert_eq!(rows["data"]["items"][0]["fields"]["death_age"], json!(80));
+
+    // Moving born_year to 2000 while clearing death_date must not keep age 80.
+    let target = &rows["data"]["items"][0];
+    let moved = proposal(
+        &agent,
+        member_change("correct", Some(target), json!({"born_year": 2000, "death_date": null})),
+    )
+    .await?;
+    let updated = review(&w, &owner, moved).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let rows = family_view(&agent, json!({"profile": "alex", "id": updated})).await?;
+    assert!(rows["data"]["items"][0]["fields"]["death_age"].is_null(), "{rows}");
+    assert_eq!(rows["data"]["items"][0]["fields"]["born_year"], json!(2000));
+
+    // Unshared record marked living with death_date cleared must stay living and drop age 80.
+    let added2 = proposal(
+        &agent,
+        member_change(
+            "add",
+            None,
+            json!({"relationship": "FTH", "born_date": "1900-01-01", "death_date": "1980-01-01"}),
+        ),
+    )
+    .await?;
+    let id2 = review(&w, &owner, added2)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let rows2 = family_view(&agent, json!({"profile": "alex", "id": id2})).await?;
+    assert_eq!(rows2["data"]["items"][0]["fields"]["death_age"], json!(80));
+    let target2 = &rows2["data"]["items"][0];
+    let living = proposal(
+        &agent,
+        member_change("correct", Some(target2), json!({"deceased": false, "death_date": null})),
+    )
+    .await?;
+    let updated2 = review(&w, &owner, living)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let rows2 = family_view(&agent, json!({"profile": "alex", "id": updated2})).await?;
+    assert_eq!(rows2["data"]["items"][0]["fields"]["deceased"], json!(false), "{rows2}");
+    assert!(rows2["data"]["items"][0]["fields"]["death_age"].is_null(), "{rows2}");
+    Ok(())
+}

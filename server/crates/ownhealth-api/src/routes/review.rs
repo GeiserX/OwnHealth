@@ -408,9 +408,36 @@ async fn accept(
         }
     }
     use ownhealth_core::documents::import_transfer;
-    let is_transfer = found.as_ref().is_some_and(|item| {
-        item.kind == review::MCP_CHANGE_KIND && item.ref_table.as_deref() == Some(import_transfer::REF_TABLE)
-    });
+    let is_mcp_change = found.as_ref().is_some_and(|item| item.kind == review::MCP_CHANGE_KIND);
+    let is_transfer = is_mcp_change
+        && found
+            .as_ref()
+            .is_some_and(|item| item.ref_table.as_deref() == Some(import_transfer::REF_TABLE));
+    // Lock the profile (in the mode the mutation needs) and then the proposal row before running
+    // the approval-specific document check, so overlapping approvals read the committed status and
+    // preserve the detach receipt without deadlocking against profile deletion.
+    let found = if is_mcp_change && !is_transfer {
+        let profile_missing = if let Some(profile_id) = found.as_ref().and_then(|item| item.profile_id) {
+            sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for no key update")
+                .bind(profile_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_none()
+        } else {
+            false
+        };
+        if profile_missing {
+            None
+        } else {
+            match review::lock_mcp_change(&mut tx, item_id).await {
+                Ok(item) => Some(item),
+                Err(Error::NotFound(_)) => None,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    } else {
+        found
+    };
     let item = if is_transfer {
         found.ok_or_else(no_item)?
     } else {

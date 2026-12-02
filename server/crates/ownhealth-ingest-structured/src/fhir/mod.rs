@@ -1610,6 +1610,7 @@ async fn accept_family_item(
     let mut recorded_death_age = None;
     // a reviewer edits columns, never the resource itself
     if let Some(Value::Object(e)) = edits {
+        let marking_living = e.get("deceased") == Some(&Value::Bool(false));
         let mut take_recorded_death_age = |data: &mut serde_json::Map<String, Value>| {
             if !e.contains_key("death_age") && recorded_death_age.is_none() {
                 recorded_death_age = data
@@ -1618,6 +1619,9 @@ async fn accept_family_item(
                     .and_then(|v| i32::try_from(v).ok());
             }
         };
+        if marking_living && !e.contains_key("death_age") {
+            data.shift_remove("death_age");
+        }
         if e.contains_key("born_year") && !e.contains_key("born_date") && e.get("born_year") != data.get("born_year") {
             data.shift_remove("born_date");
             data.shift_remove("born_precision");
@@ -1633,6 +1637,9 @@ async fn accept_family_item(
         if e.contains_key("death_date") && e.get("death_date") != data.get("death_date") {
             data.shift_remove("death_precision");
             take_recorded_death_age(&mut data);
+        }
+        if marking_living {
+            recorded_death_age = None;
         }
         data.extend(
             e.iter()

@@ -1146,7 +1146,7 @@ async fn prepare_member(
     };
     let death_age = optional_field(patch, "death_age", None)?;
     let recorded_death_age = visible_old
-        .filter(|_| !patch.contains_key("death_age"))
+        .filter(|_| deceased && !patch.contains_key("death_age"))
         .and_then(|row| row.death_age);
     let conditions = match patch.get("conditions") {
         Some(v) => parse_conditions(v)?,

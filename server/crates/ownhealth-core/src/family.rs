@@ -537,7 +537,7 @@ impl MemberIn {
         if self.death_age.is_some_and(|a| !(0..=130).contains(&a)) {
             return invalid("death_age: between 0 and 130".into());
         }
-        let mut recorded = recorded.filter(|age| (0..=130).contains(age));
+        let mut recorded = recorded.filter(|age| (self.deceased || death.is_some()) && (0..=130).contains(age));
         if let (Some((first_birth, last_birth)), Some((first_death, last_death))) = (born, death) {
             let Some(max) = last_death.years_since(first_birth) else {
                 return invalid("death_date: must be on or after birth".into());
@@ -550,6 +550,9 @@ impl MemberIn {
             if min == max && max <= 130 {
                 self.death_age = Some(max as i32);
             }
+        } else if let (Some((first_birth, _)), None) = (born, death) {
+            let max = today.years_since(first_birth).unwrap_or(0);
+            recorded = recorded.filter(|&age| (age as u32) <= max);
         }
         self.death_age = self.death_age.or(recorded);
         trim_text("born_place", &mut self.born_place, MAX_PLACE_CHARS)?;
@@ -1891,5 +1894,38 @@ mod tests {
         assert!(!would_cycle(&edges, c, None, None));
         // Replacing e1 with b -> a is allowed when e1 is ignored.
         assert!(!would_cycle(&edges, b, Some(a), Some(e1)));
+    }
+
+    #[test]
+    fn clearing_death_date_bounds_or_drops_inherited_death_age() {
+        let profile = Uuid::new_v4();
+
+        // Born 2000 with death_date cleared cannot inherit age 80 (would imply death in 2080+).
+        let mut moved_birth = MemberIn::new(profile, "GGRFTH");
+        moved_birth.born_year = Some(2000);
+        moved_birth.deceased = true;
+        let normalized = moved_birth
+            .normalized_with_recorded_death_age(Some(80))
+            .expect("valid member");
+        assert_eq!(normalized.death_age, None);
+
+        // Marking the relative living drops the inherited age instead of flipping deceased back to true.
+        let mut living = MemberIn::new(profile, "GGRFTH");
+        living.born_year = Some(1900);
+        living.deceased = false;
+        let normalized = living
+            .normalized_with_recorded_death_age(Some(80))
+            .expect("valid member");
+        assert!(!normalized.deceased);
+        assert_eq!(normalized.death_age, None);
+
+        // An inherited age still possible between earliest birth and today is kept.
+        let mut plausible = MemberIn::new(profile, "GGRFTH");
+        plausible.born_year = Some(1920);
+        plausible.deceased = true;
+        let normalized = plausible
+            .normalized_with_recorded_death_age(Some(80))
+            .expect("valid member");
+        assert_eq!(normalized.death_age, Some(80));
     }
 }

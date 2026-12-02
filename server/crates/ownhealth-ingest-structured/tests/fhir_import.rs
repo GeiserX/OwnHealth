@@ -1786,3 +1786,55 @@ async fn reviewer_edits_never_replace_the_received_resource() -> R {
     assert!(review::accept(&mut tx, again.id, reviewer, None).await?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn family_review_edits_drop_impossible_or_living_inherited_death_age() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+
+    let member = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-ancestor-age-bound",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "GGRFTH"}]},
+        "bornDate": "1900-01-01",
+        "deceasedDate": "1980-01-01",
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "age-bound", "urn:labnorte", &member).await?;
+    let edits = json!({"born_year": 2000, "death_date": null});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let (born_year, death_date, death_age, deceased): (Option<i32>, Option<String>, Option<i32>, bool) =
+        sqlx::query_as("select born_year, death_date, death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(born_year, Some(2000));
+    assert_eq!(death_date, None);
+    assert_eq!(death_age, None);
+    assert!(deceased);
+
+    let unshared = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-relative-living",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+        "bornDate": "1900-01-01",
+        "deceasedDate": "1980-01-01",
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "living", "urn:labnorte", &unshared).await?;
+    let edits = json!({"deceased": false, "death_date": null});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let (death_date, death_age, deceased): (Option<String>, Option<i32>, bool) =
+        sqlx::query_as("select death_date, death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(death_date, None);
+    assert_eq!(death_age, None);
+    assert!(!deceased);
+    Ok(())
+}

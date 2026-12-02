@@ -648,6 +648,22 @@ pub async fn accept_queued(
     if edits.is_some_and(|edits| edits.as_object().is_none_or(|map| !map.is_empty())) {
         return Err(v2::bad_input().into());
     }
+    // Lock the profile in the mode mutations need before locking the proposal row, matching
+    // delete_profile (profile -> review_item) so concurrent approvals and profile deletion never deadlock.
+    let profile_id: Option<Uuid> = sqlx::query_scalar("select profile_id from review_item where id = $1 and kind = $2")
+        .bind(item_id)
+        .bind(ownhealth_core::review::MCP_CHANGE_KIND)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ownhealth_core::Error::NotFound("No such proposal.".into()))?;
+    let profile_id = profile_id.ok_or_else(unknown)?;
+    let profile_exists: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
+        .bind(profile_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if profile_exists.is_none() {
+        return Err(ownhealth_core::Error::NotFound("No such proposal.".into()).into());
+    }
     let item = lock_mcp_change(&mut *conn, item_id).await?;
     let profile_id = item.profile_id.ok_or_else(unknown)?;
     let user_id = reviewer.user_id.ok_or_else(v2::scope_missing)?;
