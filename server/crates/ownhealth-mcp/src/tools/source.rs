@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 use ownhealth_core::Error;
 use ownhealth_core::access::effective_permission;
-use ownhealth_core::documents::document_is_sensitive;
+use ownhealth_core::documents::{document_is_sensitive, file_opens};
 use ownhealth_core::provenance::{FACT_TABLES, resolve_src};
 use ownhealth_core::pyjson::{py_date, row_to_json};
 use ownhealth_core::text::untrusted;
@@ -160,6 +160,21 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
     if !READ_SCOPES.iter().any(|s| perm.has(s)) {
         return Err(unknown().into());
     }
+    if let Some(did) = uuid_of(resolved.src.get("document_id")) {
+        let Some(doc_profile_id) = resolved.document.as_ref().and_then(|d| uuid_of(d.get("profile_id"))) else {
+            return Err(unknown().into());
+        };
+        let doc_perm = match effective_permission(&mut *call.conn, call.principal, doc_profile_id).await {
+            Ok(p) => p,
+            Err(Error::AccessDenied { .. } | Error::NotFound(_)) => return Err(unknown().into()),
+            Err(e) => return Err(e.into()),
+        };
+        if (doc_profile_id != profile_id || resolved.facts.is_empty())
+            && !file_opens(&mut *call.conn, &doc_perm, did).await?
+        {
+            return Err(unknown().into());
+        }
+    }
     call.perm = Some(perm.clone());
     let g = call.gate()?;
     let hidden = gate::hidden_reasons(&mut *call.conn, &perm, g, &[src_id.to_string()]).await?;
@@ -213,15 +228,26 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
             .await?;
         let r = row_to_json(&r)?;
         let status = fact.get("status").and_then(Value::as_str).unwrap_or_default();
+        let mut successor_hidden = false;
         if status == "superseded" {
             let sql = format!("select src_id from {table} where supersedes = $1");
             let by: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(sql))
                 .bind(fid)
                 .fetch_optional(&mut *call.conn)
                 .await?;
-            data.insert("superseded_by".into(), json!(by.flatten()));
+            if let Some(by_src) = by.flatten() {
+                let hidden_by = gate::hidden_reasons(&mut *call.conn, &perm, g, std::slice::from_ref(&by_src)).await?;
+                if hidden_by.contains_key(&by_src) {
+                    successor_hidden = true;
+                } else {
+                    data.insert("superseded_by".into(), json!(by_src));
+                }
+            } else {
+                data.insert("superseded_by".into(), Value::Null);
+            }
         }
         if matches!(status, "retracted" | "superseded")
+            && !(status == "superseded" && successor_hidden)
             && let Some(Value::String(reason)) = fact.get("status_reason")
             && !reason.is_empty()
         {

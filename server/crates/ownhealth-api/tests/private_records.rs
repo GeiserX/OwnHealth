@@ -2086,3 +2086,250 @@ async fn hidden_directive_history_head_does_not_reveal_a_visible_predecessor() -
     assert_eq!(directive_history(&mut conn, &owner, hidden_id).await?.len(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn http_source_hides_moved_document_without_audit_row() -> R {
+    let a = app().await?;
+    let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let src_id: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(note_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+
+    // Make alex an Alex-only caller by removing alex's viewer grant on sam.
+    sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(a.family.profile("sam"))
+        .execute(&a.rt.pool)
+        .await?;
+
+    let (ok_status, ok_body) = req_as(&a, "alex", Method::GET, &format!("/sources/{src_id}"), None).await?;
+    assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(a.family.profile("sam"))
+        .bind(doc_id)
+        .execute(&a.rt.pool)
+        .await?;
+
+    let before: i64 = sqlx::query_scalar("select count(*) from audit_event where tool = 'GET /api/sources'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let missing = req_as(&a, "alex", Method::GET, "/sources/src_neverexisted", None).await?;
+    let moved = req_as(&a, "alex", Method::GET, &format!("/sources/{src_id}"), None).await?;
+    let moved_text = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        &format!("/sources/{src_id}?include_text=true"),
+        None,
+    )
+    .await?;
+    let after: i64 = sqlx::query_scalar("select count(*) from audit_event where tool = 'GET /api/sources'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(moved, missing);
+    assert_eq!(moved_text, missing);
+    assert_eq!(after, before, "failed source lookup must write no read audit row");
+    Ok(())
+}
+
+#[tokio::test]
+async fn visible_quotes_are_renumbered_without_revealing_hidden_positions() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+
+    let (_, lab_note) = quoted_note(&a, "lab_report", json!({})).await?;
+    let lab_src: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(lab_note)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let (_, other_note) = quoted_note(&a, "other", json!({})).await?;
+    let other_src: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(other_note)
+        .fetch_one(&a.rt.pool)
+        .await?;
+
+    let (status, two_quote_note) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note", "body": "Synthetic note",
+            "quotes": [
+                {"src_id": lab_src, "page_no": 1, "quoted_text": "Hidden lab quote"},
+                {"src_id": other_src, "page_no": 1, "quoted_text": "Visible record quote"}
+            ]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{two_quote_note}");
+    let two_id = two_quote_note["id"].as_str().expect("note id");
+
+    let (status, single_quote_note) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note", "body": "Synthetic note",
+            "quotes": [
+                {"src_id": other_src, "page_no": 1, "quoted_text": "Visible record quote"}
+            ]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{single_quote_note}");
+    let single_id = single_quote_note["id"].as_str().expect("note id");
+
+    let (s1, d1) = req_as(&a, "sam", Method::GET, &format!("/profiles/alex/notes/{two_id}"), None).await?;
+    let (s2, d2) = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/notes/{single_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(s1, StatusCode::OK, "{d1}");
+    assert_eq!(s2, StatusCode::OK, "{d2}");
+    let q1 = d1["quotes"].as_array().expect("quotes");
+    let q2 = d2["quotes"].as_array().expect("quotes");
+    assert_eq!(q1.len(), 1);
+    assert_eq!(q2.len(), 1);
+    assert_eq!(q1[0]["position"], 0);
+    assert_eq!(q1[0]["position"], q2[0]["position"]);
+    assert_eq!(q1[0]["src_id"], other_src);
+
+    let (sa, da) = req_as(&a, "alex", Method::GET, &format!("/profiles/alex/notes/{two_id}"), None).await?;
+    assert_eq!(sa, StatusCode::OK, "{da}");
+    let qa = da["quotes"].as_array().expect("quotes");
+    assert_eq!(qa.len(), 2);
+    assert_eq!(qa[0]["position"], 0);
+    assert_eq!(qa[1]["position"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hidden_successor_omits_correction_reason_on_note_and_directive() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+
+    let note_v1 = unlinked_note(&a).await?;
+    let (status, _) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{note_v1}/correct"),
+        Some(json!({
+            "kind": "note", "body": "Protected update",
+            "reason": "Sensitive note reason",
+            "sensitivity": ["mental_health"]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, dir_v1) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/directives",
+        Some(json!({"title": "Preference", "body": "Initial directive"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{dir_v1}");
+    let dir_v1_id = dir_v1["id"].as_str().expect("directive id");
+    let (status, _) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/directives/{dir_v1_id}/correct"),
+        Some(json!({
+            "title": "Preference", "body": "Protected directive",
+            "reason": "Sensitive directive reason",
+            "sensitivity": ["mental_health"]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (sn, dn) = req_as(&a, "sam", Method::GET, &format!("/profiles/alex/notes/{note_v1}"), None).await?;
+    assert_eq!(sn, StatusCode::OK, "{dn}");
+    assert!(
+        dn["status_reason"].is_null(),
+        "hidden note successor leaked reason: {dn}"
+    );
+
+    let (sd, dd) = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/directives/{dir_v1_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(sd, StatusCode::OK, "{dd}");
+    assert!(
+        dd["status_reason"].is_null(),
+        "hidden directive successor leaked reason: {dd}"
+    );
+
+    let (_, owner_n) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        &format!("/profiles/alex/notes/{note_v1}"),
+        None,
+    )
+    .await?;
+    assert_eq!(owner_n["status_reason"], "Sensitive note reason");
+    let (_, owner_d) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        &format!("/profiles/alex/directives/{dir_v1_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(owner_d["status_reason"], "Sensitive directive reason");
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_source_resolves_directive_and_cycle_as_current() -> R {
+    let a = app().await?;
+    let (status, dir) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/directives",
+        Some(json!({"title": "Preference", "body": "Synthetic directive"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{dir}");
+    let dir_src = dir["src"].as_str().expect("directive src");
+
+    let (status, cyc) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "2026-09-02", "flow": "light"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{cyc}");
+    let cyc_src = cyc["src"].as_str().expect("cycle src");
+
+    for (src, table) in [(dir_src, "care_directive"), (cyc_src, "cycle_entry")] {
+        let (st, body) = req_as(&a, "alex", Method::GET, &format!("/sources/{src}"), None).await?;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "current", "{body}");
+        assert_eq!(body["facts"][0]["table"], table, "{body}");
+        assert_eq!(body["facts"][0]["status"], "current", "{body}");
+    }
+    Ok(())
+}

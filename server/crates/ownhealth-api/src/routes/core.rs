@@ -196,12 +196,33 @@ async fn source(
         Some(_) => return Err(unknown_source()),
         None => {}
     }
-    perm.read_scopes();
     let s = &resolved.src;
     let document_id = s
         .get("document_id")
         .and_then(Value::as_str)
         .and_then(|d| Uuid::parse_str(d).ok());
+    if let Some(doc_id) = document_id {
+        let Some(doc_profile_id) = resolved
+            .document
+            .as_ref()
+            .and_then(|d| d.get("profile_id"))
+            .and_then(Value::as_str)
+            .and_then(|d| Uuid::parse_str(d).ok())
+        else {
+            return Err(unknown_source());
+        };
+        let doc_perm = match effective_permission(&mut tx, principal, doc_profile_id).await {
+            Ok(p) => p,
+            Err(Error::AccessDenied { .. } | Error::NotFound(_)) => return Err(unknown_source()),
+            Err(e) => return Err(e.into()),
+        };
+        if (doc_profile_id != profile_id || resolved.facts.is_empty())
+            && !super::documents::file_opens(&mut tx, &doc_perm, doc_id).await?
+        {
+            return Err(unknown_source());
+        }
+    }
+    perm.read_scopes();
     let page_no = s.get("page_no").and_then(Value::as_i64).filter(|n| *n != 0);
     let mut page_text: Option<String> = None;
     if include_text

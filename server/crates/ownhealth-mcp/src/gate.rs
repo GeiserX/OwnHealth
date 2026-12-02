@@ -184,13 +184,16 @@ pub async fn hidden_reasons(
     };
     let foreign = |p: Option<Uuid>| p.is_some_and(|p| p != pid);
 
-    let rows: Vec<(String, String, Option<Uuid>)> =
-        sqlx::query_as("select id, kind, profile_id from src where id = any($1)")
-            .bind(&ids)
-            .fetch_all(&mut *conn)
-            .await?;
-    for (id, kind, profile_id) in rows {
-        if foreign(profile_id) {
+    type SrcRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+    let rows: Vec<SrcRow> = sqlx::query_as(
+        "select s.id, s.kind, s.profile_id, s.document_id, d.profile_id \
+         from src s left join document d on d.id = s.document_id where s.id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, kind, profile_id, doc_id, doc_profile_id) in rows {
+        if foreign(profile_id) || (doc_id.is_some() && doc_profile_id != Some(pid)) {
             hide(&mut out, &id, Why::Foreign);
         }
         if kind == "genome_facts" {
@@ -448,6 +451,13 @@ pub async fn page_refusal(
     document_id: Uuid,
     page_no: i32,
 ) -> Result<Option<PageRefusal>> {
+    let Some((doc_profile, _)) = ownhealth_core::documents::document_profile_scope(&mut *conn, document_id).await?
+    else {
+        return Ok(Some(PageRefusal::Foreign));
+    };
+    if doc_profile != Some(perm.profile.id) {
+        return Ok(Some(PageRefusal::Foreign));
+    }
     let src_ids: Vec<String> = sqlx::query_scalar("select id from src where document_id = $1 and page_no = $2")
         .bind(document_id)
         .bind(page_no)

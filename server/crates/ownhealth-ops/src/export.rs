@@ -600,7 +600,10 @@ pub async fn export_profile<W: Write + Seek>(
         (
             "note_quote",
             "select to_jsonb(q.*) from note_quote q join note n on n.id = q.note_id \
-             where n.profile_id = $1 order by q.note_id, q.position",
+             join document d on d.id = q.document_id \
+             join src s on s.id = q.src_id and s.document_id = d.id \
+             where n.profile_id = $1 and d.profile_id = $1 and s.profile_id = $1 and d.status = 'active' \
+             order by q.note_id, q.position",
         ),
     ] {
         let path = format!("ownhealth/{table}.ndjson");

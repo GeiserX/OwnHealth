@@ -17,7 +17,10 @@ use uuid::Uuid;
 
 use crate::access::Permission;
 use crate::error::{Error, Result, is_unique_violation};
-use crate::notes::{LifecycleFilter, TITLE_MAX_CHARS, redact_supersedes, validate_reason, validate_sensitivity};
+use crate::notes::{
+    LifecycleFilter, TITLE_MAX_CHARS, redact_hidden_successor_reasons, redact_supersedes, validate_reason,
+    validate_sensitivity,
+};
 use crate::provenance::{SrcRef, ensure_src};
 
 pub const DIRECTIVE_STATUSES: [&str; 2] = ["active", "retired"];
@@ -245,6 +248,14 @@ pub async fn list_directives(
         rows.iter_mut().map(|row| &mut row.supersedes),
     )
     .await?;
+    redact_hidden_successor_reasons(
+        &mut *conn,
+        perm,
+        "care_directive",
+        rows.iter_mut()
+            .map(|row| (row.id, row.status.as_str(), &mut row.status_reason)),
+    )
+    .await?;
     Ok(rows)
 }
 
@@ -267,6 +278,13 @@ pub async fn get_directive(conn: &mut PgConnection, perm: &Permission, id: Uuid)
         return Ok(None);
     }
     redact_supersedes(&mut *conn, perm, "care_directive", std::iter::once(&mut row.supersedes)).await?;
+    redact_hidden_successor_reasons(
+        &mut *conn,
+        perm,
+        "care_directive",
+        std::iter::once((row.id, row.status.as_str(), &mut row.status_reason)),
+    )
+    .await?;
     Ok(Some(row))
 }
 
@@ -305,6 +323,15 @@ pub async fn directive_history(conn: &mut PgConnection, perm: &Permission, id: U
         perm,
         "care_directive",
         chain.iter_mut().map(|row| &mut row.supersedes),
+    )
+    .await?;
+    redact_hidden_successor_reasons(
+        &mut *conn,
+        perm,
+        "care_directive",
+        chain
+            .iter_mut()
+            .map(|row| (row.id, row.status.as_str(), &mut row.status_reason)),
     )
     .await?;
     Ok(chain)

@@ -646,3 +646,86 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_export_excludes_note_quotes_after_document_move() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteIn, NoteQuote, add_note};
+    use ownhealth_core::provenance::create_src;
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (moved quote export)").await?;
+    let alex = family.profile("alex");
+    let sam = family.profile("sam");
+    let user = family.user("alex");
+    let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), alex).await?;
+    let base_pdf = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
+    let mut docs = Vec::new();
+    let mut cits = Vec::new();
+    for idx in 0..3u8 {
+        let mut pdf = base_pdf.to_vec();
+        pdf.extend_from_slice(format!("\n%synthetic-{idx}\n").as_bytes());
+        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &pdf)?;
+        let doc = create_document(
+            &mut tx,
+            &NewDocument::upload(
+                family.household_id,
+                Some(alex),
+                &sha,
+                "application/pdf",
+                pdf.len() as i64,
+            ),
+        )
+        .await?;
+        let cit = create_src(
+            &mut tx,
+            &SrcIn {
+                profile_id: Some(alex),
+                document_id: Some(doc.id),
+                page_no: Some(1),
+                bbox: Some([0.1, 0.2, 0.8, 0.3]),
+                ..SrcIn::new("document_region")
+            },
+        )
+        .await?;
+        docs.push(doc.id);
+        cits.push(cit);
+    }
+    let source = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(user))
+    });
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": alex, "kind": "note", "body": "Synthetic note",
+        "quotes": [
+            {"src_id": cits[0], "page_no": 1, "quoted_text": "Staying excerpt"},
+            {"src_id": cits[1], "page_no": 1, "quoted_text": "Moved excerpt"},
+            {"src_id": cits[2], "page_no": 1, "quoted_text": "Retracted excerpt"}
+        ]
+    }))?;
+    let note = add_note(&mut tx, &perm, &input, &source, None).await?;
+    let staying_quote = note.quotes[0].clone();
+
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(sam)
+        .bind(docs[1])
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(docs[2])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let manifest = export_profile(&mut *db.pool.acquire().await?, &blobs, alex, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let rows = ndjson(&read(&mut zip, "ownhealth/note_quote.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/note_quote"], 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(serde_json::from_value::<NoteQuote>(rows[0].clone())?, staying_quote);
+    Ok(())
+}

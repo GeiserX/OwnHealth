@@ -951,6 +951,16 @@ async fn trend_stats_never_mix_a_point_without_a_canonical_value() -> R {
     Ok(())
 }
 
+async fn source_audit_rows(
+    pool: &sqlx::PgPool,
+) -> Result<Vec<(Option<String>, Option<uuid::Uuid>, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "select result_kind, profile_id, rows_out from audit_event          where tool = 'get_source' order by id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
 async fn private_record_source(kind: &str) -> R {
     use ownhealth_core::provenance::{SrcIn, create_src};
 
@@ -968,13 +978,14 @@ async fn private_record_source(kind: &str) -> R {
     let summary_only = w.connect(&w.tok_scopes(scopes(&["read:summary"])).await?).await?;
     let linked = json!({"src_id": src});
     let control = json!({"src_id": unlinked});
+    let missing = json!({"src_id": "src_neverexisted"});
     for reader in [&c, &summary_only] {
         assert_eq!(
             reader.call("get_source", linked.clone()).await?.ok()["data"]["src_id"],
             src
         );
     }
-    match kind {
+    let expected_table = match kind {
         "directive" => {
             sqlx::query(
                 "insert into care_directive (profile_id, title, body, src_id, sensitivity) \
@@ -984,6 +995,18 @@ async fn private_record_source(kind: &str) -> R {
             .bind(&src)
             .execute(&mut *conn)
             .await?;
+            "care_directive"
+        }
+        "ordinary_directive" => {
+            sqlx::query(
+                "insert into care_directive (profile_id, title, body, src_id) \
+                 values ($1, 'Synthetic directive', 'Synthetic preference', $2)",
+            )
+            .bind(alex)
+            .bind(&src)
+            .execute(&mut *conn)
+            .await?;
+            "care_directive"
         }
         "cycle" => {
             sqlx::query("insert into cycle_entry (profile_id, entry_date, src_id) values ($1, '2026-09-01', $2)")
@@ -991,30 +1014,58 @@ async fn private_record_source(kind: &str) -> R {
                 .bind(&src)
                 .execute(&mut *conn)
                 .await?;
+            "cycle_entry"
         }
         _ => unreachable!("test record kind"),
-    }
-    for reader in [&c, &summary_only] {
+    };
+
+    let denied_readers: Vec<&common::Client> = if kind == "ordinary_directive" {
+        vec![&summary_only]
+    } else {
+        vec![&c, &summary_only]
+    };
+    for reader in denied_readers {
         assert_eq!(
             reader.call("get_source", control.clone()).await?.ok()["data"]["src_id"],
             unlinked
         );
+        let before = source_audit_rows(&w.db.pool).await?;
+        let missing_err = reader.call("get_source", missing.clone()).await?.err();
+        let after_missing = source_audit_rows(&w.db.pool).await?;
+        let hidden_err = reader.call("get_source", linked.clone()).await?.err();
+        let after_hidden = source_audit_rows(&w.db.pool).await?;
+        assert_eq!(hidden_err, missing_err);
         assert_eq!(
-            reader.call("get_source", linked.clone()).await?.err()["code"],
-            "unknown"
+            &after_hidden[after_missing.len()..],
+            &after_missing[before.len()..],
+            "hidden source lookup must audit identically to a missing source"
+        );
+        assert!(
+            after_hidden[after_missing.len()..]
+                .iter()
+                .all(|(rk, pid, rows)| rk.as_deref() != Some("ok") && pid.is_none() && *rows == Some(0))
         );
     }
+
     let sensitive_only = w
         .connect(&w.tok_scopes(scopes(&["read:summary", "read:sensitive"])).await?)
         .await?;
+    let missing_err = sensitive_only.call("get_source", missing).await?.err();
     assert_eq!(
-        sensitive_only.call("get_source", linked.clone()).await?.err()["code"],
-        "unknown"
+        sensitive_only.call("get_source", linked.clone()).await?.err(),
+        missing_err
     );
-    let c = w
-        .connect(&w.tok_scopes(scopes(&["read:records", "read:sensitive"])).await?)
-        .await?;
-    assert_eq!(c.call("get_source", linked).await?.ok()["data"]["src_id"], src);
+
+    let authorized = if kind == "ordinary_directive" {
+        c
+    } else {
+        w.connect(&w.tok_scopes(scopes(&["read:records", "read:sensitive"])).await?)
+            .await?
+    };
+    let ok = authorized.call("get_source", linked).await?.ok();
+    assert_eq!(ok["data"]["src_id"], src);
+    assert_eq!(ok["data"]["status"], "current");
+    assert_eq!(ok["data"]["fact"]["table"], expected_table);
     Ok(())
 }
 
@@ -1024,6 +1075,134 @@ async fn get_source_hides_sensitive_directive() -> R {
 }
 
 #[tokio::test]
+async fn get_source_hides_ordinary_directive_without_read_records() -> R {
+    private_record_source("ordinary_directive").await
+}
+
+#[tokio::test]
 async fn get_source_hides_cycle_without_both_read_scopes() -> R {
     private_record_source("cycle").await
+}
+
+#[tokio::test]
+async fn get_source_hides_moved_document_and_its_page_text() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let sam = w.pid("sam");
+    let mut conn = w.conn().await?;
+    let quote_src = create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(w.doc_id),
+            page_no: Some(1),
+            bbox: Some(w.boxes[0]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+
+    let c = w.connect(&w.tok().await?).await?;
+    let before_move = c
+        .call("get_source", json!({"src_id": quote_src, "include_text": true}))
+        .await?
+        .ok();
+    assert_eq!(before_move["data"]["src_id"], quote_src);
+    assert_eq!(before_move["data"]["text"]["text"], "Colesterol LDL");
+
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(sam)
+        .bind(w.doc_id)
+        .execute(&mut *conn)
+        .await?;
+
+    for include_text in [false, true] {
+        let before = source_audit_rows(&w.db.pool).await?;
+        let missing_err = c
+            .call(
+                "get_source",
+                json!({"src_id": "src_neverexisted", "include_text": include_text}),
+            )
+            .await?
+            .err();
+        let after_missing = source_audit_rows(&w.db.pool).await?;
+        let moved_err = c
+            .call("get_source", json!({"src_id": quote_src, "include_text": include_text}))
+            .await?
+            .err();
+        let after_moved = source_audit_rows(&w.db.pool).await?;
+        assert_eq!(moved_err, missing_err);
+        assert_eq!(
+            &after_moved[after_missing.len()..],
+            &after_missing[before.len()..],
+            "moved document lookup must audit identically to a missing source"
+        );
+        assert!(
+            after_moved[after_missing.len()..]
+                .iter()
+                .all(|(rk, pid, rows)| rk.as_deref() != Some("ok") && pid.is_none() && *rows == Some(0))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_source_hides_superseded_by_and_reason_for_hidden_successor() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let v1_src = create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(None)
+        },
+    )
+    .await?;
+    let v2_src = create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(None)
+        },
+    )
+    .await?;
+    let v1_id: uuid::Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, title, author_kind, body, src_id, status, status_reason)          values ($1, 'note', 'Initial', 'person', 'Plain text', $2, 'superseded', 'Sensitive diagnosis update')          returning id",
+    )
+    .bind(alex)
+    .bind(&v1_src)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into note (profile_id, kind, title, author_kind, body, src_id, supersedes, sensitivity)          values ($1, 'note', 'Updated', 'person', 'Protected text', $2, $3, array['mental_health'])",
+    )
+    .bind(alex)
+    .bind(&v2_src)
+    .bind(v1_id)
+    .execute(&mut *conn)
+    .await?;
+
+    let limited = w
+        .connect(&w.tok_scopes(scopes(&["read:summary", "read:records"])).await?)
+        .await?;
+    let env = limited.call("get_source", json!({"src_id": v1_src})).await?.ok();
+    assert_eq!(env["data"]["status"], "superseded");
+    assert!(env["data"].get("superseded_by").is_none(), "{env}");
+    assert!(env["data"].get("reason").is_none(), "{env}");
+
+    let full = w
+        .connect(
+            &w.tok_scopes(scopes(&["read:summary", "read:records", "read:sensitive"]))
+                .await?,
+        )
+        .await?;
+    let env = full.call("get_source", json!({"src_id": v1_src})).await?.ok();
+    assert_eq!(env["data"]["superseded_by"], v2_src);
+    assert_eq!(env["data"]["reason"]["text"], "Sensitive diagnosis update");
+    Ok(())
 }

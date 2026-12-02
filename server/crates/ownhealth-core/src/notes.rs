@@ -395,6 +395,7 @@ async fn resolve_quote_documents(
     perm: &Permission,
     quotes: &[NoteQuoteIn],
 ) -> Result<Vec<Uuid>> {
+    let own = perm.own_only();
     let mut doc_ids = Vec::with_capacity(quotes.len());
     for q in quotes {
         let unknown = || Error::NotFound("Referenced quote source is not available.".into());
@@ -403,11 +404,11 @@ async fn resolve_quote_documents(
              where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active'",
         )
         .bind(&q.src_id)
-        .bind(perm.profile.id)
+        .bind(own.profile.id)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(unknown)?;
-        if !crate::documents::file_opens(&mut *conn, perm, doc_id).await? {
+        if !crate::documents::file_opens(&mut *conn, &own, doc_id).await? {
             return Err(unknown());
         }
         doc_ids.push(doc_id);
@@ -539,6 +540,41 @@ pub(crate) async fn redact_supersedes<'a>(
     Ok(())
 }
 
+/// Omit a superseded record's correction reason when the caller cannot open its successor.
+pub(crate) async fn redact_hidden_successor_reasons<'a>(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    table: &'static str,
+    rows: impl Iterator<Item = (Uuid, &'a str, &'a mut Option<String>)>,
+) -> Result<()> {
+    if perm.may_read_sensitive("read:records") {
+        return Ok(());
+    }
+    let mut candidates: Vec<(Uuid, &mut Option<String>)> = rows
+        .filter_map(|(id, status, reason)| (status == "superseded" && reason.is_some()).then_some((id, reason)))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = candidates.iter().map(|(id, _)| *id).collect();
+    let sql = format!(
+        "select supersedes from {table} where profile_id = $1 and supersedes = any($2)          and cardinality(sensitivity) = 0"
+    );
+    let visible_parents: HashSet<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(perm.profile.id)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+    for (id, reason) in &mut candidates {
+        if !visible_parents.contains(id) {
+            **reason = None;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn list_notes_sql(lifecycle: LifecycleFilter) -> String {
     let lifecycle_clause = match lifecycle {
         LifecycleFilter::Current => "status = 'current'",
@@ -598,6 +634,14 @@ pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &Not
 
     redact_linked_handles(&mut *conn, perm, &mut rows).await?;
     redact_supersedes(&mut *conn, perm, "note", rows.iter_mut().map(|row| &mut row.supersedes)).await?;
+    redact_hidden_successor_reasons(
+        &mut *conn,
+        perm,
+        "note",
+        rows.iter_mut()
+            .map(|row| (row.id, row.status.as_str(), &mut row.status_reason)),
+    )
+    .await?;
     Ok(rows)
 }
 
@@ -631,19 +675,29 @@ pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid)
     }
     redact_linked_handles(&mut *conn, perm, std::slice::from_mut(&mut row)).await?;
     redact_supersedes(&mut *conn, perm, "note", std::iter::once(&mut row.supersedes)).await?;
+    redact_hidden_successor_reasons(
+        &mut *conn,
+        perm,
+        "note",
+        std::iter::once((row.id, row.status.as_str(), &mut row.status_reason)),
+    )
+    .await?;
 
     let quote_ids: Vec<Uuid> = visible_quote_ids(&mut *conn, perm, &[note_id])
         .await?
         .into_iter()
         .map(|(_, quote_id)| quote_id)
         .collect();
-    let quotes = sqlx::query_as(
+    let mut quotes: Vec<NoteQuote> = sqlx::query_as(
         "select id, note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped, created_at \
          from note_quote where id = any($1) order by position",
     )
     .bind(&quote_ids)
     .fetch_all(&mut *conn)
     .await?;
+    for (idx, q) in quotes.iter_mut().enumerate() {
+        q.position = i16::try_from(idx).unwrap_or(i16::MAX);
+    }
 
     Ok(Some(NoteDetail { note: row, quotes }))
 }
@@ -685,6 +739,15 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
         perm,
         "note",
         chain.iter_mut().map(|row| &mut row.supersedes),
+    )
+    .await?;
+    redact_hidden_successor_reasons(
+        &mut *conn,
+        perm,
+        "note",
+        chain
+            .iter_mut()
+            .map(|row| (row.id, row.status.as_str(), &mut row.status_reason)),
     )
     .await?;
     Ok(chain)
