@@ -1148,3 +1148,29 @@ async fn get_trend_bound_only_switch_adds_no_method_limitation() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn get_trend_gives_no_change_when_the_latest_result_is_text() -> R {
+    let w = world().await?;
+    let o = obs(
+        "Colesterol LDL",
+        "0",
+        Some("mg/dL"),
+        "ldl_c",
+        Some("13457-7"),
+        "2026-10-21",
+    )
+    .text("Negativo");
+    add_obs(&mut *w.conn().await?, w.pid("alex"), o, None).await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "LOINC:13457-7", "window": "P6Y"}),
+        )
+        .await?
+        .ok();
+    let stats = &env["data"]["stats"];
+    assert_eq!(stats["last_vs_previous_pct"], Value::Null, "{stats}");
+    Ok(())
+}

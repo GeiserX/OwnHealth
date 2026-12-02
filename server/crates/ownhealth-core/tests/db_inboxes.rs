@@ -781,3 +781,29 @@ async fn a_source_delete_while_a_run_finishes_is_not_a_deadlock() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_later_exact_match_wins_over_an_earlier_bound() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let alex = f.profile("alex");
+    let mut bound = obs(alex, "131");
+    bound.value_cmp = Some("<".into());
+    commit_observation(&mut c, &bound, &SrcRef::New(manual_src()), CommitOptions::new("person")).await?;
+    let exact = commit_observation(
+        &mut c,
+        &obs(alex, "131"),
+        &SrcRef::New(manual_src()),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    assert_eq!(
+        match_observation(&mut c, &obs(alex, "131"), None, true).await?,
+        ObservationMatch::Same {
+            observation_id: exact.id
+        },
+        "an earlier bound hid the exact duplicate"
+    );
+    Ok(())
+}

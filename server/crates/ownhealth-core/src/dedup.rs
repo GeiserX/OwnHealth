@@ -551,9 +551,7 @@ pub async fn match_observation(
             observation_id: id,
             reason: reason.into(),
         };
-        if my_titre.is_none() {
-            return Ok(review);
-        }
+        // a later exact match wins over an earlier difference, so keep looking
         titre_review.get_or_insert(review);
     }
     Ok(titre_review.unwrap_or(ObservationMatch::New))

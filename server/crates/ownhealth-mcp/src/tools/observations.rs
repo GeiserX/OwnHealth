@@ -1322,7 +1322,11 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             })
             .collect();
         let mut stats = stats_follow_points(stats_of(series), &measured, stat_key);
-        if rows.last().is_some_and(|r| r.value_cmp.is_some()) {
+        // as on the HTTP chart: no change when the latest result is a bound or not a number
+        if rows
+            .last()
+            .is_some_and(|r| r.value_cmp.is_some() || r.value_num.is_none())
+        {
             stats["last_vs_previous_pct"] = Value::Null;
         }
         let with_canonical = raw_points.iter().filter(|p| p.contains_key("canonical")).count();
