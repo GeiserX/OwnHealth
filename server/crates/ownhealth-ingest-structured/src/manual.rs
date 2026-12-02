@@ -302,16 +302,8 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
     } else if let Some(prev) = input.previous {
         let pr = prev.printed_ref_range.clone();
         let mut applies = prev.ref_applies.clone().filter(|v| !v.is_null());
-        let document_lang: Option<String> = if let Some(id) = prev.document_id {
-            sqlx::query_scalar("select language from document where id = $1")
-                .bind(id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .flatten()
-        } else {
-            None
-        };
-        let range_lang = document_lang.as_deref().unwrap_or(&lang);
+        // the stored range is read in its own language, as MCP corrections and rederive read it
+        let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
         let r = if prev.ref_low.is_some() || prev.ref_high.is_some() {
             Some(normalize::stored_numeric_range(prev, None, range_lang)?)
         } else if let Some(pr_str) = pr.as_deref().filter(|s| !s.trim().is_empty()) {
