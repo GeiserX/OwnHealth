@@ -2108,7 +2108,12 @@ async fn mixed_trend_and_undecidable_comparator_rules_agree() -> R {
             assert_eq!(trend["stats"]["baseline"]["set_point"], 101.0, "{trend}");
             assert!(trend["stats"]["last_vs_previous_pct"].is_number(), "{trend}");
         } else if val == "Negativo" {
-            assert!(trend["stats"]["last_vs_previous_pct"].is_null(), "{trend}");
+            // present and null, not just absent
+            assert_eq!(
+                trend["stats"].get("last_vs_previous_pct"),
+                Some(&Value::Null),
+                "{trend}"
+            );
             assert!(trend["stats"]["baseline"].is_null(), "{trend}");
         } else if val == "104" {
             assert_eq!(trend["stats"]["last_vs_previous_pct"], 1.0, "{trend}");

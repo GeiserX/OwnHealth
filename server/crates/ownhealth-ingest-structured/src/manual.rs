@@ -418,10 +418,12 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         interpretation: derived.interpretation,
         derivation_version: normalize::derivation_version(),
         effective_at: input.effective_at,
-        document_id: None,
-        candidate_row_id: None,
-        report_key: None,
-        sensitivity: Vec::new(),
+        // a correction stays on the report it corrects, with its sensitivity, as correct_observation
+        // keeps them: rederive reads the range in that report's language
+        document_id: input.previous.and_then(|p| p.document_id),
+        candidate_row_id: input.previous.and_then(|p| p.candidate_row_id),
+        report_key: input.previous.and_then(|p| p.report_key.clone()),
+        sensitivity: input.previous.map(|p| p.sensitivity.clone()).unwrap_or_default(),
         fhir: None,
     };
 
@@ -432,6 +434,10 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         obs.value_canonical = None;
         obs.unit_canonical = None;
         obs.interpretation = None;
+        // a coded answer has no numeric range: never inherit the bounds of the value it corrects
+        obs.ref_low = None;
+        obs.ref_high = None;
+        obs.ref_applies = None;
     }
 
     Ok(obs)

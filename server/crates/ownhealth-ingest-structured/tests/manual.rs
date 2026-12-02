@@ -43,6 +43,145 @@ async fn a_typed_loinc_sets_the_alias_group() -> R {
     Ok(())
 }
 
+async fn seeded_row(
+    tx: &mut sqlx::PgConnection,
+    fam: &ownhealth_core::demo::Family,
+    fields: serde_json::Value,
+) -> anyhow::Result<uuid::Uuid> {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let mut row = serde_json::json!({
+        "profile_id": fam.profile("alex"), "category": "laboratory", "source_kind": "clinical",
+        "alias_group": "synthetic", "derivation_version": "test", "effective_at": "2026-03-01T00:00:00Z"
+    });
+    if let (Some(row), Some(extra)) = (row.as_object_mut(), fields.as_object()) {
+        row.extend(extra.clone());
+    }
+    let committed = commit_observation(
+        tx,
+        &ObservationIn::from_json(row)?,
+        &SrcRef::New(SrcIn {
+            import_ref: Some("synthetic-import:structured-correction".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    Ok(committed.id)
+}
+
+fn march_first() -> anyhow::Result<chrono::DateTime<FixedOffset>> {
+    FixedOffset::east_opt(0)
+        .and_then(|z| z.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).single())
+        .ok_or_else(|| anyhow::anyhow!("date"))
+}
+
+#[tokio::test]
+async fn a_structured_correction_keeps_the_report_and_its_sensitivity() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
+    let document: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, language) \
+         values ($1, $2, $3, 'informe.pdf', 'application/pdf', 10, 'lab_report', 'es') returning id",
+    )
+    .bind(fam.household_id)
+    .bind(fam.profile("alex"))
+    .bind(vec![9u8; 32])
+    .fetch_one(&mut *tx)
+    .await?;
+    // no stored bounds: in a Spanish report with a count unit "<1.234" is "<1234", so 6 is normal;
+    // read in English it would be "<1.234" and 6 would be high
+    let original = seeded_row(
+        &mut tx,
+        &fam,
+        serde_json::json!({
+            "document_id": document, "printed_name": "Synthetic count", "printed_value": "5", "value_num": "5",
+            "printed_unit": "/uL", "printed_ref_range": "<1.234", "interpretation": "N",
+            "sensitivity": ["reproductive"]
+        }),
+    )
+    .await?;
+    let committed = add_manual_observation(
+        &mut tx,
+        &ManualObservation {
+            profile_id: fam.profile("alex"),
+            user_id: fam.user("alex"),
+            name: "Synthetic count",
+            value: "6",
+            unit: Some("/uL"),
+            effective_at: march_first()?,
+            note: None,
+            category: None,
+            loinc: None,
+            value_code: None,
+            corrects: Some(original),
+            reason: Some("Synthetic correction"),
+        },
+    )
+    .await?;
+    let (doc, sensitivity, interpretation): (Option<uuid::Uuid>, Vec<String>, Option<String>) =
+        sqlx::query_as("select document_id, sensitivity, interpretation from observation where id = $1")
+            .bind(committed.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(doc, Some(document));
+    assert_eq!(sensitivity, vec!["reproductive".to_string()]);
+    assert_eq!(interpretation.as_deref(), Some("N"));
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_coded_correction_inherits_no_numeric_range() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let original = seeded_row(
+        &mut tx,
+        &fam,
+        serde_json::json!({
+            "category": "survey", "printed_name": "Tabaquismo", "printed_value": "10", "value_num": "10",
+            "printed_ref_range": "<14", "ref_high": "14", "interpretation": "N"
+        }),
+    )
+    .await?;
+    let committed = add_manual_observation(
+        &mut tx,
+        &ManualObservation {
+            profile_id: fam.profile("alex"),
+            user_id: fam.user("alex"),
+            name: "Tabaquismo",
+            value: "Nunca ha fumado",
+            unit: None,
+            effective_at: march_first()?,
+            note: None,
+            category: Some("survey"),
+            loinc: Some("72166-2"),
+            value_code: Some("266919005"),
+            corrects: Some(original),
+            reason: Some("Synthetic correction"),
+        },
+    )
+    .await?;
+    let (low, high, applies, code): (
+        Option<Decimal>,
+        Option<Decimal>,
+        Option<serde_json::Value>,
+        Option<String>,
+    ) = sqlx::query_as("select ref_low, ref_high, ref_applies, value_code from observation where id = $1")
+        .bind(committed.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(code.as_deref(), Some("266919005"));
+    assert_eq!((low, high, applies), (None, None, None));
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 struct GrammarVectors {
     values: Vec<(String, Option<String>, Option<String>)>,
