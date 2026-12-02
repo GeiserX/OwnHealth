@@ -35,7 +35,6 @@ pub mod textlayer;
 use futures::future::BoxFuture;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 use ownhealth_core::review::register_accept_handler;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use import::{
@@ -44,21 +43,7 @@ pub use import::{
 };
 pub use pages::{decode_image, ground_value, page_words, render_page_png};
 
-/// One word of a page's stored text layer. bbox is `[x0, top, x1, bottom]` in PDF points, origin
-/// top-left. `hidden` is white_on_white | tiny | outside_page: never read as a value.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Word {
-    pub text: String,
-    pub bbox: [f64; 4],
-    #[serde(default)]
-    pub font: String,
-    #[serde(default)]
-    pub size: f64,
-    #[serde(default)]
-    pub bold: bool,
-    #[serde(default)]
-    pub hidden: Option<String>,
-}
+pub use ownhealth_core::documents::page_words::Word;
 
 /// Python `UUID(str(job.payload["document_id"]))` and its error text.
 fn payload_document_id(job: &Job) -> Result<Uuid, JobError> {

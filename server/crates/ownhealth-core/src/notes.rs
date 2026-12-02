@@ -13,6 +13,8 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::access::Permission;
+use crate::blobs::{BlobOwner, BlobStore};
+use crate::documents::page_words::{lines, read_words};
 use crate::error::{Error, Result, is_unique_violation};
 use crate::lifecycle;
 use crate::observations::SENSITIVITY;
@@ -306,10 +308,12 @@ fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Optio
         if !QUOTE_ORIGINS.contains(&q.origin.as_str()) {
             return Err(Error::Invalid(format!("unsupported quote origin: {}", q.origin)));
         }
-        if let Some(b) = q.bbox
-            && b.iter().any(|v| !v.is_finite())
+        if let Some([left, top, right, bottom]) = q.bbox
+            && (![left, top, right, bottom].iter().all(|v| v.is_finite()) || left >= right || top >= bottom)
         {
-            return Err(Error::Invalid("quote bbox coordinates must be finite.".into()));
+            return Err(Error::Invalid(
+                "quote bbox must be a finite rectangle with positive area.".into(),
+            ));
         }
     }
     if total_quote_chars > MAX_TOTAL_QUOTE_CHARS {
@@ -329,18 +333,32 @@ fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Optio
     Ok((title, sensitivity, relative_ids))
 }
 
-fn require_records_read(perm: &Permission) -> Result<()> {
-    if !perm.has("read:records") {
+/// The same kind-specific scope used by source lookup.
+pub fn read_scope(kind: &str) -> &'static str {
+    if LEGACY_NOTE_KINDS.contains(&kind) {
+        "read:summary"
+    } else {
+        "read:records"
+    }
+}
+
+fn require_note_read(perm: &Permission) -> Result<()> {
+    if !perm.has("read:records") && !perm.has("read:summary") {
         return Err(Error::access_denied(
             "insufficient_scope",
-            "read:records scope is required.",
+            "Notes need read:records or read:summary.",
         ));
     }
     Ok(())
 }
 
-fn require_sensitive_write(perm: &Permission) -> Result<()> {
-    if !perm.own_only().may_read_sensitive("read:records") {
+fn readable_note(perm: &Permission, row: &NoteRow) -> bool {
+    let scope = read_scope(&row.kind);
+    perm.has(scope) && (!row.is_sensitive() || perm.may_read_sensitive(scope))
+}
+
+fn require_sensitive_write(perm: &Permission, kind: &str) -> Result<()> {
+    if !perm.own_only().may_read_sensitive(read_scope(kind)) {
         return Err(Error::access_denied(
             "insufficient_scope",
             "read:sensitive scope is required for sensitive notes.",
@@ -355,7 +373,11 @@ async fn validate_links(
     visit_id: Option<Uuid>,
     relative_ids: &[Uuid],
 ) -> Result<()> {
-    let sensitive = perm.own_only().may_read_sensitive("read:records");
+    let own = perm.own_only();
+    if !own.has("read:records") && (visit_id.is_some() || !relative_ids.is_empty()) {
+        return Err(Error::NotFound("Referenced records are not available.".into()));
+    }
+    let sensitive = own.may_read_sensitive("read:records");
     if let Some(vid) = visit_id {
         let row: Option<(Uuid, String, Vec<String>)> =
             sqlx::query_as("select profile_id, status, sensitivity from encounter where id = $1")
@@ -396,6 +418,7 @@ fn fold_whitespace(text: &str) -> String {
 
 async fn resolve_quote_documents(
     conn: &mut PgConnection,
+    blobs: &BlobStore,
     perm: &Permission,
     quotes: &[NoteQuoteIn],
 ) -> Result<Vec<Uuid>> {
@@ -423,8 +446,9 @@ async fn resolve_quote_documents(
                 q.page_no
             )));
         }
-        let page: Option<(bool, String, Option<String>)> = sqlx::query_as(
-            "select text_layer_ok, word_layer, text_content from document_page \
+        type PageEvidence = (bool, String, Option<String>, Option<Vec<u8>>);
+        let page: Option<PageEvidence> = sqlx::query_as(
+            "select text_layer_ok, word_layer, text_content, words_blob from document_page \
              where document_id = $1 and page_no = $2",
         )
         .bind(doc_id)
@@ -432,10 +456,34 @@ async fn resolve_quote_documents(
         .fetch_optional(&mut *conn)
         .await?;
         match page {
-            Some((text_layer_ok, word_layer, text_content)) => {
+            Some((text_layer_ok, word_layer, text_content, words_blob)) => {
                 let has_layer =
                     word_layer != "none" && (text_layer_ok || matches!(word_layer.as_str(), "ocr" | "paperless_ocr"));
-                if has_layer
+                if let Some(bbox) = q.bbox {
+                    let Some(hash) = words_blob.filter(|_| has_layer) else {
+                        return Err(Error::Invalid("quote bbox needs a stored word layer.".into()));
+                    };
+                    let owner = BlobOwner::Profile(own.profile.id);
+                    let mut words = read_words(blobs, owner, &hash)?;
+                    words.retain(|word| {
+                        let [left, top, right, bottom] = word.bbox.map(|point| point as f32);
+                        word.hidden.is_none()
+                            && left >= bbox[0]
+                            && top >= bbox[1]
+                            && right <= bbox[2]
+                            && bottom <= bbox[3]
+                    });
+                    let region = lines(&words)
+                        .into_iter()
+                        .map(|(text, _)| text)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !fold_whitespace(&region).contains(&fold_whitespace(&q.quoted_text)) {
+                        return Err(Error::Invalid(
+                            "quote quoted_text does not appear inside the cited bbox.".into(),
+                        ));
+                    }
+                } else if has_layer
                     && let Some(stored) = text_content
                     && !fold_whitespace(&stored).contains(&fold_whitespace(&q.quoted_text))
                 {
@@ -445,6 +493,9 @@ async fn resolve_quote_documents(
                 }
             }
             None => {
+                if q.bbox.is_some() {
+                    return Err(Error::Invalid("quote bbox needs a stored word layer.".into()));
+                }
                 if pages.is_none() {
                     return Err(Error::Invalid(format!(
                         "quote page_no {} cannot be verified without document page metadata.",
@@ -494,6 +545,13 @@ async fn insert_quotes(conn: &mut PgConnection, note_id: Uuid, quotes: &[NoteQuo
 /// Filter out sensitive linked visit/relative handles when the caller lacks `read:sensitive`.
 async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows: &mut [NoteRow]) -> Result<()> {
     if perm.may_read_sensitive("read:records") || rows.is_empty() {
+        return Ok(());
+    }
+    if !perm.has("read:records") {
+        for row in rows {
+            row.visit_id = None;
+            row.relative_ids.clear();
+        }
         return Ok(());
     }
     let visit_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.visit_id).collect();
@@ -575,18 +633,16 @@ pub(crate) async fn redact_supersedes<'a>(
         return Ok(());
     }
     let ids: Vec<Uuid> = links.iter().filter_map(|link| **link).collect();
-    let sql = format!(
-        "select id from {table} where profile_id = $1 and id = any($2) \
-         and ($3 or cardinality(sensitivity) = 0)"
-    );
-    let visible: HashSet<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
-        .bind(perm.profile.id)
-        .bind(ids)
-        .bind(perm.may_read_sensitive("read:records"))
-        .fetch_all(&mut *conn)
-        .await?
-        .into_iter()
-        .collect();
+    let visible_clause = visible_version_sql(table);
+    let sql = format!("select id from {table} where profile_id = $1 and id = any($2) and ({visible_clause})");
+    let query = sqlx::query_scalar(AssertSqlSafe(sql)).bind(perm.profile.id).bind(ids);
+    let query = if table == "note" {
+        let (kinds, sensitive_kinds) = visible_note_kinds(perm);
+        query.bind(kinds).bind(sensitive_kinds)
+    } else {
+        query.bind(perm.may_read_sensitive("read:records"))
+    };
+    let visible: HashSet<Uuid> = query.fetch_all(&mut *conn).await?.into_iter().collect();
     for link in links {
         *link = link.filter(|id| visible.contains(id));
     }
@@ -607,19 +663,18 @@ pub(crate) async fn redact_hidden_successor_reasons<'a>(
         return Ok(());
     }
     let ids: Vec<Uuid> = candidates.iter().map(|(id, _)| *id).collect();
-    let sensitive = perm.may_read_sensitive("read:records");
+    let visible_clause = visible_version_sql(table);
     let sql = format!(
-        "select supersedes from {table} where supersedes = any($1) \
-         and (profile_id <> $2 or (not $3 and cardinality(sensitivity) > 0))"
+        "select supersedes from {table} where supersedes = any($1) and (profile_id <> $2 or not ({visible_clause}))"
     );
-    let hidden_parents: HashSet<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
-        .bind(ids)
-        .bind(perm.profile.id)
-        .bind(sensitive)
-        .fetch_all(&mut *conn)
-        .await?
-        .into_iter()
-        .collect();
+    let query = sqlx::query_scalar(AssertSqlSafe(sql)).bind(ids).bind(perm.profile.id);
+    let query = if table == "note" {
+        let (kinds, sensitive_kinds) = visible_note_kinds(perm);
+        query.bind(kinds).bind(sensitive_kinds)
+    } else {
+        query.bind(perm.may_read_sensitive("read:records"))
+    };
+    let hidden_parents: HashSet<Uuid> = query.fetch_all(&mut *conn).await?.into_iter().collect();
     for (id, reason) in &mut candidates {
         if hidden_parents.contains(id) {
             **reason = None;
@@ -628,37 +683,54 @@ pub(crate) async fn redact_hidden_successor_reasons<'a>(
     Ok(())
 }
 
+fn visible_note_kinds(perm: &Permission) -> (Vec<&'static str>, Vec<&'static str>) {
+    let kinds = NOTE_KINDS.into_iter().chain(LEGACY_NOTE_KINDS);
+    (
+        kinds.clone().filter(|kind| perm.has(read_scope(kind))).collect(),
+        kinds.filter(|kind| perm.may_read_sensitive(read_scope(kind))).collect(),
+    )
+}
+
+fn visible_version_sql(table: &str) -> &'static str {
+    if table == "note" {
+        "kind = any($3) and (kind = any($4) or cardinality(sensitivity) = 0)"
+    } else {
+        "$3::bool or cardinality(sensitivity) = 0"
+    }
+}
+
 pub(crate) fn list_notes_sql(lifecycle: LifecycleFilter) -> String {
     let lifecycle_clause = match lifecycle {
         LifecycleFilter::Current => "status = 'current'",
         LifecycleFilter::History => "status in ('superseded', 'retracted')",
         LifecycleFilter::All => "status in ('current', 'superseded', 'retracted')",
     };
+    let visible_clause = visible_version_sql("note");
     format!(
         "select {NOTE_COLS} from note \
          where profile_id = $1 \
-           and ($2::bool or cardinality(sensitivity) = 0) \
-           and ($3::text is null or kind = $3) \
-           and ($4::uuid is null or visit_id = $4) \
+           and ({visible_clause}) \
+           and ($2::text is null or kind = $2) \
+           and ($5::uuid is null or visit_id = $5) \
            and {lifecycle_clause} \
-           and ($5::date is null or (coalesce(effective_at, recorded_at) at time zone 'UTC')::date >= $5) \
-           and ($6::date is null or (coalesce(effective_at, recorded_at) at time zone 'UTC')::date <= $6) \
+           and ($6::date is null or (coalesce(effective_at, recorded_at) at time zone 'UTC')::date >= $6) \
+           and ($7::date is null or (coalesce(effective_at, recorded_at) at time zone 'UTC')::date <= $7) \
          order by coalesce(effective_at, recorded_at) desc, id desc"
     )
 }
 
 /// List notes visible to `perm`, applying sensitivity gating before filtering.
 pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &NoteListFilter) -> Result<Vec<NoteRow>> {
-    require_records_read(perm)?;
+    require_note_read(perm)?;
     if let Some(kind) = filter.kind.as_deref() {
         check_no_nul("kind", kind)?;
     }
-    let include_sensitive = perm.may_read_sensitive("read:records");
-    if include_sensitive {
-        perm.record_read(&["read:records", "read:sensitive"]);
+    if filter.visit_id.is_some() && !perm.has("read:records") {
+        return Ok(Vec::new());
     }
+    let sensitive_records = perm.may_read_sensitive("read:records");
     if let Some(vid) = filter.visit_id
-        && !include_sensitive
+        && !sensitive_records
     {
         let visit_visible: bool = sqlx::query_scalar(
             "select exists( \
@@ -675,16 +747,21 @@ pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &Not
         }
     }
     let sql = list_notes_sql(filter.lifecycle);
+    let (kinds, sensitive_kinds) = visible_note_kinds(perm);
     let mut rows: Vec<NoteRow> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
         .bind(perm.profile.id)
-        .bind(include_sensitive)
         .bind(filter.kind.as_deref())
+        .bind(kinds)
+        .bind(sensitive_kinds)
         .bind(filter.visit_id)
         .bind(filter.from)
         .bind(filter.to)
         .fetch_all(&mut *conn)
         .await?;
 
+    for row in &rows {
+        record_note_read(perm, row);
+    }
     redact_linked_handles(&mut *conn, perm, &mut rows).await?;
     redact_supersedes(&mut *conn, perm, "note", rows.iter_mut().map(|row| &mut row.supersedes)).await?;
     redact_hidden_successor_reasons(
@@ -707,13 +784,18 @@ pub async fn quote_counts(conn: &mut PgConnection, perm: &Permission, note_ids: 
     Ok(counts)
 }
 
+fn record_note_read(perm: &Permission, row: &NoteRow) {
+    let scope = read_scope(&row.kind);
+    if row.is_sensitive() {
+        perm.record_read(&[scope, "read:sensitive"]);
+    } else {
+        perm.record_read(&[scope]);
+    }
+}
+
 /// Read one note and its read-time-gated quotes. Returns `None` if hidden or missing.
 pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid) -> Result<Option<NoteDetail>> {
-    require_records_read(perm)?;
-    let include_sensitive = perm.may_read_sensitive("read:records");
-    if include_sensitive {
-        perm.record_read(&["read:records", "read:sensitive"]);
-    }
+    require_note_read(perm)?;
     let sql = format!("select {NOTE_COLS} from note where id = $1 and profile_id = $2");
     let Some(mut row) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
         .bind(note_id)
@@ -723,9 +805,10 @@ pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid)
     else {
         return Ok(None);
     };
-    if row.is_sensitive() && !include_sensitive {
+    if !readable_note(perm, &row) {
         return Ok(None);
     }
+    record_note_read(perm, &row);
     redact_linked_handles(&mut *conn, perm, std::slice::from_mut(&mut row)).await?;
     redact_supersedes(&mut *conn, perm, "note", std::iter::once(&mut row.supersedes)).await?;
     redact_hidden_successor_reasons(
@@ -757,11 +840,7 @@ pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid)
 
 /// Walk the version chain (`supersedes`) of a note, omitting sensitive versions if unauthorized.
 pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: Uuid) -> Result<Vec<NoteRow>> {
-    require_records_read(perm)?;
-    let include_sensitive = perm.may_read_sensitive("read:records");
-    if include_sensitive {
-        perm.record_read(&["read:records", "read:sensitive"]);
-    }
+    require_note_read(perm)?;
     let mut chain = Vec::new();
     let mut current_id = Some(note_id);
     let mut seen = HashSet::new();
@@ -778,11 +857,13 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
         else {
             break;
         };
-        if id == note_id && row.is_sensitive() && !include_sensitive {
+        let visible = readable_note(perm, &row);
+        if id == note_id && !visible {
             break;
         }
         current_id = row.supersedes;
-        if !row.is_sensitive() || include_sensitive {
+        if visible {
+            record_note_read(perm, &row);
             chain.push(row);
         }
     }
@@ -810,6 +891,7 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
 /// (verifying `expected_supersedes` when supplied).
 pub async fn add_note(
     conn: &mut PgConnection,
+    blobs: &BlobStore,
     perm: &Permission,
     input: &NoteIn,
     src: &SrcRef,
@@ -825,10 +907,10 @@ pub async fn add_note(
     }
     let (title, sensitivity, relative_ids) = validate_note_input(input, false)?;
     if !sensitivity.is_empty() {
-        require_sensitive_write(perm)?;
+        require_sensitive_write(perm, &input.kind)?;
     }
     validate_links(&mut *conn, perm, input.visit_id, &relative_ids).await?;
-    let quote_docs = resolve_quote_documents(&mut *conn, perm, &input.quotes).await?;
+    let quote_docs = resolve_quote_documents(&mut *conn, blobs, perm, &input.quotes).await?;
 
     let mut supersedes: Option<Uuid> = None;
     if input.kind == "current_state" {
@@ -897,17 +979,26 @@ pub async fn add_note(
 
 /// Correct a current note by superseding it with a new immutable version.
 ///
-/// If `sensitivity_override` is `None`, the prior sensitivity labels are preserved so a correction
-/// cannot silently clear a protected label.
+pub struct NoteCorrection<'a> {
+    pub input: &'a NoteIn,
+    /// If absent, keep the prior sensitivity labels.
+    pub sensitivity_override: Option<&'a [String]>,
+    pub reason: &'a str,
+}
+
 pub async fn correct_note(
     conn: &mut PgConnection,
+    blobs: &BlobStore,
     perm: &Permission,
     note_id: Uuid,
-    input: &NoteIn,
-    sensitivity_override: Option<&[String]>,
+    correction: NoteCorrection<'_>,
     src: &SrcRef,
-    reason: &str,
 ) -> Result<NoteDetail> {
+    let NoteCorrection {
+        input,
+        sensitivity_override,
+        reason,
+    } = correction;
     let reason = validate_reason(reason)?;
     let sql = format!("select {NOTE_COLS} from note where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
@@ -917,10 +1008,7 @@ pub async fn correct_note(
     else {
         return Err(Error::NotFound("No such note.".into()));
     };
-    if old.profile_id != perm.profile.id {
-        return Err(Error::NotFound("No such note.".into()));
-    }
-    if old.is_sensitive() && !perm.own_only().may_read_sensitive("read:records") {
+    if old.profile_id != perm.profile.id || !readable_note(&perm.own_only(), &old) {
         return Err(Error::NotFound("No such note.".into()));
     }
     if old.status != "current" {
@@ -943,11 +1031,11 @@ pub async fn correct_note(
     let (title, sensitivity, relative_ids) = validate_note_input(&effective_input, allow_legacy)?;
 
     if !sensitivity.is_empty() {
-        require_sensitive_write(perm)?;
+        require_sensitive_write(perm, &input.kind)?;
     }
 
     validate_links(&mut *conn, perm, effective_input.visit_id, &relative_ids).await?;
-    let quote_docs = resolve_quote_documents(&mut *conn, perm, &effective_input.quotes).await?;
+    let quote_docs = resolve_quote_documents(&mut *conn, blobs, perm, &effective_input.quotes).await?;
 
     let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     lifecycle::mark_superseded(&mut *conn, "note", note_id, Some(&reason)).await?;
@@ -997,10 +1085,7 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
     else {
         return Err(Error::NotFound("No such note.".into()));
     };
-    if old.profile_id != perm.profile.id {
-        return Err(Error::NotFound("No such note.".into()));
-    }
-    if old.is_sensitive() && !perm.own_only().may_read_sensitive("read:records") {
+    if old.profile_id != perm.profile.id || !readable_note(&perm.own_only(), &old) {
         return Err(Error::NotFound("No such note.".into()));
     }
     if old.status != "current" {
@@ -1021,11 +1106,11 @@ mod tests {
         let current = list_notes_sql(LifecycleFilter::Current);
         assert!(current.contains("status = 'current'"), "{current}");
         assert!(
-            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date >= $5"),
+            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date >= $6"),
             "{current}"
         );
         assert!(
-            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date <= $6"),
+            current.contains("(coalesce(effective_at, recorded_at) at time zone 'UTC')::date <= $7"),
             "{current}"
         );
 

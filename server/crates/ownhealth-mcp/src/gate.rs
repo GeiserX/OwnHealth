@@ -177,12 +177,7 @@ pub(crate) async fn hidden_reasons_for(
         return Ok(out);
     }
     let pid = perm.profile.id;
-    let mut ids: Vec<String> = Vec::new();
-    for s in src_ids {
-        if !ids.contains(s) {
-            ids.push(s.clone());
-        }
-    }
+    let ids: Vec<&str> = src_ids.iter().map(String::as_str).collect();
     // the first reason wins, except that a foreign profile always wins
     fn hide(out: &mut HashMap<String, Why>, sid: &str, why: Why) {
         if !out.contains_key(sid) || why == Why::Foreign {
@@ -196,16 +191,16 @@ pub(crate) async fn hidden_reasons_for(
     };
     let foreign = |p: Option<Uuid>| p.is_some_and(|p| p != pid);
 
-    type SrcRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+    type SrcRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>, bool);
     let rows: Vec<SrcRow> = sqlx::query_as(
-        "select s.id, s.kind, s.profile_id, s.document_id, d.profile_id \
+        "select s.id, s.kind, s.profile_id, s.document_id, d.profile_id, s.document_detached \
          from src s left join document d on d.id = s.document_id where s.id = any($1)",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
-    for (id, kind, profile_id, doc_id, doc_profile_id) in rows {
-        if foreign(profile_id) || (doc_id.is_some() && doc_profile_id != Some(pid)) {
+    for (id, kind, profile_id, doc_id, doc_profile_id, detached) in rows {
+        if detached || foreign(profile_id) || (doc_id.is_some() && doc_profile_id != Some(pid)) {
             hide(&mut out, &id, Why::Foreign);
         }
         if kind == "genome_facts" {
@@ -283,7 +278,7 @@ pub(crate) async fn hidden_reasons_for(
     for (sid, profile_id, kind, sensitivity) in rows {
         if profile_id != pid {
             hide(&mut out, &sid, Why::Foreign);
-        } else if ownhealth_core::notes::NOTE_KINDS.contains(&kind.as_str()) {
+        } else if ownhealth_core::notes::read_scope(&kind) == "read:records" {
             if !perm.has("read:records") {
                 hide(&mut out, &sid, Why::PrivateRecordScope);
             } else if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
