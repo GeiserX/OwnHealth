@@ -1020,3 +1020,243 @@ async fn copied_journal_notes_keep_their_recorded_time() -> R {
     assert_eq!(after, before, "copied notes took the correction's time");
     Ok(())
 }
+
+#[tokio::test]
+async fn get_source_hides_provider_withheld_successor() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let withheld = synthetic_document(&w, "wearables", json!({"provider": "oura"})).await?;
+    let mut conn = w.conn().await?;
+    let v1_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(w.user("alex")))
+        },
+    )
+    .await?;
+    let v2_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(withheld),
+            ..SrcIn::manual(Some(w.user("alex")))
+        },
+    )
+    .await?;
+    let v1_id: Uuid = sqlx::query_scalar(
+        "insert into condition (profile_id, clinical_status, text, src_id, status, status_reason, fhir) \
+         values ($1, 'active', 'Synthetic baseline condition', $2, 'superseded', 'Synthetic Oura correction reason', '{}'::jsonb) \
+         returning id",
+    )
+    .bind(alex)
+    .bind(&v1_src)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into condition (profile_id, clinical_status, text, src_id, supersedes, fhir) \
+         values ($1, 'active', 'Synthetic updated condition', $2, $3, '{}'::jsonb)",
+    )
+    .bind(alex)
+    .bind(&v2_src)
+    .bind(v1_id)
+    .execute(&mut *conn)
+    .await?;
+    drop(conn);
+
+    let mcp = w
+        .connect(&w.tok_scopes(scopes(&["read:records", "read:wearables"])).await?)
+        .await?;
+    let missing = mcp
+        .call("get_source", json!({"src_id": "src_neverexisted"}))
+        .await?
+        .err();
+    let v2_err = mcp.call("get_source", json!({"src_id": v2_src})).await?.err();
+    assert_eq!(v2_err, missing);
+
+    let v1 = mcp.call("get_source", json!({"src_id": v1_src})).await?.ok();
+    assert_eq!(v1["data"]["status"], "superseded", "{v1}");
+    assert!(
+        v1["data"].get("superseded_by").is_none(),
+        "withheld successor handle leaked: {v1}"
+    );
+    assert!(
+        v1["data"].get("reason").is_none(),
+        "withheld successor reason leaked: {v1}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_source_uses_private_scope_for_new_notes_and_keeps_legacy_notes() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+
+    let v1_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(w.user("alex")))
+        },
+    )
+    .await?;
+    let v2_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(w.user("alex")))
+        },
+    )
+    .await?;
+    let legacy_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(w.user("alex")))
+        },
+    )
+    .await?;
+    let v1_id: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, body, author_kind, author_id, src_id, status, status_reason) \
+         values ($1, 'note', 'Synthetic note v1', 'person', $2, $3, 'superseded', 'Synthetic private note correction') \
+         returning id",
+    )
+    .bind(alex)
+    .bind(w.user("alex"))
+    .bind(&v1_src)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into note (profile_id, kind, body, author_kind, author_id, src_id, supersedes) \
+         values ($1, 'note', 'Synthetic note v2', 'person', $2, $3, $4)",
+    )
+    .bind(alex)
+    .bind(w.user("alex"))
+    .bind(&v2_src)
+    .bind(v1_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into note (profile_id, kind, body, author_kind, author_id, src_id) \
+         values ($1, 'priorities', 'Synthetic legacy priority', 'person', $2, $3)",
+    )
+    .bind(alex)
+    .bind(w.user("alex"))
+    .bind(&legacy_src)
+    .execute(&mut *conn)
+    .await?;
+    drop(conn);
+
+    let mcp = w.connect(&w.tok_scopes(scopes(&["read:summary"])).await?).await?;
+    let missing = mcp
+        .call("get_source", json!({"src_id": "src_neverexisted"}))
+        .await?
+        .err();
+    let hidden = mcp.call("get_source", json!({"src_id": v1_src})).await?.err();
+    assert_eq!(hidden, missing, "read:summary leaked private note source");
+
+    let legacy = mcp.call("get_source", json!({"src_id": legacy_src})).await?.ok();
+    assert_eq!(legacy["data"]["src_id"], legacy_src, "{legacy}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_source_keeps_superseded_reason_without_successor_row() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+
+    let ds_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            import_ref: Some("synthetic-genome-mcp-v1.json".into()),
+            ..SrcIn::new("genome_facts")
+        },
+    )
+    .await?;
+    let finding_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            import_ref: Some("synthetic-genome-mcp-v1.json".into()),
+            ..SrcIn::new("genome_facts")
+        },
+    )
+    .await?;
+    let ds_id: Uuid = sqlx::query_scalar(
+        "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob, build, owngenome_version, db_versions, src_id, status, status_reason) \
+         values ($1, 'SYNTH-SAMPLE-MCP', 'wgs', '1.0', decode('0002', 'hex'), decode('0002', 'hex'), 'GRCh38', '0.1.0', '{}'::jsonb, $2, 'superseded', 'a newer facts file for this sample') returning id",
+    )
+    .bind(alex)
+    .bind(&ds_src)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into genome_finding (profile_id, dataset_id, fact_id, category, gene, evidence, confidence, sensitive, adult_onset, status, status_reason, src_id, fact) \
+         values ($1, $2, 'f_0123456789abcdef', 'pgx', 'CYP2C19', 'E1', 'high', false, false, 'superseded', 're-run', $3, '{}'::jsonb)",
+    )
+    .bind(alex)
+    .bind(ds_id)
+    .bind(&finding_src)
+    .execute(&mut *conn)
+    .await?;
+    drop(conn);
+
+    let mcp = w.connect(&w.tok_scopes(scopes(&["read:genome"])).await?).await?;
+    let res = mcp.call("get_source", json!({"src_id": finding_src})).await?.ok();
+    assert_eq!(res["data"]["status"], "superseded", "{res}");
+    assert!(res["data"]["superseded_by"].is_null(), "{res}");
+    assert_eq!(res["data"]["reason"]["text"], "re-run", "{res}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_source_redacts_superseded_reason_when_successor_src_is_null() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let user = w.user("alex");
+    let mut conn = w.conn().await?;
+
+    let v1_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(user))
+        },
+    )
+    .await?;
+    let v1_id: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, body, author_kind, author_id, src_id, status, status_reason) \
+         values ($1, 'priorities', 'Synthetic legacy priority v1', 'person', $2, $3, 'superseded', 'Secret successor reason') returning id",
+    )
+    .bind(alex)
+    .bind(user)
+    .bind(&v1_src)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into note (profile_id, kind, body, author_kind, author_id, src_id, status, supersedes) \
+         values ($1, 'priorities', 'Synthetic legacy priority v2', 'person', $2, null, 'current', $3)",
+    )
+    .bind(alex)
+    .bind(user)
+    .bind(v1_id)
+    .execute(&mut *conn)
+    .await?;
+    drop(conn);
+
+    let mcp = w.connect(&w.tok_scopes(scopes(&["read:summary"])).await?).await?;
+    let res = mcp.call("get_source", json!({"src_id": v1_src})).await?.ok();
+    assert_eq!(res["data"]["status"], "superseded", "{res}");
+    assert!(
+        res["data"].get("superseded_by").is_none(),
+        "null-src successor must omit superseded_by: {res}"
+    );
+    assert!(
+        res["data"].get("status_reason").is_none(),
+        "null-src successor must redact status_reason: {res}"
+    );
+    Ok(())
+}

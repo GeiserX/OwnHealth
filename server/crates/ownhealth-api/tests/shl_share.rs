@@ -2032,3 +2032,55 @@ async fn a_link_with_no_lang_takes_a_registry_language() -> R {
     assert!(ownhealth_core::langs::LANGS.contains(&lang.as_str()));
     Ok(())
 }
+
+#[tokio::test]
+async fn doctor_summary_and_shared_health_links_exclude_cycle_records() -> R {
+    use ownhealth_ingest_pdf::textcheck::assert_text_layer;
+
+    let env = env().await?;
+    sqlx::query("update profile set genome_sensitive_ui = true where id = $1")
+        .bind(env.profile("alex"))
+        .execute(env.pool())
+        .await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let marker = "SyntheticCycleSentinel7f3a";
+    let cycle = alex
+        .post(
+            "/api/profiles/alex/cycle",
+            &json!({
+                "date": "2026-09-01", "flow": "medium", "note": marker,
+            }),
+        )
+        .await?;
+    assert_eq!(cycle.status, StatusCode::CREATED, "{:?}", cycle.json);
+    let id = cycle.json["id"].as_str().expect("cycle entry id");
+
+    let summary = alex
+        .post(
+            "/api/profiles/alex/summary.pdf",
+            &json!({
+                "lang": "en", "specialty": "gp", "include_sensitive": true,
+            }),
+        )
+        .await?;
+    assert_eq!(summary.status, StatusCode::OK, "{:?}", summary.json);
+    let text = assert_text_layer(&summary.bytes, |_| Ok(())).join("\n");
+    assert!(text.contains("Doctor summary"), "{text}");
+    assert!(!text.contains(marker), "{text}");
+    assert!(!text.contains(id), "{text}");
+    let audited: String =
+        sqlx::query_scalar("select args_summary from audit_event where tool = 'POST /api/profiles/{p}/summary.pdf'")
+            .fetch_one(env.pool())
+            .await?;
+    assert!(audited.contains("sensitive=1"), "{audited}");
+
+    // The Share links screen uses this SMART Health Link and its recipient view.
+    let (_, link) = share(&mut alex, "alex", json!({"lang": "en", "categories": ["read:records"]})).await?;
+    let plaintext = open(&env, &link, None).await?;
+    let bundle: Value = serde_json::from_slice(&plaintext)?;
+    assert_eq!(bundle["resourceType"], "Bundle");
+    let plaintext = String::from_utf8(plaintext)?;
+    assert!(!plaintext.contains(marker));
+    assert!(!plaintext.contains(id));
+    Ok(())
+}
