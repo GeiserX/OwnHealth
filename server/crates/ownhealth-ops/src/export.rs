@@ -585,7 +585,19 @@ pub async fn export_profile<W: Write + Seek>(
             .bind(profile_id)
             .fetch(&mut *conn);
         let mut n = 0u64;
-        while let Some(row) = rows.try_next().await? {
+        while let Some(mut row) = rows.try_next().await? {
+            if table == "src"
+                && let Some(obj) = row.as_object_mut()
+                && obj
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id))
+            {
+                obj.shift_remove("document_id");
+                obj.shift_remove("page_no");
+                obj.shift_remove("bbox");
+            }
             w.line(&path, &row)?;
             n += 1;
         }

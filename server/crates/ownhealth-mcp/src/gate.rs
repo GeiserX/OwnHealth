@@ -269,8 +269,8 @@ pub(crate) async fn hidden_reasons_for(
 
     // A manual observation and its optional journal note can share the observation's source.
     // get_source resolves that ID to the observation, so the attachment's scope is separate.
-    let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
-        "select n.src_id, n.profile_id, n.sensitivity from note n where n.src_id = any($1) \
+    let rows: Vec<(String, Uuid, String, Vec<String>)> = sqlx::query_as(
+        "select n.src_id, n.profile_id, n.kind, n.sensitivity from note n where n.src_id = any($1) \
          and (not $2 or n.attach_to is distinct from n.src_id or not exists \
               (select 1 from observation o where o.src_id = n.src_id and o.profile_id = n.profile_id))",
     )
@@ -278,13 +278,20 @@ pub(crate) async fn hidden_reasons_for(
     .bind(v2)
     .fetch_all(&mut *conn)
     .await?;
-    for (sid, profile_id, sensitivity) in rows {
+    for (sid, profile_id, kind, sensitivity) in rows {
         if profile_id != pid {
             hide(&mut out, &sid, Why::Foreign);
-        }
-        need(&mut out, &sid, "read:summary");
-        if !sensitivity.is_empty() && !perm.may_read_sensitive("read:summary") {
-            hide(&mut out, &sid, Why::Sensitive);
+        } else if ownhealth_core::notes::NOTE_KINDS.contains(&kind.as_str()) {
+            if !perm.has("read:records") {
+                hide(&mut out, &sid, Why::PrivateRecordScope);
+            } else if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
+                hide(&mut out, &sid, Why::Sensitive);
+            }
+        } else {
+            need(&mut out, &sid, "read:summary");
+            if !sensitivity.is_empty() && !perm.may_read_sensitive("read:summary") {
+                hide(&mut out, &sid, Why::Sensitive);
+            }
         }
     }
 

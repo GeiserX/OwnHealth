@@ -33,7 +33,7 @@ use ownhealth_ingest_structured::manual::{future as manual_future, refusal as ma
 use ownhealth_normalize as normalize;
 use ownhealth_rules::calc::cardio::{SMOKING, SMOKING_LOINC};
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -543,6 +543,43 @@ async fn records_out(
     rows: &[Map<String, Value>],
 ) -> Result<Vec<Value>, ApiError> {
     let mut out: Vec<Value> = rows.iter().map(|r| record_out(kind, r)).collect();
+    let superseded_ids: Vec<Uuid> = out
+        .iter()
+        .filter(|o| {
+            o.get("status").and_then(Value::as_str) == Some("superseded")
+                && !o.get("status_reason").is_none_or(Value::is_null)
+        })
+        .filter_map(|o| {
+            o.get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+        })
+        .collect();
+    if !superseded_ids.is_empty() {
+        let table = rec::table_of(kind)?;
+        let sensitive = perm.may_read_sensitive("read:records");
+        let sql = format!(
+            "select supersedes from {table} where supersedes = any($1) \
+             and (profile_id <> $2 or (not $3 and cardinality(sensitivity) > 0))"
+        );
+        let hidden: HashSet<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(&superseded_ids)
+            .bind(perm.profile.id)
+            .bind(sensitive)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+        for o in &mut out {
+            if o.get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_some_and(|id| hidden.contains(&id))
+            {
+                o["status_reason"] = Value::Null;
+            }
+        }
+    }
     if matches!(kind, "condition" | "allergy") {
         let ids: Vec<_> = rows
             .iter()

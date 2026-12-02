@@ -578,17 +578,15 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
         let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), profile_id).await?;
         let pdf = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
         let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), pdf)?;
-        let doc = create_document(
-            &mut tx,
-            &NewDocument::upload(
-                family.household_id,
-                Some(profile_id),
-                &sha,
-                "application/pdf",
-                pdf.len() as i64,
-            ),
-        )
-        .await?;
+        let mut new_doc = NewDocument::upload(
+            family.household_id,
+            Some(profile_id),
+            &sha,
+            "application/pdf",
+            pdf.len() as i64,
+        );
+        new_doc.pages = Some(1);
+        let doc = create_document(&mut tx, &new_doc).await?;
         let citation = create_src(
             &mut tx,
             &SrcIn {
@@ -669,17 +667,15 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
         let mut pdf = base_pdf.to_vec();
         pdf.extend_from_slice(format!("\n%synthetic-{idx}\n").as_bytes());
         let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &pdf)?;
-        let doc = create_document(
-            &mut tx,
-            &NewDocument::upload(
-                family.household_id,
-                Some(alex),
-                &sha,
-                "application/pdf",
-                pdf.len() as i64,
-            ),
-        )
-        .await?;
+        let mut new_doc = NewDocument::upload(
+            family.household_id,
+            Some(alex),
+            &sha,
+            "application/pdf",
+            pdf.len() as i64,
+        );
+        new_doc.pages = Some(1);
+        let doc = create_document(&mut tx, &new_doc).await?;
         let cit = create_src(
             &mut tx,
             &SrcIn {
@@ -772,6 +768,40 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
     assert!(
         !moved_prov.to_string().contains(&docs[1].to_string()),
         "moved document provenance leaked document id: {moved_prov}"
+    );
+
+    let srcs = ndjson(&read(&mut zip, "ownhealth/src.ndjson")?)?;
+    let find_src = |src_id: &str| {
+        srcs.iter()
+            .find(|s| s["id"] == json!(src_id))
+            .cloned()
+            .expect("src entry")
+    };
+    let staying_src = find_src(&cits[0]);
+    let moved_src = find_src(&cits[1]);
+    let retracted_src = find_src(&cits[2]);
+
+    assert_eq!(staying_src["document_id"], json!(docs[0].to_string()));
+    assert_eq!(staying_src["page_no"], json!(1));
+    assert!(staying_src.get("bbox").is_some_and(|v| !v.is_null()));
+    assert_eq!(retracted_src["document_id"], json!(docs[2].to_string()));
+
+    assert_eq!(moved_src["id"], json!(cits[1]));
+    assert!(
+        moved_src.get("document_id").is_none(),
+        "moved src row must omit document_id: {moved_src}"
+    );
+    assert!(
+        moved_src.get("page_no").is_none(),
+        "moved src row must omit page_no: {moved_src}"
+    );
+    assert!(
+        moved_src.get("bbox").is_none(),
+        "moved src row must omit bbox: {moved_src}"
+    );
+    assert!(
+        !moved_src.to_string().contains(&docs[1].to_string()),
+        "moved src row leaked document id: {moved_src}"
     );
     Ok(())
 }

@@ -267,8 +267,14 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                 .bind(fid)
                 .fetch_optional(&mut *call.conn)
                 .await?;
-            if let Some(by_src) = by.flatten() {
-                match authorize_source(call.conn, call.principal, call.majority, &by_src).await {
+            match by {
+                None => {
+                    data.insert("superseded_by".into(), Value::Null);
+                }
+                Some(None) => {
+                    successor_hidden = true;
+                }
+                Some(Some(by_src)) => match authorize_source(call.conn, call.principal, call.majority, &by_src).await {
                     Ok(_) => {
                         data.insert("superseded_by".into(), json!(by_src));
                     }
@@ -276,9 +282,7 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                         successor_hidden = true;
                     }
                     Err(err) => return Err(err),
-                }
-            } else {
-                data.insert("superseded_by".into(), Value::Null);
+                },
             }
         }
         if matches!(status, "retracted" | "superseded")

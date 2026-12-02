@@ -445,6 +445,12 @@ async fn resolve_quote_documents(
                 }
             }
             None => {
+                if pages.is_none() {
+                    return Err(Error::Invalid(format!(
+                        "quote page_no {} cannot be verified without document page metadata.",
+                        q.page_no
+                    )));
+                }
                 let has_pages: bool =
                     sqlx::query_scalar("select exists(select 1 from document_page where document_id = $1)")
                         .bind(doc_id)
@@ -594,9 +600,6 @@ pub(crate) async fn redact_hidden_successor_reasons<'a>(
     table: &'static str,
     rows: impl Iterator<Item = (Uuid, &'a str, &'a mut Option<String>)>,
 ) -> Result<()> {
-    if perm.may_read_sensitive("read:records") {
-        return Ok(());
-    }
     let mut candidates: Vec<(Uuid, &mut Option<String>)> = rows
         .filter_map(|(id, status, reason)| (status == "superseded" && reason.is_some()).then_some((id, reason)))
         .collect();
@@ -604,18 +607,21 @@ pub(crate) async fn redact_hidden_successor_reasons<'a>(
         return Ok(());
     }
     let ids: Vec<Uuid> = candidates.iter().map(|(id, _)| *id).collect();
+    let sensitive = perm.may_read_sensitive("read:records");
     let sql = format!(
-        "select supersedes from {table} where profile_id = $1 and supersedes = any($2)          and cardinality(sensitivity) = 0"
+        "select supersedes from {table} where supersedes = any($1) \
+         and (profile_id <> $2 or (not $3 and cardinality(sensitivity) > 0))"
     );
-    let visible_parents: HashSet<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
-        .bind(perm.profile.id)
+    let hidden_parents: HashSet<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
         .bind(ids)
+        .bind(perm.profile.id)
+        .bind(sensitive)
         .fetch_all(&mut *conn)
         .await?
         .into_iter()
         .collect();
     for (id, reason) in &mut candidates {
-        if !visible_parents.contains(id) {
+        if hidden_parents.contains(id) {
             **reason = None;
         }
     }

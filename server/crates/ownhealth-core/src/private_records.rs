@@ -537,11 +537,12 @@ const CYCLE_COLS: &str = "id, profile_id, entry_date, flow, pain, symptoms, note
                           supersedes, superseded_at, sensitivity";
 
 fn validate_cycle_entry(input: &CycleEntryIn) -> Result<(Option<String>, Vec<String>, Vec<String>)> {
-    let min_date = NaiveDate::from_ymd_opt(1, 1, 1).unwrap_or(NaiveDate::MIN);
-    let max_date = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap_or(NaiveDate::MAX);
-    if input.date < min_date || input.date > max_date {
+    // PostgreSQL `date` stores 4713 BC (-4712-01-01) through 5874897 AD; chrono::NaiveDate::MAX
+    // (+262142-12-31) sits inside PostgreSQL's upper bound.
+    let min_date = NaiveDate::from_ymd_opt(-4712, 1, 1).unwrap_or(NaiveDate::MIN);
+    if input.date < min_date {
         return Err(Error::Invalid(
-            "cycle date must be between 0001-01-01 and 9999-12-31.".into(),
+            "cycle date must be within the PostgreSQL date range (4713 BC to 5874897 AD).".into(),
         ));
     }
     if let Some(flow) = &input.flow

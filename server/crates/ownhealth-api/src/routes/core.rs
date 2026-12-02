@@ -287,14 +287,15 @@ async fn redact_hidden_source_fact_reasons(
             .bind(fid)
             .fetch_optional(&mut *conn)
             .await?;
-        let visible = match by.flatten() {
-            Some(by_src) => matches!(
+        let successor_hidden = match by {
+            None => false,
+            Some(None) => true,
+            Some(Some(by_src)) => !matches!(
                 authorize_http_source(&mut *conn, principal, &by_src).await?,
                 SourceAccess::Allowed(_)
             ),
-            None => false,
         };
-        if !visible {
+        if successor_hidden {
             fact.insert("status_reason".into(), Value::Null);
         }
     }

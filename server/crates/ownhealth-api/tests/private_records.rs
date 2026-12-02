@@ -160,8 +160,8 @@ async fn notes_lifecycle_current_state_quotes_and_sensitivity() -> R {
     // Seed a synthetic document + document_region src for a quote.
     let mut c = a.rt.pool.acquire().await?;
     let doc_id: Uuid = sqlx::query_scalar(
-        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status) \
-         values ($1, $2, $3, 'synthetic-note.pdf', 'application/pdf', 128, 'other', 'active') returning id",
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, $3, 'synthetic-note.pdf', 'application/pdf', 128, 1, 'other', 'active') returning id",
     )
     .bind(a.family.household_id)
     .bind(a.family.profile("alex"))
@@ -515,8 +515,8 @@ async fn quote_visibility_uses_canonical_document_sensitivity() -> R {
 
     let mut c = a.rt.pool.acquire().await?;
     let doc_id: Uuid = sqlx::query_scalar(
-        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status) \
-         values ($1, $2, $3, 'proc.pdf', 'application/pdf', 128, 'other', 'active') returning id",
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, $3, 'proc.pdf', 'application/pdf', 128, 1, 'other', 'active') returning id",
     )
     .bind(a.family.household_id)
     .bind(a.family.profile("alex"))
@@ -1460,8 +1460,8 @@ async fn quoted_note(a: &App, doc_type: &str, flags: Value) -> anyhow::Result<(U
         a.rt.blobs
             .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), &bytes)?;
     let doc_id: Uuid = sqlx::query_scalar(
-        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, status, flags) \
-         values ($1, $2, decode($3, 'hex'), 'synthetic-quote.pdf', 'application/pdf', $6, $4, 'active', $5) returning id",
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status, flags) \
+         values ($1, $2, decode($3, 'hex'), 'synthetic-quote.pdf', 'application/pdf', $6, 1, $4, 'active', $5) returning id",
     )
     .bind(a.family.household_id)
     .bind(profile_id)
@@ -2578,6 +2578,48 @@ async fn cycle_entry_rejects_out_of_range_date_and_allows_historical() -> R {
     )
     .await?;
     assert_eq!(st, StatusCode::CREATED, "{corr}");
+
+    // PostgreSQL real date boundaries: 4713 BC (-4712-01-01) through 5874897 AD (chrono NaiveDate::MAX).
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "-4713-12-31", "flow": "light"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (st, bc_ok) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "-4712-01-01", "flow": "light"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{bc_ok}");
+
+    let (st, far_future) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "+10000-01-01", "flow": "light"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{far_future}");
+    let future_id = far_future["id"].as_str().expect("future cycle id");
+
+    let (st, far_future_corr) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/cycle/{future_id}/correct"),
+        Some(json!({"date": "+10000-01-02", "flow": "medium", "reason": "Synthetic far-future correction"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{far_future_corr}");
     Ok(())
 }
 
@@ -2607,5 +2649,313 @@ async fn http_source_hides_same_profile_lab_citation_without_read_labs() -> R {
 
     let (ok_status, ok_body) = req_as(&a, "alex", Method::GET, &format!("/sources/{lab_src}"), None).await?;
     assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn clinical_record_detail_and_history_redact_hidden_successor_reason() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+
+    let (st, v1) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/records/condition",
+        Some(json!({"text": "Synthetic baseline condition", "clinical_status": "active"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{v1}");
+    let v1_id = v1["id"].as_str().expect("v1 id");
+    let v1_src = v1["src"].as_str().expect("v1 src");
+
+    let (st, v2) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/records/condition/{v1_id}/correct"),
+        Some(json!({
+            "text": "Synthetic protected condition",
+            "clinical_status": "active",
+            "sensitivity": ["mental_health"],
+            "reason": "Synthetic protected diagnosis update"
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{v2}");
+
+    // Caregiver with read:records only (no read:sensitive): source, v1 detail, and ?history=true all omit the reason.
+    let (st, src_body) = req_as(&a, "sam", Method::GET, &format!("/sources/{v1_src}"), None).await?;
+    assert_eq!(st, StatusCode::OK, "{src_body}");
+    assert!(src_body["facts"][0]["status_reason"].is_null(), "{src_body}");
+
+    let (st, detail) = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/records/condition/{v1_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["status"], "superseded", "{detail}");
+    assert!(
+        detail["status_reason"].is_null(),
+        "v1 detail leaked hidden successor reason: {detail}"
+    );
+
+    let (st, hist) = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        "/profiles/alex/records/condition?history=true",
+        None,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{hist}");
+    let items = hist["items"].as_array().expect("items");
+    let v1_item = items.iter().find(|i| i["id"] == v1_id).expect("v1 in history");
+    assert!(
+        v1_item["status_reason"].is_null(),
+        "history leaked hidden successor reason: {v1_item}"
+    );
+
+    // Owner still sees the reason in detail and history.
+    let (st, owner_detail) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        &format!("/profiles/alex/records/condition/{v1_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{owner_detail}");
+    assert_eq!(owner_detail["status_reason"], "Synthetic protected diagnosis update");
+
+    let (st, owner_hist) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        "/profiles/alex/records/condition?history=true",
+        None,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{owner_hist}");
+    let owner_v1 = owner_hist["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|i| i["id"] == v1_id)
+        .expect("v1 in owner history");
+    assert_eq!(owner_v1["status_reason"], "Synthetic protected diagnosis update");
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_summary_only_cannot_read_private_note_source_but_keeps_legacy_notes() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let a = app().await?;
+    let mut c = a.rt.pool.acquire().await?;
+    sqlx::query(
+        "insert into profile_grant (user_id, profile_id, role, categories) \
+         values ($1, $2, 'caregiver', array['read:summary']) \
+         on conflict (user_id, profile_id) do update \
+         set role = 'caregiver', categories = array['read:summary']",
+    )
+    .bind(a.family.user("sam"))
+    .bind(a.family.profile("alex"))
+    .execute(&mut *c)
+    .await?;
+
+    let (st, n1) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "note", "body": "Synthetic private note v1"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{n1}");
+    let n1_id = n1["id"].as_str().expect("n1 id");
+    let n1_src = n1["src"].as_str().expect("n1 src");
+
+    let (st, n2) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{n1_id}/correct"),
+        Some(json!({
+            "kind": "note",
+            "body": "Synthetic private note v2",
+            "reason": "Synthetic private note correction"
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{n2}");
+
+    // Seed a legacy priorities note on Alex.
+    let legacy_src = create_src(
+        &mut c,
+        &SrcIn {
+            profile_id: Some(a.family.profile("alex")),
+            ..SrcIn::manual(Some(a.family.user("alex")))
+        },
+    )
+    .await?;
+    sqlx::query(
+        "insert into note (profile_id, kind, body, author_kind, author_id, src_id) \
+         values ($1, 'priorities', 'Synthetic legacy priority', 'person', $2, $3)",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(a.family.user("alex"))
+    .bind(&legacy_src)
+    .execute(&mut *c)
+    .await?;
+    drop(c);
+
+    // Sam (read:summary only) cannot open the note endpoint or its source lookup.
+    let (st, _) = req_as(&a, "sam", Method::GET, &format!("/profiles/alex/notes/{n1_id}"), None).await?;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let missing = req_as(&a, "sam", Method::GET, "/sources/src_neverexisted", None).await?;
+    let hidden = req_as(&a, "sam", Method::GET, &format!("/sources/{n1_src}"), None).await?;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(hidden, missing, "read:summary leaked private note source: {hidden:?}");
+
+    // Legacy note source remains readable with read:summary.
+    let (st, legacy_body) = req_as(&a, "sam", Method::GET, &format!("/sources/{legacy_src}"), None).await?;
+    assert_eq!(st, StatusCode::OK, "{legacy_body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_source_keeps_superseded_reason_without_successor_row() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut c = a.rt.pool.acquire().await?;
+
+    let ds_src = create_src(
+        &mut c,
+        &SrcIn {
+            profile_id: Some(alex),
+            import_ref: Some("synthetic-genome-v1.json".into()),
+            ..SrcIn::new("genome_facts")
+        },
+    )
+    .await?;
+    let finding_src = create_src(
+        &mut c,
+        &SrcIn {
+            profile_id: Some(alex),
+            import_ref: Some("synthetic-genome-v1.json".into()),
+            ..SrcIn::new("genome_facts")
+        },
+    )
+    .await?;
+    let ds_id: Uuid = sqlx::query_scalar(
+        "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob, build, owngenome_version, db_versions, src_id, status, status_reason) \
+         values ($1, 'SYNTH-SAMPLE-1', 'wgs', '1.0', decode('0001', 'hex'), decode('0001', 'hex'), 'GRCh38', '0.1.0', '{}'::jsonb, $2, 'superseded', 'a newer facts file for this sample') returning id",
+    )
+    .bind(alex)
+    .bind(&ds_src)
+    .fetch_one(&mut *c)
+    .await?;
+    sqlx::query(
+        "insert into genome_finding (profile_id, dataset_id, fact_id, category, gene, evidence, confidence, sensitive, adult_onset, status, status_reason, src_id, fact) \
+         values ($1, $2, 'f_0123456789abcdef', 'pgx', 'CYP2C19', 'E1', 'high', false, false, 'superseded', 're-run', $3, '{}'::jsonb)",
+    )
+    .bind(alex)
+    .bind(ds_id)
+    .bind(&finding_src)
+    .execute(&mut *c)
+    .await?;
+    drop(c);
+
+    let (st, body) = req_as(&a, "alex", Method::GET, &format!("/sources/{finding_src}"), None).await?;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["facts"][0]["status"], "superseded", "{body}");
+    assert_eq!(
+        body["facts"][0]["status_reason"], "re-run",
+        "HTTP dropped supersession reason when there is no successor row: {body}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_quotes_require_page_evidence_on_create_and_correct() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+    bytes.extend_from_slice(b"\n% unparsed null-pages fixture\n");
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), &bytes)?;
+    let doc_id: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'unparsed.pdf', 'application/pdf', $4, null, 'other', 'active') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(profile_id)
+    .bind(sha)
+    .bind(i64::try_from(bytes.len())?)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let src_id = create_src(
+        &mut *a.rt.pool.acquire().await?,
+        &SrcIn {
+            profile_id: Some(profile_id),
+            document_id: Some(doc_id),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+
+    // Page 999 cannot be checked when document.pages is NULL and no document_page rows exist.
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note",
+            "body": "Synthetic note",
+            "quotes": [{"src_id": src_id, "page_no": 999, "quoted_text": "Unverifiable page"}]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (st, created) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "note", "body": "Synthetic note without quote"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let note_id = created["id"].as_str().expect("note id");
+
+    let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{note_id}/correct"),
+        Some(json!({
+            "kind": "note",
+            "body": "Corrected note",
+            "reason": "Synthetic fix",
+            "quotes": [{"src_id": src_id, "page_no": 999, "quoted_text": "Unverifiable page"}]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     Ok(())
 }
