@@ -487,6 +487,7 @@ pub async fn removal_lock(conn: &mut sqlx::PgConnection, wait: bool) -> Result<b
 /// removal check of [`remove_unheld_upload`], built from this list, counts every row a backup counts.
 pub const HOLDERS: &[(&str, &[&str], &str, &str)] = &[
     ("document", &["blob_sha256"], "profile_id::text", "true"),
+    ("family_ancestor_document", &["blob_sha256"], "null::text", "true"),
     (
         "document_page",
         &["words_blob", "image_blob"],
