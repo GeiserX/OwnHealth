@@ -2902,7 +2902,7 @@ async fn hidden_shared_pedigree_links_do_not_use_emergency_scope() -> R {
     let pedigree_uses = bg.uses(emergency).await?;
     {
         let mut conn = bg.env.pool().acquire().await?;
-        ancestors::link_descendant(&mut conn, &sensitive, alex, "GGRMTH", sam_id, &src(alex)).await?;
+        ancestors::link_descendant(&mut conn, &sensitive, alex, "GGRMTH", true, sam_id, &src(alex)).await?;
     }
     let family_after = sam.get("/api/profiles/alex/family").await?;
     let family_after_uses = bg.uses(emergency).await?;

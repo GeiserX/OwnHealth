@@ -1607,23 +1607,32 @@ async fn accept_family_item(
         .cloned()
         .unwrap_or_default();
     let received = data.clone();
+    let mut recorded_death_age = None;
     // a reviewer edits columns, never the resource itself
     if let Some(Value::Object(e)) = edits {
+        let mut take_recorded_death_age = |data: &mut serde_json::Map<String, Value>| {
+            if !e.contains_key("death_age") && recorded_death_age.is_none() {
+                recorded_death_age = data
+                    .shift_remove("death_age")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| i32::try_from(v).ok());
+            }
+        };
         if e.contains_key("born_year") && !e.contains_key("born_date") && e.get("born_year") != data.get("born_year") {
             data.shift_remove("born_date");
             data.shift_remove("born_precision");
+            take_recorded_death_age(&mut data);
         }
         if e.contains_key("born_date") && e.get("born_date") != data.get("born_date") {
             if !e.contains_key("born_year") {
                 data.shift_remove("born_year");
             }
             data.shift_remove("born_precision");
+            take_recorded_death_age(&mut data);
         }
         if e.contains_key("death_date") && e.get("death_date") != data.get("death_date") {
             data.shift_remove("death_precision");
-            if !e.contains_key("death_age") {
-                data.shift_remove("death_age");
-            }
+            take_recorded_death_age(&mut data);
         }
         data.extend(
             e.iter()
@@ -1636,6 +1645,11 @@ async fn accept_family_item(
         data.shift_remove("fhir");
     }
     let member: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;
+    let member = if recorded_death_age.is_some() {
+        member.normalized_with_recorded_death_age(recorded_death_age)?
+    } else {
+        member
+    };
     let src = SrcRef::New(held_src(payload, user_id)?);
     let shared_import = member.deceased && received.get("fhir").is_some_and(family::ancestors::tagged);
     lock_versions(conn, member.profile_id).await?;

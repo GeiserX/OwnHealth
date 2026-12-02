@@ -1858,3 +1858,367 @@ async fn the_staged_evidence_picker_audits_its_returned_ids() -> R {
     assert_eq!(audited, vec![vec![staged.to_string()]]);
     Ok(())
 }
+
+fn evidence_body() -> &'static str {
+    "--fictional-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"register.txt\"\r\n\r\n\
+     Fictional register page\r\n--fictional-boundary--\r\n"
+}
+
+async fn evidence_request(a: &App, uri: &str, body: Body) -> anyhow::Result<Request<Body>> {
+    let mut conn = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut conn, a.family.user("alex"), None, None, "passkey").await?;
+    Ok(Request::post(uri)
+        .header(header::COOKIE, format!("{COOKIE}={secret}"))
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=fictional-boundary")
+        .body(body)?)
+}
+
+#[tokio::test]
+async fn both_evidence_uploads_reject_an_invalid_sensitivity_flag() -> R {
+    let a = app().await?;
+    let (member, initial, _) = shared_with_evidence(&a).await?;
+    let member = member["id"].as_str().expect("shared member ID");
+    let paths = [
+        "/profiles/alex/family/evidence".to_string(),
+        format!("/profiles/alex/family/{member}/documents"),
+    ];
+    let router = ownhealth_api::router().with_state(a.rt.clone());
+    let mut statuses = Vec::new();
+    for path in &paths {
+        for query in [
+            "sensitive=TRUE",
+            "sensitive=unrecognized",
+            "sensitive=true&sensitive=false",
+        ] {
+            let uri = format!("{path}?{query}");
+            let request = evidence_request(&a, &uri, Body::from(evidence_body())).await?;
+            statuses.push(router.clone().oneshot(request).await?.status());
+        }
+    }
+    assert_eq!(statuses, vec![StatusCode::BAD_REQUEST; 6]);
+    let saved: Vec<Uuid> = sqlx::query_scalar("select id from family_ancestor_document")
+        .fetch_all(&a.db.pool)
+        .await?;
+    assert_eq!(saved, vec![initial]);
+
+    for path in paths {
+        for (query, expected) in [("", false), ("?sensitive=false", false), ("?sensitive=true", true)] {
+            let uri = format!("{path}{query}");
+            let request = evidence_request(&a, &uri, Body::from(evidence_body())).await?;
+            let response = router.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024).await?;
+            let row: Value = serde_json::from_slice(&bytes)?;
+            let id: Uuid = row["id"].as_str().expect("evidence ID").parse()?;
+            let sensitive: bool = sqlx::query_scalar("select sensitivity from family_ancestor_document where id = $1")
+                .bind(id)
+                .fetch_one(&a.db.pool)
+                .await?;
+            assert_eq!(sensitive, expected);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_paused_evidence_upload_does_not_lock_the_profile_or_ancestor() -> R {
+    use axum::body::Bytes;
+    use std::{convert::Infallible, time::Duration};
+    use tokio::sync::oneshot;
+
+    let a = app().await?;
+    let (row, _, _) = shared_with_evidence(&a).await?;
+    let member: Uuid = row["id"].as_str().expect("shared member ID").parse()?;
+    let ancestor: Uuid = sqlx::query_scalar("select ancestor_id from family_member where id = $1")
+        .bind(member)
+        .fetch_one(&a.db.pool)
+        .await?;
+    let (polled, polling) = oneshot::channel();
+    let (send_body, body_ready) = oneshot::channel();
+    let body = Body::from_stream(futures::stream::once(async move {
+        let _ = polled.send(());
+        body_ready.await.expect("resume multipart body");
+        Ok::<_, Infallible>(Bytes::from_static(evidence_body().as_bytes()))
+    }));
+    let uri = format!("/profiles/alex/family/{member}/documents");
+    let req = evidence_request(&a, &uri, body).await?;
+    let router = ownhealth_api::router().with_state(a.rt.clone());
+    let response = tokio::spawn(router.oneshot(req));
+    tokio::time::timeout(Duration::from_secs(5), polling).await??;
+
+    let locking = sqlx::query(
+        "select p.id, a.id from profile p cross join family_ancestor a
+         where p.id = $1 and a.id = $2 for no key update of p, a nowait",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(ancestor)
+    .execute(&a.db.pool)
+    .await;
+    let _ = send_body.send(());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), response).await???.status(),
+        StatusCode::CREATED
+    );
+    assert!(
+        locking.is_ok(),
+        "upload is waiting for request bytes with mutation locks held: {locking:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sharing_rechecks_the_source_sensitivity_after_locking_the_ancestor() -> R {
+    use std::time::Duration;
+
+    let a = app().await?;
+    let (row, _, _) = shared_with_evidence(&a).await?;
+    share_with_sam_as_editor(&a, &row).await?;
+    let alex = a.family.profile("alex");
+    let actor = a.family.user("sam");
+    let member: Uuid = row["id"].as_str().expect("shared member ID").parse()?;
+    let uri = format!("/profiles/alex/family/{member}/descendants");
+    let mut conn = a.rt.pool.acquire().await?;
+    let recipient =
+        ownhealth_core::access::create_user(&mut conn, a.family.household_id, "Neri Loom", "en", None).await?;
+    let target = ownhealth_core::access::create_profile(
+        &mut conn,
+        &ownhealth_core::access::ProfileIn {
+            household_id: a.family.household_id,
+            slug: "neri".into(),
+            display_name: "Neri Loom".into(),
+            user_id: Some(recipient),
+            ..ownhealth_core::access::ProfileIn::default()
+        },
+    )
+    .await?;
+    let payload = json!({"profile":target, "relationship":"GGRFTH"});
+    set_grant(
+        &mut conn,
+        actor,
+        alex,
+        "caregiver",
+        Some(&scope_set(["read:records"])),
+        None,
+        None,
+    )
+    .await?;
+    let secret = create_session(&mut conn, actor, None, None, "passkey").await?;
+    drop(conn);
+
+    let mut tx = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let source = family::get(&mut tx, member).await?.expect("source link");
+    let mut corrected = MemberIn::new(alex, &source.relationship);
+    corrected.deceased = true;
+    corrected.sensitivity = vec!["mental_health".into()];
+    family::ancestors::correct(&mut tx, &source, &corrected, a.family.user("alex")).await?;
+
+    let rt = a.rt.clone();
+    let actor_uri = uri.clone();
+    let actor_payload = payload.clone();
+    let share =
+        tokio::spawn(async move { send_with_secret(rt, secret, "POST", &actor_uri, Some(actor_payload)).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid))
+                 and query like '%from family_ancestor%for no key update%')",
+            )
+            .bind(blocker)
+            .fetch_one(&a.db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await??;
+    tx.commit().await?;
+
+    let raced = tokio::time::timeout(Duration::from_secs(5), share).await???;
+    let hidden = send(&a, "sam", "POST", &uri, Some(payload)).await?;
+    assert_eq!(hidden.0, StatusCode::NOT_FOUND);
+    assert_eq!(raced, hidden, "share exposed a revision the caller cannot read");
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from family_member where ancestor_id = $1 and status = 'current'",
+            source.ancestor_id.expect("ancestor")
+        )
+        .await?,
+        2,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_download_audits_the_evidence_id() -> R {
+    let a = app().await?;
+    let (row, first, _) = shared_with_evidence(&a).await?;
+    let link = row["id"].as_str().expect("shared member ID");
+    let uri = format!("/profiles/alex/family/{link}/documents");
+    let request = evidence_request(&a, &uri, Body::from(evidence_body())).await?;
+    let response = ownhealth_api::router()
+        .with_state(a.rt.clone())
+        .oneshot(request)
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let second: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024).await?)?;
+
+    for id in [
+        first.to_string(),
+        second["id"].as_str().expect("evidence ID").to_string(),
+    ] {
+        assert_eq!(
+            send(&a, "alex", "GET", &format!("{uri}/{id}"), None).await?.0,
+            StatusCode::OK
+        );
+    }
+    let events: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "select resource_type, resource_ids from audit_event where profile_id = $1
+         and action = 'read' and tool = 'family' order by id",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_all(&a.db.pool)
+    .await?;
+    assert_eq!(
+        events,
+        vec![
+            ("family_ancestor_document".into(), vec![first.to_string()]),
+            (
+                "family_ancestor_document".into(),
+                vec![second["id"].as_str().expect("evidence ID").to_owned()]
+            ),
+        ],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_existing_descendant_link_rejects_a_different_relationship() -> R {
+    let a = app().await?;
+    let (row, _, _) = shared_with_evidence(&a).await?;
+    let member = row["id"].as_str().expect("shared member ID");
+    let uri = format!("/profiles/alex/family/{member}/descendants");
+    let body = json!({"profile": "sam", "relationship":"GGRFTH"});
+    for _ in 0..2 {
+        assert_eq!(
+            send(&a, "alex", "POST", &uri, Some(body.clone())).await?.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    let (status, response) = send(
+        &a,
+        "alex",
+        "POST",
+        &uri,
+        Some(json!({"profile":"sam", "relationship":"GGRMTH", "editor":true})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    let (_, family) = send(&a, "sam", "GET", "/profiles/sam/family", None).await?;
+    assert_eq!(family["items"][0]["relationship"], "GGRFTH");
+    assert_eq!(family["items"][0]["can_edit_shared"], false);
+    assert_eq!(family["items"].as_array().expect("descendant links").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_reviewer_can_retry_an_accepted_evidence_detach_through_http() -> R {
+    use ownhealth_core::review::{self, ReviewItemIn};
+
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let (row, doc, _) = shared_with_evidence(&a).await?;
+    let link: Uuid = row["id"].as_str().expect("shared member ID").parse()?;
+    let alex = a.family.profile("alex");
+    let mut conn = a.db.pool.acquire().await?;
+    let item = review::create_item(
+        &mut conn,
+        &ReviewItemIn {
+            kind: review::MCP_CHANGE_KIND.into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(alex),
+            payload: json!({
+                "draft": {
+                    "record_kind":"family_member", "op":"correct",
+                    "target":{"id":link,"version":"fictional proposal version"},
+                    "reason":"Fictional register cleanup",
+                    "fields":{"detach_document_ids":[doc]},
+                },
+                "category":"read:records", "sensitive":false, "manage":false, "checks":[],
+                "previous_fields":{}, "required_documents":[doc],
+            }),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    let item = review::get_item(&mut conn, item).await?.expect("review proposal");
+    drop(conn);
+
+    let family_route = format!("/profiles/alex/family/{link}");
+    let (status, _) = send(&a, "alex", "PUT", &family_route, Some(json!({
+        "relationship":"GGRFTH", "deceased":true, "detach_document_ids":[doc], "shared_revision":row["shared_revision"],
+    }))).await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut conn = a.db.pool.acquire().await?;
+    review::mark_mcp_change_accepted(&mut conn, &item, a.family.user("alex"), &[link]).await?;
+    drop(conn);
+
+    let uri = format!("/review/{}/accept", item.id);
+    let (status, receipt) = send(&a, "alex", "POST", &uri, Some(json!({}))).await?;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt, json!({"id":item.id, "status":"accepted", "result_ids":[link]}));
+    assert_eq!(
+        send(&a, "alex", "GET", &format!("{family_route}/documents/{doc}"), None)
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&a, "alex", "GET", &format!("/review/{}", item.id), None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(send(&a, "alex", "DELETE", &family_route, None).await?.0, StatusCode::OK);
+    assert_eq!(
+        send(&a, "alex", "POST", &uri, Some(json!({}))).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn staging_evidence_waits_for_profile_deletion_before_retaining_bytes() -> R {
+    use std::time::Duration;
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let request = evidence_request(&a, "/profiles/alex/family/evidence", Body::from(evidence_body())).await?;
+    let mut tx = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(profile)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let router = ownhealth_api::router().with_state(a.rt.clone());
+    let mut upload = tokio::spawn(router.oneshot(request));
+    tokio::select! {
+        result = &mut upload => anyhow::bail!("staged upload completed ahead of deletion: {}", result??.status()),
+        waiting = wait_for_profile_lock_wait(&a.db.pool, blocker) => waiting?,
+    }
+    ownhealth_auth::household::delete_profile(&mut tx, profile).await?;
+    tx.commit().await?;
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), upload).await???.status(),
+        StatusCode::NOT_FOUND
+    );
+    let keys: i64 = sqlx::query_scalar("select count(*) from pending_key where wrapped_dek is not null")
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(keys, 0);
+    Ok(())
+}

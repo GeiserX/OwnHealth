@@ -1084,6 +1084,12 @@ async fn prepare_member(
         Some(_) => return Err(v2::bad_input().into()),
         None => old.as_ref().map(|r| r.relationship.clone()).ok_or_else(v2::bad_input)?,
     };
+    if old
+        .as_ref()
+        .is_some_and(|row| row.ancestor_id.is_some() && row.relationship != relationship)
+    {
+        return Err(v2::bad_input().into());
+    }
     let display_name = match patch.get("display_name") {
         Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -1138,13 +1144,10 @@ async fn prepare_member(
         Some(_) => return Err(v2::bad_input().into()),
         None => old.as_ref().is_some_and(|r| r.deceased),
     };
-    let death_age = optional_field(
-        patch,
-        "death_age",
-        visible_old
-            .filter(|row| row.death_date == death_date && (death_date.is_none() || row.born_date == born_date))
-            .and_then(|row| row.death_age),
-    )?;
+    let death_age = optional_field(patch, "death_age", None)?;
+    let recorded_death_age = visible_old
+        .filter(|_| !patch.contains_key("death_age"))
+        .and_then(|row| row.death_age);
     let conditions = match patch.get("conditions") {
         Some(v) => parse_conditions(v)?,
         None => {
@@ -1202,7 +1205,7 @@ async fn prepare_member(
         sensitivity: sensitivity.clone(),
         fhir: None,
     }
-    .normalized()
+    .normalized_with_recorded_death_age(recorded_death_age)
     .map_err(|_| v2::bad_input())?;
 
     let existing_shared = old.as_ref().is_some_and(|row| row.ancestor_id.is_some());

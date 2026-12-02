@@ -843,10 +843,15 @@ async fn share_ancestor(
         &member,
         target.id,
         &input.relationship,
+        perm.may_read_sensitive("read:records"),
         user,
         &src(&caller.0, target.id),
     )
-    .await?;
+    .await
+    .map_err(|err| match err {
+        ownhealth_core::Error::NotFound(_) => unknown(),
+        other => other.into(),
+    })?;
     if let Some(edit) = input.editor {
         ancestors::set_editor(&mut tx, ancestor, user, target.id, edit).await?;
     }
@@ -869,13 +874,20 @@ async fn shared_for(conn: &mut PgConnection, perm: &Permission, raw: &str) -> Re
         .ok_or_else(unknown)
 }
 
+#[derive(serde::Deserialize)]
+struct EvidenceQuery {
+    #[serde(default)]
+    sensitive: bool,
+}
+
 async fn upload_ancestor_document(
     State(rt): State<Runtime>,
     caller: Caller,
     Path((p, id)): Path<(String, String)>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
-    mut multipart: Multipart,
+    Query(EvidenceQuery { sensitive }): Query<EvidenceQuery>,
+    multipart: Multipart,
 ) -> Answer {
+    let upload = read_evidence_upload(multipart).await?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller
         .require(&mut tx, &p, Some("read:records"), Some("write"))
@@ -887,11 +899,10 @@ async fn upload_ancestor_document(
     ancestors::lock(&mut tx, &[ancestor]).await?;
     let member = shared_for(&mut tx, &perm, &id).await?;
     let user = caller.0.user_id.ok_or_else(unknown)?;
-    let sensitive = query.get("sensitive").is_some_and(|s| s == "true");
     if (sensitive && !perm.may_read_sensitive("read:records")) || !ancestors::can_edit(&mut tx, ancestor, user).await? {
         return Err(unknown());
     }
-    let result = store_ancestor_document(&rt, &mut tx, &mut multipart, Some(ancestor), None, user, sensitive).await?;
+    let result = store_ancestor_document(&rt, &mut tx, upload, Some(ancestor), None, user, sensitive).await?;
     audit(&mut tx, &caller.0, &perm, "write", &[member.id.to_string()]).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!(result))))
@@ -927,42 +938,35 @@ async fn stage_ancestor_document(
     State(rt): State<Runtime>,
     caller: Caller,
     Path(p): Path<String>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
-    mut multipart: Multipart,
+    Query(EvidenceQuery { sensitive }): Query<EvidenceQuery>,
+    multipart: Multipart,
 ) -> Answer {
+    let upload = read_evidence_upload(multipart).await?;
     let mut tx = rt.pool.begin().await?;
     let own = caller
         .require(&mut tx, &p, Some("read:records"), Some("write"))
         .await?
         .own_only();
-    let sensitive = query.get("sensitive").is_some_and(|flag| flag == "true");
     if !own.has("read:records") || (sensitive && !own.may_read_sensitive("read:records")) {
         return Err(unknown());
     }
     let user = caller.0.user_id.ok_or_else(unknown)?;
-    let result = store_ancestor_document(
-        &rt,
-        &mut tx,
-        &mut multipart,
-        None,
-        Some(own.profile.id),
-        user,
-        sensitive,
-    )
-    .await?;
+    sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for share")
+        .bind(own.profile.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(unknown)?;
+    let result = store_ancestor_document(&rt, &mut tx, upload, None, Some(own.profile.id), user, sensitive).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!(result))))
 }
 
-async fn store_ancestor_document(
-    rt: &Runtime,
-    conn: &mut PgConnection,
-    multipart: &mut Multipart,
-    ancestor: Option<Uuid>,
-    staged_profile: Option<Uuid>,
-    user: Uuid,
-    sensitive: bool,
-) -> Result<FamilyDocument, ApiError> {
+struct EvidenceUpload {
+    filename: Option<String>,
+    bytes: axum::body::Bytes,
+}
+
+async fn read_evidence_upload(mut multipart: Multipart) -> Result<EvidenceUpload, ApiError> {
     let field = multipart
         .next_field()
         .await
@@ -976,6 +980,18 @@ async fn store_ancestor_document(
     if bytes.is_empty() {
         return Err(bad_input("Choose a file with content."));
     }
+    Ok(EvidenceUpload { filename, bytes })
+}
+
+async fn store_ancestor_document(
+    rt: &Runtime,
+    conn: &mut PgConnection,
+    EvidenceUpload { filename, bytes }: EvidenceUpload,
+    ancestor: Option<Uuid>,
+    staged_profile: Option<Uuid>,
+    user: Uuid,
+    sensitive: bool,
+) -> Result<FamilyDocument, ApiError> {
     let id = Uuid::new_v4();
     let (hash, size) = rt
         .blobs
@@ -1036,7 +1052,9 @@ async fn ancestor_file(
         .open_async(ownhealth_core::blobs::BlobOwner::Pending(doc.id), &doc.sha)
         .await
         .map_err(ownhealth_core::Error::from)?;
-    audit(&mut tx, &caller.0, &perm, "read", &[member.to_string()]).await?;
+    let mut event = event(&caller.0, &perm, "read", &[doc.id.to_string()]);
+    event.resource_type = Some("family_ancestor_document".into());
+    write_audit(&mut tx, &event).await?;
     tx.commit().await?;
     let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
     Ok((

@@ -2,7 +2,7 @@
 
 use futures::future::BoxFuture;
 use ownhealth_core::access::{Permission, Principal};
-use ownhealth_core::review::{ChangeDraft, McpChange};
+use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange, ReviewItem};
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -583,13 +583,55 @@ async fn apply_procedure(
     })
 }
 
-pub async fn required_document_opens(
+async fn required_document_opens(
     conn: &mut PgConnection,
     perm: &Permission,
     document: Uuid,
 ) -> ownhealth_core::Result<bool> {
     Ok(ownhealth_core::documents::file_opens(&mut *conn, perm, document).await?
         || ownhealth_core::family::ancestors::evidence_opens(conn, perm, document).await?)
+}
+
+pub(crate) async fn review_documents_open(
+    conn: &mut PgConnection,
+    permission: &Permission,
+    item: &ReviewItem,
+    change: &McpChange,
+    for_approval: bool,
+) -> ownhealth_core::Result<bool> {
+    let receipt_member = match (
+        for_approval,
+        item.status.as_str(),
+        change.draft.record_kind.as_str(),
+        change.draft.op,
+        item.result_ids.as_deref(),
+    ) {
+        (true, "accepted", ownhealth_core::family::TABLE, ChangeOp::Correct, Some([member])) => Some(*member),
+        _ => None,
+    };
+    let detach = change
+        .draft
+        .fields
+        .as_ref()
+        .and_then(|fields| fields.get("detach_document_ids"))
+        .and_then(Value::as_array);
+    for &doc in &change.required_documents {
+        if required_document_opens(&mut *conn, permission, doc).await? {
+            continue;
+        }
+        if let Some(member) = receipt_member
+            && detach.is_some_and(|ids| {
+                ids.iter()
+                    .any(|id| id.as_str().and_then(|raw| Uuid::parse_str(raw).ok()) == Some(doc))
+            })
+            && ownhealth_core::family::ancestors::detached_evidence_for_receipt(&mut *conn, permission, member, doc)
+                .await?
+        {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 pub async fn accept_queued(
@@ -620,10 +662,8 @@ pub async fn accept_queued(
     {
         return Err(v2::scope_missing().into());
     }
-    for &id in &change.required_documents {
-        if !required_document_opens(&mut *conn, &permission, id).await? {
-            return Err(unknown().into());
-        }
+    if !review_documents_open(&mut *conn, &permission, &item, &change, true).await? {
+        return Err(unknown().into());
     }
     let event = |action| {
         let mut e = ownhealth_core::audit::AuditEvent::new("user", "ui", action);

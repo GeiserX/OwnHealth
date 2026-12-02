@@ -1487,6 +1487,44 @@ async fn edited_shared_family_review_matches_reimports_against_the_latest_receiv
 }
 
 #[tokio::test]
+async fn a_reviewed_birth_year_correction_drops_an_incompatible_inherited_death_age() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-fern-register";
+    let resource = json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-age-correction", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+        "bornDate":"1900-01-01", "deceasedDate": "1980-01-01",
+        "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
+    });
+    let actor = fam.user("alex");
+    let original = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-age-first", issuer, &resource).await?;
+    let first = review::accept(&mut tx, original.id, actor, None).await?;
+    let [link] = first.as_slice() else {
+        anyhow::bail!("expected one shared ancestor, got {first:?}");
+    };
+    let row = ownhealth_core::family::get(&mut tx, *link)
+        .await?
+        .expect("shared ancestor");
+    assert_eq!(row.death_age, Some(80));
+
+    let update = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-age-next", issuer, &resource).await?;
+    let edits = json!({"born_year":1901});
+    assert_eq!(
+        review::accept(&mut tx, update.id, actor, Some(&edits)).await?,
+        vec![*link]
+    );
+    let corrected = ownhealth_core::family::get(&mut tx, *link)
+        .await?
+        .expect("shared ancestor");
+    assert_eq!(corrected.born_date.as_deref(), Some("1901"));
+    assert_eq!(corrected.death_age, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn reviewed_fhir_reexport_preserves_observation_correction() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;

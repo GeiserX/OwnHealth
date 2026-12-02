@@ -487,7 +487,12 @@ impl MemberIn {
 
     /// Check every field and fill what a person leaves out: a trimmed name (empty is none), the sex
     /// the relationship implies, the catalog code of a picked condition kind.
-    pub fn normalized(mut self) -> Result<MemberIn> {
+    pub fn normalized(self) -> Result<MemberIn> {
+        self.normalized_with_recorded_death_age(None)
+    }
+
+    /// A patch without an explicit death age can keep the recorded age when the dates still permit it.
+    pub fn normalized_with_recorded_death_age(mut self, recorded: Option<i32>) -> Result<MemberIn> {
         let cat = catalog()?;
         let invalid = |m: String| Err(Error::Invalid(m));
         let Some(rel) = cat.relationship(&self.relationship) else {
@@ -532,6 +537,7 @@ impl MemberIn {
         if self.death_age.is_some_and(|a| !(0..=130).contains(&a)) {
             return invalid("death_age: between 0 and 130".into());
         }
+        let mut recorded = recorded.filter(|age| (0..=130).contains(age));
         if let (Some((first_birth, last_birth)), Some((first_death, last_death))) = (born, death) {
             let Some(max) = last_death.years_since(first_birth) else {
                 return invalid("death_date: must be on or after birth".into());
@@ -540,10 +546,12 @@ impl MemberIn {
             if self.death_age.is_some_and(|a| !(min..=max).contains(&(a as u32))) {
                 return invalid("death_age: must agree with born_date and death_date".into());
             }
+            recorded = recorded.filter(|&age| (min..=max).contains(&(age as u32)));
             if min == max && max <= 130 {
                 self.death_age = Some(max as i32);
             }
         }
+        self.death_age = self.death_age.or(recorded);
         trim_text("born_place", &mut self.born_place, MAX_PLACE_CHARS)?;
         trim_text("death_place", &mut self.death_place, MAX_PLACE_CHARS)?;
         trim_text("notes", &mut self.notes, MAX_NOTES_CHARS)?;

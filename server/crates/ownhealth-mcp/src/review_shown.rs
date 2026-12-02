@@ -157,6 +157,16 @@ fn resource_shows(resource: &Value, perm: &Permission) -> bool {
 /// A pull's grouped item carries no values: it points at the bundle that holds them. It shows to
 /// whoever can open that bundle, so its link never answers 403.
 pub async fn opens_document(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<bool> {
+    opens_review_documents(conn, item, perm, false).await
+}
+
+/// Approval retries may return a receipt after a successful shared evidence detach.
+pub async fn opens_review_documents(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    perm: &Permission,
+    for_approval: bool,
+) -> Result<bool> {
     match (item.kind.as_str(), item.document_id) {
         (ownhealth_core::review::MCP_CHANGE_KIND, _) => {
             let sources = item.context_src_ids.as_deref().unwrap_or_default();
@@ -167,12 +177,7 @@ pub async fn opens_document(conn: &mut PgConnection, item: &ReviewItem, perm: &P
             let Ok(change) = serde_json::from_value::<ownhealth_core::review::McpChange>(item.payload.clone()) else {
                 return Ok(false);
             };
-            for id in change.required_documents {
-                if !crate::tools::change::required_document_opens(&mut *conn, &own, id).await? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            crate::tools::change::review_documents_open(conn, &own, item, &change, for_approval).await
         }
         ("fhir_unmapped_summary", Some(doc)) => ownhealth_core::documents::file_opens(conn, perm, doc).await,
         _ => Ok(true),

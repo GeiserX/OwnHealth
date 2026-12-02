@@ -319,6 +319,7 @@ pub async fn link_descendant(
     current: &Member,
     target: Uuid,
     relationship: &str,
+    sensitive: bool,
     actor: Uuid,
     src: &SrcRef,
 ) -> Result<()> {
@@ -331,27 +332,37 @@ pub async fn link_descendant(
     lock(&mut tx, &[ancestor]).await?;
     let exists: Option<Uuid> = sqlx::query_scalar(
         "select a.id from family_ancestor a join family_member m on m.ancestor_id = a.id
-         where a.id = $1 and a.household_id = $2 and m.id = $3 and m.status = 'current'",
+         join family_ancestor_revision r on r.id = a.revision_id
+         where a.id = $1 and a.household_id = $2 and m.id = $3 and m.status = 'current'
+           and ($4 or r.facts->'sensitivity' = '[]'::jsonb)",
     )
     .bind(ancestor)
     .bind(household)
     .bind(current.id)
+    .bind(sensitive)
     .fetch_optional(&mut *tx)
     .await?;
     if exists.is_none() || !can_edit(&mut tx, ancestor, actor).await? {
         return Err(unknown());
     }
-    let already: bool = sqlx::query_scalar(
-        "select exists (select 1 from family_member where profile_id = $1
-         and ancestor_id = $2 and status = 'current')",
+    let existing: Option<String> = sqlx::query_scalar(
+        "select relationship from family_member where profile_id = $1 and ancestor_id = $2 and status = 'current'",
     )
     .bind(target)
     .bind(ancestor)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if !already {
-        let link = MemberIn::new(target, relationship);
-        add_version(&mut tx, &link, src, "person", None, None, Some(ancestor)).await?;
+    match existing.as_deref() {
+        Some(existing) if existing != relationship => {
+            return Err(Error::Lifecycle(
+                "This descendant already has a different relationship.".into(),
+            ));
+        }
+        Some(_) => {}
+        None => {
+            let link = MemberIn::new(target, relationship);
+            add_version(&mut tx, &link, src, "person", None, None, Some(ancestor)).await?;
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -420,6 +431,38 @@ pub async fn document(
     id: Uuid,
     sensitive: bool,
 ) -> Result<Option<Document>> {
+    member_document(conn, member, profile, id, sensitive, false).await
+}
+
+/// The attachment is revoked, but its receipt can still be shown to a reader of this member.
+pub async fn detached_evidence_for_receipt(
+    conn: &mut PgConnection,
+    permission: &crate::access::Permission,
+    member: Uuid,
+    id: Uuid,
+) -> Result<bool> {
+    let own = permission.own_only();
+    Ok(own.has("read:records")
+        && member_document(
+            conn,
+            member,
+            own.profile.id,
+            id,
+            own.may_read_sensitive("read:records"),
+            true,
+        )
+        .await?
+        .is_some())
+}
+
+async fn member_document(
+    conn: &mut PgConnection,
+    member: Uuid,
+    profile: Uuid,
+    id: Uuid,
+    sensitive: bool,
+    revoked: bool,
+) -> Result<Option<Document>> {
     Ok(sqlx::query_as(
         "select d.id, d.mime, encode(d.blob_sha256, 'hex') as sha
          from family_ancestor_document d
@@ -428,13 +471,14 @@ pub async fn document(
          join profile p on p.id = m.profile_id and p.household_id = a.household_id
          join family_ancestor_revision r on r.id = a.revision_id
          where m.id = $1 and p.id = $2 and m.status = 'current'
-         and d.id = $3 and d.revoked_at is null
+         and d.id = $3 and (d.revoked_at is not null) = $5
          and ($4 or (not d.sensitivity and r.facts->'sensitivity' = '[]'::jsonb))",
     )
     .bind(member)
     .bind(profile)
     .bind(id)
     .bind(sensitive)
+    .bind(revoked)
     .fetch_optional(conn)
     .await?)
 }

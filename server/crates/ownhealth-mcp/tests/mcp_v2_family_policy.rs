@@ -1195,7 +1195,7 @@ async fn shared_ancestor_proposals_use_staged_evidence_and_hide_sensitive_links(
     assert_eq!(staged["data"]["items"], json!([]));
     let mut c = w.conn().await?;
     let member = family::get(&mut c, added).await?.context("shared link")?;
-    family::ancestors::link_descendant(&mut c, &member, sam, "MGRMTH", w.user("alex"), &manual_src(sam)).await?;
+    family::ancestors::link_descendant(&mut c, &member, sam, "MGRMTH", true, w.user("alex"), &manual_src(sam)).await?;
     let after = family_view(&limited, json!({"profile":"sam", "limit": 1})).await?;
     for key in ["data", "withheld", "next_cursor"] {
         assert_eq!(before[key], after[key], "{key}");
@@ -1290,7 +1290,16 @@ async fn shared_edit_fixture(w: &World) -> anyhow::Result<family::Member> {
     let sam = w.pid("sam");
     let mut conn = w.conn().await?;
     ownhealth_core::access::set_grant(&mut conn, w.user("sam"), alex, "caregiver", None, None, None).await?;
-    family::ancestors::link_descendant(&mut conn, &relative, sam, "GGRFTH", w.user("alex"), &manual_src(sam)).await?;
+    family::ancestors::link_descendant(
+        &mut conn,
+        &relative,
+        sam,
+        "GGRFTH",
+        false,
+        w.user("alex"),
+        &manual_src(sam),
+    )
+    .await?;
     Ok(relative)
 }
 
@@ -1529,5 +1538,164 @@ async fn a_shared_correction_is_recorded_after_its_predecessor_even_in_an_older_
         .await?
         .context("latest revision")?;
     assert_eq!(latest.ancestor_revision, Some(newest));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refining_a_birth_date_keeps_the_recorded_death_age_when_it_still_fits() -> R {
+    let w = world().await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let added = proposal(
+        &agent,
+        member_change(
+            "add",
+            None,
+            json!({
+                "relationship":"GGRFTH", "ancestor_record":true,
+                "born_date":"1881-05", "death_date":"1962", "death_age":80,
+            }),
+        ),
+    )
+    .await?;
+    let id = review(&w, &owner, added).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let before = family_view(&agent, json!({"profile":"alex", "id":id})).await?;
+    let target = &before["data"]["items"][0];
+    assert_eq!(target["fields"]["death_age"], 80);
+
+    let refine = proposal(
+        &agent,
+        member_change("correct", Some(target), json!({"born_date":"1881-05-10"})),
+    )
+    .await?;
+    assert_eq!(
+        review(&w, &owner, refine)
+            .await?
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?,
+        vec![id]
+    );
+    let amended = family_view(&agent, json!({"profile":"alex", "id":id})).await?;
+    let current = &amended["data"]["items"][0];
+    assert_eq!(current["fields"]["born_date"], "1881-05-10");
+    assert_eq!(current["fields"]["death_age"], 80, "the recorded age still fits");
+
+    let corrected_date = json!({"born_date":"1880-05-10"});
+    let invalid = agent
+        .call(
+            "propose_change",
+            member_change(
+                "correct",
+                Some(current),
+                json!({
+                    "born_date":"1880-05-10", "death_age":80,
+                }),
+            ),
+        )
+        .await?
+        .err();
+    assert_eq!(invalid["code"], "bad_input");
+    let correct = proposal(&agent, member_change("correct", Some(current), corrected_date)).await?;
+    assert_eq!(
+        review(&w, &owner, correct)
+            .await?
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?,
+        vec![id]
+    );
+    let rows = family_view(&agent, json!({"profile":"alex", "id":id})).await?;
+    assert!(rows["data"]["items"][0]["fields"]["death_age"].is_null(), "{rows}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_relationship_change_is_refused_before_queueing() -> R {
+    let w = world().await?;
+    let member = shared_for_test(&w, "GGRFTH").await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let rows = family_view(&agent, json!({"profile":"alex", "id":member.id})).await?;
+    let target = &rows["data"]["items"][0];
+    let refused = agent
+        .call(
+            "propose_change",
+            member_change("correct", Some(target), json!({"relationship":"GGRMTH"})),
+        )
+        .await?
+        .err();
+    assert_eq!(refused["code"], "bad_input");
+    let queued: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'mcp_change'")
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert_eq!(queued, 0);
+    let proposal = proposal(
+        &agent,
+        member_change(
+            "correct",
+            Some(target),
+            json!({"relationship":"GGRFTH", "notes":"Fictional correction"}),
+        ),
+    )
+    .await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    assert_eq!(
+        review(&w, &owner, proposal)
+            .await?
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?,
+        vec![member.id]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_detach_approval_replays_only_when_its_other_evidence_is_visible() -> R {
+    let w = world().await?;
+    let member = shared_edit_fixture(&w).await?;
+    let to_detach: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_document (ancestor_id, blob_sha256, mime, size_bytes)
+         select $1, blob_sha256, mime, size_bytes from document where id = $2 returning id",
+    )
+    .bind(member.ancestor_id)
+    .bind(w.doc_id)
+    .fetch_one(&w.db.pool)
+    .await?;
+    let to_attach: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_document (staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+         select $1, $2, blob_sha256, mime, size_bytes from document where id = $3 returning id",
+    )
+    .bind(w.pid("alex"))
+    .bind(w.user("alex"))
+    .bind(w.doc_id)
+    .fetch_one(&w.db.pool)
+    .await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let rows = family_view(&agent, json!({"profile":"alex", "id":member.id})).await?;
+    let proposed = proposal(
+        &agent,
+        member_change(
+            "correct",
+            Some(&rows["data"]["items"][0]),
+            json!({
+                "attach_document_ids":[to_attach], "detach_document_ids":[to_detach],
+            }),
+        ),
+    )
+    .await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let accepted = review(&w, &owner, proposed)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let replayed = review(&w, &owner, proposed).await?;
+    assert!(
+        matches!(&replayed, Ok(ids) if *ids == accepted),
+        "the detached file blocked its receipt: {replayed:?}"
+    );
+
+    sqlx::query("update family_ancestor_document set revoked_at = now() where id = $1")
+        .bind(to_attach)
+        .execute(&w.db.pool)
+        .await?;
+    let denied = review(&w, &owner, proposed).await?;
+    assert!(
+        matches!(&denied, Err(Fail::Tool(e)) if e.code == "unknown"),
+        "{denied:?}"
+    );
     Ok(())
 }

@@ -28,7 +28,7 @@ use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document,
-    shows_household_items, visible,
+    opens_review_documents, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -162,13 +162,19 @@ fn cannot_review(perm: &Permission) -> Fail {
     .into()
 }
 
-/// The item when the caller may see it and review its profile; with `change` (accept, reject, reopen,
-/// dismiss) it must also show on the caller's own grant, since emergency access only reads.
+#[derive(Clone, Copy)]
+enum ReviewAccess {
+    Read,
+    Change,
+    Accept,
+}
+
+/// Mutations need visibility on the caller's own grant because emergency access only reads.
 async fn check(
     conn: &mut PgConnection,
     principal: &Principal,
     item: Option<ReviewItem>,
-    change: bool,
+    access: ReviewAccess,
 ) -> R<ReviewItem> {
     let item = item.ok_or_else(no_item)?;
     let Some(profile_id) = item.profile_id else {
@@ -188,12 +194,13 @@ async fn check(
     if !perm.can("review") {
         return Err(cannot_review(&perm));
     }
-    if !visible(&item, &perm) || !opens_document(conn, &item, &perm).await? {
+    let for_approval = matches!(access, ReviewAccess::Accept);
+    if !visible(&item, &perm) || !opens_review_documents(conn, &item, &perm, for_approval).await? {
         return Err(no_item());
     }
     let own = perm.own_only();
-    if change {
-        if !visible(&item, &own) || !opens_document(conn, &item, &own).await? {
+    if !matches!(access, ReviewAccess::Read) {
+        if !visible(&item, &own) || !opens_review_documents(conn, &item, &own, for_approval).await? {
             return Err(Error::access_denied(
                 "break_glass",
                 "Emergency access only reads; this item needs your own grant.",
@@ -348,7 +355,7 @@ async fn get_one(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<
     let item_id = uuid_path("item_id", &item_id)?;
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, &caller.0, found, false).await?;
+    let item = check(&mut tx, &caller.0, found, ReviewAccess::Read).await?;
     audit(&mut tx, &caller.0, &item, "read").await?;
     let mut out = item_out(&item)?;
     if item.document_id.is_some() {
@@ -407,7 +414,7 @@ async fn accept(
     let item = if is_transfer {
         found.ok_or_else(no_item)?
     } else {
-        check(&mut tx, principal, found, true).await?
+        check(&mut tx, principal, found, ReviewAccess::Accept).await?
     };
     if item.kind == review::MCP_CHANGE_KIND {
         let mut apply = (*tx).begin().await?;
@@ -510,7 +517,7 @@ async fn reject(
     let reason = reason.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, principal, found, true).await?;
+    let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
     review::reject(&mut tx, item_id, principal.user_id.unwrap_or_default(), &reason).await?;
     audit(&mut tx, principal, &item, "review_reject").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
@@ -523,7 +530,7 @@ async fn reopen(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<S
     let item_id = uuid_path("item_id", &item_id)?;
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, principal, found, true).await?;
+    let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
     review::reopen(&mut tx, item_id, principal.user_id.unwrap_or_default()).await?;
     audit(&mut tx, principal, &item, "review_reopen").await?;
     tx.commit().await?;
@@ -550,7 +557,7 @@ async fn dismiss(
     };
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, principal, found, true).await?;
+    let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
     review::dismiss(
         &mut tx,
         item_id,

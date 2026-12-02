@@ -1309,7 +1309,7 @@ mod shared_history_tests {
         member.sensitivity.push("mental_health".into());
         let added = ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
         let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
-        ancestors::link_descendant(&mut conn, &shared, alex, "GGRFTH", actor, &src).await?;
+        ancestors::link_descendant(&mut conn, &shared, alex, "GGRFTH", true, actor, &src).await?;
         let link = family::list(&mut conn, alex, true)
             .await?
             .into_iter()
