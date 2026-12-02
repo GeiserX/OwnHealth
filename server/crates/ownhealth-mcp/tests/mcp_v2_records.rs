@@ -1145,7 +1145,33 @@ async fn a_correction_reads_a_stored_range_in_its_document_language() -> R {
 }
 
 #[tokio::test]
-async fn a_correction_keeps_a_range_printed_only_as_text() -> R {
+async fn a_correction_never_invents_a_numeric_bound() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    // imported with no numeric bound: "<=5,500" is 5.5 in the language it came in, 5500 in English
+    let marker = observation(
+        &w,
+        json!({
+            "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic marker", "printed_value": "6", "value_num": "6",
+            "printed_ref_range": "<=5,500", "interpretation": "H"
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, marker.id, json!({"value": "6.1"})).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected marker"))?;
+    assert_eq!((saved.ref_low, saved.ref_high), (None, None));
+    assert_eq!(saved.printed_ref_range.as_deref(), Some("<=5,500"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_unit_correction_reads_the_stored_range_with_the_new_unit() -> R {
     use ownhealth_core::observations::get_observation;
     let w = world().await?;
     let mcp = w.connect(&w.tok().await?).await?;
@@ -1153,29 +1179,33 @@ async fn a_correction_keeps_a_range_printed_only_as_text() -> R {
     let mut tx = w.db.pool.begin().await?;
     ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
     tx.commit().await?;
-    let marker = observation(
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    sqlx::query("update document set language = 'es' where id = $1")
+        .bind(document)
+        .execute(&w.db.pool)
+        .await?;
+    let count = observation(
         &w,
         json!({
-            "category": "laboratory", "source_kind": "clinical",
-            "printed_name": "Synthetic marker", "printed_value": "6", "value_num": "6",
-            "printed_ref_range": "Adults: <=5", "interpretation": "H", "ref_applies": {"age_min": 18}
+            "category": "laboratory", "source_kind": "clinical", "document_id": document,
+            "printed_name": "Synthetic count", "printed_value": "1234", "value_num": "1234",
+            "printed_unit": "mg/dL", "printed_ref_range": "<1.234; <=1234", "ref_high": "1234",
+            "interpretation": "N"
         }),
         SrcIn::manual(Some(w.user("alex"))),
     )
     .await?;
-    let queued = propose_correction(&mcp, marker.id, json!({"name": "Synthetic marker renamed"}))
-        .await?
-        .ok();
+    let queued = propose_correction(&mcp, count.id, json!({"unit": "/uL"})).await?.ok();
     let id = accept_correction(&w, queued).await?;
     let saved = get_observation(&mut *w.conn().await?, id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("corrected marker"))?;
-    assert_eq!(saved.interpretation.as_deref(), Some("H"));
-    assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})));
+        .ok_or_else(|| anyhow::anyhow!("corrected count"))?;
     let mut tx = w.db.pool.begin().await?;
     assert_eq!(
         ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
-        0
+        0,
+        "{:?}",
+        saved.interpretation
     );
     Ok(())
 }

@@ -305,7 +305,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         // the stored range is read in its own language, as MCP corrections and rederive read it
         let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
         let r = if prev.ref_low.is_some() || prev.ref_high.is_some() {
-            Some(normalize::stored_numeric_range(prev, None, range_lang)?)
+            Some(normalize::stored_numeric_range(prev, None, range_lang, unit)?)
         } else if let Some(pr_str) = pr.as_deref().filter(|s| !s.trim().is_empty()) {
             let manual = matches!(prev.source_kind.as_str(), "self_reported" | "agent_written")
                 .then(|| normalize::parse_manual_range(pr_str))
