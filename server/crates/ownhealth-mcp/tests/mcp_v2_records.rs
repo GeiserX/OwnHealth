@@ -1103,3 +1103,79 @@ async fn a_titre_correction_keeps_the_age_group_it_was_judged_by() -> R {
     assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_correction_reads_a_stored_range_in_its_document_language() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    // settle the seeded rows first, so the count below is about this correction only
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
+    tx.commit().await?;
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    sqlx::query("update document set language = 'es' where id = $1")
+        .bind(document)
+        .execute(&w.db.pool)
+        .await?;
+    // in Spanish "<1,234" is 1.234, so the stored bound 1234 is "<=1234", inclusive
+    let count = observation(
+        &w,
+        json!({
+            "category": "laboratory", "source_kind": "clinical", "document_id": document,
+            "printed_name": "Synthetic count", "printed_value": "1000", "value_num": "1000",
+            "printed_unit": "cells/uL", "printed_ref_range": "<1,234; <=1234", "ref_high": "1234",
+            "interpretation": "N"
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, count.id, json!({"value": "1234"})).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected count"))?;
+    assert_eq!(saved.interpretation.as_deref(), Some("N"));
+    let mut tx = w.db.pool.begin().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_correction_keeps_a_range_printed_only_as_text() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    // settle the seeded rows first, so the count below is about this correction only
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
+    tx.commit().await?;
+    let marker = observation(
+        &w,
+        json!({
+            "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic marker", "printed_value": "6", "value_num": "6",
+            "printed_ref_range": "Adults: <=5", "interpretation": "H", "ref_applies": {"age_min": 18}
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, marker.id, json!({"name": "Synthetic marker renamed"}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected marker"))?;
+    assert_eq!(saved.interpretation.as_deref(), Some("H"));
+    assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})));
+    let mut tx = w.db.pool.begin().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
+        0
+    );
+    Ok(())
+}

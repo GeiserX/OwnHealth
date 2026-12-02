@@ -63,6 +63,27 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
 
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
 /// A validated value or ordinal-code edit can supply a fresh parse.
+/// The language a stored row's printed range is read in: its document's, else English (rederive's rule).
+pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) -> Result<&'static str> {
+    let doc_lang: Option<String> = match document_id {
+        Some(id) => sqlx::query_scalar("select language from document where id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten(),
+        None => None,
+    };
+    Ok(
+        match doc_lang
+            .as_deref()
+            .and_then(|l| tables::LANGS.iter().copied().find(|known| *known == l))
+        {
+            Some(known) => known,
+            _ => "en",
+        },
+    )
+}
+
 pub async fn normalize_correction(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
@@ -121,8 +142,14 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
+    // a correction reads the stored range in the language it was printed in, as rederive does; the
+    // corrector's language applies to the value they typed, not to the report's range
+    let range_lang = match previous {
+        Some(old) => range_language(&mut *conn, old.document_id).await?,
+        None => row.lang,
+    };
     let ranges = match printed_range {
-        Some(r) => parse_range(r, row.lang, row.printed_unit)?,
+        Some(r) => parse_range(r, range_lang, row.printed_unit)?,
         None => Vec::new(),
     };
     let on = row.effective_at.date_naive();
@@ -162,10 +189,10 @@ async fn normalize_with_previous(
 
     if let Some(old) = previous {
         range = if old.ref_low.is_some() || old.ref_high.is_some() {
-            Some(stored_numeric_range(old, range, row.lang)?)
+            Some(stored_numeric_range(old, range, range_lang)?)
         } else {
-            // a text or titre range has no bounds to misread, so it carries over
-            range.filter(|r| r.text_code.is_some() || crate::text::range_titre(&r.text).is_some())
+            // the range rederive would pick for this row: read in its own language, for this date
+            range
         };
     }
     let (derived, _res, dchecks) = derive(
