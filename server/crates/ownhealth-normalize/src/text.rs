@@ -526,7 +526,7 @@ fn cut(t: &str, start: usize, end: usize) -> String {
     strip_chars(&joined, " ,:").to_string()
 }
 
-fn range_titre(text: &str) -> Option<ParsedTitre> {
+pub(crate) fn range_titre(text: &str) -> Option<ParsedTitre> {
     let t = text.trim();
     parse_titre(t).or_else(|| parse_titre(t.strip_prefix('(')?.strip_suffix(')')?))
 }

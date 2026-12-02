@@ -1053,11 +1053,41 @@ async fn a_name_correction_keeps_a_titre_interpretation() -> R {
     use ownhealth_core::observations::get_observation;
     let w = world().await?;
     let mcp = w.connect(&w.tok().await?).await?;
+    for range in ["<1/80", "(<1/80)"] {
+        let titre = observation(
+            &w,
+            json!({
+                "category": "laboratory", "printed_name": "Synthetic titre", "printed_value": "1/160",
+                "printed_ref_range": range, "interpretation": "A"
+            }),
+            SrcIn::manual(Some(w.user("alex"))),
+        )
+        .await?;
+        let queued = propose_correction(&mcp, titre.id, json!({"name": "Synthetic titre renamed"}))
+            .await?
+            .ok();
+        let id = accept_correction(&w, queued).await?;
+        let saved = get_observation(&mut *w.conn().await?, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("corrected titre"))?;
+        assert_eq!(saved.printed_ref_range.as_deref(), Some(range));
+        assert_eq!(saved.interpretation.as_deref(), Some("A"), "{range}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_titre_correction_keeps_the_age_group_it_was_judged_by() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    // stored as if judged by the children's range; the profile is an adult
     let titre = observation(
         &w,
         json!({
-            "category": "laboratory", "printed_name": "Synthetic titre", "printed_value": "1/160",
-            "printed_ref_range": "<1/80", "interpretation": "A"
+            "category": "laboratory", "printed_name": "Synthetic titre", "printed_value": "1/60",
+            "printed_ref_range": "Children: <1/40; Adults: <1/80", "interpretation": "A",
+            "ref_applies": {"age_max": 17}
         }),
         SrcIn::manual(Some(w.user("alex"))),
     )
@@ -1069,7 +1099,7 @@ async fn a_name_correction_keeps_a_titre_interpretation() -> R {
     let saved = get_observation(&mut *w.conn().await?, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("corrected titre"))?;
-    assert_eq!(saved.printed_ref_range.as_deref(), Some("<1/80"));
-    assert_eq!(saved.interpretation.as_deref(), Some("A"));
+    assert_eq!(saved.interpretation.as_deref(), Some("N"));
+    assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})));
     Ok(())
 }
