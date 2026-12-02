@@ -1020,3 +1020,56 @@ async fn copied_journal_notes_keep_their_recorded_time() -> R {
     assert_eq!(after, before, "copied notes took the correction's time");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_correction_refuses_a_number_the_report_parser_reads_otherwise() -> R {
+    let w = world().await?;
+    // the correction reads the value in the token's language
+    let token = w.tok().await?;
+    sqlx::query("update api_token set lang = 'es' where id = $1")
+        .bind(w.token_id(&token).await?)
+        .execute(&mut *w.conn().await?)
+        .await?;
+    let mcp = w.connect(&token).await?;
+    let count = observation(
+        &w,
+        json!({
+            "category": "laboratory", "printed_name": "Leucocitos", "printed_value": "7",
+            "printed_unit": "10*3/uL", "value_num": "7"
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    // typed by hand "1.234" is 1.234; a Spanish report reads it as 1234
+    let refused = propose_correction(&mcp, count.id, json!({"value": "1.234"})).await?;
+    assert_eq!(refused.err()["code"], "bad_input");
+    let queued = propose_correction(&mcp, count.id, json!({"value": "8,5"})).await?.ok();
+    assert_eq!(queued["data"]["status"], "queued_for_review");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_name_correction_keeps_a_titre_interpretation() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let titre = observation(
+        &w,
+        json!({
+            "category": "laboratory", "printed_name": "Synthetic titre", "printed_value": "1/160",
+            "printed_ref_range": "<1/80", "interpretation": "A"
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, titre.id, json!({"name": "Synthetic titre renamed"}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected titre"))?;
+    assert_eq!(saved.printed_ref_range.as_deref(), Some("<1/80"));
+    assert_eq!(saved.interpretation.as_deref(), Some("A"));
+    Ok(())
+}

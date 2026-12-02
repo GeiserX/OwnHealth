@@ -579,9 +579,18 @@ async fn observation_input(
         numeric_value,
         old.is_none() || edited("timing"),
     )?;
-    // the normalizer must read the same number, or the corrected value would be stored without one
-    if numeric_value && parse_value(value, lang, unit)?.value.is_none() {
-        return Err(v2::bad_input().into());
+    // the normalizer must read the same number the hand-entry form reads ("1.234" is 1.234 typed by
+    // hand but 1234 in a Spanish report), or the corrected value would be stored without one or with
+    // another one
+    if numeric_value {
+        let stored = parse_value(value, lang, unit)?.value.map(|n| n.normalize());
+        let typed = match manual::parse_manual_value(value, None) {
+            Ok(manual::ManualValueKind::Numeric { value, .. }) => Some(value.normalize()),
+            _ => None,
+        };
+        if stored.is_none() || stored != typed {
+            return Err(v2::bad_input().into());
+        }
     }
     let inputs = RowIn {
         profile_id: ctx.permission.profile.id,

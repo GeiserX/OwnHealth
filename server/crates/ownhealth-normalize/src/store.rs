@@ -164,7 +164,8 @@ async fn normalize_with_previous(
         range = if old.ref_low.is_some() || old.ref_high.is_some() {
             Some(stored_numeric_range(old, range)?)
         } else {
-            range.filter(|r| r.text_code.is_some())
+            // a text or titre range has no bounds to misread, so it carries over
+            range.filter(|r| r.text_code.is_some() || crate::text::parse_titre(&r.text).is_some())
         };
     }
     let (derived, _res, dchecks) = derive(
@@ -437,7 +438,7 @@ fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
     out
 }
 
-fn stored_numeric_range(row: &Observation, parsed: Option<RefRange>) -> Result<RefRange> {
+pub fn stored_numeric_range(row: &Observation, parsed: Option<RefRange>) -> Result<RefRange> {
     let applies_to = row
         .ref_applies
         .clone()

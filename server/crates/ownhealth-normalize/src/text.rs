@@ -3,7 +3,6 @@
 
 use std::sync::LazyLock;
 
-use ownhealth_core::observations::Observation;
 use regex::{Captures, Regex};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
@@ -446,34 +445,6 @@ pub fn parse_manual_range(printed: &str) -> Option<RefRange> {
         return Some(range(Some(lo), Some(hi), t, Map::new()));
     }
     None
-}
-
-/// Recover the inclusivity of the selected printed range without changing the stored bounds.
-pub fn stored_numeric_range(row: &Observation, locale: &str) -> RefRange {
-    let printed = row.printed_ref_range.as_deref().unwrap_or_default();
-    let applies = row
-        .ref_applies
-        .as_ref()
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut stored = range(row.ref_low, row.ref_high, printed, applies);
-    let matches = |candidate: &RefRange| {
-        candidate.low == stored.low && candidate.high == stored.high && candidate.applies_to == stored.applies_to
-    };
-    let manual = parse_manual_range(printed);
-    let parsed = match manual {
-        Some(candidate) if matches(&candidate) => Some(candidate),
-        _ => {
-            let ucum = row.printed_unit.as_deref().and_then(crate::to_ucum);
-            parse_range(printed, locale, ucum.as_deref()).into_iter().find(matches)
-        }
-    };
-    if let Some(parsed) = parsed {
-        stored.low_inclusive = parsed.low_inclusive;
-        stored.high_inclusive = parsed.high_inclusive;
-    }
-    stored
 }
 
 /// A printed reference range into one range per condition ("Mujeres: 12-16 Hombres: 13-17").
