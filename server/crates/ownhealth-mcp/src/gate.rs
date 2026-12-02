@@ -91,6 +91,8 @@ pub fn lane_gate(perm: &Permission, gate: GenomeGate) -> ownhealth_genome::Gate 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Why {
     Scope(String),
+    // Collections may report the missing scope. A lookup by source handle answers unknown.
+    PrivateRecordScope,
     Sensitive,
     Minor,
     Foreign,
@@ -111,6 +113,9 @@ impl Withheld {
         match why {
             Why::Scope(l) => {
                 self.by_scope.insert(l.clone());
+            }
+            Why::PrivateRecordScope => {
+                self.by_scope.insert(scope_label("read:records"));
             }
             Why::Sensitive => self.sensitive += 1,
             Why::Minor => self.minor_rule += 1,
@@ -189,17 +194,38 @@ pub(crate) async fn hidden_reasons_for(
     };
     let foreign = |p: Option<Uuid>| p.is_some_and(|p| p != pid);
 
-    let rows: Vec<(String, String, Option<Uuid>)> =
-        sqlx::query_as("select id, kind, profile_id from src where id = any($1)")
-            .bind(&ids)
-            .fetch_all(&mut *conn)
-            .await?;
-    for (id, kind, profile_id) in rows {
-        if foreign(profile_id) {
+    type SrcRow = (String, String, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+    let rows: Vec<SrcRow> = sqlx::query_as(
+        "select s.id, s.kind, s.profile_id, s.document_id, d.profile_id \
+         from src s left join document d on d.id = s.document_id where s.id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, kind, profile_id, doc_id, doc_profile_id) in rows {
+        if foreign(profile_id) || (doc_id.is_some() && doc_profile_id != Some(pid)) {
             hide(&mut out, &id, Why::Foreign);
         }
         if kind == "genome_facts" {
             need(&mut out, &id, "read:genome");
+        }
+    }
+
+    // A private record's source carries the record's own scope and sensitivity rules.
+    let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
+        "select src_id, profile_id, sensitivity from care_directive where src_id = any($1) \
+         union all select src_id, profile_id, sensitivity from cycle_entry where src_id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (sid, profile_id, sensitivity) in rows {
+        if profile_id != pid {
+            hide(&mut out, &sid, Why::Foreign);
+        } else if !perm.has("read:records") {
+            hide(&mut out, &sid, Why::PrivateRecordScope);
+        } else if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
+            hide(&mut out, &sid, Why::Sensitive);
         }
     }
 
@@ -441,6 +467,13 @@ pub async fn page_refusal(
     document_id: Uuid,
     page_no: i32,
 ) -> Result<Option<PageRefusal>> {
+    let Some((doc_profile, _)) = ownhealth_core::documents::document_profile_scope(&mut *conn, document_id).await?
+    else {
+        return Ok(Some(PageRefusal::Foreign));
+    };
+    if doc_profile != Some(perm.profile.id) {
+        return Ok(Some(PageRefusal::Foreign));
+    }
     let src_ids: Vec<String> = sqlx::query_scalar("select id from src where document_id = $1 and page_no = $2")
         .bind(document_id)
         .bind(page_no)
@@ -494,6 +527,7 @@ pub async fn page_refusal(
         .iter()
         .filter_map(|r| match r {
             Why::Scope(l) => Some(l.clone()),
+            Why::PrivateRecordScope => Some(scope_label("read:records")),
             _ => None,
         })
         .collect();

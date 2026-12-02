@@ -502,3 +502,276 @@ async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_export_includes_cycle_entries_in_every_lifecycle_state() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::private_records::{CycleEntryIn, add_cycle_entry, correct_cycle_entry, retract_cycle_entry};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (cycle export)").await?;
+    let profile_id = family.profile("alex");
+    let user = family.user("alex");
+    let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), profile_id).await?;
+    let source = SrcRef::New(SrcIn {
+        profile_id: Some(profile_id),
+        ..SrcIn::manual(Some(user))
+    });
+    let mut input: CycleEntryIn = serde_json::from_value(json!({
+        "profile_id": profile_id, "date": "2026-09-01", "flow": "medium", "note": "Synthetic cycle entry",
+    }))?;
+    let old = add_cycle_entry(&mut tx, &perm, &input, &source, "person").await?;
+    input.flow = Some("light".into());
+    let current = correct_cycle_entry(
+        &mut tx,
+        &perm,
+        old.id,
+        &input,
+        None,
+        &source,
+        "person",
+        "Corrected flow",
+    )
+    .await?;
+    input.date = input.date.succ_opt().expect("next day");
+    let retracted = add_cycle_entry(&mut tx, &perm, &input, &source, "person").await?;
+    retract_cycle_entry(&mut tx, &perm, retracted.id, "Removed duplicate").await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let mut c = db.pool.acquire().await?;
+    let manifest = export_profile(&mut c, &blobs, profile_id, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let rows = ndjson(&read(&mut zip, "ownhealth/cycle_entry.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/cycle_entry"], 3);
+    assert_eq!(rows.len(), 3);
+    for (id, status) in [
+        (old.id, "superseded"),
+        (current.id, "current"),
+        (retracted.id, "retracted"),
+    ] {
+        let row = rows.iter().find(|row| row["id"] == json!(id)).expect("cycle entry");
+        assert_eq!(row["status"], status);
+        assert_eq!(row["note"], "Synthetic cycle entry");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteIn, NoteQuote, add_note, correct_note};
+    use ownhealth_core::provenance::create_src;
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (note quote export)").await?;
+    let mut alex_quotes = Vec::new();
+    for name in ["alex", "sam"] {
+        let profile_id = family.profile(name);
+        let user = family.user(name);
+        let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), profile_id).await?;
+        let pdf = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
+        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), pdf)?;
+        let doc = create_document(
+            &mut tx,
+            &NewDocument::upload(
+                family.household_id,
+                Some(profile_id),
+                &sha,
+                "application/pdf",
+                pdf.len() as i64,
+            ),
+        )
+        .await?;
+        let citation = create_src(
+            &mut tx,
+            &SrcIn {
+                profile_id: Some(profile_id),
+                document_id: Some(doc.id),
+                page_no: Some(1),
+                bbox: Some([0.1, 0.2, 0.8, 0.3]),
+                ..SrcIn::new("document_region")
+            },
+        )
+        .await?;
+        let source = SrcRef::New(SrcIn {
+            profile_id: Some(profile_id),
+            ..SrcIn::manual(Some(user))
+        });
+        let mut input: NoteIn = serde_json::from_value(json!({
+            "profile_id": profile_id, "kind": "note", "body": "Synthetic note",
+            "quotes": [{"src_id": citation, "page_no": 1, "quoted_text": "Synthetic excerpt"}]
+        }))?;
+        let original = add_note(&mut tx, &perm, &input, &source, None).await?;
+        if name == "alex" {
+            alex_quotes.extend(original.quotes);
+            input.quotes[0].quoted_text = "Corrected synthetic excerpt".into();
+            let corrected = correct_note(
+                &mut tx,
+                &perm,
+                original.note.id,
+                &input,
+                None,
+                &source,
+                "Corrected excerpt",
+            )
+            .await?;
+            alex_quotes.extend(corrected.quotes);
+        }
+    }
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let manifest = export_profile(
+        &mut *db.pool.acquire().await?,
+        &blobs,
+        family.profile("alex"),
+        &mut out,
+        "zip",
+    )
+    .await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let rows = ndjson(&read(&mut zip, "ownhealth/note_quote.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/note_quote"], 2);
+    assert_eq!(rows.len(), 2);
+    for quote in alex_quotes {
+        let row = rows.iter().find(|row| row["id"] == json!(quote.id)).expect("quote");
+        assert_eq!(serde_json::from_value::<NoteQuote>(row.clone())?, quote);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_export_excludes_note_quotes_after_document_move() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteIn, NoteQuote, add_note};
+    use ownhealth_core::provenance::create_src;
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (moved quote export)").await?;
+    let alex = family.profile("alex");
+    let sam = family.profile("sam");
+    let user = family.user("alex");
+    let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), alex).await?;
+    let base_pdf = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
+    let mut docs = Vec::new();
+    let mut cits = Vec::new();
+    for idx in 0..3u8 {
+        let mut pdf = base_pdf.to_vec();
+        pdf.extend_from_slice(format!("\n%synthetic-{idx}\n").as_bytes());
+        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &pdf)?;
+        let doc = create_document(
+            &mut tx,
+            &NewDocument::upload(
+                family.household_id,
+                Some(alex),
+                &sha,
+                "application/pdf",
+                pdf.len() as i64,
+            ),
+        )
+        .await?;
+        let cit = create_src(
+            &mut tx,
+            &SrcIn {
+                profile_id: Some(alex),
+                document_id: Some(doc.id),
+                page_no: Some(1),
+                bbox: Some([0.1, 0.2, 0.8, 0.3]),
+                ..SrcIn::new("document_region")
+            },
+        )
+        .await?;
+        docs.push(doc.id);
+        cits.push(cit);
+    }
+    let source = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(user))
+    });
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": alex, "kind": "note", "body": "Synthetic note",
+        "quotes": [
+            {"src_id": cits[0], "page_no": 1, "quoted_text": "Staying excerpt"},
+            {"src_id": cits[1], "page_no": 1, "quoted_text": "Moved excerpt"},
+            {"src_id": cits[2], "page_no": 1, "quoted_text": "Retracted excerpt"}
+        ]
+    }))?;
+    let note = add_note(&mut tx, &perm, &input, &source, None).await?;
+    let staying_quote = note.quotes[0].clone();
+
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(sam)
+        .bind(docs[1])
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(docs[2])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let manifest = export_profile(&mut *db.pool.acquire().await?, &blobs, alex, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let rows = ndjson(&read(&mut zip, "ownhealth/note_quote.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/note_quote"], 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(serde_json::from_value::<NoteQuote>(rows[0].clone())?, staying_quote);
+
+    let provenance = ndjson(&read(&mut zip, "fhir/Provenance.ndjson")?)?;
+    let find_prov = |src_id: &str| {
+        provenance
+            .iter()
+            .find(|p| p["id"] == json!(src_id.replace('_', "-")))
+            .cloned()
+            .expect("provenance entry")
+    };
+    let staying_prov = find_prov(&cits[0]);
+    let moved_prov = find_prov(&cits[1]);
+    let retracted_prov = find_prov(&cits[2]);
+
+    assert_eq!(
+        staying_prov["entity"][0]["what"]["reference"],
+        format!("DocumentReference/{}", docs[0])
+    );
+    assert!(
+        staying_prov["extension"]
+            .as_array()
+            .expect("ext")
+            .iter()
+            .any(|e| e["url"] == "urn:ownhealth:location"),
+        "{staying_prov}"
+    );
+    assert_eq!(
+        retracted_prov["entity"][0]["what"]["reference"],
+        format!("DocumentReference/{}", docs[2])
+    );
+
+    assert!(
+        moved_prov.get("entity").is_none(),
+        "moved document provenance must omit DocumentReference entity: {moved_prov}"
+    );
+    assert!(
+        moved_prov["extension"]
+            .as_array()
+            .expect("ext")
+            .iter()
+            .all(|e| e["url"] != "urn:ownhealth:location"),
+        "moved document provenance must omit location extension: {moved_prov}"
+    );
+    assert!(
+        !moved_prov.to_string().contains(&docs[1].to_string()),
+        "moved document provenance leaked document id: {moved_prov}"
+    );
+    Ok(())
+}

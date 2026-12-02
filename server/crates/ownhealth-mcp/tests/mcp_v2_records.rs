@@ -1020,3 +1020,69 @@ async fn copied_journal_notes_keep_their_recorded_time() -> R {
     assert_eq!(after, before, "copied notes took the correction's time");
     Ok(())
 }
+
+#[tokio::test]
+async fn get_source_hides_provider_withheld_successor() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let withheld = synthetic_document(&w, "wearables", json!({"provider": "oura"})).await?;
+    let mut conn = w.conn().await?;
+    let v1_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(w.user("alex")))
+        },
+    )
+    .await?;
+    let v2_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(withheld),
+            ..SrcIn::manual(Some(w.user("alex")))
+        },
+    )
+    .await?;
+    let v1_id: Uuid = sqlx::query_scalar(
+        "insert into condition (profile_id, clinical_status, text, src_id, status, status_reason, fhir) \
+         values ($1, 'active', 'Synthetic baseline condition', $2, 'superseded', 'Synthetic Oura correction reason', '{}'::jsonb) \
+         returning id",
+    )
+    .bind(alex)
+    .bind(&v1_src)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into condition (profile_id, clinical_status, text, src_id, supersedes, fhir) \
+         values ($1, 'active', 'Synthetic updated condition', $2, $3, '{}'::jsonb)",
+    )
+    .bind(alex)
+    .bind(&v2_src)
+    .bind(v1_id)
+    .execute(&mut *conn)
+    .await?;
+    drop(conn);
+
+    let mcp = w
+        .connect(&w.tok_scopes(scopes(&["read:records", "read:wearables"])).await?)
+        .await?;
+    let missing = mcp
+        .call("get_source", json!({"src_id": "src_neverexisted"}))
+        .await?
+        .err();
+    let v2_err = mcp.call("get_source", json!({"src_id": v2_src})).await?.err();
+    assert_eq!(v2_err, missing);
+
+    let v1 = mcp.call("get_source", json!({"src_id": v1_src})).await?.ok();
+    assert_eq!(v1["data"]["status"], "superseded", "{v1}");
+    assert!(
+        v1["data"].get("superseded_by").is_none(),
+        "withheld successor handle leaked: {v1}"
+    );
+    assert!(
+        v1["data"].get("reason").is_none(),
+        "withheld successor reason leaked: {v1}"
+    );
+    Ok(())
+}
