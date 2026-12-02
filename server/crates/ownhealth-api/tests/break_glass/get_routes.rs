@@ -56,7 +56,11 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/calculators",
     "/profiles/{p}/calendar-feeds",
     "/profiles/{p}/cgm/summary",
+    "/profiles/{p}/cycle",
+    "/profiles/{p}/cycle/{entry_id}",
     "/profiles/{p}/dashboard",
+    "/profiles/{p}/directives",
+    "/profiles/{p}/directives/{directive_id}",
     "/profiles/{p}/documents",
     "/profiles/{p}/drug-check",
     "/profiles/{p}/due",
@@ -70,6 +74,8 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/ice",
     "/profiles/{p}/next-draw",
     "/profiles/{p}/next-draw.pdf",
+    "/profiles/{p}/notes",
+    "/profiles/{p}/notes/{note_id}",
     "/profiles/{p}/observations",
     "/profiles/{p}/pedigree",
     "/profiles/{p}/prevention-answers",
@@ -240,6 +246,51 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
         .expect("calendar feed path")
         .trim_start_matches("/api/ics/");
 
+    let note = b
+        .alex
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({
+                "kind": "note",
+                "title": "Synthetic visit summary",
+                "body": "Synthetic non-sensitive note body.",
+                "quotes": [{
+                    "src_id": &plain.src_id,
+                    "page_no": 1,
+                    "quoted_text": "LabNorte sampleword 97 mg/dL",
+                }],
+            }),
+        )
+        .await?;
+    assert_eq!(note.status, 201, "{:?}", note.json);
+    let note_id = note.json["id"].as_str().expect("note id").to_string();
+
+    let directive = b
+        .alex
+        .post(
+            "/api/profiles/alex/directives",
+            &json!({
+                "title": "Synthetic care preference",
+                "body": "Synthetic non-sensitive directive body.",
+            }),
+        )
+        .await?;
+    assert_eq!(directive.status, 201, "{:?}", directive.json);
+    let directive_id = directive.json["id"].as_str().expect("directive id").to_string();
+
+    let cycle = b
+        .alex
+        .post(
+            "/api/profiles/alex/cycle",
+            &json!({
+                "date": "2026-11-20",
+                "flow": "medium",
+            }),
+        )
+        .await?;
+    assert_eq!(cycle.status, 201, "{:?}", cycle.json);
+    let entry_id = cycle.json["id"].as_str().expect("cycle entry id").to_string();
+
     let unavailable = Uuid::nil().to_string();
     let doc = doc.to_string();
     let item = item.to_string();
@@ -261,6 +312,9 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             .replace("{metric}", "resting_hr")
             .replace("{file}", file)
             .replace("{id}", &unavailable)
+            .replace("{note_id}", &note_id)
+            .replace("{directive_id}", &directive_id)
+            .replace("{entry_id}", &entry_id)
             .replace("{token_id}", &unavailable)
             .replace("{ticket}", "unavailable")
             .replace("{code}", "unavailable");
@@ -269,6 +323,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
             "/audit/who" => "?profile=alex",
             "/genome/carrier-couple" => "?a=alex&b=sam",
             "/profiles/{p}/cgm/summary" => "?end=2026-11-23",
+            "/profiles/{p}/cycle" => "?as_of=2026-11-23",
             "/profiles/{p}/documents" => "?q=sampleword",
             "/profiles/{p}/drug-check" => "?drug=atorvastatin",
             "/profiles/{p}/genome/variant" => "?rsid=rs4244285",
@@ -372,6 +427,9 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     assert!(changed.contains(&("read:documents_text", "/profiles/{p}/documents")));
     assert!(changed.contains(&("read:wearables", "/jobs")));
     assert!(changed.contains(&("read:labs", "/jobs")));
+    assert!(changed.contains(&("read:labs", "/profiles/{p}/notes/{note_id}")));
+    assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}")));
+    assert!(changed.contains(&("read:records", "/profiles/{p}/directives/{directive_id}")));
     assert!(
         missing.is_empty(),
         "Changed successful GET responses without one audit row and one notice: {missing:?}"

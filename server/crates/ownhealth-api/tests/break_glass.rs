@@ -2848,3 +2848,108 @@ async fn the_use_count_covers_every_read_and_unread_steps_outlast_the_window() -
     assert_eq!(r.json["uses"][0]["unread"], 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn note_quotes_audit_emergency_document_scope() -> R {
+    use ownhealth_core::provenance::create_src;
+
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let note = b
+        .alex
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({
+                "kind": "note", "body": "Synthetic visit note",
+                "quotes": [{"src_id": src, "page_no": 1, "quoted_text": "Synthetic report excerpt"}],
+            }),
+        )
+        .await?;
+    assert_eq!(note.status, 201, "{:?}", note.json);
+    let path = format!(
+        "/api/profiles/alex/notes/{}",
+        note.json["id"].as_str().expect("note id")
+    );
+
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:records"]).await?;
+    let ordinary = sam.get(&path).await?;
+    assert_eq!(ordinary.status, 200, "{:?}", ordinary.json);
+    assert_eq!(ordinary.json["quotes"], json!([]));
+
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let access = sam.get(&path).await?;
+    assert_eq!(access.status, 200, "{:?}", access.json);
+    assert_eq!(access.json["quotes"][0]["quoted_text"], "Synthetic report excerpt");
+    assert_use_and_fail_closed(&b, &mut sam, id, &path).await
+}
+
+#[tokio::test]
+async fn note_quote_writes_ignore_break_glass_document_grants() -> R {
+    use ownhealth_core::provenance::create_src;
+
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let existing = b
+        .alex
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({"kind": "note", "body": "Synthetic baseline note"}),
+        )
+        .await?;
+    assert_eq!(existing.status, 201, "{:?}", existing.json);
+    let existing_id = existing.json["id"].as_str().expect("note id");
+
+    let mut sam = b.sam().await?;
+    b.grant_sam("caregiver", &["read:records", "write:records"]).await?;
+    let _bg = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+
+    let missing_payload = json!({
+        "kind": "note", "body": "Synthetic quote write",
+        "quotes": [{"src_id": "src_neverexisted", "page_no": 1, "quoted_text": "Excerpt"}]
+    });
+    let bg_payload = json!({
+        "kind": "note", "body": "Synthetic quote write",
+        "quotes": [{"src_id": src, "page_no": 1, "quoted_text": "Excerpt"}]
+    });
+
+    let missing = sam.post("/api/profiles/alex/notes", &missing_payload).await?;
+    let created = sam.post("/api/profiles/alex/notes", &bg_payload).await?;
+    assert_eq!(missing.status, 404, "{:?}", missing.json);
+    assert_eq!(created.status, missing.status, "{:?}", created.json);
+    assert_eq!(created.json, missing.json);
+
+    let mut corr_missing = missing_payload;
+    corr_missing["reason"] = json!("Synthetic correction");
+    let mut corr_bg = bg_payload;
+    corr_bg["reason"] = json!("Synthetic correction");
+    let corr_path = format!("/api/profiles/alex/notes/{existing_id}/correct");
+    let missing_corr = sam.post(&corr_path, &corr_missing).await?;
+    let bg_corr = sam.post(&corr_path, &corr_bg).await?;
+    assert_eq!(missing_corr.status, 404, "{:?}", missing_corr.json);
+    assert_eq!(bg_corr.status, missing_corr.status, "{:?}", bg_corr.json);
+    assert_eq!(bg_corr.json, missing_corr.json);
+    Ok(())
+}
