@@ -45,7 +45,7 @@ use ownhealth_normalize as normalize;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::py::{self, truthy};
@@ -229,48 +229,19 @@ pub(crate) async fn import_fhir_for_profile(
     document_id: Uuid,
     approved_profile: Option<Uuid>,
 ) -> Result<ImportSummary> {
-    // Lock the profile row FOR NO KEY UPDATE before locking the document row FOR UPDATE
-    // so concurrent profile deletion follows the same profile-before-document lock order.
-    let mut locked_profile: Option<Uuid> = None;
-    let mut hint = approved_profile;
-    type FhirDocRow = (Option<Uuid>, String, String, Option<String>, Value, bool);
-    let (profile_id, sha, mime, filename, flags, active): FhirDocRow = loop {
-        if hint.is_none() {
-            hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
-                .bind(document_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .flatten();
-        }
-        if let Some(pid) = hint
-            && locked_profile != Some(pid)
-        {
-            ownhealth_core::access::lock_profile_for_update(&mut *conn, pid).await?;
-            locked_profile = Some(pid);
-        }
-        let mut sp = conn.begin().await?;
-        let row: Option<FhirDocRow> = sqlx::query_as(
-            "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags, status = 'active'
-                 from document where id = $1 for update",
-        )
-        .bind(document_id)
-        .fetch_optional(&mut *sp)
-        .await?;
-        let Some(row) = row else {
-            sp.commit().await?;
-            let mut summary = ImportSummary::new(document_id.to_string());
-            summary.reasons.insert("not_assigned_or_retracted".into(), 1);
-            return Ok(summary);
-        };
-        if approved_profile.is_none() && row.0.is_some() && row.0 != locked_profile {
-            let next = row.0;
-            sp.rollback().await?;
-            hint = next;
-            continue;
-        }
-        sp.commit().await?;
-        break row;
+    let Some(doc) = crate::jobs::lock_profile_then_document(&mut *conn, document_id, approved_profile).await? else {
+        let mut summary = ImportSummary::new(document_id.to_string());
+        summary.reasons.insert("not_assigned_or_retracted".into(), 1);
+        return Ok(summary);
     };
+    let (profile_id, sha, mime, filename, flags, active) = (
+        doc.profile_id,
+        doc.sha,
+        doc.mime,
+        doc.filename,
+        doc.flags,
+        doc.status == "active",
+    );
     if !active || approved_profile.is_some() && profile_id != approved_profile {
         let mut summary = ImportSummary::new(document_id.to_string());
         summary.reasons.insert("not_assigned_or_retracted".into(), 1);

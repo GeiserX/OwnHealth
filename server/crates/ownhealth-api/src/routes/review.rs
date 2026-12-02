@@ -393,18 +393,29 @@ async fn accept(
         }
     };
     let mut tx = rt.pool.begin().await?;
-    let found = review::get_item(&mut tx, item_id).await?;
-    // accepting a document_identity item moves its document: lock the row first, as the assign route
-    // does, so a move running at the same time commits before this one reads the owner
+    let mut found = review::get_item(&mut tx, item_id).await?;
+    // accepting a document_identity item moves its document: lock the profile (if assigned) before
+    // the document row to match delete_profile's profile-before-document order, then lock the
+    // document row as the assign route does so a move running at the same time commits before this
+    // one reads the owner
     let mut source_document = None;
-    if let Some(found) = &found
-        && found.kind == "document_identity"
-        && let Some(d) = found.document_id
+    if let Some(item) = &found
+        && item.kind == "document_identity"
+        && let Some(d) = item.document_id
     {
-        // a CGM export's lock before its row, as the assign route takes them
-        ownhealth_ingest_structured::retract::lock_export_of(&mut tx, d).await?;
-        if ownhealth_core::documents::lock_owner(&mut tx, d).await?.is_some() {
-            source_document = Some(d);
+        let profile_missing = if let Some(profile_id) = item.profile_id {
+            !ownhealth_core::access::lock_profile_for_share(&mut tx, profile_id).await?
+        } else {
+            false
+        };
+        if profile_missing {
+            found = None;
+        } else {
+            // a CGM export's lock before its row, as the assign route takes them
+            ownhealth_ingest_structured::retract::lock_export_of(&mut tx, d).await?;
+            if ownhealth_core::documents::lock_owner(&mut tx, d).await?.is_some() {
+                source_document = Some(d);
+            }
         }
     }
     use ownhealth_core::documents::import_transfer;

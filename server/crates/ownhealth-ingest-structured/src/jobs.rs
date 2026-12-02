@@ -6,8 +6,101 @@ use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document, create_document_without_reactivation};
 use ownhealth_core::jobs::{Job, JobContext, JobError};
 use serde_json::Value;
-use sqlx::PgConnection;
+use sqlx::{Connection as _, PgConnection};
 use uuid::Uuid;
+
+/// Maximum retries when a document is concurrently reassigned between the unlocked profile hint
+/// read and the locked document read.
+pub const MAX_REASSIGN_RETRIES: usize = 3;
+
+/// Locked document metadata fetched after acquiring its profile lock first.
+#[derive(Debug)]
+pub struct LockedDocument {
+    pub profile_id: Option<Uuid>,
+    pub household_id: Uuid,
+    pub status: String,
+    pub sha: String,
+    pub mime: String,
+    pub filename: Option<String>,
+    pub flags: Value,
+}
+
+/// Extract `profile_id` from a blob-backed job payload (one without `document_id`).
+pub(crate) fn blob_job_profile_id(payload: &Value) -> Option<Uuid> {
+    (!py::truthy(payload.get("document_id")))
+        .then(|| uuid_field(payload, "profile_id").ok())
+        .flatten()
+}
+
+/// Lock the document's profile (`FOR NO KEY UPDATE`) before locking the document (`FOR UPDATE`),
+/// starting each retry savepoint before the tentative profile lock so a reassignment rollback
+/// releases both locks. Fails with a clear error after `MAX_REASSIGN_RETRIES` reassignments.
+pub async fn lock_profile_then_document(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    approved_profile: Option<Uuid>,
+) -> ownhealth_core::Result<Option<LockedDocument>> {
+    lock_profile_then_document_with_limit(conn, document_id, approved_profile, MAX_REASSIGN_RETRIES).await
+}
+
+pub async fn lock_profile_then_document_with_limit(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    approved_profile: Option<Uuid>,
+    max_retries: usize,
+) -> ownhealth_core::Result<Option<LockedDocument>> {
+    type DocRow = (Option<Uuid>, Uuid, String, String, String, Option<String>, Value);
+    let mut hint = approved_profile;
+    let mut attempts = 0usize;
+    loop {
+        if hint.is_none() {
+            hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
+                .bind(document_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten();
+        }
+        let mut sp = conn.begin().await?;
+        let locked_profile = if let Some(pid) = hint {
+            ownhealth_core::access::lock_profile_for_update(&mut sp, pid).await?;
+            Some(pid)
+        } else {
+            None
+        };
+        let row: Option<DocRow> = sqlx::query_as(
+            "select profile_id, household_id, status, encode(blob_sha256, 'hex'), mime, filename, flags
+             from document where id = $1 for update",
+        )
+        .bind(document_id)
+        .fetch_optional(&mut *sp)
+        .await?;
+        let Some((profile_id, household_id, status, sha, mime, filename, flags)) = row else {
+            sp.commit().await?;
+            return Ok(None);
+        };
+        if approved_profile.is_none() && profile_id.is_some() && profile_id != locked_profile {
+            sp.rollback().await?;
+            attempts += 1;
+            if attempts >= max_retries {
+                return Err(Error::Lifecycle(format!(
+                    "document {document_id} was reassigned repeatedly during import"
+                )));
+            }
+            hint = profile_id;
+            continue;
+        }
+        sp.commit().await?;
+        return Ok(Some(LockedDocument {
+            profile_id,
+            household_id,
+            status,
+            sha,
+            mime,
+            filename,
+            flags,
+        }));
+    }
+}
 
 use crate::py;
 
@@ -117,16 +210,48 @@ pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>,
     Ok(Some(summary.to_value()))
 }
 
+fn map_apple_health_err(e: Error) -> JobError {
+    match e {
+        Error::Upload(m) => JobError::permanent(m),
+        Error::Invalid(m) => JobError::permanent(format!("not a readable Apple Health export: {m}")),
+        other => JobError::from(other),
+    }
+}
+
 pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option<Value>, JobError> {
-    let mut tx = ctx.pool.begin().await?;
-    let doc = document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
-    let summary = crate::apple_health::import_apple_health(&mut tx, &ctx.blobs, doc)
-        .await
-        .map_err(|e| match e {
-            Error::Upload(m) => JobError::permanent(m),
-            Error::Invalid(m) => JobError::permanent(format!("not a readable Apple Health export: {m}")),
-            other => JobError::from(other),
+    if py::truthy(job.payload.get("document_id")) {
+        let doc = uuid_field(&job.payload, "document_id")?;
+        let mut tx = ctx.pool.begin().await?;
+        let summary = crate::apple_health::import_apple_health(&mut tx, &ctx.blobs, doc)
+            .await
+            .map_err(map_apple_health_err)?;
+        tx.commit().await?;
+        return Ok(Some(summary.to_value()));
+    }
+    let _household_id = uuid_field(&job.payload, "household_id")?;
+    let profile_id = uuid_field(&job.payload, "profile_id")?;
+    let owner = BlobOwner::Profile(profile_id);
+    let sha = job
+        .payload
+        .get("blob_sha256")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && ctx.blobs.exists(owner, s))
+        .ok_or_else(|| {
+            JobError::permanent(format!(
+                "{}: the uploaded file is not in the blob store",
+                py::py_str(job.payload.get("filename"))
+            ))
         })?;
+    // Parse the ZIP before taking the profile lock so the lock covers only database writes.
+    let parsed = crate::apple_health::parse_export(&ctx.blobs, owner, sha)
+        .await
+        .map_err(map_apple_health_err)?;
+    let mut tx = ctx.pool.begin().await?;
+    ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
+    let doc = document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
+    let summary = crate::apple_health::import_apple_health_parsed(&mut tx, &ctx.blobs, doc, profile_id, parsed)
+        .await
+        .map_err(map_apple_health_err)?;
     tx.commit().await?;
     Ok(Some(summary.to_value()))
 }

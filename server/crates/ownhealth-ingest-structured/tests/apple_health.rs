@@ -698,3 +698,162 @@ async fn an_inflating_member_stops_the_import_without_being_read() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn apple_health_stops_if_document_retracted_or_moved_while_waiting_for_profile_lock() -> R {
+    let env = Env::new().await?;
+    let mut setup_tx = env.db.pool.begin().await?;
+    let fam = family(&mut setup_tx).await?;
+    let alex = fam.profile("alex");
+    let sam = fam.profile("sam");
+    let data = zip_of(&ExportSpec {
+        days: 1,
+        seed: 11,
+        ..ExportSpec::default()
+    });
+    let doc_retract = store_doc(&mut setup_tx, &env.blobs, &fam, "alex", &data, "retract.zip", ZIP).await?;
+    let data2 = zip_of(&ExportSpec {
+        days: 1,
+        seed: 22,
+        ..ExportSpec::default()
+    });
+    let doc_move = store_doc(&mut setup_tx, &env.blobs, &fam, "alex", &data2, "move.zip", ZIP).await?;
+    setup_tx.commit().await?;
+
+    // Case 1: document retracted while waiting for Alex's profile lock.
+    let mut hold_tx = env.db.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(alex)
+        .execute(&mut *hold_tx)
+        .await?;
+
+    let pool1 = env.db.pool.clone();
+    let blobs1 = env.blobs.clone();
+    let t1 = tokio::spawn(async move {
+        let mut tx = pool1.begin().await?;
+        let summary = import_apple_health(&mut tx, &blobs1, doc_retract).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(summary)
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid              where not l.granted and a.datname = current_database()",
+        )
+        .fetch_one(&env.db.pool)
+        .await?;
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "import never waited on profile lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(doc_retract)
+        .execute(&mut *hold_tx)
+        .await?;
+    hold_tx.commit().await?;
+
+    let s1 = t1.await??;
+    assert_eq!(s1.accepted, 0);
+    assert_eq!(s1.reasons.get("not_assigned_or_retracted"), Some(&1));
+
+    // Case 2: document moved to Sam while waiting for Alex's profile lock.
+    let mut hold_tx2 = env.db.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(alex)
+        .execute(&mut *hold_tx2)
+        .await?;
+
+    let pool2 = env.db.pool.clone();
+    let blobs2 = env.blobs.clone();
+    let t2 = tokio::spawn(async move {
+        let mut tx = pool2.begin().await?;
+        let summary = import_apple_health(&mut tx, &blobs2, doc_move).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(summary)
+    });
+
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid              where not l.granted and a.datname = current_database()",
+        )
+        .fetch_one(&env.db.pool)
+        .await?;
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "import never waited on profile lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(sam)
+        .bind(doc_move)
+        .execute(&mut *hold_tx2)
+        .await?;
+    hold_tx2.commit().await?;
+
+    let s2 = t2.await??;
+    assert_eq!(s2.accepted, 0);
+    assert_eq!(s2.reasons.get("not_assigned_or_retracted"), Some(&1));
+
+    let samples: i64 = sqlx::query_scalar("select count(*) from wearable_sample where profile_id = $1")
+        .bind(alex)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(samples, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn apple_health_parses_zip_before_taking_profile_lock() -> R {
+    let env = Env::new().await?;
+    let mut setup_tx = env.db.pool.begin().await?;
+    let fam = family(&mut setup_tx).await?;
+    let alex = fam.profile("alex");
+    let doc = store_doc(
+        &mut setup_tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"not a zip file",
+        "bad.zip",
+        ZIP,
+    )
+    .await?;
+    setup_tx.commit().await?;
+
+    // Hold Alex's profile FOR UPDATE without releasing it.
+    let mut hold_tx = env.db.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(alex)
+        .execute(&mut *hold_tx)
+        .await?;
+
+    // If ZIP parsing happens before taking the profile lock, this fails immediately with Error::Invalid
+    // instead of blocking on the held profile lock and timing out.
+    let mut tx = env.db.pool.begin().await?;
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        import_apple_health(&mut tx, &env.blobs, doc),
+    )
+    .await
+    .expect("import_apple_health blocked on profile lock before parsing ZIP");
+    assert!(
+        matches!(res, Err(Error::Invalid(_))),
+        "expected Error::Invalid, got {res:?}"
+    );
+    tx.rollback().await?;
+    hold_tx.rollback().await?;
+    Ok(())
+}

@@ -653,6 +653,7 @@ fn drop_empty(m: Map<String, Value>) -> Value {
 }
 
 fn age(value: i32) -> Value {
+    debug_assert!(value > 0, "FHIR R4 Age.value must be positive");
     json!({"value": value, "unit": "a", "system": UCUM, "code": "a"})
 }
 
@@ -699,7 +700,7 @@ pub fn fhir_conditions(conditions: &[FamilyCondition]) -> Result<Vec<Value>> {
                 (Some(a), true) => {
                     out.insert("onsetString".into(), json!(format!("{APPROX}{a}")));
                 }
-                (Some(a), false) => {
+                (Some(a), false) if a > 0 => {
                     out.insert("onsetAge".into(), age(a));
                 }
                 _ => {}
@@ -759,10 +760,11 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
         (Some(date), _, _) => {
             r.insert("deceasedDate".into(), json!(date));
         }
-        (None, _, Some(a)) => {
+        (None, _, Some(a)) if a > 0 => {
             r.insert("deceasedAge".into(), age(a));
         }
-        (None, true, None) => {
+        (None, true, _) | (None, false, Some(0)) => {
+            // FHIR R4 Age.value must be positive; omit deceasedAge for age 0 and emit deceasedBoolean.
             r.insert("deceasedBoolean".into(), json!(true));
         }
         _ => {}

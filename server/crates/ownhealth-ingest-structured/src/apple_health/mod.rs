@@ -23,7 +23,7 @@ pub mod synthetic;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, BufWriter, Read, Write as _};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -35,12 +35,12 @@ use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
-use tokio::sync::mpsc;
+use tokio::io::AsyncBufReadExt as _;
 use uuid::Uuid;
 
 use crate::fhir::{self, Entry};
 use crate::wearables;
-use parse::{ExportReader, Sample};
+use parse::ExportReader;
 
 pub const BATCH: usize = 10_000;
 pub const PROVIDER: &str = "apple_health";
@@ -183,36 +183,108 @@ struct ReadInfo {
     not_imported: Vec<(String, i64)>,
 }
 
-/// Parse export.xml on a blocking thread and hand the samples over in batches.
-fn spawn_reader(
-    path: PathBuf,
-    export: usize,
-    tx: mpsc::Sender<Vec<Sample>>,
-) -> tokio::task::JoinHandle<Result<ReadInfo>> {
-    tokio::task::spawn_blocking(move || {
-        let mut z = open_zip(&path)?;
-        let f = z.by_index(export).map_err(unreadable)?;
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// An Apple Health export ZIP parsed off-lock so the profile lock covers only database writes.
+pub(crate) struct ParsedExport {
+    samples_file: TempFile,
+    staged: i64,
+    devices: Vec<String>,
+    metrics: BTreeSet<String>,
+    info: ReadInfo,
+    entries: Vec<Entry>,
+    ecgs: Vec<(String, Vec<u8>)>,
+    clinical_count: usize,
+    ecg_count: usize,
+}
+
+fn parse_export_sync(path: &Path) -> Result<ParsedExport> {
+    let m = members(path)?;
+    let temp_path = std::env::temp_dir().join(format!("ownhealth-ah-{}.tsv", Uuid::new_v4()));
+    let samples_file = TempFile(temp_path);
+    let mut devices: Vec<String> = Vec::new();
+    let mut device_indices: BTreeMap<String, usize> = BTreeMap::new();
+    let mut metrics: BTreeSet<String> = BTreeSet::new();
+    let mut staged = 0i64;
+    let info = {
+        let mut z = open_zip(path)?;
+        let f = z.by_index(m.export).map_err(unreadable)?;
         let mut reader = ExportReader::new(BufReader::with_capacity(64 * 1024, f));
-        let mut batch = Vec::with_capacity(BATCH);
+        let out = std::fs::File::create(&samples_file.0)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, out);
         while let Some(s) = reader.next_sample().map_err(unreadable)? {
-            batch.push(s);
-            if batch.len() >= BATCH
-                && tx
-                    .blocking_send(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)))
-                    .is_err()
-            {
-                return Err(Error::Invalid("the import stopped reading".into()));
-            }
+            let dev_idx = match device_indices.get(&s.device) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = devices.len();
+                    devices.push(s.device.clone());
+                    device_indices.insert(s.device, idx);
+                    idx
+                }
+            };
+            metrics.insert(s.metric.to_string());
+            let t_end = s.t_end.as_ref().map_or_else(|| "\\N".to_string(), copy_ts);
+            writeln!(
+                writer,
+                "{}\t{}\t{t_end}\t{}\t{}\t{dev_idx}",
+                s.metric,
+                copy_ts(&s.t),
+                copy_real(s.v),
+                s.tz_offset_min
+            )?;
+            staged += 1;
         }
-        if !batch.is_empty() && tx.blocking_send(batch).is_err() {
-            return Err(Error::Invalid("the import stopped reading".into()));
-        }
-        Ok(ReadInfo {
+        writer.flush()?;
+        ReadInfo {
             birth_date: reader.birth_date(),
             export_date: reader.export_date.clone(),
             not_imported: reader.most_common(30),
-        })
+        }
+    };
+    let clinical = read_members(path, &m.clinical, MAX_CLINICAL_BYTES, MAX_CLINICAL_TOTAL_BYTES)?;
+    let mut entries = Vec::with_capacity(clinical.len());
+    for (name, data) in clinical {
+        let resource: Value = serde_json::from_slice(&data).map_err(unreadable)?;
+        entries.push(Entry {
+            pointer: name,
+            resource,
+            full_url: None,
+        });
+    }
+    let ecgs = read_members(path, &m.ecg, MAX_ECG_BYTES, MAX_ECG_TOTAL_BYTES)?;
+    Ok(ParsedExport {
+        samples_file,
+        staged,
+        devices,
+        metrics,
+        info,
+        entries,
+        ecgs,
+        clinical_count: m.clinical.len(),
+        ecg_count: m.ecg.len(),
     })
+}
+
+pub(crate) async fn parse_export(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<ParsedExport> {
+    let copy = blobs.with_local_copy(owner, sha)?;
+    let path = copy.path().to_path_buf();
+    let parsed = tokio::task::spawn_blocking(move || parse_export_sync(&path))
+        .await
+        .map_err(unreadable)??;
+    drop(copy);
+    Ok(parsed)
+}
+
+fn not_assigned_or_retracted(document_id: Uuid) -> ImportSummary {
+    let mut summary = ImportSummary::new(document_id.to_string());
+    summary.reasons.insert("not_assigned_or_retracted".into(), 1);
+    summary
 }
 
 pub async fn import_apple_health(
@@ -220,32 +292,72 @@ pub async fn import_apple_health(
     blobs: &BlobStore,
     document_id: Uuid,
 ) -> Result<ImportSummary> {
-    let (profile_id, household_id, sha, flags): (Option<Uuid>, Uuid, String, Value) = sqlx::query_as(
-        "select profile_id, household_id, encode(blob_sha256, 'hex'), flags from document where id = $1",
-    )
-    .bind(document_id)
-    .fetch_one(&mut *conn)
-    .await?;
+    let pre: Option<(Option<Uuid>, String, String, Value)> =
+        sqlx::query_as("select profile_id, status, encode(blob_sha256, 'hex'), flags from document where id = $1")
+            .bind(document_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((profile_id, status, sha, flags)) = pre else {
+        return Ok(not_assigned_or_retracted(document_id));
+    };
+    if status != "active" {
+        return Ok(not_assigned_or_retracted(document_id));
+    }
     if let Some(done) = flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
         return Ok(fhir::summary_from(done));
     }
     let profile_id = profile_id.ok_or_else(|| Error::Invalid("the document has no profile".into()))?;
-    ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
-    let profile = get_profile(&mut *conn, profile_id)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("unknown profile {profile_id}")))?;
-    let mut summary = ImportSummary::new(document_id.to_string());
-    // `copy` keeps `path` good until the import ends
-    let copy = blobs.with_local_copy(BlobOwner::Profile(profile.id), &sha)?;
-    let path = copy.path().to_path_buf();
-    let m = {
-        let p = path.clone();
-        tokio::task::spawn_blocking(move || members(&p))
-            .await
-            .map_err(unreadable)??
+    // Parse the ZIP before taking the profile lock so the lock covers only database writes.
+    let parsed = match parse_export(blobs, BlobOwner::Profile(profile_id), &sha).await {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let cur: Option<(Option<Uuid>, String)> =
+                sqlx::query_as("select profile_id, status from document where id = $1")
+                    .bind(document_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if cur != Some((Some(profile_id), "active".to_string())) {
+                return Ok(not_assigned_or_retracted(document_id));
+            }
+            return Err(err);
+        }
     };
-    let (staged, metrics, sources, info) = stage_samples(&mut *conn, profile.id, &path, m.export).await?;
-    let dob = info.birth_date;
+    if !ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await? {
+        return Ok(not_assigned_or_retracted(document_id));
+    }
+    import_apple_health_parsed(conn, blobs, document_id, profile_id, parsed).await
+}
+
+/// Apply a pre-parsed Apple Health export after the caller has acquired `profile_id`'s lock.
+/// Re-reads and locks the document row so a concurrent retraction, move, or duplicate import
+/// stops cleanly before writing.
+pub(crate) async fn import_apple_health_parsed(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    locked_profile_id: Uuid,
+    parsed: ParsedExport,
+) -> Result<ImportSummary> {
+    let locked: Option<(Option<Uuid>, Uuid, String, String, Value)> = sqlx::query_as(
+        "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags          from document where id = $1 for update",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((cur_profile_id, household_id, cur_status, sha, cur_flags)) = locked else {
+        return Ok(not_assigned_or_retracted(document_id));
+    };
+    if cur_status != "active" || cur_profile_id != Some(locked_profile_id) {
+        return Ok(not_assigned_or_retracted(document_id));
+    }
+    if let Some(done) = cur_flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
+        return Ok(fhir::summary_from(done));
+    }
+    let profile = get_profile(&mut *conn, locked_profile_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("unknown profile {locked_profile_id}")))?;
+    let mut summary = ImportSummary::new(document_id.to_string());
+    let dob = parsed.info.birth_date;
     if let (Some(d), Some(p)) = (dob, profile.birth_date)
         && d != p
     {
@@ -259,9 +371,11 @@ pub async fn import_apple_health(
     } else {
         "missing"
     };
+    let sources = stage_parsed_samples(&mut *conn, profile.id, &parsed).await?;
+    let staged = parsed.staged;
     let inserted = commit_samples(&mut *conn, profile.id, document_id).await?;
-    if !metrics.is_empty() {
-        let metrics: Vec<String> = metrics.iter().cloned().collect();
+    if !parsed.metrics.is_empty() {
+        let metrics: Vec<String> = parsed.metrics.iter().cloned().collect();
         let sources: Vec<i16> = sources.values().copied().collect::<BTreeSet<_>>().into_iter().collect();
         wearables::recompute_rollups(&mut *conn, profile.id, Some(&metrics), Some(&sources)).await?;
     }
@@ -283,26 +397,11 @@ pub async fn import_apple_health(
         summary.reasons.insert("duplicate".into(), staged - inserted);
     }
 
-    let clinical = {
-        let (p, names) = (path.clone(), m.clinical.clone());
-        tokio::task::spawn_blocking(move || read_members(&p, &names, MAX_CLINICAL_BYTES, MAX_CLINICAL_TOTAL_BYTES))
-            .await
-            .map_err(unreadable)??
-    };
-    let mut entries = Vec::with_capacity(clinical.len());
-    for (name, data) in clinical {
-        let resource: Value = serde_json::from_slice(&data).map_err(unreadable)?;
-        entries.push(Entry {
-            pointer: name,
-            resource,
-            full_url: None,
-        });
-    }
-    if !entries.is_empty() {
+    if !parsed.entries.is_empty() {
         let key = format!("apple-{}", &sha[..12]);
         let (s, _) = fhir::import_resources(
             &mut *conn,
-            &entries,
+            &parsed.entries,
             &profile,
             document_id,
             &key,
@@ -317,27 +416,25 @@ pub async fn import_apple_health(
             *summary.reasons.entry(k).or_default() += v;
         }
     }
-    drop(entries);
 
-    let ecgs = {
-        let (p, names) = (path.clone(), m.ecg.clone());
-        tokio::task::spawn_blocking(move || read_members(&p, &names, MAX_ECG_BYTES, MAX_ECG_TOTAL_BYTES))
-            .await
-            .map_err(unreadable)??
-    };
-    for (name, data) in &ecgs {
+    for (name, data) in &parsed.ecgs {
         store_ecg(&mut *conn, blobs, household_id, profile.id, name, data, document_id).await?;
     }
 
-    let not_imported: Map<String, Value> = info.not_imported.into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let not_imported: Map<String, Value> = parsed
+        .info
+        .not_imported
+        .into_iter()
+        .map(|(k, v)| (k, json!(v)))
+        .collect();
     let details = json!({
         "samples": inserted,
         "duplicates": staged - inserted,
-        "metrics": metrics.iter().collect::<Vec<_>>(),
-        "clinical_records": m.clinical.len(),
-        "ecg_documents": m.ecg.len(),
+        "metrics": parsed.metrics.iter().collect::<Vec<_>>(),
+        "clinical_records": parsed.clinical_count,
+        "ecg_documents": parsed.ecg_count,
         "not_imported": not_imported,
-        "export_date": info.export_date,
+        "export_date": parsed.info.export_date,
     });
     sqlx::query(
         "update document set flags = flags || jsonb_build_object('apple_health', cast($1 as jsonb)) where id = $2",
@@ -357,14 +454,12 @@ pub async fn rebuild_rollups(conn: &mut PgConnection, profile_id: Uuid, metric: 
 
 // ------------------------------------------------------------------ samples ----
 
-/// Stream samples into a temp table in COPY batches. Returns (rows staged, metrics, source ids by
-/// device, what the reader learnt).
-async fn stage_samples(
+/// Stream pre-parsed samples into the temp table in COPY batches.
+async fn stage_parsed_samples(
     conn: &mut PgConnection,
     profile_id: Uuid,
-    path: &Path,
-    export: usize,
-) -> Result<(i64, BTreeSet<String>, BTreeMap<String, i16>, ReadInfo)> {
+    parsed: &ParsedExport,
+) -> Result<BTreeMap<String, i16>> {
     sqlx::query(
         "create temp table if not exists ah_stage (metric text, t timestamptz, t_end timestamptz, v real, \
          tz smallint, source_id smallint) on commit drop",
@@ -372,27 +467,48 @@ async fn stage_samples(
     .execute(&mut *conn)
     .await?;
     sqlx::query("truncate ah_stage").execute(&mut *conn).await?;
-    let (tx, mut rx) = mpsc::channel::<Vec<Sample>>(2);
-    let reader = spawn_reader(path.to_path_buf(), export, tx);
     let mut sources: BTreeMap<String, i16> = BTreeMap::new();
-    let mut metrics: BTreeSet<String> = BTreeSet::new();
-    let mut total = 0i64;
-    let mut failed = None;
-    while let Some(batch) = rx.recv().await {
-        match copy(&mut *conn, profile_id, &batch, &mut sources, &mut metrics).await {
-            Ok(n) => total += n,
-            Err(e) => {
-                failed = Some(e);
-                break;
-            }
+    let mut device_source_ids: Vec<i16> = Vec::with_capacity(parsed.devices.len());
+    for device in &parsed.devices {
+        let id = wearables::source_id(&mut *conn, profile_id, PROVIDER, Some(device), None).await?;
+        sources.insert(device.clone(), id);
+        device_source_ids.push(id);
+    }
+    if parsed.staged == 0 {
+        return Ok(sources);
+    }
+    let file = tokio::fs::File::open(&parsed.samples_file.0).await?;
+    let mut lines = tokio::io::BufReader::with_capacity(64 * 1024, file).lines();
+    let mut text = String::with_capacity(BATCH * 96);
+    let mut buffered = 0usize;
+    while let Some(line) = lines.next_line().await? {
+        let Some((prefix, idx_str)) = line.rsplit_once('\t') else {
+            return Err(Error::Invalid("malformed staged Apple Health sample".into()));
+        };
+        let idx: usize = idx_str
+            .parse()
+            .map_err(|_| Error::Invalid("malformed staged Apple Health device index".into()))?;
+        let sid = device_source_ids.get(idx).copied().unwrap_or_default();
+        let _ = writeln!(text, "{prefix}\t{sid}");
+        buffered += 1;
+        if buffered >= BATCH {
+            copy_text(&mut *conn, &mut text).await?;
+            buffered = 0;
         }
     }
-    drop(rx);
-    let read = reader.await.map_err(unreadable)?;
-    if let Some(e) = failed {
-        return Err(e);
+    if buffered > 0 {
+        copy_text(&mut *conn, &mut text).await?;
     }
-    Ok((total, metrics, sources, read?))
+    Ok(sources)
+}
+
+async fn copy_text(conn: &mut PgConnection, text: &mut String) -> Result<()> {
+    let mut cp = conn
+        .copy_in_raw("copy ah_stage (metric, t, t_end, v, tz, source_id) from stdin")
+        .await?;
+    cp.send(std::mem::take(text).into_bytes()).await?;
+    cp.finish().await?;
+    Ok(())
 }
 
 fn copy_ts(t: &DateTime<Utc>) -> String {
@@ -407,41 +523,6 @@ fn copy_real(v: f64) -> String {
     } else {
         format!("{v}")
     }
-}
-
-async fn copy(
-    conn: &mut PgConnection,
-    profile_id: Uuid,
-    batch: &[Sample],
-    sources: &mut BTreeMap<String, i16>,
-    metrics: &mut BTreeSet<String>,
-) -> Result<i64> {
-    for s in batch {
-        if !sources.contains_key(&s.device) {
-            let id = wearables::source_id(&mut *conn, profile_id, PROVIDER, Some(&s.device), None).await?;
-            sources.insert(s.device.clone(), id);
-        }
-        metrics.insert(s.metric.to_string());
-    }
-    let mut text = String::with_capacity(batch.len() * 96);
-    for s in batch {
-        let t_end = s.t_end.as_ref().map_or_else(|| "\\N".to_string(), copy_ts);
-        let sid = sources.get(&s.device).copied().unwrap_or_default();
-        let _ = writeln!(
-            text,
-            "{}\t{}\t{t_end}\t{}\t{}\t{sid}",
-            s.metric,
-            copy_ts(&s.t),
-            copy_real(s.v),
-            s.tz_offset_min
-        );
-    }
-    let mut cp = conn
-        .copy_in_raw("copy ah_stage (metric, t, t_end, v, tz, source_id) from stdin")
-        .await?;
-    cp.send(text.into_bytes()).await?;
-    cp.finish().await?;
-    Ok(batch.len() as i64)
 }
 
 /// Move staged rows into wearable_sample, owned by this export. A re-import of the same samples

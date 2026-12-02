@@ -684,3 +684,87 @@ fn oversized_external_fhir_annotations_do_not_discard_the_relative() -> anyhow::
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn fractional_sub_year_deceased_age_never_emits_zero_after_notes_edit() -> anyhow::Result<()> {
+    use ownhealth_ingest_structured::fhir::mapping::{Mapped, family_member_history};
+    use serde_json::json;
+
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let household = create_household(&mut tx, "Synthetic Age Test").await?;
+    let alex = create_profile(
+        &mut tx,
+        &ProfileIn {
+            household_id: household,
+            slug: "alex".into(),
+            display_name: "Alex".into(),
+            relationship: Some("self".into()),
+            birth_date: None,
+            sex_at_birth: None,
+            country: Some("ES".into()),
+            user_id: None,
+            unit_pref: None,
+        },
+    )
+    .await?;
+
+    let resource = json!({
+        "resourceType": "FamilyMemberHistory",
+        "status": "completed",
+        "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "BRO"}]},
+        "name": "Fictional Infant Brother",
+        "deceasedAge": {
+            "value": 0.75,
+            "unit": "a",
+            "system": "http://unitsofmeasure.org",
+            "code": "a"
+        }
+    });
+    let Mapped::Family { member, .. } = family_member_history(&resource, alex) else {
+        anyhow::bail!("expected Mapped::Family");
+    };
+    assert_eq!(member.death_age, Some(0));
+    assert!(member.deceased);
+
+    let src = SrcRef::New(
+        SrcIn {
+            import_ref: Some("synthetic-fhir#1".into()),
+            ..SrcIn::new("fhir_import")
+        }
+        .validate()?,
+    );
+    let created = family::add(&mut tx, &member, &src, "import", None, None).await?;
+
+    // Perform a notes-only edit (rebuilds FHIR from stored fields, as PATCH /family/{id} does).
+    let mut edited = member.clone();
+    edited.fhir = None;
+    edited.notes = Some("Updated synthetic note only".into());
+    let updated = family::supersede(
+        &mut tx,
+        created.id,
+        &edited,
+        &SrcRef::New(SrcIn::new("manual").validate()?),
+        "person",
+        "notes clarification",
+        LinkChange::Keep,
+    )
+    .await?;
+
+    let stored = family::get(&mut tx, updated.id).await?.expect("updated member");
+    assert_eq!(stored.death_age, Some(0));
+    assert!(stored.deceased);
+    assert_eq!(stored.notes.as_deref(), Some("Updated synthetic note only"));
+
+    let stored_fhir: serde_json::Value = sqlx::query_scalar("select fhir from family_member where id = $1")
+        .bind(updated.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(
+        stored_fhir.get("deceasedAge").is_none(),
+        "FHIR R4 Age.value must be positive; must never emit deceasedAge=0: {stored_fhir}"
+    );
+    assert_eq!(stored_fhir["deceasedBoolean"], json!(true));
+    tx.commit().await?;
+    Ok(())
+}

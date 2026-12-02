@@ -52,7 +52,7 @@ use ownhealth_core::jobs::{Job, JobContext, JobError};
 use ownhealth_core::review::{ReviewItemIn, create_item};
 use ownhealth_core::{Error, Result};
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 pub use convert::{Converted, Section, SectionReport, convert};
@@ -75,46 +75,12 @@ const ITEM_REFS: usize = 20;
 
 /// Import a C-CDA document already stored as a blob. Its `flags.ccda` lists what each section gave.
 pub async fn import_ccda(conn: &mut PgConnection, blobs: &BlobStore, document_id: Uuid) -> Result<ImportSummary> {
-    let mut locked_profile: Option<Uuid> = None;
-    let mut hint: Option<Uuid> = None;
-    type CcdaDocRow = (Option<Uuid>, String, String, Option<String>, Value);
-    let (profile_id, status, sha, filename, flags): CcdaDocRow = loop {
-        if hint.is_none() {
-            hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
-                .bind(document_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .flatten();
-        }
-        if let Some(pid) = hint
-            && locked_profile != Some(pid)
-        {
-            ownhealth_core::access::lock_profile_for_update(&mut *conn, pid).await?;
-            locked_profile = Some(pid);
-        }
-        let mut sp = conn.begin().await?;
-        let row: Option<CcdaDocRow> = sqlx::query_as(
-            "select profile_id, status, encode(blob_sha256, 'hex'), filename, flags from document \
-             where id = $1 for update",
-        )
-        .bind(document_id)
-        .fetch_optional(&mut *sp)
-        .await?;
-        let Some(row) = row else {
-            sp.commit().await?;
-            let mut summary = ImportSummary::new(document_id.to_string());
-            summary.reasons.insert("not_assigned_or_retracted".into(), 1);
-            return Ok(summary);
-        };
-        if row.0.is_some() && row.0 != locked_profile {
-            let next = row.0;
-            sp.rollback().await?;
-            hint = next;
-            continue;
-        }
-        sp.commit().await?;
-        break row;
+    let Some(doc) = crate::jobs::lock_profile_then_document(&mut *conn, document_id, None).await? else {
+        let mut summary = ImportSummary::new(document_id.to_string());
+        summary.reasons.insert("not_assigned_or_retracted".into(), 1);
+        return Ok(summary);
     };
+    let (profile_id, status, sha, filename, flags) = (doc.profile_id, doc.status, doc.sha, doc.filename, doc.flags);
     if status != "active" {
         // retracted after this run was queued (a move queues one): nothing is read or written, as
         // the PDF import does
@@ -291,6 +257,9 @@ fn sections_flag(c: &Converted) -> Value {
 /// converter refuses fails for good: a retry reads the same bytes.
 pub async fn import_ccda_job(ctx: JobContext, job: Job) -> std::result::Result<Option<Value>, JobError> {
     let mut tx = ctx.pool.begin().await?;
+    if let Some(pid) = crate::jobs::blob_job_profile_id(&job.payload) {
+        ownhealth_core::access::lock_profile_for_update(&mut tx, pid).await?;
+    }
     let doc = crate::jobs::document_for(&mut tx, &ctx.blobs, &job.payload, MIME, "ccda").await?;
     let summary = import_ccda(&mut tx, &ctx.blobs, doc).await.map_err(|e| match e {
         Error::Invalid(m) => JobError::permanent(format!("not a readable C-CDA document: {m}")),

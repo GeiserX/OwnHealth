@@ -1103,19 +1103,26 @@ fn recorded_decision(r: &Value) -> (Option<String>, Option<String>, Option<Naive
 
 // ------------------------------------------------------------- family (v0.3) ----
 
-/// An age in years (`Age`: unit `a`), floored to completed whole years to match `years_since`.
+/// An age (`Age`: UCUM units `a`, `mo`, `d`), converted and floored to completed whole years
+/// to match `years_since`. Negative values are rejected.
 fn years(v: Option<&Value>) -> Option<i32> {
     let v = v?;
+    let n = v.get("value")?.as_f64()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
     let unit = v
         .get("code")
         .or_else(|| v.get("unit"))
         .and_then(Value::as_str)
         .unwrap_or("a");
-    if !matches!(unit, "a" | "yr" | "year" | "years") {
-        return None;
-    }
-    let n = v.get("value")?.as_f64()?;
-    (0.0..=130.0).contains(&n).then(|| n.floor() as i32)
+    let years = match unit {
+        "a" | "yr" | "year" | "years" => n,
+        "mo" | "month" | "months" => n / 12.0,
+        "d" | "day" | "days" => n / 365.25,
+        _ => return None,
+    };
+    (0.0..=130.0).contains(&years).then(|| years.floor() as i32)
 }
 
 /// FamilyMemberHistory -> one relative. The relationship must be an HL7 v3 RoleCode family code we
@@ -1396,7 +1403,38 @@ mod tests {
         let Mapped::Family { member, .. } = family_member_history(&r, Uuid::nil()) else {
             panic!("not mapped");
         };
-        assert_eq!((member.deceased, member.death_age), (true, None));
+        assert_eq!((member.deceased, member.death_age), (true, Some(0)));
+    }
+
+    #[test]
+    fn fhir_age_units_floor_to_completed_years_and_reject_negatives() {
+        let map_age = |age: Value| {
+            let r = json!({
+                "resourceType": "FamilyMemberHistory",
+                "status": "completed",
+                "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "BRO"}]},
+                "deceasedAge": age,
+            });
+            let Mapped::Family { member, .. } = family_member_history(&r, Uuid::nil()) else {
+                panic!("not mapped");
+            };
+            (member.deceased, member.death_age)
+        };
+        assert_eq!(
+            map_age(json!({"value": 18, "unit": "mo", "code": "mo"})),
+            (true, Some(1))
+        );
+        assert_eq!(
+            map_age(json!({"value": 400, "unit": "d", "code": "d"})),
+            (true, Some(1))
+        );
+        assert_eq!(
+            map_age(json!({"value": 0.75, "unit": "a", "code": "a"})),
+            (true, Some(0))
+        );
+        assert_eq!(map_age(json!({"value": -1, "unit": "a", "code": "a"})), (true, None));
+        assert_eq!(map_age(json!({"value": -6, "unit": "mo", "code": "mo"})), (true, None));
+        assert_eq!(map_age(json!({"value": -10, "unit": "d", "code": "d"})), (true, None));
     }
 
     /// A coded condition's detail comes from its note when the text is the kind's own name (our

@@ -1611,3 +1611,80 @@ async fn test_open_by_kind_counts_the_whole_queue_past_the_first_page() -> R {
     assert_eq!(v["open_by_kind"]["candidate_row"], json!(120));
     Ok(())
 }
+
+/// Accepting a `document_identity` item filed on a profile locks the profile before locking the
+/// document, matching `delete_profile`, so concurrent profile deletion never deadlocks (40P01).
+#[tokio::test]
+async fn test_document_identity_accept_and_profile_delete_do_not_deadlock() -> R {
+    let a = app().await?;
+    let f = &a.family;
+    let alex = f.profile("alex");
+    let lucia = f.profile("lucia");
+    let mut tx = a.rt.pool.begin().await?;
+    let (doc, _) = lab_document(&mut tx, &a, "alex").await?;
+    let id = create_item(
+        &mut tx,
+        &ReviewItemIn {
+            household_id: Some(f.household_id),
+            profile_id: Some(alex),
+            document_id: Some(doc),
+            kind: "document_identity".into(),
+            payload: json!({
+                "document_id": doc.to_string(),
+                "uploaded_to": alex.to_string(),
+                "suggested_profile_id": lucia.to_string(),
+            }),
+            reasons: vec!["identity_mismatch".into()],
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Hold Alex's profile row FOR UPDATE, matching delete_profile's first lock.
+    let mut del_tx = a.rt.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(alex)
+        .execute(&mut *del_tx)
+        .await?;
+
+    let uri = format!("/review/{id}/accept");
+    let accept_fut = a.post("alex", &uri, Some(json!({})));
+    let delete_fut = async {
+        // Wait until the accept transaction is blocked waiting for a lock in Postgres.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid \
+                 where not l.granted and a.datname = current_database()",
+            )
+            .fetch_one(&a.rt.pool)
+            .await?;
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "accept never blocked on the held profile lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        // Deleting Alex now must not deadlock against the accept transaction.
+        ownhealth_auth::household::delete_profile(&mut del_tx, alex).await?;
+        del_tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (accept_res, delete_res) = tokio::join!(accept_fut, delete_fut);
+    delete_res?;
+    let (status, body) = accept_res?;
+    assert_ne!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "accept hit internal error (likely deadlock): {body}"
+    );
+    assert!(
+        matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN),
+        "expected 404 or 403 after profile deletion, got {status}: {body}"
+    );
+    Ok(())
+}
