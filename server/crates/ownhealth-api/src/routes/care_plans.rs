@@ -15,7 +15,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::care_plans::{self as cp, AppointmentIn, CarePlanOptions, SupplementPlanIn};
+use ownhealth_core::care_plans::{self as cp, AppointmentIn, CarePlanCorrection, CarePlanOptions, SupplementPlanIn};
 use ownhealth_core::lifecycle::VersionView;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::pyjson;
@@ -59,6 +59,13 @@ pub fn router() -> Router<Runtime> {
 
 type Answer = Result<(StatusCode, Json<Value>), ApiError>;
 
+const LINK_READ_ONLY: &str =
+    "Only someone who can see every record can change this link. You can retract this version and add a new one.";
+
+pub fn phrases() -> Value {
+    json!({"link_read_only": LINK_READ_ONLY})
+}
+
 fn bad_input(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad_input", message)
 }
@@ -93,6 +100,20 @@ async fn audit(
 
 async fn writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Result<Permission, ApiError> {
     Ok(caller.require(conn, p, None, Some("write")).await?.own_only())
+}
+
+/// Linking needs `read:records`: a writer who cannot read records cannot see visits or courses, so it
+/// cannot set a link and never sees one. Decided from the permission and request alone, so the refusal
+/// is the same whether or not the named record exists.
+fn reject_link_without_read(body: &Map<String, Value>, perm: &Permission) -> Result<(), ApiError> {
+    if !perm.has("read:records") && (body.contains_key("visit_id") || body.contains_key("course_id")) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "care_plan_link_read_only",
+            LINK_READ_ONLY,
+        ));
+    }
+    Ok(())
 }
 
 fn uuid_param(label: &str, raw: &str) -> Result<Uuid, ApiError> {
@@ -257,6 +278,40 @@ fn correction_reason(body: &Map<String, Value>) -> Result<String, ApiError> {
     }
 }
 
+fn correction_link(
+    body: &Map<String, Value>,
+    key: &str,
+    include_sensitive: bool,
+) -> Result<CarePlanCorrection, ApiError> {
+    if !include_sensitive {
+        // Decide from the caller's permission and request alone, without inspecting the old link.
+        if body.contains_key("visit_id") || body.contains_key("course_id") {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "care_plan_link_read_only",
+                LINK_READ_ONLY,
+            ));
+        }
+        return Ok(CarePlanCorrection {
+            include_sensitive,
+            keep_link: true,
+        });
+    }
+
+    let keep_link = match body.get("keep_link") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if !body.contains_key(key) => true,
+        Some(Value::Bool(true)) => {
+            return Err(bad_input(format!("keep_link: cannot also supply {key}.")));
+        }
+        Some(_) => return Err(bad_input("keep_link: must be a boolean.")),
+    };
+    Ok(CarePlanCorrection {
+        include_sensitive,
+        keep_link,
+    })
+}
+
 fn parse_appointment(
     profile_id: Uuid,
     body: &Map<String, Value>,
@@ -387,14 +442,9 @@ async fn appointments_out(
         .filter_map(|r| r.get("visit_id").and_then(Value::as_str))
         .filter_map(|s| Uuid::parse_str(s).ok())
         .collect();
-    let visible = cp::visible_visit_ids(
-        conn,
-        perm.profile.id,
-        &visit_ids,
-        perm.may_read_sensitive("read:records"),
-        None,
-    )
-    .await?;
+    let readable: &[Uuid] = if perm.has("read:records") { &visit_ids } else { &[] };
+    let visible =
+        cp::visible_visit_ids(conn, perm.profile.id, readable, perm.may_read_sensitive("read:records")).await?;
     Ok(rows.iter().map(|r| appointment_out(r, &visible)).collect())
 }
 
@@ -408,14 +458,9 @@ async fn supplement_plans_out(
         .filter_map(|r| r.get("course_id").and_then(Value::as_str))
         .filter_map(|s| Uuid::parse_str(s).ok())
         .collect();
-    let visible = cp::visible_course_ids(
-        conn,
-        perm.profile.id,
-        &course_ids,
-        perm.may_read_sensitive("read:records"),
-        None,
-    )
-    .await?;
+    let readable: &[Uuid] = if perm.has("read:records") { &course_ids } else { &[] };
+    let visible =
+        cp::visible_course_ids(conn, perm.profile.id, readable, perm.may_read_sensitive("read:records")).await?;
     Ok(rows.iter().map(|r| supplement_plan_out(r, &visible)).collect())
 }
 
@@ -473,6 +518,7 @@ async fn add_appointment(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
+    reject_link_without_read(&body, &perm)?;
     let input = parse_appointment(perm.profile.id, &body, None)?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let sensitive = perm.may_read_sensitive("read:records");
@@ -510,10 +556,11 @@ async fn correct_appointment(
     let previous = cp::get_appointment_for_profile(&mut tx, id, perm.profile.id, sensitive)
         .await?
         .ok_or_else(|| unknown("No such appointment."))?;
+    let correction = correction_link(&body, "visit_id", sensitive)?;
     let input = parse_appointment(perm.profile.id, &body, Some(&previous))?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let src = manual_src(&caller.0, perm.profile.id);
-    let committed = cp::supersede_appointment(&mut tx, id, &input, &src, "person", &reason, sensitive).await?;
+    let committed = cp::supersede_appointment(&mut tx, id, &input, &src, "person", &reason, correction).await?;
     let ids = [id.to_string(), committed.id.to_string()];
     audit(&mut tx, &caller.0, &perm, "correct", "appointment", &ids).await?;
     let row = cp::get_appointment(&mut tx, committed.id)
@@ -606,6 +653,7 @@ async fn add_supplement_plan(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = writer(&mut tx, &caller, &p).await?;
+    reject_link_without_read(&body, &perm)?;
     let input = parse_supplement_plan(perm.profile.id, &body, None)?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let sensitive = perm.may_read_sensitive("read:records");
@@ -643,10 +691,11 @@ async fn correct_supplement_plan(
     let previous = cp::get_supplement_plan_for_profile(&mut tx, id, perm.profile.id, sensitive)
         .await?
         .ok_or_else(|| unknown("No such supplement plan."))?;
+    let correction = correction_link(&body, "course_id", sensitive)?;
     let input = parse_supplement_plan(perm.profile.id, &body, Some(&previous))?;
     check_sensitivity(&input.sensitivity, &perm)?;
     let src = manual_src(&caller.0, perm.profile.id);
-    let committed = cp::supersede_supplement_plan(&mut tx, id, &input, &src, "person", &reason, sensitive).await?;
+    let committed = cp::supersede_supplement_plan(&mut tx, id, &input, &src, "person", &reason, correction).await?;
     let ids = [id.to_string(), committed.id.to_string()];
     audit(&mut tx, &caller.0, &perm, "correct", "supplement_plan", &ids).await?;
     let row = cp::get_supplement_plan(&mut tx, committed.id)

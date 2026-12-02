@@ -80,6 +80,8 @@ use serde_json::{Map, json};
 static DOMAINS: LazyLock<RwLock<BTreeMap<&'static str, &'static ChangeDomain>>> = LazyLock::new(|| {
     RwLock::new(BTreeMap::from([
         ("appointment", &super::care_plans::APPOINTMENT),
+        ("family_edge", &super::family_records::EDGE_DOMAIN),
+        ("family_member", &super::family_records::MEMBER_DOMAIN),
         ("procedure", &PROCEDURE),
         ("supplement_plan", &super::care_plans::SUPPLEMENT_PLAN),
     ]))

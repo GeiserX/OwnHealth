@@ -102,6 +102,9 @@ fn printed(table: &str, row: &Map<String, Value>, origin: &str) -> Value {
         }
         return Value::Object(out);
     }
+    if matches!(table, "family_member" | "family_edge") {
+        return json!({"relationship": row.get("relationship").cloned().unwrap_or(Value::Null)});
+    }
     for col in ["name", "title", "text", "substance", "vaccine", "description"] {
         if let Some(v) = row.get(col).filter(|v| !v.is_null()) {
             return json!({"name": w(Some(v), origin)});

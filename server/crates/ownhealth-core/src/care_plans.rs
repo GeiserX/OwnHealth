@@ -225,6 +225,7 @@ pub struct CarePlanOptions {
     pub status: String,
     pub supersedes: Option<Uuid>,
     pub include_sensitive: bool,
+    keep_link: bool,
 }
 
 impl CarePlanOptions {
@@ -234,8 +235,32 @@ impl CarePlanOptions {
             status: "current".into(),
             supersedes: None,
             include_sensitive,
+            keep_link: false,
         }
     }
+}
+
+/// A correction may carry forward a link from its locked previous version. This also works
+/// when the link is withheld from the caller. Any newly supplied link requires normal validation.
+pub struct CarePlanCorrection {
+    pub include_sensitive: bool,
+    pub keep_link: bool,
+}
+
+impl From<bool> for CarePlanCorrection {
+    fn from(include_sensitive: bool) -> Self {
+        Self {
+            include_sensitive,
+            keep_link: false,
+        }
+    }
+}
+
+fn previous_link(previous: &Map<String, Value>, field: &str) -> Option<Uuid> {
+    previous
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok())
 }
 
 async fn validate_visit_link(
@@ -244,10 +269,17 @@ async fn validate_visit_link(
     visit_id: Uuid,
     include_sensitive: bool,
 ) -> Result<()> {
-    if !visible_visit_ids(conn, profile_id, &[visit_id], include_sensitive, None)
-        .await?
-        .contains(&visit_id)
-    {
+    let ok: Option<i32> = sqlx::query_scalar(
+        "select 1 from encounter \
+         where id = $1 and profile_id = $2 and status in ('current', 'superseded') \
+         and ($3 or sensitivity = '{}')",
+    )
+    .bind(visit_id)
+    .bind(profile_id)
+    .bind(include_sensitive)
+    .fetch_optional(conn)
+    .await?;
+    if ok.is_none() {
         return Err(Error::Invalid("visit_id: unknown or unavailable visit".into()));
     }
     Ok(())
@@ -259,10 +291,17 @@ async fn validate_course_link(
     course_id: Uuid,
     include_sensitive: bool,
 ) -> Result<()> {
-    if !visible_course_ids(conn, profile_id, &[course_id], include_sensitive, None)
-        .await?
-        .contains(&course_id)
-    {
+    let ok: Option<i32> = sqlx::query_scalar(
+        "select 1 from medication_statement \
+         where id = $1 and profile_id = $2 and status in ('current', 'superseded') \
+         and ($3 or sensitivity = '{}')",
+    )
+    .bind(course_id)
+    .bind(profile_id)
+    .bind(include_sensitive)
+    .fetch_optional(conn)
+    .await?;
+    if ok.is_none() {
         return Err(Error::Invalid("course_id: unknown or unavailable course".into()));
     }
     Ok(())
@@ -274,20 +313,17 @@ pub async fn visible_visit_ids(
     profile_id: Uuid,
     ids: &[Uuid],
     include_sensitive: bool,
-    as_of: Option<DateTime<Utc>>,
 ) -> Result<HashSet<Uuid>> {
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
     let rows: Vec<Uuid> = sqlx::query_scalar(
         "select id from encounter where profile_id = $1 and id = any($2) \
-         and status in ('current', 'superseded') and recorded_at <= coalesce($4, now()) \
          and ($3 or sensitivity = '{}')",
     )
     .bind(profile_id)
     .bind(ids)
     .bind(include_sensitive)
-    .bind(as_of)
     .fetch_all(conn)
     .await?;
     Ok(rows.into_iter().collect())
@@ -299,20 +335,17 @@ pub async fn visible_course_ids(
     profile_id: Uuid,
     ids: &[Uuid],
     include_sensitive: bool,
-    as_of: Option<DateTime<Utc>>,
 ) -> Result<HashSet<Uuid>> {
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
     let rows: Vec<Uuid> = sqlx::query_scalar(
         "select id from medication_statement where profile_id = $1 and id = any($2) \
-         and status in ('current', 'superseded') and recorded_at <= coalesce($4, now()) \
          and ($3 or sensitivity = '{}')",
     )
     .bind(profile_id)
     .bind(ids)
     .bind(include_sensitive)
-    .bind(as_of)
     .fetch_all(conn)
     .await?;
     Ok(rows.into_iter().collect())
@@ -329,18 +362,11 @@ pub async fn add_appointment(
     input.validate()?;
     check_accepted_by(&opts.accepted_by)?;
     check_lifecycle_status(&opts.status)?;
-    if let Some(visit_id) = input.visit_id {
+    if let Some(visit_id) = input.visit_id
+        && !opts.keep_link
+    {
         validate_visit_link(&mut *conn, input.profile_id, visit_id, opts.include_sensitive).await?;
     }
-    insert_appointment(conn, input, src, opts).await
-}
-
-async fn insert_appointment(
-    conn: &mut PgConnection,
-    input: &AppointmentIn,
-    src: &SrcRef,
-    opts: CarePlanOptions,
-) -> Result<Committed> {
     let sensitivity = clean_sensitivity(&input.sensitivity)?;
     let src_id = ensure_src(&mut *conn, src, Some(input.profile_id)).await?;
     let effective_at = input.effective_at.unwrap_or(input.starts_at);
@@ -379,25 +405,25 @@ pub async fn supersede_appointment(
     src: &SrcRef,
     accepted_by: &str,
     reason: &str,
-    include_sensitive: bool,
+    correction: impl Into<CarePlanCorrection>,
 ) -> Result<Committed> {
+    let correction = correction.into();
+    let mut input = input.clone();
     input.validate()?;
     check_accepted_by(accepted_by)?;
     let prev = lifecycle::lock_current(&mut *conn, APPOINTMENT_TABLE, previous_id).await?;
     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle("appointment belongs to another profile".into()));
     }
-    // A privileged correction can carry forward the identical historical reference.
-    if let Some(visit_id) = input.visit_id
-        && (!include_sensitive || prev["visit_id"].as_str() != Some(visit_id.to_string().as_str()))
-    {
-        validate_visit_link(&mut *conn, input.profile_id, visit_id, include_sensitive).await?;
+    if correction.keep_link {
+        input.visit_id = previous_link(&prev, "visit_id");
     }
     let reason = clean_opt_text(Some(reason)).unwrap_or_else(|| "corrected".into());
     lifecycle::mark_superseded(&mut *conn, APPOINTMENT_TABLE, previous_id, Some(&reason)).await?;
-    let mut opts = CarePlanOptions::new(accepted_by, include_sensitive);
+    let mut opts = CarePlanOptions::new(accepted_by, correction.include_sensitive);
     opts.supersedes = Some(previous_id);
-    insert_appointment(conn, input, src, opts).await
+    opts.keep_link = correction.keep_link;
+    add_appointment(conn, &input, src, opts).await
 }
 
 pub async fn retract_appointment(conn: &mut PgConnection, appointment_id: Uuid, reason: &str) -> Result<()> {
@@ -472,18 +498,11 @@ pub async fn add_supplement_plan(
     input.validate()?;
     check_accepted_by(&opts.accepted_by)?;
     check_lifecycle_status(&opts.status)?;
-    if let Some(course_id) = input.course_id {
+    if let Some(course_id) = input.course_id
+        && !opts.keep_link
+    {
         validate_course_link(&mut *conn, input.profile_id, course_id, opts.include_sensitive).await?;
     }
-    insert_supplement_plan(conn, input, src, opts).await
-}
-
-async fn insert_supplement_plan(
-    conn: &mut PgConnection,
-    input: &SupplementPlanIn,
-    src: &SrcRef,
-    opts: CarePlanOptions,
-) -> Result<Committed> {
     let sensitivity = clean_sensitivity(&input.sensitivity)?;
     let src_id = ensure_src(&mut *conn, src, Some(input.profile_id)).await?;
     let id: Uuid = sqlx::query_scalar(
@@ -521,25 +540,25 @@ pub async fn supersede_supplement_plan(
     src: &SrcRef,
     accepted_by: &str,
     reason: &str,
-    include_sensitive: bool,
+    correction: impl Into<CarePlanCorrection>,
 ) -> Result<Committed> {
+    let correction = correction.into();
+    let mut input = input.clone();
     input.validate()?;
     check_accepted_by(accepted_by)?;
     let prev = lifecycle::lock_current(&mut *conn, SUPPLEMENT_PLAN_TABLE, previous_id).await?;
     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle("supplement_plan belongs to another profile".into()));
     }
-    // A privileged correction can carry forward the identical historical reference.
-    if let Some(course_id) = input.course_id
-        && (!include_sensitive || prev["course_id"].as_str() != Some(course_id.to_string().as_str()))
-    {
-        validate_course_link(&mut *conn, input.profile_id, course_id, include_sensitive).await?;
+    if correction.keep_link {
+        input.course_id = previous_link(&prev, "course_id");
     }
     let reason = clean_opt_text(Some(reason)).unwrap_or_else(|| "corrected".into());
     lifecycle::mark_superseded(&mut *conn, SUPPLEMENT_PLAN_TABLE, previous_id, Some(&reason)).await?;
-    let mut opts = CarePlanOptions::new(accepted_by, include_sensitive);
+    let mut opts = CarePlanOptions::new(accepted_by, correction.include_sensitive);
     opts.supersedes = Some(previous_id);
-    insert_supplement_plan(conn, input, src, opts).await
+    opts.keep_link = correction.keep_link;
+    add_supplement_plan(conn, &input, src, opts).await
 }
 
 pub async fn retract_supplement_plan(conn: &mut PgConnection, plan_id: Uuid, reason: &str) -> Result<()> {

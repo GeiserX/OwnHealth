@@ -888,7 +888,14 @@ async fn apply_appointment(
                 &SrcRef::New(source),
                 "person",
                 reason,
-                link_include_sensitive,
+                cp::CarePlanCorrection {
+                    include_sensitive: link_include_sensitive,
+                    keep_link: change
+                        .draft
+                        .fields
+                        .as_ref()
+                        .is_none_or(|fields| !fields.contains_key("visit_id")),
+                },
             )
             .await?;
             (result.id, result.src_id)
@@ -1234,7 +1241,14 @@ async fn apply_supplement_plan(
                 &SrcRef::New(source),
                 "person",
                 reason,
-                link_include_sensitive,
+                cp::CarePlanCorrection {
+                    include_sensitive: link_include_sensitive,
+                    keep_link: change
+                        .draft
+                        .fields
+                        .as_ref()
+                        .is_none_or(|fields| !fields.contains_key("course_id")),
+                },
             )
             .await?;
             (result.id, result.src_id)

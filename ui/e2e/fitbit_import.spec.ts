@@ -7,9 +7,9 @@ test('Fitbit Takeout imports both layouts and explains an unsupported ZIP in Eng
 		['es', 'Subir', 'Exportación de Fitbit', 'Nada nuevo: las 4 mediciones ya estaban', 'Este ZIP no contiene archivos de Fitbit compatibles.']
 	]) {
 		await page.goto('/import-review');
-		const language = page.getByRole('button', { name: lang.toUpperCase(), exact: true });
-		await language.click();
-		await expect(language).toHaveAttribute('aria-pressed', 'true');
+		await page.locator('header .lpick > button').click();
+		await page.getByRole('menu').getByRole('menuitemradio', { name: lang === 'en' ? 'English' : 'Español', exact: true }).click();
+		await expect(page.locator('html')).toHaveAttribute('lang', lang);
 		await page.getByRole('button', { name: 'Lucía Rivera', exact: true }).click();
 		const open = page.getByRole('button', { name: upload, exact: true });
 		if ((await open.getAttribute('aria-expanded')) !== 'true') await open.click();
@@ -45,7 +45,8 @@ test('a failed Fitbit upload keeps the omitted file and reason in both languages
 	await expect(panel.getByRole('link', { name: 'no-readings.zip', exact: true })).toHaveCount(0);
 	await panel.screenshot({ path: test.info().outputPath('fitbit-no-readings-en.png') });
 
-	await page.getByRole('button', { name: 'ES', exact: true }).click();
+	await page.locator('header .lpick > button').click();
+	await page.getByRole('menu').getByRole('menuitemradio', { name: 'Español', exact: true }).click();
 	await expect(panel.getByText('Este ZIP de Fitbit no contiene mediciones utilizables.')).toBeVisible();
 	await expect(panel.getByText('1 elemento sin importar')).toBeVisible();
 	await expect(member).toBeVisible();

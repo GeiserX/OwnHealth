@@ -127,7 +127,7 @@ async fn tool_list_is_sorted_annotated_and_has_no_outbound_tool() -> R {
         .collect();
     reg.sort();
     assert_eq!(names, reg);
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 17);
     assert!(!names.contains(&"ping".to_string()));
     for t in &tools {
         assert_eq!(t["annotations"]["openWorldHint"], json!(false));
@@ -163,12 +163,19 @@ async fn tools_list_follows_scopes() -> R {
         (&["read:genome_raw"], &[]),
         (
             &["read:genome", "read:genome_raw"],
-            &["get_genome_findings", "lookup_variant", "check_drug", "get_source"],
+            &[
+                "get_genome_findings",
+                "list_genome_comparisons",
+                "lookup_variant",
+                "check_drug",
+                "get_source",
+            ],
         ),
         (
             &["read:records", "write:propose"],
             &[
                 "check_drug",
+                "get_family_history",
                 "get_source",
                 "get_timeline",
                 "list_pending_documents",

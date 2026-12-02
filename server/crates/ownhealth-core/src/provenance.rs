@@ -28,7 +28,7 @@ pub const SRC_KINDS: [&str; 9] = [
 ];
 
 /// Tables whose rows carry src_id, in lookup order for `resolve_src`.
-pub const FACT_TABLES: [&str; 13] = [
+pub const FACT_TABLES: [&str; 15] = [
     "observation",
     "condition",
     "medication_statement",
@@ -42,6 +42,8 @@ pub const FACT_TABLES: [&str; 13] = [
     "genome_dataset",
     "appointment",
     "supplement_plan",
+    "family_member",
+    "family_edge",
 ];
 
 fn system() -> String {
