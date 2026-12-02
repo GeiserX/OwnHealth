@@ -17,7 +17,7 @@
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
-	import { buildBars, labsOf, layoutEventLabels, layoutMarks, measKey, niceStep } from '#lib/logic/axis';
+	import { buildBars, changeMarkLabel, labsOf, layoutEventLabels, layoutMarks, measKey, niceStep } from '#lib/logic/axis';
 	import { calcUnit, forGroup, rowsForCard } from '#lib/logic/calc';
 	import { refRange, sourceLabel } from '#lib/logic/format';
 	import { displayComparator } from '#lib/logic/manual_entry';
@@ -158,14 +158,8 @@
 		// Dashed markers where the lab or the code changes between two points.
 		const marks: { x: number; label: string }[] = [];
 		for (let i = 1; i < numPts.length; i++) {
-			const a = numPts[i - 1];
-			const b = numPts[i];
-			// the server compares method and lab without case or spacing; trust it when it answers
-			if (b.method_change === false) continue;
-			const parts = [];
-			if ((a.lab ?? '') !== (b.lab ?? '')) parts.push(t('h1_lab_change'));
-			if ((a.loinc ?? '') !== (b.loinc ?? '') || (a.method ?? '') !== (b.method ?? '')) parts.push(b.method ? methodLabel(b.method) : t('h1_code_change'));
-			if (parts.length) marks.push({ x: (xy[i - 1][0] + xy[i][0]) / 2, label: parts.join(' · ') });
+			const label = changeMarkLabel(numPts[i - 1], numPts[i], t, methodLabel);
+			if (label) marks.push({ x: (xy[i - 1][0] + xy[i][0]) / 2, label });
 		}
 		// Each label takes the first free row, and one at the right edge is drawn left of its line.
 		const placed = layoutMarks(marks, W - pr);

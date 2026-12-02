@@ -2,7 +2,7 @@
 // method switch at the latest point the case people read).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { labsOf, layoutMarks, measKey } from '../src/lib/logic/axis.ts';
+import { changeMarkLabel, labsOf, layoutMarks, measKey } from '../src/lib/logic/axis.ts';
 import { pluralKey } from '../src/lib/logic/plural.ts';
 
 test('a change label near the right edge is drawn to the left of its line, never cut off', () => {
@@ -51,4 +51,16 @@ test('a series with only hand-entered values says how many measurements, never "
 	assert.equal(sub('en', [{ lab: null }]), '1 measurement · 2026');
 	assert.equal(sub('es', [{ lab: 'LabNorte' }, { lab: null }]), '2 mediciones de 1 laboratorio · 2026');
 	assert.equal(sub('en', [{ lab: 'LabNorte' }, { lab: 'LabNorte' }]), '2 measurements from 1 lab · 2026');
+});
+
+test('a reported change between points with hidden lab names has a generic chart marker', () => {
+	const labels: Record<string, string> = { h1_change: 'Change', h1_lab_change: 'lab change' };
+	const t = (key: string) => labels[key] ?? key;
+	const methodLabel = (method: string) => method;
+	const point = { lab: null, loinc: '2345-7', method: null };
+	assert.equal(changeMarkLabel(point, { ...point, method_change: true }, t, methodLabel), 'Change');
+	assert.equal(changeMarkLabel(point, { ...point, method_change: false }, t, methodLabel), '');
+	assert.equal(changeMarkLabel(point, point, t, methodLabel), '');
+	assert.equal(changeMarkLabel(point, { ...point, lab: 'LabNorte' }, t, methodLabel), 'lab change');
+	assert.equal(changeMarkLabel(point, { ...point, method: 'direct' }, t, methodLabel), 'direct');
 });

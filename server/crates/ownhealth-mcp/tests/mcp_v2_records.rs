@@ -1105,6 +1105,57 @@ async fn a_titre_correction_keeps_the_age_group_it_was_judged_by() -> R {
 }
 
 #[tokio::test]
+async fn a_date_only_correction_judges_the_result_at_the_new_age() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    sqlx::query("update profile set birth_date = date '2006-03-03' where id = $1")
+        .bind(w.pid("alex"))
+        .execute(&w.db.pool)
+        .await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let titre = observation(
+        &w,
+        json!({
+            "category": "laboratory", "printed_name": "Synthetic titre", "printed_value": "1/60",
+            "value_text": "1/60", "printed_ref_range": "Children: <1/40; Adults: <1/80",
+            "interpretation": "A", "ref_applies": {"age_max": 17}
+        }),
+        source.clone(),
+    )
+    .await?;
+    let count = observation(
+        &w,
+        json!({
+            "category": "laboratory", "printed_name": "Synthetic count", "printed_value": "60",
+            "value_num": "60", "printed_ref_range": "Children: <40; Adults: <80",
+            "interpretation": "H", "ref_high": "50"
+        }),
+        source,
+    )
+    .await?;
+    let timing = json!({"timing": {"date": "2024-03-03"}});
+    let queued = propose_correction(&mcp, titre.id, timing.clone()).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected titre"))?;
+    assert_eq!(saved.interpretation.as_deref(), Some("N"));
+    assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})));
+    assert_eq!(saved.value_text.as_deref(), Some("1/60"));
+    assert!(saved.value_num.is_none());
+
+    let queued = propose_correction(&mcp, count.id, timing).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected count"))?;
+    assert_eq!(saved.ref_high, Some(50.into()));
+    assert_eq!(saved.interpretation.as_deref(), Some("H"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_correction_reads_a_stored_range_in_its_document_language() -> R {
     use ownhealth_core::observations::get_observation;
     let w = world().await?;
