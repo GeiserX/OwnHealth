@@ -569,14 +569,20 @@ async fn observation_input(
     }) {
         return Err(v2::bad_input().into());
     }
+    let numeric_value =
+        explicit_code.is_none() && ordinal.is_none() && (value_changed || (old_explicit && edited("value_code")));
     validate_observation_entry(
         value,
         at,
         precision,
         Utc::now(),
-        explicit_code.is_none() && ordinal.is_none() && (value_changed || (old_explicit && edited("value_code"))),
+        numeric_value,
         old.is_none() || edited("timing"),
     )?;
+    // the normalizer must read the same number, or the corrected value would be stored without one
+    if numeric_value && parse_value(value, lang, unit)?.value.is_none() {
+        return Err(v2::bad_input().into());
+    }
     let inputs = RowIn {
         profile_id: ctx.permission.profile.id,
         printed_name: name,
@@ -822,8 +828,8 @@ async fn copy_journal_notes(
             source => source,
         };
         sqlx::query(
-            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity) \
-             select profile_id, kind, author_kind, author_id, lang, $1, body, effective_at, $2, sensitivity \
+            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, recorded_at, src_id, sensitivity) \
+             select profile_id, kind, author_kind, author_id, lang, $1, body, effective_at, recorded_at, $2, sensitivity \
              from note where id = $3",
         )
         .bind(replacement_src)
