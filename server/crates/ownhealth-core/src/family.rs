@@ -552,6 +552,9 @@ impl MemberIn {
             }
         } else if let (Some((first_birth, _)), None) = (born, death) {
             let max = today.years_since(first_birth).unwrap_or(0);
+            if self.death_age.is_some_and(|a| (a as u32) > max) {
+                return invalid("death_age: cannot exceed age since birth".into());
+            }
             recorded = recorded.filter(|&age| (age as u32) <= max);
         }
         self.death_age = self.death_age.or(recorded);
@@ -1927,5 +1930,25 @@ mod tests {
             .normalized_with_recorded_death_age(Some(80))
             .expect("valid member");
         assert_eq!(normalized.death_age, Some(80));
+    }
+
+    #[test]
+    fn explicit_death_age_must_not_exceed_age_since_birth() {
+        let profile = Uuid::new_v4();
+
+        let mut impossible = MemberIn::new(profile, "GGRFTH");
+        impossible.born_year = Some(2000);
+        impossible.death_age = Some(80);
+        let err = impossible
+            .normalized()
+            .expect_err("explicit death_age 80 for born_year 2000 must fail");
+        assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+
+        let mut plausible = MemberIn::new(profile, "GGRFTH");
+        plausible.born_year = Some(1920);
+        plausible.death_age = Some(80);
+        let ok = plausible.normalized().expect("plausible explicit death_age");
+        assert_eq!(ok.death_age, Some(80));
+        assert!(ok.deceased);
     }
 }

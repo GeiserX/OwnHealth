@@ -617,6 +617,24 @@ pub async fn accept_with(
     accept_in(conn, Some(blobs), item_id, user_id, edits).await
 }
 
+/// Returns the profile id to lock `FOR NO KEY UPDATE` before locking `review_item` for family
+/// approvals (GEDCOM `family_proposal` and FHIR `FamilyMemberHistory`), matching `delete_profile`.
+pub fn family_approval_profile(item: &ReviewItem) -> Option<Uuid> {
+    let is_family = item.kind == crate::gedcom::KIND
+        || (item.kind == "fhir_unmapped"
+            && item.payload.get("projection").and_then(Value::as_str) == Some("family_member"));
+    if !is_family {
+        return None;
+    }
+    item.profile_id.or_else(|| {
+        item.payload
+            .get("member")
+            .and_then(|m| m.get("profile_id"))
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+    })
+}
+
 async fn accept_in(
     conn: &mut PgConnection,
     blobs: Option<&BlobStore>,
@@ -624,6 +642,19 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
+    if let Some(profile_id) = get_item(&mut *conn, item_id)
+        .await?
+        .as_ref()
+        .and_then(family_approval_profile)
+    {
+        let profile_exists: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
+            .bind(profile_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if profile_exists.is_none() {
+            return Err(Error::Review(format!("review item {item_id} not found")));
+        }
+    }
     let item = lock_item(&mut *conn, item_id, "open").await?;
     let moving = MOVING_HANDLERS.read().ok().and_then(|m| m.get(&item.kind).copied());
     let handler = accept_handler(&item.kind);

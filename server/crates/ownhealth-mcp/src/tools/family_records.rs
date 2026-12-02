@@ -1144,6 +1144,9 @@ async fn prepare_member(
         Some(_) => return Err(v2::bad_input().into()),
         None => old.as_ref().is_some_and(|r| r.deceased),
     };
+    if patch.get("deceased") == Some(&Value::Bool(false)) && death_date.is_some() {
+        return Err(v2::bad_input().into());
+    }
     let death_age = optional_field(patch, "death_age", None)?;
     let recorded_death_age = visible_old
         .filter(|_| deceased && !patch.contains_key("death_age"))

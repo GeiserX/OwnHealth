@@ -1838,3 +1838,89 @@ async fn family_review_edits_drop_impossible_or_living_inherited_death_age() -> 
     assert!(!deceased);
     Ok(())
 }
+
+#[tokio::test]
+async fn fhir_age_only_import_marked_living_drops_death_age() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+
+    let age_only = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-relative-age-only",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+        "bornDate": "1920-01-01",
+        "deceasedAge": {"value": 80, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"},
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "age-only", "urn:labnorte", &age_only).await?;
+    let edits = json!({"deceased": false});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let (death_date, death_age, deceased): (Option<String>, Option<i32>, bool) =
+        sqlx::query_as("select death_date, death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(death_date, None);
+    assert_eq!(death_age, None);
+    assert!(!deceased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_fhir_family_item_with_impossible_death_age_is_rejected_when_only_notes_edited() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let profile = fam.profile("alex");
+
+    let item_id = review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(fam.household_id),
+            profile_id: Some(profile),
+            payload: json!({
+                "projection": "family_member",
+                "member": {
+                    "profile_id": profile,
+                    "relationship": "GGRFTH",
+                    "born_date": "2000",
+                    "born_year": 2000,
+                    "death_age": 80,
+                    "deceased": true,
+                    "fhir": {
+                        "resourceType": "FamilyMemberHistory",
+                        "id": "synthetic-held-impossible-age",
+                        "status": "completed",
+                        "patient": {"reference": "Patient/alex-rivera"},
+                        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "GGRFTH"}]},
+                        "bornDate": "2000",
+                        "deceasedAge": {"value": 80, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"}
+                    }
+                },
+                "src": {
+                    "profile_id": profile,
+                    "kind": "fhir_import",
+                    "actor_kind": "user",
+                    "actor_id": reviewer,
+                    "label": "Synthetic FHIR import",
+                    "import_ref": "urn:labnorte/FamilyMemberHistory/synthetic-held-impossible-age"
+                },
+                "resource_type": "FamilyMemberHistory",
+            }),
+            ..review::ReviewItemIn::default()
+        },
+    )
+    .await?;
+
+    let edits = json!({"notes": "Reviewed"});
+    let err = review::accept(&mut tx, item_id, reviewer, Some(&edits))
+        .await
+        .expect_err("held FHIR item with bornDate 2000 and death_age 80 must be rejected");
+    assert!(matches!(err, ownhealth_core::Error::Invalid(_)), "{err:?}");
+    Ok(())
+}

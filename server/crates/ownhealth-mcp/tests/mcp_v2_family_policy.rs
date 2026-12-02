@@ -1761,3 +1761,36 @@ async fn clearing_death_date_drops_impossible_or_living_inherited_age() -> R {
     assert!(rows2["data"]["items"][0]["fields"]["death_age"].is_null(), "{rows2}");
     Ok(())
 }
+
+#[tokio::test]
+async fn marking_living_while_death_date_remains_is_rejected() -> R {
+    let w = world().await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+
+    let added = proposal(
+        &agent,
+        member_change(
+            "add",
+            None,
+            json!({"relationship": "FTH", "born_year": 1900, "death_date": "1980", "death_age": 80}),
+        ),
+    )
+    .await?;
+    let id = review(&w, &owner, added).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let rows = family_view(&agent, json!({"profile": "alex", "id": id})).await?;
+    let target = &rows["data"]["items"][0];
+    assert_eq!(target["fields"]["death_age"], json!(80));
+    assert_eq!(target["fields"]["death_date"], json!("1980"));
+
+    // Setting deceased=false alone while death_date remains must be rejected with bad_input.
+    let err = agent
+        .call(
+            "propose_change",
+            member_change("correct", Some(target), json!({"deceased": false})),
+        )
+        .await?
+        .err();
+    assert_eq!(err["code"], json!("bad_input"), "{err}");
+    Ok(())
+}

@@ -435,6 +435,17 @@ async fn accept(
                 Err(err) => return Err(err.into()),
             }
         }
+    } else if let Some(profile_id) = found.as_ref().and_then(review::family_approval_profile) {
+        let profile_exists = sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for no key update")
+            .bind(profile_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        if profile_exists {
+            review::get_item(&mut tx, item_id).await?
+        } else {
+            None
+        }
     } else {
         found
     };

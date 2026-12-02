@@ -662,6 +662,12 @@ async fn import_with(
     .bind(document_id)
     .execute(&mut *conn)
     .await?;
+    if entries.iter().any(|e| e.rtype() == "FamilyMemberHistory") {
+        sqlx::query("select 1 from profile where id = $1 for no key update")
+            .bind(profile.id)
+            .execute(&mut *conn)
+            .await?;
+    }
     lock_versions(&mut *conn, profile.id).await?;
     let mut run = Run {
         profile,
@@ -1655,15 +1661,15 @@ async fn accept_family_item(
     let member = if recorded_death_age.is_some() {
         member.normalized_with_recorded_death_age(recorded_death_age)?
     } else {
-        member
+        member.normalized()?
     };
     let src = SrcRef::New(held_src(payload, user_id)?);
     let shared_import = member.deceased && received.get("fhir").is_some_and(family::ancestors::tagged);
-    lock_versions(conn, member.profile_id).await?;
     sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(member.profile_id)
         .execute(&mut *conn)
         .await?;
+    lock_versions(conn, member.profile_id).await?;
     let version = held_version(conn, item, user_id, family::TABLE, received.get("fhir"), None, edited).await?;
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),

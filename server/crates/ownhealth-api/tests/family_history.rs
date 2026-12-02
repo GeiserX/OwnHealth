@@ -2307,60 +2307,52 @@ async fn wait_for_any_lock_wait(pool: &sqlx::PgPool, blocker_pid: i32) -> R {
 
 #[tokio::test]
 async fn overlapping_http_approvals_of_open_evidence_detach_all_receive_receipt() -> R {
+    use ownhealth_core::access::Principal;
+
     ownhealth_mcp::register();
     let a = app().await?;
     let mut c = a.rt.pool.acquire().await?;
     let secret = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
     drop(c);
 
-    for round in 0..5 {
-        let (row, doc, _) = shared_with_evidence(&a).await?;
-        let link: Uuid = row["id"].as_str().expect("shared member ID").parse()?;
-        let ancestor: Uuid = sqlx::query_scalar("select ancestor_id from family_member where id = $1")
-            .bind(link)
-            .fetch_one(&a.db.pool)
-            .await?;
-        let item_id = open_detach_proposal(&a, link, doc).await?;
-        let uri = format!("/review/{item_id}/accept");
+    let (row, doc, _) = shared_with_evidence(&a).await?;
+    let link: Uuid = row["id"].as_str().expect("shared member ID").parse()?;
+    let item_id = open_detach_proposal(&a, link, doc).await?;
+    let profile = a.family.profile("alex");
+    let owner = Principal::session(a.family.user("alex"), a.family.household_id);
+    let uri = format!("/review/{item_id}/accept");
 
-        // Pause the first approval on the ancestor row so the follow-up requests straddle its commit.
-        let mut hold = a.db.pool.begin().await?;
-        let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from family_ancestor where id = $1 for update")
-            .bind(ancestor)
-            .fetch_one(&mut *hold)
-            .await?;
+    // Lock profile first and then document ACCESS EXCLUSIVE in tx_a:
+    // - With the lock-before-check fix, the follow-up HTTP request reads the open proposal and then
+    //   blocks on profile FOR NO KEY UPDATE; after tx_a commits, it re-reads the committed status.
+    // - Without the fix, the follow-up HTTP request keeps its stale open snapshot and blocks on the
+    //   document table inside opens_review_documents; after tx_a commits, the detached document fails
+    //   the check with 404.
+    let mut tx_a = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(profile)
+        .fetch_one(&mut *tx_a)
+        .await?;
+    sqlx::query("lock table document in access exclusive mode")
+        .execute(&mut *tx_a)
+        .await?;
 
-        let mut tasks = tokio::task::JoinSet::new();
-        {
-            let rt = a.rt.clone();
-            let secret = secret.clone();
-            let uri = uri.clone();
-            tasks.spawn(async move { send_with_secret(rt, secret, "POST", &uri, Some(json!({}))).await });
-        }
-        wait_for_any_lock_wait(&a.db.pool, holder).await?;
-
-        for i in 0..6u64 {
-            let rt = a.rt.clone();
-            let secret = secret.clone();
-            let uri = uri.clone();
-            tasks.spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_micros(i * 150)).await;
-                send_with_secret(rt, secret, "POST", &uri, Some(json!({}))).await
-            });
-        }
-        tokio::time::sleep(std::time::Duration::from_micros(600)).await;
-        hold.rollback().await?;
-
-        while let Some(res) = tasks.join_next().await {
-            let (status, body) = res??;
-            assert_eq!(status, StatusCode::OK, "round {round}: {body}");
-            assert_eq!(
-                body,
-                json!({"id": item_id, "status": "accepted", "result_ids": [link]}),
-                "round {round}"
-            );
-        }
+    let rt = a.rt.clone();
+    let mut followup = tokio::spawn(async move { send_with_secret(rt, secret, "POST", &uri, Some(json!({}))).await });
+    tokio::select! {
+        result = &mut followup => anyhow::bail!("follow-up approval completed before first approval committed: {:?}", result?),
+        waiting = wait_for_any_lock_wait(&a.db.pool, blocker) => waiting?,
     }
+
+    let created = ownhealth_mcp::tools::change::accept_queued(&mut tx_a, &a.rt, &owner, item_id, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(created, vec![link]);
+    tx_a.commit().await?;
+
+    let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), followup).await???;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"id": item_id, "status": "accepted", "result_ids": [link]}));
     Ok(())
 }
 
@@ -2399,5 +2391,193 @@ async fn approving_evidence_detach_while_deleting_descendant_profile_does_not_de
 
     let (status, body) = tokio::time::timeout(Duration::from_secs(5), approve).await???;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn accept_queued_while_deleting_descendant_profile_does_not_deadlock() -> R {
+    use ownhealth_core::access::Principal;
+    use std::time::Duration;
+
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let (row, doc, _) = shared_with_evidence(&a).await?;
+    let link: Uuid = row["id"].as_str().expect("shared member ID").parse()?;
+    let item_id = open_detach_proposal(&a, link, doc).await?;
+    let profile = a.family.profile("alex");
+    let owner = Principal::session(a.family.user("alex"), a.family.household_id);
+
+    let mut tx = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(profile)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let pool = a.db.pool.clone();
+    let rt = a.rt.clone();
+    let mut approve = tokio::spawn(async move {
+        let mut tx2 = pool.begin().await?;
+        let res = ownhealth_mcp::tools::change::accept_queued(&mut tx2, &rt, &owner, item_id, None).await;
+        if res.is_ok() {
+            tx2.commit().await?;
+        }
+        Ok::<_, anyhow::Error>(res)
+    });
+    tokio::select! {
+        result = &mut approve => anyhow::bail!("accept_queued completed ahead of profile deletion: {:?}", result?),
+        waiting = wait_for_any_lock_wait(&a.db.pool, blocker) => waiting?,
+    }
+
+    ownhealth_auth::household::delete_profile(&mut tx, profile).await?;
+    tx.commit().await?;
+
+    let res = tokio::time::timeout(Duration::from_secs(5), approve).await???;
+    assert!(
+        matches!(
+            res,
+            Err(ownhealth_mcp::tools::Fail::Core(ownhealth_core::Error::NotFound(_)))
+        ),
+        "expected NotFound after profile deletion, got {res:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn approving_fhir_family_item_while_deleting_profile_does_not_deadlock() -> R {
+    use ownhealth_core::review::{self, ReviewItemIn};
+    use std::time::Duration;
+
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let reviewer = a.family.user("alex");
+    let mut conn = a.db.pool.acquire().await?;
+    let item_id = review::create_item(
+        &mut conn,
+        &ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(profile),
+            payload: json!({
+                "projection": "family_member",
+                "member": {
+                    "profile_id": profile,
+                    "relationship": "FTH",
+                    "born_year": 1930,
+                    "deceased": true,
+                    "death_age": 75,
+                    "fhir": {
+                        "resourceType": "FamilyMemberHistory",
+                        "id": "synthetic-fhir-lock-order",
+                        "status": "completed",
+                        "patient": {"reference": "Patient/alex-rivera"},
+                        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+                        "bornDate": "1930",
+                        "deceasedAge": {"value": 75, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"}
+                    }
+                },
+                "src": {
+                    "profile_id": profile,
+                    "kind": "fhir_import",
+                    "actor_kind": "user",
+                    "actor_id": reviewer,
+                    "label": "Synthetic FHIR import",
+                    "import_ref": "urn:labnorte/FamilyMemberHistory/synthetic-fhir-lock-order"
+                },
+                "resource_type": "FamilyMemberHistory",
+            }),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    drop(conn);
+
+    let mut tx = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(profile)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let pool = a.db.pool.clone();
+    let mut approve = tokio::spawn(async move {
+        let mut tx2 = pool.begin().await?;
+        let res = review::accept(&mut tx2, item_id, reviewer, None).await;
+        if res.is_ok() {
+            tx2.commit().await?;
+        }
+        Ok::<_, anyhow::Error>(res)
+    });
+    tokio::select! {
+        result = &mut approve => anyhow::bail!("FHIR family approval completed ahead of profile deletion: {:?}", result?),
+        waiting = wait_for_any_lock_wait(&a.db.pool, blocker) => waiting?,
+    }
+
+    ownhealth_auth::household::delete_profile(&mut tx, profile).await?;
+    tx.commit().await?;
+
+    let res = tokio::time::timeout(Duration::from_secs(5), approve).await???;
+    assert!(
+        matches!(res, Err(ownhealth_core::Error::Review(_))),
+        "expected Review not-found error after profile deletion, got {res:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn approving_gedcom_proposal_while_deleting_profile_does_not_deadlock() -> R {
+    use ownhealth_core::review::{self, ReviewItemIn};
+    use std::time::Duration;
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let reviewer = a.family.user("alex");
+    let mut conn = a.db.pool.acquire().await?;
+    let item_id = review::create_item(
+        &mut conn,
+        &ReviewItemIn {
+            kind: ownhealth_core::gedcom::KIND.into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(profile),
+            payload: json!({
+                "relationship": "GGRFTH",
+                "sex_at_birth": "male",
+                "born_year": 1930,
+                "deceased": true,
+                "death_age": 75,
+            }),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    drop(conn);
+
+    let mut tx = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(profile)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let pool = a.db.pool.clone();
+    let mut approve = tokio::spawn(async move {
+        let mut tx2 = pool.begin().await?;
+        let res = review::accept(&mut tx2, item_id, reviewer, None).await;
+        if res.is_ok() {
+            tx2.commit().await?;
+        }
+        Ok::<_, anyhow::Error>(res)
+    });
+    tokio::select! {
+        result = &mut approve => anyhow::bail!("GEDCOM proposal approval completed ahead of profile deletion: {:?}", result?),
+        waiting = wait_for_any_lock_wait(&a.db.pool, blocker) => waiting?,
+    }
+
+    ownhealth_auth::household::delete_profile(&mut tx, profile).await?;
+    tx.commit().await?;
+
+    let res = tokio::time::timeout(Duration::from_secs(5), approve).await???;
+    assert!(
+        matches!(res, Err(ownhealth_core::Error::Review(_))),
+        "expected Review not-found error after profile deletion, got {res:?}"
+    );
     Ok(())
 }
