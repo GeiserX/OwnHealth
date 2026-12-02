@@ -16,7 +16,9 @@ use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
-use ownhealth_core::notes::{self, LifecycleFilter, NoteDetail, NoteIn, NoteListFilter, NoteQuoteIn, NoteRow};
+use ownhealth_core::notes::{
+    self, LifecycleFilter, NoteCorrection, NoteDetail, NoteIn, NoteListFilter, NoteQuoteIn, NoteRow,
+};
 use ownhealth_core::private_records::{
     self as pr, CYCLE_SYMPTOMS, CycleEntryIn, CycleEntryRow, CycleListFilter, DirectiveIn, DirectiveListFilter,
     DirectiveRow,
@@ -238,7 +240,7 @@ async fn list_notes(
         lifecycle: parse_lifecycle(q.lifecycle.as_deref())?,
     };
     let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
+    let perm = caller.require(&mut tx, &p, None, None).await?;
     let rows = notes::list_notes(&mut tx, &perm, &filter).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let counts = notes::quote_counts(&mut tx, &perm, &ids).await?;
@@ -255,7 +257,7 @@ async fn list_notes(
 async fn get_note(State(rt): State<Runtime>, caller: Caller, Path((p, note_id)): Path<(String, String)>) -> ApiResult {
     let note_id = parse_uuid(&note_id, "note_id")?;
     let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
+    let perm = caller.require(&mut tx, &p, None, None).await?;
     let Some(detail) = notes::get_note(&mut tx, &perm, note_id).await? else {
         return Err(unknown("No such note."));
     };
@@ -288,7 +290,7 @@ async fn add_note(
         quotes: body.quotes,
     };
     let src = manual_src(&caller.0, perm.profile.id, "manual");
-    let detail = notes::add_note(&mut tx, &perm, &input, &src, body.supersedes).await?;
+    let detail = notes::add_note(&mut tx, &rt.blobs, &perm, &input, &src, body.supersedes).await?;
     audit(
         &mut tx,
         &caller.0,
@@ -310,7 +312,7 @@ async fn correct_note(
 ) -> ApiResult {
     let note_id = parse_uuid(&note_id, "note_id")?;
     let mut tx = rt.pool.begin().await?;
-    let perm = require_writer(&mut tx, &caller, &p).await?;
+    let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
     let input = NoteIn {
         profile_id: perm.profile.id,
         kind: body.kind,
@@ -329,12 +331,15 @@ async fn correct_note(
     let src = manual_src(&caller.0, perm.profile.id, "manual");
     let detail = notes::correct_note(
         &mut tx,
+        &rt.blobs,
         &perm,
         note_id,
-        &input,
-        body.sensitivity.as_deref(),
+        NoteCorrection {
+            input: &input,
+            sensitivity_override: body.sensitivity.as_deref(),
+            reason: &body.reason,
+        },
         &src,
-        &body.reason,
     )
     .await?;
     audit(
@@ -358,7 +363,7 @@ async fn retract_note(
 ) -> ApiResult {
     let note_id = parse_uuid(&note_id, "note_id")?;
     let mut tx = rt.pool.begin().await?;
-    let perm = require_writer(&mut tx, &caller, &p).await?;
+    let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
     notes::retract_note(&mut tx, &perm, note_id, &body.reason).await?;
     audit(&mut tx, &caller.0, &perm, "retract", "note", &[note_id.to_string()]).await?;
     tx.commit().await?;

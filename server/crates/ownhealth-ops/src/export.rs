@@ -609,16 +609,22 @@ pub async fn export_profile<W: Write + Seek>(
             }
             if table == "src"
                 && let Some(obj) = row.as_object_mut()
-                && obj
+            {
+                let detached = obj
+                    .shift_remove("document_detached")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let moved = obj
                     .get("document_id")
                     .and_then(Value::as_str)
                     .and_then(|s| Uuid::parse_str(s).ok())
-                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id))
-            {
-                obj.shift_remove("document_id");
-                obj.shift_remove("page_no");
-                obj.shift_remove("bbox");
-                obj.shift_remove("label");
+                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id));
+                if detached || moved {
+                    obj.shift_remove("document_id");
+                    obj.shift_remove("page_no");
+                    obj.shift_remove("bbox");
+                    obj.shift_remove("label");
+                }
             }
             w.line(&path, &row)?;
             n += 1;

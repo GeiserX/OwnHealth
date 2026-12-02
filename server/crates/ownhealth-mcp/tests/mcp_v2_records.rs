@@ -1255,8 +1255,8 @@ async fn get_source_redacts_superseded_reason_when_successor_src_is_null() -> R 
         "null-src successor must omit superseded_by: {res}"
     );
     assert!(
-        res["data"].get("status_reason").is_none(),
-        "null-src successor must redact status_reason: {res}"
+        res["data"].get("reason").is_none(),
+        "null-src successor must omit reason: {res}"
     );
     Ok(())
 }

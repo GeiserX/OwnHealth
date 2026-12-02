@@ -567,18 +567,21 @@ async fn records_out(
             .bind(&superseded_ids)
             .fetch_all(&mut *conn)
             .await?;
-        let mut hidden: HashSet<Uuid> = HashSet::new();
-        for (pred_id, succ_profile_id, is_sensitive, succ_src_id) in successors {
-            let is_hidden = succ_profile_id != perm.profile.id
-                || (!sensitive && is_sensitive)
-                || match succ_src_id {
-                    None => true,
-                    Some(by_src) => !super::core::source_visible(&mut *conn, principal, &by_src).await?,
-                };
-            if is_hidden {
-                hidden.insert(pred_id);
-            }
-        }
+        let candidates: Vec<_> = successors
+            .iter()
+            .filter(|(_, profile_id, is_sensitive, _)| *profile_id == perm.profile.id && (sensitive || !is_sensitive))
+            .filter_map(|(_, _, _, src_id)| src_id.as_deref())
+            .collect();
+        let visible = super::core::visible_sources(conn, principal, &candidates).await?;
+        let hidden: HashSet<_> = successors
+            .into_iter()
+            .filter_map(|(id, profile_id, is_sensitive, src_id)| {
+                (profile_id != perm.profile.id
+                    || (!sensitive && is_sensitive)
+                    || src_id.is_none_or(|src| !visible.contains(&src)))
+                .then_some(id)
+            })
+            .collect();
         for o in &mut out {
             if o.get("id")
                 .and_then(Value::as_str)

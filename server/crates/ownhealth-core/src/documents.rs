@@ -5,6 +5,7 @@
 //! handles it.
 
 pub mod import_transfer;
+pub mod page_words;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
