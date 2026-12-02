@@ -139,24 +139,25 @@ async fn records_wearables_and_timeline() -> anyhow::Result<()> {
         )
         .await?;
     }
-    check(
+    // The demo's samples age out of the summary and series windows as the clock advances.
+    let as_of = "2026-11-07";
+    let summary = check(
         &c,
         "wearables_summary_alex",
-        "/api/profiles/alex/wearables/summary",
+        &format!("/api/profiles/alex/wearables/summary?as_of={as_of}"),
     )
     .await?;
-    let summary = ok(&c, "/api/profiles/alex/wearables/summary").await?;
     let metric = first_metric(&summary).context("no wearable metric in the summary")?;
     check(
         &c,
         "wearables_metric_alex",
-        &format!("/api/profiles/alex/wearables/{metric}"),
+        &format!("/api/profiles/alex/wearables/{metric}?as_of={as_of}"),
     )
     .await?;
     check(
         &c,
         "wearables_metric_alex_hour",
-        &format!("/api/profiles/alex/wearables/{metric}?resolution=hour&window=P7D"),
+        &format!("/api/profiles/alex/wearables/{metric}?resolution=hour&window=P7D&as_of={as_of}"),
     )
     .await?;
     check(&c, "timeline_alex", "/api/profiles/alex/timeline").await?;
