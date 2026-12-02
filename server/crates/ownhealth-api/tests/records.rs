@@ -1543,6 +1543,55 @@ async fn check_imported_titre_correction(range: &str, value: &str, want: Option<
 }
 
 #[tokio::test]
+async fn a_hand_correction_reads_a_stored_bound_like_rederive() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    sqlx::query("update app_user set locale = 'es' where id = $1")
+        .bind(a.family.user("alex"))
+        .execute(&mut *conn)
+        .await?;
+    // no document, so no document language: the stored bound 1234 is the English reading of "<1,234"
+    let original = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": profile_id, "category": "laboratory", "source_kind": "clinical",
+            "printed_name": "Synthetic marker", "printed_value": "1000", "value_num": "1000",
+            "alias_group": "synthetic", "derivation_version": "test",
+            "effective_at": "2026-03-01T00:00:00Z", "printed_ref_range": "<1,234", "ref_high": "1234",
+            "interpretation": "N"
+        }))?,
+        &SrcRef::New(SrcIn {
+            import_ref: Some("synthetic-import:exclusive-bound".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic marker", "value": "1234", "date": "2026-03-01",
+            "corrects": original.id, "reason": "Synthetic correction"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = serde_json::from_value(body["id"].clone())?;
+    let corrected = get_observation(&mut conn, id).await?.expect("HTTP correction");
+    // "<1,234" excludes its bound, so 1234 is high, as rederive and MCP corrections read it
+    assert_eq!(corrected.interpretation.as_deref(), Some("H"));
+    let mut tx = a.rt.pool.begin().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile_id), None).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn structured_writer_corrections_keep_the_previous_range() -> R {
     use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
     let a = app().await?;
