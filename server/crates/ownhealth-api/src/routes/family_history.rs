@@ -38,7 +38,7 @@ use chrono::Datelike;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
-use ownhealth_core::family::{self, Catalog, LinkChange, Member, MemberIn};
+use ownhealth_core::family::{self, Catalog, DerivedPlacement, EdgeIn, FamilyEdge, LinkChange, Member, MemberIn};
 use ownhealth_core::gedcom;
 use ownhealth_core::langs::LANGS;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -53,6 +53,11 @@ pub fn router() -> Router<Runtime> {
     Router::new()
         .route("/profiles/{p}/family", get(list).post(add))
         .route("/profiles/{p}/family/{id}", axum::routing::put(update).delete(retract))
+        .route("/profiles/{p}/family/edges", post(add_edge))
+        .route(
+            "/profiles/{p}/family/edges/{id}",
+            axum::routing::put(update_edge).delete(retract_edge),
+        )
         .route("/profiles/{p}/pedigree", get(pedigree))
         .route(
             "/profiles/{p}/family/gedcom/preview",
@@ -97,6 +102,19 @@ async fn audit(
     ids: &[String],
 ) -> Result<(), ApiError> {
     write_audit(conn, &event(principal, perm, action, ids)).await?;
+    Ok(())
+}
+
+async fn audit_edge(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &Permission,
+    action: &str,
+    ids: &[String],
+) -> Result<(), ApiError> {
+    let mut e = event(principal, perm, action, ids);
+    e.resource_type = Some("family_edge".into());
+    write_audit(conn, &e).await?;
     Ok(())
 }
 
@@ -184,6 +202,9 @@ impl Shown {
 
 async fn shown(conn: &mut PgConnection, principal: &Principal, perm: &Permission) -> Result<Vec<Shown>, ApiError> {
     let rows = family::list(&mut *conn, perm.profile.id, perm.may_read_sensitive("read:records")).await?;
+    if rows.iter().any(|m| !m.sensitivity.is_empty()) {
+        perm.record_read(&["read:sensitive"]);
+    }
     let mut out = Vec::with_capacity(rows.len());
     for member in rows {
         let linked = match member.linked_profile_id {
@@ -259,17 +280,8 @@ async fn linked_once(
     link: Uuid,
     except: Option<Uuid>,
 ) -> Result<(), ApiError> {
-    let taken: Option<i32> = sqlx::query_scalar(
-        "select 1 from family_member m join family_member_link l on l.family_member_id = m.id \
-         where m.profile_id = $1 and m.status = 'current' and l.linked_profile_id = $2 \
-         and m.id is distinct from $3 limit 1",
-    )
-    .bind(profile_id)
-    .bind(link)
-    .bind(except)
-    .fetch_optional(conn)
-    .await?;
-    if taken.is_some() {
+    lock_profile(&mut *conn, profile_id).await?;
+    if family::link_is_taken(conn, profile_id, link, except).await? {
         return Err(bad_input(
             "linked_profile: this profile is already linked to another relative.",
         ));
@@ -328,17 +340,69 @@ async fn one(conn: &mut PgConnection, principal: &Principal, id: Uuid) -> Result
 
 // ------------------------------------------------------------------ handlers ----
 
+fn edge_out(e: &FamilyEdge) -> Value {
+    json!({
+        "id": e.id,
+        "from_id": e.from_member_id,
+        "to_id": e.to_member_id,
+        "relationship": e.relationship,
+        "src": e.src_id,
+        "supersedes": e.supersedes,
+        "recorded_at": e.recorded_at,
+    })
+}
+
+fn visible_edges(rows: &[Shown], edges: &[FamilyEdge]) -> Vec<FamilyEdge> {
+    let vis: std::collections::BTreeSet<Uuid> = rows.iter().map(|r| r.member.id).collect();
+    edges
+        .iter()
+        .filter(|e| vis.contains(&e.from_member_id) && e.to_member_id.is_none_or(|t| vis.contains(&t)))
+        .cloned()
+        .collect()
+}
+
+fn placements_for(
+    rows: &[Shown],
+    edges: &[FamilyEdge],
+    cat: &Catalog,
+) -> std::collections::BTreeMap<Uuid, DerivedPlacement> {
+    let members: Vec<Member> = rows.iter().map(|r| r.member.clone()).collect();
+    family::derive_placements(&members, edges, cat)
+}
+
 async fn list(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) -> Answer {
     let mut tx = rt.pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let read_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let rows = shown(&mut tx, &caller.0, &perm).await?;
+    let all_edges = family::list_edges(&mut tx, perm.profile.id).await?;
+    let edges = visible_edges(&rows, &all_edges);
     let ids: Vec<String> = rows.iter().map(|r| r.member.id.to_string()).collect();
-    audit(&mut tx, &caller.0, &perm, "read", &ids).await?;
     tx.commit().await?;
-    let items: Vec<Value> = rows.iter().map(Shown::out).collect();
+    let mut tx = rt.pool.begin().await?;
+    write_audit_at(&mut tx, &event(&caller.0, &perm, "read", &ids), Some(read_at)).await?;
+    tx.commit().await?;
+    let cat = family::catalog()?;
+    let placed = placements_for(&rows, &edges, cat);
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut v = r.out();
+            if let (Some(obj), Some(pl)) = (v.as_object_mut(), placed.get(&r.member.id)) {
+                obj.insert("generation".into(), json!(pl.generation));
+                obj.insert("degree".into(), json!(pl.degree));
+                obj.insert("side".into(), json!(pl.side));
+            }
+            v
+        })
+        .collect();
+    let edge_items: Vec<Value> = edges.iter().map(edge_out).collect();
     Ok((
         StatusCode::OK,
-        Json(json!({"items": items, "catalog": catalog_out(family::catalog()?)})),
+        Json(json!({"items": items, "edges": edge_items, "catalog": catalog_out(cat)})),
     ))
 }
 
@@ -437,9 +501,194 @@ async fn retract(
     }
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    lock_profile(&mut tx, perm.profile.id).await?;
+    check_edge_graph_visibility(&perm)?;
     let old = editable(&mut tx, &caller.0, &perm, &id, true).await?;
     family::retract(&mut tx, old.id, &reason).await?;
     audit(&mut tx, &caller.0, &perm, "retract", &[old.id.to_string()]).await?;
+    tx.commit().await?;
+    Ok((StatusCode::OK, Json(json!({"id": old.id, "status": "retracted"}))))
+}
+
+fn edge_in(profile_id: Uuid, body: &Map<String, Value>) -> Result<EdgeIn, ApiError> {
+    let from_str = body
+        .get("from_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad_input("from_id: required UUID of a visible relative."))?;
+    let from_member_id = Uuid::parse_str(from_str).map_err(|_| bad_input("from_id: invalid UUID."))?;
+    let to_member_id = match body.get("to_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(Uuid::parse_str(s).map_err(|_| bad_input("to_id: invalid UUID."))?),
+        Some(_) => return Err(bad_input("to_id: must be a UUID or null.")),
+    };
+    let relationship = match body.get("relationship") {
+        None | Some(Value::Null) => family::EDGE_PARENT_OF.to_string(),
+        Some(Value::String(r)) => r.clone(),
+        Some(_) => return Err(bad_input("relationship: must be a string.")),
+    };
+    Ok(EdgeIn {
+        profile_id,
+        from_member_id,
+        to_member_id,
+        relationship,
+    })
+}
+
+/// Serialize graph mutations and visibility checks against concurrent member or edge writes
+/// on the same profile, matching the profile lock order used in `ownhealth_core::family`.
+async fn lock_profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query("select 1 from profile where id = $1 for no key update")
+        .bind(profile_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Callers without `read:sensitive` cannot add or update parent links, regardless of whether any
+/// sensitive relatives currently exist. Answering the same way in both cases prevents both an
+/// existence oracle on sensitive relatives and cycle-validation probing over hidden branches.
+fn check_edge_graph_visibility(perm: &Permission) -> Result<(), ApiError> {
+    if perm.own_only().may_read_sensitive("read:records") {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "Editing parent links requires read:sensitive.",
+    ))
+}
+
+async fn edge_endpoint_visible(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<bool, ApiError> {
+    let m = family::get(&mut *conn, id)
+        .await?
+        .filter(|m| m.profile_id == perm.profile.id && m.status == "current");
+    Ok(m.is_some_and(|m| m.sensitivity.is_empty() || perm.own_only().may_read_sensitive("read:records")))
+}
+
+async fn check_edge_endpoint(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<(), ApiError> {
+    if !edge_endpoint_visible(&mut *conn, perm, id).await? {
+        return Err(unknown());
+    }
+    Ok(())
+}
+
+async fn editable_edge(conn: &mut PgConnection, perm: &Permission, id: &str) -> Result<FamilyEdge, ApiError> {
+    let id = Uuid::parse_str(id).map_err(|_| unknown())?;
+    let e = family::get_edge(&mut *conn, id)
+        .await?
+        .filter(|e| e.profile_id == perm.profile.id && e.status == "current")
+        .ok_or_else(unknown)?;
+    if !edge_endpoint_visible(&mut *conn, perm, e.from_member_id).await? {
+        return Err(unknown());
+    }
+    if let Some(to_id) = e.to_member_id
+        && !edge_endpoint_visible(&mut *conn, perm, to_id).await?
+    {
+        return Err(unknown());
+    }
+    Ok(e)
+}
+
+async fn add_edge(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(p): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Answer {
+    let body = body_object(body)?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    lock_profile(&mut tx, perm.profile.id).await?;
+    check_edge_graph_visibility(&perm)?;
+    let edge = edge_in(perm.profile.id, &body)?;
+    check_edge_endpoint(&mut tx, &perm, edge.from_member_id).await?;
+    if let Some(to_id) = edge.to_member_id {
+        check_edge_endpoint(&mut tx, &perm, to_id).await?;
+    }
+    let done = family::add_edge(&mut tx, &edge, &src(&caller.0, perm.profile.id), "person", None)
+        .await
+        .map_err(|e| match e {
+            ownhealth_core::Error::Invalid(m) => bad_input(m),
+            other => other.into(),
+        })?;
+    audit_edge(&mut tx, &caller.0, &perm, "write", &[done.id.to_string()]).await?;
+    let created = family::get_edge(&mut tx, done.id).await?.ok_or_else(unknown)?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(edge_out(&created))))
+}
+
+async fn update_edge(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, id)): Path<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Answer {
+    let body = body_object(body)?;
+    let mut tx = rt.pool.begin().await?;
+    let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    lock_profile(&mut tx, perm.profile.id).await?;
+    check_edge_graph_visibility(&perm)?;
+    let old = editable_edge(&mut tx, &perm, &id).await?;
+    let edge = edge_in(perm.profile.id, &body)?;
+    check_edge_endpoint(&mut tx, &perm, edge.from_member_id).await?;
+    if let Some(to_id) = edge.to_member_id {
+        check_edge_endpoint(&mut tx, &perm, to_id).await?;
+    }
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("edited");
+    if reason.chars().count() > 500 {
+        return Err(bad_input("reason: at most 500 characters"));
+    }
+    let done = family::supersede_edge(
+        &mut tx,
+        old.id,
+        &edge,
+        &src(&caller.0, perm.profile.id),
+        "person",
+        reason,
+    )
+    .await
+    .map_err(|e| match e {
+        ownhealth_core::Error::Invalid(m) => bad_input(m),
+        other => other.into(),
+    })?;
+    audit_edge(&mut tx, &caller.0, &perm, "write", &[done.id.to_string()]).await?;
+    let created = family::get_edge(&mut tx, done.id).await?.ok_or_else(unknown)?;
+    tx.commit().await?;
+    Ok((StatusCode::OK, Json(edge_out(&created))))
+}
+
+async fn retract_edge(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path((p, id)): Path<(String, String)>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Answer {
+    let reason = q
+        .get("reason")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("removed");
+    if reason.chars().count() > 500 {
+        return Err(bad_input("reason: at most 500 characters"));
+    }
+    let mut tx = rt.pool.begin().await?;
+    let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    lock_profile(&mut tx, perm.profile.id).await?;
+    check_edge_graph_visibility(&perm)?;
+    let old = editable_edge(&mut tx, &perm, &id).await?;
+    family::retract_edge(&mut tx, old.id, reason)
+        .await
+        .map_err(|e| match e {
+            ownhealth_core::Error::Invalid(m) => bad_input(m),
+            other => other.into(),
+        })?;
+    audit_edge(&mut tx, &caller.0, &perm, "write", &[old.id.to_string()]).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({"id": old.id, "status": "retracted"}))))
 }
@@ -455,6 +704,8 @@ async fn pedigree(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Strin
     let read_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let rows = shown(&mut tx, &caller.0, &perm).await?;
+    let all_edges = family::list_edges(&mut tx, perm.profile.id).await?;
+    let edges = visible_edges(&rows, &all_edges);
     let ids: Vec<String> = rows.iter().map(|r| r.member.id.to_string()).collect();
     let today = ownhealth_core::access::today_utc();
     // the guideline patterns of these same relatives (ownhealth.family/v1), for the patterns card
@@ -466,10 +717,12 @@ async fn pedigree(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Strin
     write_audit_at(&mut tx, &event(&caller.0, &perm, "read", &ids), Some(read_at)).await?;
     tx.commit().await?;
     let cat = family::catalog()?;
+    let placed = placements_for(&rows, &edges, cat);
     let nodes: Vec<Value> = rows
         .iter()
         .filter_map(|r| {
             let rel = cat.relationship(&r.member.relationship)?;
+            let pl = placed.get(&r.member.id);
             let masked = r.masked();
             let m = &r.member;
             let age = (!masked && !m.deceased)
@@ -498,12 +751,12 @@ async fn pedigree(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Strin
                 "id": m.id,
                 "relationship": rel.code,
                 "label": with_texts(json!({}), "", Some(&rel.names())),
-                "generation": rel.generation,
-                "side": rel.side,
-                "degree": rel.degree,
-                "slot": rel.slot,
-                "union": rel.union,
-                "child_of": rel.child_of,
+                "generation": pl.map_or(rel.generation, |x| x.generation),
+                "side": pl.map_or(rel.side.as_str(), |x| x.side.as_str()),
+                "degree": pl.map_or(rel.degree, |x| x.degree),
+                "slot": pl.map_or(rel.slot, |x| x.slot),
+                "union": pl.map_or(rel.union.as_deref(), |x| x.union.as_deref()),
+                "child_of": pl.map_or(rel.child_of.as_deref(), |x| x.child_of.as_deref()),
                 "sex_at_birth": m.sex_at_birth,
                 "name": r.name(),
                 "age": age,
@@ -533,6 +786,12 @@ async fn pedigree(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Strin
             "as_of": today.to_string(),
             "rules": cat.version,
             "nodes": nodes,
+            "edges": edges.iter().map(|e| json!({
+                "id": e.id,
+                "from_id": e.from_member_id,
+                "to_id": e.to_member_id,
+                "relationship": e.relationship,
+            })).collect::<Vec<_>>(),
             "patterns": patterns,
         })),
     ))

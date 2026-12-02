@@ -7,7 +7,7 @@
 	import { page } from '$app/state';
 	import { ApiError, getMe } from '#lib/api/core';
 	import { i18n, t } from '#lib/i18n/index.svelte';
-	import LangButtons from '#lib/components/LangButtons.svelte';
+	import LangPicker from '#lib/components/LangPicker.svelte';
 	import { NAV, navFor } from '#lib/nav';
 	import { sharesAny } from './links/logic';
 	import { isTypingTarget } from '#lib/logic/keys';
@@ -198,9 +198,7 @@
 				{#if me}<b class="num" style="color:var(--watch)">{me.review_open}</b>{:else}<b class="dim">—</b>{/if}
 			</a>
 			<NotificationOutbox />
-			<div class="seg" role="group" aria-label={t('lang_label')}>
-				<LangButtons />
-			</div>
+			<LangPicker />
 			{#if me}<a class="av" href="/settings" style="background:#6ea8fe;text-decoration:none" title={me.user.display_name} aria-label={`${t('i2_settings')} · ${me.user.display_name}`}>{me.user.display_name.split(' ').map((w) => w[0]).slice(0, 2).join('')}</a>{/if}
 		</header>
 		<main class="view" id="main" tabindex="-1" bind:this={mainEl}>

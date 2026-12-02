@@ -2,7 +2,9 @@
 // joined, and the name toggle that leaves no name anywhere in the drawing's text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
+import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, parentLinksFor,
+	saveMemberAndParentLink,
+	selectParentLink, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
 
 const words: Words = {
@@ -277,4 +279,347 @@ test('a pattern names the detail of the conditions it rests on, and only those',
 	const kind = (k: string) => ({ hereditary_variant: 'gene variant', mi: 'MI' })[k] ?? k;
 	assert.equal(patternWho({ members: ['m', 'a'], rel: ['MTH', 'MAUNT'], kinds: ['hereditary_variant'] }, nodes, rel, kind), 'mother · maternal aunt · gene variant (BRCA2)');
 	assert.equal(patternWho({ members: ['f'], rel: ['FTH'], kinds: ['mi'] }, nodes, rel, kind), 'father · MI');
+});
+
+test('explicit parent_of edges render deeper ancestor generations with couple and drop lines', () => {
+	const ped = {
+		...rivera,
+		nodes: [
+			node({ id: 'fth', relationship: 'FTH', label: { en: 'father', es: 'padre' }, generation: -1, slot: 15, union: 'parents', child_of: 'pgp', sex_at_birth: 'male' }),
+			node({ id: 'pgpa', relationship: 'PGRFTH', label: { en: 'paternal grandfather', es: 'abuelo paterno' }, generation: -2, slot: 10, union: 'pgp', child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'ggpa', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 6, union: null, child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'ggma', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 14, union: null, child_of: null, sex_at_birth: 'female' }),
+			node({ id: 'gggpa', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -4, slot: 2, union: null, child_of: null, sex_at_birth: 'male' })
+		],
+		edges: [
+			{ id: 'e1', from_id: 'ggpa', to_id: 'pgpa', relationship: 'parent_of' },
+			{ id: 'e2', from_id: 'ggma', to_id: 'pgpa', relationship: 'parent_of' },
+			{ id: 'e3', from_id: 'gggpa', to_id: 'ggpa', relationship: 'parent_of' }
+		]
+	};
+	const l = layout(ped, 'en', true, words);
+	assert.deepEqual(
+		l.gens.map((g) => g.label),
+		['I', 'II', 'III', 'IV', 'V']
+	);
+	const gggpa = l.nodes.find((n) => n.id === 'gggpa')!;
+	const ggpa = l.nodes.find((n) => n.id === 'ggpa')!;
+	const ggma = l.nodes.find((n) => n.id === 'ggma')!;
+	const pgpa = l.nodes.find((n) => n.id === 'pgpa')!;
+	assert.ok(gggpa.y < ggpa.y && ggpa.y === ggma.y && ggpa.y < pgpa.y);
+	// Couple bar between ggpa and ggma at generation -3
+	assert.ok(l.segs.some((s) => s.y1 === ggpa.y && s.y2 === ggpa.y && s.x1 < s.x2));
+	// Vertical drop into pgpa and ggpa
+	assert.ok(l.segs.some((s) => s.x1 === pgpa.x && s.x2 === pgpa.x && s.y2 === pgpa.y - 18));
+	assert.ok(l.segs.some((s) => s.x1 === ggpa.x && s.x2 === ggpa.x && s.y2 === ggpa.y - 18));
+});
+
+
+test('conflicting explicit parent_of suppresses the catalog child_of connector', () => {
+	const ped = {
+		...rivera,
+		nodes: [
+			node({ id: 'fth', relationship: 'FTH', label: { en: 'father', es: 'padre' }, generation: -1, slot: 15, union: 'parents', child_of: 'pgp', sex_at_birth: 'male' }),
+			node({ id: 'pgpa', relationship: 'PGRFTH', label: { en: 'paternal grandfather', es: 'abuelo paterno' }, generation: -2, slot: 10, union: 'pgp', child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'other', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -2, slot: 24, union: null, child_of: null, sex_at_birth: 'male' })
+		],
+		edges: [{ id: 'e1', from_id: 'other', to_id: 'fth', relationship: 'parent_of' }]
+	};
+	const l = layout(ped, 'en', true, words);
+	const pgpa = l.nodes.find((n) => n.id === 'pgpa')!;
+	const other = l.nodes.find((n) => n.id === 'other')!;
+	const fth = l.nodes.find((n) => n.id === 'fth')!;
+	const barY = fth.y - 18 - 22;
+	// Explicit parent has a vertical drop to fth's bar; conflicting catalog parent does not.
+	assert.ok(l.segs.some((s) => s.x1 === other.x && s.x2 === other.x && s.y2 === barY));
+	assert.ok(!l.segs.some((s) => s.x1 === pgpa.x && s.x2 === pgpa.x && s.y2 === barY));
+
+	// Agreeing explicit parent does not duplicate the catalog connector.
+	const agreed = layout({ ...ped, edges: [{ id: 'e2', from_id: 'pgpa', to_id: 'fth', relationship: 'parent_of' }] }, 'en', true, words);
+	const pgpa2 = agreed.nodes.find((n) => n.id === 'pgpa')!;
+	const fth2 = agreed.nodes.find((n) => n.id === 'fth')!;
+	const barY2 = fth2.y - 18 - 22;
+	assert.equal(agreed.segs.filter((s) => s.x1 === pgpa2.x && s.x2 === pgpa2.x && s.y2 === barY2).length, 1);
+});
+
+test('three explicit parents on the same row each get an individual drop instead of a couple bar', () => {
+	const ped = {
+		...rivera,
+		nodes: [
+			node({ id: 'pgpa', relationship: 'PGRFTH', label: { en: 'paternal grandfather', es: 'abuelo paterno' }, generation: -2, slot: 10, union: 'pgp', child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'p1', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 4, union: null, child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'p2', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 10, union: null, child_of: null, sex_at_birth: 'female' }),
+			node({ id: 'p3', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -3, slot: 16, union: null, child_of: null, sex_at_birth: 'female' })
+		],
+		edges: [
+			{ id: 'e1', from_id: 'p1', to_id: 'pgpa', relationship: 'parent_of' },
+			{ id: 'e2', from_id: 'p2', to_id: 'pgpa', relationship: 'parent_of' },
+			{ id: 'e3', from_id: 'p3', to_id: 'pgpa', relationship: 'parent_of' }
+		]
+	};
+	const l = layout(ped, 'en', true, words);
+	const p1 = l.nodes.find((n) => n.id === 'p1')!;
+	const p2 = l.nodes.find((n) => n.id === 'p2')!;
+	const p3 = l.nodes.find((n) => n.id === 'p3')!;
+	const pgpa = l.nodes.find((n) => n.id === 'pgpa')!;
+	const barY = pgpa.y - 18 - 22;
+	// No horizontal couple bar across the row at p1.y.
+	assert.ok(!l.segs.some((s) => s.y1 === p1.y && s.y2 === p1.y && s.x1 < s.x2));
+	// Each of the three parents has its own drop line to barY.
+	for (const p of [p1, p2, p3]) {
+		assert.ok(l.segs.some((s) => s.x1 === p.x && s.x2 === p.x && s.y1 > p.y && s.y2 === barY));
+	}
+	// Single drop from barY to pgpa.
+	assert.equal(l.segs.filter((s) => s.x1 === pgpa.x && s.x2 === pgpa.x && s.y1 === barY && s.y2 === pgpa.y - 18).length, 1);
+});
+
+
+test('saveMemberAndParentLink retries unfinished edge deletion without re-PUTting member and follows supersedes', async () => {
+	const session = { edgeId: 'e-ab', edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: null };
+	let editing: { id: string } | null = { id: 'A' };
+	let memberPuts = 0;
+	let listCalls = 0;
+	const deleted: string[] = [];
+
+	const ops = {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => {
+			memberPuts++;
+			return { id: 'A2' };
+		},
+		listEdges: async () => {
+			listCalls++;
+			if (listCalls === 1) throw new Error('temporary network error');
+			// Sibling edge A2->C sorts before A2->B; lookup must follow supersedes === 'e-ab'.
+			return [
+				{ id: 'e-ac-2', from_id: 'A2', to_id: 'C', relationship: 'parent_of', supersedes: 'e-ac' },
+				{ id: 'e-ab-2', from_id: 'A2', to_id: 'B', relationship: 'parent_of', supersedes: 'e-ab' }
+			];
+		},
+		createEdge: async () => { throw new Error('unexpected create'); },
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async (edgeId: string) => { deleted.push(edgeId); },
+		onMemberSaved: (m: { id: string }) => { editing = m; }
+	};
+
+	// First attempt: member PUT succeeds (A -> A2), follow-up listEdges fails.
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"A"}', '', ops), /temporary network error/);
+	assert.equal(memberPuts, 1);
+	assert.equal(editing?.id, 'A2');
+	assert.deepEqual(deleted, []);
+
+	// Retry: must NOT resubmit member PUT, and must delete e-ab-2 (not e-ac-2).
+	await saveMemberAndParentLink(session, editing, '{"n":"A"}', '', ops);
+	assert.equal(memberPuts, 1);
+	assert.deepEqual(deleted, ['e-ab-2']);
+	assert.equal(session.edgeId, null);
+	assert.equal(session.confirmedParentOf, '');
+});
+
+test('saveMemberAndParentLink reports a conflict instead of editing another child edge when successor is missing', async () => {
+	const session = { edgeId: 'e-ab', edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: null };
+	let conflicted = 0;
+	const deleted: string[] = [];
+
+	await assert.rejects(
+		() =>
+			saveMemberAndParentLink(session, { id: 'A' }, '{"n":"A"}', '', {
+				createMember: async () => ({ id: 'unused' }),
+				updateMember: async () => ({ id: 'A2' }),
+				listEdges: async () => [{ id: 'e-ac-2', from_id: 'A2', to_id: 'C', relationship: 'parent_of', supersedes: 'e-ac' }],
+				createEdge: async () => { throw new Error('unexpected create'); },
+				updateEdge: async () => { throw new Error('unexpected update'); },
+				deleteEdge: async (id) => { deleted.push(id); },
+				onConflict: () => { conflicted++; }
+			}),
+		/concurrently/
+	);
+	assert.equal(conflicted, 1);
+	assert.deepEqual(deleted, []);
+});
+
+test('canEditParentLinks requires write role, read:records, read:sensitive, and no break-glass', () => {
+	assert.equal(canEditParentLinks({ role: 'owner', scopes: ['read:records', 'read:sensitive'], break_glass: false }), true);
+	assert.equal(canEditParentLinks({ role: 'caregiver', scopes: ['read:records', 'read:sensitive'], break_glass: false }), true);
+	assert.equal(canEditParentLinks({ role: 'caregiver', scopes: ['read:records'], break_glass: false }), false);
+	assert.equal(canEditParentLinks({ role: 'caregiver', scopes: ['read:records', 'read:sensitive'], break_glass: true }), false);
+	assert.equal(canEditParentLinks({ role: 'viewer', scopes: ['read:records', 'read:sensitive'], break_glass: false }), false);
+});
+
+test('explicit connector separates from overlapping catalog connector on the same generation', () => {
+	const ped = {
+		...rivera,
+		nodes: [
+			...rivera.nodes,
+			node({ id: 'alt', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -1, slot: -4, union: null, child_of: null, sex_at_birth: 'male' })
+		],
+		edges: [{ id: 'e-alt', from_id: 'alt', to_id: null, relationship: 'parent_of' }]
+	};
+	const l = layout(ped, 'en', true, words);
+	const proband = l.nodes.find((n) => n.proband)!;
+	const sis = l.nodes.find((n) => n.id === 's')!;
+	const alt = l.nodes.find((n) => n.id === 'alt')!;
+	const catalogBarY = proband.y - 18 - 22;
+	const explicitBarY = proband.y - 18 - 12;
+
+	// Sister stays on the catalog bar at catalogBarY; proband has no drop from catalogBarY.
+	assert.ok(l.segs.some((s) => s.x1 === sis.x && s.x2 === sis.x && s.y1 === catalogBarY && s.y2 === sis.y - 18));
+	assert.ok(!l.segs.some((s) => s.x1 === proband.x && s.x2 === proband.x && s.y1 === catalogBarY && s.y2 === proband.y - 18));
+
+	// Explicit parent connector uses explicitBarY, separate from catalogBarY.
+	assert.ok(l.segs.some((s) => s.x1 === alt.x && s.x2 === alt.x && s.y2 === explicitBarY));
+	assert.ok(l.segs.some((s) => s.y1 === explicitBarY && s.y2 === explicitBarY && s.x1 === Math.min(alt.x, proband.x) && s.x2 === Math.max(alt.x, proband.x)));
+	assert.ok(l.segs.some((s) => s.x1 === proband.x && s.x2 === proband.x && s.y1 === explicitBarY && s.y2 === proband.y - 18));
+});
+
+test('saveMemberAndParentLink preserves tracked edge across multiple member saves after listEdges fails', async () => {
+	const session = { edgeId: 'e-ab-1', edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: null };
+	let editing: { id: string } | null = { id: 'A1' };
+	let version = 1;
+	let failFirstList = true;
+	const deleted: string[] = [];
+
+	// Server state: only current edges are returned by listEdges, with supersedes pointing to the prior version.
+	let currentEdges = [
+		{ id: 'e-ac-1', from_id: 'A1', to_id: 'C', relationship: 'parent_of', supersedes: null as string | null },
+		{ id: 'e-ab-1', from_id: 'A1', to_id: 'B', relationship: 'parent_of', supersedes: null as string | null }
+	];
+
+	const ops = {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => {
+			version++;
+			const nextMemberId = `A${version}`;
+			currentEdges = currentEdges.map((e) => ({
+				...e,
+				supersedes: e.id,
+				id: e.id.replace(/\d+$/, String(version)),
+				from_id: nextMemberId
+			}));
+			return { id: nextMemberId };
+		},
+		listEdges: async () => {
+			if (failFirstList) {
+				failFirstList = false;
+				throw new Error('temporary network error');
+			}
+			return currentEdges.map((e) => ({ ...e }));
+		},
+		createEdge: async () => { throw new Error('unexpected create'); },
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async (edgeId: string) => { deleted.push(edgeId); },
+		onMemberSaved: (m: { id: string }) => { editing = m; }
+	};
+
+	// Attempt 1: clear A->B and save; member PUT creates A2 + e-ab-2, then listEdges fails.
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"v1"}', '', ops), /temporary network error/);
+	assert.equal(editing?.id, 'A2');
+	assert.equal(session.edgeId, 'e-ab-1');
+	assert.equal(session.edgeNeedsSuccessor, true);
+
+	// Attempt 2: user edits a member field before retrying; must resolve e-ab-2 before PUT A2->A3, then delete e-ab-3.
+	await saveMemberAndParentLink(session, editing, '{"n":"v2"}', '', ops);
+	assert.equal(editing?.id, 'A3');
+	assert.deepEqual(deleted, ['e-ab-3']);
+	assert.equal(session.edgeId, null);
+	assert.equal(session.confirmedParentOf, '');
+});
+
+test('selectParentLink picks a specific existing link or new-link mode and preserves successor tracking', async () => {
+	const edges = [
+		{ id: 'e-ab', from_id: 'A1', to_id: 'B', relationship: 'parent_of' },
+		{ id: 'e-ac', from_id: 'A1', to_id: 'C', relationship: 'parent_of' },
+		{ id: 'e-other', from_id: 'X1', to_id: 'B', relationship: 'parent_of' }
+	];
+	const mine = parentLinksFor(edges, 'A1');
+	assert.deepEqual(mine.map((e) => e.id), ['e-ab', 'e-ac']);
+
+	const session = { edgeId: 'e-ab' as string | null, edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: '{"n":"A"}' as string | null };
+
+	// Switch to second link e-ac and clear it: only e-ac is deleted.
+	const targetC = selectParentLink(session, mine, 'e-ac', false);
+	assert.equal(targetC, 'C');
+	assert.equal(session.edgeId, 'e-ac');
+	assert.equal(session.edgeNeedsSuccessor, false);
+	assert.equal(session.confirmedParentOf, 'C');
+	assert.equal(session.committedMemberKey, '{"n":"A"}');
+
+	const deleted: string[] = [];
+	const created: Array<[string, string | null]> = [];
+	await saveMemberAndParentLink(session, { id: 'A1' }, '{"n":"A"}', '', {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => ({ id: 'unused' }),
+		listEdges: async () => mine,
+		createEdge: async (fromId, toId) => {
+			created.push([fromId, toId]);
+			return { id: 'e-new', from_id: fromId, to_id: toId, relationship: 'parent_of' };
+		},
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async (edgeId) => { deleted.push(edgeId); }
+	});
+	assert.deepEqual(deleted, ['e-ac']);
+	assert.equal(session.edgeId, null);
+
+	// Switch to new-link mode ('') and add a new link to D.
+	const targetNew = selectParentLink(session, mine, '', false);
+	assert.equal(targetNew, '');
+	assert.equal(session.edgeId, null);
+	await saveMemberAndParentLink(session, { id: 'A1' }, '{"n":"A"}', 'D', {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => ({ id: 'unused' }),
+		listEdges: async () => mine,
+		createEdge: async (fromId, toId) => {
+			created.push([fromId, toId]);
+			return { id: 'e-ad', from_id: fromId, to_id: toId, relationship: 'parent_of' };
+		},
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async () => { throw new Error('unexpected delete'); }
+	});
+	assert.deepEqual(created, [['A1', 'D']]);
+	assert.equal(session.edgeId, 'e-ad');
+
+	// When the member was already superseded, selecting an existing snapshotted edge sets edgeNeedsSuccessor.
+	selectParentLink(session, mine, 'e-ab', true);
+	assert.equal(session.edgeId, 'e-ab');
+	assert.equal(session.edgeNeedsSuccessor, true);
+});
+
+test('overlapping explicit parent links route onto separate horizontal lanes while disjoint spans share a lane', () => {
+	const ped = {
+		profile: { slug: 'alex', name: 'Alex', sex_at_birth: 'female' as const, age: 40, deceased: false, slot: -40, union: null, child_of: null },
+		nodes: [
+			// Parents on generation -1: p2 on the left, p1 on the right, p3 far right.
+			node({ id: 'p2', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -1, slot: 0, union: null, child_of: null, sex_at_birth: 'female' }),
+			node({ id: 'p1', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -1, slot: 20, union: null, child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'p3', relationship: 'PRN', label: { en: 'parent', es: 'progenitor' }, generation: -1, slot: 50, union: null, child_of: null, sex_at_birth: 'male' }),
+			// Children on generation 0: c1 on the left (linked to p1 on right), c2 on the right (linked to p2 on left) -> overlapping spans;
+			// c3 far right (linked to p3) -> disjoint span.
+			node({ id: 'c1', relationship: 'SIB', label: { en: 'sibling', es: 'hermano' }, generation: 0, slot: 0, union: null, child_of: null, sex_at_birth: 'female' }),
+			node({ id: 'c2', relationship: 'SIB', label: { en: 'sibling', es: 'hermano' }, generation: 0, slot: 20, union: null, child_of: null, sex_at_birth: 'male' }),
+			node({ id: 'c3', relationship: 'SIB', label: { en: 'sibling', es: 'hermano' }, generation: 0, slot: 55, union: null, child_of: null, sex_at_birth: 'female' })
+		],
+		edges: [
+			{ id: 'e1', from_id: 'p1', to_id: 'c1', relationship: 'parent_of' },
+			{ id: 'e2', from_id: 'p2', to_id: 'c2', relationship: 'parent_of' },
+			{ id: 'e3', from_id: 'p3', to_id: 'c3', relationship: 'parent_of' }
+		],
+		patterns: { items: [], hints: [] },
+		rules: 'test'
+	};
+	const l = layout(ped, 'en', true, words);
+	const p1 = l.nodes.find((n) => n.id === 'p1')!;
+	const p2 = l.nodes.find((n) => n.id === 'p2')!;
+	const p3 = l.nodes.find((n) => n.id === 'p3')!;
+	const c1 = l.nodes.find((n) => n.id === 'c1')!;
+	const c2 = l.nodes.find((n) => n.id === 'c2')!;
+	const c3 = l.nodes.find((n) => n.id === 'c3')!;
+
+	const lane0Y = c1.y - 18 - 22;
+	const lane1Y = c2.y - 18 - 12;
+
+	// c1 takes lane 0, c2 overlaps c1's span so it routes onto lane 1, and disjoint c3 reuses lane 0.
+	assert.ok(l.segs.some((seg) => seg.y1 === lane0Y && seg.y2 === lane0Y && seg.x1 === Math.min(p1.x, c1.x) && seg.x2 === Math.max(p1.x, c1.x)));
+	assert.ok(l.segs.some((seg) => seg.y1 === lane1Y && seg.y2 === lane1Y && seg.x1 === Math.min(p2.x, c2.x) && seg.x2 === Math.max(p2.x, c2.x)));
+	assert.ok(l.segs.some((seg) => seg.y1 === lane0Y && seg.y2 === lane0Y && seg.x1 === Math.min(p3.x, c3.x) && seg.x2 === Math.max(p3.x, c3.x)));
+	assert.notEqual(lane0Y, lane1Y);
 });

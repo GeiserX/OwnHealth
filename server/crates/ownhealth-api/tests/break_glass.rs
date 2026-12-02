@@ -2668,7 +2668,7 @@ async fn an_emergency_grant_cannot_change_a_sensitive_relative() -> R {
     let r = sam.put(&path, &changed).await?;
     assert_eq!(r.status, 404, "{:?}", r.json);
     let r = sam.delete(&path).await?;
-    assert_eq!(r.status, 404, "{:?}", r.json);
+    assert_eq!(r.status, 403, "{:?}", r.json);
     let status = "select status from family_member where id = $1";
     assert_eq!(b.text(status, id).await?, "current");
 

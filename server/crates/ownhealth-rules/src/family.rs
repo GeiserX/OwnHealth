@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::Result;
 use ownhealth_core::access::{Permission, Principal, effective_permission};
 use ownhealth_core::canonical::canonical_json;
@@ -1049,22 +1049,42 @@ pub async fn hint_sources(
     read_sensitive: bool,
     as_of: NaiveDate,
 ) -> Result<Vec<HintSource>> {
+    Ok(
+        load_hint_sources(conn, rules, target, read_sensitive, as_of, day_end(as_of), None)
+            .await?
+            .into_iter()
+            .map(|(_, source)| source)
+            .collect(),
+    )
+}
+
+async fn load_hint_sources(
+    conn: &mut PgConnection,
+    rules: &HintRules,
+    target: &ownhealth_core::access::Profile,
+    read_sensitive: bool,
+    as_of: NaiveDate,
+    cutoff: DateTime<Utc>,
+    visible_members: Option<&[Uuid]>,
+) -> Result<Vec<(Uuid, HintSource)>> {
     let sql = format!(
-        "select s.source_profile_id, s.categories, m.relationship from family_share s \
+        "select m.id, s.source_profile_id, s.categories, m.relationship from family_share s \
          join family_member_link l on l.linked_profile_id = s.source_profile_id \
          join family_member m on m.id = l.family_member_id \
          where s.target_profile_id = $1 and m.profile_id = $1 and ($3 or m.sensitivity = '{{}}') and {} \
+         and ($4::uuid[] is null or (m.id = any($4) and s.granted_at <= $2)) \
          order by m.relationship, s.source_profile_id",
         ownhealth_core::lifecycle::visible_sql("m", "$2")
     );
-    let shares: Vec<(Uuid, Vec<String>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let shares: Vec<(Uuid, Uuid, Vec<String>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(target.id)
-        .bind(day_end(as_of))
+        .bind(cutoff)
         .bind(read_sensitive)
+        .bind(visible_members)
         .fetch_all(&mut *conn)
         .await?;
     let mut out = Vec::new();
-    for (source_id, categories, rel) in shares {
+    for (member_id, source_id, categories, rel) in shares {
         let Some(source) = ownhealth_core::access::get_profile(&mut *conn, source_id).await? else {
             continue;
         };
@@ -1076,7 +1096,7 @@ pub async fn hint_sources(
             ..HintSource::default()
         };
         if s.minor {
-            out.push(s);
+            out.push((member_id, s));
             continue;
         }
         for rule in rules.rules.iter().filter(|r| s.categories.contains(&r.category)) {
@@ -1097,7 +1117,7 @@ pub async fn hint_sources(
                         .bind(analyte)
                         .bind(unit)
                         .bind(at_least)
-                        .bind(day_end(as_of))
+                        .bind(cutoff)
                         .fetch_one(&mut *conn)
                         .await?;
                     if hit {
@@ -1118,7 +1138,7 @@ pub async fn hint_sources(
                     let rows: Vec<(String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                         .bind(source_id)
                         .bind(categories)
-                        .bind(day_end(as_of))
+                        .bind(cutoff)
                         .fetch_all(&mut *conn)
                         .await?;
                     let mut genes: BTreeMap<String, bool> = BTreeMap::new();
@@ -1132,7 +1152,7 @@ pub async fn hint_sources(
                 }
             }
         }
-        out.push(s);
+        out.push((member_id, s));
     }
     Ok(out)
 }
@@ -1149,6 +1169,60 @@ pub async fn hints(
     if !perm.read_scopes().contains("read:records") {
         return Ok(Vec::new());
     }
+    let viewer = hint_viewer(&mut *conn, principal, perm, as_of).await?;
+    let rules = load_hints()?;
+    let sources = hint_sources(
+        conn,
+        rules,
+        &perm.profile,
+        perm.may_read_sensitive("read:records"),
+        as_of,
+    )
+    .await?;
+    Ok(hint_items(rules, ownhealth_core::family::catalog()?, &viewer, &sources))
+}
+
+/// The rendered hints for a paged read, with the relative that granted the consent through its
+/// linked profile. Consent must still be present when the page is requested.
+pub async fn hints_at(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &Permission,
+    cutoff: DateTime<Utc>,
+    visible_members: &[Uuid],
+) -> Result<Vec<(Uuid, Value)>> {
+    if visible_members.is_empty() || !perm.read_scopes().contains("read:records") {
+        return Ok(Vec::new());
+    }
+    let as_of = cutoff.date_naive();
+    let viewer = hint_viewer(&mut *conn, principal, perm, as_of).await?;
+    let rules = load_hints()?;
+    let catalog = ownhealth_core::family::catalog()?;
+    let sources = load_hint_sources(
+        conn,
+        rules,
+        &perm.profile,
+        perm.may_read_sensitive("read:records"),
+        as_of,
+        cutoff,
+        Some(visible_members),
+    )
+    .await?;
+    let mut hints = Vec::new();
+    for (member_id, source) in sources {
+        for hint in hint_items(rules, catalog, &viewer, &[source]) {
+            hints.push((member_id, render_hint(rules, &hint)));
+        }
+    }
+    Ok(hints)
+}
+
+async fn hint_viewer(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &Permission,
+    as_of: NaiveDate,
+) -> Result<HintViewer> {
     let target = &perm.profile;
     let aom = ownhealth_core::access::majority(&mut *conn, target.household_id).await?;
     let surface = if principal.kind == ownhealth_core::access::PrincipalKind::Token {
@@ -1157,16 +1231,13 @@ pub async fn hints(
         "ui"
     };
     let gate = ownhealth_genome::gate_for(perm, surface, as_of, aom)?;
-    let viewer = HintViewer {
+    Ok(HintViewer {
         labs: perm.has("read:labs"),
         genome: perm.has("read:genome"),
         sensitive: gate.sensitive,
         target_minor: target.is_minor(as_of, aom),
         guardian: perm.role == "guardian",
-    };
-    let rules = load_hints()?;
-    let sources = hint_sources(conn, rules, target, perm.may_read_sensitive("read:records"), as_of).await?;
-    Ok(hint_items(rules, ownhealth_core::family::catalog()?, &viewer, &sources))
+    })
 }
 
 /// The words of one hint: `title` and `why` as `{en, es}`, with the gene in the title. A withheld gene

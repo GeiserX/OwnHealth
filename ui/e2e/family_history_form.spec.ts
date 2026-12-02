@@ -160,3 +160,192 @@ for (const c of CASES) {
 		expect(errors).toEqual([]);
 	});
 }
+
+
+test('the parent selector disables while Save is pending and retries finish an interrupted edge deletion', async ({ page }) => {
+	const c = CASES[0];
+	await page.goto('/family?lang=en');
+	await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+
+	// Add a synthetic parent linked to Alex.
+	await page.getByRole('button', { name: c.add, exact: true }).click();
+	const form = page.locator('form.drawer');
+	await form.getByLabel(c.rel).selectOption('PRN');
+	await form.getByLabel(c.sex).selectOption('male');
+	const parentSel = form.getByLabel('→ this profile');
+	await parentSel.selectOption('__self__');
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+
+	// Reopen the relative and clear the parent link; delay the member PUT and fail the first edge DELETE.
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /^Parent/ }).first().click();
+	await expect(parentSel).toHaveValue('__self__');
+	await parentSel.selectOption('');
+
+	let putCount = 0;
+	let releasePut!: () => void;
+	const putGate = new Promise<void>((r) => { releasePut = r; });
+	await page.route('**/api/profiles/alex/family/*', async (route) => {
+		if (route.request().method() === 'PUT' && !route.request().url().includes('/edges/')) {
+			putCount++;
+			await putGate;
+		}
+		await route.continue();
+	});
+	let deleteAttempts = 0;
+	await page.route('**/api/profiles/alex/family/edges/*', async (route) => {
+		if (route.request().method() === 'DELETE') {
+			deleteAttempts++;
+			if (deleteAttempts === 1) {
+				await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'boom', message: 'transient delete failure' }) });
+				return;
+			}
+		}
+		await route.continue();
+	});
+
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	// While Save is pending, the entire form (member fields and parent selector) must be disabled.
+	const nameInput = form.getByLabel('Name (optional)');
+	await expect(parentSel).toBeDisabled();
+	await expect(nameInput).toBeDisabled();
+	await expect(form.getByLabel(c.rel)).toBeDisabled();
+	await expect(form.getByLabel(c.sex)).toBeDisabled();
+	await expect(page.getByRole('button', { name: c.add, exact: true })).toBeDisabled();
+	await expect(page.getByRole('list', { name: c.list }).getByRole('button', { name: /^Parent/ }).first()).toBeDisabled();
+	releasePut();
+
+	// First DELETE fails: drawer stays open with error alert and fields re-enabled.
+	await expect(form.getByRole('alert')).toBeVisible();
+	await expect(parentSel).toBeEnabled();
+	await expect(nameInput).toBeEnabled();
+	await expect(form.getByLabel(c.rel)).toBeEnabled();
+	expect(putCount).toBe(1);
+	expect(deleteAttempts).toBe(1);
+
+	// Retry Save: must NOT resubmit member PUT, must retry DELETE, and close cleanly.
+	// Wait for the post-close listFamily reload so cleanup clicks the successor member ID, not the superseded one.
+	const familyRefreshed = page.waitForResponse(
+		(r) => deleteAttempts >= 2 && r.request().method() === 'GET' && /\/api\/profiles\/alex\/family$/.test(r.url()) && r.ok()
+	);
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+	await familyRefreshed;
+	expect(putCount).toBe(1);
+	expect(deleteAttempts).toBe(2);
+
+	await page.unrouteAll({ behavior: 'ignoreErrors' });
+	// Clean up the synthetic parent.
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /^Parent/ }).first().click();
+	await form.getByRole('button', { name: c.remove }).click();
+	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
+	await expect(form).toHaveCount(0);
+});
+
+test('callers without read:sensitive do not get the parent-link control and can still save members', async ({ page }) => {
+	const c = CASES[0];
+	let edgeWrites = 0;
+	await page.route('**/api/me', async (route) => {
+		const res = await route.fetch();
+		const data = await res.json();
+		for (const p of data.profiles ?? []) {
+			if (p.slug === 'alex') {
+				p.role = 'caregiver';
+				p.scopes = (p.scopes ?? []).filter((s: string) => s !== 'read:sensitive');
+			}
+		}
+		await route.fulfill({ response: res, json: data });
+	});
+	await page.route('**/api/profiles/alex/family/edges**', async (route) => {
+		if (route.request().method() !== 'GET') edgeWrites++;
+		await route.continue();
+	});
+
+	await page.goto('/family?lang=en');
+	await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+	await page.getByRole('button', { name: c.add, exact: true }).click();
+	const form = page.locator('form.drawer');
+	await expect(form.getByLabel('→ this profile')).toHaveCount(0);
+
+	await form.getByLabel(c.rel).selectOption('PRN');
+	await form.getByLabel(c.sex).selectOption('female');
+	await form.getByLabel('Name (optional)').fill('NoSensTest');
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+	expect(edgeWrites).toBe(0);
+
+	await page.unrouteAll({ behavior: 'ignoreErrors' });
+	await page.getByLabel('Hide names').uncheck();
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /NoSensTest/ }).first().click();
+	await form.getByRole('button', { name: c.remove }).click();
+	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
+	await expect(form).toHaveCount(0);
+});
+
+test('a relative with multiple parent links can add a second link and clear a chosen link without touching the first', async ({ page }) => {
+	const c = CASES[0];
+	await page.goto('/family?lang=en');
+	await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+	await page.getByLabel('Hide names').uncheck();
+
+	const form = page.locator('form.drawer');
+	// Add a synthetic child target and a synthetic parent linked to Alex.
+	await page.getByRole('button', { name: c.add, exact: true }).click();
+	await form.getByLabel(c.rel).selectOption('SIB');
+	await form.getByLabel(c.sex).selectOption('female');
+	await form.getByLabel('Name (optional)').fill('MultiLinkChild');
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+
+	await page.getByRole('button', { name: c.add, exact: true }).click();
+	await form.getByLabel(c.rel).selectOption('PRN');
+	await form.getByLabel(c.sex).selectOption('male');
+	await form.getByLabel('Name (optional)').fill('MultiLinkParent');
+	const targetSel = form.getByLabel('→ this profile');
+	await targetSel.selectOption('__self__');
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+
+	// Reopen MultiLinkParent: single-link case stays simple (no link selector) and offers '+' to add a second link.
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkParent/ }).first().click();
+	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveCount(0);
+	await expect(targetSel).toHaveValue('__self__');
+	await form.getByRole('button', { name: 'Add parent link', exact: true }).click();
+	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toBeVisible();
+	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveValue('');
+	await targetSel.selectOption({ label: 'Sibling · MultiLinkChild' });
+	const afterSecondLink = page.waitForResponse(
+		(r) => r.request().method() === 'GET' && /\/api\/profiles\/alex\/family$/.test(r.url()) && r.ok()
+	);
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+	await afterSecondLink;
+
+	// Reopen MultiLinkParent: both links are listed; pick the MultiLinkChild link and clear it.
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkParent/ }).first().click();
+	const linkPicker = form.getByRole('combobox', { name: 'Parent link', exact: true });
+	await expect(linkPicker).toBeVisible();
+	await linkPicker.selectOption({ label: '→ Sibling · MultiLinkChild' });
+	await targetSel.selectOption('');
+	const afterClearSecond = page.waitForResponse(
+		(r) => r.request().method() === 'GET' && /\/api\/profiles\/alex\/family$/.test(r.url()) && r.ok()
+	);
+	await form.getByRole('button', { name: c.save, exact: true }).click();
+	await expect(form).toHaveCount(0);
+	await afterClearSecond;
+
+	// Reopen MultiLinkParent: back to the single-link view, with the first link (Alex) still intact.
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkParent/ }).first().click();
+	await expect(form.getByRole('combobox', { name: 'Parent link', exact: true })).toHaveCount(0);
+	await expect(targetSel).toHaveValue('__self__');
+
+	// Clean up both synthetic relatives.
+	await form.getByRole('button', { name: c.remove }).click();
+	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
+	await expect(form).toHaveCount(0);
+
+	await page.getByRole('list', { name: c.list }).getByRole('button', { name: /MultiLinkChild/ }).first().click();
+	await form.getByRole('button', { name: c.remove }).click();
+	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
+	await expect(form).toHaveCount(0);
+});

@@ -109,6 +109,21 @@ pub struct Withheld {
 }
 
 impl Withheld {
+    pub(crate) fn record(&mut self, why: &Why) {
+        match why {
+            Why::Scope(l) => {
+                self.by_scope.insert(l.clone());
+            }
+            Why::PrivateRecordScope => {
+                self.by_scope.insert(scope_label("read:records"));
+            }
+            Why::Sensitive => self.sensitive += 1,
+            Why::Minor => self.minor_rule += 1,
+            // a foreign fact is dropped and not counted: its existence is not this profile's business
+            Why::Foreign => {}
+        }
+    }
+
     pub fn merge(&mut self, other: Option<&Value>) {
         let Some(o) = other else { return };
         let num = |k: &str| match o.get(k) {
@@ -284,6 +299,37 @@ pub async fn hidden_reasons(
         }
         need(&mut out, &sid, "read:genome");
     }
+
+    let rows: Vec<(String, Uuid, Vec<String>)> =
+        sqlx::query_as("select src_id, profile_id, sensitivity from family_member where src_id = any($1)")
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    for (sid, profile_id, sensitivity) in rows {
+        if profile_id != pid {
+            hide(&mut out, &sid, Why::Foreign);
+        }
+        need(&mut out, &sid, "read:records");
+        if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
+            hide(&mut out, &sid, Why::Sensitive);
+        }
+    }
+
+    let rows: Vec<(String, Uuid, bool)> = sqlx::query_as(
+        "select e.src_id, e.profile_id,          (cardinality(f.sensitivity) > 0 or coalesce(cardinality(t.sensitivity), 0) > 0) as sensitive          from family_edge e          join family_member f on f.id = e.from_member_id          left join family_member t on t.id = e.to_member_id          where e.src_id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (sid, profile_id, sensitive) in rows {
+        if profile_id != pid {
+            hide(&mut out, &sid, Why::Foreign);
+        }
+        need(&mut out, &sid, "read:records");
+        if sensitive && !perm.may_read_sensitive("read:records") {
+            hide(&mut out, &sid, Why::Sensitive);
+        }
+    }
     Ok(out)
 }
 
@@ -320,28 +366,13 @@ fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option
     cited("src").or_else(|| if v2 { cited("based_on") } else { None })
 }
 
-fn count(why: &Why, withheld: &mut Withheld) {
-    match why {
-        Why::Scope(l) => {
-            withheld.by_scope.insert(l.clone());
-        }
-        Why::PrivateRecordScope => {
-            withheld.by_scope.insert(scope_label("read:records"));
-        }
-        Why::Sensitive => withheld.sensitive += 1,
-        Why::Minor => withheld.minor_rule += 1,
-        // a foreign fact is dropped and not counted: its existence is not this profile's business
-        Why::Foreign => {}
-    }
-}
-
 fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: bool) -> Value {
     match node {
         Value::Array(items) => {
             let mut out = Vec::new();
             for item in items {
                 if let Some(why) = cites(item, hidden, v2) {
-                    count(why, withheld);
+                    withheld.record(why);
                     continue;
                 }
                 out.push(go(item, hidden, withheld, v2));
@@ -354,7 +385,7 @@ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: 
                 if !v.is_array()
                     && let Some(why) = cites(v, hidden, v2)
                 {
-                    count(why, withheld);
+                    withheld.record(why);
                     out.insert(k.clone(), Value::Null);
                     continue;
                 }

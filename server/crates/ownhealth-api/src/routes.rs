@@ -8,6 +8,7 @@ pub mod auth;
 pub mod brands;
 pub mod break_glass;
 pub mod calculators;
+pub mod care_plans;
 pub mod connectors;
 pub mod core;
 pub mod devices;
@@ -52,6 +53,7 @@ pub fn all() -> Router<Runtime> {
         .merge(brands::router())
         .merge(break_glass::router())
         .merge(calculators::router())
+        .merge(care_plans::router())
         .merge(connectors::router())
         .merge(core::router())
         .merge(devices::router())

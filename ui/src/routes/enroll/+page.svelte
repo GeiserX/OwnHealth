@@ -8,7 +8,7 @@
 	import { Loader, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { createPasskey } from '#lib/components/pages2/webauthn';
 	import { t } from '#lib/i18n/index.svelte';
-	import LangButtons from '#lib/components/LangButtons.svelte';
+	import LangPicker from '#lib/components/LangPicker.svelte';
 	import RecoveryCodes from '#lib/components/pages2/RecoveryCodes.svelte';
 
 	const code = $derived(page.url.searchParams.get('code') ?? '');
@@ -46,9 +46,7 @@
 		<div class="logo"><BrandMark /></div>
 		<div><span class="own">Own</span>Health<small>{t('selfhosted')} · v{__APP_VERSION__}</small></div>
 	</div>
-	<div class="seg" role="group" aria-label={t('lang_label')} style="align-self:center">
-		<LangButtons />
-	</div>
+	<div style="align-self:center"><LangPicker /></div>
 
 	{#if !code}
 		<div class="card"><div class="p2err" role="alert">{t('en_nocode')}</div></div>

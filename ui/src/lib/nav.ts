@@ -36,6 +36,12 @@ export const NAV: NavItem[] = [
 		mockup: 'drug-check',
 		icon: '<rect x="3" y="9" width="18" height="7" rx="3.5" transform="rotate(-35 12 12.5)"/><path d="m9 9 5 6"/>'
 	},
+	{
+		path: '/care-plans',
+		key: 'cp_nav',
+		mockup: 'care-plans',
+		icon: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-9 3v5m-2.5-2.5h5"/>'
+	},
 	// 0.4.0: screenings, vaccines and lab gaps (not one of the ten mockup screens; mockup #due)
 	{
 		path: '/due',

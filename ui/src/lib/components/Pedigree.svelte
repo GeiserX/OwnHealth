@@ -22,14 +22,17 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, patternWho, sexOnRelChange, type Box } from '#lib/logic/pedigree';
+	import { del, p as profilePath, post, put } from '#lib/api/core';
+	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, saveMemberAndParentLink, selectParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
 	let { profile, profiles }: { profile: ProfileSummary; profiles: ProfileSummary[] } = $props();
 
-	const ped = new Loader<Pedigree>();
-	const fam = new Loader<{ items: FamilyMember[]; catalog: FamilyCatalog }>();
+	type PedigreeWithEdges = Pedigree & { edges?: PedigreeEdge[] };
+	type FamilyMemberWithGen = FamilyMember & { generation?: number; degree?: number; side?: string };
+	const ped = new Loader<PedigreeWithEdges>();
+	const fam = new Loader<{ items: FamilyMemberWithGen[]; edges?: PedigreeEdge[]; catalog: FamilyCatalog }>();
 	function load() {
 		const slug = profile.slug;
 		ped.run(() => getPedigree(slug), slug);
@@ -54,12 +57,14 @@
 	});
 	const drawing = $derived(ped.data && ped.data.profile.slug === profile.slug ? layout(ped.data, lang, hideNames, words) : null);
 	const canWrite = $derived(['owner', 'guardian', 'caregiver'].includes(profile.role));
+	const canEditEdges = $derived(canEditParentLinks(profile));
 	// The server links only a profile the caller can read (read:records there).
 	const readable = $derived(profiles.filter((p) => p.scopes.includes('read:records')));
 	const linkable = $derived(readable.filter((p) => p.slug !== profile.slug));
 	const gen = (code: string) => fam.data?.catalog.relationships.find((r) => r.code === code)?.generation ?? 0;
 	// oldest generation first, as the drawing reads
-	const items = $derived([...(fam.data?.items ?? [])].sort((a, b) => gen(a.relationship) - gen(b.relationship)));
+	const edges = $derived(fam.data?.edges ?? []);
+	const items = $derived([...(fam.data?.items ?? [])].sort((a, b) => (a.generation ?? gen(a.relationship)) - (b.generation ?? gen(b.relationship))));
 	const catalog = $derived(fam.data?.catalog ?? null);
 	const relLabel = (code: string) => {
 		const r = catalog?.relationships.find((x) => x.code === code);
@@ -85,6 +90,12 @@
 		deceased: boolean;
 		death_age: number | null;
 		linked_profile: string;
+		parent_of: string;
+		selectedEdgeId: string;
+		memberEdges: PedigreeEdge[];
+		initialMemberId: string | null;
+		addingLink: boolean;
+		linkSession: ParentLinkSession;
 		conditions: FamilyCondition[];
 		sensitivity: string[];
 	}
@@ -95,7 +106,7 @@
 	let confirming = $state(false);
 	const rels = $derived(catalog?.relationships ?? []);
 	// a new relative starts as a father, so the sex the relationship says is filled before anyone answers
-	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', conditions: [], sensitivity: [] });
+	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', selectedEdgeId: '', memberEdges: [], initialMemberId: null, addingLink: false, linkSession: { edgeId: null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null }, conditions: [], sensitivity: [] });
 	// The relationship says the sex of a father, a sister or a son: the form asks it only for one that
 	// does not (a sibling, a cousin), or when a stored value differs from what the relationship says.
 	// what the row being edited holds, when it keeps its relationship: a stored value the relationship
@@ -105,7 +116,19 @@
 		d.sex_at_birth = sexOnRelChange(rels, d.relationship, code, d.sex_at_birth);
 		d.relationship = code;
 	}
+	function pickParentLink(d: Draft, edgeId: string) {
+		d.selectedEdgeId = edgeId;
+		d.addingLink = edgeId === '' && d.memberEdges.length > 0;
+		const superseded = !!editing && d.initialMemberId !== null && editing.id !== d.initialMemberId;
+		d.parent_of = selectParentLink(d.linkSession, d.memberEdges, edgeId, superseded);
+	}
+	const edgeTargetLabel = (e: PedigreeEdge) => {
+		if (!e.to_id) return hideNames ? t('fam_proband') : profile.display_name;
+		const other = items.find((x) => x.id === e.to_id);
+		return other ? `${cap(relLabel(other.relationship))}${!hideNames && other.name ? ` · ${other.name}` : ''}` : e.to_id;
+	};
 	function openNew() {
+		if (busy) return;
 		editing = null;
 		draft = blank();
 		error = null;
@@ -114,6 +137,7 @@
 	// The drawing's nodes are SVG, which focusOnOpen cannot give focus back to: we do it on close.
 	let opener = $state<string | null>(null);
 	function openEdit(id: string | null, fromNode = false) {
+		if (busy) return;
 		const m = items.find((i) => i.id === id);
 		if (!m || !canWrite) return;
 		opener = fromNode ? m.id : null;
@@ -133,6 +157,19 @@
 			deceased: m.deceased,
 			death_age: m.death_age,
 			linked_profile: m.linked_profile?.slug ?? '',
+			...(() => {
+				const mEdges = parentLinksFor(edges, m.id);
+				const first = mEdges[0] ?? null;
+				const parent_of = first ? (first.to_id ?? '__self__') : '';
+				return {
+					parent_of,
+					selectedEdgeId: first?.id ?? '',
+					memberEdges: mEdges,
+					initialMemberId: m.id,
+					addingLink: false,
+					linkSession: { edgeId: first?.id ?? null, edgeNeedsSuccessor: false, confirmedParentOf: parent_of, committedMemberKey: null }
+				};
+			})(),
 			conditions: m.conditions.map((c) => ({ ...c })),
 			sensitivity: [...m.sensitivity]
 		};
@@ -148,15 +185,15 @@
 		opener = null;
 		if (id) tick().then(() => svgwrap?.querySelector<SVGGElement>(`g[data-id="${id}"]`)?.focus());
 	}
-	async function act(fn: () => Promise<unknown>) {
+	async function act(fn: () => Promise<unknown>, activeDraft: Draft | null = null) {
 		busy = true;
 		error = null;
 		try {
 			await fn();
-			close();
+			if (!activeDraft || draft === activeDraft) close();
 			load();
 		} catch (e) {
-			error = { text: errText(e), raw: errRaw(e) };
+			if (!activeDraft || draft === activeDraft) error = { text: errText(e), raw: errRaw(e) };
 		} finally {
 			busy = false;
 		}
@@ -185,7 +222,24 @@
 		};
 		const slug = profile.slug;
 		const m = editing;
-		act(() => (m ? updateFamilyMember(slug, m.id, body) : addFamilyMember(slug, body)));
+		const wantParentOf = canEditEdges ? d.parent_of : d.linkSession.confirmedParentOf;
+		const memberKey = JSON.stringify(body);
+		act(
+			() =>
+				saveMemberAndParentLink(d.linkSession, m, memberKey, wantParentOf, {
+					createMember: () => addFamilyMember(slug, body),
+					updateMember: (id) => updateFamilyMember(slug, id, body),
+					listEdges: async () => ((await listFamily(slug)) as { edges?: PedigreeEdge[] }).edges ?? [],
+					createEdge: (from_id, to_id) => post<PedigreeEdge>(`${profilePath(slug)}/family/edges`, { from_id, to_id, relationship: 'parent_of' }),
+					updateEdge: (edgeId, from_id, to_id) => put<PedigreeEdge>(`${profilePath(slug)}/family/edges/${edgeId}`, { from_id, to_id, relationship: 'parent_of' }),
+					deleteEdge: (edgeId) => del(`${profilePath(slug)}/family/edges/${edgeId}?reason=edited`),
+					onMemberSaved: (saved) => {
+						if (draft === d) editing = saved;
+					},
+					onConflict: () => load()
+				}),
+			d
+		);
 	}
 	function remove() {
 		const m = editing;
@@ -284,7 +338,7 @@
 		{#if canWrite && catalog}
 			<span class="grow"></span>
 			{#if fill.length}<button class="btn" onclick={fillAll} disabled={busy} title={t('fam_fill_d')}>{t('fam_fill')}</button>{/if}
-			<button class="btn" onclick={() => (draft && !editing ? close() : openNew())} aria-expanded={!!draft && !editing}>{t('fam_add')}</button>
+			<button class="btn" disabled={busy} onclick={() => (draft && !editing ? close() : openNew())} aria-expanded={!!draft && !editing}>{t('fam_add')}</button>
 		{/if}
 	</div>
 
@@ -325,7 +379,7 @@
 			{#each items as m (m.id)}
 				<li>
 					{#if canWrite}
-						<button class="linkish" onclick={() => openEdit(m.id)} title={m.masked ? t('fam_masked_d') : tf('fam_edit', { rel: relLabel(m.relationship) })}>{listLine(m)}</button>
+						<button class="linkish" disabled={busy} onclick={() => openEdit(m.id)} title={m.masked ? t('fam_masked_d') : tf('fam_edit', { rel: relLabel(m.relationship) })}>{listLine(m)}</button>
 					{:else}
 						<span title={m.masked ? t('fam_masked_d') : undefined}>{listLine(m)}</span>
 					{/if}
@@ -338,6 +392,7 @@
 	{#if draft && catalog}
 		<form class="p2form drawer" onsubmit={save} aria-labelledby="fam-h" use:focusOnOpen={{ oncancel: close }}>
 			<h3 id="fam-h">{editing ? tf('fam_edit', { rel: relLabel(editing.relationship) }) : t('fam_new')}</h3>
+			<fieldset class="p2fields" disabled={busy}>
 			<div class="p2row">
 				<label>{t('fam_rel')}
 					<select class="p2in" value={draft.relationship} onchange={(e) => draft && setRel(draft, e.currentTarget.value)}>
@@ -361,6 +416,26 @@
 						{#each linkable as p (p.slug)}<option value={p.slug}>{p.display_name}</option>{/each}
 					</select>
 				</label>
+				{#if canEditEdges}
+					{#if draft.memberEdges.length > 1 || draft.addingLink}
+						<label>Parent link
+							<select class="p2in" value={draft.selectedEdgeId} disabled={busy} onchange={(e) => draft && pickParentLink(draft, e.currentTarget.value)}>
+								{#each draft.memberEdges as edge (edge.id)}<option value={edge.id}>→ {edgeTargetLabel(edge)}</option>{/each}
+								<option value="">+ New link</option>
+							</select>
+						</label>
+					{/if}
+					<label>→ {t('fam_proband')}
+						<select class="p2in" bind:value={draft.parent_of} disabled={busy}>
+							<option value="">—</option>
+							<option value="__self__">{hideNames ? t('fam_proband') : profile.display_name}</option>
+							{#each items.filter((x) => x.id !== editing?.id) as other (other.id)}<option value={other.id}>{cap(relLabel(other.relationship))}{!hideNames && other.name ? ` · ${other.name}` : ''}</option>{/each}
+						</select>
+					</label>
+					{#if draft.memberEdges.length === 1 && !draft.addingLink}
+						<button class="btn" type="button" disabled={busy} aria-label="Add parent link" title="Add parent link" onclick={() => draft && pickParentLink(draft, '')}>+</button>
+					{/if}
+				{/if}
 			</div>
 			<fieldset>
 				<legend>{t('fam_conds')}</legend>
@@ -380,6 +455,7 @@
 				{/each}
 				<button class="btn" type="button" onclick={() => draft?.conditions.push({ kind: 'mi', text: null, onset_age: null, onset_approx: false })}>{t('fam_cond_add')}</button>
 			</fieldset>
+			</fieldset>
 			{#if error}<div class="p2err" role="alert" title={error.raw}>{error.text}</div>{/if}
 			{#if confirming && editing}
 				<ConfirmRow text={tf('fam_remove_q', { rel: cap(relLabel(editing.relationship)) })} confirmLabel={t('fam_remove_ok')} onconfirm={remove} oncancel={() => (confirming = false)} {busy} />
@@ -387,7 +463,7 @@
 				<div class="p2row">
 					<button class="btn pri" type="submit" disabled={busy}>{t('fam_save')}</button>
 					<button class="btn" type="button" onclick={close}>{t('i2_cancel')}</button>
-					{#if editing}<span class="grow"></span><button class="btn danger" type="button" onclick={() => (confirming = true)}>{t('fam_remove')}</button>{/if}
+					{#if editing}<span class="grow"></span><button class="btn danger" type="button" disabled={busy} onclick={() => (confirming = true)}>{t('fam_remove')}</button>{/if}
 				</div>
 			{/if}
 		</form>
@@ -433,6 +509,12 @@
 	}
 	.hint {
 		font-size: 11.5px;
+	}
+	.p2fields {
+		border: 0;
+		padding: 0;
+		margin: 0;
+		min-inline-size: 0;
 	}
 	.grow {
 		flex: 1;

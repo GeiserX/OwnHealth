@@ -60,7 +60,7 @@ export interface Layout {
 	segs: Seg[];
 }
 
-const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
 
 function clip(s: string): string {
 	return s.length > MAX_CHARS ? s.slice(0, MAX_CHARS - 1).trimEnd() + '…' : s;
@@ -200,7 +200,15 @@ interface Item {
 	seq: number;
 }
 
-export function layout(ped: Pedigree, lang: Lang, hideNames: boolean, words: Words): Layout {
+export interface PedigreeEdge {
+	id: string;
+	from_id: string;
+	to_id: string | null;
+	relationship: string;
+	supersedes?: string | null;
+}
+
+export function layout(ped: Pedigree & { edges?: PedigreeEdge[] }, lang: Lang, hideNames: boolean, words: Words): Layout {
 	const items: Item[] = [
 		{ node: null, gen: 0, slot: ped.profile.slot, union: ped.profile.union, child_of: ped.profile.child_of, seq: -1 },
 		...ped.nodes.map((n, i) => ({ node: n, gen: n.generation, slot: n.slot, union: n.union, child_of: n.child_of, seq: i }))
@@ -268,10 +276,32 @@ export function layout(ped: Pedigree, lang: Lang, hideNames: boolean, words: Wor
 	});
 
 	const segs: Seg[] = [];
+	// Resolve explicit parent_of links before drawing catalog unions so a conflicting explicit link
+	// suppresses the inferred catalog parent connector for that child.
+	const itemById = new Map<string, Item>();
+	let probandItem: Item | null = null;
+	for (const it of items) {
+		if (it.node) itemById.set(it.node.id, it);
+		else probandItem = it;
+	}
+	const explicitByChild = new Map<Item, Item[]>();
+	for (const e of ped.edges ?? []) {
+		if (e.relationship !== 'parent_of') continue;
+		const parent = itemById.get(e.from_id);
+		const child = e.to_id ? itemById.get(e.to_id) : probandItem;
+		if (!parent || !child) continue;
+		const list = explicitByChild.get(child) ?? [];
+		if (!list.includes(parent)) list.push(parent);
+		explicitByChild.set(child, list);
+	}
+	const hasConflictingExplicit = (child: Item) =>
+		!!child.child_of && (explicitByChild.get(child)?.some((p) => p.union !== child.child_of) ?? false);
+
+	const catalogBars: { y: number; lo: number; hi: number }[] = [];
 	const unions = [...new Set(items.flatMap((i) => [i.union, i.child_of]).filter((u): u is string => !!u))];
 	for (const u of unions) {
 		const members = items.filter((i) => i.union === u);
-		const children = items.filter((i) => i.child_of === u);
+		const children = items.filter((i) => i.child_of === u && !hasConflictingExplicit(i));
 		const mx = members.map((m) => xs.get(m) ?? 0);
 		let drop: { x: number; y: number } | null = null;
 		if (members.length >= 2) {
@@ -293,7 +323,61 @@ export function layout(ped: Pedigree, lang: Lang, hideNames: boolean, words: Wor
 		const hi = Math.max(...cx, drop?.x ?? -Infinity);
 		if (drop) segs.push({ x1: drop.x, y1: drop.y, x2: drop.x, y2: barY });
 		if (hi > lo) segs.push({ x1: lo, y1: barY, x2: hi, y2: barY });
+		catalogBars.push({ y: barY, lo, hi });
 		for (const x of cx) segs.push({ x1: x, y1: barY, x2: x, y2: cy - HALF });
+	}
+
+	// Explicit parent_of links draw couple connectors only for exactly two same-row parents;
+	// additional parents attach via individual drops so a shared bar never crosses a middle parent.
+	// Track occupied horizontal spans (catalog bars + already-routed explicit bars) so overlapping
+	// explicit connectors never share the same horizontal lane, while disjoint ones can reuse a lane.
+	const occupiedBars: { y: number; lo: number; hi: number }[] = [...catalogBars];
+	const explicitLaneY = (cy: number, lane: number): number => {
+		if (lane === 0) return cy - HALF - 22;
+		if (lane === 1) return cy - HALF - 12;
+		if (lane === 2) return cy - HALF - 30;
+		if (lane === 3) return cy - HALF - 6;
+		return cy - HALF - 30 - (lane - 2) * 8;
+	};
+	for (const [child, parents] of explicitByChild) {
+		if (!parents.length) continue;
+		if (child.child_of && !hasConflictingExplicit(child)) continue;
+		const cx = xs.get(child) ?? 0;
+		const cy = yOf(child.gen);
+		const sameGen = parents.every((p) => p.gen === parents[0].gen);
+		const attachXs =
+			parents.length === 2 && sameGen
+				? [(Math.min(...parents.map((p) => xs.get(p) ?? 0)) + Math.max(...parents.map((p) => xs.get(p) ?? 0))) / 2]
+				: parents.map((p) => xs.get(p) ?? 0);
+		const expLo = Math.min(cx, ...attachXs);
+		const expHi = Math.max(cx, ...attachXs);
+		let lane = 0;
+		let barY = explicitLaneY(cy, lane);
+		while (occupiedBars.some((b) => b.y === barY && expLo <= b.hi && expHi >= b.lo)) {
+			lane++;
+			barY = explicitLaneY(cy, lane);
+		}
+		occupiedBars.push({ y: barY, lo: expLo, hi: expHi });
+		if (parents.length === 2 && sameGen) {
+			const py = yOf(parents[0].gen);
+			const px = parents.map((p) => xs.get(p) ?? 0);
+			const a = Math.min(...px);
+			const b = Math.max(...px);
+			segs.push({ x1: a + HALF, y1: py, x2: b - HALF, y2: py });
+			const mid = (a + b) / 2;
+			segs.push({ x1: mid, y1: py, x2: mid, y2: barY });
+			if (mid !== cx) segs.push({ x1: Math.min(mid, cx), y1: barY, x2: Math.max(mid, cx), y2: barY });
+			segs.push({ x1: cx, y1: barY, x2: cx, y2: cy - HALF });
+		} else {
+			for (const p of parents) {
+				const px = xs.get(p) ?? 0;
+				const pbox = nodes[items.indexOf(p)];
+				const dropY = pbox.y + 36 + (pbox.lines.length - 1) * 14 + 6;
+				segs.push({ x1: px, y1: dropY, x2: px, y2: barY });
+				if (px !== cx) segs.push({ x1: Math.min(px, cx), y1: barY, x2: Math.max(px, cx), y2: barY });
+			}
+			segs.push({ x1: cx, y1: barY, x2: cx, y2: cy - HALF });
+		}
 	}
 
 	const maxX = Math.max(...nodes.map((n) => n.x));
@@ -342,4 +426,126 @@ export async function addEach<T>(rows: T[], add: (row: T) => Promise<unknown>): 
 		}
 	}
 	return failed;
+}
+
+
+/** Whether a profile grant allows editing explicit parent_of edges (matches server check_edge_graph_visibility). */
+export function canEditParentLinks(profile: { role: string; scopes: readonly string[]; break_glass?: boolean }): boolean {
+	return (
+		['owner', 'guardian', 'caregiver'].includes(profile.role) &&
+		!profile.break_glass &&
+		profile.scopes.includes('read:records') &&
+		profile.scopes.includes('read:sensitive')
+	);
+}
+
+export interface ParentLinkSession {
+	edgeId: string | null;
+	edgeNeedsSuccessor: boolean;
+	confirmedParentOf: string;
+	committedMemberKey: string | null;
+}
+
+/** Outgoing parent_of edges for one relative, in server order. */
+export function parentLinksFor(edges: readonly PedigreeEdge[], memberId: string): PedigreeEdge[] {
+	return edges.filter((x) => x.from_id === memberId && x.relationship === 'parent_of');
+}
+
+/**
+ * Switch a parent-link editing session to a specific existing edge (by id) or to new-link mode ('').
+ * Returns the target selector value ('', '__self__', or a relative id).
+ */
+export function selectParentLink(
+	session: ParentLinkSession,
+	memberEdges: readonly PedigreeEdge[],
+	selectedEdgeId: string,
+	memberSuperseded = false
+): string {
+	const edge = selectedEdgeId ? (memberEdges.find((x) => x.id === selectedEdgeId) ?? null) : null;
+	const target = edge ? (edge.to_id ?? '__self__') : '';
+	session.edgeId = edge?.id ?? null;
+	session.edgeNeedsSuccessor = edge !== null && memberSuperseded;
+	session.confirmedParentOf = target;
+	return target;
+}
+
+export interface SaveMemberAndLinkOps<M extends { id: string }> {
+	createMember: () => Promise<M>;
+	updateMember: (id: string) => Promise<M>;
+	listEdges: () => Promise<PedigreeEdge[]>;
+	createEdge: (fromId: string, toId: string | null) => Promise<PedigreeEdge>;
+	updateEdge: (edgeId: string, fromId: string, toId: string | null) => Promise<PedigreeEdge>;
+	deleteEdge: (edgeId: string) => Promise<unknown>;
+	onMemberSaved?: (member: M) => void;
+	onConflict?: () => void;
+}
+
+/**
+ * Save a family member and reconcile its tracked parent_of link.
+ * Retains pending link intent across retries after a member commit without resubmitting the member
+ * PUT, and follows the edited edge's id via `supersedes` so multi-child parents never alter a sibling link.
+ */
+export async function saveMemberAndParentLink<M extends { id: string }>(
+	session: ParentLinkSession,
+	editing: M | null,
+	memberKey: string,
+	wantParentOf: string,
+	ops: SaveMemberAndLinkOps<M>
+): Promise<M> {
+	let saved: M;
+	if (!editing || session.committedMemberKey !== memberKey) {
+		// Resolve any pending edge successor before issuing another member PUT, so a second PUT
+		// never orphans the intermediate edge ID out of the current-only edge list.
+		if (editing && session.edgeId !== null && session.edgeNeedsSuccessor) {
+			const fresh = await ops.listEdges();
+			const cur = fresh.find((x) => x.supersedes === session.edgeId && x.from_id === editing.id && x.relationship === 'parent_of');
+			if (!cur) {
+				ops.onConflict?.();
+				throw new Error('Parent link changed concurrently; refreshed pedigree.');
+			}
+			session.edgeId = cur.id;
+			session.edgeNeedsSuccessor = false;
+		}
+		const hadMember = !!editing;
+		saved = editing ? await ops.updateMember(editing.id) : await ops.createMember();
+		session.committedMemberKey = memberKey;
+		if (hadMember && session.edgeId !== null) {
+			session.edgeNeedsSuccessor = true;
+		}
+		ops.onMemberSaved?.(saved);
+	} else {
+		saved = editing;
+	}
+
+	if (wantParentOf === session.confirmedParentOf) return saved;
+
+	if (session.edgeId !== null) {
+		const fresh = await ops.listEdges();
+		const cur = session.edgeNeedsSuccessor
+			? fresh.find((x) => x.supersedes === session.edgeId && x.from_id === saved.id && x.relationship === 'parent_of')
+			: fresh.find((x) => x.id === session.edgeId && x.from_id === saved.id && x.relationship === 'parent_of');
+		if (!cur) {
+			ops.onConflict?.();
+			throw new Error('Parent link changed concurrently; refreshed pedigree.');
+		}
+		session.edgeId = cur.id;
+		session.edgeNeedsSuccessor = false;
+		if (!wantParentOf) {
+			await ops.deleteEdge(cur.id);
+			session.edgeId = null;
+			session.confirmedParentOf = '';
+		} else {
+			const toId = wantParentOf === '__self__' ? null : wantParentOf;
+			const updated = await ops.updateEdge(cur.id, saved.id, toId);
+			session.edgeId = updated.id;
+			session.confirmedParentOf = wantParentOf;
+		}
+	} else if (wantParentOf) {
+		const toId = wantParentOf === '__self__' ? null : wantParentOf;
+		const created = await ops.createEdge(saved.id, toId);
+		session.edgeId = created.id;
+		session.edgeNeedsSuccessor = false;
+		session.confirmedParentOf = wantParentOf;
+	}
+	return saved;
 }

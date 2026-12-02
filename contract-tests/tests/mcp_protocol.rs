@@ -221,12 +221,14 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
         [
             "check_drug",
             "get_document_page",
+            "get_family_history",
             "get_genome_findings",
             "get_health_status",
             "get_source",
             "get_timeline",
             "get_trend",
             "get_wearables",
+            "list_genome_comparisons",
             "list_pending_documents",
             "list_profiles",
             "list_records",
@@ -256,7 +258,8 @@ async fn tools_list_is_sorted_annotated_and_exactly_as_shipped() -> anyhow::Resu
             matches!(
                 tool["name"].as_str(),
                 Some(
-                    "get_timeline"
+                    "get_family_history"
+                        | "get_timeline"
                         | "get_wearables"
                         | "list_profiles"
                         | "list_records"
@@ -330,6 +333,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
                 "check_drug",
                 "get_genome_findings",
                 "get_source",
+                "list_genome_comparisons",
                 "lookup_variant",
             ],
         ),
@@ -337,6 +341,7 @@ async fn tools_list_follows_the_token_scopes() -> anyhow::Result<()> {
             &["read:records", "write:propose"],
             &[
                 "check_drug",
+                "get_family_history",
                 "get_source",
                 "get_timeline",
                 "list_pending_documents",
