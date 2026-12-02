@@ -543,7 +543,12 @@ pub async fn derive(conn: Option<&mut PgConnection>, x: &DeriveIn<'_>) -> Result
         && x.value.is_none()
         && let (Some(pv), Some(r)) = (x.printed_value, x.range)
     {
-        interp = interpret_titre(pv, &r.text);
+        // an age- or sex-qualified qualitative range keeps its qualifier in the text: judge by its code
+        interp = r
+            .text_code
+            .as_deref()
+            .and_then(|code| interpret_titre(pv, code))
+            .or_else(|| interpret_titre(pv, &r.text));
     }
     let flag = text::printed_flag_code(x.printed_flag);
     if let Some(f @ ("HH" | "LL")) = flag

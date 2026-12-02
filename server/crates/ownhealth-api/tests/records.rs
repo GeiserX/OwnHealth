@@ -1425,6 +1425,105 @@ async fn corrections_keep_the_selected_imported_text_range() -> R {
 }
 
 #[tokio::test]
+async fn an_age_qualified_text_range_judges_a_titre_by_its_code() -> R {
+    use ownhealth_normalize::{RowIn, normalize_row};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let effective_at = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let range = "18-65 years: Negative; under 18 years: Positive";
+    for (value, want) in [("Negativo 1/40", "N"), ("1/160", "A")] {
+        let o = normalize_row(
+            &mut conn,
+            &RowIn {
+                profile_id,
+                effective_at,
+                printed_name: "Synthetic titre",
+                printed_value: value,
+                printed_unit: None,
+                printed_range: Some(range),
+                printed_flag: None,
+                lang: "en",
+                specimen: None,
+                provider: None,
+                loinc: None,
+                method: None,
+                document_id: None,
+            },
+        )
+        .await?
+        .observation;
+        assert_eq!(o.ref_applies, Some(json!({"age_min": 18, "age_max": 65})), "{value}");
+        assert_eq!(o.interpretation.as_deref(), Some(want), "{value}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_correction_leaves_an_ambiguous_imported_range_uninterpreted() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_normalize::{RowIn, normalize_row};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let effective_at = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let range = "<1/80; <1/160";
+    let imported = normalize_row(
+        &mut conn,
+        &RowIn {
+            profile_id,
+            effective_at,
+            printed_name: "Synthetic titre",
+            printed_value: "1/40",
+            printed_unit: None,
+            printed_range: Some(range),
+            printed_flag: None,
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+    )
+    .await?
+    .observation;
+    assert_eq!(imported.ref_applies, None);
+    assert_eq!(imported.interpretation, None);
+    let original = commit_observation(
+        &mut conn,
+        &imported,
+        &SrcRef::New(SrcIn {
+            import_ref: Some("synthetic-import:ambiguous-titre".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic titre", "value": "1/100", "date": "2026-03-01",
+            "corrects": original.id, "reason": "Synthetic correction"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = serde_json::from_value(body["id"].clone())?;
+    let corrected = get_observation(&mut conn, id).await?.expect("HTTP correction");
+    assert_eq!(
+        corrected.interpretation, None,
+        "two equal ranges must not pick the first"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn structured_writer_corrections_keep_the_previous_range() -> R {
     use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
     let a = app().await?;

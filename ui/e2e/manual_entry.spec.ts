@@ -632,6 +632,9 @@ test('the comparator controls follow a labelled titre', async ({ page }) => {
 	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
 	await cmp('<').click();
 	await expect(value).toHaveValue('1/80');
+	// editing a bare titre keeps the comparator the person chose
+	await value.fill('1/160');
+	await expect(cmp('<')).toHaveAttribute('aria-pressed', 'true');
 	await value.fill('Negativo');
 	await expect(cmp('=')).toHaveAttribute('aria-pressed', 'true');
 	await expect(cmp('>')).toBeDisabled();

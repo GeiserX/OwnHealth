@@ -1283,7 +1283,8 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
                 .zip(&cans)
                 .map(|(r, c)| Pt {
                     date: r.effective_at.date_naive(),
-                    v: in_unit(c).map(|d| dec_f64(&d)),
+                    // a censored result (<10) is a bound, not a measurement
+                    v: in_unit(c).filter(|_| r.value_cmp.is_none()).map(|d| dec_f64(&d)),
                     lo: None,
                     hi: None,
                     n: None,
@@ -1294,14 +1295,16 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         };
         // stats only over values in canonical_unit: a raw point without one is printed in another unit
         let stat_key = if resolution == "raw" { "canonical" } else { "value" };
-        let series: Vec<(NaiveDate, f64)> = points
+        // stats count measured values only: a censored raw point carries cmp
+        let measured: Vec<Value> = points.iter().filter(|p| p.get("cmp").is_none()).cloned().collect();
+        let series: Vec<(NaiveDate, f64)> = measured
             .iter()
             .filter_map(|p| {
                 let d = parse_iso_date(p.get("date")?.as_str()?)?;
                 Some((d, p.get(stat_key)?.as_f64()?))
             })
             .collect();
-        let stats = stats_follow_points(stats_of(series), &points, stat_key);
+        let stats = stats_follow_points(stats_of(series), &measured, stat_key);
         let with_canonical = raw_points.iter().filter(|p| p.contains_key("canonical")).count();
         let name = match rows.last() {
             Some(r) => json!(r.alias_group),

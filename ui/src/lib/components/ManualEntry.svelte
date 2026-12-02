@@ -173,10 +173,11 @@
 		const el = e.currentTarget as HTMLInputElement;
 		const raw = el.value;
 		const typed = parseManualValue(raw);
-		if (
-			typed?.kind === 'qualitative' || (typed?.kind === 'titre' && typed.comparator === null) ||
-			(typed && stripInlineComparator(raw) !== raw)
-		) f.value_cmp = '';
+		const chosen = normalizeComparator(fieldText(f.value_cmp));
+		// keep the chosen comparator unless the value states its own or cannot take one
+		if (typed && (stripInlineComparator(raw) !== raw || (chosen && parseManualValue(raw, chosen) == null))) {
+			f.value_cmp = '';
+		}
 		const p = parseManualValue(raw, normalizeComparator(fieldText(f.value_cmp)));
 		if (p && (p.kind === 'qualitative' || p.kind === 'titre')) f.ref_mode = 'text';
 		else if (p?.kind === 'number' && !fieldText(f.ref_text)) f.ref_mode = 'number';
