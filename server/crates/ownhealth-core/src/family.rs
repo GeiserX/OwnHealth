@@ -12,7 +12,7 @@
 
 use std::sync::OnceLock;
 
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -24,6 +24,8 @@ use crate::fhir::{UCUM, system_url};
 use crate::lifecycle;
 use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
 use crate::provenance::{SrcIn, SrcRef, ensure_src};
+
+pub mod ancestors;
 
 pub const TABLE: &str = "family_member";
 pub const EDGE_TABLE: &str = "family_edge";
@@ -41,6 +43,14 @@ pub const APPROX: &str = "~";
 pub const CONDITION_KIND_EXTENSION: &str =
     "https://raw.githubusercontent.com/GeiserX/OwnHealth/main/data/family/fhir-condition-kind.json";
 pub const MAX_CONDITION_DETAIL_CHARS: usize = 200;
+pub const MAX_PLACE_CHARS: usize = 200;
+pub const MAX_NOTES_CHARS: usize = 2000;
+pub const MAX_DOCUMENT_CHANGES: usize = 40;
+const BIRTH_PLACE_NOTE: &str = "OwnHealth birth place: ";
+const DEATH_PLACE_NOTE: &str = "OwnHealth death place: ";
+const DEATH_AGE_NOTE: &str = "OwnHealth age at death: ";
+const CONDITION_SOURCE_NOTE: &str = "OwnHealth source: ";
+const MEMBER_NOTE_ESCAPE: &str = "OwnHealth note: ";
 const SEXES: [&str; 3] = ["female", "male", "unknown"];
 const MAX_CONDITIONS: usize = 40;
 
@@ -310,7 +320,7 @@ pub fn catalog() -> Result<&'static Catalog> {
 // ------------------------------------------------------------------- models ----
 
 /// One condition of a relative, as stored in `family_member.conditions`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FamilyCondition {
     pub kind: String,
@@ -325,6 +335,92 @@ pub struct FamilyCondition {
     pub onset_age: Option<i32>,
     #[serde(default)]
     pub onset_approx: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contributed_to_death: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_note: Option<String>,
+}
+
+/// Precision of a date recorded in ISO 8601 without a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum DatePrecision {
+    Year,
+    Month,
+    Day,
+}
+
+/// Read ISO 8601 year, month, and day values without filling gaps in the stored date.
+pub fn date_precision(value: &str) -> Option<DatePrecision> {
+    date_bounds(value).map(|(precision, _, _)| precision)
+}
+
+fn date_bounds(value: &str) -> Option<(DatePrecision, NaiveDate, NaiveDate)> {
+    let b = value.as_bytes();
+    if !b.iter().enumerate().all(|(i, c)| match i {
+        4 | 7 => *c == b'-',
+        _ => c.is_ascii_digit(),
+    }) {
+        return None;
+    }
+    let year: i32 = value.get(..4)?.parse().ok()?;
+    if year == 0 {
+        return None;
+    }
+    match b.len() {
+        4 => Some((
+            DatePrecision::Year,
+            NaiveDate::from_ymd_opt(year, 1, 1)?,
+            NaiveDate::from_ymd_opt(year, 12, 31)?,
+        )),
+        7 => {
+            let month: u32 = value[5..].parse().ok()?;
+            let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+            let last = first.checked_add_months(chrono::Months::new(1))?.pred_opt()?;
+            Some((DatePrecision::Month, first, last))
+        }
+        10 => {
+            let day = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+            Some((DatePrecision::Day, day, day))
+        }
+        _ => None,
+    }
+}
+
+fn normal_date(
+    field: &str,
+    date: Option<&str>,
+    precision: &mut Option<DatePrecision>,
+    today: NaiveDate,
+) -> Result<Option<(NaiveDate, NaiveDate)>> {
+    let invalid = || {
+        Error::Invalid(format!(
+            "{field}: expected YYYY, YYYY-MM or YYYY-MM-DD with matching precision"
+        ))
+    };
+    let Some(date) = date else {
+        return if precision.is_none() { Ok(None) } else { Err(invalid()) };
+    };
+    let (actual, first, last) = date_bounds(date).ok_or_else(invalid)?;
+    if first > today || precision.is_some_and(|p| p != actual) {
+        return Err(invalid());
+    }
+    *precision = Some(actual);
+    Ok(Some((first, last.min(today))))
+}
+
+fn trim_text(field: &str, text: &mut Option<String>, limit: usize) -> Result<()> {
+    *text = text.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if text
+        .as_ref()
+        .is_some_and(|s| s.chars().count() > limit || s.contains('\0'))
+    {
+        return Err(Error::Invalid(format!(
+            "{field}: invalid text or more than {limit} characters"
+        )));
+    }
+    Ok(())
 }
 
 /// A new version of a relative.
@@ -347,6 +443,20 @@ pub struct MemberIn {
     pub conditions: Vec<FamilyCondition>,
     #[serde(default)]
     pub sensitivity: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born_precision: Option<DatePrecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born_place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub death_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub death_precision: Option<DatePrecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub death_place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     /// The received FamilyMemberHistory (an import); otherwise built from the fields.
     #[serde(default)]
     pub fhir: Option<Value>,
@@ -364,6 +474,13 @@ impl MemberIn {
             death_age: None,
             conditions: Vec::new(),
             sensitivity: Vec::new(),
+            born_date: None,
+            born_precision: None,
+            born_place: None,
+            death_date: None,
+            death_precision: None,
+            death_place: None,
+            notes: None,
             fhir: None,
         }
     }
@@ -391,16 +508,49 @@ impl MemberIn {
         {
             return invalid(format!("sex_at_birth: unknown value {s:?}"));
         }
-        let this_year = Utc::now().year();
-        if self.born_year.is_some_and(|y| !(1800..=this_year).contains(&y)) {
-            return invalid(format!("born_year: between 1800 and {this_year}"));
+        let today = Utc::now().date_naive();
+        let year = today.year();
+        if self.born_year.is_some_and(|y| !(1..=year).contains(&y)) {
+            return invalid(format!("born_year: between 1 and {year}"));
+        }
+        if self.born_date.is_none() {
+            self.born_date = self.born_year.map(|y| format!("{y:04}"));
+        }
+        let born = normal_date("born_date", self.born_date.as_deref(), &mut self.born_precision, today)?;
+        let death = normal_date(
+            "death_date",
+            self.death_date.as_deref(),
+            &mut self.death_precision,
+            today,
+        )?;
+        if let Some((first, _)) = born {
+            if self.born_year.is_some_and(|y| y != first.year()) {
+                return invalid("born_year: must match born_date".into());
+            }
+            self.born_year = Some(first.year());
         }
         if self.death_age.is_some_and(|a| !(0..=130).contains(&a)) {
             return invalid("death_age: between 0 and 130".into());
         }
-        if self.death_age.is_some() {
-            self.deceased = true;
+        if let (Some((first_birth, last_birth)), Some((first_death, last_death))) = (born, death) {
+            let Some(max) = last_death.years_since(first_birth) else {
+                return invalid("death_date: must be on or after birth".into());
+            };
+            let min = first_death.years_since(last_birth).unwrap_or(0);
+            if self.death_age.is_some_and(|a| !(min..=max).contains(&(a as u32))) {
+                return invalid("death_age: must agree with born_date and death_date".into());
+            }
+            if min == max && max <= 130 {
+                self.death_age = Some(max as i32);
+            }
         }
+        trim_text("born_place", &mut self.born_place, MAX_PLACE_CHARS)?;
+        trim_text("death_place", &mut self.death_place, MAX_PLACE_CHARS)?;
+        trim_text("notes", &mut self.notes, MAX_NOTES_CHARS)?;
+        self.deceased |= self.death_age.is_some()
+            || death.is_some()
+            || self.death_place.is_some()
+            || self.conditions.iter().any(|c| c.contributed_to_death == Some(true));
         if let Some(s) = self.sensitivity.iter().find(|s| !SENSITIVITY.contains(&s.as_str())) {
             return invalid(format!("sensitivity: unknown value {s:?}"));
         }
@@ -423,6 +573,7 @@ impl MemberIn {
             if kind.kind == "other" && c.text.is_none() {
                 return invalid("conditions: a condition of kind other needs its text".into());
             }
+            trim_text("conditions.source_note", &mut c.source_note, MAX_NOTES_CHARS)?;
             if c.onset_age.is_some_and(|a| !(0..=130).contains(&a)) {
                 return invalid("conditions: onset_age between 0 and 130".into());
             }
@@ -457,6 +608,13 @@ pub struct Member {
     pub born_year: Option<i32>,
     pub deceased: bool,
     pub death_age: Option<i32>,
+    pub born_date: Option<String>,
+    pub born_precision: Option<DatePrecision>,
+    pub born_place: Option<String>,
+    pub death_date: Option<String>,
+    pub death_precision: Option<DatePrecision>,
+    pub death_place: Option<String>,
+    pub notes: Option<String>,
     pub conditions: Json<Vec<FamilyCondition>>,
     pub sensitivity: Vec<String>,
     pub src_id: String,
@@ -465,6 +623,9 @@ pub struct Member {
     pub supersedes: Option<Uuid>,
     pub recorded_at: DateTime<Utc>,
     pub linked_profile_id: Option<Uuid>,
+    pub ancestor_id: Option<Uuid>,
+    #[sqlx(skip)]
+    pub ancestor_revision: Option<Uuid>,
 }
 
 // --------------------------------------------------------------------- FHIR ----
@@ -507,8 +668,18 @@ pub fn fhir_conditions(conditions: &[FamilyCondition]) -> Result<Vec<Value>> {
                 "extension".into(),
                 json!([{"url": CONDITION_KIND_EXTENSION, "valueString": c.kind}]),
             );
+            let mut notes = Vec::new();
             if let Some(n) = note {
-                out.insert("note".into(), json!([{"text": n}]));
+                notes.push(json!({"text": escape_note(n, &[CONDITION_SOURCE_NOTE])}));
+            }
+            if let Some(source) = &c.source_note {
+                notes.push(json!({"text": format!("{CONDITION_SOURCE_NOTE}{source}")}));
+            }
+            if !notes.is_empty() {
+                out.insert("note".into(), json!(notes));
+            }
+            if let Some(contributed) = c.contributed_to_death {
+                out.insert("contributedToDeath".into(), json!(contributed));
             }
             match (c.onset_age, c.onset_approx) {
                 (Some(a), true) => {
@@ -565,27 +736,128 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
     if let Some(s) = &m.sex_at_birth {
         r.insert("sex".into(), json!({"coding": [{"system": GENDER, "code": s}]}));
     }
-    if let Some(y) = m.born_year {
+    if let Some(date) = &m.born_date {
+        r.insert("bornDate".into(), json!(date));
+    } else if let Some(y) = m.born_year {
         r.insert("bornDate".into(), json!(format!("{y:04}")));
     }
-    match (m.deceased, m.death_age) {
-        (_, Some(a)) => {
+    match (&m.death_date, m.deceased, m.death_age) {
+        (Some(date), _, _) => {
+            r.insert("deceasedDate".into(), json!(date));
+        }
+        (None, _, Some(a)) => {
             r.insert("deceasedAge".into(), age(a));
         }
-        (true, None) => {
+        (None, true, None) => {
             r.insert("deceasedBoolean".into(), json!(true));
         }
         _ => {}
+    }
+    let mut notes = Vec::new();
+    if let Some(place) = &m.born_place {
+        notes.push(json!({"text": format!("{BIRTH_PLACE_NOTE}{place}")}));
+    }
+    if let Some(place) = &m.death_place {
+        notes.push(json!({"text": format!("{DEATH_PLACE_NOTE}{place}")}));
+    }
+    if let (Some(_), Some(age)) = (&m.death_date, m.death_age) {
+        notes.push(json!({"text": format!("{DEATH_AGE_NOTE}{age}")}));
+    }
+    if let Some(note) = &m.notes {
+        notes.push(json!({"text": escape_note(note, &[BIRTH_PLACE_NOTE, DEATH_PLACE_NOTE, DEATH_AGE_NOTE])}));
+    }
+    if !notes.is_empty() {
+        r.insert("note".into(), json!(notes));
     }
     r.insert("condition".into(), json!(fhir_conditions(&m.conditions)?));
     Ok(drop_empty(r))
 }
 
+// These text markers keep places and source notes readable by ordinary FHIR clients.
+fn escape_note(text: &str, prefixes: &[&str]) -> String {
+    if text.starts_with(MEMBER_NOTE_ESCAPE) || prefixes.iter().any(|p| text.starts_with(p)) {
+        format!("{MEMBER_NOTE_ESCAPE}{text}")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn annotation(note: &Value) -> Option<String> {
+    let text = note.get("text").and_then(Value::as_str)?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = ["authorString", "time"]
+        .into_iter()
+        .filter_map(|key| note.get(key).and_then(Value::as_str))
+        .collect();
+    parts.push(text);
+    Some(parts.join(" · "))
+}
+
+fn joined_notes(parts: Vec<String>) -> Option<String> {
+    let mut notes = String::new();
+    let mut length = 0;
+    for part in parts {
+        let separator = if notes.is_empty() { "" } else { "\n\n" };
+        let next_length = length + separator.len() + part.chars().count();
+        if next_length <= MAX_NOTES_CHARS {
+            notes.push_str(separator);
+            notes.push_str(&part);
+            length = next_length;
+        }
+    }
+    (!notes.is_empty()).then_some(notes)
+}
+
+/// Map FHIR annotations from this app and from external records to member notes and places.
+pub fn read_member_notes(member: &mut MemberIn, notes: &[Value]) {
+    let mut plain = Vec::new();
+    for note in notes.iter().filter_map(annotation) {
+        if let Some(place) = note.strip_prefix(BIRTH_PLACE_NOTE)
+            && member.born_place.is_none()
+        {
+            member.born_place = Some(place.to_owned());
+        } else if let Some(place) = note.strip_prefix(DEATH_PLACE_NOTE)
+            && member.death_place.is_none()
+        {
+            member.death_place = Some(place.to_owned());
+        } else if let Some(age) = note.strip_prefix(DEATH_AGE_NOTE).and_then(|s| s.parse().ok())
+            && member.death_date.is_some()
+            && member.death_age.is_none()
+        {
+            member.death_age = Some(age);
+        } else {
+            plain.push(note.strip_prefix(MEMBER_NOTE_ESCAPE).unwrap_or(&note).to_owned());
+        }
+    }
+    member.notes = joined_notes(plain);
+}
+
+/// A marked OwnHealth condition can contain a legacy detail annotation plus a source annotation.
+/// In other FHIR resources the annotations are the source notes.
+pub fn read_condition_notes(notes: &[Value], has_local_detail: bool) -> (Option<String>, Option<String>) {
+    let mut detail = None;
+    let mut sources = Vec::new();
+    for note in notes.iter().filter_map(annotation) {
+        let unescaped = note.strip_prefix(MEMBER_NOTE_ESCAPE).unwrap_or(&note);
+        if let Some(source) = note.strip_prefix(CONDITION_SOURCE_NOTE) {
+            sources.push(source.to_owned());
+        } else if has_local_detail && detail.is_none() && unescaped.chars().count() <= MAX_CONDITION_DETAIL_CHARS {
+            detail = Some(unescaped.to_owned());
+        } else {
+            sources.push(note);
+        }
+    }
+    (detail, joined_notes(sources))
+}
+
 // --------------------------------------------------------------- the store ----
 
-const COLUMNS: &str = "m.id, m.profile_id, m.relationship, m.display_name, m.sex_at_birth, m.born_year, m.deceased, \
+pub const MEMBER_COLUMNS: &str = "m.id, m.profile_id, m.relationship, m.display_name, m.sex_at_birth, m.born_year, m.deceased, \
                        m.death_age, m.conditions, m.sensitivity, m.src_id, m.status, m.status_reason, m.supersedes, \
-                       m.recorded_at, l.linked_profile_id";
+                       m.recorded_at, l.linked_profile_id, m.born_date, m.born_precision, m.born_place, \
+                       m.death_date, m.death_precision, m.death_place, m.notes, m.ancestor_id";
 
 /// A linked profile must be another profile of the same household.
 async fn check_link(conn: &mut PgConnection, profile_id: Uuid, linked: Uuid) -> Result<()> {
@@ -635,10 +907,33 @@ pub async fn add(
     supersedes: Option<Uuid>,
     link: Option<Uuid>,
 ) -> Result<Committed> {
+    add_version(conn, member, src, accepted_by, supersedes, link, None).await
+}
+
+async fn add_version(
+    conn: &mut PgConnection,
+    member: &MemberIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    supersedes: Option<Uuid>,
+    link: Option<Uuid>,
+    ancestor_id: Option<Uuid>,
+) -> Result<Committed> {
     if !ACCEPTED_BY.contains(&accepted_by) {
         return Err(Error::Invalid(format!("accepted_by: unknown value {accepted_by:?}")));
     }
-    let member = member.clone().normalized()?;
+    let member = if ancestor_id.is_some() {
+        if catalog()?.relationship(&member.relationship).is_none() || link.is_some() {
+            return Err(Error::Invalid(
+                "invalid relationship or personal profile link for a shared ancestor".into(),
+            ));
+        }
+        let mut shell = MemberIn::new(member.profile_id, &member.relationship);
+        shell.deceased = true;
+        shell
+    } else {
+        member.clone().normalized()?
+    };
     let profile_id = member.profile_id;
     sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(profile_id)
@@ -661,8 +956,9 @@ pub async fn add(
     };
     let id: Uuid = sqlx::query_scalar(
         "insert into family_member (profile_id, relationship, display_name, sex_at_birth, born_year, deceased, \
-         death_age, conditions, sensitivity, src_id, accepted_by, supersedes, fhir) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) returning id",
+         death_age, conditions, sensitivity, src_id, accepted_by, supersedes, fhir, born_date, born_precision, \
+         born_place, death_date, death_precision, death_place, notes, ancestor_id) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) returning id",
     )
     .bind(profile_id)
     .bind(&member.relationship)
@@ -677,6 +973,14 @@ pub async fn add(
     .bind(accepted_by)
     .bind(supersedes)
     .bind(&resource)
+    .bind(&member.born_date)
+    .bind(member.born_precision)
+    .bind(&member.born_place)
+    .bind(&member.death_date)
+    .bind(member.death_precision)
+    .bind(&member.death_place)
+    .bind(&member.notes)
+    .bind(ancestor_id)
     .fetch_one(&mut *conn)
     .await?;
     if let Some(l) = link {
@@ -711,6 +1015,11 @@ pub async fn supersede(
             "a correction cannot move a relative to another profile".into(),
         ));
     }
+    if old.get("ancestor_id").is_some_and(|id| !id.is_null()) {
+        return Err(Error::Invalid(
+            "a shared ancestor must be corrected through its editor access".into(),
+        ));
+    }
     let linked = match link {
         LinkChange::Keep => linked_profile(&mut tx, old_id).await?,
         LinkChange::To(p) => Some(p),
@@ -718,6 +1027,14 @@ pub async fn supersede(
     };
     lifecycle::mark_superseded(&mut tx, TABLE, old_id, Some(reason)).await?;
     let committed = add(&mut tx, new, src, accepted_by, Some(old_id), linked).await?;
+    sqlx::query(
+        "insert into family_member_document (family_member_id, document_id)
+         select $2, document_id from family_member_document where family_member_id = $1",
+    )
+    .bind(old_id)
+    .bind(committed.id)
+    .execute(&mut *tx)
+    .await?;
     repoint_edges_for_member(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
     tx.commit().await?;
     Ok(committed)
@@ -726,17 +1043,26 @@ pub async fn supersede(
 /// Withdraw a relative (entered in error, removed by a person). Reason required; nothing is deleted.
 pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    if let Some(pid) = sqlx::query_scalar::<_, Uuid>("select profile_id from family_member where id = $1")
-        .bind(member_id)
-        .fetch_optional(&mut *tx)
-        .await?
-    {
-        sqlx::query("select 1 from profile where id = $1 for no key update")
-            .bind(pid)
-            .execute(&mut *tx)
+    let link =
+        sqlx::query_as::<_, (Uuid, Option<Uuid>)>("select profile_id, ancestor_id from family_member where id = $1")
+            .bind(member_id)
+            .fetch_optional(&mut *tx)
             .await?;
+    let mut shared = None;
+    if let Some((profile, ancestor)) = link {
+        let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1 for no key update")
+            .bind(profile)
+            .fetch_one(&mut *tx)
+            .await?;
+        if let Some(ancestor) = ancestor {
+            ancestors::lock(&mut tx, &[ancestor]).await?;
+            shared = Some((ancestor, household));
+        }
     }
     lifecycle::retract(&mut tx, TABLE, member_id, reason).await?;
+    if let Some((ancestor, household)) = shared {
+        ancestors::prune_links(&mut tx, &[ancestor], household).await?;
+    }
     sqlx::query(
         "update family_edge set status = 'retracted', status_reason = $2, superseded_at = now()          where status = 'current' and (from_member_id = $1 or to_member_id = $1)",
     )
@@ -758,29 +1084,108 @@ pub async fn linked_profile(conn: &mut PgConnection, member_id: Uuid) -> Result<
 }
 
 pub async fn get(conn: &mut PgConnection, member_id: Uuid) -> Result<Option<Member>> {
+    get_at(conn, member_id, None).await
+}
+
+pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: Option<DateTime<Utc>>) -> Result<Option<Member>> {
     let sql = format!(
-        "select {COLUMNS} from family_member m left join family_member_link l on l.family_member_id = m.id \
+        "select {MEMBER_COLUMNS} from family_member m left join family_member_link l on l.family_member_id = m.id \
          where m.id = $1"
     );
-    Ok(sqlx::query_as::<_, Member>(sqlx::AssertSqlSafe(sql))
+    let row = sqlx::query_as::<_, Member>(sqlx::AssertSqlSafe(sql))
         .bind(member_id)
-        .fetch_optional(conn)
-        .await?)
+        .fetch_optional(&mut *conn)
+        .await?;
+    match row {
+        Some(mut member) => Ok(ancestors::hydrate(conn, &mut member, cutoff).await?.then_some(member)),
+        None => Ok(None),
+    }
 }
 
 /// The current relatives of a profile, oldest first. Rows with a sensitivity tag only with
 /// `include_sensitive`.
 pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: bool) -> Result<Vec<Member>> {
     let sql = format!(
-        "select {COLUMNS} from family_member m left join family_member_link l on l.family_member_id = m.id \
+        "select {MEMBER_COLUMNS} from family_member m left join family_member_link l on l.family_member_id = m.id \
          where m.profile_id = $1 and m.status = 'current' and ($2 or m.sensitivity = '{{}}') \
          order by m.recorded_at, m.id"
     );
-    Ok(sqlx::query_as::<_, Member>(sqlx::AssertSqlSafe(sql))
+    let rows = sqlx::query_as::<_, Member>(sqlx::AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(include_sensitive)
-        .fetch_all(conn)
-        .await?)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut visible = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        if ancestors::hydrate(conn, &mut row, None).await? && (include_sensitive || row.sensitivity.is_empty()) {
+            visible.push(row);
+        }
+    }
+    Ok(visible)
+}
+
+/// A document's label is shown only on the same terms as its file.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct FamilyDocument {
+    pub id: Uuid,
+    pub filename: Option<String>,
+    pub collected_at: Option<DateTime<Utc>>,
+}
+
+pub async fn visible_documents(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    member_id: Uuid,
+) -> Result<Vec<FamilyDocument>> {
+    let docs = sqlx::query_as::<_, FamilyDocument>(
+        "select d.id, d.filename, d.collected_at from family_member_document l
+         join document d on d.id = l.document_id
+         where l.family_member_id = $1 and d.profile_id = $2 order by d.created_at, d.id",
+    )
+    .bind(member_id)
+    .bind(perm.profile.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut shown = Vec::new();
+    for doc in docs {
+        if crate::documents::file_opens(&mut *conn, perm, doc.id).await? {
+            shown.push(doc);
+        }
+    }
+    Ok(shown)
+}
+
+/// Apply an explicit delta after checking it against the caller's file permissions. The caller
+/// holds the profile write lock and supplies the new member version in the same transaction.
+pub async fn change_documents(
+    conn: &mut PgConnection,
+    member_id: Uuid,
+    attach: &[Uuid],
+    detach: &[Uuid],
+    keep_existing: bool,
+) -> Result<()> {
+    if !keep_existing || !detach.is_empty() {
+        sqlx::query(
+            "delete from family_member_document where family_member_id = $1
+             and (not $2 or document_id = any($3))",
+        )
+        .bind(member_id)
+        .bind(keep_existing)
+        .bind(detach)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if !attach.is_empty() {
+        sqlx::query(
+            "insert into family_member_document (family_member_id, document_id)
+             select $1, unnest($2::uuid[]) on conflict do nothing",
+        )
+        .bind(member_id)
+        .bind(attach)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------- parent edges ----
@@ -1302,6 +1707,7 @@ mod tests {
             code: None,
             onset_age: Some(52),
             onset_approx: false,
+            ..FamilyCondition::default()
         }];
         let n = m.clone().normalized().expect("valid");
         assert_eq!(n.display_name, None);
@@ -1320,8 +1726,40 @@ mod tests {
         bad.conditions[0].kind = "other".into();
         assert!(matches!(bad.normalized(), Err(e) if e.to_string().contains("needs its text")));
         let mut bad = m;
-        bad.born_year = Some(1700);
+        bad.born_year = Some(0);
         assert!(bad.normalized().is_err());
+    }
+
+    #[test]
+    fn vital_dates_keep_their_precision_and_check_the_legacy_fields() {
+        let mut m = MemberIn::new(Uuid::nil(), "GGRPRN");
+        m.born_date = Some("1791-04".into());
+        m.death_date = Some("1869-02-20".into());
+        let row = m.clone().normalized().expect("valid dates");
+        assert_eq!(row.born_year, Some(1791));
+        assert_eq!(row.born_precision, Some(DatePrecision::Month));
+        assert_eq!(row.death_precision, Some(DatePrecision::Day));
+        assert_eq!(row.death_age, Some(77));
+        assert!(row.deceased);
+        for invalid in ["1791-4", "1791-04-31", "1791-00", "0000"] {
+            m.born_date = Some(invalid.into());
+            assert!(m.clone().normalized().is_err(), "accepted {invalid}");
+        }
+        m.born_date = Some("1791-04".into());
+        m.born_precision = Some(DatePrecision::Day);
+        assert!(m.clone().normalized().is_err());
+        m.born_precision = None;
+        m.born_year = Some(1792);
+        assert!(m.clone().normalized().is_err());
+        m.born_year = Some(1791);
+        m.death_date = Some("1790".into());
+        assert!(m.clone().normalized().is_err());
+        m.death_date = Some("1869".into());
+        assert_eq!(m.clone().normalized().expect("valid dates").death_age, None);
+        m.death_age = Some(78);
+        assert_eq!(m.clone().normalized().expect("valid dates").death_age, Some(78));
+        m.death_age = Some(79);
+        assert!(m.normalized().is_err());
     }
 
     fn fake_member(id: Uuid, rel: &str, sex: Option<&str>) -> Member {
@@ -1332,6 +1770,13 @@ mod tests {
             display_name: None,
             sex_at_birth: sex.map(str::to_string),
             born_year: None,
+            born_date: None,
+            born_precision: None,
+            born_place: None,
+            death_date: None,
+            death_precision: None,
+            death_place: None,
+            notes: None,
             deceased: false,
             death_age: None,
             conditions: Json(Vec::new()),
@@ -1342,6 +1787,8 @@ mod tests {
             supersedes: None,
             recorded_at: Utc::now(),
             linked_profile_id: None,
+            ancestor_id: None,
+            ancestor_revision: None,
         }
     }
 

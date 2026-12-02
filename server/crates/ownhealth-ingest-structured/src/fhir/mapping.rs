@@ -1150,14 +1150,24 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             "other" => Some("unknown".into()),
             _ => None,
         });
-    let born = r
-        .get("bornDate")
-        .or_else(|| r.get("bornPeriod").and_then(|p| p.get("start")));
-    m.born_year = born
-        .and_then(Value::as_str)
-        .and_then(|s| s.get(..4))
-        .and_then(|y| y.parse().ok());
+    let iso_date = |value: Option<&Value>| {
+        value.and_then(Value::as_str).and_then(|s| {
+            let s = s.trim();
+            family::date_precision(s).map(|_| s.to_owned())
+        })
+    };
+    m.born_date = iso_date(r.get("bornDate").or_else(|| r.get("bornString")));
+    m.death_date = iso_date(r.get("deceasedDate").or_else(|| r.get("deceasedString")));
+    if m.born_date.is_none() {
+        // A Period describes a range; retain the year of its start as in earlier imports.
+        m.born_year = r
+            .pointer("/bornPeriod/start")
+            .and_then(Value::as_str)
+            .and_then(|s| s.get(..4))
+            .and_then(|y| y.parse().ok());
+    }
     m.death_age = years(r.get("deceasedAge"));
+    family::read_member_notes(&mut m, list(Some(r), "note"));
     m.deceased = m.death_age.is_some()
         || r.get("deceasedBoolean").and_then(Value::as_bool).unwrap_or(false)
         || ["deceasedAge", "deceasedDate", "deceasedString", "deceasedRange"]
@@ -1175,18 +1185,17 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             (Some("snomed"), Some(code)) => cat.kind_for_code(code),
             _ => None,
         });
-        if known.is_some_and(|k| k.kind != "other" && text.as_deref() == Some(k.fhir_text())) {
-            // Only marked exports encode local detail in a note. Earlier archives and external
-            // resources use the original code and concept text mapping and keep notes in raw FHIR.
-            text = declared_kind.and_then(|_| {
-                list(Some(c), "note")
-                    .iter()
-                    .filter_map(|n| n.get("text").and_then(Value::as_str))
-                    .map(str::trim)
-                    .find(|t| !t.is_empty() && t.chars().count() <= family::MAX_CONDITION_DETAIL_CHARS)
-                    .map(String::from)
-            });
+        let label_matches = known.is_some_and(|k| k.kind != "other" && text.as_deref() == Some(k.fhir_text()));
+        let (detail, source_note) =
+            family::read_condition_notes(list(Some(c), "note"), declared_kind.is_some() && label_matches);
+        if label_matches {
+            text = detail;
         }
+        let contributed_to_death = match c.get("contributedToDeath") {
+            None => None,
+            Some(Value::Bool(value)) => Some(*value),
+            Some(_) => return unmapped("FamilyMemberHistory condition contributedToDeath must be a boolean"),
+        };
         let kind = known.map_or("other", |k| k.kind.as_str());
         if kind == "other" && text.is_none() {
             return unmapped("FamilyMemberHistory condition without a code or text");
@@ -1209,6 +1218,8 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             code,
             onset_age,
             onset_approx,
+            source_note,
+            contributed_to_death,
         });
     }
     // our own export carries the exact tags beside the HL7 labels; keep the exact tags, and add any
@@ -1428,6 +1439,7 @@ mod tests {
             code: Some("C34.9".into()),
             onset_age: None,
             onset_approx: false,
+            ..FamilyCondition::default()
         });
         let exported = family::fhir(&relative).expect("exported");
         assert_eq!(
@@ -1449,6 +1461,7 @@ mod tests {
             code: Some("J45.9".into()),
             onset_age: None,
             onset_approx: false,
+            ..FamilyCondition::default()
         };
         relative.conditions.push(condition.clone());
         let exported = family::fhir(&relative).expect("exported");

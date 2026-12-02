@@ -912,15 +912,16 @@ pub async fn shred_orphans(conn: &mut PgConnection) -> Result<u64, KeyError> {
     .rows_affected())
 }
 
-/// Destroy the pending keys whose item no longer waits for a profile, once a day old: a mail whose
-/// hold rolled back after its key was made, or an item settled without its key being shredded. An
-/// item waits while it is a held mail or a document with no profile. Returns how many went.
+/// Destroy keys without a held mail, unassigned document, or ancestor evidence row once they
+/// are a day old. This covers an upload that rolled back after making the key. Staged and attached
+/// ancestor evidence both keep the same key. Returns how many went.
 pub async fn shred_pending_orphans(conn: &mut PgConnection) -> Result<u64, KeyError> {
     Ok(sqlx::query(
         "update pending_key k set wrapped_dek = null, kek_fingerprint = null \
          where k.wrapped_dek is not null and k.created_at < now() - interval '1 day' \
          and not exists (select 1 from quarantine_item q where q.id = k.item_id and q.status = 'held') \
-         and not exists (select 1 from document d where d.id = k.item_id and d.profile_id is null)",
+         and not exists (select 1 from document d where d.id = k.item_id and d.profile_id is null) \
+         and not exists (select 1 from family_ancestor_document d where d.id = k.item_id and d.revoked_at is null)",
     )
     .execute(conn)
     .await?

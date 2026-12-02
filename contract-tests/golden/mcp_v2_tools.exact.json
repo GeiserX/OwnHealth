@@ -2,7 +2,7 @@
   {
     "name": "get_family_history",
     "title": "Family history",
-    "description": "Read a profile's family history: relatives, parent-link pedigree edges, or derived clinical family patterns. Sensitive branches and edges touching them are visible only with read:sensitive.",
+    "description": "Read a profile's family history: relatives, parent-link pedigree edges, or derived clinical family patterns. Use staged_evidence to find files you uploaded for an ancestor. Sensitive branches and evidence are visible only with read:sensitive.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -29,7 +29,8 @@
           "enum": [
             "members",
             "pedigree",
-            "patterns"
+            "patterns",
+            "staged_evidence"
           ],
           "default": "members"
         },
@@ -97,7 +98,8 @@
               "enum": [
                 "members",
                 "pedigree",
-                "patterns"
+                "patterns",
+                "staged_evidence"
               ]
             },
             "items": {
@@ -1225,8 +1227,8 @@
                       "integer",
                       "null"
                     ],
-                    "minimum": 1850,
-                    "maximum": 2100
+                    "minimum": 1,
+                    "maximum": 2200
                   },
                   "deceased": {
                     "type": "boolean"
@@ -1280,6 +1282,19 @@
                         },
                         "onset_approx": {
                           "type": "boolean"
+                        },
+                        "contributed_to_death": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
+                        },
+                        "source_note": {
+                          "maxLength": 2000,
+                          "type": [
+                            "string",
+                            "null"
+                          ]
                         }
                       }
                     }
@@ -1294,6 +1309,83 @@
                         "sexual_health"
                       ]
                     }
+                  },
+                  "attach_document_ids": {
+                    "description": "Document IDs or doc_id handles from the selected profile. The proposer and reviewer must be able to open each file.",
+                    "items": {
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "maxItems": 40,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "detach_document_ids": {
+                    "description": "Document IDs or doc_id handles from the selected profile. The proposer and reviewer must be able to open each file.",
+                    "items": {
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "maxItems": 40,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "born_date": {
+                    "pattern": "^[0-9]{4}(-[0-9]{2}(-[0-9]{2})?)?$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "born_precision": {
+                    "enum": [
+                      "year",
+                      "month",
+                      "day",
+                      null
+                    ]
+                  },
+                  "born_place": {
+                    "maxLength": 200,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "death_date": {
+                    "pattern": "^[0-9]{4}(-[0-9]{2}(-[0-9]{2})?)?$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "death_precision": {
+                    "enum": [
+                      "year",
+                      "month",
+                      "day",
+                      null
+                    ]
+                  },
+                  "death_place": {
+                    "maxLength": 200,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "notes": {
+                    "maxLength": 2000,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ancestor_record": {
+                    "description": "Create a deceased ancestor with one descendant link on this profile.",
+                    "type": "boolean"
                   }
                 }
               }

@@ -1280,6 +1280,7 @@ pub async fn seed_family(conn: &mut PgConnection, ctx: &mut DemoContext) -> Resu
         code: None,
         onset_age: Some(onset_age),
         onset_approx: false,
+        ..FamilyCondition::default()
     };
     // relationship, born, death age, conditions, linked profile
     type Relative = (

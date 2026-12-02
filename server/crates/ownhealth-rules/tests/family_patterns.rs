@@ -27,6 +27,7 @@ fn cond(kind: &str, onset: Option<i32>) -> FamilyCondition {
         code: None,
         onset_age: onset,
         onset_approx: false,
+        ..FamilyCondition::default()
     }
 }
 

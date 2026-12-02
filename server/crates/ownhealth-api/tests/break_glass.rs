@@ -867,6 +867,7 @@ async fn the_summary_pdf_uses_ordinary_grants_for_linked_relatives() -> R {
                 code: None,
                 onset_age: Some(51),
                 onset_approx: false,
+                ..FamilyCondition::default()
             }];
             family::add(
                 &mut tx,
@@ -2846,5 +2847,87 @@ async fn the_use_count_covers_every_read_and_unread_steps_outlast_the_window() -
     let r = b.alex.get("/api/notifications").await?;
     assert_eq!(r.json["uses"][0]["count"], total);
     assert_eq!(r.json["uses"][0]["unread"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hidden_shared_pedigree_links_do_not_use_emergency_scope() -> R {
+    use ownhealth_core::family::{MemberIn, ancestors, get};
+    let mut bg = setup().await?;
+    bg.grant_sam("viewer", &["read:records"]).await?;
+    let mut sam = bg.sam().await?;
+    let sam_id = bg.env.user("sam");
+    let emergency = bg.open_for(sam_id, &mut sam, json!(["read:records"])).await?;
+    // The normal setup refuses sensitive emergency scopes. Inject that state in this disposable DB
+    // to exercise the shared-record filter even when the emergency permission can see the candidate.
+    sqlx::query("alter table break_glass_request drop constraint break_glass_request_categories_check")
+        .execute(bg.env.pool())
+        .await?;
+    sqlx::query("update break_glass_request set categories = categories || array['read:sensitive'] where id = $1")
+        .bind(emergency)
+        .execute(bg.env.pool())
+        .await?;
+    let alex = bg.alex_id();
+    let sams_profile = bg.env.profile("sam");
+    let src = |profile| {
+        SrcRef::New(SrcIn {
+            profile_id: Some(profile),
+            ..SrcIn::manual(None)
+        })
+    };
+    let mut conn = bg.env.pool().acquire().await?;
+    let mut ordinary = MemberIn::new(alex, "GGRFTH");
+    ordinary.deceased = true;
+    ordinary.display_name = Some("Marl Fenreach".into());
+    let ordinary = ancestors::create(&mut conn, &ordinary, &src(alex), "person", Some(bg.env.user("alex"))).await?;
+    let mut sensitive = MemberIn::new(sams_profile, "GGRMTH");
+    sensitive.deceased = true;
+    sensitive.display_name = Some("Ona Fenreach".into());
+    sensitive.sensitivity = vec!["mental_health".into()];
+    let sensitive = ancestors::create(&mut conn, &sensitive, &src(sams_profile), "person", Some(sam_id)).await?;
+    let sensitive = get(&mut conn, sensitive.id).await?.expect("shared relative");
+    drop(conn);
+    let before = bg.uses(emergency).await?;
+    let family_before = sam.get("/api/profiles/alex/family").await?;
+    let family_uses = bg.uses(emergency).await?;
+    let pedigree_before = sam.get("/api/profiles/alex/pedigree").await?;
+    assert_eq!(family_before.status, 200);
+    assert_eq!(pedigree_before.status, 200);
+    let nodes = pedigree_before.json["nodes"].as_array().expect("pedigree nodes");
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["id"] == json!(ordinary.id) && n["name"] == "Marl Fenreach")
+    );
+    let pedigree_uses = bg.uses(emergency).await?;
+    {
+        let mut conn = bg.env.pool().acquire().await?;
+        ancestors::link_descendant(&mut conn, &sensitive, alex, "GGRMTH", sam_id, &src(alex)).await?;
+    }
+    let family_after = sam.get("/api/profiles/alex/family").await?;
+    let family_after_uses = bg.uses(emergency).await?;
+    let pedigree_after = sam.get("/api/profiles/alex/pedigree").await?;
+    assert_eq!(family_after.status, 200);
+    assert_eq!(pedigree_after.status, 200);
+    assert_eq!(family_before.json, family_after.json);
+    assert_eq!(pedigree_before.json, pedigree_after.json);
+    assert_eq!(
+        family_after_uses - pedigree_uses,
+        family_uses - before,
+        "a hidden shared relative was audited as read"
+    );
+    assert_eq!(
+        bg.uses(emergency).await? - family_after_uses,
+        pedigree_uses - family_uses
+    );
+
+    let own = bg.alex.get("/api/profiles/alex/pedigree").await?;
+    let nodes = own.json["nodes"].as_array().expect("owner pedigree nodes");
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["name"] == "Ona Fenreach" && n["deceased"] == true)
+    );
+    assert!(nodes.iter().any(|n| n["id"] == json!(ordinary.id)));
     Ok(())
 }

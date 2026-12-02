@@ -480,6 +480,9 @@ pub async fn removal_lock(conn: &mut sqlx::PgConnection, wait: bool) -> Result<b
         .map_err(lock_error)
 }
 
+/// Remove unreferenced blobs and pending folders through the auth worker.
+pub const UNLINK_JOB: &str = "blobs.unlink";
+
 /// Every column that names a blob, by table, with the profile a row's file belongs to (as text, null
 /// when no one profile owns the row) and which of the table's rows still read the file. The same
 /// columns as `ownhealth_ops::seal::COLUMNS` and `ownhealth_auth::household::BLOB_COLUMNS` (ownhealth-ops
@@ -487,6 +490,12 @@ pub async fn removal_lock(conn: &mut sqlx::PgConnection, wait: bool) -> Result<b
 /// removal check of [`remove_unheld_upload`], built from this list, counts every row a backup counts.
 pub const HOLDERS: &[(&str, &[&str], &str, &str)] = &[
     ("document", &["blob_sha256"], "profile_id::text", "true"),
+    (
+        "family_ancestor_document",
+        &["blob_sha256"],
+        "null::text",
+        "revoked_at is null",
+    ),
     (
         "document_page",
         &["words_blob", "image_blob"],
