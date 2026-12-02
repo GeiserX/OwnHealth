@@ -43,6 +43,7 @@ use uuid::Uuid;
 pub const COLUMNS: &[(&str, &[&str])] = &[
     ("document", &["blob_sha256"]),
     ("document_page", &["words_blob", "image_blob"]),
+    ("family_ancestor_document", &["blob_sha256"]),
     ("genome_dataset", GENOME),
     ("ocr_run", &["words_blob"]),
     ("source_item", &["blob_sha256"]),
@@ -112,7 +113,7 @@ fn names(table: &str, prefix: &str) -> String {
 }
 
 /// The five queries [`owners`] runs: documents (by their own file, their pages' and their OCR
-/// layers'), genome datasets, imaging uploads, held mail and inbox rows.
+/// layers'), genome datasets, imaging uploads, pending blob owners and inbox rows.
 fn owner_sql(lock: bool) -> [String; 5] {
     let lock_rows = if lock { " for update" } else { "" };
     let lock_docs = if lock { " for update of d" } else { "" };
@@ -142,8 +143,11 @@ fn owner_sql(lock: bool) -> [String; 5] {
             names("imaging_import", "")
         ),
         format!(
-            "select id from quarantine_item where {} and status = 'held' order by id{lock_rows}",
-            names("quarantine_item", "")
+            "with held as (select id from quarantine_item where {} and status = 'held' order by id{lock_rows}), \
+             evidence as (select id from family_ancestor_document where {} order by id{lock_rows}) \
+             select id from held union all select id from evidence",
+            names("quarantine_item", ""),
+            names("family_ancestor_document", "")
         ),
         // An older row uses its document's owner, then the one profile of its released mail's
         // documents, then its inbox's profile. The first query locks linked documents for claims.
@@ -161,14 +165,12 @@ fn owner_sql(lock: bool) -> [String; 5] {
 }
 
 /// The owners of the rows that name `sha`, read as each reader reads them: a document and its pages
-/// and OCR layers by the document (`BlobOwner::of_document`), a genome file and an imaging upload by
-/// its profile, a held mail
-/// by its item, an inbox row as the backup reads it (`BlobOwner::of_item`; a row of a released or
-/// deleted mail with no profile is read by nobody). An inbox row older than migration 1249 is read as
-/// the profile the module says, and becomes a claim. With `lock`, the rows stay locked until the
-/// caller's transaction ends.
+/// and OCR layers by the document, and a genome file or imaging upload by its profile. Pending
+/// item IDs locate held mail and ancestor evidence. Inbox rows use the backup's ownership rules.
+/// An inbox row older than migration 1249 becomes a claim. With `lock`, the rows stay locked until
+/// the caller's transaction ends.
 async fn owners(conn: &mut PgConnection, sha: &[u8], lock: bool) -> Result<Owners> {
-    let [docs_sql, genome_sql, imaging_sql, held_sql, items_sql] = owner_sql(lock);
+    let [docs_sql, genome_sql, imaging_sql, pending_sql, items_sql] = owner_sql(lock);
     let mut out = Owners::default();
     // Take all document locks in id order before any dataset lock, including documents linked
     // from inbox rows whose raw file differs from the document's own file.
@@ -194,11 +196,11 @@ async fn owners(conn: &mut PgConnection, sha: &[u8], lock: bool) -> Result<Owner
     for profile in genome.into_iter().chain(imaging) {
         out.add(BlobOwner::Profile(profile));
     }
-    let held: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(held_sql))
+    let pending: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(pending_sql))
         .bind(sha)
         .fetch_all(&mut *conn)
         .await?;
-    for item in held {
+    for item in pending {
         out.add(BlobOwner::Pending(item));
     }
     type Item = (
