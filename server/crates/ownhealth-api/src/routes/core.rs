@@ -183,6 +183,17 @@ enum SourceAccess {
     Denied(Fail),
 }
 
+pub(crate) async fn source_visible(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    src_id: &str,
+) -> ownhealth_core::Result<bool> {
+    Ok(matches!(
+        authorize_http_source(conn, principal, src_id).await?,
+        SourceAccess::Allowed(_)
+    ))
+}
+
 async fn authorize_http_source(
     conn: &mut PgConnection,
     principal: &Principal,

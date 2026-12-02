@@ -1211,3 +1211,52 @@ async fn get_source_keeps_superseded_reason_without_successor_row() -> R {
     assert_eq!(res["data"]["reason"]["text"], "re-run", "{res}");
     Ok(())
 }
+
+#[tokio::test]
+async fn get_source_redacts_superseded_reason_when_successor_src_is_null() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let user = w.user("alex");
+    let mut conn = w.conn().await?;
+
+    let v1_src = ownhealth_core::provenance::create_src(
+        &mut conn,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(user))
+        },
+    )
+    .await?;
+    let v1_id: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, body, author_kind, author_id, src_id, status, status_reason) \
+         values ($1, 'priorities', 'Synthetic legacy priority v1', 'person', $2, $3, 'superseded', 'Secret successor reason') returning id",
+    )
+    .bind(alex)
+    .bind(user)
+    .bind(&v1_src)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into note (profile_id, kind, body, author_kind, author_id, src_id, status, supersedes) \
+         values ($1, 'priorities', 'Synthetic legacy priority v2', 'person', $2, null, 'current', $3)",
+    )
+    .bind(alex)
+    .bind(user)
+    .bind(v1_id)
+    .execute(&mut *conn)
+    .await?;
+    drop(conn);
+
+    let mcp = w.connect(&w.tok_scopes(scopes(&["read:summary"])).await?).await?;
+    let res = mcp.call("get_source", json!({"src_id": v1_src})).await?.ok();
+    assert_eq!(res["data"]["status"], "superseded", "{res}");
+    assert!(
+        res["data"].get("superseded_by").is_none(),
+        "null-src successor must omit superseded_by: {res}"
+    );
+    assert!(
+        res["data"].get("status_reason").is_none(),
+        "null-src successor must redact status_reason: {res}"
+    );
+    Ok(())
+}

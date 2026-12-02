@@ -586,6 +586,27 @@ pub async fn export_profile<W: Write + Seek>(
             .fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(mut row) = rows.try_next().await? {
+            if table == "review_item"
+                && let Some(obj) = row.as_object()
+            {
+                let doc_moved = obj
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id));
+                let ctx_moved = obj
+                    .get("context_documents")
+                    .and_then(Value::as_array)
+                    .is_some_and(|docs| {
+                        docs.iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(|s| Uuid::parse_str(s).ok())
+                            .any(|doc_id| !exported_docs.contains(&doc_id))
+                    });
+                if doc_moved || ctx_moved {
+                    continue;
+                }
+            }
             if table == "src"
                 && let Some(obj) = row.as_object_mut()
                 && obj
@@ -597,6 +618,7 @@ pub async fn export_profile<W: Write + Seek>(
                 obj.shift_remove("document_id");
                 obj.shift_remove("page_no");
                 obj.shift_remove("bbox");
+                obj.shift_remove("label");
             }
             w.line(&path, &row)?;
             n += 1;
@@ -624,6 +646,15 @@ pub async fn export_profile<W: Write + Seek>(
         let mut rows = sqlx::query_scalar::<_, Value>(query).bind(profile_id).fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
+            if table == "medication_label"
+                && row
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id))
+            {
+                continue;
+            }
             w.line(&path, &row)?;
             n += 1;
         }

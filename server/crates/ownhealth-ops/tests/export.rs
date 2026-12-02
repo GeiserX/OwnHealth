@@ -805,3 +805,132 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn export_scrubs_moved_review_items_src_labels_and_medication_labels() -> R {
+    use ownhealth_core::provenance::create_src;
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let family = create_rivera_family(&mut tx, "Rivera (moved export scrub)").await?;
+    let alex = family.profile("alex");
+    let sam = family.profile("sam");
+    let user = family.user("alex");
+    let base_pdf = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
+
+    let mut docs = Vec::new();
+    let mut cits = Vec::new();
+    for (idx, label) in [(0u8, "LabSur · 2026-09-10 · p1"), (1u8, "LabNorte · 2026-09-14 · p2")] {
+        let mut pdf = base_pdf.to_vec();
+        pdf.extend_from_slice(format!("\n%synthetic-scrub-{idx}\n").as_bytes());
+        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &pdf)?;
+        let mut new_doc = NewDocument::upload(
+            family.household_id,
+            Some(alex),
+            &sha,
+            "application/pdf",
+            pdf.len() as i64,
+        );
+        new_doc.pages = Some(2);
+        let doc = create_document(&mut tx, &new_doc).await?;
+        let cit = create_src(
+            &mut tx,
+            &SrcIn {
+                profile_id: Some(alex),
+                document_id: Some(doc.id),
+                page_no: Some(2),
+                bbox: Some([0.1, 0.2, 0.8, 0.3]),
+                label: Some(label.into()),
+                ..SrcIn::new("document_region")
+            },
+        )
+        .await?;
+        docs.push(doc.id);
+        cits.push(cit);
+    }
+
+    // Dismissed review items on staying vs moved documents.
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, payload, status) \
+         values ($1, $2, 'candidate_row', $3, $4, 'dismissed'), \
+                ($1, $2, 'candidate_row', $5, $6, 'dismissed')",
+    )
+    .bind(family.household_id)
+    .bind(alex)
+    .bind(docs[0])
+    .bind(json!({"printed_name": "LDL", "value": "110", "page_no": 1, "bbox": [0.1, 0.1, 0.2, 0.2]}))
+    .bind(docs[1])
+    .bind(json!({"printed_name": "LDL", "value": "142", "page_no": 2, "bbox": [0.1, 0.2, 0.8, 0.3]}))
+    .execute(&mut *tx)
+    .await?;
+
+    // Medication statement with label photos on staying and moved documents.
+    let med_src = create_src(
+        &mut tx,
+        &SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(user))
+        },
+    )
+    .await?;
+    let med_id: Uuid = sqlx::query_scalar(
+        "insert into medication_statement (profile_id, name, src_id, fhir) \
+         values ($1, 'Synthetic Statin', $2, '{}'::jsonb) returning id",
+    )
+    .bind(alex)
+    .bind(&med_src)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("insert into medication_label (medication_id, document_id) values ($1, $2), ($1, $3)")
+        .bind(med_id)
+        .bind(docs[0])
+        .bind(docs[1])
+        .execute(&mut *tx)
+        .await?;
+
+    // Move second document from Alex to Sam.
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(sam)
+        .bind(docs[1])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let manifest = export_profile(&mut *db.pool.acquire().await?, &blobs, alex, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+
+    // 1. src.ndjson scrubs label along with document_id, page_no, bbox.
+    let srcs = ndjson(&read(&mut zip, "ownhealth/src.ndjson")?)?;
+    let staying_src = srcs.iter().find(|s| s["id"] == json!(cits[0])).expect("staying src");
+    let moved_src = srcs.iter().find(|s| s["id"] == json!(cits[1])).expect("moved src");
+    assert_eq!(staying_src["label"], json!("LabSur · 2026-09-10 · p1"));
+    assert!(
+        moved_src.get("label").is_none(),
+        "moved src row must omit label: {moved_src}"
+    );
+    assert!(
+        !moved_src.to_string().contains("LabNorte"),
+        "moved src row leaked region label: {moved_src}"
+    );
+
+    // 2. review_item.ndjson omits review items pointing at moved documents.
+    let reviews = ndjson(&read(&mut zip, "ownhealth/review_item.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/review_item"], json!(1));
+    assert_eq!(reviews.len(), 1, "moved review_item leaked: {reviews:?}");
+    assert_eq!(reviews[0]["document_id"], json!(docs[0].to_string()));
+    assert!(
+        !reviews[0].to_string().contains(&docs[1].to_string()),
+        "review_item leaked moved document id: {:?}",
+        reviews[0]
+    );
+
+    // 3. medication_label.ndjson omits moved document UUIDs.
+    let labels = ndjson(&read(&mut zip, "ownhealth/medication_label.ndjson")?)?;
+    assert_eq!(manifest["counts"]["ownhealth/medication_label"], json!(1));
+    assert_eq!(labels.len(), 1, "moved medication_label leaked: {labels:?}");
+    assert_eq!(labels[0]["document_id"], json!(docs[0].to_string()));
+    Ok(())
+}

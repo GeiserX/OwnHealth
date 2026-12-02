@@ -2579,8 +2579,28 @@ async fn cycle_entry_rejects_out_of_range_date_and_allows_historical() -> R {
     .await?;
     assert_eq!(st, StatusCode::CREATED, "{corr}");
 
-    // PostgreSQL real date boundaries: 4713 BC (-4712-01-01) through 5874897 AD (chrono NaiveDate::MAX).
+    // PostgreSQL real date boundaries: proleptic Gregorian minimum -4713-11-24 through chrono::NaiveDate::MAX.
     let (st, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "-4713-11-23", "flow": "light"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (st, bc_min) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/cycle",
+        Some(json!({"date": "-4713-11-24", "flow": "light"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{bc_min}");
+
+    let (st, bc_dec) = req_as(
         &a,
         "alex",
         Method::POST,
@@ -2588,17 +2608,18 @@ async fn cycle_entry_rejects_out_of_range_date_and_allows_historical() -> R {
         Some(json!({"date": "-4713-12-31", "flow": "light"})),
     )
     .await?;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(st, StatusCode::CREATED, "{bc_dec}");
 
-    let (st, bc_ok) = req_as(
+    let max_date = chrono::NaiveDate::MAX.to_string();
+    let (st, max_ok) = req_as(
         &a,
         "alex",
         Method::POST,
         "/profiles/alex/cycle",
-        Some(json!({"date": "-4712-01-01", "flow": "light"})),
+        Some(json!({"date": max_date, "flow": "light"})),
     )
     .await?;
-    assert_eq!(st, StatusCode::CREATED, "{bc_ok}");
+    assert_eq!(st, StatusCode::CREATED, "{max_ok}");
 
     let (st, far_future) = req_as(
         &a,
@@ -2957,5 +2978,119 @@ async fn note_quotes_require_page_evidence_on_create_and_correct() -> R {
     )
     .await?;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn clinical_detail_and_history_redact_moved_successor_reason() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let sam = a.family.profile("sam");
+    let mut c = a.rt.pool.acquire().await?;
+
+    let mut doc_ids = Vec::new();
+    let mut src_ids = Vec::new();
+    for idx in 0..2u8 {
+        let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+        bytes.extend_from_slice(format!("\n%synthetic-fhir-bundle-{idx}\n").as_bytes());
+        let sha =
+            a.rt.blobs
+                .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &bytes)?;
+        let doc_id: Uuid = sqlx::query_scalar(
+            "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+             values ($1, $2, decode($3, 'hex'), $4, 'application/pdf', $5, 1, 'other', 'active') returning id",
+        )
+        .bind(a.family.household_id)
+        .bind(alex)
+        .bind(sha)
+        .bind(format!("bundle-v{idx}.json"))
+        .bind(i64::try_from(bytes.len())?)
+        .fetch_one(&mut *c)
+        .await?;
+        let src_id = create_src(
+            &mut c,
+            &SrcIn {
+                profile_id: Some(alex),
+                document_id: Some(doc_id),
+                import_ref: Some(format!("Condition/synth-cond-v{idx}")),
+                ..SrcIn::new("fhir_import")
+            },
+        )
+        .await?;
+        doc_ids.push(doc_id);
+        src_ids.push(src_id);
+    }
+
+    let v1_id: Uuid = sqlx::query_scalar(
+        "insert into condition (profile_id, text, clinical_status, verification_status, src_id, status, status_reason, fhir) \
+         values ($1, 'Synthetic Asthma', 'active', 'confirmed', $2, 'superseded', 'Updated by v2 FHIR bundle', '{}'::jsonb) returning id",
+    )
+    .bind(alex)
+    .bind(&src_ids[0])
+    .fetch_one(&mut *c)
+    .await?;
+    sqlx::query(
+        "insert into condition (profile_id, text, clinical_status, verification_status, src_id, status, supersedes, fhir) \
+         values ($1, 'Synthetic Asthma', 'resolved', 'confirmed', $2, 'current', $3, '{}'::jsonb)",
+    )
+    .bind(alex)
+    .bind(&src_ids[1])
+    .bind(v1_id)
+    .execute(&mut *c)
+    .await?;
+
+    // Move v2 bundle document from Alex to Sam.
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(sam)
+        .bind(doc_ids[1])
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+
+    // /sources already redacts v1's status_reason when v2's citation document moved.
+    let (st, src_body) = req_as(&a, "alex", Method::GET, &format!("/sources/{}", src_ids[0]), None).await?;
+    assert_eq!(st, StatusCode::OK, "{src_body}");
+    assert!(
+        src_body["facts"][0]["status_reason"].is_null(),
+        "expected /sources to redact status_reason: {src_body}"
+    );
+
+    // Clinical detail must match /sources and redact v1's status_reason.
+    let (st, detail) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        &format!("/profiles/alex/records/condition/{v1_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert!(
+        detail["status_reason"].is_null(),
+        "clinical detail leaked moved successor status_reason: {detail}"
+    );
+
+    // Clinical history must also redact v1's status_reason.
+    let (st, hist) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        "/profiles/alex/records/condition?history=true",
+        None,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{hist}");
+    let v1_row = hist["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == json!(v1_id.to_string()))
+        .expect("v1 in history");
+    assert!(
+        v1_row["status_reason"].is_null(),
+        "clinical history leaked moved successor status_reason: {v1_row}"
+    );
     Ok(())
 }
