@@ -213,12 +213,11 @@ async fn status(conn: &mut PgConnection, profile_id: Uuid, group: &str, day: Nai
     Ok(json!(ownhealth_rules::status_word(conn, profile_id, group, day).await?))
 }
 
-/// Source labels and, for a reader who may open lab reports, each row's lab. The lab name comes from
-/// the report, so a reader without read:labs never sees it, even on a row of another category.
+/// Source labels and each row's lab. The lab name comes from the report, so callers show it only to
+/// a reader with read:labs; the trend still compares the names to mark a change of lab.
 async fn labels(
     conn: &mut PgConnection,
     rows: &[Observation],
-    show_lab: bool,
 ) -> ApiResult<(HashMap<String, Value>, HashMap<Uuid, Value>)> {
     let src_ids: Vec<String> = rows
         .iter()
@@ -241,7 +240,7 @@ async fn labels(
         src = found.into_iter().map(|(id, l)| (id, json!(l))).collect();
     }
     let mut labs = HashMap::new();
-    if show_lab && !docs.is_empty() {
+    if !docs.is_empty() {
         let found: Vec<(Uuid, Option<String>)> =
             sqlx::query_as("select id, provider_name from document where id = any($1)")
                 .bind(&docs)
@@ -381,7 +380,8 @@ async fn observations(
         let fq = tables::fold(text_q);
         rows.retain(|r| groups.contains(&r.alias_group) || tables::fold(&r.printed_name).contains(&fq));
     }
-    let (src, labs) = labels(&mut tx, &rows, perm.has("read:labs")).await?;
+    let show_lab = perm.has("read:labs");
+    let (src, labs) = labels(&mut tx, &rows).await?;
     let mut items = Vec::with_capacity(rows.len());
     for r in &rows {
         let (value, unit) = shown(r, units)?;
@@ -406,7 +406,7 @@ async fn observations(
             "interpretation": r.interpretation,
             "method": r.method,
             "date": day_of(r).format("%Y-%m-%d").to_string(),
-            "lab": r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null),
+            "lab": if show_lab { r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null) } else { Value::Null },
             "accepted_by": r.accepted_by,
             "status": r.status,
         });
@@ -775,8 +775,8 @@ async fn trend(
     };
     let target_set = non_empty(target.as_deref());
     let show_lab = perm.has("read:labs");
-    let (src, labs) = labels(&mut tx, &rows, show_lab).await?;
-    let (_, labs_before) = labels(&mut tx, &before_window, show_lab).await?;
+    let (src, labs) = labels(&mut tx, &rows).await?;
+    let (_, labs_before) = labels(&mut tx, &before_window).await?;
     let mut points: Vec<Map<String, Value>> = Vec::new();
     let mut skipped = 0usize;
     let mut converted: BTreeSet<String> = BTreeSet::new();
@@ -817,7 +817,7 @@ async fn trend(
                     "flag": r.interpretation,
                     "method": r.method,
                     "loinc": r.loinc,
-                    "lab": lab,
+                    "lab": if show_lab { lab } else { Value::Null },
                     "method_change": false,
                     "src": r.src_id,
                     "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
@@ -884,7 +884,7 @@ async fn trend(
             "flag": r.interpretation,
             "method": r.method,
             "loinc": r.loinc,
-            "lab": lab,
+            "lab": if show_lab { lab } else { Value::Null },
             "method_change": method_change,
             "src": r.src_id,
             "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),

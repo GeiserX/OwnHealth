@@ -685,9 +685,17 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
         let mut seen: HashSet<String> = HashSet::new();
         rows.retain(|r| seen.insert(r.alias_group.clone()));
     }
+    // the lab name comes from the report: only a reader who may open lab reports sees it
+    let show_lab = call.has("read:labs");
     let mut results: Vec<Value> = rows
         .iter()
-        .map(|r| Value::Object(obs_row(r, &docs, full, &call.units)))
+        .map(|r| {
+            let mut m = obs_row(r, &docs, full, &call.units);
+            if !show_lab {
+                m.shift_remove("lab");
+            }
+            Value::Object(m)
+        })
         .collect();
     if rows
         .iter()
