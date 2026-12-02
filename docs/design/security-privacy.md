@@ -334,7 +334,7 @@ https://build.fhir.org/ig/HL7/smart-health-cards-and-links/links-specification.h
 
 | Action | Output | Surface | Phase |
 |---|---|---|---|
-| Full export | Zip: FHIR R4 Bundle (`collection`) of every resource with Provenance, original blobs, genome facts file, `export-manifest.json` with versions and hashes | UI, step-up | v0.1 |
+| Full export | Zip: FHIR R4 Bundle (`collection`) of every resource with Provenance, original blobs, genome facts file, raw OwnHealth rows including note versions and their document quotes (`ownhealth/note_quote.ndjson`), `export-manifest.json` with versions and hashes | UI, step-up | v0.1 |
 | Round-trip | Import of a full export into an empty instance reproduces each profile's `state_hash`; CI test, first shown to fail on a corrupted zip | CI | v0.1 |
 | IPS summary | FHIR Bundle (`document`) per IPS, plus printable PDF (es/en) | UI | v0.3 |
 | Genome | FHIR Genomics Reporting IG resources inside the export; Phenopackets v2 is a moonshot | UI | v2 |

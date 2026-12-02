@@ -33,6 +33,7 @@ pub mod next_draw;
 pub mod oauth;
 pub mod observations;
 pub mod ow_proxy;
+pub mod private_records;
 pub mod records;
 pub mod review;
 pub mod session_report;
@@ -79,6 +80,7 @@ pub fn all() -> Router<Runtime> {
         .merge(oauth::router())
         .merge(observations::router())
         .merge(ow_proxy::setup_router())
+        .merge(private_records::router())
         .merge(records::router())
         .merge(review::router())
         .merge(session_report::router())
