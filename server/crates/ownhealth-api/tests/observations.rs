@@ -347,48 +347,53 @@ async fn lab_row_in(c: &mut PgConnection, f: &Family, lab: &str, day: &str, valu
 async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
     let a = app().await?;
     let mut tx = a.rt.pool.begin().await?;
-    let doc: uuid::Uuid = sqlx::query_scalar(
-        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name) \
-         values ($1, $2, $3, 'application/pdf', 1, 'lab_report', 'LabNorte') returning id",
-    )
-    .bind(a.family.household_id)
-    .bind(a.family.profile("alex"))
-    .bind(b"synthetic lab report".to_vec())
-    .fetch_one(&mut *tx)
-    .await?;
-    let n = normalize_row(
-        &mut tx,
-        &RowIn {
-            profile_id: a.family.profile("alex"),
-            printed_name: "Frecuencia cardiaca",
-            printed_value: "62",
-            printed_unit: Some("/min"),
-            printed_range: None,
-            printed_flag: None,
-            effective_at: Utc
-                .with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
-                .single()
-                .ok_or_else(|| anyhow::anyhow!("date"))?
-                .fixed_offset(),
-            lang: "es",
-            specimen: None,
-            provider: None,
-            loinc: None,
-            method: None,
-            document_id: Some(doc),
-        },
-    )
-    .await?;
-    let mut obs = n.observation;
-    obs.category = "vital-signs".into();
-    obs.document_id = Some(doc);
-    commit_observation(
-        &mut tx,
-        &obs,
-        &SrcRef::New(SrcIn::manual(None)),
-        CommitOptions::new("person"),
-    )
-    .await?;
+    let mut group = String::new();
+    for (lab, day, v) in [("LabNorte", 10, "62"), ("LabSur", 11, "64")] {
+        let doc: uuid::Uuid = sqlx::query_scalar(
+            "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name) \
+             values ($1, $2, $3, 'application/pdf', 1, 'lab_report', $4) returning id",
+        )
+        .bind(a.family.household_id)
+        .bind(a.family.profile("alex"))
+        .bind(format!("synthetic lab report {lab}").into_bytes())
+        .bind(lab)
+        .fetch_one(&mut *tx)
+        .await?;
+        let n = normalize_row(
+            &mut tx,
+            &RowIn {
+                profile_id: a.family.profile("alex"),
+                printed_name: "Frecuencia cardiaca",
+                printed_value: v,
+                printed_unit: Some("/min"),
+                printed_range: None,
+                printed_flag: None,
+                effective_at: Utc
+                    .with_ymd_and_hms(2026, 3, day, 8, 0, 0)
+                    .single()
+                    .ok_or_else(|| anyhow::anyhow!("date"))?
+                    .fixed_offset(),
+                lang: "es",
+                specimen: None,
+                provider: None,
+                loinc: None,
+                method: None,
+                document_id: Some(doc),
+            },
+        )
+        .await?;
+        let mut obs = n.observation;
+        obs.category = "vital-signs".into();
+        obs.document_id = Some(doc);
+        group = obs.alias_group.clone();
+        commit_observation(
+            &mut tx,
+            &obs,
+            &SrcRef::New(SrcIn::manual(None)),
+            CommitOptions::new("person"),
+        )
+        .await?;
+    }
     sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
         .bind(a.family.user("sam"))
         .bind(a.family.profile("alex"))
@@ -399,12 +404,24 @@ async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
     let uri = "/profiles/alex/observations?category=vital-signs";
     let (s, own) = get(&a, "alex", uri).await?;
     assert_eq!(s, StatusCode::OK, "{own}");
-    assert_eq!(own["items"][0]["lab"], json!("LabNorte"), "{own}");
+    assert!(own.to_string().contains("LabNorte"), "{own}");
     let (s, other) = get(&a, "sam", uri).await?;
     assert_eq!(s, StatusCode::OK, "{other}");
     let items = other["items"].as_array().cloned().unwrap_or_default();
-    assert_eq!(items.len(), 1, "{other}");
-    assert!(items[0]["lab"].is_null(), "{other}");
+    assert_eq!(items.len(), 2, "{other}");
+    assert!(items.iter().all(|i| i["lab"].is_null()), "{other}");
+    assert!(!other.to_string().contains("LabNorte"), "{other}");
+    // the trend hides the names too, but still marks the switch from one lab to the other
+    let uri = format!("/profiles/alex/trend?code={group}&window=P5Y");
+    let (s, own) = get(&a, "alex", &uri).await?;
+    assert_eq!(s, StatusCode::OK, "{own}");
+    assert_eq!(own["points"][1]["lab"], json!("LabSur"), "{own}");
+    let (s, other) = get(&a, "sam", &uri).await?;
+    assert_eq!(s, StatusCode::OK, "{other}");
+    let points = other["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{other}");
+    assert!(points.iter().all(|p| p["lab"].is_null()), "{other}");
+    assert_eq!(points[1]["method_change"], json!(true), "{other}");
     assert!(!other.to_string().contains("LabNorte"), "{other}");
     Ok(())
 }

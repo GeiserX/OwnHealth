@@ -251,3 +251,31 @@ async fn without_read_records_check_drug_does_not_say_whether_the_drug_is_taken(
     assert!(drug["data"]["drug"]["name"].is_string(), "{drug}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
+    let w = world().await?;
+    let o = obs("Peso", "79.0", Some("kg"), "body_weight", Some("29463-7"), "2026-10-05")
+        .category("vital-signs")
+        .doc(w.doc_id);
+    add_obs(&mut *w.conn().await?, w.pid("alex"), o, None).await?;
+    // the control: a reader with read:labs sees the report's lab on the vital-sign row
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call_tool("search_observations", json!({"profile": "alex", "query": "Peso"}))
+        .await?
+        .ok();
+    assert_eq!(env["data"]["results"][0]["lab"]["text"], "LabNorte");
+    let c = w
+        .connect(&w.tok_scopes(scopes(&["read:summary", "read:vitals"])).await?)
+        .await?;
+    for args in [
+        json!({"profile": "alex", "query": "Peso"}),
+        json!({"profile": "alex", "query": "Peso", "group_by": "draw"}),
+    ] {
+        let env = c.call_tool("search_observations", args).await?.ok();
+        assert!(truthy(&env["data"]["results"]));
+        assert!(!env.to_string().contains("LabNorte"), "{env}");
+    }
+    Ok(())
+}
