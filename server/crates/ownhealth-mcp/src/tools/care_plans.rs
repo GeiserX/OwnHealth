@@ -62,7 +62,8 @@ fn linked_record(kind: CarePlanKind) -> (&'static str, &'static str) {
     }
 }
 
-/// Include unavailable links when classifying a change for review.
+/// Include unavailable links when classifying a change for review. Live lookups can see rows
+/// committed during this transaction. Historical and paginated reads supply a fixed cutoff.
 async fn linked_sources(
     conn: &mut PgConnection,
     kind: CarePlanKind,
@@ -77,7 +78,8 @@ async fn linked_sources(
     let (table, _) = linked_record(kind);
     let sql = format!(
         "select id, src_id from {table} where profile_id = $1 and id = any($2)
-         and ($3 or (status in ('current', 'superseded') and recorded_at <= coalesce($4, now())))"
+         and ($3 or (status in ('current', 'superseded')
+                     and ($4::timestamptz is null or recorded_at <= $4)))"
     );
     Ok(sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile)
@@ -126,7 +128,7 @@ async fn resolve_link_handle(
     } else {
         let sql = format!(
             "select id from {table} where profile_id = $1 and status in ('current', 'superseded')
-             and recorded_at <= now() and ($2 or cardinality(sensitivity) = 0)"
+             and ($2 or cardinality(sensitivity) = 0)"
         );
         let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql))
             .bind(ctx.permission.profile.id)

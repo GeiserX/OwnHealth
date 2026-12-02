@@ -396,36 +396,37 @@ async fn v2_care_plans_enforce_scope_and_sensitivity_disclosure() -> anyhow::Res
             )
             .await?;
         assert_eq!(hidden_read.code(), Some("unknown"));
-        assert_eq!(hidden_read.sc["data"], missing_read.sc["data"]);
+        assert_eq!(missing_read.code(), Some("unknown"));
+        assert_eq!(hidden_read.raw, missing_read.raw, "{kind} read");
 
-        let hidden_write = no_sens
-            .call(
-                "propose_change",
-                json!({
+        for op in ["correct", "retract"] {
+            let write = |id| {
+                let case = usize::from(kind == "appointment") * 4
+                    + usize::from(op == "retract") * 2
+                    + usize::from(id == missing_id);
+                let mut args = json!({
                     "profile": slug,
-                    "request_id": format!("5230c929-b5f2-4ebb-8c81-b62204d1158{}", usize::from(kind == "appointment")),
+                    "request_id": format!("5230c929-b5f2-4ebb-8c81-b62204d11{case:03}"),
                     "record_kind": kind,
-                    "op": "retract",
-                    "target": {"id": hidden_id, "version": "bogus"},
+                    "op": op,
+                    "target": {"id": id, "version": "bogus"},
                     "reason": "Probe"
-                }),
-            )
-            .await?;
-        let missing_write = no_sens
-            .call(
-                "propose_change",
-                json!({
-                    "profile": slug,
-                    "request_id": format!("5230c929-b5f2-4ebb-8c81-b62204d1159{}", usize::from(kind == "appointment")),
-                    "record_kind": kind,
-                    "op": "retract",
-                    "target": {"id": missing_id, "version": "bogus"},
-                    "reason": "Probe"
-                }),
-            )
-            .await?;
-        assert_eq!(hidden_write.code(), Some("unknown"));
-        assert_eq!(hidden_write.sc["data"], missing_write.sc["data"]);
+                });
+                if op == "correct" {
+                    args["fields"] = if kind == "appointment" {
+                        json!({"prep": "Synthetic correction"})
+                    } else {
+                        json!({"dose_text": "Synthetic correction"})
+                    };
+                }
+                args
+            };
+            let hidden_write = no_sens.call("propose_change", write(hidden_id)).await?;
+            let missing_write = no_sens.call("propose_change", write(missing_id)).await?;
+            assert_eq!(hidden_write.code(), Some("unknown"));
+            assert_eq!(missing_write.code(), Some("unknown"));
+            assert_eq!(hidden_write.raw, missing_write.raw, "{kind} {op}");
+        }
     }
 
     // Token WITH read:sensitive sees both rows

@@ -1390,6 +1390,92 @@ async fn links_retracted_or_recorded_after_as_of_are_omitted() -> R {
 }
 
 #[tokio::test]
+async fn live_mcp_care_changes_can_link_records_committed_after_transaction_start() -> R {
+    use ownhealth_core::access::{effective_permission, live_mcp_principal};
+    use ownhealth_core::review::ChangeDraft;
+    use ownhealth_mcp::tools::care_plans::{APPOINTMENT, SUPPLEMENT_PLAN};
+    use ownhealth_mcp::v2_contract::{record_handle, record_version};
+
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let mut principals = Vec::new();
+    for mode in ["full", "pseudonymous", "minimal"] {
+        let token = w
+            .token(Tok {
+                identity_mode: mode,
+                ..Tok::default()
+            })
+            .await?;
+        let token_id = w.token_id(&token).await?;
+        let principal = live_mcp_principal(&mut conn, token_id).await?.context("active token")?;
+        principals.push((mode, principal));
+    }
+    let secret = &w.rt.settings.secret_key;
+    let mut refused = Vec::new();
+
+    for (kind, linked_kind, link, _) in CARE_LINKS {
+        let domain = if kind == "appointment" {
+            &APPOINTMENT
+        } else {
+            &SUPPLEMENT_PLAN
+        };
+        let target = seed_care_row(&mut conn, pid, kind, care_fields(kind), &SrcRef::New(manual(pid))).await?;
+        let mut tx = w.db.pool.begin().await?;
+        let started: DateTime<chrono::Utc> = sqlx::query_scalar("select transaction_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        // The fixture commits on a separate connection. The primary target predates this transaction.
+        let recent = seed_link_from(&w, "alex", linked_kind, false, &SrcRef::New(manual(pid))).await?;
+        let row = ownhealth_core::records::get_record(&mut tx, linked_kind, recent.id)
+            .await?
+            .context("committed linked record")?;
+        let recorded_at = row["recorded_at"]
+            .as_str()
+            .and_then(ownhealth_mcp::v2_contract::instant)
+            .context("link recorded time")?;
+        assert!(recorded_at > started);
+
+        for (mode, principal) in &principals {
+            let permission = effective_permission(&mut tx, principal, pid).await?;
+            let context = change::ChangeContext {
+                principal,
+                permission: &permission,
+                runtime: &w.rt,
+            };
+            let handle = record_handle(secret, principal, linked_kind, recent.id);
+            let mut fields = care_fields(kind);
+            fields[link] = json!(handle);
+            for draft in [
+                json!({"record_kind": kind, "op": "add", "fields": fields}),
+                json!({
+                    "record_kind": kind, "op": "correct", "fields": {link: handle},
+                    "reason": "Synthetic correction",
+                    "target": {
+                        "id": record_handle(secret, principal, kind, target.id),
+                        "version": record_version(secret, principal, kind, target.id),
+                    },
+                }),
+            ] {
+                let op = draft["op"].clone();
+                let draft: ChangeDraft = serde_json::from_value(draft)?;
+                if let Err(error) = (domain.authorize)(&mut tx, &context, &draft).await {
+                    refused.push(format!("{kind} {mode} {op} authorization: {error:?}"));
+                    continue;
+                }
+                match (domain.prepare)(&mut tx, &context, draft).await {
+                    Ok(change) => assert!(change.sources.contains(&recent.src_id), "{kind} {mode} {op}"),
+                    Err(error) => refused.push(format!("{kind} {mode} {op} preparation: {error:?}")),
+                }
+            }
+        }
+        tx.rollback().await?;
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn unrelated_corrections_preserve_retracted_care_links() -> R {
     let w = world().await?;
     let owner = Principal::session(w.user("alex"), w.family.household_id);
@@ -1407,6 +1493,23 @@ async fn unrelated_corrections_preserve_retracted_care_links() -> R {
         let id = accept_candidate(&w, &owner, proposed_id(&mcp, care_add(kind, fields)).await?).await?;
         ownhealth_core::records::retract_record(&mut conn, linked_kind, linked, "Synthetic retraction").await?;
         let target = care_target(&limited, kind, id).await?;
+        let missing = Uuid::new_v4();
+        let add = |link_id| {
+            let mut fields = care_fields(kind);
+            fields[link] = json!(link_id);
+            care_add(kind, fields)
+        };
+        for (retracted, absent) in [
+            (add(linked), add(missing)),
+            (
+                care_correct(kind, &target, json!({link: linked})),
+                care_correct(kind, &target, json!({link: missing})),
+            ),
+        ] {
+            let absent = limited.call_tool("propose_change", absent).await?.err();
+            assert_eq!(absent["code"], "unknown");
+            assert_eq!(limited.call_tool("propose_change", retracted).await?.err(), absent);
+        }
         let proposal = proposed_id(&limited, care_correct(kind, &target, unrelated_patch(kind))).await?;
         match accept_candidate(&w, &owner, proposal).await {
             Ok(id) => {
@@ -1504,7 +1607,14 @@ async fn source_hidden_links_are_omitted_refused_and_require_sensitive_review() 
         let before = limited.call("list_records", args.clone()).await?.ok();
         assert_eq!(before["data"]["records"][0]["fields"][link], json!(linked.id));
 
-        let before_protection = proposed_id(&limited, care_add(kind, fields.clone())).await?;
+        let target = care_target(&limited, kind, row.id).await?;
+        let before_protection = [
+            ("add", proposed_id(&limited, care_add(kind, fields.clone())).await?),
+            (
+                "correct",
+                proposed_id(&limited, care_correct(kind, &target, json!({link: linked.id}))).await?,
+            ),
+        ];
         protect_source(&mut conn, pid, &SrcRef::Id(linked.src_id)).await?;
         let limited_row = limited.call("list_records", args.clone()).await?.ok();
         if limited_row["data"]["records"][0]["fields"].get(link).is_some() {
@@ -1513,22 +1623,26 @@ async fn source_hidden_links_are_omitted_refused_and_require_sensitive_review() 
         let privileged = owner_mcp.call("list_records", args).await?.ok();
         assert_eq!(privileged["data"]["records"][0]["fields"][link], json!(linked.id));
 
-        let reply = limited
-            .call_tool("propose_change", care_add(kind, fields.clone()))
-            .await?;
+        let missing_id = Uuid::new_v4();
         let mut missing = care_fields(kind);
-        missing[link] = json!(Uuid::new_v4());
-        let missing = limited
-            .call_tool("propose_change", care_add(kind, missing))
-            .await?
-            .err();
-        assert_eq!(missing["code"], "unknown");
-        if !reply.is_error || reply.sc != missing {
-            failures.push(format!("{kind}: source-hidden handle could be proposed"));
+        missing[link] = json!(missing_id);
+        for (operation, protected, absent) in [
+            ("add", care_add(kind, fields.clone()), care_add(kind, missing)),
+            (
+                "correct",
+                care_correct(kind, &target, json!({link: linked.id})),
+                care_correct(kind, &target, json!({link: missing_id})),
+            ),
+        ] {
+            let reply = limited.call_tool("propose_change", protected).await?;
+            let missing = limited.call_tool("propose_change", absent).await?;
+            assert_eq!(missing.err()["code"], "unknown");
+            if !reply.is_error || reply.raw != missing.raw {
+                failures.push(format!("{kind} {operation}: source-hidden handle could be proposed"));
+            }
         }
 
         let privileged_add = proposed_id(&owner_mcp, care_add(kind, fields)).await?;
-        let target = care_target(&limited, kind, row.id).await?;
         let inherited = proposed_id(&limited, care_correct(kind, &target, unrelated_patch(kind))).await?;
         for (operation, proposal) in [("add", privileged_add), ("inherited correction", inherited)] {
             let mut tx = w.db.pool.begin().await?;
@@ -1544,14 +1658,18 @@ async fn source_hidden_links_are_omitted_refused_and_require_sensitive_review() 
             }
             tx.rollback().await?;
         }
-        let mut tx = w.db.pool.begin().await?;
-        if !matches!(
-            change::accept_queued(&mut tx, &w.rt, &owner, before_protection, None).await,
-            Err(Fail::Tool(err)) if err.code == "unknown"
-        ) {
-            failures.push(format!("{kind}: apply did not recheck the proposed link source"));
+        for (operation, proposal) in before_protection {
+            let mut tx = w.db.pool.begin().await?;
+            if !matches!(
+                change::accept_queued(&mut tx, &w.rt, &owner, proposal, None).await,
+                Err(Fail::Tool(err)) if err.code == "unknown"
+            ) {
+                failures.push(format!(
+                    "{kind} {operation}: apply did not recheck the proposed link source"
+                ));
+            }
+            tx.rollback().await?;
         }
-        tx.rollback().await?;
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
