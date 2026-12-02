@@ -1200,6 +1200,8 @@ async fn a_unit_correction_reads_the_stored_range_with_the_new_unit() -> R {
     let saved = get_observation(&mut *w.conn().await?, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("corrected count"))?;
+    // under a count unit "<1.234" is "<1234", which excludes 1234
+    assert_eq!(saved.interpretation.as_deref(), Some("H"));
     let mut tx = w.db.pool.begin().await?;
     assert_eq!(
         ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
@@ -1207,5 +1209,50 @@ async fn a_unit_correction_reads_the_stored_range_with_the_new_unit() -> R {
         "{:?}",
         saved.interpretation
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_correction_keeps_the_judgement_of_a_range_without_stored_bounds() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    // settle the seeded rows first, so the counts below are about these corrections only
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
+    tx.commit().await?;
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    sqlx::query("update document set language = 'en' where id = $1")
+        .bind(document)
+        .execute(&w.db.pool)
+        .await?;
+    // an imported row that stored no numeric bounds, judged by the adults' range; the profile is an adult
+    let marker = observation(
+        &w,
+        json!({
+            "category": "laboratory", "source_kind": "clinical", "document_id": document,
+            "printed_name": "Synthetic marker", "printed_value": "6", "value_num": "6",
+            "printed_ref_range": "Adults: <=5", "interpretation": "H", "ref_applies": {"age_min": 18}
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let mut current = marker.id;
+    for fields in [json!({"name": "Synthetic marker renamed"}), json!({"value": "6.1"})] {
+        let queued = propose_correction(&mcp, current, fields.clone()).await?.ok();
+        current = accept_correction(&w, queued).await?;
+        let saved = get_observation(&mut *w.conn().await?, current)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("corrected marker"))?;
+        assert_eq!(saved.interpretation.as_deref(), Some("H"), "{fields}");
+        assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})), "{fields}");
+        assert_eq!((saved.ref_low, saved.ref_high), (None, None), "{fields}");
+        let mut tx = w.db.pool.begin().await?;
+        assert_eq!(
+            ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
+            0,
+            "{fields}"
+        );
+    }
     Ok(())
 }

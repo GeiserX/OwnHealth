@@ -1592,6 +1592,69 @@ async fn a_hand_correction_reads_a_stored_bound_like_rederive() -> R {
 }
 
 #[tokio::test]
+async fn a_hand_correction_that_clears_the_unit_reads_the_bound_like_rederive() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let profile_id = a.family.profile("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    sqlx::query("update app_user set locale = 'es' where id = $1")
+        .bind(a.family.user("alex"))
+        .execute(&mut *conn)
+        .await?;
+    let document: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, language) \
+         values ($1, $2, $3, 'informe.pdf', 'application/pdf', 10, 'lab_report', 'es') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(profile_id)
+    .bind(vec![7u8; 32])
+    .fetch_one(&mut *conn)
+    .await?;
+    // settle the seeded rows first, so the count below is about this correction only
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(profile_id), None).await?;
+    tx.commit().await?;
+    // in a Spanish report with a count unit, "<1.234" is "<1234": 1234 is high
+    let original = commit_observation(
+        &mut conn,
+        &ObservationIn::from_json(json!({
+            "profile_id": profile_id, "category": "laboratory", "source_kind": "clinical",
+            "document_id": document, "printed_name": "Synthetic count", "printed_value": "1234",
+            "value_num": "1234", "printed_unit": "/uL", "alias_group": "synthetic",
+            "derivation_version": "test", "effective_at": "2026-03-01T00:00:00Z",
+            "printed_ref_range": "<1.234", "ref_high": "1234", "interpretation": "H"
+        }))?,
+        &SrcRef::New(SrcIn {
+            import_ref: Some("synthetic-import:count-bound".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    // no unit in the correction: the stored bound keeps the operator rederive gives it
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic count", "value": "1234", "date": "2026-03-01",
+            "corrects": original.id, "reason": "Synthetic correction"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = serde_json::from_value(body["id"].clone())?;
+    let corrected = get_observation(&mut conn, id).await?.expect("HTTP correction");
+    assert_eq!(corrected.printed_unit, None);
+    assert_eq!(corrected.interpretation.as_deref(), Some("H"));
+    let mut tx = a.rt.pool.begin().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile_id), None).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_hand_correction_reads_a_stored_bound_in_the_row_language_first() -> R {
     use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};

@@ -188,13 +188,7 @@ async fn normalize_with_previous(
     }
 
     if let Some(old) = previous {
-        range = if old.ref_low.is_some() || old.ref_high.is_some() {
-            Some(stored_numeric_range(old, range, range_lang, row.printed_unit)?)
-        } else {
-            // a correction never invents numeric bounds the row did not store: a range without them
-            // carries over only as text or a titre
-            range.filter(|r| r.text_code.is_some() || crate::text::range_titre(&r.text).is_some())
-        };
+        range = judging_range(old, range, range_lang, row.printed_unit)?;
     }
     let (derived, _res, dchecks) = derive(
         Some(&mut *conn),
@@ -251,11 +245,19 @@ async fn normalize_with_previous(
         },
         value_code: pv.text_code.clone(),
         method: derived.method,
-        ref_low: range.as_ref().and_then(|r| r.low),
-        ref_high: range.as_ref().and_then(|r| r.high),
+        // a correction keeps the bounds the row stored, as rederive does: the range picked again only
+        // judges the value, it never adds numeric bounds the row did not have
+        ref_low: match previous {
+            Some(old) => old.ref_low,
+            None => range.as_ref().and_then(|r| r.low),
+        },
+        ref_high: match previous {
+            Some(old) => old.ref_high,
+            None => range.as_ref().and_then(|r| r.high),
+        },
         ref_applies: match previous {
             Some(old) if old.ref_low.is_some() || old.ref_high.is_some() => old.ref_applies.clone(),
-            // a carried text or titre range was picked again for this date: keep what it applies to
+            // a range without stored bounds was picked again for this date: keep what it applies to
             Some(_) => range
                 .as_ref()
                 .map(|r| r.applies_to.clone())
@@ -473,6 +475,21 @@ fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
 
 /// `lang` is the language the row was printed in: its reading wins over any other that also matches.
 /// `unit` is the row's printed unit as it is saved now, so a unit edit reads the range as rederive will.
+/// The range a stored row is judged by, the same for a correction and for rederive: its stored bounds
+/// when it has them (with the operator its printed range gives them), else the range picked again from
+/// its printed text. The stored bounds themselves are never changed here.
+pub fn judging_range(
+    row: &Observation,
+    picked: Option<RefRange>,
+    lang: &str,
+    unit: Option<&str>,
+) -> Result<Option<RefRange>> {
+    if row.ref_low.is_some() || row.ref_high.is_some() {
+        return Ok(Some(stored_numeric_range(row, picked, lang, unit)?));
+    }
+    Ok(picked)
+}
+
 pub fn stored_numeric_range(
     row: &Observation,
     parsed: Option<RefRange>,
@@ -576,11 +593,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .map(|pr| reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then))
             .transpose()?
             .flatten();
-        let range = if r.ref_low.is_some() || r.ref_high.is_some() {
-            Some(stored_numeric_range(r, parsed, lang, r.printed_unit.as_deref())?)
-        } else {
-            parsed
-        };
+        let range = judging_range(r, parsed, lang, r.printed_unit.as_deref())?;
         // a structured source's LOINC and UCUM code are truth: keep them, whoever accepted the row
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
         let received = r.accepted_by == "import" || fhir_import;
