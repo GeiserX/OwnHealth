@@ -4,11 +4,13 @@
 //! A document value needs document, page and bbox; an import needs its `import_ref`.
 //! `resolve_src` is what both `get_source` (MCP) and `GET /api/sources/{id}` (UI) use.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::AssertSqlSafe;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -273,46 +275,74 @@ fn uuid_of(v: Option<&Value>) -> Option<Uuid> {
 /// None for an unknown id. Callers check the profile permission before returning anything, and
 /// answer `unknown` for a profile the caller cannot read, so ids leak nothing.
 pub async fn resolve_src(conn: &mut PgConnection, src_id: &str) -> Result<Option<ResolvedSrc>> {
-    if !is_src_id(src_id) {
-        return Ok(None);
+    Ok(resolve_sources(conn, &[src_id]).await?.remove(src_id))
+}
+
+/// Resolve a set of citation handles, with one lookup per fact table for the whole set.
+pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Result<HashMap<String, ResolvedSrc>> {
+    let ids: Vec<_> = src_ids.iter().copied().filter(|id| is_src_id(id)).collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
     }
-    let Some(src) = get_src(&mut *conn, src_id).await? else {
-        return Ok(None);
-    };
-    let mut facts = Vec::new();
+    let mut sources = HashMap::new();
+    for row in sqlx::query("select * from src where id = any($1)")
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?
+    {
+        let id: String = row.try_get("id")?;
+        sources.insert(
+            id,
+            ResolvedSrc {
+                src: row_to_json(&row)?,
+                profile_id: None,
+                facts: Vec::new(),
+                document: None,
+            },
+        );
+    }
+    if sources.is_empty() {
+        return Ok(sources);
+    }
+    let ids: Vec<_> = sources.keys().cloned().collect();
     for table in FACT_TABLES {
-        let sql = format!("select id, profile_id, status, status_reason from {table} where src_id = $1");
-        for r in sqlx::query(AssertSqlSafe(sql.as_str()))
-            .bind(src_id)
-            .fetch_all(&mut *conn)
-            .await?
-        {
-            let mut m = Map::new();
-            m.insert("table".into(), Value::String(table.into()));
-            m.extend(row_to_json(&r)?);
-            facts.push(m);
+        let sql = format!("select id, profile_id, status, status_reason, src_id from {table} where src_id = any($1)");
+        for row in sqlx::query(AssertSqlSafe(sql)).bind(&ids).fetch_all(&mut *conn).await? {
+            let id: &str = row.try_get("src_id")?;
+            if let Some(source) = sources.get_mut(id) {
+                let mut fact = Map::new();
+                fact.insert("table".into(), Value::String(table.into()));
+                fact.extend(row_to_json(&row)?);
+                fact.shift_remove("src_id");
+                source.facts.push(fact);
+            }
         }
     }
-    let document = match uuid_of(src.get("document_id")) {
-        Some(d) => sqlx::query(
+    let document_ids: HashSet<_> = sources
+        .values()
+        .filter_map(|s| uuid_of(s.src.get("document_id")))
+        .collect();
+    let mut documents = HashMap::new();
+    if !document_ids.is_empty() {
+        for row in sqlx::query(
             "select id, profile_id, doc_type, mime, pages, provider_name, report_status, collected_at, reported_at, \
-             encode(blob_sha256, 'hex') as sha256, status from document where id = $1",
+             encode(blob_sha256, 'hex') as sha256, status from document where id = any($1)",
         )
-        .bind(d)
-        .fetch_optional(&mut *conn)
+        .bind(document_ids.into_iter().collect::<Vec<_>>())
+        .fetch_all(&mut *conn)
         .await?
-        .as_ref()
-        .map(row_to_json)
-        .transpose()?,
-        None => None,
-    };
-    let profile_id = uuid_of(src.get("profile_id"))
-        .or_else(|| facts.iter().find_map(|f| uuid_of(f.get("profile_id"))))
-        .or_else(|| document.as_ref().and_then(|d| uuid_of(d.get("profile_id"))));
-    Ok(Some(ResolvedSrc {
-        src,
-        profile_id,
-        facts,
-        document,
-    }))
+        {
+            let id: Uuid = row.try_get("id")?;
+            documents.insert(id, row_to_json(&row)?);
+        }
+    }
+    for source in sources.values_mut() {
+        source.document = uuid_of(source.src.get("document_id"))
+            .and_then(|id| documents.get(&id))
+            .cloned();
+        source.profile_id = uuid_of(source.src.get("profile_id"))
+            .or_else(|| source.facts.iter().find_map(|f| uuid_of(f.get("profile_id"))))
+            .or_else(|| source.document.as_ref().and_then(|d| uuid_of(d.get("profile_id"))));
+    }
+    Ok(sources)
 }

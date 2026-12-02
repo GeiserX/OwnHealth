@@ -563,7 +563,7 @@ async fn profile_export_includes_cycle_entries_in_every_lifecycle_state() -> R {
 #[tokio::test]
 async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
     use ownhealth_core::access::{Principal, effective_permission};
-    use ownhealth_core::notes::{NoteIn, NoteQuote, add_note, correct_note};
+    use ownhealth_core::notes::{NoteCorrection, NoteIn, NoteQuote, add_note, correct_note};
     use ownhealth_core::provenance::create_src;
 
     let db = TestDb::new().await?;
@@ -606,18 +606,21 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
             "profile_id": profile_id, "kind": "note", "body": "Synthetic note",
             "quotes": [{"src_id": citation, "page_no": 1, "quoted_text": "Synthetic excerpt"}]
         }))?;
-        let original = add_note(&mut tx, &perm, &input, &source, None).await?;
+        let original = add_note(&mut tx, &blobs, &perm, &input, &source, None).await?;
         if name == "alex" {
             alex_quotes.extend(original.quotes);
             input.quotes[0].quoted_text = "Corrected synthetic excerpt".into();
             let corrected = correct_note(
                 &mut tx,
+                &blobs,
                 &perm,
                 original.note.id,
-                &input,
-                None,
+                NoteCorrection {
+                    input: &input,
+                    sensitivity_override: None,
+                    reason: "Corrected excerpt",
+                },
                 &source,
-                "Corrected excerpt",
             )
             .await?;
             alex_quotes.extend(corrected.quotes);
@@ -683,6 +686,7 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
                 document_id: Some(doc.id),
                 page_no: Some(1),
                 bbox: Some([0.1, 0.2, 0.8, 0.3]),
+                label: Some(format!("Synthetic LabNorte report {idx}")),
                 ..SrcIn::new("document_region")
             },
         )
@@ -702,7 +706,7 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
             {"src_id": cits[2], "page_no": 1, "quoted_text": "Retracted excerpt"}
         ]
     }))?;
-    let note = add_note(&mut tx, &perm, &input, &source, None).await?;
+    let note = add_note(&mut tx, &blobs, &perm, &input, &source, None).await?;
     let staying_quote = note.quotes[0].clone();
 
     sqlx::query("update document set profile_id = $1 where id = $2")
@@ -803,6 +807,26 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
         !moved_src.to_string().contains(&docs[1].to_string()),
         "moved src row leaked document id: {moved_src}"
     );
+    let mut tx = db.pool.begin().await?;
+    ownhealth_auth::household::delete_profile(&mut tx, sam).await?;
+    tx.commit().await?;
+    let mut out = Cursor::new(Vec::new());
+    export_profile(&mut *db.pool.acquire().await?, &blobs, alex, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let srcs = ndjson(&read(&mut zip, "ownhealth/src.ndjson")?)?;
+    let detached = srcs
+        .iter()
+        .find(|row| row["id"] == json!(cits[1]))
+        .expect("detached source handle");
+    for field in ["label", "page_no", "bbox", "document_id"] {
+        assert!(detached.get(field).is_none(), "{detached}");
+    }
+    let retained = srcs
+        .iter()
+        .find(|row| row["id"] == json!(cits[0]))
+        .expect("retained source handle");
+    assert_eq!(retained["label"], "Synthetic LabNorte report 0");
+    assert_eq!(ndjson(&read(&mut zip, "ownhealth/note_quote.ndjson")?)?.len(), 1);
     Ok(())
 }
 

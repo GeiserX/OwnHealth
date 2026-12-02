@@ -194,7 +194,6 @@ async fn notes_lifecycle_current_state_quotes_and_sensitivity() -> R {
             "quotes": [{
                 "src_id": quote_src,
                 "page_no": 1,
-                "bbox": [0.1, 0.2, 0.8, 0.3],
                 "origin": "document_region",
                 "quoted_text": "Synthetic excerpt from report.",
                 "clipped": false
@@ -1552,6 +1551,18 @@ async fn cgm_flagged_note_quotes_require_wearables_scope() -> R {
 async fn deleting_profiles_keeps_quotes_from_documents_that_moved() -> R {
     let a = app().await?;
     let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let src_id: String = sqlx::query_scalar(
+        "update src set label = 'LabNorte · synthetic report' \
+         where id = (select src_id from note_quote where note_id = $1) returning id",
+    )
+    .bind(note_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let source_path = format!("/sources/{src_id}");
+    let (status, source) = req_as(&a, "alex", Method::GET, &source_path, None).await?;
+    assert_eq!(status, StatusCode::OK, "{source}");
+    assert_eq!(source["label"], "LabNorte · synthetic report");
+    assert_eq!(source["location"]["page"], 1);
     let destination = a.family.profile("sam");
     let mut move_tx = a.rt.pool.begin().await?;
     ownhealth_ingest_pdf::assign_document(
@@ -1573,6 +1584,10 @@ async fn deleting_profiles_keeps_quotes_from_documents_that_moved() -> R {
     let mut tx = a.rt.pool.begin().await?;
     delete_profile(&mut tx, destination).await?;
     tx.commit().await?;
+    let expected = req_as(&a, "alex", Method::GET, "/sources/src_neverexisted", None).await?;
+    assert_eq!(expected.0, StatusCode::NOT_FOUND);
+    let actual = req_as(&a, "alex", Method::GET, &source_path, None).await?;
+    assert_eq!(actual, expected, "deleted source exposed metadata");
     let stored: (String, Option<Uuid>, String) =
         sqlx::query_as("select src_id, document_id, quoted_text from note_quote where note_id = $1")
             .bind(note_id)
@@ -1582,7 +1597,7 @@ async fn deleting_profiles_keeps_quotes_from_documents_that_moved() -> R {
     assert_eq!(stored.2, "Synthetic excerpt.");
     let detached: bool = sqlx::query_scalar(
         "select document_id is null and extraction_run_id is null and candidate_row_id is null \
-         from src where id = $1",
+         and label is null and bbox is null and page_no is null from src where id = $1",
     )
     .bind(stored.0)
     .fetch_one(&a.rt.pool)
@@ -1637,7 +1652,7 @@ async fn concurrent_first_current_state_note_returns_conflict() -> R {
         .fetch_one(&mut *first)
         .await?;
     let perm = effective_permission(&mut first, &principal, profile_id).await?;
-    let winner = add_note(&mut first, &perm, &input, &src, None).await?;
+    let winner = add_note(&mut first, &a.rt.blobs, &perm, &input, &src, None).await?;
 
     let request = req_as(
         &a,
@@ -1740,7 +1755,7 @@ async fn list_cycle_uses_one_snapshot_and_audits_the_read_start() -> R {
 async fn note_writes_reject_cross_profile_sources() -> R {
     use ownhealth_core::Error;
     use ownhealth_core::access::{Principal, effective_permission};
-    use ownhealth_core::notes::{NoteIn, add_note, correct_note};
+    use ownhealth_core::notes::{NoteCorrection, NoteIn, add_note, correct_note};
 
     let a = app().await?;
     let (same, foreign) = scoped_manual_sources(&a).await?;
@@ -1751,14 +1766,26 @@ async fn note_writes_reject_cross_profile_sources() -> R {
     }))?;
     let mut seed = a.rt.pool.begin().await?;
     let perm = effective_permission(&mut seed, &principal, pid).await?;
-    let old = add_note(&mut seed, &perm, &input, &same, None).await?;
+    let old = add_note(&mut seed, &a.rt.blobs, &perm, &input, &same, None).await?;
     seed.commit().await?;
 
     let mut tx = a.rt.pool.begin().await?;
-    let add = add_note(&mut tx, &perm, &input, &foreign, None).await;
+    let add = add_note(&mut tx, &a.rt.blobs, &perm, &input, &foreign, None).await;
     tx.rollback().await?;
     let mut tx = a.rt.pool.begin().await?;
-    let correct = correct_note(&mut tx, &perm, old.note.id, &input, None, &foreign, "Correction").await;
+    let correct = correct_note(
+        &mut tx,
+        &a.rt.blobs,
+        &perm,
+        old.note.id,
+        NoteCorrection {
+            input: &input,
+            sensitivity_override: None,
+            reason: "Correction",
+        },
+        &foreign,
+    )
+    .await;
     tx.rollback().await?;
     assert!(
         matches!(add, Err(Error::Provenance(_))) && matches!(correct, Err(Error::Provenance(_))),
@@ -2824,20 +2851,30 @@ async fn read_summary_only_cannot_read_private_note_source_but_keeps_legacy_note
         },
     )
     .await?;
-    sqlx::query(
+    let legacy_id: Uuid = sqlx::query_scalar(
         "insert into note (profile_id, kind, body, author_kind, author_id, src_id) \
-         values ($1, 'priorities', 'Synthetic legacy priority', 'person', $2, $3)",
+         values ($1, 'priorities', 'Synthetic legacy priority', 'person', $2, $3) returning id",
     )
     .bind(a.family.profile("alex"))
     .bind(a.family.user("alex"))
     .bind(&legacy_src)
-    .execute(&mut *c)
+    .fetch_one(&mut *c)
     .await?;
     drop(c);
 
-    // Sam (read:summary only) cannot open the note endpoint or its source lookup.
+    // Sam can read legacy notes with read:summary. The private note is hidden.
     let (st, _) = req_as(&a, "sam", Method::GET, &format!("/profiles/alex/notes/{n1_id}"), None).await?;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, legacy) = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        &format!("/profiles/alex/notes/{legacy_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{legacy}");
+    assert_eq!(legacy["body"], "Synthetic legacy priority");
 
     let missing = req_as(&a, "sam", Method::GET, "/sources/src_neverexisted", None).await?;
     let hidden = req_as(&a, "sam", Method::GET, &format!("/sources/{n1_src}"), None).await?;
@@ -3092,5 +3129,276 @@ async fn clinical_detail_and_history_redact_moved_successor_reason() -> R {
         v1_row["status_reason"].is_null(),
         "clinical history leaked moved successor status_reason: {v1_row}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_note_operations_require_summary_scope() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let profile = a.family.profile("alex");
+    let sam = a.family.user("sam");
+    sqlx::query("update profile_grant set categories = array['read:records', 'write:propose'] where profile_id = $1 and user_id = $2")
+        .bind(profile)
+        .bind(sam)
+        .execute(&a.rt.pool)
+        .await?;
+    let notes_path = "/profiles/alex/notes";
+    let (status, private) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        notes_path,
+        Some(json!({
+            "kind": "note", "body": "Synthetic record note"
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{private}");
+
+    // One of each kind, since all three predate the private records API.
+    let mut legacy_ids = Vec::new();
+    for kind in ownhealth_core::notes::LEGACY_NOTE_KINDS {
+        let id: Uuid = sqlx::query_scalar(
+            "insert into note (profile_id, kind, body, author_kind, author_id) \
+             values ($1, $2, 'Synthetic legacy note', 'person', $3) returning id",
+        )
+        .bind(profile)
+        .bind(kind)
+        .bind(a.family.user("alex"))
+        .fetch_one(&a.rt.pool)
+        .await?;
+        legacy_ids.push((kind, id));
+    }
+
+    let (status, list) = req_as(&a, "sam", Method::GET, notes_path, None).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().expect("items").len(), 1, "{list}");
+    assert_eq!(list["items"][0]["id"], private["id"], "{list}");
+    for (kind, id) in &legacy_ids {
+        let filtered = format!("{notes_path}?kind={kind}");
+        let (status, list) = req_as(&a, "sam", Method::GET, &filtered, None).await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["items"], json!([]), "{list}");
+        let detail = format!("{notes_path}/{id}");
+        let (status, body) = req_as(&a, "sam", Method::GET, &detail, None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = req_as(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("{detail}/correct"),
+            Some(json!({"kind": kind, "body": "New text", "reason": "Corrected"})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = req_as(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("{detail}/retract"),
+            Some(json!({"reason": "Duplicate"})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    let mut tx = a.rt.pool.begin().await?;
+    sqlx::query("update profile_grant set categories = array['read:summary', 'write:propose'] where profile_id = $1 and user_id = $2")
+        .bind(profile)
+        .bind(sam)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (status, list) = req_as(&a, "sam", Method::GET, notes_path, None).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().expect("items").len(), 3, "{list}");
+    for (kind, id) in legacy_ids {
+        let detail = format!("{notes_path}/{id}");
+        let (status, body) = req_as(&a, "sam", Method::GET, &detail, None).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["body"], "Synthetic legacy note");
+        let (status, corrected) = req_as(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("{detail}/correct"),
+            Some(json!({"kind": kind, "body": "New text", "reason": "Corrected"})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{corrected}");
+        let corrected_id = corrected["id"].as_str().expect("corrected id");
+        let (status, body) = req_as(
+            &a,
+            "sam",
+            Method::POST,
+            &format!("{notes_path}/{corrected_id}/retract"),
+            Some(json!({"reason": "Duplicate"})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
+    use ownhealth_core::blobs::{BlobOwner, sha256_hex_to_bytes};
+
+    let a = app().await?;
+    let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let src_id: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(note_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let words = json!({"words": [
+        {"text": "Different", "x0": 11, "top": 11, "x1": 55, "bottom": 19},
+        {"text": "region", "x0": 60, "top": 11, "x1": 85, "bottom": 19},
+        {"text": "Synthetic", "x0": 11, "top": 41, "x1": 55, "bottom": 49},
+        {"text": "excerpt.", "x0": 60, "top": 40, "x1": 85, "bottom": 50},
+        {"text": "Invisible", "x0": 70, "top": 51, "x1": 95, "bottom": 59, "hidden": "tiny"}
+    ]});
+    let hash = a.rt.blobs.put_bytes(
+        BlobOwner::Profile(a.family.profile("alex")),
+        &serde_json::to_vec(&words)?,
+    )?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, words_blob, text_content) \
+         values ($1, 1, 595, 842, true, $2, 'Different region Synthetic excerpt. Invisible')",
+    )
+    .bind(doc_id)
+    .bind(sha256_hex_to_bytes(&hash)?)
+    .execute(&a.rt.pool)
+    .await?;
+    let path = || format!("/profiles/alex/notes/{note_id}/correct");
+    let payload = |bbox: [i32; 4], quoted_text: &str| {
+        json!({
+            "kind": "note", "body": "Synthetic note", "reason": "Corrected quote",
+            "quotes": [{"src_id": src_id, "page_no": 1, "bbox": bbox, "quoted_text": quoted_text}]
+        })
+    };
+    for (bbox, quote) in [
+        ([10, 10, 90, 20], "Synthetic excerpt."),
+        ([10, 39, 80, 60], "Synthetic excerpt."),
+        ([10, 39, 100, 60], "Invisible"),
+    ] {
+        // Creation accepts the same quote shape, without a correction reason.
+        let mut create = payload(bbox, quote);
+        create.as_object_mut().expect("object").shift_remove("reason");
+        let (status, body) = req_as(&a, "alex", Method::POST, "/profiles/alex/notes", Some(create)).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.to_string().contains("inside the cited bbox"), "{body}");
+        let (status, body) = req_as(&a, "alex", Method::POST, &path(), Some(payload(bbox, quote))).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    let bbox = [10, 39, 90, 51];
+    let (status, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &path(),
+        Some(payload(bbox, "Synthetic excerpt.")),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["quotes"][0]["quoted_text"], "Synthetic excerpt.");
+    assert_eq!(body["quotes"][0]["bbox"], json!([10.0, 39.0, 90.0, 51.0]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn clinical_history_batches_successor_visibility() -> R {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sqlx::ConnectOptions;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use tracing::instrument::WithSubscriber;
+    use tracing::metadata::LevelFilter;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    struct CountQueries(Arc<AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountQueries {
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(LevelFilter::WARN)
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            if event.metadata().target() == "sqlx::query" {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let mut a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let (moved_doc, _) = quoted_note(&a, "other", json!({})).await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(a.family.profile("sam"))
+        .bind(moved_doc)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "insert into src (id, profile_id, kind, document_id, page_no, actor_kind) \
+         select 'src_history_' || n, $1, 'manual', null::uuid, null::int, 'user' from generate_series(1, 100) n \
+         union all \
+         select 'src_successor_' || n, $1, \
+           case when n % 3 = 0 then 'document_region' else 'manual' end, \
+           case when n % 3 = 0 then $2 end, case when n % 3 = 0 then 1 end, 'user' \
+         from generate_series(1, 100) n",
+    )
+    .bind(alex)
+    .bind(moved_doc)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into condition (profile_id, text, src_id, fhir, status, status_reason, superseded_at) \
+         select $1, 'Baseline ' || n, 'src_history_' || n, '{}'::jsonb, 'superseded', 'Corrected ' || n, now() \
+         from generate_series(1, 100) n",
+    )
+    .bind(alex)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into condition (profile_id, text, src_id, fhir, supersedes, sensitivity) \
+         select $1, 'Successor ' || n, 'src_successor_' || n, '{}'::jsonb, p.id, \
+           case when n % 3 = 1 then array['mental_health'] else '{}'::text[] end \
+         from generate_series(1, 100) n join condition p on p.src_id = 'src_history_' || n",
+    )
+    .bind(alex)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // Emit SQLx statement events at the level the test subscriber enables.
+    let options = a._db.url.parse::<PgConnectOptions>()?.log_statements("warn".parse()?);
+    a.rt.pool = PgPoolOptions::new().connect_with(options).await?;
+    let queries = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(CountQueries(queries.clone()));
+    let (status, history) = req_as(
+        &a,
+        "sam",
+        Method::GET,
+        "/profiles/alex/records/condition?history=true",
+        None,
+    )
+    .with_subscriber(subscriber)
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let count = queries.load(Ordering::Relaxed);
+    assert!((1..85).contains(&count), "history ran {count} SQL statements");
+    let items = history["items"].as_array().expect("items");
+    for n in 1..=100 {
+        let src = format!("src_history_{n}");
+        let row = items.iter().find(|item| item["src"] == src).expect("history row");
+        let reason = if n % 3 == 2 {
+            json!(format!("Corrected {n}"))
+        } else {
+            Value::Null
+        };
+        assert_eq!(row["status_reason"], reason, "{row}");
+    }
     Ok(())
 }

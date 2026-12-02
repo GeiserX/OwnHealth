@@ -6,6 +6,8 @@
 //! GET /api/sources/{src_id}    provenance of one value (?include_text=true adds the page text)
 //! ```
 
+use std::collections::{HashMap, HashSet};
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
@@ -16,7 +18,8 @@ use ownhealth_core::access::{
     Permission, Principal, accessible_profiles, effective_permission, env_majority, majority,
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::provenance::{ResolvedSrc, resolve_src};
+use ownhealth_core::documents::files_open;
+use ownhealth_core::provenance::{ResolvedSrc, resolve_sources};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::gate::{self, Why};
 use serde_json::{Map, Value, json};
@@ -183,15 +186,16 @@ enum SourceAccess {
     Denied(Fail),
 }
 
-pub(crate) async fn source_visible(
+pub(crate) async fn visible_sources(
     conn: &mut PgConnection,
     principal: &Principal,
-    src_id: &str,
-) -> ownhealth_core::Result<bool> {
-    Ok(matches!(
-        authorize_http_source(conn, principal, src_id).await?,
-        SourceAccess::Allowed(_)
-    ))
+    src_ids: &[&str],
+) -> ownhealth_core::Result<HashSet<String>> {
+    Ok(authorize_http_sources(conn, principal, src_ids)
+        .await?
+        .into_iter()
+        .filter_map(|(id, result)| matches!(result, SourceAccess::Allowed(_)).then_some(id))
+        .collect())
 }
 
 async fn authorize_http_source(
@@ -199,72 +203,90 @@ async fn authorize_http_source(
     principal: &Principal,
     src_id: &str,
 ) -> ownhealth_core::Result<SourceAccess> {
-    let Some(resolved) = resolve_src(&mut *conn, src_id).await? else {
-        return Ok(SourceAccess::Denied(unknown_source()));
-    };
-    let Some(profile_id) = resolved.profile_id else {
-        return Ok(SourceAccess::Denied(unknown_source()));
-    };
-    let perm = match effective_permission(&mut *conn, principal, profile_id).await {
-        Ok(p) => p,
-        Err(Error::AccessDenied { .. } | Error::NotFound(_)) => {
-            return Ok(SourceAccess::Denied(unknown_source()));
-        }
-        Err(e) => return Err(e),
-    };
-    // the scope of the fact behind the source decides, as in MCP get_source (mcp.md 5.7)
-    if !gate::READ_SCOPES.iter().any(|s| perm.has(s)) {
-        return Ok(SourceAccess::Denied(unknown_source()));
-    }
-    let g = gate::genome_gate(
-        &perm,
-        ownhealth_core::access::today(),
-        majority(&mut *conn, perm.profile.household_id).await?,
-    );
-    let hidden = gate::hidden_reasons(&mut *conn, &perm, g, &[src_id.to_string()]).await?;
-    match hidden.get(src_id) {
-        Some(Why::Scope(label)) if label != "genome" => {
-            return Ok(SourceAccess::Denied(
-                Error::access_denied("insufficient_scope", format!("This needs read:{label}.")).into(),
-            ));
-        }
-        Some(_) => return Ok(SourceAccess::Denied(unknown_source())),
-        None => {}
-    }
-    let document_id = resolved
-        .src
-        .get("document_id")
+    Ok(authorize_http_sources(conn, principal, &[src_id])
+        .await?
+        .remove(src_id)
+        .unwrap_or_else(|| SourceAccess::Denied(unknown_source())))
+}
+
+fn source_uuid(fields: &Map<String, Value>, key: &str) -> Option<Uuid> {
+    fields
+        .get(key)
         .and_then(Value::as_str)
-        .and_then(|d| Uuid::parse_str(d).ok());
-    if let Some(doc_id) = document_id {
-        let Some(doc_profile_id) = resolved
-            .document
-            .as_ref()
-            .and_then(|d| d.get("profile_id"))
-            .and_then(Value::as_str)
-            .and_then(|d| Uuid::parse_str(d).ok())
-        else {
-            return Ok(SourceAccess::Denied(unknown_source()));
-        };
-        let doc_perm = match effective_permission(&mut *conn, principal, doc_profile_id).await {
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+async fn authorize_http_sources(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    src_ids: &[&str],
+) -> ownhealth_core::Result<HashMap<String, SourceAccess>> {
+    let mut by_profile: HashMap<Uuid, Vec<(String, ResolvedSrc)>> = HashMap::new();
+    for (id, resolved) in resolve_sources(conn, src_ids).await? {
+        if let Some(profile_id) = resolved.profile_id {
+            by_profile.entry(profile_id).or_default().push((id, resolved));
+        }
+    }
+    let mut results = HashMap::new();
+    for (profile_id, sources) in by_profile {
+        let perm = match effective_permission(&mut *conn, principal, profile_id).await {
             Ok(p) => p,
-            Err(Error::AccessDenied { .. } | Error::NotFound(_)) => {
-                return Ok(SourceAccess::Denied(unknown_source()));
-            }
+            Err(Error::AccessDenied { .. } | Error::NotFound(_)) => continue,
             Err(e) => return Err(e),
         };
-        if (doc_profile_id != profile_id || resolved.facts.is_empty())
-            && !super::documents::file_opens(&mut *conn, &doc_perm, doc_id).await?
-        {
-            return Ok(SourceAccess::Denied(unknown_source()));
+        // The scope of the fact behind the source decides, as in MCP get_source.
+        if !gate::READ_SCOPES.iter().any(|s| perm.has(s)) {
+            continue;
+        }
+        let g = gate::genome_gate(
+            &perm,
+            ownhealth_core::access::today(),
+            majority(&mut *conn, perm.profile.household_id).await?,
+        );
+        let ids: Vec<_> = sources.iter().map(|(id, _)| id.clone()).collect();
+        let hidden = gate::hidden_reasons(&mut *conn, &perm, g, &ids).await?;
+        let mut allowed = Vec::new();
+        let mut files = Vec::new();
+        for (id, resolved) in sources {
+            match hidden.get(&id) {
+                Some(Why::Scope(label)) if label != "genome" => {
+                    let error = Error::access_denied("insufficient_scope", format!("This needs read:{label}."));
+                    results.insert(id, SourceAccess::Denied(error.into()));
+                    continue;
+                }
+                Some(_) => continue,
+                None => {}
+            }
+            let document_id = source_uuid(&resolved.src, "document_id");
+            if let Some(doc_id) = document_id {
+                // The gate hides all sources on documents outside the source's profile.
+                let doc_profile = resolved.document.as_ref().and_then(|d| source_uuid(d, "profile_id"));
+                if doc_profile != Some(profile_id) {
+                    continue;
+                }
+                if resolved.facts.is_empty() {
+                    files.push(doc_id);
+                }
+            }
+            allowed.push((id, resolved, document_id));
+        }
+        let open = files_open(conn, &perm, &files).await?;
+        for (id, resolved, document_id) in allowed {
+            if resolved.facts.is_empty() && document_id.is_some_and(|doc| !open.contains(&doc)) {
+                continue;
+            }
+            results.insert(
+                id,
+                SourceAccess::Allowed(Box::new(AuthorizedSource {
+                    resolved,
+                    profile_id,
+                    perm: perm.clone(),
+                    document_id,
+                })),
+            );
         }
     }
-    Ok(SourceAccess::Allowed(Box::new(AuthorizedSource {
-        resolved,
-        profile_id,
-        perm,
-        document_id,
-    })))
+    Ok(results)
 }
 
 async fn redact_hidden_source_fact_reasons(
