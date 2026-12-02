@@ -136,6 +136,15 @@ async fn a_structured_correction_keeps_the_report_and_its_sensitivity() -> R {
     Ok(())
 }
 
+/// ref_low, ref_high, ref_applies, printed_ref_range, value_code
+type RangeRow = (
+    Option<Decimal>,
+    Option<Decimal>,
+    Option<serde_json::Value>,
+    Option<String>,
+    Option<String>,
+);
+
 #[tokio::test]
 async fn a_coded_correction_inherits_no_numeric_range() -> R {
     let env = Env::new().await?;
@@ -168,17 +177,14 @@ async fn a_coded_correction_inherits_no_numeric_range() -> R {
         },
     )
     .await?;
-    let (low, high, applies, code): (
-        Option<Decimal>,
-        Option<Decimal>,
-        Option<serde_json::Value>,
-        Option<String>,
-    ) = sqlx::query_as("select ref_low, ref_high, ref_applies, value_code from observation where id = $1")
-        .bind(committed.id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (low, high, applies, printed, code): RangeRow = sqlx::query_as(
+        "select ref_low, ref_high, ref_applies, printed_ref_range, value_code from observation where id = $1",
+    )
+    .bind(committed.id)
+    .fetch_one(&mut *tx)
+    .await?;
     assert_eq!(code.as_deref(), Some("266919005"));
-    assert_eq!((low, high, applies), (None, None, None));
+    assert_eq!((low, high, applies, printed), (None, None, None, None));
     Ok(())
 }
 

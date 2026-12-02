@@ -341,6 +341,74 @@ async fn lab_row_in(c: &mut PgConnection, f: &Family, lab: &str, day: &str, valu
     Ok(())
 }
 
+/// The lab name comes from the report, so a reader without read:labs never sees it, even on a row of
+/// another category that stays linked to that report (a lab result corrected into a vital sign).
+#[tokio::test]
+async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let doc: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name) \
+         values ($1, $2, $3, 'application/pdf', 1, 'lab_report', 'LabNorte') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(a.family.profile("alex"))
+    .bind(b"synthetic lab report".to_vec())
+    .fetch_one(&mut *tx)
+    .await?;
+    let n = normalize_row(
+        &mut tx,
+        &RowIn {
+            profile_id: a.family.profile("alex"),
+            printed_name: "Frecuencia cardiaca",
+            printed_value: "62",
+            printed_unit: Some("/min"),
+            printed_range: None,
+            printed_flag: None,
+            effective_at: Utc
+                .with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
+                .single()
+                .ok_or_else(|| anyhow::anyhow!("date"))?
+                .fixed_offset(),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: Some(doc),
+        },
+    )
+    .await?;
+    let mut obs = n.observation;
+    obs.category = "vital-signs".into();
+    obs.document_id = Some(doc);
+    commit_observation(
+        &mut tx,
+        &obs,
+        &SrcRef::New(SrcIn::manual(None)),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(vec!["read:vitals".to_string()])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let uri = "/profiles/alex/observations?category=vital-signs";
+    let (s, own) = get(&a, "alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{own}");
+    assert_eq!(own["items"][0]["lab"], json!("LabNorte"), "{own}");
+    let (s, other) = get(&a, "sam", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{other}");
+    let items = other["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1, "{other}");
+    assert!(items[0]["lab"].is_null(), "{other}");
+    assert!(!other.to_string().contains("LabNorte"), "{other}");
+    Ok(())
+}
+
 /// Inside one lab the last change is judged against the RCV and the person's usual level; a switch
 /// to another lab is not judged, and the answer says why.
 #[tokio::test]
