@@ -1924,3 +1924,117 @@ async fn held_fhir_family_item_with_impossible_death_age_is_rejected_when_only_n
     assert!(matches!(err, ownhealth_core::Error::Invalid(_)), "{err:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn fractional_fhir_death_age_within_elapsed_years_maps_to_family_projection() -> R {
+    use chrono::{Datelike, NaiveDate, Utc};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+
+    // Pick a birth date 16 years and ~6 months before today so completed years since birth is 16:
+    // 16.5 years is plausible, whereas rounding to 17 would exceed the elapsed-age bound.
+    let today = Utc::now().date_naive();
+    let born = NaiveDate::from_ymd_opt(today.year() - 16, 1, 1)
+        .filter(|d| today.years_since(*d) == Some(16))
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(today.year() - 17, 7, 1).expect("valid fallback date"));
+    assert_eq!(today.years_since(born), Some(16));
+
+    let fractional = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-relative-fractional-age",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "SIB"}]},
+        "bornDate": born.format("%Y-%m-%d").to_string(),
+        "deceasedAge": {"value": 16.5, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"},
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "fractional-age", "urn:labnorte", &fractional).await?;
+    assert_eq!(
+        item.payload.get("projection").and_then(Value::as_str),
+        Some("family_member"),
+        "plausible fractional age must keep an editable family_member projection: {:?}",
+        item.payload
+    );
+    assert_eq!(item.payload["member"]["death_age"], json!(16));
+
+    let created = review::accept(&mut tx, item.id, reviewer, None).await?[0];
+    let (death_age, deceased): (Option<i32>, bool) =
+        sqlx::query_as("select death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(death_age, Some(16));
+    assert!(deceased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_fhir_shared_ancestor_normalizes_deceased_before_shared_check_on_notes_edit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let profile = fam.profile("alex");
+
+    // Isolates the early `member.normalized()?` call in `accept_family_item`: `deceased` starts
+    // false while `death_age` is set, and the resource carries the shared-ancestor tag. Without
+    // early normalization before `shared_import`, `accept_family_item` takes `family::add` and
+    // leaves `ancestor_id` null instead of creating a shared ancestor.
+    let item_id = review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(fam.household_id),
+            profile_id: Some(profile),
+            payload: json!({
+                "projection": "family_member",
+                "member": {
+                    "profile_id": profile,
+                    "relationship": "FTH",
+                    "born_date": "1920-01-01",
+                    "born_year": 1920,
+                    "death_age": 80,
+                    "deceased": false,
+                    "fhir": {
+                        "resourceType": "FamilyMemberHistory",
+                        "id": "synthetic-held-shared-normalize",
+                        "meta": {"tag": [{"system": "urn:ownhealth:shared-ancestor", "code": "shared"}]},
+                        "status": "completed",
+                        "patient": {"reference": "Patient/alex-rivera"},
+                        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+                        "bornDate": "1920-01-01",
+                        "deceasedAge": {"value": 80, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"}
+                    }
+                },
+                "src": {
+                    "profile_id": profile,
+                    "kind": "fhir_import",
+                    "actor_kind": "user",
+                    "actor_id": reviewer,
+                    "label": "Synthetic FHIR import",
+                    "import_ref": "urn:labnorte/FamilyMemberHistory/synthetic-held-shared-normalize"
+                },
+                "resource_type": "FamilyMemberHistory",
+            }),
+            ..review::ReviewItemIn::default()
+        },
+    )
+    .await?;
+
+    let edits = json!({"notes": "Reviewed"});
+    let created = review::accept(&mut tx, item_id, reviewer, Some(&edits)).await?[0];
+    let (ancestor_id, deceased): (Option<Uuid>, bool) =
+        sqlx::query_as("select ancestor_id, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert!(deceased);
+    assert!(
+        ancestor_id.is_some(),
+        "expected shared ancestor to be created when early normalization sets deceased=true"
+    );
+    Ok(())
+}

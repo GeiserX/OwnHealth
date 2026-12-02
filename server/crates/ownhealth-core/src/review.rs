@@ -642,16 +642,14 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    if let Some(profile_id) = get_item(&mut *conn, item_id)
-        .await?
-        .as_ref()
-        .and_then(family_approval_profile)
-    {
-        let profile_exists: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
-            .bind(profile_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-        if profile_exists.is_none() {
+    if let Some(existing) = get_item(&mut *conn, item_id).await? {
+        if let Some(profile_id) = family_approval_profile(&existing) {
+            if !crate::access::lock_profile_for_update(&mut *conn, profile_id).await? {
+                return Err(Error::Review(format!("review item {item_id} not found")));
+            }
+        } else if let Some(profile_id) = existing.profile_id
+            && !crate::access::lock_profile_for_share(&mut *conn, profile_id).await?
+        {
             return Err(Error::Review(format!("review item {item_id} not found")));
         }
     }
@@ -771,6 +769,14 @@ pub async fn bulk_accept(
     user_id: Uuid,
     min_row_conf: f64,
 ) -> Result<Vec<Uuid>> {
+    if let Some(profile_id) = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten()
+    {
+        crate::access::lock_profile_for_share(&mut *conn, profile_id).await?;
+    }
     let mut ids = Vec::new();
     for item in bulk_candidates(conn, document_id, min_row_conf).await? {
         accept(&mut *conn, item.id, user_id, None).await?;

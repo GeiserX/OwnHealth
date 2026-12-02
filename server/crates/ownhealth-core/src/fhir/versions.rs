@@ -104,6 +104,8 @@ pub async fn resource_versions(
     Ok(query.fetch_all(conn).await?)
 }
 
+/// Callers must already hold the `profile` row lock in the strongest mode the transaction will need
+/// (`lock_profile_for_update` or `lock_profile_for_share`) before calling `lock_versions`.
 pub async fn lock_versions(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
     // Concurrent imports and approvals must see each other's committed versions, including
     // when both start with no current row. One lock per profile covers the whole bundle.

@@ -98,6 +98,13 @@ pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>,
     } else {
         None
     };
+    if let Some(pid) = approved_profile.or_else(|| {
+        (!py::truthy(job.payload.get("document_id")))
+            .then(|| uuid_field(&job.payload, "profile_id").ok())
+            .flatten()
+    }) {
+        ownhealth_core::access::lock_profile_for_update(&mut tx, pid).await?;
+    }
     let doc = document_for(&mut tx, &ctx.blobs, &job.payload, mime, "fhir").await?;
     let summary = crate::fhir::import_fhir_for_profile(&mut tx, &ctx.blobs, doc, approved_profile)
         .await

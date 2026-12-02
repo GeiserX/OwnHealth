@@ -2581,3 +2581,226 @@ async fn approving_gedcom_proposal_while_deleting_profile_does_not_deadlock() ->
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn approving_family_item_and_held_fhir_condition_on_same_profile_does_not_deadlock() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document, mark_reviewed_ingest};
+    use ownhealth_core::review;
+    use ownhealth_ingest_structured::fhir::import_fhir;
+    use std::time::Duration;
+
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let reviewer = a.family.user("alex");
+    let household = a.family.household_id;
+
+    let bundle = json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+            {
+                "fullUrl": "urn:labnorte:Patient/alex-rivera",
+                "resource": {
+                    "resourceType": "Patient",
+                    "id": "alex-rivera",
+                    "name": [{"family": "Rivera", "given": ["Alex"]}],
+                    "birthDate": "1986-04-12"
+                }
+            },
+            {
+                "fullUrl": "urn:labnorte:Condition/synthetic-cond-lock-order",
+                "resource": {
+                    "resourceType": "Condition",
+                    "id": "synthetic-cond-lock-order",
+                    "clinicalStatus": {
+                        "coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]
+                    },
+                    "code": {"text": "Synthetic seasonal rhinitis"},
+                    "subject": {"reference": "Patient/alex-rivera"}
+                }
+            },
+            {
+                "fullUrl": "urn:labnorte:FamilyMemberHistory/synthetic-fam-lock-order",
+                "resource": {
+                    "resourceType": "FamilyMemberHistory",
+                    "id": "synthetic-fam-lock-order",
+                    "status": "completed",
+                    "patient": {"reference": "Patient/alex-rivera"},
+                    "relationship": {
+                        "coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]
+                    },
+                    "bornDate": "1930",
+                    "deceasedAge": {"value": 75, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"}
+                }
+            }
+        ]
+    });
+    let bytes = serde_json::to_vec(&bundle)?;
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+    let mut tx_setup = a.db.pool.begin().await?;
+    let doc = create_document(
+        &mut tx_setup,
+        &NewDocument {
+            filename: Some("lock-order-bundle.json"),
+            channel: "fhir",
+            ..NewDocument::upload(
+                household,
+                Some(profile),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    mark_reviewed_ingest(&mut tx_setup, doc.id).await?;
+    import_fhir(&mut tx_setup, &a.rt.blobs, doc.id).await?;
+    let items: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "select id, kind, payload->>'projection' from review_item where document_id = $1 and status = 'open'",
+    )
+    .bind(doc.id)
+    .fetch_all(&mut *tx_setup)
+    .await?;
+    tx_setup.commit().await?;
+
+    let fam_item = items
+        .iter()
+        .find(|(_, kind, proj)| kind == "fhir_unmapped" && proj.as_deref() == Some("family_member"))
+        .map(|(id, _, _)| *id)
+        .ok_or_else(|| anyhow::anyhow!("missing held family item: {items:?}"))?;
+    let cond_item = items
+        .iter()
+        .find(|(_, kind, proj)| kind == "fhir_unmapped" && proj.as_deref() == Some("record"))
+        .map(|(id, _, _)| *id)
+        .ok_or_else(|| anyhow::anyhow!("missing held condition item: {items:?}"))?;
+
+    // Hold profile FOR NO KEY UPDATE in tx_fam (as family approval does first), then start the
+    // held FHIR Condition approval concurrently. If Condition approval takes lock_versions before
+    // locking profile, it will hold lock_versions and block on profile FOR SHARE inside
+    // reviewed_version, deadlocking when tx_fam calls review::accept -> lock_versions.
+    let mut tx_fam = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(profile)
+        .fetch_one(&mut *tx_fam)
+        .await?;
+
+    let pool = a.db.pool.clone();
+    let mut approve_cond = tokio::spawn(async move {
+        let mut tx_cond = pool.begin().await?;
+        let ids = review::accept(&mut tx_cond, cond_item, reviewer, None).await?;
+        tx_cond.commit().await?;
+        Ok::<_, anyhow::Error>(ids)
+    });
+    tokio::select! {
+        result = &mut approve_cond => anyhow::bail!("Condition approval completed ahead of profile lock: {:?}", result?),
+        waiting = wait_for_any_lock_wait(&a.db.pool, blocker) => waiting?,
+    }
+
+    let fam_ids = review::accept(&mut tx_fam, fam_item, reviewer, None).await?;
+    tx_fam.commit().await?;
+    assert_eq!(fam_ids.len(), 1);
+
+    let cond_ids = tokio::time::timeout(Duration::from_secs(5), approve_cond).await???;
+    assert_eq!(cond_ids.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn importing_fhir_file_while_deleting_profile_does_not_deadlock() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_ingest_structured::fhir::import_fhir;
+    use std::time::Duration;
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let household = a.family.household_id;
+
+    let bundle = json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+            {
+                "fullUrl": "urn:labnorte:Patient/alex-rivera",
+                "resource": {
+                    "resourceType": "Patient",
+                    "id": "alex-rivera",
+                    "name": [{"family": "Rivera", "given": ["Alex"]}],
+                    "birthDate": "1986-04-12"
+                }
+            },
+            {
+                "fullUrl": "urn:labnorte:FamilyMemberHistory/synthetic-import-delete-order",
+                "resource": {
+                    "resourceType": "FamilyMemberHistory",
+                    "id": "synthetic-import-delete-order",
+                    "status": "completed",
+                    "patient": {"reference": "Patient/alex-rivera"},
+                    "relationship": {
+                        "coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]
+                    },
+                    "bornDate": "1930",
+                    "deceasedAge": {"value": 75, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"}
+                }
+            }
+        ]
+    });
+    let bytes = serde_json::to_vec(&bundle)?;
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+    let mut tx_setup = a.db.pool.begin().await?;
+    let doc = create_document(
+        &mut tx_setup,
+        &NewDocument {
+            filename: Some("import-delete-order.json"),
+            channel: "fhir",
+            ..NewDocument::upload(
+                household,
+                Some(profile),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    tx_setup.commit().await?;
+
+    let mut tx_del = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(profile)
+        .fetch_one(&mut *tx_del)
+        .await?;
+
+    let pool = a.db.pool.clone();
+    let blobs = a.rt.blobs.clone();
+    let doc_id = doc.id;
+    let mut import_task = tokio::spawn(async move {
+        let mut tx_imp = pool.begin().await?;
+        let res = import_fhir(&mut tx_imp, &blobs, doc_id).await;
+        if res.is_ok() {
+            tx_imp.commit().await?;
+        }
+        Ok::<_, anyhow::Error>(res)
+    });
+    tokio::select! {
+        result = &mut import_task => anyhow::bail!("FHIR import completed ahead of profile deletion: {:?}", result?),
+        waiting = wait_for_any_lock_wait(&a.db.pool, blocker) => waiting?,
+    }
+
+    ownhealth_auth::household::delete_profile(&mut tx_del, profile).await?;
+    tx_del.commit().await?;
+
+    let res = tokio::time::timeout(Duration::from_secs(5), import_task).await???;
+    match res {
+        Ok(summary) => assert_eq!(
+            summary.reasons.get("not_assigned_or_retracted"),
+            Some(&1),
+            "expected skipped summary after profile deletion, got {summary:?}"
+        ),
+        Err(ownhealth_core::Error::NotFound(_)) => {}
+        Err(other) => anyhow::bail!("expected skipped summary or NotFound after profile deletion, got {other:?}"),
+    }
+    Ok(())
+}

@@ -691,12 +691,33 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let document_id = document_id.unwrap_or_default();
 
     let mut tx = rt.pool.begin().await?;
+    // Lock the profile FOR SHARE before the document FOR SHARE, then verify the owner under lock.
+    let hint_profile: Option<Uuid> =
+        sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
+            .bind(document_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    let Some(hint_profile) = hint_profile else {
+        return Err(Fail::Api(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "No such document.",
+        )));
+    };
+    if !ownhealth_core::access::lock_profile_for_share(&mut tx, hint_profile).await? {
+        return Err(Fail::Api(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "No such document.",
+        )));
+    }
     // Keep the source owner and category stable until every selected row is decided.
     let profile: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from document where id = $1 for share")
         .bind(document_id)
         .fetch_optional(&mut *tx)
         .await?;
-    let Some(Some(profile_id)) = profile else {
+    let Some(Some(profile_id)) = profile.filter(|p| *p == Some(hint_profile)) else {
         return Err(Fail::Api(ApiError::new(
             StatusCode::NOT_FOUND,
             "not_found",

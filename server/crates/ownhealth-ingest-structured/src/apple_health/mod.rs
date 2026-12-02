@@ -230,6 +230,7 @@ pub async fn import_apple_health(
         return Ok(fhir::summary_from(done));
     }
     let profile_id = profile_id.ok_or_else(|| Error::Invalid("the document has no profile".into()))?;
+    ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("unknown profile {profile_id}")))?;

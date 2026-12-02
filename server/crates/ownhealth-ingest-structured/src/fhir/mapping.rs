@@ -1103,7 +1103,7 @@ fn recorded_decision(r: &Value) -> (Option<String>, Option<String>, Option<Naive
 
 // ------------------------------------------------------------- family (v0.3) ----
 
-/// An age in years (`Age`: unit `a`), rounded to whole years.
+/// An age in years (`Age`: unit `a`), floored to completed whole years to match `years_since`.
 fn years(v: Option<&Value>) -> Option<i32> {
     let v = v?;
     let unit = v
@@ -1115,7 +1115,7 @@ fn years(v: Option<&Value>) -> Option<i32> {
         return None;
     }
     let n = v.get("value")?.as_f64()?;
-    (0.0..=130.0).contains(&n).then(|| n.round() as i32)
+    (0.0..=130.0).contains(&n).then(|| n.floor() as i32)
 }
 
 /// FamilyMemberHistory -> one relative. The relationship must be an HL7 v3 RoleCode family code we

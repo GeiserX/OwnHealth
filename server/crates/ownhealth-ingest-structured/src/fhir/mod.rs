@@ -45,7 +45,7 @@ use ownhealth_normalize as normalize;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::py::{self, truthy};
@@ -229,14 +229,48 @@ pub(crate) async fn import_fhir_for_profile(
     document_id: Uuid,
     approved_profile: Option<Uuid>,
 ) -> Result<ImportSummary> {
-    let (profile_id, sha, mime, filename, flags, active): (Option<Uuid>, String, String, Option<String>, Value, bool) =
-        sqlx::query_as(
+    // Lock the profile row FOR NO KEY UPDATE before locking the document row FOR UPDATE
+    // so concurrent profile deletion follows the same profile-before-document lock order.
+    let mut locked_profile: Option<Uuid> = None;
+    let mut hint = approved_profile;
+    type FhirDocRow = (Option<Uuid>, String, String, Option<String>, Value, bool);
+    let (profile_id, sha, mime, filename, flags, active): FhirDocRow = loop {
+        if hint.is_none() {
+            hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
+                .bind(document_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten();
+        }
+        if let Some(pid) = hint
+            && locked_profile != Some(pid)
+        {
+            ownhealth_core::access::lock_profile_for_update(&mut *conn, pid).await?;
+            locked_profile = Some(pid);
+        }
+        let mut sp = conn.begin().await?;
+        let row: Option<FhirDocRow> = sqlx::query_as(
             "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags, status = 'active'
-             from document where id = $1 for update",
+                 from document where id = $1 for update",
         )
         .bind(document_id)
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *sp)
         .await?;
+        let Some(row) = row else {
+            sp.commit().await?;
+            let mut summary = ImportSummary::new(document_id.to_string());
+            summary.reasons.insert("not_assigned_or_retracted".into(), 1);
+            return Ok(summary);
+        };
+        if approved_profile.is_none() && row.0.is_some() && row.0 != locked_profile {
+            let next = row.0;
+            sp.rollback().await?;
+            hint = next;
+            continue;
+        }
+        sp.commit().await?;
+        break row;
+    };
     if !active || approved_profile.is_some() && profile_id != approved_profile {
         let mut summary = ImportSummary::new(document_id.to_string());
         summary.reasons.insert("not_assigned_or_retracted".into(), 1);
@@ -460,6 +494,7 @@ pub(crate) async fn import_pull_with_identity(
         .await?;
     let profile_id =
         profile_id.ok_or_else(|| Error::Invalid("a pull is stored on the profile of its connection".into()))?;
+    ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
     let (kind, label, source_profile, issuer): (String, String, Option<Uuid>, Option<String>) =
         sqlx::query_as("select kind, label, profile_id, config#>>'{endpoints,issuer}' from source where id = $1")
             .bind(source_id)
@@ -654,6 +689,7 @@ async fn import_with(
         }
     }
 
+    ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
     let issuer = issuer_key(entries);
     sqlx::query(
         "update document set flags = flags || jsonb_build_object('fhir_issuer', cast($1 as text)) where id = $2",
@@ -662,12 +698,6 @@ async fn import_with(
     .bind(document_id)
     .execute(&mut *conn)
     .await?;
-    if entries.iter().any(|e| e.rtype() == "FamilyMemberHistory") {
-        sqlx::query("select 1 from profile where id = $1 for no key update")
-            .bind(profile.id)
-            .execute(&mut *conn)
-            .await?;
-    }
     lock_versions(&mut *conn, profile.id).await?;
     let mut run = Run {
         profile,
@@ -1665,10 +1695,7 @@ async fn accept_family_item(
     };
     let src = SrcRef::New(held_src(payload, user_id)?);
     let shared_import = member.deceased && received.get("fhir").is_some_and(family::ancestors::tagged);
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(member.profile_id)
-        .execute(&mut *conn)
-        .await?;
+    ownhealth_core::access::lock_profile_for_update(&mut *conn, member.profile_id).await?;
     lock_versions(conn, member.profile_id).await?;
     let version = held_version(conn, item, user_id, family::TABLE, received.get("fhir"), None, edited).await?;
     let committed = match version {
