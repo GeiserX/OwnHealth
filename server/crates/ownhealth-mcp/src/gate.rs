@@ -295,29 +295,27 @@ pub(crate) async fn hidden_reasons_for(
         need(&mut out, &sid, "read:genome");
     }
 
-    let rows: Vec<(String, Uuid, Vec<String>)> =
-        sqlx::query_as("select src_id, profile_id, sensitivity from family_member where src_id = any($1)")
-            .bind(&ids)
-            .fetch_all(&mut *conn)
-            .await?;
-    for (sid, profile_id, sensitivity) in rows {
-        if profile_id != pid {
-            hide(&mut out, &sid, Why::Foreign);
-        }
-        need(&mut out, &sid, "read:records");
-        if !sensitivity.is_empty() && !perm.may_read_sensitive("read:records") {
-            hide(&mut out, &sid, Why::Sensitive);
-        }
-    }
-
-    let rows: Vec<(String, Uuid, bool)> = sqlx::query_as(
-        "select e.src_id, e.profile_id,          (cardinality(f.sensitivity) > 0 or coalesce(cardinality(t.sensitivity), 0) > 0) as sensitive          from family_edge e          join family_member f on f.id = e.from_member_id          left join family_member t on t.id = e.to_member_id          where e.src_id = any($1)",
+    let relatives: Vec<(String, Uuid, bool, bool)> = sqlx::query_as(
+        "select src_id, profile_id, sensitive, unavailable from family_member_access where src_id = any($1)
+         union all
+         select src_id, profile_id, sensitive, unavailable from family_ancestor_revision_access where src_id = any($1)",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
-    for (sid, profile_id, sensitive) in rows {
-        if profile_id != pid {
+    let edges: Vec<(String, Uuid, bool, bool)> = sqlx::query_as(
+        "select e.src_id, e.profile_id, f.sensitive or coalesce(t.sensitive, false),
+             f.unavailable or coalesce(t.unavailable, false)
+         from family_edge e
+         join family_member_access f on f.id = e.from_member_id
+         left join family_member_access t on t.id = e.to_member_id
+         where e.src_id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (sid, profile_id, sensitive, unavailable) in relatives.into_iter().chain(edges) {
+        if profile_id != pid || unavailable {
             hide(&mut out, &sid, Why::Foreign);
         }
         need(&mut out, &sid, "read:records");

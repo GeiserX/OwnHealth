@@ -69,11 +69,6 @@ fn normalizer() -> Normalizer {
     NORMALIZER.read().ok().and_then(|g| *g).unwrap_or(lane_a)
 }
 
-// ---------------------------------------------------------------- retract ----
-
-/// `ingest/retract.py retract_document_facts(conn, document_id, reason)`, lane C's.
-pub use ownhealth_ingest_structured::retract::retract_document_facts;
-
 // ------------------------------------------------------------------ import ----
 
 struct Doc {
@@ -1090,6 +1085,23 @@ pub(crate) async fn accept_amended(
     Ok(vec![committed.id])
 }
 
+/// The destination of a document identity approval, shared with its authorization check.
+pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Result<Option<Uuid>> {
+    let edited = edits
+        .and_then(|e| e.get("profile_id"))
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| Error::Invalid("edits.profile_id must be a string".into()))
+        })
+        .transpose()?;
+    Ok(edited
+        .filter(|s| !s.is_empty())
+        .or_else(|| item.payload["suggested_profile_id"].as_str())
+        .and_then(|s| Uuid::parse_str(s).ok()))
+}
+
 /// Accepting the suggestion moves the document to the profile named on its pages and re-imports it.
 pub(crate) async fn accept_identity(
     conn: &mut PgConnection,
@@ -1098,13 +1110,7 @@ pub(crate) async fn accept_identity(
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    let edited = edits
-        .and_then(|e| e.get("profile_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let target = edited
-        .or_else(|| item.payload["suggested_profile_id"].as_str())
-        .and_then(|s| Uuid::parse_str(s).ok())
+    let target = identity_destination(item, edits)?
         .ok_or_else(|| Error::Invalid("document_identity item without a profile".into()))?;
     let document_id = item
         .document_id
@@ -1199,7 +1205,12 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
-    retract_document_facts(&mut *conn, document_id, "document moved to another profile").await?;
+    ownhealth_ingest_structured::retract::retract_for_document_move(
+        &mut *conn,
+        document_id,
+        "document moved to another profile",
+    )
+    .await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)

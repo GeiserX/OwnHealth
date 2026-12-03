@@ -1245,3 +1245,33 @@ async fn observation_timing_distinguishes_date_only_exact_and_unspecified() -> R
     assert_eq!(fixed_row.effective_at_with_offset(), Some(corrected.effective_at));
     Ok(())
 }
+
+#[tokio::test]
+async fn shared_family_foreign_keys_and_blob_lookup_are_indexed() -> R {
+    let db = TestDb::new().await?;
+    let missing: Vec<String> = sqlx::query_scalar(
+        "with required as (
+            select conrelid as tab, conkey as cols, conname::text as label
+            from pg_constraint
+            where contype = 'f' and (conrelid in (
+                'family_member_document'::regclass, 'family_ancestor'::regclass,
+                'family_ancestor_editor'::regclass, 'family_ancestor_revision'::regclass,
+                'family_ancestor_document'::regclass
+            ) or conname = 'family_member_ancestor_id_fkey')
+            union all
+            select attrelid, array[attnum], attname::text from pg_attribute
+            where attrelid = 'family_ancestor_document'::regclass and attname = 'blob_sha256'
+         )
+         select r.label from required r where not exists (
+             select 1 from pg_index i
+             where i.indrelid = r.tab and i.indisvalid and i.indpred is null
+               and (i.indkey[0:cardinality(r.cols)-1]::smallint[] @> r.cols
+                    or (i.indisunique and i.indnkeyatts < cardinality(r.cols)
+                        and r.cols @> i.indkey[0:i.indnkeyatts-1]::smallint[]))
+         ) order by r.label",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert!(missing.is_empty(), "missing non-partial indexes: {missing:?}");
+    Ok(())
+}

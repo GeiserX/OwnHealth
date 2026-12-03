@@ -291,6 +291,27 @@ pub async fn resolve_src(conn: &mut PgConnection, src_id: &str) -> Result<Option
             facts.push(m);
         }
     }
+    // A revision source describes the link present when the correction was made. A later relink
+    // has its own provenance and is never part of that historical source.
+    for row in sqlx::query(
+        "select m.id, m.profile_id,
+                case when m.status = 'current' and r.id <> a.revision_id then 'superseded' else m.status end as status,
+                m.status_reason
+         from family_ancestor_revision r
+         join family_ancestor a on a.id = r.ancestor_id
+         join src s on s.id = r.src_id
+         join profile p on p.id = s.profile_id and p.household_id = a.household_id
+         join family_member m on m.id = r.source_member_id and m.ancestor_id = a.id and m.profile_id = p.id
+         where r.src_id = $1",
+    )
+    .bind(src_id)
+    .fetch_all(&mut *conn)
+    .await?
+    {
+        let mut fact = row_to_json(&row)?;
+        fact.insert("table".into(), Value::String(crate::family::TABLE.into()));
+        facts.push(fact);
+    }
     let document = match uuid_of(src.get("document_id")) {
         Some(d) => sqlx::query(
             "select id, profile_id, doc_type, mime, pages, provider_name, report_status, collected_at, reported_at, \

@@ -693,6 +693,11 @@ pub async fn set_identity(
 pub const BLOB_COLUMNS: &[(&str, &[&str], &str)] = &[
     ("document", &["blob_sha256"], "profile_id = $1"),
     (
+        "family_ancestor_document",
+        &["blob_sha256"],
+        "staged_profile_id = $1 and revoked_at is null",
+    ),
+    (
         "document_page",
         &["words_blob", "image_blob"],
         "document_id in (select id from document where profile_id = $1)",
@@ -761,7 +766,7 @@ fn owned(table: &str) -> &'static str {
 }
 
 /// The job that retries removing the files a profile delete could not remove at once.
-pub const UNLINK_JOB: &str = "blobs.unlink";
+pub use ownhealth_core::blobs::UNLINK_JOB;
 /// Blob columns that never belong to one profile, so a profile delete leaves them alone. None yet.
 pub const HOUSEHOLD_BLOB_COLUMNS: &[(&str, &str)] = &[];
 /// `profile_key` is not deleted but shredded (`keys::shred`), so a key write that races the delete
@@ -857,7 +862,12 @@ pub async fn held_by(conn: &mut PgConnection, profile_id: Uuid, sha: &str) -> Re
 pub async fn still_referenced(conn: &mut PgConnection, sha: &[u8]) -> Result<bool> {
     for (table, cols, _) in BLOB_COLUMNS {
         let cond: Vec<String> = cols.iter().map(|c| format!("{c} = $1")).collect();
-        let sql = format!("select 1 from {table} where {} limit 1", cond.join(" or "));
+        let live = if *table == "family_ancestor_document" {
+            "and revoked_at is null"
+        } else {
+            ""
+        };
+        let sql = format!("select 1 from {table} where ({}) {live} limit 1", cond.join(" or "));
         let hit: Option<i32> = sqlx::query_scalar(AssertSqlSafe(sql))
             .bind(sha)
             .fetch_optional(&mut *conn)
@@ -881,9 +891,9 @@ pub struct Deleted {
     pub unlink_job: Option<i64>,
     /// The household's folder inboxes, read before the delete: their folders may hold the profile's files.
     pub folders: Vec<FolderInbox>,
-    /// The mail held on the profile's own mailbox or released into it, gone with the profile: the
-    /// caller removes their sealed item folders after the commit (their keys went in the delete).
-    pub mail: Vec<Uuid>,
+    /// The caller removes these sealed folders after commit. Their keys are shredded with the
+    /// profile's mail and staged ancestor evidence.
+    pub pending: Vec<Uuid>,
 }
 
 /// A folder inbox's settings, and whether it was the deleted profile's own (its root files were the
@@ -909,6 +919,7 @@ impl Deleted {
 /// The audit log keeps its events (ids only, no payloads). Tokens drop the profile; a token left with
 /// no profile is deleted.
 pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthResult<Deleted> {
+    let ancestors = ownhealth_core::family::ancestors::lock_profile_links_for_delete(&mut *conn, profile_id).await?;
     let candidates = profile_blobs(&mut *conn, profile_id).await?;
     // The credentials the profile's inboxes keep (a mailbox password, a Nightscout token) and the PDF
     // passwords of the sender rules that file mail to it, as removing the inbox does: the source and
@@ -956,10 +967,17 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
         .execute(&mut *conn)
         .await?
         .rows_affected();
-    // a held mail's raw message is sealed under the mail's own key: the key goes with the row, and the
-    // caller removes the folder after the commit (`Deleted::mail`); the retry job removes any of those
-    // folders that stays (its payload lists them)
-    keys::shred_pending(&mut *conn, &mail).await.map_err(Error::from)?;
+    // An adopted evidence row belongs to the shared ancestor. Only unadopted uploads use this
+    // staging profile. The delete returns their key IDs before the profile cascade can remove them.
+    let staged: Vec<Uuid> =
+        sqlx::query_scalar("delete from family_ancestor_document where staged_profile_id = $1 returning id")
+            .bind(profile_id)
+            .fetch_all(&mut *conn)
+            .await?;
+    let staged_count = staged.len() as u64;
+    let mut pending = mail;
+    pending.extend(staged);
+    keys::shred_pending(&mut *conn, &pending).await.map_err(Error::from)?;
     // A Paperless tag rule that files to the profile goes; the household inbox keeps its other rules. The
     // settings route takes any id form `Uuid::parse_str` reads (hyphens or not, braces, a URN), so the
     // value is compared without those; a value that is no id at all stays and never stops the delete.
@@ -974,10 +992,11 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     .bind(profile_id.simple().to_string())
     .execute(&mut *conn)
     .await?;
-    let household_id: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
-        .bind(profile_id)
-        .fetch_one(&mut *conn)
-        .await?;
+    let (household_id, profile_user): (Uuid, Option<Uuid>) =
+        sqlx::query_as("select household_id, user_id from profile where id = $1")
+            .bind(profile_id)
+            .fetch_one(&mut *conn)
+            .await?;
     // The folder inboxes whose folders hold the profile's files: the caller removes them after the commit.
     let folders: Vec<(Value, bool)> = sqlx::query_as(
         "select s.config, coalesce(s.profile_id = $1, false) from source s join profile p \
@@ -996,7 +1015,10 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     .execute(&mut *conn)
     .await?;
     let mut todo = profile_tables(&mut *conn).await?;
-    let mut counts: Vec<(String, u64)> = vec![("quarantine_item".into(), held)];
+    let mut counts: Vec<(String, u64)> = vec![
+        ("quarantine_item".into(), held),
+        ("family_ancestor_document".into(), staged_count),
+    ];
     while !todo.is_empty() {
         let mut failed = Vec::new();
         for table in &todo {
@@ -1086,6 +1108,11 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
         .bind(profile_id)
         .execute(&mut *conn)
         .await?;
+    let withdrawn_editors: Vec<_> = profile_user
+        .into_iter()
+        .flat_map(|user| ancestors.iter().map(move |&ancestor| (ancestor, user)))
+        .collect();
+    ownhealth_core::family::ancestors::prune_links(&mut *conn, &ancestors, household_id, &withdrawn_editors).await?;
     let mut orphans = Vec::new();
     for sha in candidates {
         if !still_referenced(&mut *conn, &sha).await? {
@@ -1100,8 +1127,8 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     let unlink_job = enqueue(
         &mut *conn,
         UNLINK_JOB,
-        // the household, so a retry that runs out of attempts shows in its review queue
-        &json!({"household_id": household_id, "profile_id": profile_id, "blobs": orphans, "mail": mail}),
+        // The household owns the review item. The existing "mail" key lists pending blob owners.
+        &json!({"household_id": household_id, "profile_id": profile_id, "blobs": orphans, "mail": pending}),
         EnqueueOptions {
             run_after: Some(chrono::Utc::now() + chrono::Duration::seconds(60)),
             ..EnqueueOptions::default()
@@ -1117,7 +1144,7 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
             .into_iter()
             .map(|(config, own)| FolderInbox { config, own })
             .collect(),
-        mail,
+        pending,
     })
 }
 
@@ -1135,8 +1162,8 @@ async fn unlink_job(ctx: JobContext, job: Job) -> HandlerResult {
         .and_then(Value::as_str)
         .and_then(|p| Uuid::parse_str(p).ok());
     let owner = profile.map_or(BlobOwner::Reference, BlobOwner::Profile);
-    // the held mail that went with the profile: their keys went in the delete
-    let mail: Vec<Uuid> = job
+    // Pending folders whose keys went with the profile.
+    let pending: Vec<Uuid> = job
         .payload
         .get("mail")
         .and_then(Value::as_array)
@@ -1163,9 +1190,9 @@ async fn unlink_job(ctx: JobContext, job: Job) -> HandlerResult {
         tracing::warn!(error = %e, "removing a deleted profile's sealed files failed again");
         failed += 1;
     }
-    for item in &mail {
-        if let Err(e) = ctx.blobs.forget_pending(*item) {
-            tracing::warn!(error = %e, "removing a deleted held mail's sealed files failed again");
+    for item in pending {
+        if let Err(e) = ctx.blobs.forget_pending(item) {
+            tracing::warn!(error = %e, "removing a deleted pending blob folder failed again");
             failed += 1;
         }
     }

@@ -926,7 +926,7 @@ async fn delete_profile_now(rt: &Runtime, p: &Principal, profile_id: Uuid, slug:
     }
     // The profile's key went with its rows, so its sealed files no longer open; the rest of them (a
     // file another profile also holds, which keeps its own copy) go with the profile's folder, and the
-    // folders of its held mail go too (their keys went in the delete). When a folder stays, or the
+    // folders of its held mail and staged ancestor evidence go too. When a folder stays, or the
     // keyring above was not written, the retry job stays whole and finishes it.
     let mut folder_left = guard.is_none() || keyring_left;
     if guard.is_some() {
@@ -934,9 +934,9 @@ async fn delete_profile_now(rt: &Runtime, p: &Principal, profile_id: Uuid, slug:
             tracing::warn!(error = %e, "removing the profile's sealed files failed; they no longer open, a job retries it");
             folder_left = true;
         }
-        for mail in &result.mail {
-            if let Err(e) = rt.blobs.forget_pending(*mail) {
-                tracing::warn!(error = %e, "removing a held mail's sealed files failed; they no longer open, a job retries it");
+        for item in &result.pending {
+            if let Err(e) = rt.blobs.forget_pending(*item) {
+                tracing::warn!(error = %e, "removing a pending blob folder failed; they no longer open, a job retries it");
                 folder_left = true;
             }
         }

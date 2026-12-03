@@ -33,7 +33,7 @@ use ownhealth_core::access::{Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
-    ResourceIdentity, Version, lock_versions, reference_pattern, resource_versions, reviewed_version,
+    ResourceIdentity, ResourceVersion, Version, lock_versions, reference_pattern, resource_versions, reviewed_version,
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::ObservationIn;
@@ -229,14 +229,19 @@ pub(crate) async fn import_fhir_for_profile(
     document_id: Uuid,
     approved_profile: Option<Uuid>,
 ) -> Result<ImportSummary> {
-    let (profile_id, sha, mime, filename, flags, active): (Option<Uuid>, String, String, Option<String>, Value, bool) =
-        sqlx::query_as(
-            "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags, status = 'active'
-             from document where id = $1 for update",
-        )
-        .bind(document_id)
-        .fetch_one(&mut *conn)
-        .await?;
+    let Some(doc) = crate::jobs::lock_profile_then_document(&mut *conn, document_id, approved_profile).await? else {
+        let mut summary = ImportSummary::new(document_id.to_string());
+        summary.reasons.insert("not_assigned_or_retracted".into(), 1);
+        return Ok(summary);
+    };
+    let (profile_id, sha, mime, filename, flags, active) = (
+        doc.profile_id,
+        doc.sha,
+        doc.mime,
+        doc.filename,
+        doc.flags,
+        doc.status == "active",
+    );
     if !active || approved_profile.is_some() && profile_id != approved_profile {
         let mut summary = ImportSummary::new(document_id.to_string());
         summary.reasons.insert("not_assigned_or_retracted".into(), 1);
@@ -460,6 +465,7 @@ pub(crate) async fn import_pull_with_identity(
         .await?;
     let profile_id =
         profile_id.ok_or_else(|| Error::Invalid("a pull is stored on the profile of its connection".into()))?;
+    ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
     let (kind, label, source_profile, issuer): (String, String, Option<Uuid>, Option<String>) =
         sqlx::query_as("select kind, label, profile_id, config#>>'{endpoints,issuer}' from source where id = $1")
             .bind(source_id)
@@ -654,6 +660,7 @@ async fn import_with(
         }
     }
 
+    ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
     let issuer = issuer_key(entries);
     sqlx::query(
         "update document set flags = flags || jsonb_build_object('fhir_issuer', cast($1 as text)) where id = $2",
@@ -663,6 +670,7 @@ async fn import_with(
     .execute(&mut *conn)
     .await?;
     lock_versions(&mut *conn, profile.id).await?;
+    family::ancestors::lock_document_moves(conn, document_id).await?;
     let mut run = Run {
         profile,
         document_id,
@@ -828,7 +836,7 @@ impl Run<'_> {
         resource: &Value,
         medicine: Option<(&str, Option<&str>)>,
         checks: &mut Vec<Check>,
-    ) -> Result<(bool, Option<Uuid>)> {
+    ) -> Result<(bool, Option<ResourceVersion>)> {
         if self.pending(&mut *conn, tail).await? {
             return Ok((true, None));
         }
@@ -855,14 +863,15 @@ impl Run<'_> {
         if existing.iter().any(|version| version.same_issuer && version.same_json) {
             return Ok((true, None));
         }
-        if let Some(version) = existing.iter().find(|version| version.same_issuer) {
+        let same_resource_elsewhere = existing.iter().any(|version| version.same_json);
+        if let Some(version) = existing.into_iter().find(|version| version.same_issuer) {
             checks.push(Check {
                 detail: Some("changed since import".into()),
                 ..Check::fail("upstream_version", "conflict")
             });
-            return Ok((false, Some(version.id)));
+            return Ok((false, Some(version)));
         }
-        if existing.iter().any(|version| version.same_json) {
+        if same_resource_elsewhere {
             return Ok((true, None));
         }
         Ok((false, None))
@@ -1205,7 +1214,7 @@ impl Run<'_> {
         let mut extra = Map::new();
         extra.insert("json_pointer".into(), json!(e.pointer));
         extra.insert("resource_type".into(), json!("Observation"));
-        extra.insert("supersedes".into(), json!(previous.map(|p| p.to_string())));
+        extra.insert("supersedes".into(), json!(previous.as_ref().map(|p| p.id)));
         let result = route_fact(
             conn,
             RouteFact {
@@ -1341,7 +1350,7 @@ impl Run<'_> {
             "record_kind": record.kind(),
             "record": record_json(record)?,
             "src": serde_json::to_value(&src)?,
-            "supersedes": previous.map(|p| p.to_string()),
+            "supersedes": previous.as_ref().map(|p| p.id),
             "checks": serde_json::to_value(&checks)?,
             "identity": self.identity,
             "why_not": decision.why_not,
@@ -1379,9 +1388,31 @@ impl Run<'_> {
         tail: &str,
         reference: &str,
     ) -> Result<bool> {
-        let (skip, previous) = self
-            .dedupe(&mut *conn, family::TABLE, tail, &e.resource, None, &mut checks)
-            .await?;
+        let src = self.src(reference, None);
+        let shared = member.deceased && family::ancestors::tagged(&e.resource);
+        let moved = if shared {
+            family::ancestors::moved_ancestor(conn, &src).await?
+        } else {
+            None
+        };
+        let (skip, previous) = match moved {
+            Some(_) => {
+                let held: bool = sqlx::query_scalar(
+                    "select exists (select 1 from review_item where document_id = $1 and profile_id = $2
+                     and status = 'open' and kind = 'fhir_unmapped' and payload->'src'->>'import_ref' = $3)",
+                )
+                .bind(self.document_id)
+                .bind(self.profile.id)
+                .bind(reference)
+                .fetch_one(&mut *conn)
+                .await?;
+                (held, None)
+            }
+            None => {
+                self.dedupe(conn, family::TABLE, tail, &e.resource, None, &mut checks)
+                    .await?
+            }
+        };
         if skip {
             self.skipped("duplicate");
             return Ok(false);
@@ -1393,9 +1424,14 @@ impl Run<'_> {
         };
         let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
-        let src = self.src(reference, None);
         if decision.auto {
-            family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
+            if let Some(ancestor) = moved {
+                family::ancestors::relink_document_move(conn, ancestor, member, src, "import").await?;
+            } else if shared {
+                family::ancestors::create(conn, member, &SrcRef::New(src), "import", None).await?;
+            } else {
+                family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
+            }
             self.summary.accepted += 1;
             return Ok(true);
         }
@@ -1403,7 +1439,8 @@ impl Run<'_> {
             "projection": "family_member",
             "member": serde_json::to_value(member)?,
             "src": serde_json::to_value(&src)?,
-            "supersedes": previous.map(|p| p.to_string()),
+            "supersedes": previous.as_ref().map(|p| p.id),
+            "supersedes_ancestor_revision": previous.and_then(|p| p.ancestor_revision),
             "checks": serde_json::to_value(&checks)?,
             "identity": self.identity,
             "why_not": decision.why_not,
@@ -1603,8 +1640,40 @@ async fn accept_family_item(
         .cloned()
         .unwrap_or_default();
     let received = data.clone();
+    let mut recorded_death_age = None;
     // a reviewer edits columns, never the resource itself
     if let Some(Value::Object(e)) = edits {
+        let marking_living = e.get("deceased") == Some(&Value::Bool(false));
+        let mut take_recorded_death_age = |data: &mut serde_json::Map<String, Value>| {
+            if !e.contains_key("death_age") && recorded_death_age.is_none() {
+                recorded_death_age = data
+                    .shift_remove("death_age")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| i32::try_from(v).ok());
+            }
+        };
+        if marking_living && !e.contains_key("death_age") {
+            data.shift_remove("death_age");
+        }
+        if e.contains_key("born_year") && !e.contains_key("born_date") && e.get("born_year") != data.get("born_year") {
+            data.shift_remove("born_date");
+            data.shift_remove("born_precision");
+            take_recorded_death_age(&mut data);
+        }
+        if e.contains_key("born_date") && e.get("born_date") != data.get("born_date") {
+            if !e.contains_key("born_year") {
+                data.shift_remove("born_year");
+            }
+            data.shift_remove("born_precision");
+            take_recorded_death_age(&mut data);
+        }
+        if e.contains_key("death_date") && e.get("death_date") != data.get("death_date") {
+            data.shift_remove("death_precision");
+            take_recorded_death_age(&mut data);
+        }
+        if marking_living {
+            recorded_death_age = None;
+        }
         data.extend(
             e.iter()
                 .filter(|(k, _)| k.as_str() != "fhir")
@@ -1616,12 +1685,58 @@ async fn accept_family_item(
         data.shift_remove("fhir");
     }
     let member: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;
-    let src = SrcRef::New(held_src(payload, user_id)?);
+    let member = if recorded_death_age.is_some() {
+        member.normalized_with_recorded_death_age(recorded_death_age)?
+    } else {
+        member.normalized()?
+    };
+    let shared_import = member.deceased && received.get("fhir").is_some_and(family::ancestors::tagged);
+    ownhealth_core::access::lock_profile_for_update(&mut *conn, member.profile_id).await?;
     lock_versions(conn, member.profile_id).await?;
+    let source = held_src(payload, user_id)?;
+    if let Some(ancestor) = family::ancestors::moved_ancestor(conn, &source).await? {
+        let id = if shared_import {
+            family::ancestors::relink_document_move(conn, ancestor, &member, source, "person").await?
+        } else {
+            // A reviewer who marks the relative living leaves the shared record and creates a local one.
+            family::ancestors::discard_document_move(conn, ancestor, &source).await?;
+            family::add(conn, &member, &SrcRef::New(source), "person", None, None)
+                .await?
+                .id
+        };
+        return Ok(vec![id]);
+    }
+    let src = SrcRef::New(source);
     let version = held_version(conn, item, user_id, family::TABLE, received.get("fhir"), None, edited).await?;
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
         Version::Changed(old) => {
+            if let Some(mut row) = family::get(conn, old).await?
+                && row.ancestor_id.is_some()
+            {
+                let household = item.household_id.ok_or_else(family::ancestors::unknown)?;
+                let principal = ownhealth_core::access::Principal::session(user_id, household);
+                let permission =
+                    ownhealth_core::access::lock_own_permission(conn, &principal, member.profile_id).await?;
+                if !permission.has("read:records")
+                    || (!row.sensitivity.is_empty() && !permission.may_read_sensitive("read:records"))
+                {
+                    return Err(family::ancestors::unknown());
+                }
+                if item.payload["supersedes"].is_string() {
+                    // Compare the held revision under the ancestor lock after authorizing the editor.
+                    row.ancestor_revision = item.payload["supersedes_ancestor_revision"]
+                        .as_str()
+                        .and_then(|raw| Uuid::parse_str(raw).ok());
+                }
+                // The shared revision stores the received resource separately from the edited facts.
+                let member = MemberIn {
+                    fhir: received.get("fhir").filter(|value| !value.is_null()).cloned(),
+                    ..member
+                };
+                family::ancestors::correct_from(conn, &row, &member, user_id, &src).await?;
+                return Ok(vec![old]);
+            }
             family::supersede(
                 conn,
                 old,
@@ -1632,6 +1747,9 @@ async fn accept_family_item(
                 family::LinkChange::Keep,
             )
             .await?
+        }
+        Version::New if shared_import => {
+            family::ancestors::create(conn, &member, &src, "person", Some(user_id)).await?
         }
         Version::New => family::add(conn, &member, &src, "person", None, None).await?,
     };

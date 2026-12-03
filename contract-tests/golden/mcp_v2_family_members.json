@@ -8,6 +8,8 @@
     "items": {
       "[]": {
         "fields": {
+          "born_date": "string",
+          "born_precision": "string",
           "born_year": "int",
           "conditions": {
             "[]": {

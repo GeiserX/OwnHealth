@@ -550,7 +550,7 @@ pub async fn pull(
         return Err(JobError::permanent(GRANT_CHANGED));
     }
     let current: Option<Identity> =
-        sqlx::query_as("select display_name, birth_date from profile where id = $1 for share")
+        sqlx::query_as("select display_name, birth_date from profile where id = $1 for no key update")
             .bind(profile)
             .fetch_optional(&mut *tx)
             .await?;
