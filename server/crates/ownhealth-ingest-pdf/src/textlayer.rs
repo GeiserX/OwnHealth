@@ -631,13 +631,13 @@ pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
 }
 
 pub(crate) fn read_pdf_page(data: &[u8], page_no: i32) -> Result<Option<PageModel>> {
-    let Some(index) = page_no.checked_sub(1).and_then(|n| u16::try_from(n).ok()) else {
+    let Some(index) = page_no.checked_sub(1).filter(|&n| n >= 0) else {
         return Ok(None);
     };
     Ok(read_pdf_pages(data, Some(index))?.pages.into_iter().next())
 }
 
-fn read_pdf_pages(data: &[u8], requested: Option<u16>) -> Result<PdfModel> {
+fn read_pdf_pages(data: &[u8], requested: Option<i32>) -> Result<PdfModel> {
     let pdfium = pdfium()?;
     let doc = pdfium.load_pdf_from_byte_slice(data, None).map_err(pdf_error)?;
     let meta = doc.metadata();
@@ -724,7 +724,7 @@ fn read_pdf_pages(data: &[u8], requested: Option<u16>) -> Result<PdfModel> {
             }
         }
         pages.push(PageModel {
-            page_no: i32::from(i) + 1,
+            page_no: i + 1,
             width: py_round(width, 4),
             height: py_round(height, 4),
             words,
