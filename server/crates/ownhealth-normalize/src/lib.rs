@@ -571,10 +571,9 @@ async fn derive_measurement(
         // The printed qualitative result can supply the interpretation during import or rederive.
         interp = text::annotation_interpretation(printed, code);
     }
-    if pdf
-        && x.range
-            .and_then(|r| text::range_titre(&r.text))
-            .is_some_and(|r| r.label == Some("positive"))
+    if x.range
+        .and_then(|r| text::range_titre(&r.text))
+        .is_some_and(|r| r.label == Some("positive"))
     {
         checks.push(fail(
             "range",
