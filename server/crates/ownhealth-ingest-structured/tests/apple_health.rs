@@ -904,3 +904,44 @@ async fn a_stored_apple_health_job_cannot_read_its_former_profiles_document() ->
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_fresh_apple_health_job_returns_the_saved_import_without_staging() -> R {
+    use ownhealth_core::jobs::Job;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let zip = zip_of(&spec(1));
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &zip, "export.zip", ZIP).await?;
+    let summary = import_apple_health(&mut tx, &env.blobs, doc).await?.to_value();
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // A saved import is authoritative, even if the store cannot make a staging copy now.
+    let staging = env.blobs.staging_path("test")?;
+    let staging = staging.parent().expect("staging directory");
+    std::fs::remove_dir_all(staging)?;
+    std::fs::write(staging, b"cannot create a staging file here")?;
+    let ctx = JobContext::new(
+        env.db.pool.clone(),
+        Arc::new(env.db.settings(env.dir.path())?),
+        env.blobs.clone(),
+    );
+    let job = Job {
+        id: 1,
+        queue: "core".into(),
+        kind: "import.apple_health".into(),
+        payload: json!({"profile_id": alex, "household_id": fam.household_id, "blob_sha256": sha}),
+        attempts: 1,
+        max_attempts: 3,
+        dedupe_key: None,
+    };
+    let actual = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job).await?;
+    assert_eq!(actual, Some(summary));
+    Ok(())
+}
