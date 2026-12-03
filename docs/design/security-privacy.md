@@ -186,6 +186,9 @@ An active break-glass request adds its read scopes to the contact's browser sess
 
 Personal access tokens reach `/mcp` only: every `/api` route answers 403 `forbidden` to a bearer token, so the review queue, rate limit, egress budget, page and genome caps and identity mode apply to every agent read. `tools/list` returns only tools the token can call.
 
+HTTP serves original genome files only to browser sessions confirmed in the last five minutes. API tokens can read authorized genome pages through MCP with agent consent, the required scopes, and the MCP page limits.
+
+
 ### 6.2 Roles
 
 | Role | Can | Cannot |

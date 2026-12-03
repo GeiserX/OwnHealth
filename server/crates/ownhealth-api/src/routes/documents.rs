@@ -39,7 +39,6 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{
     document_is_sensitive, may_read_genome_document, scope_for, scope_sql, sensitive_document_sql,
 };
-pub use ownhealth_core::documents::{document_scope, file_opens};
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
 use ownhealth_core::{Error, Runtime};
 use serde_json::{Map, Value, json};

@@ -120,6 +120,40 @@ async fn observations_are_checked_and_queued() -> R {
 }
 
 #[tokio::test]
+async fn proposals_cannot_ground_observations_on_a_withheld_genome_page() -> R {
+    let w = world().await?;
+    sqlx::query("update document set doc_type = 'genomics' where id = $1")
+        .bind(w.doc_id)
+        .execute(&w.db.pool)
+        .await?;
+    sqlx::query("update profile set genome_sensitive_agents = true where id = $1")
+        .bind(w.pid("alex"))
+        .execute(&w.db.pool)
+        .await?;
+    let handle = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
+    let args = json!({"profile": "alex", "kind": "observations", "based_on": [handle], "payload": {
+        "doc_id": w.doc_id, "rows": [
+            {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
+        ]
+    }});
+    let allowed = w.connect(&w.tok().await?).await?;
+    let result = allowed.call_tool("propose", args.clone()).await?.ok();
+    assert_eq!(result["data"]["rows"][0]["grounded"], true);
+    assert!(result["data"]["rows"][0]["bbox"].is_array());
+
+    let restricted = w.connect(&w.tok_scopes(without(&["read:genome_raw"])).await?).await?;
+    let result = restricted.call_tool("propose", args).await?.ok();
+    assert_eq!(result["data"]["rows"][0]["grounded"], false);
+    assert!(result["data"]["rows"][0]["bbox"].is_null());
+    let proposal = item(&w, result["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
+    assert!(proposal["document_id"].is_null());
+    assert!(proposal["payload"]["document_id"].is_null());
+    assert!(proposal["payload"]["rows"][0]["observation"].is_object());
+    assert!(proposal["payload"]["rows"][0]["observation"]["document_id"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
 async fn note_medication_and_finding_status() -> R {
     let w = world().await?;
     let before = counts(&w, w.pid("alex")).await?;

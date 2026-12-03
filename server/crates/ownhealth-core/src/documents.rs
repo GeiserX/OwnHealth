@@ -1237,22 +1237,65 @@ pub async fn document_scope(conn: &mut PgConnection, document_id: Uuid) -> Resul
     Ok(document_profile_scope(conn, document_id).await?.map(|(_, scope)| scope))
 }
 
-/// Whether the caller may read unfiltered genome content. The original import can hold findings
-/// that the genome view withholds, even if no such finding was projected into the database.
-/// Its subject fingerprint can also carry raw genotypes.
-pub async fn may_read_genome_document(conn: &mut PgConnection, perm: &crate::access::Permission) -> Result<bool> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenomeDocumentRefusal {
+    Scope(Vec<&'static str>),
+    Minor,
+    Consent,
+}
+
+impl GenomeDocumentRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Scope(_) => "insufficient_scope",
+            Self::Minor => "minor_rule",
+            Self::Consent => "consent_required",
+        }
+    }
+}
+
+/// Original genome files can carry raw genotypes and findings that filtered views withhold.
+/// The required scopes must come from the ordinary grant, even during emergency access.
+pub fn genome_document_refusal(
+    perm: &crate::access::Permission,
+    consent: bool,
+    is_minor: bool,
+) -> Option<GenomeDocumentRefusal> {
+    let missing: Vec<_> = ["read:genome", "read:genome_raw", "read:sensitive"]
+        .into_iter()
+        .filter(|scope| !perm.own_scopes.contains(*scope))
+        .collect();
+    if !missing.is_empty() {
+        Some(GenomeDocumentRefusal::Scope(missing))
+    } else if is_minor {
+        Some(GenomeDocumentRefusal::Minor)
+    } else if !consent {
+        Some(GenomeDocumentRefusal::Consent)
+    } else {
+        None
+    }
+}
+
+pub async fn http_genome_document_refusal(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+) -> Result<Option<GenomeDocumentRefusal>> {
     use crate::access::{PrincipalKind, majority, today};
 
     let consent = match perm.principal_kind {
         PrincipalKind::Token => perm.profile.genome_sensitive_agents,
         _ => perm.profile.genome_sensitive_ui,
     };
-    let own = perm.own_only();
-    if !consent || !own.has("read:genome_raw") || !own.may_read_sensitive("read:genome") {
-        return Ok(false);
-    }
     let age_of_majority = majority(conn, perm.profile.household_id).await?;
-    Ok(!perm.profile.is_minor(today(), age_of_majority))
+    Ok(genome_document_refusal(
+        perm,
+        consent,
+        perm.profile.is_minor(today(), age_of_majority),
+    ))
+}
+
+pub async fn may_read_genome_document(conn: &mut PgConnection, perm: &crate::access::Permission) -> Result<bool> {
+    Ok(http_genome_document_refusal(conn, perm).await?.is_none())
 }
 
 /// Whether the document is on the permitted profile and the caller is authorized to read its

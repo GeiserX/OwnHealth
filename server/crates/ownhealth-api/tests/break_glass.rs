@@ -3121,10 +3121,22 @@ async fn imported_genome_facts_require_permission_for_unfiltered_content() -> R 
         },
     )
     .await?;
+    // A visible finding keeps its provenance visible even when page contents are withheld.
+    sqlx::query(
+        "insert into genome_finding (profile_id, dataset_id, fact_id, category, evidence, confidence, \
+         sensitive, adult_onset, src_id, fact) \
+         select profile_id, id, 'f_f000000000000001', 'pgx', 'E1', 'high', false, false, $1, '{}' \
+         from genome_dataset where profile_id = $2",
+    )
+    .bind(&src)
+    .bind(b.alex_id())
+    .execute(b.env.pool())
+    .await?;
     let source = format!("/api/sources/{src}?include_text=true");
     let stale_source = stale_session.get(&source).await?;
     assert_eq!(stale_source.status, 200, "{:?}", stale_source.json);
     assert!(stale_source.json["text"].is_null());
+    assert_eq!(stale_source.json["content_withheld"], "step_up_required");
     let fresh_source = sam.get(&source).await?;
     assert_eq!(fresh_source.status, 200, "{:?}", fresh_source.json);
     assert!(fresh_source.json["text"]["text"].as_str().is_some());
@@ -3133,6 +3145,25 @@ async fn imported_genome_facts_require_permission_for_unfiltered_content() -> R 
     assert_eq!(allowed.status, 200, "{:?}", allowed.json);
     let original: Value = serde_json::from_slice(&allowed.bytes)?;
     assert!(original["subject"]["fingerprint"]["genotypes"].as_str().is_some());
+    assert!(fresh_source.json["content_withheld"].is_null());
+    assert_eq!(
+        b.alex
+            .post("/api/profiles/alex/genome/consent", &json!({"ui": false}))
+            .await?
+            .status,
+        200
+    );
+    let consent_off = stale_session.get(&format!("/api/sources/{src}")).await?;
+    assert_eq!(consent_off.status, 200);
+    assert_eq!(consent_off.json["content_withheld"], "consent_required");
+    assert!(consent_off.json["text"].is_null());
+    assert_eq!(
+        b.alex
+            .post("/api/profiles/alex/genome/consent", &json!({"ui": true}))
+            .await?
+            .status,
+        200
+    );
     sqlx::query("update profile set birth_date = current_date - interval '10 years' where id = $1")
         .bind(b.alex_id())
         .execute(b.env.pool())
