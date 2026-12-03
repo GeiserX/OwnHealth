@@ -63,7 +63,9 @@ fn linked_record(kind: CarePlanKind) -> (&'static str, &'static str) {
 }
 
 /// Include unavailable links when classifying a change for review. Live lookups can see rows
-/// committed during this transaction. Historical and paginated reads supply a fixed cutoff.
+/// committed during this transaction. Historical and paginated reads supply a fixed cutoff and
+/// judge the link's lifecycle at it, as the parent queries do: a link retracted after the cutoff
+/// still shows, one retracted on or before it does not.
 async fn linked_sources(
     conn: &mut PgConnection,
     kind: CarePlanKind,
@@ -78,8 +80,9 @@ async fn linked_sources(
     let (table, _) = linked_record(kind);
     let sql = format!(
         "select id, src_id from {table} where profile_id = $1 and id = any($2)
-         and ($3 or (status in ('current', 'superseded')
-                     and ($4::timestamptz is null or recorded_at <= $4)))"
+         and ($3 or ($4::timestamptz is null and status in ('current', 'superseded'))
+              or (recorded_at <= $4 and status <> 'provisional'
+                  and (status in ('current', 'superseded') or superseded_at > $4)))"
     );
     Ok(sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile)
@@ -561,6 +564,12 @@ pub static APPOINTMENT: ChangeDomain = ChangeDomain {
     },
     apply: |conn, ctx, change| Box::pin(async move { apply_appointment(conn, ctx, change).await }),
 };
+
+/// Fields a new care-plan record must carry, by record kind. Corrections stay partial.
+pub const ADD_REQUIRED: [(&str, &[&str]); 2] = [
+    ("appointment", &["title", "starts_at"]),
+    ("supplement_plan", &["name", "decision"]),
+];
 
 const APPOINTMENT_FIELDS: &[&str] = &[
     "title",
