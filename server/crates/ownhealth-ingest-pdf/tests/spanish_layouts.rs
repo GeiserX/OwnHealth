@@ -1348,7 +1348,11 @@ async fn uncertain_rows_or_editions_cannot_confirm_earlier_results_without_revie
                 .await?;
         let linked = sample_matches || labelled;
         assert_eq!(supersedes, linked.then_some(first));
-        let kind = if linked { "amended_report" } else { "candidate_row" };
+        let kind = if linked && !preliminary {
+            "amended_report"
+        } else {
+            "candidate_row"
+        };
         let queued = items(&mut c, second, Some(kind)).await?;
         assert_eq!(queued.len(), 2);
         if preliminary {
@@ -1356,6 +1360,12 @@ async fn uncertain_rows_or_editions_cannot_confirm_earlier_results_without_revie
             let accepted = obs(&mut c, second).await?;
             assert_eq!(accepted.len(), 1);
             assert_eq!(accepted[0]["status"], "provisional");
+            assert!(
+                obs(&mut c, first)
+                    .await?
+                    .iter()
+                    .all(|row| row["status"] == "provisional")
+            );
         }
     }
     Ok(())
@@ -1996,48 +2006,68 @@ fn a_shared_unit_column_cannot_split_an_inline_unit() {
 }
 
 #[tokio::test]
-async fn an_inferred_pending_test_waits_for_page_review() -> anyhow::Result<()> {
-    let mut w = report("Informe de análisis clínicos");
-    line(
-        &mut w,
-        648.0,
-        &[(56.0, "Glucosa"), (210.0, "86"), (260.0, "mg/dL"), (310.0, "70 - 100")],
-    );
-    line(
-        &mut w,
-        630.0,
-        &[
-            (56.0, "Creatinina"),
-            (210.0, "0,9"),
-            (260.0, "mg/dL"),
-            (310.0, "0,5 - 1,2"),
-        ],
-    );
-    line(&mut w, 612.0, &[(56.0, "Ferritina"), (210.0, "Pendiente")]);
-    let pdf = w.finish().pdf;
-    let ext = extract(&pdf)?;
-    assert_eq!(ext.pending().len(), 1);
-    assert_eq!(ext.no_table_pages, [1]);
-    let e = env().await?;
-    let mut c = e.conn().await?;
-    let doc = e.store_pdf(&mut c, &pdf, "inferred-pending.pdf").await?;
-    let summary = import_pdf_opts(
-        &mut c,
-        &e.blobs,
-        doc,
-        false,
-        ImportOptions {
-            threshold: DEFAULT_THRESHOLD,
-            ocr: false,
-        },
-    )
-    .await?;
-    let expected: i64 = sqlx::query_scalar("select count(*) from expected_test where report_document_id = $1")
+async fn uncertain_pending_tests_wait_for_page_review() -> anyhow::Result<()> {
+    for labelled in [false, true] {
+        let mut w = report("Informe de análisis clínicos");
+        if labelled {
+            line(
+                &mut w,
+                665.0,
+                &[
+                    (56.0, "Prueba"),
+                    (210.0, "Resultado"),
+                    (260.0, "Unidades"),
+                    (310.0, "Referencia"),
+                ],
+            );
+        }
+        line(
+            &mut w,
+            648.0,
+            &[(56.0, "Glucosa"), (210.0, "86"), (260.0, "mg/dL"), (310.0, "70 - 100")],
+        );
+        line(
+            &mut w,
+            630.0,
+            &[
+                (56.0, "Creatinina"),
+                (210.0, "0,9"),
+                (260.0, "mg/dL"),
+                (310.0, "0,5 - 1,2"),
+            ],
+        );
+        line(&mut w, 612.0, &[(56.0, "Ferritina"), (210.0, "Pendiente")]);
+        let pdf = w.finish().pdf;
+        let ext = extract(&pdf)?;
+        assert_eq!(ext.pending().len(), 1);
+        assert_eq!(ext.no_table_pages, if labelled { vec![] } else { vec![1] });
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let doc = e.store_pdf(&mut c, &pdf, "inferred-pending.pdf").await?;
+        sqlx::query(
+            "insert into expected_test (report_document_id, printed_name, reason) values ($1, 'Old', 'Pendiente')",
+        )
         .bind(doc)
-        .fetch_one(&mut *c)
+        .execute(&mut *c)
         .await?;
-    assert_eq!(expected, 0);
-    assert_eq!(summary.reasons.get("pending_document"), Some(&1));
+        let summary = import_pdf_opts(
+            &mut c,
+            &e.blobs,
+            doc,
+            false,
+            ImportOptions {
+                threshold: if labelled { 0.99 } else { DEFAULT_THRESHOLD },
+                ocr: false,
+            },
+        )
+        .await?;
+        let expected: i64 = sqlx::query_scalar("select count(*) from expected_test where report_document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(expected, 0);
+        assert_eq!(summary.reasons.get("pending_document"), Some(&1));
+    }
     Ok(())
 }
 

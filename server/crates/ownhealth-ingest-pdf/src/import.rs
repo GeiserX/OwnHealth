@@ -556,22 +556,29 @@ async fn import_inner(
         if let Some(old) = old_rows.get(&cand.observation.alias_group) {
             // Analyte overlap can suggest an amendment. Only a matching sample
             // identifier can establish the edition for automatic confirmation.
-            if earlier.is_some_and(|(_, same_sample)| same_sample)
-                && trusted_for_edition
-                && same_edition_result(old, &cand.observation)
-            {
+            let same_result = same_edition_result(old, &cand.observation);
+            if earlier.is_some_and(|(_, same_sample)| same_sample) && trusted_for_edition && same_result {
                 insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;
                 if old.status == "provisional" && !provisional {
                     confirm_observation(&mut *conn, old.id).await?;
                 }
                 summary.skipped += 1;
                 bump(&mut summary, "identical_in_earlier_edition");
+                continue;
+            }
+            if provisional && same_result {
+                cand.checks.push(Check {
+                    detail: Some(
+                        "the matching preliminary result needs review without replacing the earlier reading".into(),
+                    ),
+                    ..Check::fail("edition", "amended_value")
+                });
             } else {
                 amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
                 summary.queued += 1;
                 bump(&mut summary, "amended_value");
+                continue;
             }
-            continue;
         }
         // dedup level 3: the same fact (analyte, specimen time, value, lab) already stored is linked,
         // not stored twice; a maybe-same fact goes to a person. Only a row that passes every check on a
@@ -649,11 +656,11 @@ async fn import_inner(
     let trusted_pending = pending
         .iter()
         .all(|(table, row, _)| row.conf(table.spec.prior) >= threshold && !ext.no_table_pages.contains(&row.page_no));
+    sqlx::query("delete from expected_test where report_document_id = $1")
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
     if !uncertain_visibility && trusted_pending {
-        sqlx::query("delete from expected_test where report_document_id = $1")
-            .bind(document_id)
-            .execute(&mut *conn)
-            .await?;
         for (_, row, locale) in pending {
             let group = alias_group(&mut *conn, row, locale).await?;
             sqlx::query(
@@ -665,6 +672,19 @@ async fn import_inner(
             .bind(row.text("value"))
             .execute(&mut *conn)
             .await?;
+        }
+    } else {
+        let pages: BTreeSet<_> = pending
+            .iter()
+            .map(|(_, row, _)| row.page_no)
+            .filter(|page| ocr_in.is_none() || ocr_set.contains(page))
+            .collect();
+        if !pages.is_empty() {
+            pending_document(&mut *conn, &doc, &pages.into_iter().collect::<Vec<_>>(), "no_table").await?;
+            if !summary.reasons.contains_key("pending_document") {
+                summary.queued += 1;
+                summary.reasons.insert("pending_document".into(), 1);
+            }
         }
     }
     finish_extraction_run(&mut *conn, run_id, "done", None).await?;
