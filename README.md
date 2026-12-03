@@ -42,7 +42,7 @@ You run it yourself.
 - Passkeys, a hash-chained audit log, each profile's files under its own key, emergency access that opens after a delay once the owner's calendar feed has shown the request (the owner can cancel it), a full export, and restic backups with a scripted restore test
 - Dark theme, Spanish and English, and German, French, Catalan, Italian and Portuguese as beta languages
 
-Lab PDFs use generic table rules and one template for the fictional LabNorte lab. The LOINC subset contains 205 codes. Results outside that subset wait in review. OCR rows wait in review unless they match a template and pass the acceptance checks. MCP can read Polar API data and supported personal exports. Data from the Oura, WHOOP, Withings and Dexcom APIs stays on the Wearables page and its REST routes. See [vendor terms](docs/connectors/README.md). The US connectors still await live verification.
+Lab PDFs use generic table rules and one template for the fictional LabNorte lab. The LOINC subset contains 205 codes. Results outside that subset wait in review. OCR rows wait in review unless they match a template and pass the acceptance checks. MCP can read Polar API data and supported personal exports. Data from the Oura, WHOOP and Withings APIs stays on the Wearables page and its REST routes. The Dexcom API connector is not built yet. Dexcom readings come in through a Clarity CSV export or Nightscout. See [vendor terms](docs/connectors/README.md). The US connectors still await live verification.
 
 Later: EU formats, a connector SDK and a companion app. See the [roadmap](docs/ROADMAP.md).
 
