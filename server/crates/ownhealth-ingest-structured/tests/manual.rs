@@ -233,3 +233,59 @@ fn manual_value_length_is_limited_before_parsing() {
     assert!(parse_manual_value(&format!("({wrapped}"), None).is_err());
     assert!(parse_manual_value(&format!("{wrapped} "), None).is_err());
 }
+
+/// An unmapped name is grouped with its report's lab, so a hand correction that stays on the
+/// report keeps the lab in its group, as the import and rederive do.
+#[tokio::test]
+async fn a_hand_correction_keeps_the_report_lab_in_an_unmapped_group() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?;
+    let document: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, language, provider_name) \
+         values ($1, $2, $3, 'informe.pdf', 'application/pdf', 10, 'lab_report', 'es', 'LabNorte') returning id",
+    )
+    .bind(fam.household_id)
+    .bind(fam.profile("alex"))
+    .bind(vec![7u8; 32])
+    .fetch_one(&mut *tx)
+    .await?;
+    let original = seeded_row(
+        &mut tx,
+        &fam,
+        serde_json::json!({
+            "document_id": document, "printed_name": "Synthetic rare factor", "printed_value": "5",
+            "value_num": "5", "printed_unit": "U/L", "alias_group": "synthetic_rare_factor@labnorte"
+        }),
+    )
+    .await?;
+    let committed = add_manual_observation(
+        &mut tx,
+        &ManualObservation {
+            profile_id: fam.profile("alex"),
+            user_id: fam.user("alex"),
+            name: "Synthetic rare factor",
+            value: "6",
+            unit: Some("U/L"),
+            effective_at: march_first()?,
+            note: None,
+            category: None,
+            loinc: None,
+            value_code: None,
+            corrects: Some(original),
+            reason: Some("Synthetic correction"),
+        },
+    )
+    .await?;
+    let group: String = sqlx::query_scalar("select alias_group from observation where id = $1")
+        .bind(committed.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(group, "synthetic_rare_factor@labnorte");
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await?,
+        0
+    );
+    Ok(())
+}

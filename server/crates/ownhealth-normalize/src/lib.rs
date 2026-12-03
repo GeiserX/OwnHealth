@@ -45,7 +45,7 @@ pub mod units;
 
 pub use store::{
     AliasIn, add_alias, age_at, judging_range, normalize_correction, normalize_row, range_language, rederive, register,
-    stored_numeric_range,
+    report_provider, stored_numeric_range,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";

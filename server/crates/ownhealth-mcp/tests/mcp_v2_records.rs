@@ -1307,3 +1307,42 @@ async fn a_correction_keeps_the_judgement_of_a_range_without_stored_bounds() -> 
     }
     Ok(())
 }
+
+/// An unmapped name is grouped with its report's lab, so a correction that stays on the report
+/// keeps the lab in its group, as the import and rederive do, and stays in the same trend series.
+#[tokio::test]
+async fn a_correction_keeps_the_report_lab_in_an_unmapped_group() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
+    tx.commit().await?;
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    sqlx::query("update document set provider_name = 'LabNorte' where id = $1")
+        .bind(document)
+        .execute(&w.db.pool)
+        .await?;
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory", "source_kind": "clinical", "document_id": document,
+            "printed_name": "Synthetic rare factor", "printed_value": "5", "value_num": "5",
+            "printed_unit": "U/L", "alias_group": "synthetic_rare_factor@labnorte"
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, row.id, json!({"value": "6"})).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+    assert_eq!(saved.alias_group, "synthetic_rare_factor@labnorte");
+    let mut tx = w.db.pool.begin().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
+        0
+    );
+    Ok(())
+}

@@ -64,6 +64,19 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
 /// A validated value or ordinal-code edit can supply a fresh parse.
 /// The language a stored row's printed range is read in: its document's, else English (rederive's rule).
+/// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
+/// name with this lab, as the import and rederive do; otherwise it lands in another trend series.
+pub async fn report_provider(conn: &mut PgConnection, document_id: Option<Uuid>) -> Result<Option<String>> {
+    Ok(match document_id {
+        Some(id) => sqlx::query_scalar("select provider_name from document where id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten(),
+        None => None,
+    })
+}
+
 pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) -> Result<&'static str> {
     let doc_lang: Option<String> = match document_id {
         Some(id) => sqlx::query_scalar("select language from document where id = $1")
