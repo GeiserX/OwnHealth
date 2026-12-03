@@ -176,6 +176,8 @@ export const ca: Table = {
 	genome_document_scope: "No tens permís per obrir el fitxer original del genoma.",
 	genome_document_download: "Baixa el fitxer",
 	genome_page_step_up: "Confirma que ets tu per veure aquesta pàgina.",
+	source_confirmation_cancelled: "S’ha cancel·lat la confirmació.",
+	source_page_sensitive: "Aquesta pàgina conté resultats sensibles.",
 	h1_src_gone: "Aquest origen ja no avala cap valor vigent.",
 	h1_needs_none: "No hi ha res pendent de revisar.",
 	h1_notm: "No mesurat aquesta vegada:",
