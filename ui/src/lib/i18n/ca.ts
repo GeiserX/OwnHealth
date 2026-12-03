@@ -1950,7 +1950,7 @@ export const ca: Table = {
 	fam_pat_cite: "La guia d'on surt aquest patró",
 	fam_pat_ours: "la nostra lectura",
 	fam_pat_ours_d: "No és una línia d'una guia: és la lectura pròpia d'OwnHealth de les guies d'antecedents familiars.",
-	fam_pat_kind: "Els patrons llegeixen la malaltia triada de la llista i la seva edat d'inici, mai el detall escrit. Una malaltia escrita a mà (una altra) no compta mai; un càncer que la llista anomena només compta si s'hi tria.",
+	fam_pat_kind: "Els patrons llegeixen la malaltia triada de la llista i la seva edat d'inici, mai el detall escrit. Per això una malaltia escrita a mà (una altra), un càncer d'una altra localització i una variant genètica no compten mai com la mateixa malaltia en un costat: només el seu detall diu quina és. Un càncer que la llista anomena només compta si s'hi tria.",
 	fam_lg_pattern: "al patró triat",
 	fam_pat_note: "Cada familiar és un registre introduït a mà o importat. Els patrons familiars no canvien cap resultat ni avís d'analítica; un agent amb accés a l'historial també els veu.",
 	gen_cv_t: "Historial de ClinVar",

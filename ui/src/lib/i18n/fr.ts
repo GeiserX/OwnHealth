@@ -1950,7 +1950,7 @@ export const fr: Table = {
 	fam_pat_cite: "La recommandation dont vient ce schéma",
 	fam_pat_ours: "notre lecture",
 	fam_pat_ours_d: "Pas une ligne de recommandation : la lecture propre d'OwnHealth des recommandations sur les antécédents familiaux.",
-	fam_pat_kind: "Les schémas lisent la maladie choisie dans la liste et son âge au début, jamais la précision saisie. Une maladie saisie à la main (autre) ne compte jamais ; un cancer que la liste nomme ne compte que s'il y est choisi.",
+	fam_pat_kind: "Les schémas lisent la maladie choisie dans la liste et son âge au début, jamais la précision saisie. Une maladie saisie à la main (autre), un cancer d'une autre localisation et un variant génétique ne comptent donc jamais comme la même maladie d'un côté : seule leur précision dit laquelle c'est. Un cancer que la liste nomme ne compte que s'il y est choisi.",
 	fam_lg_pattern: "dans le schéma choisi",
 	fam_pat_note: "Chaque membre de la famille est un enregistrement saisi à la main ou importé. Les schémas familiaux ne changent aucun résultat d'analyse ni aucune alerte ; un agent ayant accès aux dossiers les voit aussi.",
 	gen_cv_t: "Historique ClinVar",
