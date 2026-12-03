@@ -11,7 +11,9 @@ use ownhealth_core::records::{
 };
 use ownhealth_core::review::{ChangeDraft, McpChange};
 use ownhealth_ingest_structured::manual;
-use ownhealth_normalize::{RowIn, SMOKING, SMOKING_LOINC, normalize_correction, normalize_row, parse_value};
+use ownhealth_normalize::{
+    RowIn, SMOKING, SMOKING_LOINC, normalize_correction, normalize_row, parse_value, report_provider,
+};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
@@ -592,6 +594,7 @@ async fn observation_input(
             return Err(v2::bad_input().into());
         }
     }
+    let provider = report_provider(&mut *conn, old.and_then(|row| row.document_id)).await?;
     let inputs = RowIn {
         profile_id: ctx.permission.profile.id,
         printed_name: name,
@@ -602,7 +605,7 @@ async fn observation_input(
         effective_at: at,
         lang,
         specimen: old.and_then(|row| row.specimen.as_deref()),
-        provider: None,
+        provider: provider.as_deref(),
         loinc,
         method: old.and_then(|row| row.method.as_deref()),
         document_id: old.and_then(|row| row.document_id),

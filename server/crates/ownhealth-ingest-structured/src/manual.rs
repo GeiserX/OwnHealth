@@ -359,6 +359,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         None => (input.value.trim().to_string(), None, None, None, None),
     };
 
+    let provider = normalize::report_provider(&mut *conn, input.previous.and_then(|p| p.document_id)).await?;
     let (derived, _res, _checks) = normalize::derive(
         Some(&mut *conn),
         &normalize::DeriveIn {
@@ -373,7 +374,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
             lang: &lang,
             specimen: input.previous.and_then(|row| row.specimen.as_deref()),
             method: input.previous.and_then(|row| row.method.as_deref()),
-            provider: None,
+            provider: provider.as_deref(),
             loinc: input.loinc.filter(|l| !l.is_empty()),
             household_id,
         },
