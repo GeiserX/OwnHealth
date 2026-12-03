@@ -2367,6 +2367,27 @@ async fn document_search_records_emergency_text_access() -> R {
     assert_use_and_fail_closed(&b, &mut sam, id, path).await
 }
 
+#[tokio::test]
+async fn empty_document_text_search_audits_emergency_access() -> R {
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    document_page(&b, doc).await?;
+    b.grant_sam("viewer", &["read:labs"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b
+        .open_for(b.env.user("sam"), &mut sam, json!(["read:documents_text"]))
+        .await?;
+    let miss = sam.get("/api/profiles/alex/documents?q=unmatchedsyntheticword").await?;
+    assert_eq!(miss.status, 200, "{:?}", miss.json);
+    assert_eq!(miss.json["items"], json!([]));
+    assert_eq!(
+        record_uses(&b, id).await?,
+        (1, 1),
+        "a negative text search uses emergency access"
+    );
+    Ok(())
+}
+
 async fn seed_labs(b: &Bg) -> R {
     let mut tx = b.env.pool().begin().await?;
     let src = SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))));
@@ -3040,6 +3061,13 @@ async fn imported_genome_facts_require_permission_for_unfiltered_content() -> R 
     );
 
     b.grant_sam("viewer", &["read:genome", "read:sensitive"]).await?;
+    assert_eq!(
+        sam.get(&file).await?.status,
+        403,
+        "whole-file access also needs read:genome_raw"
+    );
+    b.grant_sam("viewer", &["read:genome", "read:genome_raw", "read:sensitive"])
+        .await?;
     let r = b
         .alex
         .post("/api/profiles/alex/genome/consent", &json!({"ui": false}))
@@ -3055,9 +3083,13 @@ async fn imported_genome_facts_require_permission_for_unfiltered_content() -> R 
         .post("/api/profiles/alex/genome/consent", &json!({"ui": true}))
         .await?;
     assert_eq!(r.status, 200, "{:?}", r.json);
+    let mut stale_session = b.env.login(b.env.user("sam"), false, "passkey").await?;
+    let stale = stale_session.get(&file).await?;
+    assert_eq!((stale.status.as_u16(), stale.code()), (403, "step_up_required"));
     let allowed = sam.get(&file).await?;
     assert_eq!(allowed.status, 200, "{:?}", allowed.json);
-    assert!(!allowed.bytes.is_empty());
+    let original: Value = serde_json::from_slice(&allowed.bytes)?;
+    assert!(original["subject"]["fingerprint"]["genotypes"].as_str().is_some());
     sqlx::query("update profile set birth_date = current_date - interval '10 years' where id = $1")
         .bind(b.alex_id())
         .execute(b.env.pool())

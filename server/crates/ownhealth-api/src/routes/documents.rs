@@ -32,6 +32,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use ownhealth_auth::sessions::require_step_up;
 use ownhealth_core::access::{Permission, Principal, ProfileRef, effective_permission, lock_own_permission, require};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
@@ -61,6 +62,8 @@ pub fn router() -> Router<Runtime> {
         .route("/documents/{document_id}/assign", post(assign))
         .route("/documents/{document_id}/retract", post(retract))
 }
+
+const GENOME_STEP_UP_SECONDS: i64 = 300;
 
 const COLS: &str = "d.id, d.profile_id, d.filename, d.doc_type, d.provider_name, d.collected_at, d.pages, d.status, \
                     d.flags, d.mime, d.size_bytes, d.created_at";
@@ -270,12 +273,15 @@ pub async fn visible_document(
             return Err(Error::access_denied("insufficient_scope", format!("This needs {scope}.")).into());
         }
     }
-    if content && doc_scope == "read:genome" && !may_read_genome_document(&mut *conn, &perm).await? {
-        return Err(Error::access_denied(
-            "insufficient_scope",
-            "Permission to read unfiltered genome content is required.",
-        )
-        .into());
+    if content && doc_scope == "read:genome" {
+        if !may_read_genome_document(&mut *conn, &perm).await? {
+            return Err(Error::access_denied(
+                "insufficient_scope",
+                "Permission to read unfiltered genome content is required.",
+            )
+            .into());
+        }
+        require_step_up(&mut *conn, principal, GENOME_STEP_UP_SECONDS).await?;
     }
     if content && !perm.may_read_sensitive(doc_scope) && document_is_sensitive(&mut *conn, document_id).await? {
         return Err(Error::access_denied(
@@ -397,6 +403,10 @@ pub async fn list_for(
         .bind(q)
         .fetch_all(&mut *conn)
         .await?;
+    // Even an empty result can disclose that no readable page text matched the query.
+    if with_text {
+        perm.record_read(&["read:documents_text"]);
+    }
     let docs: Vec<Uuid> = rows.iter().map(|row| row.try_get("id")).collect::<Result<_, _>>()?;
     let open = super::review::shown_per_document(&mut *conn, &perm, &docs).await?;
     let mut items = Vec::new();
@@ -410,9 +420,6 @@ pub async fn list_for(
             None
         };
         perm.record_read(&[row.try_get("access_scope")?]);
-        if snip.is_some() {
-            perm.record_read(&["read:documents_text"]);
-        }
         let hide = card_rows_hidden(&mut *conn, &j, &perm).await?;
         let mut item = summary(&j, snip, &perm, open.get(doc).copied().unwrap_or(0), hide);
         // the day this document counts as `done` evidence from: its collection day, else its report

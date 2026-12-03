@@ -1239,6 +1239,7 @@ pub async fn document_scope(conn: &mut PgConnection, document_id: Uuid) -> Resul
 
 /// Whether the caller may read unfiltered genome content. The original import can hold findings
 /// that the genome view withholds, even if no such finding was projected into the database.
+/// Its subject fingerprint can also carry raw genotypes.
 pub async fn may_read_genome_document(conn: &mut PgConnection, perm: &crate::access::Permission) -> Result<bool> {
     use crate::access::{PrincipalKind, majority, today};
 
@@ -1246,17 +1247,18 @@ pub async fn may_read_genome_document(conn: &mut PgConnection, perm: &crate::acc
         PrincipalKind::Token => perm.profile.genome_sensitive_agents,
         _ => perm.profile.genome_sensitive_ui,
     };
-    if !consent || !perm.own_only().may_read_sensitive("read:genome") {
+    let own = perm.own_only();
+    if !consent || !own.has("read:genome_raw") || !own.may_read_sensitive("read:genome") {
         return Ok(false);
     }
     let age_of_majority = majority(conn, perm.profile.household_id).await?;
     Ok(!perm.profile.is_minor(today(), age_of_majority))
 }
 
-/// Whether the files route serves this document to the caller: the document is on the permitted
-/// profile, the caller holds the required category scope and can read its contents. A review item that only points
-/// at its document (a pull's `fhir_unmapped_summary`) shows on the same terms, so an item a move left
-/// on the profile the document came from no longer shows through that profile's permission.
+/// Whether the document is on the permitted profile and the caller is authorized to read its
+/// contents. Genome downloads also check for a fresh step-up at the HTTP route.
+/// A review item that only points at its document (a pull's `fhir_unmapped_summary`) uses this check
+/// so it stays hidden from the original profile after a document move.
 pub async fn file_opens(conn: &mut PgConnection, perm: &crate::access::Permission, document_id: Uuid) -> Result<bool> {
     Ok(files_open(conn, perm, &[document_id]).await?.contains(&document_id))
 }
