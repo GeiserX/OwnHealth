@@ -311,7 +311,10 @@ pub async fn lock_profile_links_for_delete(conn: &mut PgConnection, profile: Uui
         .await?
         .ok_or_else(unknown)?;
     let ancestors: Vec<Uuid> = sqlx::query_scalar(
-        "select ancestor_id from family_member where profile_id = $1 and status = 'current' and ancestor_id is not null",
+        "select ancestor_id from family_member where profile_id = $1 and status = 'current' and ancestor_id is not null
+         union
+         select f.ancestor_id from family_ancestor_document_move f join document d on d.id = f.document_id
+         where d.profile_id = $1 and f.pending",
     )
     .bind(profile)
     .fetch_all(&mut *conn)
@@ -328,6 +331,7 @@ pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household:
     }
     sqlx::query(
         "delete from family_ancestor_editor e where e.ancestor_id = any($1)
+         and not exists (select 1 from family_ancestor_document_move f where f.ancestor_id = e.ancestor_id and f.pending)
          and not exists (
              select 1 from family_member m join profile p on p.id = m.profile_id
              where m.ancestor_id = e.ancestor_id and m.status = 'current' and p.user_id = e.user_id
@@ -339,6 +343,7 @@ pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household:
     let revoked = sqlx::query_as(
         "update family_ancestor_document d set revoked_at = now()
          where d.ancestor_id = any($1) and d.revoked_at is null
+         and not exists (select 1 from family_ancestor_document_move f where f.ancestor_id = d.ancestor_id and f.pending)
          and not exists (select 1 from family_member m where m.ancestor_id = d.ancestor_id and m.status = 'current')
          returning d.id, encode(d.blob_sha256, 'hex')",
     )
@@ -346,6 +351,144 @@ pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household:
     .fetch_all(&mut *conn)
     .await?;
     dispose_evidence(conn, household, revoked).await
+}
+
+/// The document and the affected ancestors are locked. Remember which imported resource owned
+/// each link before withdrawing it. A second move can carry an import still waiting for review.
+pub(super) async fn stage_document_move(conn: &mut PgConnection, document: Uuid) -> Result<()> {
+    // A settled move may have reused an independent link. Carry it forward only if it still exists.
+    sqlx::query(
+        "delete from family_ancestor_document_move f using document d
+         where d.id = $1 and f.document_id = d.id and not f.pending
+         and not exists (select 1 from family_member m where m.profile_id = d.profile_id
+                         and m.ancestor_id = f.ancestor_id and m.status = 'current')",
+    )
+    .bind(document)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("update family_ancestor_document_move set pending = true where document_id = $1 and not pending")
+        .bind(document)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "insert into family_ancestor_document_move (document_id, import_ref, ancestor_id)
+         select distinct on (s.import_ref) d.id, s.import_ref, m.ancestor_id
+         from document d join src s on s.document_id = d.id and s.profile_id = d.profile_id
+         join family_member m on m.src_id = s.id and m.profile_id = d.profile_id
+         join family_ancestor a on a.id = m.ancestor_id and a.household_id = d.household_id
+         where d.id = $1 and s.kind = 'fhir_import' and s.import_ref is not null and m.status = 'current'
+         order by s.import_ref, m.recorded_at desc, m.id
+         on conflict (document_id, import_ref) do update set ancestor_id = excluded.ancestor_id, pending = true",
+    )
+    .bind(document)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// An import can activate several moved ancestors in one transaction.
+pub async fn lock_document_moves(conn: &mut PgConnection, document: Uuid) -> Result<()> {
+    sqlx::query(
+        "select a.id from family_ancestor a where a.id in (
+             select ancestor_id from family_ancestor_document_move where document_id = $1 and pending
+         ) order by a.id for no key update",
+    )
+    .bind(document)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Look up the pending move for this exact resource on the document's current profile.
+pub async fn moved_ancestor(conn: &mut PgConnection, source: &SrcIn) -> Result<Option<Uuid>> {
+    if source.kind != "fhir_import" {
+        return Ok(None);
+    }
+    let (Some(document), Some(reference), Some(profile)) = (source.document_id, &source.import_ref, source.profile_id)
+    else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_scalar(
+        "select a.id from family_ancestor_document_move f
+         join document d on d.id = f.document_id
+         join family_ancestor a on a.id = f.ancestor_id and a.household_id = d.household_id
+         where f.document_id = $1 and f.import_ref = $2 and d.profile_id = $3 and d.status = 'active' and f.pending",
+    )
+    .bind(document)
+    .bind(reference)
+    .bind(profile)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// The import holds the destination profile lock. Keep an independent descendant link intact,
+/// including its relationship, source and pedigree edges.
+pub async fn relink_document_move(
+    conn: &mut PgConnection,
+    ancestor: Uuid,
+    member: &MemberIn,
+    source: SrcIn,
+    accepted_by: &str,
+) -> Result<Uuid> {
+    if source.profile_id != Some(member.profile_id) {
+        return Err(unknown());
+    }
+    lock(&mut *conn, &[ancestor]).await?;
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "select id from family_member where profile_id = $1 and ancestor_id = $2 and status = 'current'",
+    )
+    .bind(member.profile_id)
+    .bind(ancestor)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let document = source.document_id;
+    let reference = source.import_ref.clone();
+    if let Some(id) = current {
+        sqlx::query(
+            "update family_ancestor_document_move set pending = false where document_id = $1 and import_ref = $2",
+        )
+        .bind(document)
+        .bind(reference)
+        .execute(conn)
+        .await?;
+        return Ok(id);
+    }
+    let added = add_version(
+        conn,
+        member,
+        &SrcRef::New(source),
+        accepted_by,
+        None,
+        None,
+        Some(ancestor),
+    )
+    .await?;
+    // The new link itself now carries the document provenance.
+    sqlx::query("delete from family_ancestor_document_move where document_id = $1 and import_ref = $2")
+        .bind(document)
+        .bind(reference)
+        .execute(conn)
+        .await?;
+    Ok(added.id)
+}
+
+/// Permanently discard one pending resource. Rejected items remain eligible for reopening.
+pub async fn discard_document_move(conn: &mut PgConnection, ancestor: Uuid, source: &SrcIn) -> Result<()> {
+    lock(&mut *conn, &[ancestor]).await?;
+    let household: Option<Uuid> = sqlx::query_scalar(
+        "delete from family_ancestor_document_move f using document d
+         where d.id = $1 and f.document_id = d.id and f.import_ref = $2 and f.ancestor_id = $3 and f.pending
+         returning d.household_id",
+    )
+    .bind(source.document_id)
+    .bind(&source.import_ref)
+    .bind(ancestor)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(household) = household {
+        prune_links(conn, &[ancestor], household).await?;
+    }
+    Ok(())
 }
 
 async fn dispose_evidence(conn: &mut PgConnection, household: Uuid, revoked: Vec<(Uuid, String)>) -> Result<()> {

@@ -1116,18 +1116,77 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
             shared = Some((ancestor, household));
         }
     }
-    lifecycle::retract(&mut tx, TABLE, member_id, reason).await?;
+    withdraw_member(&mut tx, member_id, reason).await?;
     if let Some((ancestor, household)) = shared {
         ancestors::prune_links(&mut tx, &[ancestor], household).await?;
     }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Withdraw a document's relatives with all profiles and ancestors locked in ID order.
+pub async fn retract_document_members(
+    conn: &mut PgConnection,
+    document: Uuid,
+    moving: bool,
+    reason: &str,
+) -> Result<Vec<Uuid>> {
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    let members: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select m.id, m.profile_id, m.ancestor_id from family_member m join src s on s.id = m.src_id
+         where s.document_id = $1 and m.status in ('current', 'provisional') order by m.id",
+    )
+    .bind(document)
+    .fetch_all(&mut *tx)
+    .await?;
+    let profiles: Vec<_> = members.iter().map(|(_, profile, _)| *profile).collect();
+    if !profiles.is_empty() {
+        sqlx::query("select id from profile where id = any($1) order by id for no key update")
+            .bind(&profiles)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut ancestors: Vec<Uuid> = sqlx::query_scalar(
+        "select ancestor_id from family_ancestor_document_move where document_id = $1 and (pending or $2)",
+    )
+    .bind(document)
+    .bind(moving)
+    .fetch_all(&mut *tx)
+    .await?;
+    ancestors.extend(members.iter().filter_map(|(_, _, ancestor)| *ancestor));
+    ancestors::lock(&mut tx, &ancestors).await?;
+    if !ancestors.is_empty() && moving {
+        ancestors::stage_document_move(&mut tx, document).await?;
+    } else if !moving {
+        sqlx::query("delete from family_ancestor_document_move where document_id = $1")
+            .bind(document)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (member, _, _) in &members {
+        withdraw_member(&mut tx, *member, reason).await?;
+    }
+    if !ancestors.is_empty() {
+        let household = sqlx::query_scalar("select household_id from document where id = $1")
+            .bind(document)
+            .fetch_one(&mut *tx)
+            .await?;
+        ancestors::prune_links(&mut tx, &ancestors, household).await?;
+    }
+    tx.commit().await?;
+    Ok(members.into_iter().map(|(id, _, _)| id).collect())
+}
+
+async fn withdraw_member(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
+    lifecycle::retract(&mut *conn, TABLE, member_id, reason).await?;
     sqlx::query(
-        "update family_edge set status = 'retracted', status_reason = $2, superseded_at = now()          where status = 'current' and (from_member_id = $1 or to_member_id = $1)",
+        "update family_edge set status = 'retracted', status_reason = $2, superseded_at = now()
+         where status = 'current' and (from_member_id = $1 or to_member_id = $1)",
     )
     .bind(member_id)
     .bind(reason)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 

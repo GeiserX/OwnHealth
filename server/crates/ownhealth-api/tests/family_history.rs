@@ -1783,17 +1783,58 @@ async fn retracting_a_fhir_bundle_retires_its_shared_ancestor() -> R {
     assert_imported_ancestor_retired(&a, ancestor, edge, evidence, &sha).await
 }
 
-#[tokio::test]
-async fn moving_a_fhir_bundle_retires_its_old_shared_ancestor() -> R {
+async fn let_alex_import_for_sam(a: &App) -> R {
+    set_grant(
+        &mut *a.db.pool.acquire().await?,
+        a.family.user("alex"),
+        a.family.profile("sam"),
+        "caregiver",
+        None,
+        Some(a.family.user("sam")),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn move_imported_ancestor(target: &str, already_shared: bool) -> R {
+    use ownhealth_core::blobs::BlobOwner;
+
     ownhealth_ingest_structured::register();
     let a = app().await?;
+    let_alex_import_for_sam(&a).await?;
+    let alex = a.family.profile("alex");
+    let lucia = a.family.profile("lucia");
     let (doc, ancestor, edge, evidence, sha) = imported_ancestor_with_evidence(&a).await?;
+    let mut conn = a.db.pool.acquire().await?;
+    let old = family::list(&mut conn, alex, true).await?.pop().expect("Alex's link");
+    if already_shared {
+        family::ancestors::link_descendant(
+            &mut conn,
+            &old,
+            lucia,
+            "GGRFTH",
+            false,
+            a.family.user("alex"),
+            &manual(lucia),
+        )
+        .await?;
+    }
+    let existing = family::list(&mut conn, lucia, true).await?.pop();
+    drop(conn);
+    let (status, fixed) = send(
+        &a, "alex", "PUT", &format!("/profiles/alex/family/{}", old.id),
+        Some(json!({"relationship": old.relationship, "deceased": true, "shared_revision": old.ancestor_revision, "display_name": "Corrected Rivera",
+                    "notes": "Corrected against a fictional family register"})),
+    ).await?;
+    assert_eq!(status, StatusCode::OK, "{fixed}");
+    let revision: Uuid = serde_json::from_value(fixed["shared_revision"].clone())?;
     let (status, body) = send(
         &a,
         "alex",
         "POST",
         &format!("/documents/{doc}/assign"),
-        Some(json!({"profile": "lucia"})),
+        Some(json!({"profile": target})),
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1802,6 +1843,10 @@ async fn moving_a_fhir_bundle_retires_its_old_shared_ancestor() -> R {
         ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?,
         1
     );
+    let target_id = a.family.profile(target);
+    let mut conn = a.db.pool.acquire().await?;
+    let before_approval = family::list(&mut conn, target_id, true).await?;
+    assert_eq!(before_approval.len(), usize::from(already_shared && target == "lucia"));
     let review: Uuid = sqlx::query_scalar(
         "select id from review_item where document_id = $1 and kind = 'fhir_unmapped' and status = 'open'",
     )
@@ -1810,15 +1855,214 @@ async fn moving_a_fhir_bundle_retires_its_old_shared_ancestor() -> R {
     .await?;
     let (status, body) = send(&a, "alex", "POST", &format!("/review/{review}/accept"), Some(json!({}))).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let active_owners: Vec<Uuid> = sqlx::query_scalar(
-        "select m.profile_id from family_member m join src s on s.id = m.src_id
-         where s.document_id = $1 and m.ancestor_id is not null and m.status = 'current'",
+
+    assert!(family::list(&mut conn, alex, true).await?.is_empty());
+    let rows = family::list(&mut conn, target_id, true).await?;
+    assert_eq!(rows.len(), 1, "destination must have exactly one link");
+    let moved = &rows[0];
+    assert_eq!(
+        moved.ancestor_id,
+        Some(ancestor),
+        "the ancestor must retain its identity"
+    );
+    assert_eq!(moved.ancestor_revision, Some(revision));
+    assert_eq!(moved.display_name.as_deref(), Some("Corrected Rivera"));
+    assert_eq!(
+        moved.notes.as_deref(),
+        Some("Corrected against a fictional family register")
+    );
+    if already_shared {
+        let existing = existing.expect("Lucía's existing link");
+        let lucia_rows = family::list(&mut conn, lucia, true).await?;
+        assert_eq!(lucia_rows.len(), 1);
+        assert_eq!(lucia_rows[0].id, existing.id);
+        assert_eq!(lucia_rows[0].ancestor_revision, Some(revision));
+    }
+    let state: (i64, i64, bool, String) = sqlx::query_as(
+        "select (select count(*) from family_ancestor),
+                (select count(*) from family_ancestor_editor where ancestor_id = $1 and user_id = $4),
+                (select revoked_at is not null from family_ancestor_document where id = $2 and ancestor_id = $1),
+                (select status from family_edge where id = $3)",
+    )
+    .bind(ancestor)
+    .bind(evidence)
+    .bind(edge)
+    .bind(a.family.user("alex"))
+    .fetch_one(&a.db.pool)
+    .await?;
+    assert_eq!(state, (1, 1, false, "retracted".into()));
+    ownhealth_core::jobs::drain(
+        &a.rt.job_context(),
+        "core",
+        5,
+        Some(&[ownhealth_auth::household::UNLINK_JOB.to_string()]),
+    )
+    .await?;
+    assert!(a.rt.blobs.exists(BlobOwner::Pending(evidence), &sha));
+    assert!(a.rt.blobs.exists(BlobOwner::Reference, &sha));
+    Ok(())
+}
+
+#[tokio::test]
+async fn moving_a_fhir_bundle_keeps_the_ancestor_shared_with_another_profile() -> R {
+    move_imported_ancestor("sam", true).await
+}
+
+#[tokio::test]
+async fn moving_a_fhir_bundle_to_an_existing_descendant_reuses_its_link() -> R {
+    move_imported_ancestor("lucia", true).await
+}
+
+#[tokio::test]
+async fn moving_a_fhir_bundle_with_one_descendant_keeps_the_ancestor_and_evidence() -> R {
+    move_imported_ancestor("sam", false).await
+}
+
+#[tokio::test]
+async fn a_matching_fhir_move_relinks_on_auto_accept() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let_alex_import_for_sam(&a).await?;
+    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let sam = a.family.profile("sam");
+    // The duplicate patient identity lets the synthetic bundle match on its new profile.
+    sqlx::query(
+        "update profile target set display_name = source.display_name, birth_date = source.birth_date
+         from profile source where target.id = $1 and source.id = $2",
+    )
+    .bind(sam)
+    .bind(a.family.profile("alex"))
+    .execute(&a.db.pool)
+    .await?;
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{doc}/assign"),
+        Some(json!({"profile": "sam"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&["import.fhir_bundle".into()])).await?,
+        1,
+    );
+    let rows = family::list(&mut *a.db.pool.acquire().await?, sam, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ancestor_id, Some(ancestor));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dismissing_the_last_pending_fhir_move_retires_the_ancestor_evidence() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let_alex_import_for_sam(&a).await?;
+    let (doc, _, _, evidence, sha) = imported_ancestor_with_evidence(&a).await?;
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{doc}/assign"),
+        Some(json!({"profile": "sam"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&["import.fhir_bundle".into()])).await?,
+        1,
+    );
+    let (item, revoked): (Uuid, bool) = sqlx::query_as(
+        "select id, (select revoked_at is not null from family_ancestor_document where id = $2)
+         from review_item where document_id = $1 and kind = 'fhir_unmapped' and status = 'open'",
     )
     .bind(doc)
-    .fetch_all(&a.db.pool)
+    .bind(evidence)
+    .fetch_one(&a.db.pool)
     .await?;
-    assert_eq!(active_owners, [a.family.profile("lucia")]);
-    assert_imported_ancestor_retired(&a, ancestor, edge, evidence, &sha).await
+    assert!(!revoked, "evidence was revoked before the pending move was dismissed");
+    let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/dismiss"), Some(json!({}))).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_evidence_retired(&a, evidence, &sha).await
+}
+
+#[tokio::test]
+async fn document_retraction_locks_ancestors_in_id_order() -> R {
+    use std::time::Duration;
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::provenance::ensure_src;
+
+    let mut setup = a.db.pool.begin().await?;
+    let doc = create_document(
+        &mut setup,
+        &NewDocument::upload(
+            a.family.household_id,
+            Some(alex),
+            &"01".repeat(32),
+            "application/fhir+json",
+            1,
+        ),
+    )
+    .await?
+    .id;
+    let src = ensure_src(
+        &mut setup,
+        &SrcRef::New(SrcIn {
+            document_id: Some(doc),
+            import_ref: Some("synthetic-family-register/FamilyMemberHistory/lock-order".into()),
+            profile_id: Some(alex),
+            ..SrcIn::new("fhir_import")
+        }),
+        Some(alex),
+    )
+    .await?;
+    let [smaller, larger] = [Uuid::from_u128(1), Uuid::from_u128(2)];
+    for (member, ancestor) in [(smaller, larger), (larger, smaller)] {
+        sqlx::query("insert into family_ancestor (id, household_id) values ($1, $2)")
+            .bind(ancestor)
+            .bind(a.family.household_id)
+            .execute(&mut *setup)
+            .await?;
+        sqlx::query(
+            "insert into family_member (id, profile_id, ancestor_id, relationship, deceased, src_id, fhir)
+             values ($1, $2, $3, 'GGRFTH', true, $4, '{}')",
+        )
+        .bind(member)
+        .bind(alex)
+        .bind(ancestor)
+        .bind(&src)
+        .execute(&mut *setup)
+        .await?;
+    }
+    setup.commit().await?;
+    let mut old = a.db.pool.begin().await?;
+    let blocker: i32 =
+        sqlx::query_scalar("select pg_backend_pid() from family_ancestor where id = $1 for no key update")
+            .bind(smaller)
+            .fetch_one(&mut *old)
+            .await?;
+    let pool = a.db.pool.clone();
+    let retraction = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        ownhealth_ingest_structured::retract::retract_document_facts(&mut tx, doc, "synthetic withdrawal").await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    wait_for_any_lock_wait(&a.db.pool, blocker).await?;
+    let probe = sqlx::query("select id from family_ancestor where id = $1 for no key update nowait")
+        .bind(larger)
+        .execute(&a.db.pool)
+        .await;
+    old.rollback().await?;
+    tokio::time::timeout(Duration::from_secs(5), retraction).await???;
+    assert!(
+        probe.is_ok(),
+        "the larger ancestor was locked before the smaller one: {probe:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
