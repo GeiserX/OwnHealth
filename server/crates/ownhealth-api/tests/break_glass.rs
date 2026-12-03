@@ -3617,3 +3617,91 @@ async fn check_hidden_genome_quote_replacement(kind: &str) -> R {
     assert_eq!(updated.json["quotes"], json!([]));
     Ok(())
 }
+
+#[tokio::test]
+async fn cr287_review_accept_authorizes_the_refreshed_proposal() -> R {
+    ownhealth_mcp::register();
+    let b = setup().await?;
+    seed_genome(&b).await?;
+    let doc: Uuid = sqlx::query_scalar("select id from document where profile_id = $1 and doc_type = 'genomics'")
+        .bind(b.alex_id())
+        .fetch_one(b.env.pool())
+        .await?;
+    b.grant_sam("caregiver", &["read:records", "read:labs"]).await?;
+    let mut sam = b.sam().await?;
+    let payload = |doc: Option<Uuid>| {
+        json!({
+            "kind": "observations",
+            "payload": {},
+            "rows": [{
+                "input": {"page": 1},
+                "bbox": doc.map(|_| [10, 10, 20, 20]),
+                "observation": {
+                    "profile_id": b.alex_id(), "document_id": doc, "printed_name": "Ferritin",
+                    "printed_value": "9", "alias_group": "ferritin", "derivation_version": "synthetic",
+                    "effective_at": "2026-11-03T00:00:00Z"
+                }
+            }]
+        })
+    };
+    let mut conn = b.env.pool().acquire().await?;
+    let item = create_item(
+        &mut conn,
+        &ReviewItemIn {
+            household_id: Some(b.env.fam().household_id),
+            profile_id: Some(b.alex_id()),
+            kind: "agent_proposal".into(),
+            payload: payload(None::<Uuid>),
+            ..Default::default()
+        },
+    )
+    .await?;
+    drop(conn);
+    let mut refresh = b.env.pool().begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *refresh)
+        .await?;
+    // Hold the same uncommitted update a grounding retry makes on an open item.
+    sqlx::query("update review_item set document_id = $1, payload = $2 where id = $3")
+        .bind(doc)
+        .bind(payload(Some(doc)))
+        .bind(item)
+        .execute(&mut *refresh)
+        .await?;
+    let accepting = tokio::spawn(async move { sam.post(&format!("/api/review/{item}/accept"), &json!({})).await });
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select from pg_stat_activity where datname = current_database() \
+                 and query like 'select %from review_item%for update%' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(b.env.pool())
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    refresh.commit().await?;
+    blocked??;
+    let refused = accepting.await??;
+    assert_eq!(
+        (refused.status.as_u16(), refused.code()),
+        (403, "insufficient_scope"),
+        "{:?}",
+        refused.json
+    );
+    assert_eq!(
+        b.text("select status from review_item where id = $1", item).await?,
+        "open"
+    );
+    assert_eq!(
+        b.count("select count(*) from observation where document_id = $1", doc)
+            .await?,
+        0
+    );
+    Ok(())
+}
