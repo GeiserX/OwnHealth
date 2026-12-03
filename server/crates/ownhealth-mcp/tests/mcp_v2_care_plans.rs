@@ -2019,6 +2019,12 @@ async fn care_plan_cross_profile_probes_match_missing_records_links_and_sources(
         .await?;
         let foreign_link = seed_link(&w, "sam", linked_kind, false).await?;
         let missing = Uuid::new_v4();
+        // A complete add, so the schema passes and the probe reaches the link lookup.
+        let with_link = |id: Uuid| {
+            let mut fields = care_fields(kind);
+            fields[link] = json!(id);
+            care_add(kind, fields)
+        };
         for (tool, foreign_args, missing_args) in [
             (
                 "list_records",
@@ -2030,11 +2036,7 @@ async fn care_plan_cross_profile_probes_match_missing_records_links_and_sources(
                 care_correct(kind, &json!({"id": foreign.id, "version": "bogus"}), care_fields(kind)),
                 care_correct(kind, &json!({"id": missing, "version": "bogus"}), care_fields(kind)),
             ),
-            (
-                "propose_change",
-                care_add(kind, json!({link: foreign_link})),
-                care_add(kind, json!({link: missing})),
-            ),
+            ("propose_change", with_link(foreign_link), with_link(missing)),
             (
                 "get_source",
                 json!({"src_id": foreign.src_id}),
