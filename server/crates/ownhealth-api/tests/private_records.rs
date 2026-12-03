@@ -3408,7 +3408,12 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
         {"text": "region", "x0": 60, "top": 11, "x1": 85, "bottom": 19},
         {"text": "Synthetic", "x0": 11, "top": 41, "x1": 55, "bottom": 49},
         {"text": "excerpt.", "x0": 60, "top": 40, "x1": 85, "bottom": 50},
-        {"text": "142", "x0": 11, "top": 61, "x1": 33, "bottom": 69},
+        {"text": "(142)", "x0": 11, "top": 61, "x1": 33, "bottom": 69},
+        {"text": "Hb:", "x0": 11, "top": 81, "x1": 33, "bottom": 89},
+        {"text": "142*", "x0": 38, "top": 81, "x1": 62, "bottom": 89},
+        {"text": "mg/dL,", "x0": 67, "top": 81, "x1": 97, "bottom": 89},
+        {"text": "142", "x0": 11, "top": 101, "x1": 33, "bottom": 109},
+        {"text": "-142", "x0": 11, "top": 121, "x1": 33, "bottom": 129},
         {"text": "Invisible", "x0": 70, "top": 51, "x1": 95, "bottom": 59, "hidden": "tiny"}
     ]});
     let hash = a.rt.blobs.put_bytes(
@@ -3435,6 +3440,9 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
         ([10, 39, 80, 60], "Synthetic excerpt."),
         ([10, 39, 100, 60], "Invisible"),
         ([10, 60, 35, 70], "42"),
+        ([10, 80, 99, 90], "Hb 142 mg/dL"),
+        ([10, 100, 35, 110], "42"),
+        ([10, 120, 35, 130], "142"),
     ] {
         // Creation accepts the same quote shape, without a correction reason.
         let mut create = payload(bbox, quote);
@@ -3444,6 +3452,20 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
         assert!(body.to_string().contains("inside the cited bbox"), "{body}");
         let (status, body) = req_as(&a, "alex", Method::POST, &path(), Some(payload(bbox, quote))).await?;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    for (bbox, requested, stored) in [
+        ([10, 60, 35, 70], "142", "(142)"),
+        ([10, 80, 35, 90], "Hb", "Hb:"),
+        ([37, 80, 64, 90], "142", "142*"),
+        ([66, 80, 99, 90], "mg/dL", "mg/dL,"),
+        ([10, 80, 99, 90], "Hb 142* mg/dL", "Hb: 142* mg/dL,"),
+    ] {
+        let mut create = payload(bbox, requested);
+        create.as_object_mut().expect("object").shift_remove("reason");
+        let (status, body) = req_as(&a, "alex", Method::POST, "/profiles/alex/notes", Some(create)).await?;
+        assert_eq!(status, StatusCode::CREATED, "{requested}: {body}");
+        assert_eq!(body["quotes"][0]["quoted_text"], stored);
+        assert_eq!(body["quotes"][0]["clipped"], false);
     }
     let bbox = [10, 39, 90, 51];
     let mut create = payload(bbox, "excerpt.");
