@@ -221,6 +221,8 @@ pub async fn list_directives(
     let include_sensitive = perm.may_read_sensitive("read:records");
     if include_sensitive {
         perm.record_read(&["read:records", "read:sensitive"]);
+    } else {
+        perm.record_read(&["read:records"]);
     }
     let sql = format!(
         "select {DIRECTIVE_COLS} from care_directive \
@@ -265,6 +267,8 @@ pub async fn get_directive(conn: &mut PgConnection, perm: &Permission, id: Uuid)
     let include_sensitive = perm.may_read_sensitive("read:records");
     if include_sensitive {
         perm.record_read(&["read:records", "read:sensitive"]);
+    } else {
+        perm.record_read(&["read:records"]);
     }
     let sql = format!("select {DIRECTIVE_COLS} from care_directive where id = $1 and profile_id = $2");
     let Some(mut row) = sqlx::query_as::<_, DirectiveRow>(AssertSqlSafe(sql.as_str()))
@@ -294,6 +298,8 @@ pub async fn directive_history(conn: &mut PgConnection, perm: &Permission, id: U
     let include_sensitive = perm.may_read_sensitive("read:records");
     if include_sensitive {
         perm.record_read(&["read:records", "read:sensitive"]);
+    } else {
+        perm.record_read(&["read:records"]);
     }
     let mut chain = Vec::new();
     let mut current = Some(id);

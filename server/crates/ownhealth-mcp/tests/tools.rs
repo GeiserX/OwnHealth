@@ -878,7 +878,7 @@ async fn genomic_page_refuses_missing_scopes_before_consent() -> R {
         .bind(w.doc_id)
         .execute(&mut *conn)
         .await?;
-    set_genome_switches(&mut conn, profile, None, Some(true)).await?;
+    set_genome_switches(&mut conn, profile, None, Some(false)).await?;
     let mut principal = Principal::session(w.family.user("alex"), w.family.household_id);
     for (scope, label) in [
         ("read:genome", "genome"),
@@ -891,7 +891,6 @@ async fn genomic_page_refuses_missing_scopes_before_consent() -> R {
         let refusal = page_refusal(&mut conn, &perm, gate, w.doc_id, 1).await?;
         assert_eq!(refusal, Some(PageRefusal::Scope(vec![label.into()])));
     }
-    set_genome_switches(&mut conn, profile, None, Some(false)).await?;
     principal.scopes = all();
     let perm = effective_permission(&mut conn, &principal, profile).await?;
     let gate = genome_gate(&perm, today(), 18);
@@ -1532,5 +1531,48 @@ async fn get_source_hides_same_profile_lab_citation_without_read_labs() -> R {
     let with_labs = w.connect(&w.tok().await?).await?;
     let ok = with_labs.call("get_source", json!({"src_id": quote_src})).await?.ok();
     assert_eq!(ok["data"]["src_id"], quote_src);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_get_source_uses_the_households_age_of_majority() -> R {
+    let w = world().await?;
+    sqlx::query("update profile set birth_date = (current_date - interval '19 years')::date where id = $1")
+        .bind(w.pid("alex"))
+        .execute(&w.db.pool)
+        .await?;
+    let c = w.connect(&w.tok().await?).await?;
+    let args = json!({"src_id": w.s("hfe")});
+    assert_eq!(
+        c.call("get_source", args.clone()).await?.ok()["data"]["fact"]["category"],
+        "carrier"
+    );
+
+    sqlx::query(
+        "insert into household_setting (household_id, key, value) values ($1, 'age_of_majority', '21'::jsonb) \
+         on conflict (household_id, key) do update set value = excluded.value",
+    )
+    .bind(w.family.household_id)
+    .execute(&w.db.pool)
+    .await?;
+    assert_eq!(c.call("get_source", args).await?.err()["code"], "unknown");
+
+    // The threshold also applies to page text in an otherwise visible source.
+    w.set_switch("alex", true).await?;
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, payload, document_id) \
+         values ($1, $2, 'pending_document', '{\"pages\": [1]}'::jsonb, $3)",
+    )
+    .bind(w.family.household_id)
+    .bind(w.pid("alex"))
+    .bind(w.doc_id)
+    .execute(&w.db.pool)
+    .await?;
+    let pending = c
+        .call("get_source", json!({"src_id": w.s("vitd"), "include_text": true}))
+        .await?
+        .ok();
+    assert!(pending["data"]["text"].is_null(), "{pending}");
+    assert_eq!(pending["withheld"]["minor_rule"], 1);
     Ok(())
 }

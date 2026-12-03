@@ -559,3 +559,71 @@ async fn a_value_grounds_only_under_its_own_name_and_inside_its_own_box() -> R {
     assert_eq!(codes[..2], [json!("ungrounded"), json!("ungrounded")]);
     Ok(())
 }
+
+#[tokio::test]
+async fn cr287_unavailable_genome_and_foreign_page_errors_match_unknown() -> R {
+    let w = world().await?;
+    let doc = scanned_page(&w).await?;
+    sqlx::query("update document set doc_type = 'genomics' where id = $1")
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    w.set_switch("alex", true).await?;
+    let c = w
+        .connect_real(&w.tok_scopes(without(&["read:genome_raw"])).await?)
+        .await?;
+    let missing = c
+        .call_tool("get_document_page", json!({"doc_id": Uuid::new_v4(), "page": 1}))
+        .await?;
+    assert_eq!(missing.sc["code"], "unknown");
+    for page in [1, 999] {
+        let hidden = c
+            .call_tool("get_document_page", json!({"doc_id": doc, "page": page}))
+            .await?;
+        assert_eq!(hidden.sc, missing.sc, "page {page}");
+    }
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(w.pid("lucia"))
+        .bind(doc)
+        .execute(&w.db.pool)
+        .await?;
+    let foreign = c
+        .call_tool("get_document_page", json!({"doc_id": doc, "page": 1}))
+        .await?;
+    assert_eq!(foreign.sc, missing.sc);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_proposal_retry_reports_the_grounding_saved_in_the_queue() -> R {
+    let w = world().await?;
+    let doc = scanned_page(&w).await?;
+    ocr_words(
+        &w,
+        doc,
+        &[
+            ("Glucosa", [56.0, 150.0, 100.0, 160.0]),
+            ("92", [300.0, 150.0, 312.0, 160.0]),
+            ("mg/dL", [330.0, 150.0, 360.0, 160.0]),
+        ],
+    )
+    .await?;
+    let c = w.connect_real(&w.token(extraction_token()).await?).await?;
+    let args = json!({"profile": "alex", "kind": "observations", "payload": {
+        "doc_id": doc, "rows": [{"name": "Glucosa", "value": 92, "unit": "mg/dL", "date": "2026-11-03", "page": 1}]
+    }});
+    for grounded in [false, true, false] {
+        w.set_switch("alex", grounded).await?;
+        let response = c.call("propose", args.clone()).await?;
+        assert!(!response.is_error, "{}", response.raw);
+        let data = &response.sc["data"];
+        let row = &data["rows"][0];
+        let stored = review_item(&w, data["proposal_id"].as_str().expect("proposal id")).await?;
+        let stored_row = &stored["payload"]["rows"][0];
+        assert_eq!(row["grounded"], grounded);
+        assert_eq!(stored_row["grounded"], row["grounded"]);
+        assert_eq!(stored_row["bbox"], row["bbox"]);
+        assert_eq!(stored["document_id"], if grounded { json!(doc) } else { Value::Null });
+    }
+    Ok(())
+}

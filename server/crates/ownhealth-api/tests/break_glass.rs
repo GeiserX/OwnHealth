@@ -2064,12 +2064,16 @@ async fn genome_keeps_sensitive_findings_on_their_own_scope_source() -> R {
 }
 
 async fn document_page(b: &Bg, doc: Uuid) -> R {
+    document_page_with_text(b, doc, "LabNorte sampleword 97 mg/dL").await
+}
+
+async fn document_page_with_text(b: &Bg, doc: Uuid, text: &str) -> R {
     sqlx::query(
         "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content, fts)
          values ($1, 1, 595, 842, true, $2, to_tsvector('simple', $2))",
     )
     .bind(doc)
-    .bind("LabNorte sampleword 97 mg/dL")
+    .bind(text)
     .execute(b.env.pool())
     .await?;
     Ok(())
@@ -2876,6 +2880,7 @@ async fn note_quotes_audit_emergency_document_scope() -> R {
 
     let mut b = setup().await?;
     let doc = lab_document(&b).await?;
+    document_page_with_text(&b, doc, "Synthetic report excerpt").await?;
     let src = create_src(
         &mut *b.env.pool().acquire().await?,
         &SrcIn {
@@ -2922,6 +2927,7 @@ async fn note_quote_writes_ignore_break_glass_document_grants() -> R {
 
     let mut b = setup().await?;
     let doc = lab_document(&b).await?;
+    document_page_with_text(&b, doc, "Excerpt").await?;
     let src = create_src(
         &mut *b.env.pool().acquire().await?,
         &SrcIn {
@@ -3012,6 +3018,7 @@ async fn note_genome_quotes_need_a_fresh_browser_session() -> R {
         )
         .await?
         .id;
+        document_page_with_text(&b, doc, text).await?;
         let src = ownhealth_core::provenance::create_src(
             &mut *b.env.pool().acquire().await?,
             &SrcIn {
@@ -3324,5 +3331,198 @@ async fn legacy_note_audits_emergency_linked_record_handles() -> R {
     assert_eq!(hidden.status, 200, "{:?}", hidden.json);
     assert_eq!(hidden.json["visit_id"], Value::Null);
     assert_eq!(record_uses(&b, id).await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_source_uses_browser_genome_consent() -> R {
+    let mut b = setup().await?;
+    seed_genome(&b).await?;
+    let src: String = sqlx::query_scalar(
+        "select src_id from genome_finding where profile_id = $1 and gene = 'APOE' and sensitive limit 1",
+    )
+    .bind(b.alex_id())
+    .fetch_one(b.env.pool())
+    .await?;
+    let path = format!("/api/sources/{src}");
+    for (ui, agents, expected) in [(true, false, 200), (false, true, 404)] {
+        let consent = b
+            .alex
+            .post(
+                "/api/profiles/alex/genome/consent",
+                &json!({"ui": ui, "agents": agents}),
+            )
+            .await?;
+        assert_eq!(consent.status, 200, "{:?}", consent.json);
+        let response = b.alex.get(&path).await?;
+        assert_eq!(response.status, expected, "{:?}", response.json);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_empty_text_search_audits_the_emergency_document_category() -> R {
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    document_page(&b, doc).await?;
+    b.grant_sam("viewer", &["read:records", "read:documents_text"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let miss = "/api/profiles/alex/documents?q=unmatchedsyntheticword";
+
+    let filtered = sam.get(&format!("{miss}&type=other")).await?;
+    assert_eq!(filtered.status, 200, "{:?}", filtered.json);
+    assert_eq!(record_uses(&b, id).await?, (0, 0));
+
+    let response = sam.get(miss).await?;
+    assert_eq!(response.status, 200, "{:?}", response.json);
+    assert_eq!(response.json["items"], json!([]));
+    assert_eq!(record_uses(&b, id).await?, (1, 1));
+
+    b.grant_sam("viewer", &["read:records"]).await?;
+    let filename_only = sam.get(miss).await?;
+    assert_eq!(filename_only.status, 200, "{:?}", filename_only.json);
+    assert_eq!(filename_only.json["items"], json!([]));
+    assert_eq!(record_uses(&b, id).await?, (1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_ordinary_directive_reads_record_emergency_access() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::{break_glass, private_records};
+
+    let mut b = setup().await?;
+    let root = "/api/profiles/alex/directives";
+    let directive = b
+        .alex
+        .post(root, &json!({"title":"Preference", "body":"Synthetic directive"}))
+        .await?;
+    assert_eq!(directive.status, 201, "{:?}", directive.json);
+    let directive_id: Uuid = serde_json::from_value(directive.json["id"].clone())?;
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:summary"]).await?;
+    let user = b.env.user("sam");
+    let id = b.open_for(user, &mut sam, json!(["read:records"])).await?;
+
+    let pool = b.env.pool();
+    for (index, operation) in ["list", "detail", "history"].into_iter().enumerate() {
+        let (count, recorder) = break_glass::recording(async {
+            break_glass::arm(user, pool.clone(), operation.into());
+            let mut conn = pool.acquire().await?;
+            let principal = Principal::session(user, b.env.fam().household_id);
+            let perm = effective_permission(&mut conn, &principal, b.alex_id()).await?;
+            assert!(perm.has("read:records"));
+            assert!(!perm.may_read_sensitive("read:records"));
+            let count = match operation {
+                "list" => {
+                    private_records::list_directives(&mut conn, &perm, &private_records::DirectiveListFilter::default())
+                        .await?
+                        .len()
+                }
+                "detail" => usize::from(
+                    private_records::get_directive(&mut conn, &perm, directive_id)
+                        .await?
+                        .is_some(),
+                ),
+                _ => private_records::directive_history(&mut conn, &perm, directive_id)
+                    .await?
+                    .len(),
+            };
+            Ok::<usize, ownhealth_core::Error>(count)
+        })
+        .await;
+        assert_eq!(count?, 1, "{operation}");
+        assert_eq!(break_glass::flush(&recorder).await?, 1, "{operation}");
+        let total = i64::try_from(index + 1)?;
+        assert_eq!(record_uses(&b, id).await?, (total, total), "{operation}");
+    }
+    Ok(())
+}
+
+async fn cr287_note_with_genome_quote(b: &mut Bg, kind: &str) -> anyhow::Result<Value> {
+    sqlx::query("update profile set genome_sensitive_ui = true where id = $1")
+        .bind(b.alex_id())
+        .execute(b.env.pool())
+        .await?;
+    seed_genome(b).await?;
+    let doc: Uuid = sqlx::query_scalar("select id from document where profile_id = $1 and doc_type = 'genomics'")
+        .bind(b.alex_id())
+        .fetch_one(b.env.pool())
+        .await?;
+    document_page(b, doc).await?;
+    let src = ownhealth_core::provenance::create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let response = b
+        .alex
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({
+                "kind": kind, "body": "Synthetic note",
+                "quotes": [{"src_id": src, "page_no": 1, "quoted_text": "sampleword"}]
+            }),
+        )
+        .await?;
+    assert_eq!(response.status, 201, "{:?}", response.json);
+    Ok(response.json)
+}
+
+#[tokio::test]
+async fn cr287_current_state_replacement_protects_the_predecessor_quote() -> R {
+    let mut b = setup().await?;
+    let original = cr287_note_with_genome_quote(&mut b, "current_state").await?;
+    let root = "/api/profiles/alex/notes";
+    let path = format!("{root}/{}", original["id"].as_str().expect("note id"));
+    let input = json!({
+        "kind": "current_state", "body": "Updated synthetic note", "supersedes": original["id"]
+    });
+    let mut stale = b.env.stale(b.env.user("alex")).await?;
+    let denied = stale.post(root, &input).await?;
+    assert_eq!(
+        (denied.status.as_u16(), denied.code()),
+        (403, "step_up_required"),
+        "{:?}",
+        denied.json
+    );
+    let preserved = b.alex.get(&path).await?;
+    assert_eq!(preserved.json["status"], "current");
+    assert_eq!(preserved.json["quotes"].as_array().map(Vec::len), Some(1));
+
+    let updated = b.alex.post(root, &input).await?;
+    assert_eq!(updated.status, 201, "{:?}", updated.json);
+    assert_eq!(updated.json["supersedes"], original["id"]);
+    assert_eq!(updated.json["quotes"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_fresh_correction_can_remove_the_last_genome_quote() -> R {
+    let mut b = setup().await?;
+    let original = cr287_note_with_genome_quote(&mut b, "note").await?;
+    let path = format!(
+        "/api/profiles/alex/notes/{}/correct",
+        original["id"].as_str().expect("note id")
+    );
+    let input = json!({"kind": "note", "body": "Updated synthetic note", "reason": "Remove quote", "quotes": []});
+    let mut stale = b.env.stale(b.env.user("alex")).await?;
+    let denied = stale.post(&path, &input).await?;
+    assert_eq!(
+        (denied.status.as_u16(), denied.code()),
+        (403, "step_up_required"),
+        "{:?}",
+        denied.json
+    );
+    let updated = b.alex.post(&path, &input).await?;
+    assert_eq!(updated.status, 201, "{:?}", updated.json);
+    assert_eq!(updated.json["quotes"], json!([]));
     Ok(())
 }

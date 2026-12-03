@@ -154,9 +154,8 @@ fn requires_provider_gate(kind: Option<&str>, has_document: bool, facts: &[Map<S
 async fn authorize_source(
     conn: &mut PgConnection,
     principal: &Principal,
-    majority: i32,
     src_id: &str,
-) -> ToolResult<(ResolvedSrc, Permission)> {
+) -> ToolResult<(ResolvedSrc, Permission, gate::GenomeGate)> {
     let Some(resolved) = resolve_src(&mut *conn, src_id).await? else {
         return Err(unknown().into());
     };
@@ -198,6 +197,7 @@ async fn authorize_source(
             return Err(unknown().into());
         }
     }
+    let majority = access::majority(&mut *conn, perm.profile.household_id).await?;
     let g = gate::genome_gate(&perm, access::today(), majority);
     let citations = [src_id.to_string()];
     let care_plan = resolved.facts.iter().any(|fact| {
@@ -224,16 +224,15 @@ async fn authorize_source(
         }
         return Err(unknown().into());
     }
-    Ok((resolved, perm))
+    Ok((resolved, perm, g))
 }
 
 pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) -> ToolResult<Answer> {
     if is_profile_source(src_id) {
         return super::profiles::resolve_source(call, src_id).await;
     }
-    let (resolved, perm) = authorize_source(call.conn, call.principal, call.majority, src_id).await?;
+    let (resolved, perm, g) = authorize_source(call.conn, call.principal, src_id).await?;
     call.perm = Some(perm.clone());
-    let g = call.gate()?;
 
     let src = &resolved.src;
     let origin = origin_for_kind(src.get("kind").and_then(Value::as_str));
@@ -285,7 +284,7 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                 Some(None) => {
                     successor_hidden = true;
                 }
-                Some(Some(by_src)) => match authorize_source(call.conn, call.principal, call.majority, &by_src).await {
+                Some(Some(by_src)) => match authorize_source(call.conn, call.principal, &by_src).await {
                     Ok(_) => {
                         data.insert("superseded_by".into(), json!(by_src));
                     }

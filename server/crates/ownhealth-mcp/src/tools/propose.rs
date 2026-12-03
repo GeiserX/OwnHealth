@@ -1007,9 +1007,10 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     let phash = hex::encode(Sha256::digest(
         dumps(&json!({"p": pid.to_string(), "k": kind, "x": dumped, "b": based_on})).as_bytes(),
     ));
-    let existing: Option<Uuid> = sqlx::query_scalar(
-        "select id from review_item where kind = 'agent_proposal' and proposed_by_token = $1 \
-         and payload->>'payload_hash' = $2 and status = 'open' limit 1",
+    let existing: Option<(Uuid, Option<Uuid>, Option<Value>)> = sqlx::query_as(
+        "select id, document_id, payload->'rows' from review_item \
+         where kind = 'agent_proposal' and proposed_by_token = $1 \
+         and payload->>'payload_hash' = $2 and status = 'open' limit 1 for update",
     )
     .bind(call.principal.token_id)
     .bind(&phash)
@@ -1034,8 +1035,11 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     limitations.extend(out.limitations.iter().map(|l| json!(l)));
 
     let mut counters = crate::limits::Usage::default();
-    let item_id = match existing {
-        Some(id) => id,
+    let unchanged = existing.as_ref().filter(|(_, document, rows)| {
+        kind != "observations" || (*document == out.document_id && rows.as_ref() == out.stored.get("rows"))
+    });
+    let item_id = match unchanged {
+        Some((id, _, _)) => *id,
         None => {
             // only ids of this profile are kept: a token on two profiles never names the other one's
             // documents or src ids to this profile's reviewer
@@ -1097,9 +1101,26 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
                 context_src_ids: (!ctx.is_empty()).then_some(ctx),
                 ..ReviewItemIn::default()
             };
-            let id = create_item(&mut *call.conn, &item).await?;
-            counters.proposals = 1;
-            id
+            if let Some((id, _, _)) = existing.as_ref() {
+                // Review decisions lock this row too. Refresh open grounding before returning its id.
+                sqlx::query(
+                    "update review_item set payload = $1, reasons = $2, document_id = $3, row_conf = $4, \
+                     context_documents = $5, context_src_ids = $6 where id = $7",
+                )
+                .bind(&item.payload)
+                .bind(&item.reasons)
+                .bind(item.document_id)
+                .bind(item.row_conf)
+                .bind(&item.context_documents)
+                .bind(&item.context_src_ids)
+                .bind(id)
+                .execute(&mut *call.conn)
+                .await?;
+                *id
+            } else {
+                counters.proposals = 1;
+                create_item(&mut *call.conn, &item).await?
+            }
         }
     };
     let handle: String = format!(

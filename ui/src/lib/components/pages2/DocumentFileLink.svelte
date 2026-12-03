@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
-	import { ApiError, documentFileUrl, getDocument, requestDocumentFile } from '#lib/api';
+	import { documentFileUrl, getDocument, requestDocumentFile } from '#lib/api';
 	import type { ProfileSummary } from '#lib/api/types';
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
@@ -57,6 +57,7 @@
 		const current = () => !destroyed && profile?.id === profileId && id === documentId;
 		busy = true;
 		error = null;
+		let cancelled = false;
 		try {
 			let fallbackName = name ?? label;
 			if (effectiveType === undefined) {
@@ -66,7 +67,7 @@
 				fallbackName = metadata.filename?.text ?? fallbackName;
 				if (unavailable) return;
 			}
-			const { blob, filename } = await withStepUp(() => requestDocumentFile(documentId, fallbackName));
+			const { blob, filename } = await withStepUp(() => requestDocumentFile(documentId, fallbackName), () => { cancelled = true; });
 			if (!current()) return;
 			// The server's sandbox header does not follow a Blob URL. Use an img for raster scans
 			// and frame only PDFs and inert text.
@@ -77,7 +78,7 @@
 			const url = URL.createObjectURL(blob.slice(0, blob.size, previewType ?? 'application/octet-stream'));
 			opened = { url, filename, preview: scan ? 'image' : previewType ? 'frame' : null };
 		} catch (e) {
-			if (current() && !(e instanceof ApiError && e.code === 'step_up_required')) error = errText(e);
+			if (current() && !cancelled) error = errText(e);
 		} finally {
 			busy = false;
 		}

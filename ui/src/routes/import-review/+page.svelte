@@ -784,9 +784,10 @@
 						</td></tr>
 					{/if}
 					{#if entering === it.id && prof}
+						{@const summary = documentSummary(it.document_id)}
 						<tr class="sub"><td colspan="4">
 							<div class="entry">
-								{#if it.document_id && !isGenomeDocument(documentSummary(it.document_id)?.doc_type)}<img class="scan" src={documentFileUrl(it.document_id)} alt={tf('i2_scan_alt', { doc: docName(it.document_id) || '—' })} />{/if}
+								{#if it.document_id && summary && !isGenomeDocument(summary.doc_type)}<img class="scan" src={documentFileUrl(it.document_id)} alt={tf('i2_scan_alt', { doc: docName(it.document_id) || '—' })} />{/if}
 								<div style="min-width:0">
 									<div class="note" style="margin-bottom:6px">{t('i2_scan_d')}{#if enteredIds.length} <b class="p2ok">{tp('i2_scan_saved', enteredIds.length)}</b>{/if}</div>
 									<ManualEntry

@@ -1,8 +1,8 @@
 //! Lane C (MCP v2): browser-only REST routes for long notes, care directives, and cycle records.
 //!
-//! Reads enforce `read:records` and hide sensitive rows unless `read:sensitive` is held on the
-//! same grant (`perm.may_read_sensitive("read:records")`). Cycle routes always require both
-//! `read:records` and `read:sensitive`.
+//! Legacy notes require `read:summary`. Private notes and directives require `read:records`.
+//! Sensitive rows also need `read:sensitive` on the same grant as their category scope.
+//! Cycle routes always require both `read:records` and `read:sensitive`.
 //!
 //! Writes require a browser session (`Caller` rejects PATs so AI writes go through the MCP
 //! review queue), the `write` role action, and `read:sensitive` on the caller's own grant
@@ -299,7 +299,7 @@ async fn add_note(
     };
     let src = manual_src(&caller.0, perm.profile.id, "manual");
     let allow_genome_quotes = perm.has("read:genome")
-        && !input.quotes.is_empty()
+        && (input.kind == "current_state" || !input.quotes.is_empty())
         && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
     let detail = notes::add_note(
         &mut tx,
@@ -349,9 +349,8 @@ async fn correct_note(
         quotes: body.quotes,
     };
     let src = manual_src(&caller.0, perm.profile.id, "manual");
-    let allow_genome_quotes = perm.has("read:genome")
-        && !input.quotes.is_empty()
-        && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
+    let allow_genome_quotes =
+        perm.has("read:genome") && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
     let detail = notes::correct_note(
         &mut tx,
         &rt.blobs,
