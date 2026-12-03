@@ -176,6 +176,8 @@ export const pt: Table = {
 	genome_document_scope: "Não tens permissão para abrir o ficheiro original do genoma.",
 	genome_document_download: "Descarregar o ficheiro",
 	genome_page_step_up: "Confirma a tua identidade para ver esta página.",
+	source_confirmation_cancelled: "A confirmação foi cancelada.",
+	source_page_sensitive: "Esta página contém resultados sensíveis.",
 	h1_src_gone: "Esta origem já não sustenta nenhum valor atual.",
 	h1_needs_none: "Nada por rever.",
 	h1_notm: "Não medido desta vez:",
