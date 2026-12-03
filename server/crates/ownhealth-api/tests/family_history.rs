@@ -2167,6 +2167,8 @@ async fn a_reviewed_fhir_move_keeps_the_reviewers_clinical_edits() -> R {
         json!({
             "display_name": "Corrected synthetic relative",
             "born_year": 1901,
+            "death_date": null,
+            "death_age": 47,
             "notes": "Verified in the fictional family register",
             "conditions": [mi_at(39)],
         }),
@@ -2178,6 +2180,9 @@ async fn a_reviewed_fhir_move_keeps_the_reviewers_clinical_edits() -> R {
     assert_eq!(row.ancestor_id, Some(ancestor));
     assert_eq!(row.display_name.as_deref(), Some("Corrected synthetic relative"));
     assert_eq!(row.born_year, Some(1901));
+    assert_eq!(row.death_date, None);
+    assert_eq!(row.death_precision, None);
+    assert_eq!(row.death_age, Some(47));
     assert_eq!(row.notes.as_deref(), Some("Verified in the fictional family register"));
     assert_eq!(row.conditions.0[0].onset_age, Some(39));
     Ok(())
