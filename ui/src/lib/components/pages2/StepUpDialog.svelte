@@ -27,32 +27,34 @@
 </script>
 
 <dialog bind:this={dialog} class="p2dlg" aria-labelledby="su-h" oncancel={(e) => stepUp.busy && e.preventDefault()} onclose={() => stepUp.asking && answer(null)}>
-	<form
-		class="card"
-		onsubmit={(e) => {
-			e.preventDefault();
-			answer(pw);
-		}}
-	>
-		<h3 id="su-h">{t('i2_su_t')}</h3>
-		<p class="muted" style="margin:0 0 8px">{t('i2_su_d')}</p>
-		<label class="dim" for="su-pw" style="font-size:11px">{t('i2_pw')}</label>
-		<input
-			id="su-pw"
-			class="p2in"
-			style="width:100%"
-			type="password"
-			autocomplete="current-password"
-			bind:this={input}
-			bind:value={pw}
-			required
-			aria-invalid={stepUp.error ? 'true' : undefined}
-			aria-describedby={stepUp.error ? 'su-err' : undefined}
-		/>
-		{#if stepUp.error}<div id="su-err" class="p2err" role="alert" style="margin-top:6px">{stepUp.error}</div>{/if}
-		<div style="display:flex;gap:6px;justify-content:flex-end;margin-top:10px">
-			<button type="button" class="btn" onclick={() => answer(null)}>{t('i2_cancel')}</button>
-			<button type="submit" class="btn pri" disabled={stepUp.busy}>{t('i2_confirm')}</button>
-		</div>
-	</form>
+	{#if stepUp.asking}
+		<form
+			class="card"
+			onsubmit={(e) => {
+				e.preventDefault();
+				answer(pw);
+			}}
+		>
+			<h3 id="su-h">{t('i2_su_t')}</h3>
+			<p class="muted" style="margin:0 0 8px">{t('i2_su_d')}</p>
+			<label class="dim" for="su-pw" style="font-size:11px">{t('i2_pw')}</label>
+			<input
+				id="su-pw"
+				class="p2in"
+				style="width:100%"
+				type="password"
+				autocomplete="current-password"
+				bind:this={input}
+				bind:value={pw}
+				required
+				aria-invalid={stepUp.error ? 'true' : undefined}
+				aria-describedby={stepUp.error ? 'su-err' : undefined}
+			/>
+			{#if stepUp.error}<div id="su-err" class="p2err" role="alert" style="margin-top:6px">{stepUp.error}</div>{/if}
+			<div style="display:flex;gap:6px;justify-content:flex-end;margin-top:10px">
+				<button type="button" class="btn" onclick={() => answer(null)}>{t('i2_cancel')}</button>
+				<button type="submit" class="btn pri" disabled={stepUp.busy}>{t('i2_confirm')}</button>
+			</div>
+		</form>
+	{/if}
 </dialog>
