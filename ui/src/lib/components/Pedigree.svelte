@@ -23,7 +23,7 @@
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { del, p as profilePath, post, put } from '#lib/api/core';
-	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, reconcileParentLinks, saveMemberAndParentLink, selectParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
+	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, pickParentLink, reconcileParentLinks, saveMemberAndParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -115,12 +115,6 @@
 	function setRel(d: Draft, code: string) {
 		d.sex_at_birth = sexOnRelChange(rels, d.relationship, code, d.sex_at_birth);
 		d.relationship = code;
-	}
-	function pickParentLink(d: Draft, edgeId: string) {
-		d.selectedEdgeId = edgeId;
-		d.addingLink = edgeId === '' && d.memberEdges.length > 0;
-		const superseded = !!editing && d.initialMemberId !== null && editing.id !== d.initialMemberId;
-		d.parent_of = selectParentLink(d.linkSession, d.memberEdges, edgeId, superseded);
 	}
 	const edgeTargetLabel = (e: PedigreeEdge) => {
 		if (!e.to_id) return hideNames ? t('fam_proband') : profile.display_name;
@@ -424,7 +418,7 @@
 				{#if canEditEdges}
 					{#if draft.memberEdges.length > 1 || draft.addingLink}
 						<label>Parent link
-							<select class="p2in" value={draft.selectedEdgeId} disabled={busy} onchange={(e) => draft && pickParentLink(draft, e.currentTarget.value)}>
+							<select class="p2in" value={draft.selectedEdgeId} disabled={busy} onchange={(e) => draft && pickParentLink(draft, editing?.id ?? null, e.currentTarget.value)}>
 								{#each draft.memberEdges as edge (edge.id)}<option value={edge.id}>→ {edgeTargetLabel(edge)}</option>{/each}
 								<option value="">+ New link</option>
 							</select>
@@ -438,7 +432,7 @@
 						</select>
 					</label>
 					{#if draft.memberEdges.length === 1 && !draft.addingLink}
-						<button class="btn" type="button" disabled={busy} aria-label="Add parent link" title="Add parent link" onclick={() => draft && pickParentLink(draft, '')}>+</button>
+						<button class="btn" type="button" disabled={busy} aria-label="Add parent link" title="Add parent link" onclick={() => draft && pickParentLink(draft, editing?.id ?? null, '')}>+</button>
 					{/if}
 				{/if}
 			</div>
