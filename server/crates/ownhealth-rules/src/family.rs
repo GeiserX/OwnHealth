@@ -48,13 +48,17 @@ const SIDES: [&str; 2] = ["paternal", "maternal"];
 const BOTH_SIDES: [&str; 8] = ["BRO", "SIS", "SIB", "SON", "DAU", "CHILD", "GRNDSON", "GRNDDAU"];
 /// How many patterns the `family` section of get_health_status lists; the rest are counted.
 pub const STATUS_TOP: usize = 3;
+/// The kinds that say nothing without their detail text (which condition, which cancer, which gene),
+/// so two relatives with one of them need not share a condition. `same_kind` never counts them. The
+/// UI keeps the same list (ui/src/lib/logic/pedigree.ts, DETAIL_REQUIRED).
+const DETAIL_KINDS: [&str; 3] = ["other", "cancer_other", "hereditary_variant"];
 
 /// One clause of a rule; the rule fires when any clause matches.
 #[derive(Debug, Clone)]
 pub struct Clause {
     pub relationships: Vec<String>,
     pub degree: Vec<i32>,
-    /// Empty with `same_kind`: every kind but `other`, counted kind by kind.
+    /// Empty with `same_kind`: every kind but the detail kinds (`DETAIL_KINDS`), counted kind by kind.
     pub kinds: Vec<String>,
     pub same_kind: bool,
     pub sex: Option<String>,
@@ -314,7 +318,7 @@ fn run(c: &Clause, cat: &Catalog, relatives: &[Relative]) -> Run {
         for cond in &r.conditions {
             let kind = cond.kind.as_str();
             let wanted = if c.same_kind {
-                kind != "other" && cat.condition(kind).is_some()
+                !DETAIL_KINDS.contains(&kind) && cat.condition(kind).is_some()
             } else {
                 c.kinds.iter().any(|k| k == kind)
             };

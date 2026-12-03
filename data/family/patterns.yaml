@@ -10,7 +10,8 @@
 # any           the clauses, each:
 #   relationships  HL7 RoleCodes that count (absent: every blood relative within `degree`)
 #   degree         the blood degrees that count (absent: 1 and 2)
-#   kinds          the condition kinds that count; `same_kind` instead counts every kind but other
+#   kinds          the condition kinds that count; `same_kind` instead counts every kind but other,
+#                  cancer_other and hereditary_variant, whose meaning sits in their free text
 #   sex            only relatives of this sex
 #   before         onset age below which a condition counts, by the relative's sex; a relative of
 #                  unknown sex needs the lower of the two
@@ -18,7 +19,7 @@
 #   same_side      the count must be reached on one side; a full sibling, a child or a grandchild
 #                  counts on both, and a half-sibling, a parent of unknown side (PRN), a niece or a
 #                  nephew on neither, because their side is not known
-version: 0.1.0
+version: 0.1.1
 rows:
   - id: fam.ascvd
     source: "ACC/AHA 2026 dyslipidemia, Table 13"
