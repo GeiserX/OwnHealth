@@ -2194,7 +2194,7 @@ async fn a_later_inferred_table_with_no_usable_rows_still_goes_to_review() -> an
     assert!(
         queue[0]["payload"]["pages"]
             .as_array()
-            .unwrap()
+            .expect("pending document review should list page numbers")
             .contains(&serde_json::json!(3))
     );
     Ok(())
