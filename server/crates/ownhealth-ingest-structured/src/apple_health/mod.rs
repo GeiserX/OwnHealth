@@ -3,8 +3,8 @@
 //!
 //! - `export.xml` (named in the phone's language, `exportación.xml` in Spanish: exactly one member
 //!   that `documents::apple_health_exports` finds) is streamed (`parse::ExportReader`, constant
-//!   memory) straight from the zip on a blocking thread; samples go to `wearable_sample` in batches
-//!   through COPY, then the hour and day rollups of the touched metrics are rebuilt. Every raw sample
+//!   memory) straight from the zip on a blocking thread. Samples stage on disk before the profile
+//!   lock, then go to `wearable_sample` through COPY. The touched hour and day rollups are rebuilt. Every raw sample
 //!   is kept: the Watch and the iPhone both stay, and `wearables::series` picks one per day by
 //!   source priority.
 //! - `clinical-records/*.json` are FHIR R4 resources and go through `fhir::import_resources`.
@@ -45,6 +45,9 @@ use parse::ExportReader;
 pub const BATCH: usize = 10_000;
 pub const PROVIDER: &str = "apple_health";
 pub const MAX_MEMBERS: usize = 50_000;
+const MAX_SAMPLE_SPOOL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+#[cfg(unix)]
+const SAMPLE_SPOOL_HEADROOM: u64 = 32 * 1024 * 1024;
 /// One FHIR resource.
 pub const MAX_CLINICAL_BYTES: u64 = 20 * 1024 * 1024;
 /// One 30 s recording is a few hundred KB.
@@ -213,7 +216,29 @@ pub(crate) struct ParsedExport {
     ecg_count: usize,
 }
 
-fn parse_export_sync(path: &Path, temp_path: PathBuf) -> Result<ParsedExport> {
+/// Limit a spool by both its configured ceiling and the space left on its own volume.
+#[cfg(unix)]
+fn remaining_spool_space(writer: &BufWriter<std::fs::File>) -> std::io::Result<u64> {
+    let fs = rustix::fs::fstatvfs(writer.get_ref())?;
+    Ok(fs
+        .f_bavail
+        .saturating_mul(fs.f_frsize)
+        .saturating_sub(SAMPLE_SPOOL_HEADROOM + writer.buffer().len() as u64))
+}
+
+fn spool_full() -> Error {
+    Error::Upload("Apple Health sample spool exceeds the available staging disk budget".into())
+}
+
+fn spool_io(error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        spool_full()
+    } else {
+        error.into()
+    }
+}
+
+fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<ParsedExport> {
     let m = members(path)?;
     let mut samples_file = TempFile {
         path: temp_path,
@@ -231,6 +256,10 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf) -> Result<ParsedExport> {
         // BlobStore::sweep_tmp can never observe or unlink an unlocked live temp file.
         let out = ownhealth_core::blobs::create_locked_private(samples_file.path())?;
         let mut writer = BufWriter::with_capacity(64 * 1024, out);
+        let mut line = String::new();
+        #[cfg(unix)]
+        let mut written = 0u64;
+        let mut remaining = max_bytes;
         while let Some(s) = reader.next_sample().map_err(unreadable)? {
             let dev_idx = match device_indices.get(&s.device) {
                 Some(&idx) => idx,
@@ -242,18 +271,31 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf) -> Result<ParsedExport> {
                 }
             };
             metrics.insert(s.metric.to_string());
+            #[cfg(unix)]
+            if staged % BATCH as i64 == 0 {
+                remaining = remaining_spool_space(&writer)?.min(max_bytes - written);
+            }
             let t_end = s.t_end.as_ref().map_or_else(|| "\\N".to_string(), copy_ts);
+            line.clear();
             writeln!(
-                writer,
+                line,
                 "{}\t{}\t{t_end}\t{}\t{}\t{dev_idx}",
                 s.metric,
                 copy_ts(&s.t),
                 copy_real(s.v),
                 s.tz_offset_min
-            )?;
+            )
+            .expect("writing to a string");
+            let bytes = line.len() as u64;
+            remaining = remaining.checked_sub(bytes).ok_or_else(spool_full)?;
+            writer.write_all(line.as_bytes()).map_err(spool_io)?;
+            #[cfg(unix)]
+            {
+                written += bytes;
+            }
             staged += 1;
         }
-        let out = writer.into_inner().map_err(|e| e.into_error())?;
+        let out = writer.into_inner().map_err(|e| spool_io(e.into_error()))?;
         samples_file._held = Some(out);
         ReadInfo {
             birth_date: reader.birth_date(),
@@ -288,7 +330,7 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf) -> Result<ParsedExport> {
 pub(crate) async fn parse_export(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<ParsedExport> {
     let copy = blobs.with_local_copy(owner, sha)?;
     let temp_path = blobs.staging_path(&format!("copy-ah-{}.tsv", Uuid::new_v4()))?;
-    tokio::task::spawn_blocking(move || parse_export_sync(copy.path(), temp_path))
+    tokio::task::spawn_blocking(move || parse_export_sync(copy.path(), temp_path, MAX_SAMPLE_SPOOL_BYTES))
         .await
         .map_err(unreadable)?
 }
@@ -304,6 +346,15 @@ pub async fn import_apple_health(
     blobs: &BlobStore,
     document_id: Uuid,
 ) -> Result<ImportSummary> {
+    import_apple_health_for_profile(conn, blobs, document_id, None).await
+}
+
+pub(crate) async fn import_apple_health_for_profile(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    queued_profile: Option<Uuid>,
+) -> Result<ImportSummary> {
     let pre: Option<(Option<Uuid>, String, String, Value)> =
         sqlx::query_as("select profile_id, status, encode(blob_sha256, 'hex'), flags from document where id = $1")
             .bind(document_id)
@@ -312,13 +363,28 @@ pub async fn import_apple_health(
     let Some((profile_id, status, sha, flags)) = pre else {
         return Ok(not_assigned_or_retracted(document_id));
     };
-    if status != "active" {
+    if status != "active" || queued_profile.is_some() && profile_id != queued_profile {
         return Ok(not_assigned_or_retracted(document_id));
     }
+    let profile_id = profile_id.ok_or_else(|| Error::Invalid("the document has no profile".into()))?;
     if let Some(done) = flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
+        if queued_profile.is_some() {
+            ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
+            let current: Option<Value> = sqlx::query_scalar(
+                "select flags from document where id = $1 and profile_id = $2 and status = 'active' for update",
+            )
+            .bind(document_id)
+            .bind(profile_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            return Ok(current
+                .as_ref()
+                .and_then(|f| f.get("import"))
+                .filter(|d| crate::py::truthy(Some(d)))
+                .map_or_else(|| not_assigned_or_retracted(document_id), fhir::summary_from));
+        }
         return Ok(fhir::summary_from(done));
     }
-    let profile_id = profile_id.ok_or_else(|| Error::Invalid("the document has no profile".into()))?;
     // Parse the ZIP before taking the profile lock so the lock covers only database writes.
     let parsed = match parse_export(blobs, BlobOwner::Profile(profile_id), &sha).await {
         Ok(parsed) => parsed,
@@ -777,6 +843,31 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         sweeper.join().expect("sweeper thread panicked");
         assert!(missing?.is_none(), "sweep_tmp unlinked a live Apple Health temp file");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod spool_tests {
+    use super::*;
+
+    #[test]
+    fn sample_staging_rejects_an_export_beyond_its_disk_budget() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let zip = dir.path().join("synthetic.zip");
+        let staged = dir.path().join("copy-synthetic.tsv");
+        synthetic::write_export_to(
+            &mut std::fs::File::create(&zip)?,
+            &synthetic::ExportSpec {
+                days: 1,
+                ..Default::default()
+            },
+        )?;
+        let result = parse_export_sync(&zip, staged.clone(), 64);
+        assert!(matches!(result, Err(Error::Upload(ref message)) if message.contains("sample spool")));
+        assert!(!staged.exists(), "a rejected spool should be removed");
+        let parsed = parse_export_sync(&zip, staged, MAX_SAMPLE_SPOOL_BYTES)?;
+        assert!(parsed.staged > 0, "the same export fits the normal budget");
         Ok(())
     }
 }
