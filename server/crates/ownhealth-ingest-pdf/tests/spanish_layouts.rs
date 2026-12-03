@@ -1460,7 +1460,7 @@ fn consecutive_pua_glyphs_make_the_layer_unusable() {
     let mut split = isolated.clone();
     split.push(PWord::new("\u{e002}", 18.0, 0.0, 28.0, 10.0));
     assert!(ownhealth_ingest_pdf::textlayer::usable(&split).0);
-    split.last_mut().unwrap().x0 = 10.0;
+    split.last_mut().expect("the second glyph added above").x0 = 10.0;
     assert!(!ownhealth_ingest_pdf::textlayer::usable(&split).0);
     isolated
         .last_mut()
