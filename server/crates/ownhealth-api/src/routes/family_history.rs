@@ -223,7 +223,7 @@ impl Shown {
             "linked": m.linked_profile_id.is_some(),
             "linked_profile": self.linked.as_ref().map(|(slug, name)| json!({"slug": slug, "display_name": name})),
             "masked": masked,
-            "src": m.src_id,
+            "src": m.citation(),
             "supersedes": m.supersedes,
             "recorded_at": m.recorded_at,
         })
@@ -1351,7 +1351,7 @@ async fn pedigree(State(rt): State<Runtime>, caller: Caller, Path(p): Path<Strin
                 "conditions": conditions,
                 "linked": m.linked_profile_id.is_some(),
                 "masked": masked,
-                "src": m.src_id,
+                "src": m.citation(),
             }))
         })
         .collect();

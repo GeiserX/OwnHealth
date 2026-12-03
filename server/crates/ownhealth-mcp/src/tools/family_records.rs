@@ -97,7 +97,6 @@ fn unknown_record() -> ToolError {
 struct VisibleMemberRow {
     #[sqlx(flatten)]
     member: Member,
-    link_src_id: String,
     src_kind: String,
 }
 
@@ -108,7 +107,7 @@ async fn load_member_candidates(
     include_sensitive: bool,
 ) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
     let candidates = sqlx::query_as::<_, VisibleMemberRow>(sqlx::AssertSqlSafe(format!(
-        "select {}, m.src_id as link_src_id, s.kind as src_kind
+        "select {}, s.kind as src_kind
          from family_member m \
          join family_member_access visible on visible.id = m.id
          join src s on s.id = m.src_id \
@@ -130,9 +129,9 @@ async fn load_member_candidates(
         if ancestors::hydrate(conn, &mut candidate.member, Some(cutoff)).await?
             && (include_sensitive || candidate.member.sensitivity.is_empty())
         {
-            if candidate.member.src_id != candidate.link_src_id {
+            if let Some(source) = candidate.member.citation().filter(|id| *id != candidate.member.src_id) {
                 candidate.src_kind = sqlx::query_scalar("select kind from src where id = $1")
-                    .bind(&candidate.member.src_id)
+                    .bind(source)
                     .fetch_one(&mut *conn)
                     .await?;
             }
@@ -210,7 +209,7 @@ fn member_view(
 ) -> ToolResult<Value> {
     let mode = call.mode.as_str();
     let m = &row.member;
-    let origin = source::origin_for_kind(Some(&row.src_kind));
+    let origin = source::origin_for_kind(m.citation().map(|_| row.src_kind.as_str()));
     let linked_handle = m.linked_profile_id.and_then(|id| linked_handles.get(&id));
     let masked = m.linked_profile_id.is_some() && linked_handle.is_none();
 
@@ -307,7 +306,7 @@ fn member_view(
         "id": handle,
         "version": version,
         "fields": fields,
-        "src": m.src_id,
+        "src": m.citation(),
     }))
 }
 
@@ -463,8 +462,8 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
 
     let candidates = load_member_candidates(&mut *call.conn, profile_id, cutoff, include_sensitive).await?;
     let (rows, member_withheld) = gate_family_rows(call, candidates, |row| {
-        let revision = (row.link_src_id != row.member.src_id).then_some(row.member.src_id.as_str());
-        (&row.link_src_id, revision)
+        let revision = row.member.citation().filter(|source| *source != row.member.src_id);
+        (&row.member.src_id, revision)
     })
     .await?;
     let visible_ids: BTreeSet<Uuid> = rows.iter().map(|r| r.member.id).collect();
@@ -559,7 +558,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                     relationship: r.member.relationship.clone(),
                     sex: r.member.sex_at_birth.clone(),
                     conditions: r.member.conditions.0.clone(),
-                    src: r.member.src_id.clone(),
+                    src: r.member.citation().map(str::to_owned),
                 })
                 .collect();
             let doc = ownhealth_rules::family::document(&perm.profile.slug, cutoff.date_naive(), &relatives)?;
@@ -600,7 +599,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             }
             let member_srcs: HashMap<Uuid, &str> = rows
                 .iter()
-                .map(|row| (row.member.id, row.member.src_id.as_str()))
+                .filter_map(|row| Some((row.member.id, row.member.citation()?)))
                 .collect();
             let visible_members: Vec<Uuid> = visible_ids.into_iter().collect();
             for (member_id, hint) in

@@ -776,6 +776,12 @@ pub async fn reassign_document(
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
     let mut attempts = 0usize;
     let target = loop {
+        attempts += 1;
+        if attempts > ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+            return Err(
+                Error::Lifecycle(format!("document {document_id} was reassigned repeatedly during move")).into(),
+            );
+        }
         // Read current and destination owners without locking, then lock both profiles in ascending
         // UUID order before taking the export and document locks (profile-before-document order).
         let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
@@ -793,29 +799,37 @@ pub async fn reassign_document(
         let target_id = target_hint.profile.id;
 
         let mut sp = conn.begin().await?;
-        let (source_perm, target_perm) = if source_id == target_id {
-            let perm = lock_source(&mut sp).await?;
-            (perm.clone(), perm)
-        } else if source_id < target_id {
-            let src = lock_source(&mut sp).await?;
-            let dst = lock_own_permission(&mut sp, principal, target_id).await?;
-            (src, dst)
+        let earlier_target = if target_id < source_id {
+            Some(lock_own_permission(&mut sp, principal, target_id).await?)
         } else {
-            let dst = lock_own_permission(&mut sp, principal, target_id).await?;
-            let src = lock_source(&mut sp).await?;
-            (src, dst)
+            None
+        };
+        let source_perm = match lock_source(&mut sp).await {
+            Ok(perm) => perm,
+            Err(error @ Error::AccessDenied { .. }) => {
+                sp.rollback().await?;
+                let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+                    .bind(document_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .flatten();
+                if owner == Some(source_id) {
+                    return Err(error.into());
+                }
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let target_perm = match earlier_target {
+            Some(perm) => perm,
+            None if target_id == source_id => source_perm.clone(),
+            None => lock_own_permission(&mut sp, principal, target_id).await?,
         };
         if !target_perm.can("import") {
             return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
         }
         if !try_lock_export_document(&mut sp, document_id, Some(source_id), family_import).await? {
             sp.rollback().await?;
-            attempts += 1;
-            if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
-                return Err(
-                    Error::Lifecycle(format!("document {document_id} was reassigned repeatedly during move")).into(),
-                );
-            }
             continue;
         }
         // Classification and scope flags may have changed while we waited for the locks.
