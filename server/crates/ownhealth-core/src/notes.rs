@@ -457,21 +457,23 @@ async fn resolve_quote_documents(
         .await?;
         match page {
             Some((text_layer_ok, word_layer, text_content, words_blob)) => {
-                let has_layer =
-                    word_layer != "none" && (text_layer_ok || matches!(word_layer.as_str(), "ocr" | "paperless_ocr"));
+                let ocr_layer = matches!(word_layer.as_str(), "ocr" | "paperless_ocr");
+                let has_layer = word_layer != "none" && (text_layer_ok || ocr_layer);
                 if let Some(bbox) = q.bbox {
                     let Some(hash) = words_blob.filter(|_| has_layer) else {
                         return Err(Error::Invalid("quote bbox needs a stored word layer.".into()));
                     };
                     let owner = BlobOwner::Profile(own.profile.id);
                     let mut words = read_words(blobs, owner, &hash)?;
+                    // Source boxes round to hundredths of a point, while OCR words keep full precision.
+                    let tolerance_pt = if ocr_layer { 0.01 } else { 0.0 };
                     words.retain(|word| {
                         let [left, top, right, bottom] = word.bbox.map(|point| point as f32);
                         word.hidden.is_none()
-                            && left >= bbox[0]
-                            && top >= bbox[1]
-                            && right <= bbox[2]
-                            && bottom <= bbox[3]
+                            && left >= bbox[0] - tolerance_pt
+                            && top >= bbox[1] - tolerance_pt
+                            && right <= bbox[2] + tolerance_pt
+                            && bottom <= bbox[3] + tolerance_pt
                     });
                     let region = lines(&words)
                         .into_iter()

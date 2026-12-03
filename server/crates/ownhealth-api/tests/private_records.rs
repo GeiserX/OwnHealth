@@ -1548,16 +1548,20 @@ async fn cgm_flagged_note_quotes_require_wearables_scope() -> R {
 }
 
 #[tokio::test]
-async fn deleting_profiles_keeps_quotes_from_documents_that_moved() -> R {
+async fn deleting_a_profile_removes_quotes_from_moved_documents() -> R {
     let a = app().await?;
     let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
     let src_id: String = sqlx::query_scalar(
-        "update src set label = 'LabNorte · synthetic report' \
-         where id = (select src_id from note_quote where note_id = $1) returning id",
+        "update note_quote set bbox = array[72.13, 104.22, 93.46, 114.58]::real[] \
+         where note_id = $1 returning src_id",
     )
     .bind(note_id)
     .fetch_one(&a.rt.pool)
     .await?;
+    sqlx::query("update src set label = 'LabNorte · synthetic report' where id = $1")
+        .bind(&src_id)
+        .execute(&a.rt.pool)
+        .await?;
     let source_path = format!("/sources/{src_id}");
     let (status, source) = req_as(&a, "alex", Method::GET, &source_path, None).await?;
     assert_eq!(status, StatusCode::OK, "{source}");
@@ -1580,6 +1584,11 @@ async fn deleting_profiles_keeps_quotes_from_documents_that_moved() -> R {
     let (status, note) = req_as(&a, "alex", Method::GET, &path, None).await?;
     assert_eq!(status, StatusCode::OK, "{note}");
     assert_eq!(note["quotes"], json!([]));
+    let quoted_document: Uuid = sqlx::query_scalar("select document_id from note_quote where note_id = $1")
+        .bind(note_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(quoted_document, doc_id);
 
     let mut tx = a.rt.pool.begin().await?;
     delete_profile(&mut tx, destination).await?;
@@ -1588,23 +1597,22 @@ async fn deleting_profiles_keeps_quotes_from_documents_that_moved() -> R {
     assert_eq!(expected.0, StatusCode::NOT_FOUND);
     let actual = req_as(&a, "alex", Method::GET, &source_path, None).await?;
     assert_eq!(actual, expected, "deleted source exposed metadata");
-    let stored: (String, Option<Uuid>, String) =
-        sqlx::query_as("select src_id, document_id, quoted_text from note_quote where note_id = $1")
-            .bind(note_id)
-            .fetch_one(&a.rt.pool)
-            .await?;
-    assert_eq!(stored.1, None);
-    assert_eq!(stored.2, "Synthetic excerpt.");
+    let stored: Option<Value> = sqlx::query_scalar("select to_jsonb(q) from note_quote q where note_id = $1")
+        .bind(note_id)
+        .fetch_optional(&a.rt.pool)
+        .await?;
+    assert!(stored.is_none(), "detached quote still stored: {stored:?}");
     let detached: bool = sqlx::query_scalar(
         "select document_id is null and extraction_run_id is null and candidate_row_id is null \
          and label is null and bbox is null and page_no is null from src where id = $1",
     )
-    .bind(stored.0)
+    .bind(src_id)
     .fetch_one(&a.rt.pool)
     .await?;
     assert!(detached);
     let (status, note) = req_as(&a, "alex", Method::GET, &path, None).await?;
     assert_eq!(status, StatusCode::OK, "{note}");
+    assert_eq!(note["body"], "Synthetic note");
     assert_eq!(note["quotes"], json!([]));
     Ok(())
 }
@@ -3302,6 +3310,53 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["quotes"][0]["quoted_text"], "Synthetic excerpt.");
     assert_eq!(body["quotes"][0]["bbox"], json!([10.0, 39.0, 90.0, 51.0]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_ocr_quote_accepts_the_rounded_source_box() -> R {
+    use ownhealth_core::blobs::{BlobOwner, sha256_hex_to_bytes};
+
+    let a = app().await?;
+    let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let (src_id, bbox): (String, Vec<f32>) = sqlx::query_as(
+        "update src set bbox = array[72.13, 104.22, 93.46, 114.58]::real[] \
+         where id = (select src_id from note_quote where note_id = $1) returning id, bbox",
+    )
+    .bind(note_id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let words = json!({"words": [
+        {"text": "14,2", "x0": 72.126, "top": 104.216, "x1": 93.464, "bottom": 114.584},
+        {"text": "23,5", "x0": 98.125, "top": 104.216, "x1": 119.464, "bottom": 114.584}
+    ]});
+    let hash = a.rt.blobs.put_bytes(
+        BlobOwner::Profile(a.family.profile("alex")),
+        &serde_json::to_vec(&words)?,
+    )?;
+    sqlx::query(
+        "insert into document_page \
+         (document_id, page_no, width_pt, height_pt, text_layer_ok, word_layer, words_blob, text_content) \
+         values ($1, 1, 595, 842, false, 'ocr', $2, '14,2 23,5')",
+    )
+    .bind(doc_id)
+    .bind(sha256_hex_to_bytes(&hash)?)
+    .execute(&a.rt.pool)
+    .await?;
+
+    let payload = |text: &str| {
+        json!({
+            "kind": "note", "body": "Synthetic note",
+            "quotes": [{"src_id": src_id, "page_no": 1, "bbox": bbox, "origin": "ocr_text", "quoted_text": text}]
+        })
+    };
+    let path = "/profiles/alex/notes";
+    let (status, body) = req_as(&a, "alex", Method::POST, path, Some(payload("14,2"))).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["quotes"][0]["quoted_text"], "14,2");
+    let (status, body) = req_as(&a, "alex", Method::POST, path, Some(payload("23,5"))).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("inside the cited bbox"), "{body}");
     Ok(())
 }
 
