@@ -1,6 +1,6 @@
 # Upgrading OwnHealth
 
-Every OwnHealth release upgrades in place and keeps your data. This page has the steps for every upgrade, then a section for each release that needs more, newest first. [CHANGELOG.md](CHANGELOG.md) lists every change.
+Every OwnHealth release upgrades in place. This page has the steps for every upgrade, then a section for each release that needs more, newest first. [CHANGELOG.md](CHANGELOG.md) lists every change.
 
 ## Every upgrade
 
@@ -41,6 +41,12 @@ If the restore stops with an error, the app stays down. Fix what the error names
 `ownhealth restore` prints a JSON report and checks every profile's `state_hash`. It takes the profile keys from `keyring/<project>/keyring.json`, so leave that file in place.
 
 If the `wearables` profile is on, or was on before, `down -v` also deletes the Open Wearables database: it lives in the same `ownhealth-pg` volume, and no backup holds it. After the restore, connect each vendor again as the restore steps under [Wearables](deploy/README.md#wearables) say.
+
+## Private records migrations
+
+When you upgrade to a version that includes migrations `1320_private_records` and `1390_detached_source_metadata`, the admin service extends notes and adds care directives, cycle records and document quotes. It clears labels, page coordinates and extraction metadata from document-region sources whose documents are already gone. It also deletes quotes whose documents are gone.
+
+Take a fresh backup before starting the upgraded admin service. Restore it with the old image tags to recover anything the migration cleared.
 
 ## Upgrading to 1.0
 
