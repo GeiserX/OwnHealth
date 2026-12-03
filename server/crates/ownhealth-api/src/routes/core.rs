@@ -154,7 +154,7 @@ async fn profiles(State(rt): State<Runtime>, caller: crate::Caller) -> Result<Js
     Ok(Json(Value::Array(summaries(&perms, &caller.0, aom))))
 }
 
-const SUPERSEDABLE_FACT_TABLES: [&str; 13] = [
+const SUPERSEDABLE_FACT_TABLES: [&str; 15] = [
     "observation",
     "condition",
     "medication_statement",
@@ -168,6 +168,8 @@ const SUPERSEDABLE_FACT_TABLES: [&str; 13] = [
     "family_edge",
     "care_directive",
     "cycle_entry",
+    "appointment",
+    "supplement_plan",
 ];
 
 fn unknown_source() -> Fail {

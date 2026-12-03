@@ -59,6 +59,19 @@ pub const CYCLE_SYMPTOMS: [&str; 20] = [
     "discharge_changes",
 ];
 
+/// Ensure a date can be sent to PostgreSQL as a `date`.
+pub fn validate_postgres_date(field: &str, date: NaiveDate) -> Result<()> {
+    // PostgreSQL's lower bound is 4713-01-01 BC Julian (-4713-11-24 proleptic Gregorian).
+    // PostgreSQL also accepts every date up through chrono's maximum (+262142-12-31).
+    let min_date = NaiveDate::from_ymd_opt(-4713, 11, 24).expect("valid minimum date");
+    if date < min_date {
+        return Err(Error::Invalid(format!(
+            "{field} must be within the PostgreSQL date range (4713 BC to 5874897 AD)."
+        )));
+    }
+    Ok(())
+}
+
 fn check_no_nul(field: &str, value: &str) -> Result<()> {
     if value.contains('\0') {
         return Err(Error::Invalid(format!("{field} cannot contain NUL characters.")));
@@ -163,6 +176,9 @@ const DIRECTIVE_COLS: &str = "id, profile_id, title, body, directive_status, eff
                               status, status_reason, supersedes, superseded_at, sensitivity";
 
 fn validate_directive(input: &DirectiveIn, status: &str) -> Result<(String, String, Vec<String>)> {
+    if let Some(date) = input.effective_on {
+        validate_postgres_date("effective_on", date)?;
+    }
     check_no_nul("title", &input.title)?;
     let title = input.title.trim();
     if title.is_empty() {
@@ -537,14 +553,7 @@ const CYCLE_COLS: &str = "id, profile_id, entry_date, flow, pain, symptoms, note
                           supersedes, superseded_at, sensitivity";
 
 fn validate_cycle_entry(input: &CycleEntryIn) -> Result<(Option<String>, Vec<String>, Vec<String>)> {
-    // PostgreSQL `date` stores proleptic Gregorian -4713-11-24 (4713-01-01 BC Julian) through
-    // 5874897 AD; chrono::NaiveDate::MAX (+262142-12-31) sits inside PostgreSQL's upper bound.
-    let min_date = NaiveDate::from_ymd_opt(-4713, 11, 24).unwrap_or(NaiveDate::MIN);
-    if input.date < min_date {
-        return Err(Error::Invalid(
-            "cycle date must be within the PostgreSQL date range (4713 BC to 5874897 AD).".into(),
-        ));
-    }
+    validate_postgres_date("cycle date", input.date)?;
     if let Some(flow) = &input.flow
         && !CYCLE_FLOWS.contains(&flow.as_str())
     {
