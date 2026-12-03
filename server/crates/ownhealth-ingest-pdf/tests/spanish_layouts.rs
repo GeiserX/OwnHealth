@@ -713,6 +713,9 @@ async fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
     let e = env().await?;
     let mut c = e.conn().await?;
     let doc = e.store_pdf(&mut c, &pdf, "raster-visibility.pdf").await?;
+    let fallback = ownhealth_ingest_pdf::pages::page_words(&mut c, &e.blobs, doc, 2).await?;
+    assert!(fallback.iter().any(|word| word.text == "Creatinina"));
+    assert!(fallback.iter().all(|word| word.text != "Glucosa"));
     let summary = import_pdf_opts(
         &mut c,
         &e.blobs,
@@ -1891,6 +1894,32 @@ fn shifted_seeds_keep_each_rows_value_unit_and_range() {
     }
 }
 
+#[test]
+fn unit_and_range_at_the_same_column_start_keep_separate_cells() -> anyhow::Result<()> {
+    let mut w = report("Informe de análisis clínicos");
+    line(&mut w, 648.0, &[(56.0, "Glucosa"), (210.0, "86"), (245.0, "70 - 100")]);
+    line(
+        &mut w,
+        630.0,
+        &[
+            (56.0, "Creatinina"),
+            (210.0, "0,9"),
+            (245.0, "mg/dL"),
+            (281.0, "0,5 - 1,2"),
+        ],
+    );
+    let ext = extract(&w.finish().pdf)?;
+    assert_eq!(
+        cells(&ext),
+        [
+            ["Glucosa", "86", "", "70 - 100"],
+            ["Creatinina", "0,9", "mg/dL", "0,5 - 1,2"]
+        ]
+    );
+    assert_eq!(ext.no_table_pages, [1]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn overlapping_inferred_columns_send_the_page_to_review() -> anyhow::Result<()> {
     let mut w = report("Informe de análisis clínicos");
@@ -1935,7 +1964,7 @@ async fn overlapping_inferred_columns_send_the_page_to_review() -> anyhow::Resul
         .map(|item| {
             item["payload"]["observation"]["printed_name"]
                 .as_str()
-                .unwrap()
+                .expect("the candidate has a printed analyte name")
                 .to_string()
         })
         .collect();
@@ -2054,7 +2083,10 @@ async fn labelled_spanish_page_uses_its_own_decimal_separator() -> anyhow::Resul
     .await?;
     assert_eq!(summary.reasons.get("ambiguous_separator"), Some(&2));
     let accepted = obs(&mut c, doc).await?;
-    let potassium = accepted.iter().find(|row| row["printed_name"] == "Potasio").unwrap();
+    let potassium = accepted
+        .iter()
+        .find(|row| row["printed_name"] == "Potasio")
+        .expect("unambiguous potassium row accepted");
     assert_eq!(potassium["value_num"].to_string(), "4.25");
     assert!(
         obs(&mut c, doc)
@@ -2075,7 +2107,10 @@ async fn labelled_spanish_page_uses_its_own_decimal_separator() -> anyhow::Resul
     assert_eq!(sodium["reasons"], serde_json::json!(["ambiguous_separator"]));
     accept(&mut c, uuid(&creatinine["id"]), e.fam.user("alex"), None).await?;
     let rows = obs(&mut c, doc).await?;
-    let row = rows.iter().find(|row| row["printed_name"] == "Creatinina").unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row["printed_name"] == "Creatinina")
+        .expect("creatinine row accepted after review");
     assert_eq!(
         Decimal::from_str_exact(&row["value_num"].to_string())?,
         Decimal::new(125, 2)

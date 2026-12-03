@@ -604,7 +604,10 @@ fn ink_on_light_background(
     }
     let ink = (top..=bottom)
         .flat_map(|row| &pixels[row * width + left..=row * width + right])
-        .filter(|p| luma([p[0], p[1], p[2]]) < 0.75)
+        .filter(|p| {
+            let pixel = luma([p[0], p[1], p[2]]);
+            pixel < 0.85 && (pixel - word.color).abs() <= 0.08
+        })
         .count();
     Some(ink >= 2)
 }
@@ -624,6 +627,17 @@ const INFO_KEYS: [(PdfDocumentMetadataTagType, &str); 8] = [
 
 /// Every page's words (hidden ones flagged, not removed), the usable check, metadata and annotations.
 pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
+    read_pdf_pages(data, None)
+}
+
+pub(crate) fn read_pdf_page(data: &[u8], page_no: i32) -> Result<Option<PageModel>> {
+    let Some(index) = page_no.checked_sub(1).and_then(|n| u16::try_from(n).ok()) else {
+        return Ok(None);
+    };
+    Ok(read_pdf_pages(data, Some(index))?.pages.into_iter().next())
+}
+
+fn read_pdf_pages(data: &[u8], requested: Option<u16>) -> Result<PdfModel> {
     let pdfium = pdfium()?;
     let doc = pdfium.load_pdf_from_byte_slice(data, None).map_err(pdf_error)?;
     let meta = doc.metadata();
@@ -636,7 +650,10 @@ pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
         .collect();
     let mut pages = Vec::new();
     let mut annotations = Vec::new();
-    for (i, page) in doc.pages().iter().enumerate() {
+    let all = doc.pages();
+    let indices = requested.map_or(0..all.len(), |i| i..i.saturating_add(1).min(all.len()));
+    for i in indices {
+        let page = all.get(i).map_err(pdf_error)?;
         let (width, height) = (page.width().value as f64, page.height().value as f64);
         let rects = filled_rects(&page, height);
         // A page-sized pattern can report black through PDFium while rendering white.
@@ -663,15 +680,17 @@ pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
             let light_background_ink = rendered.as_ref().filter(|_| bg < 0.2).and_then(|(rgba, w_px, h_px)| {
                 ink_on_light_background(rgba.as_chunks::<4>().0, *w_px, *h_px, (width, height), w)
             });
-            let restored_by_render = light_background_ink == Some(true) && (w.color - bg).abs() < HIDDEN_LUMA_DELTA;
             let bg = if light_background_ink.is_some() { 1.0 } else { bg };
             w.hidden = if w.size != 0.0 && w.size < TINY_PT {
                 Some("tiny".into())
             } else if w.x1 < 0.0 || w.x0 > width || w.bottom < 0.0 || w.top > height {
                 Some("outside_page".into())
-            } else if light_background_ink == Some(false) || (w.color - bg).abs() < HIDDEN_LUMA_DELTA {
+            } else if light_background_ink == Some(false) {
+                uncertain_visibility |= (w.color - bg).abs() >= HIDDEN_LUMA_DELTA;
                 Some("white_on_white".into())
-            } else if restored_by_render {
+            } else if (w.color - bg).abs() < HIDDEN_LUMA_DELTA {
+                Some("white_on_white".into())
+            } else if light_background_ink == Some(true) {
                 uncertain_visibility = true;
                 Some(UNCERTAIN_VISIBILITY.into())
             } else {
@@ -683,8 +702,8 @@ pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
         let mut flags = Map::new();
         flags.insert("usable".into(), stats);
         if uncertain_visibility {
-            // Ink in the render may come from an overlapping object. Keep the text available
-            // for extraction, and require a person to confirm the readings from this page.
+            // The render provides limited evidence about visibility. Keep likely words available
+            // to extract candidates and require a person to confirm the report's readings.
             flags.insert(UNCERTAIN_VISIBILITY.into(), Value::Bool(true));
         }
         let hidden: Vec<&PWord> = words.iter().filter(|w| w.hidden.is_some()).collect();
@@ -705,7 +724,7 @@ pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
             }
         }
         pages.push(PageModel {
-            page_no: i as i32 + 1,
+            page_no: i32::from(i) + 1,
             width: py_round(width, 4),
             height: py_round(height, 4),
             words,
@@ -813,6 +832,18 @@ mod tests {
         pixels[27] = [0, 0, 0, 255];
         pixels[35] = [0, 0, 0, 255];
         assert_eq!(has_visible_ink(&pixels), Some(true));
+        let mut gray_word = word.clone();
+        gray_word.color = 0.4;
+        assert_eq!(
+            ink_on_light_background(&pixels, 8, 8, (8.0, 8.0), &gray_word),
+            Some(false)
+        );
+        pixels[27] = [102, 102, 102, 255];
+        pixels[35] = [102, 102, 102, 255];
+        assert_eq!(
+            ink_on_light_background(&pixels, 8, 8, (8.0, 8.0), &gray_word),
+            Some(true)
+        );
     }
 
     #[test]
