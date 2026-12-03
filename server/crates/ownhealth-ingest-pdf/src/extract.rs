@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-8";
+pub const CODE_VERSION: &str = "b-9";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -138,10 +138,27 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
         .pages
         .iter()
         .take(2)
-        .flat_map(|p| p.text(true).lines().map(String::from).collect::<Vec<_>>())
+        .flat_map(|p| p.table_text().lines().map(String::from).collect::<Vec<_>>())
         .collect();
-    let mut cls = classify(&head_lines);
-    let (template, score) = match_template(&head_lines.join("\n"), templates);
+    let table_guess = classify(&head_lines);
+    let (mut cls, fingerprint_text) = if pdf.has_uncertain_visibility() {
+        let trusted_lines: Vec<_> = pdf
+            .pages
+            .iter()
+            .take(2)
+            .flat_map(|p| p.text(true).lines().map(String::from).collect::<Vec<_>>())
+            .collect();
+        let mut trusted = classify(&trusted_lines);
+        // Keep the table guess for candidate discovery. Patient, date, sample and
+        // report status come from words whose visibility is established.
+        trusted.doc_type = table_guess.doc_type;
+        trusted.language = table_guess.language;
+        trusted.scores = table_guess.scores;
+        (trusted, trusted_lines.join("\n"))
+    } else {
+        (table_guess, head_lines.join("\n"))
+    };
+    let (template, score) = match_template(&fingerprint_text, templates);
     if let Some(t) = template
         && cls.language.is_none()
     {
@@ -169,7 +186,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
             spec = &GENERIC;
             result = extract_page(page, spec);
         }
-        let lines: Vec<_> = page.text(true).lines().map(String::from).collect();
+        let lines: Vec<_> = page.table_text().lines().map(String::from).collect();
         let (page_cls, language) = classify_with_language_margin(&lines);
         let page_is_spanish_lab = page_cls.doc_type == "lab_report" && language == Some(SPANISH_LOCALE);
         let locale = (ext.template.is_none() && page_is_spanish_lab).then_some(SPANISH_LOCALE);
@@ -205,7 +222,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
     }
     if ext.pages.iter().any(|p| !p.rows.is_empty()) && ext.cls.doc_type == "other" {
         ext.cls.doc_type = "lab_report".into();
-        if recovered_spanish_lab && ext.template.is_none() && ext.cls.language.is_none() {
+        if recovered_spanish_lab && ext.template.is_none() {
             ext.cls.language = Some(SPANISH_LOCALE.into());
         }
     }

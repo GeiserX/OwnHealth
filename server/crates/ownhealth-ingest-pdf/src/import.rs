@@ -261,6 +261,7 @@ async fn import_inner(
 
     let pdf = doc.mime == "application/pdf";
     let ext = tokio_blocking_extract(data, pdf, ocr_in.map(|o| o.pages.clone())).await?;
+    let uncertain_visibility = ext.pdf.has_uncertain_visibility();
     let ocr_set: BTreeSet<i32> = ocr_in.map_or_else(BTreeSet::new, |o| o.pages.iter().map(|p| p.page_no).collect());
     let r = sqlx::query("select id, household_id, display_name, birth_date from profile where id = $1")
         .bind(profile_id)
@@ -314,6 +315,11 @@ async fn import_inner(
         profile.birth_date,
         &others,
     );
+    let identity = if uncertain_visibility && identity == "matched" {
+        "hinted"
+    } else {
+        identity
+    };
     let guess = if identity != "matched" {
         guess_profile(&members, &page_lines, &ext)
     } else {
@@ -450,7 +456,7 @@ async fn import_inner(
             checks.retain(|check| !matches!(check.name.as_str(), "duplicate" | "conflict"));
         }
         if let Some(page) = pages.get(&row.page_no) {
-            checks.extend(row_checks(row, page));
+            checks.extend(row_checks(row, page, uncertain_visibility));
         }
         checks.push(date_check.clone());
         let mut row_conf = row.conf(spec.prior);
@@ -842,8 +848,8 @@ async fn update_document(
             "confirmed": false,
         }),
     );
-    if let Some(h) = sample_hash {
-        flags.insert("sample_hash".into(), json!(h));
+    if sample_hash.is_some() || ext.pdf.has_uncertain_visibility() {
+        flags.insert("sample_hash".into(), json!(sample_hash));
     }
     let name_hash = c.patient_name.as_deref().map(|n| {
         let toks: Vec<String> = name_tokens(n).into_iter().collect();
@@ -1276,7 +1282,7 @@ fn inside(inner: &[f64; 4], outer: &[f64; 4], pad: f64) -> bool {
     inner[0] >= outer[0] - pad && inner[1] >= outer[1] - pad && inner[2] <= outer[2] + pad && inner[3] <= outer[3] + pad
 }
 
-fn row_checks(row: &Row, page: &PageModel) -> Vec<Check> {
+fn row_checks(row: &Row, page: &PageModel, uncertain_visibility: bool) -> Vec<Check> {
     let mut checks = Vec::new();
     let value = row.cells.get("value");
     let rb = row.bbox();
@@ -1285,8 +1291,8 @@ fn row_checks(row: &Row, page: &PageModel) -> Vec<Check> {
         .is_some_and(|b| inside(&b, &rb, GROUND_PAD));
     let grounding_failure = if !grounded {
         Some("no value token inside the row")
-    } else if page.flags.get(UNCERTAIN_VISIBILITY).and_then(Value::as_bool) == Some(true) {
-        Some("the PDF render does not confirm which text produced the visible ink")
+    } else if uncertain_visibility {
+        Some("the report has text whose visibility needs confirmation")
     } else {
         None
     };
@@ -1320,7 +1326,7 @@ fn row_checks(row: &Row, page: &PageModel) -> Vec<Check> {
     let hidden_inside = page
         .words
         .iter()
-        .any(|w| w.hidden.is_some() && inside(&w.bbox(), &rb, 0.0));
+        .any(|w| w.hidden.as_deref().is_some_and(|kind| kind != UNCERTAIN_VISIBILITY) && inside(&w.bbox(), &rb, 0.0));
     let hits = injection_hits(&row_text);
     if !hits.is_empty() || hidden_inside {
         checks.push(Check {
