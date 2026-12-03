@@ -271,7 +271,7 @@ pub struct Relative {
     pub relationship: String,
     pub sex: Option<String>,
     pub conditions: Vec<FamilyCondition>,
-    pub src: String,
+    pub src: Option<String>,
 }
 
 /// One relative a clause matched, with the kind and the onset age of the condition that matched.
@@ -436,7 +436,7 @@ fn item(rule: &Rule, cat: &Catalog, relatives: &[Relative]) -> Option<Value> {
     };
     members.sort_by(|a, b| place(a).cmp(&place(b)).then_with(|| a.id.cmp(&b.id)));
     let rel: Vec<&str> = members.iter().map(|r| r.relationship.as_str()).collect();
-    let mut src: Vec<&str> = members.iter().map(|r| r.src.as_str()).collect();
+    let mut src: Vec<&str> = members.iter().filter_map(|r| r.src.as_deref()).collect();
     src.sort_unstable();
     src.dedup();
     Some(drop_nulls(json!({
@@ -547,8 +547,8 @@ pub(crate) async fn relatives(
         None
     };
     let mut out = Vec::with_capacity(rows.len());
-    for (id, relationship, mut sex, mut conditions, mut src, linked, shared) in rows {
-        if shared {
+    for (id, relationship, mut sex, mut conditions, link_source, linked, shared) in rows {
+        let src = if shared {
             let Some(row) = ownhealth_core::family::get_at(conn, id, Some(day_end(as_of))).await? else {
                 continue;
             };
@@ -562,10 +562,13 @@ pub(crate) async fn relatives(
             }) {
                 continue;
             }
+            let src = row.citation().map(str::to_owned);
             sex = row.sex_at_birth;
             conditions = row.conditions;
-            src = row.src_id;
-        }
+            src
+        } else {
+            Some(link_source)
+        };
         if let Some(linked) = linked {
             let readable = match effective_permission(&mut *conn, principal, linked).await {
                 Ok(perm) => match linked_access {

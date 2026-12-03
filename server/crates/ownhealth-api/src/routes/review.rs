@@ -359,7 +359,22 @@ async fn get_one(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<
     let item_id = uuid_path("item_id", &item_id)?;
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, &caller.0, found, ReviewAccess::Read).await?;
+    let open_detach = found.as_ref().is_some_and(|item| {
+        item.kind == review::MCP_CHANGE_KIND
+            && item.status == "open"
+            && item.payload.pointer("/draft/fields/detach_document_ids").is_some()
+    });
+    let item = match check(&mut tx, &caller.0, found, ReviewAccess::Read).await {
+        Err(Fail::Api(error)) if open_detach && error.status == StatusCode::NOT_FOUND => {
+            // Approval revokes evidence in the same commit that changes the status. Recheck the
+            // accepted receipt if the document check saw that commit after our first item read.
+            let accepted = review::get_item(&mut tx, item_id)
+                .await?
+                .filter(|item| item.status == "accepted");
+            check(&mut tx, &caller.0, accepted, ReviewAccess::Read).await?
+        }
+        result => result?,
+    };
     audit(&mut tx, &caller.0, &item, "read").await?;
     let mut out = item_out(&item)?;
     if item.document_id.is_some() {

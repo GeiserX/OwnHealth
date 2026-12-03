@@ -771,7 +771,7 @@ async fn family_patterns() -> anyhow::Result<Vec<Value>> {
             onset_approx: false,
             ..FamilyCondition::default()
         }],
-        src: format!("src_{n}"),
+        src: Some(format!("src_{n}")),
     };
     let every = [
         rel(1, "FTH", "mi", Some(50)),

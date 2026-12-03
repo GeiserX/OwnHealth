@@ -659,13 +659,16 @@ pub async fn approve(
     proposal_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    use crate::review::{lock_mcp_change, mark_mcp_change_accepted, shows_mcp_change};
+    use crate::review::{get_item, lock_mcp_change, mark_mcp_change_accepted, shows_mcp_change};
 
-    let item = lock_mcp_change(conn, proposal_id).await?;
-    let profile_id = item.profile_id.ok_or_else(unavailable)?;
+    let hint = get_item(conn, proposal_id).await?.ok_or_else(unavailable)?;
+    let profile_id = hint.profile_id.ok_or_else(unavailable)?;
     let user_id = reviewer.user_id.ok_or_else(unavailable)?;
+    // Profile deletion takes the profile before deleting its proposals.
     let reviewer_permission = own_permission(conn, reviewer, profile_id, unavailable).await?;
+    let item = lock_mcp_change(conn, proposal_id).await?;
     if reviewer.token_id.is_some()
+        || item.profile_id != Some(profile_id)
         || item.ref_table.as_deref() != Some(REF_TABLE)
         || !reviewer_permission.can("review")
         || !reviewer_permission.can("import")

@@ -31,7 +31,8 @@ export interface FamilyMember {
 	linked_profile: { slug: string; display_name: string } | null;
 	/** Linked to a profile the caller cannot read: no name, years or conditions. */
 	masked: boolean;
-	src: string;
+	/** A shared correction source can be unavailable on this profile. */
+	src: string | null;
 }
 
 export interface FamilyCatalog {
@@ -67,7 +68,8 @@ export interface PedigreeNode {
 	conditions: PedigreeCondition[];
 	linked: boolean;
 	masked: boolean;
-	src: string;
+	/** A shared correction source can be unavailable on this profile. */
+	src: string | null;
 }
 
 export interface Pedigree {

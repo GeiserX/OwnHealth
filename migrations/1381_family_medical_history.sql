@@ -64,6 +64,7 @@ create table family_ancestor_revision (
   ),
   changed_by uuid references app_user on delete set null,
   src_id text references src on delete set null,
+  source_member_id uuid references family_member on delete set null,
   received_fhir jsonb,
   recorded_at timestamptz not null default now(),
   unique (ancestor_id, id),
@@ -73,6 +74,7 @@ create index on family_ancestor_revision (ancestor_id, recorded_at desc, id);
 create index on family_ancestor_revision (ancestor_id, previous_id);
 create index on family_ancestor_revision (changed_by);
 create index on family_ancestor_revision (src_id);
+create index on family_ancestor_revision (source_member_id);
 alter table family_ancestor add foreign key (id, revision_id)
   references family_ancestor_revision (ancestor_id, id) deferrable initially deferred;
 
