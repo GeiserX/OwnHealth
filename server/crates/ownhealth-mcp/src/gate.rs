@@ -553,24 +553,15 @@ pub async fn page_refusal(
     if doc_profile != Some(perm.profile.id) {
         return Ok(Some(PageRefusal::Foreign));
     }
-    if doc_scope == "read:genome" {
-        let missing: Vec<_> = ["read:genome", "read:genome_raw"]
-            .into_iter()
-            .filter(|scope| !perm.has(scope))
-            .map(scope_label)
-            .collect();
-        if !missing.is_empty() {
-            return Ok(Some(PageRefusal::Scope(missing)));
-        }
-        if !perm.may_read_sensitive("read:genome") {
-            return Ok(Some(PageRefusal::Scope(vec![scope_label("read:sensitive")])));
-        }
-        if gate.minor {
-            return Ok(Some(PageRefusal::Minor));
-        }
-        if !gate.include_sensitive {
-            return Ok(Some(PageRefusal::Sensitive));
-        }
+    use ownhealth_core::documents::{GenomeDocumentRefusal, genome_document_refusal};
+    if doc_scope == "read:genome"
+        && let Some(refusal) = genome_document_refusal(perm, perm.profile.genome_sensitive_agents, gate.minor)
+    {
+        return Ok(Some(match refusal {
+            GenomeDocumentRefusal::Scope(scopes) => PageRefusal::Scope(scopes.into_iter().map(scope_label).collect()),
+            GenomeDocumentRefusal::Minor => PageRefusal::Minor,
+            GenomeDocumentRefusal::Consent => PageRefusal::Sensitive,
+        }));
     }
     let src_ids: Vec<String> = sqlx::query_scalar("select id from src where document_id = $1 and page_no = $2")
         .bind(document_id)

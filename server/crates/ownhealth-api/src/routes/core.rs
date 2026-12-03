@@ -18,7 +18,7 @@ use ownhealth_core::access::{
     Permission, Principal, accessible_profiles, effective_permission, env_majority, majority,
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::documents::files_open;
+use ownhealth_core::documents::{document_profile_scope, file_opens, files_open, http_genome_document_refusal};
 use ownhealth_core::provenance::{ResolvedSrc, resolve_sources};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::gate::{self, Why};
@@ -363,21 +363,29 @@ async fn source(
     let s = &resolved.src;
     let page_no = s.get("page_no").and_then(Value::as_i64).filter(|n| *n != 0);
     let mut page_text: Option<String> = None;
-    if include_text
-        && let (Some(doc), Some(page)) = (document_id, page_no)
-        && perm.has("read:documents_text")
-        && super::documents::file_opens(&mut tx, &perm, doc).await?
-        && (super::documents::document_scope(&mut tx, doc).await? != Some("read:genome")
-            || super::documents::genome_step_up_is_fresh(&mut tx, principal).await?)
-    {
-        page_text = sqlx::query_scalar::<_, Option<String>>(
-            "select text_content from document_page where document_id = $1 and page_no = $2",
-        )
-        .bind(doc)
-        .bind(i32::try_from(page).unwrap_or(i32::MAX))
-        .fetch_optional(&mut *tx)
-        .await?
-        .flatten();
+    let mut content_withheld = None;
+    if let (Some(doc), Some(page)) = (document_id, page_no) {
+        if document_profile_scope(&mut tx, doc).await? == Some((Some(profile_id), "read:genome")) {
+            if let Some(refusal) = http_genome_document_refusal(&mut tx, &perm).await? {
+                content_withheld = Some(refusal.code());
+            } else if !super::documents::genome_step_up_is_fresh(&mut tx, principal).await? {
+                content_withheld = Some("step_up_required");
+            }
+        }
+        if include_text && content_withheld.is_none() {
+            if !perm.has("read:documents_text") || !file_opens(&mut tx, &perm, doc).await? {
+                content_withheld = Some("insufficient_scope");
+            } else {
+                page_text = sqlx::query_scalar::<_, Option<String>>(
+                    "select text_content from document_page where document_id = $1 and page_no = $2",
+                )
+                .bind(doc)
+                .bind(i32::try_from(page).unwrap_or(i32::MAX))
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+            }
+        }
     }
     let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "read");
     audit.actor_id = principal.user_id;
@@ -429,6 +437,9 @@ async fn source(
         "created_at": field("created_at"),
         "text": text,
     });
+    if let Some(reason) = content_withheld {
+        out["content_withheld"] = json!(reason);
+    }
     // `-> dict`: pydantic's JSON mode writes the datetimes with `Z`
     pydantic_datetimes(&mut out, &["created_at"]);
     Ok(Json(out))
