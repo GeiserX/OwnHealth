@@ -17,7 +17,6 @@
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
-	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
 	import { ago, day, stamp } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
@@ -358,7 +357,6 @@
 	</div>
 {/if}
 
-<StepUpDialog />
 
 <style>
 	.sl-wrap {

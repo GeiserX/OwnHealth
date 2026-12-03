@@ -27,7 +27,7 @@ use axum::{Json, Router};
 use chrono::NaiveDate;
 use ownhealth_core::Runtime;
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::documents::{record_document_sql, sensitive_document_sql};
+use ownhealth_core::documents::{record_document_sql, scope_for, sensitive_document_sql};
 use ownhealth_core::pyjson::py_date;
 use serde_json::{Value, json};
 use sqlx::postgres::PgRow;
@@ -852,6 +852,9 @@ async fn documents(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) ->
         if let Some(m) = e.json.as_object_mut() {
             m.insert("document_id".into(), json!(id));
             m.insert("filename".into(), filename);
+            if scope_for(doc_type.as_deref(), false) == "read:genome" {
+                m.insert("doc_type".into(), json!(doc_type));
+            }
         }
         e.tie = id.to_string();
         out.push(Some(e));

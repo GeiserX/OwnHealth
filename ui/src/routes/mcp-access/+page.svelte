@@ -8,7 +8,6 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, scopeText, tf, tp } from '#lib/components/pages1/util.svelte';
-	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
 	import TokenForm from '#lib/components/pages2/TokenForm.svelte';
 	import { ago, day, int, plain, stamp } from '#lib/components/pages2/fmt';
 	import { fmtNum, t } from '#lib/i18n/index.svelte';
@@ -381,7 +380,6 @@
 	{/if}
 </div>
 
-<StepUpDialog />
 
 <style>
 	.wide {

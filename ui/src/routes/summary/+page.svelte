@@ -7,7 +7,6 @@
 	import '#lib/components/pages2/pages2.css';
 	import { ApiError, exportIps, printSummary, SUMMARY_SPECIALTIES, type SummarySpecialty } from '#lib/api';
 	import IceCard from './IceCard.svelte';
-	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
@@ -165,7 +164,6 @@
 	{/key}
 {/if}
 
-<StepUpDialog />
 
 <style>
 	.sumgrid {

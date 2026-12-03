@@ -29,6 +29,8 @@
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
+	import { isGenomeDocument } from '#lib/logic/documents';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
@@ -79,8 +81,10 @@
 		confirmDismiss = null;
 	}
 	const itemParam = $derived(page.url.searchParams.get('item'));
+	const documentSummary = (id: string | null) =>
+		doc.data?.id === id ? doc.data : queue.data?.docs.find((d) => d.id === id);
 	const docName = (id: string | null) => {
-		const d = (queue.data?.docs ?? []).find((x) => x.id === id);
+		const d = documentSummary(id);
 		return d ? docLabel(d) : '';
 	};
 
@@ -574,6 +578,8 @@
 				<ShcDocument cards={shcDoc} queued={shcWaiting(doc.data)} photo={doc.data.mime.startsWith('image/') ? documentFileUrl(docId) : null} />
 			{:else if doc.data && docId && doc.data.id === docId && shcWithheld(doc.data.flags)}
 				<div class="empty">{t('shc_doc_withheld')}</div>
+			{:else if doc.data && docId && doc.data.id === docId && isGenomeDocument(doc.data.doc_type)}
+				<div class="empty"><DocumentFileLink id={docId} label={t('i2_open_doc')} filename={plain(doc.data.filename)} docType={doc.data.doc_type} profile={prof} class="btn sm" /></div>
 			{:else if doc.data && pinfo && docId && doc.data.id === docId}
 				<PageView documentId={docId} page={pageNo} width={pinfo.width_pt} height={pinfo.height_pt} {boxes} {selected} {zoom} onpick={pick} />
 			{:else if doc.data && docId && doc.data.id === docId && doc.data.mime.startsWith('image/')}
@@ -742,7 +748,7 @@
 							{#if line.rows}
 								<a class="btn sm" href="?doc={line.document_id}">{t('i2_open_doc')}</a>
 							{:else if it.kind === 'pending_document' && prof}
-								{#if it.document_id}<a class="btn sm" href={documentFileUrl(it.document_id)} target="_blank" rel="noopener">{t('i2_open_doc')}</a>{/if}
+								{#if it.document_id}<DocumentFileLink id={it.document_id} label={t('i2_open_doc')} docType={documentSummary(it.document_id)?.doc_type} filename={plain(documentSummary(it.document_id)?.filename) || undefined} profile={prof} class="btn sm" />{/if}
 								{#if entering === it.id}
 									<button class="btn sm pri" onclick={() => doneEntering(it)} disabled={busy || !enteredIds.length}>{t('me_done')}</button>
 									<button class="btn sm" onclick={() => enter(null)} aria-expanded="true">{t('h1_close')}</button>
@@ -752,7 +758,7 @@
 								<button class="btn sm no" onclick={() => (confirmDismiss = it.id)} disabled={busy}>{t('i2_dismiss')}</button>
 							{:else if it.kind === 'fhir_unmapped_summary'}
 								<!-- the pulled bundle, through the document route that checks this profile like the queue does -->
-								{#if it.document_id}<a class="btn sm" href={documentFileUrl(it.document_id)} target="_blank" rel="noopener">{t(unmappedKeys(unmappedSummary(it) ?? {}).open)}</a>{/if}
+								{#if it.document_id}<DocumentFileLink id={it.document_id} label={t(unmappedKeys(unmappedSummary(it) ?? {}).open)} docType={documentSummary(it.document_id)?.doc_type} filename={plain(documentSummary(it.document_id)?.filename) || undefined} profile={prof} class="btn sm" />{/if}
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
 							{:else if (it.kind === 'agent_proposal' && !prows) || it.kind === 'fhir_unmapped' || !!change}
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
@@ -780,7 +786,7 @@
 					{#if entering === it.id && prof}
 						<tr class="sub"><td colspan="4">
 							<div class="entry">
-								{#if it.document_id}<img class="scan" src={documentFileUrl(it.document_id)} alt={tf('i2_scan_alt', { doc: docName(it.document_id) || '—' })} />{/if}
+								{#if it.document_id && !isGenomeDocument(documentSummary(it.document_id)?.doc_type)}<img class="scan" src={documentFileUrl(it.document_id)} alt={tf('i2_scan_alt', { doc: docName(it.document_id) || '—' })} />{/if}
 								<div style="min-width:0">
 									<div class="note" style="margin-bottom:6px">{t('i2_scan_d')}{#if enteredIds.length} <b class="p2ok">{tp('i2_scan_saved', enteredIds.length)}</b>{/if}</div>
 									<ManualEntry

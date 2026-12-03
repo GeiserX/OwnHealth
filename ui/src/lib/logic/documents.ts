@@ -5,6 +5,10 @@
  * evidence day (its collection day, else its report day), the day the Done picker and the timeline
  * show; a document with neither date goes to one `undated` group.
  */
+export function isGenomeDocument(docType: string | null | undefined): boolean {
+	return docType === 'genome' || docType === 'genomics' || docType === 'vcf';
+}
+
 export function documentYears<D extends { evidence_day?: string | null }>(rows: D[], undated: string): [string, D[]][] {
 	const out = new Map<string, D[]>();
 	for (const d of rows) {

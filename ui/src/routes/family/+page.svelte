@@ -5,7 +5,6 @@
 	// their requests; a person someone named asks from the card above the profiles.
 	import '#lib/components/pages2/pages2.css';
 	import { addRelative, getHousehold, getMe, inviteMember, putGrant, type RelativeIn } from '#lib/api';
-	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import type { Household, ProfileSummary, Role, Scope } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
@@ -354,7 +353,6 @@
 	</div>
 </div>
 
-<StepUpDialog />
 
 <style>
 	/* The matrix scrolls inside its card; the card never grows past its column. */
