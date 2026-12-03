@@ -280,6 +280,12 @@ impl Pdf {
         );
     }
 
+    pub fn transformed(&mut self, x: f64, y: f64, scale: f64, draw: impl FnOnce(&mut Self)) {
+        self.cur.extend(format!("q {scale} 0 0 {scale} {x} {y} cm\n").bytes());
+        draw(self);
+        self.cur.extend(b"Q\n");
+    }
+
     pub fn rect_fill(&mut self, x: f64, y: f64, w: f64, h: f64, rgb: (f64, f64, f64)) {
         self.cur.extend(
             format!(

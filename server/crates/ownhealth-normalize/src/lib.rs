@@ -44,8 +44,8 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, add_alias, age_at, judging_range, normalize_correction, normalize_row, range_language, rederive, register,
-    report_provider, stored_numeric_range,
+    AliasIn, add_alias, age_at, judging_range, normalize_correction, normalize_pdf_row, normalize_row, range_language,
+    rederive, register, report_provider, stored_numeric_range,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
@@ -408,6 +408,14 @@ fn py_opt_decimal(d: Option<Decimal>) -> String {
 
 /// The derived layer of one row from its truth and parsed layers: what `rederive` recomputes.
 pub async fn derive(conn: Option<&mut PgConnection>, x: &DeriveIn<'_>) -> Result<(Derived, Resolution, Vec<Check>)> {
+    derive_measurement(conn, x, false).await
+}
+
+async fn derive_measurement(
+    conn: Option<&mut PgConnection>,
+    x: &DeriveIn<'_>,
+    pdf: bool,
+) -> Result<(Derived, Resolution, Vec<Check>)> {
     use text::py_repr;
     let mut checks: Vec<Check> = Vec::new();
     let text_result = x.value.is_none() && x.text_code.is_some();
@@ -508,7 +516,9 @@ pub async fn derive(conn: Option<&mut PgConnection>, x: &DeriveIn<'_>) -> Result
     }
     let titre_result = x.value.is_none() && x.printed_value.is_some_and(|v| parse_titre(v).is_some());
     if let Some(c) = c {
-        if titre_result && c.property != "Titr" {
+        // PDF reports may print a dilution as part of an ordinal or nominal result.
+        let pdf_text = pdf && matches!(c.scale.as_str(), "Ord" | "Nom");
+        if titre_result && c.property != "Titr" && !pdf_text {
             checks.push(fail(
                 "plausibility",
                 "implausible",
@@ -553,6 +563,34 @@ pub async fn derive(conn: Option<&mut PgConnection>, x: &DeriveIn<'_>) -> Result
         && let (Some(pv), Some(r)) = (x.printed_value, x.range)
     {
         interp = text::interpret_titre_with_code(pv, &r.text, r.text_code.as_deref());
+    }
+    if interp.is_none()
+        && x.value.is_none()
+        && let (Some(printed), Some(code)) = (x.printed_value, x.text_code)
+    {
+        // The printed qualitative result can supply the interpretation during import or rederive.
+        interp = text::annotation_interpretation(printed, code);
+    }
+    if x.range
+        .and_then(|r| text::range_titre(&r.text))
+        .is_some_and(|r| r.label == Some("positive"))
+    {
+        checks.push(fail(
+            "range",
+            "range_parse",
+            "a positive titre cutoff needs review".into(),
+        ));
+        interp = None;
+    }
+    if let Some(printed) = x.printed_value
+        && text::annotation_disagrees(printed, x.text_code)
+    {
+        checks.push(fail(
+            "flag",
+            "flag_mismatch",
+            format!("the printed pattern disagrees with the result in {}", py_repr(printed)),
+        ));
+        interp = None;
     }
     let flag = text::printed_flag_code(x.printed_flag);
     if let Some(f @ ("HH" | "LL")) = flag

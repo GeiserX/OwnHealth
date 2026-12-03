@@ -30,16 +30,76 @@ re!(
 );
 re!(ENTRY_SPLIT, r"[;\n|]");
 
-/// folded prefix -> comparator, longest first where they overlap
-const COMPARATORS: [(&str, &str); 20] = [
-    ("<=", "<="),
-    (">=", ">="),
-    ("=<", "<="),
-    ("=>", ">="),
-    ("≤", "<="),
-    ("≥", ">="),
-    ("<", "<"),
-    (">", ">"),
+fn split_result_annotation(printed: &str) -> Option<(&str, &str)> {
+    let (base, note) = printed.trim().strip_suffix(')')?.rsplit_once('(')?;
+    let note = note.trim();
+    // A ratio in parentheses belongs to the result. It must pass the titre parser.
+    let ratio = note.contains(['/', '∶', ':']) && !note.chars().any(char::is_alphabetic);
+    (!note.is_empty() && !note.contains(')') && !ratio).then_some((base.trim_end(), note))
+}
+
+re!(PATTERN_CODE, r"^(?:ac-[0-9]+|rs-7)$");
+
+fn is_pattern(printed: &str) -> bool {
+    let pattern = printed.strip_prefix("patron ").unwrap_or(printed);
+    matches!(
+        pattern,
+        "moteado" | "homogeneo" | "nucleolar" | "centromerico" | "citoplasmatico"
+    ) || PATTERN_CODE.is_match(pattern)
+}
+
+fn annotated_result(printed: &str) -> Option<(&str, &str)> {
+    let (base, note) = split_result_annotation(printed)?;
+    let folded_base = fold(base);
+    let valid = is_pattern(&fold(note))
+        && (text_code(&folded_base).is_some() || parse_titre(base).is_some() || is_pattern(&folded_base));
+    valid.then_some((base, note))
+}
+
+fn unannotated_result(printed: &str) -> &str {
+    annotated_result(printed).map_or(printed, |(base, _)| base)
+}
+
+/// Printed results that carry information beyond a bare qualitative code.
+pub(crate) fn is_literal_result(printed: &str) -> bool {
+    let folded = fold(printed);
+    let unflagged = FLAG_TAIL.replace_all(&folded, "");
+    parse_titre(printed).is_some() || is_pattern(&unflagged) || annotated_result(&unflagged).is_some()
+}
+
+/// A recognized parenthesized pattern following a qualitative result or a titre.
+pub fn result_annotation(printed: &str) -> Option<&str> {
+    annotated_result(printed).map(|(_, note)| note)
+}
+
+pub(crate) fn annotation_disagrees(printed: &str, code: Option<&str>) -> bool {
+    let folded = fold(printed);
+    let unflagged = FLAG_TAIL.replace_all(&folded, "");
+    let Some((base, pattern)) = annotated_result(&unflagged) else {
+        return false;
+    };
+    let pattern = pattern.strip_prefix("patron ").unwrap_or(pattern);
+    let code = code.or_else(|| {
+        let titre = parse_titre(base)?;
+        // Without a result word, check the pattern against the reported dilution.
+        Some(titre.label.unwrap_or(match titre.comparator {
+            Some("<" | "<=") => "negative",
+            _ => "positive",
+        }))
+    });
+    code.is_some_and(|code| (is_negative_code(code) && pattern != "ac-0") || (code == "positive" && pattern == "ac-0"))
+}
+
+pub(crate) fn annotation_interpretation(printed: &str, code: &str) -> Option<&'static str> {
+    annotated_result(printed)?;
+    match code {
+        "negative" | "not_detected" => Some("N"),
+        "positive" => Some("A"),
+        _ => None,
+    }
+}
+
+const COMPARATOR_WORDS: [(&str, &str); 12] = [
     ("inferior a", "<"),
     ("menor de", "<"),
     ("menor que", "<"),
@@ -68,7 +128,7 @@ pub(crate) fn interpret_titre_with_code(
     printed_range: &str,
     expected_code: Option<&str>,
 ) -> Option<&'static str> {
-    let v = parse_titre(printed_value)?;
+    let v = parse_titre(unannotated_result(printed_value))?;
     let (v_cmp, v_den) = (v.comparator, v.denominator);
     if let Some(expected) = expected_code.or_else(|| manual_text_code(printed_range)) {
         if let Some(label) = v.label {
@@ -80,6 +140,10 @@ pub(crate) fn interpret_titre_with_code(
         };
     }
     if let Some(r) = range_titre(printed_range) {
+        // A positive cutoff may have an indeterminate band below it.
+        if r.label == Some("positive") {
+            return None;
+        }
         let (r_cmp, r_den) = (r.comparator, r.denominator);
         if matches!(r_cmp, Some("<" | "<=") | None) {
             let hi_inclusive = matches!(r_cmp, Some("<=") | None);
@@ -311,7 +375,7 @@ pub struct Parsed {
 pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
     let f = fold(printed);
     let f = FLAG_TAIL.replace_all(&f, "");
-    let mut f: &str = f.trim();
+    let f = f.trim();
     if let Some(code) = text_code(strip_chars(f, "() ")) {
         return Parsed {
             value: None,
@@ -320,23 +384,29 @@ pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
             reason: None,
         };
     }
-    if let Some(titre) = parse_titre(f) {
+    let base = unannotated_result(f);
+    let titre = parse_titre(base);
+    if titre.is_some() || base != f {
         return Parsed {
             value: None,
-            comparator: titre.comparator,
-            text_code: None,
+            comparator: titre.as_ref().and_then(|t| t.comparator),
+            // A labelled titre with a pattern still carries its printed positive/negative code.
+            text_code: (base != f)
+                .then(|| text_code(base).or_else(|| titre.and_then(|t| t.label)))
+                .flatten(),
             reason: None,
         };
     }
-    let mut cmp = None;
-    for (word, c) in COMPARATORS {
-        if let Some(rest) = f.strip_prefix(word) {
-            cmp = Some(c);
-            f = rest.trim();
-            break;
-        }
-    }
-    let (num, reason) = parse_number(f, locale, is_count_unit(ucum));
+    let rest = f.trim_start_matches(['<', '>', '≤', '≥', '=']);
+    let compared = normalize_comparator(&f[..f.len() - rest.len()])
+        .map(|cmp| (cmp, rest))
+        .or_else(|| {
+            COMPARATOR_WORDS
+                .iter()
+                .find_map(|(word, cmp)| f.strip_prefix(word).map(|rest| (*cmp, rest)))
+        });
+    let (cmp, number) = compared.map_or((None, f), |(cmp, rest)| (Some(cmp), rest.trim()));
+    let (num, reason) = parse_number(number, locale, is_count_unit(ucum));
     Parsed {
         value: num,
         comparator: if num.is_some() { cmp } else { None },
@@ -527,7 +597,29 @@ fn cut(t: &str, start: usize, end: usize) -> String {
 }
 
 pub(crate) fn range_titre(text: &str) -> Option<ParsedTitre> {
-    let t = text.trim();
+    let trimmed = text.trim();
+    let t = if let Some((base, note)) = split_result_annotation(trimmed) {
+        if !matches!(
+            fold(note).as_str(),
+            "ifi"
+                | "ifa"
+                | "iif"
+                | "elisa"
+                | "eia"
+                | "clia"
+                | "eclia"
+                | "cmia"
+                | "hep-2"
+                | "hep2"
+                | "inmunofluorescencia indirecta"
+                | "indirect immunofluorescence"
+        ) {
+            return None;
+        }
+        base
+    } else {
+        trimmed
+    };
     parse_titre(t).or_else(|| parse_titre(t.strip_prefix('(')?.strip_suffix(')')?))
 }
 
@@ -560,14 +652,30 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
     if range_titre(&t).is_some() {
         return Some(range(None, None, &t, applies));
     }
-    if let Some(m) = SPAN.captures(&t) {
+    // A numeric bound cannot end or start in the middle of a printed ratio.
+    let standalone_bounds = |captures: &Captures<'_>| {
+        ["lo", "hi"]
+            .into_iter()
+            .filter_map(|key| captures.name(key))
+            .all(|bound| {
+                let before = t[..bound.start()].trim_end();
+                let after = t[bound.end()..].trim_start();
+                !before
+                    .strip_suffix(['/', '∶', ':'])
+                    .is_some_and(|rest| rest.trim_end().ends_with(|c: char| c.is_ascii_digit()))
+                    && !after
+                        .strip_prefix(['/', '∶', ':'])
+                        .is_some_and(|rest| rest.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+            })
+    };
+    if let Some(m) = SPAN.captures(&t).filter(standalone_bounds) {
         let (lo, _) = parse_number(&m["lo"], locale, count);
         let (hi, _) = parse_number(&m["hi"], locale, count);
         if lo.is_some() && hi.is_some() {
             return Some(range(lo, hi, label, applies));
         }
     }
-    if let Some(m) = UPPER.captures(&t) {
+    if let Some(m) = UPPER.captures(&t).filter(standalone_bounds) {
         let (hi, _) = parse_number(&m["hi"], locale, count);
         if hi.is_some() {
             let mut r = range(None, hi, label, applies);
@@ -575,7 +683,7 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
             return Some(r);
         }
     }
-    if let Some(m) = LOWER.captures(&t) {
+    if let Some(m) = LOWER.captures(&t).filter(standalone_bounds) {
         let (lo, _) = parse_number(&m["lo"], locale, count);
         if lo.is_some() {
             let mut r = range(lo, None, label, applies);
@@ -743,6 +851,46 @@ mod tests {
         assert_eq!(py_repr("a'b\"c"), "'a\\'b\"c'");
         assert_eq!(py_repr("1\u{a0}2\n"), "'1\\xa02\\n'");
         assert_eq!(py_repr("µg"), "'µg'");
+    }
+
+    #[test]
+    fn qualified_titre_ranges_keep_the_literal_without_numeric_bounds() {
+        for printed in ["< 1/80 (IFI)", "1:40 (ELISA)", "1:40 (Hep-2)", "Negativo (<1/80)"] {
+            let ranges = parse_range(printed, "es", None);
+            assert_eq!(ranges.len(), 1, "{printed}");
+            let range = &ranges[0];
+            assert_eq!((range.low, range.high), (None, None), "{printed}");
+            assert_eq!(range.text, printed);
+        }
+        assert_eq!(interpret_titre("1/160", "<1/80 (IFI)"), Some("A"));
+        assert_eq!(interpret_titre("1/40", "<1/80 (IFI)"), Some("N"));
+        for printed in [
+            "inferior a 1/80",
+            "1/40 - 1/80",
+            "<1∶0",
+            "<>1/80",
+            "<1/80 (negativo)",
+            "≥1/160 (reactivo)",
+            "≥1/160 (+)",
+            "≥1/160 (H)",
+            "1:40 (método X)",
+            "1:40 (2)",
+        ] {
+            assert!(parse_range(printed, "es", None).is_empty(), "{printed}");
+        }
+    }
+
+    #[test]
+    fn annotated_qualitative_titre_is_one_literal_result() {
+        assert!(is_literal_result("Positivo 1/320 (AC-4)"));
+        assert!(!is_literal_result("Negativo (1/0)"));
+        let printed = "Positivo ≥1∶320 (AC-4)";
+        assert!(is_literal_result(printed));
+        let parsed = parse_value(printed, "es", None);
+        assert_eq!(
+            (parsed.value, parsed.comparator, parsed.reason),
+            (None, Some(">="), None)
+        );
     }
 
     #[test]

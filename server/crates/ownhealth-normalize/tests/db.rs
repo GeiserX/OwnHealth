@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use ownhealth_core::Error;
+use ownhealth_core::acceptance::{DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept};
 use ownhealth_core::access::create_household;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::documents::{NewDocument, create_document};
@@ -68,6 +69,7 @@ struct Opt<'a> {
     loinc: Option<&'a str>,
     document_id: Option<Uuid>,
     profile: Option<&'a str>,
+    pdf: bool,
 }
 
 async fn row_with(
@@ -79,25 +81,26 @@ async fn row_with(
     rng: Option<&str>,
     o: Opt<'_>,
 ) -> anyhow::Result<Normalized> {
-    Ok(normalize_row(
-        c,
-        &RowIn {
-            profile_id: f.profile(o.profile.unwrap_or("alex")),
-            printed_name: name,
-            printed_value: value,
-            printed_unit: unit,
-            printed_range: rng,
-            printed_flag: o.flag,
-            effective_at: when(),
-            lang: o.lang.unwrap_or("es"),
-            specimen: None,
-            provider: o.provider,
-            loinc: o.loinc,
-            method: None,
-            document_id: o.document_id,
-        },
-    )
-    .await?)
+    let input = RowIn {
+        profile_id: f.profile(o.profile.unwrap_or("alex")),
+        printed_name: name,
+        printed_value: value,
+        printed_unit: unit,
+        printed_range: rng,
+        printed_flag: o.flag,
+        effective_at: when(),
+        lang: o.lang.unwrap_or("es"),
+        specimen: None,
+        provider: o.provider,
+        loinc: o.loinc,
+        method: None,
+        document_id: o.document_id,
+    };
+    if o.pdf {
+        Ok(ownhealth_normalize::normalize_pdf_row(c, &input).await?)
+    } else {
+        Ok(normalize_row(c, &input).await?)
+    }
 }
 
 async fn row(
@@ -340,6 +343,77 @@ async fn test_value_is_range_and_range_parse() -> R {
     assert!(has(&n, "range_parse"));
     let n = row(&mut tx, &f, "Glucosa", "92", "mg/dL", Some("110 - 70")).await?;
     assert!(has(&n, "range_parse"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn quantitative_text_and_malformed_numbers_require_review_once() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let pdf = || Opt {
+        pdf: true,
+        ..Opt::default()
+    };
+    for value in [
+        "ver nota",
+        "ilegible",
+        "(cid:41)",
+        "---",
+        "",
+        "Positivo 1/320",
+        "Negativo (RS-7)",
+        "Negativo",
+        "1,2,3",
+    ] {
+        let n = row_with(&mut tx, &f, "Glucosa", value, Some("mg/dL"), None, pdf()).await?;
+        assert_eq!(n.observation.loinc.as_deref(), Some("2345-7"));
+        let reason = if value == "1,2,3" {
+            "suspect_separator"
+        } else {
+            "implausible"
+        };
+        let expected = if value == "Negativo (RS-7)" {
+            vec!["flag_mismatch", reason]
+        } else {
+            vec![reason]
+        };
+        assert_eq!(failed(&n), expected, "{value:?}: {:?}", n.checks);
+        assert_eq!(n.observation.value_text, None, "{value:?}");
+        for threshold in [MIN_THRESHOLD, DEFAULT_THRESHOLD] {
+            assert!(!auto_accept(1.0, &n.checks, "template_text", "matched", threshold).auto);
+        }
+    }
+    for value in [
+        "Positivo 1/320",
+        "Negativo (AC-0)",
+        "Positivo (RS-7)",
+        "Patrón moteado",
+        "Patrón homogéneo (AC-1)",
+        "AC-4",
+        "1/640",
+    ] {
+        let n = row_with(
+            &mut tx,
+            &f,
+            "Anticuerpos de cribado",
+            value,
+            None,
+            None,
+            Opt {
+                loinc: Some("16128-1"),
+                ..pdf()
+            },
+        )
+        .await?;
+        assert_eq!(failed(&n), Vec::<String>::new(), "{value:?}");
+        assert_eq!(n.observation.value_text.as_deref(), Some(value));
+    }
+    for value in ["", "---", "+"] {
+        let n = row_with(&mut tx, &f, "Nitritos", value, None, None, pdf()).await?;
+        assert_eq!(n.observation.value_text, None, "{value:?}");
+        assert_eq!(failed(&n).is_empty(), value == "+", "{value:?}");
+    }
     Ok(())
 }
 
@@ -869,5 +943,267 @@ async fn test_rederive_job() -> R {
     let bad = handler(ctx, job(json!({"profile_id": "nope"}))).await;
     assert!(bad.is_err());
     let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn result_qualified_titre_cutoffs_require_review() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let mut unsafe_rows = Vec::new();
+    for (value, range) in [
+        ("1/320", "≥1/160 (positivo)"),
+        ("1/40", ">1/80 (positivo)"),
+        ("1/320", "Positivo ≥ 1/160"),
+        ("1/40", "Positivo ≥ 1/160"),
+    ] {
+        let row = row_with(
+            &mut tx,
+            &f,
+            "Ac. Anti-Nucleares (Hep-2) IFA",
+            value,
+            None,
+            Some(range),
+            Opt {
+                pdf: true,
+                ..Opt::default()
+            },
+        )
+        .await?;
+        if !has(&row, "range_parse") || row.observation.interpretation.is_some() {
+            unsafe_rows.push((value, range, row.observation.interpretation, row.checks));
+        }
+    }
+    assert!(unsafe_rows.is_empty(), "{unsafe_rows:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn contradictory_ana_patterns_require_review() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let mut unsafe_rows = Vec::new();
+    for value in [
+        "Negativo (AC-4)",
+        "Negativo (RS-7)",
+        "Negativo (moteado)",
+        "No detectable (patrón homogéneo)",
+        "Positivo 1/320 (AC-0)",
+        "<1/80 (AC-4)",
+        "1/320 (AC-0)",
+    ] {
+        let row = row_with(
+            &mut tx,
+            &f,
+            "Ac. Anti-Nucleares (Hep-2) IFA",
+            value,
+            None,
+            Some("Negativo"),
+            Opt {
+                pdf: true,
+                ..Opt::default()
+            },
+        )
+        .await?;
+        if !has(&row, "flag_mismatch") || row.observation.interpretation.is_some() {
+            unsafe_rows.push((value, row.observation.interpretation, row.checks));
+        }
+        assert_eq!(row.observation.value_text.as_deref(), Some(value));
+    }
+    assert!(unsafe_rows.is_empty(), "{unsafe_rows:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hospital_immunology_uses_the_printed_analyte_and_text_result() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    for (value, code, interpretation) in [
+        ("Negativo (AC-0)", "negative", "N"),
+        ("Positivo 1/320 (AC-4)", "positive", "A"),
+        ("Positivo 1/320 (patrón moteado)", "positive", "A"),
+    ] {
+        let row = row_with(
+            &mut tx,
+            &f,
+            "Ac. Anti-Nucleares (Hep-2) IFA",
+            value,
+            None,
+            None,
+            Opt {
+                pdf: true,
+                ..Opt::default()
+            },
+        )
+        .await?;
+        assert_eq!(row.observation.alias_group, "ana_hep2");
+        assert_eq!(row.observation.loinc.as_deref(), Some("59069-5"));
+        assert_eq!(row.observation.method.as_deref(), Some("hep2-ifa"));
+        assert_eq!(row.observation.printed_value, value);
+        assert_eq!(row.observation.value_text.as_deref(), Some(value));
+        assert_eq!(row.observation.value_code.as_deref(), Some(code), "{value}");
+        assert_eq!(
+            row.observation.interpretation.as_deref(),
+            Some(interpretation),
+            "{value}"
+        );
+        assert_eq!(row.observation.value_num, None);
+        assert!(failed(&row).is_empty(), "{value}: {:?}", row.checks);
+    }
+    let panel = row_with(
+        &mut tx,
+        &f,
+        "Ac. asociados a Hepatopatías y Gastropatías (ANOES)",
+        "Negativo",
+        None,
+        None,
+        Opt {
+            pdf: true,
+            ..Opt::default()
+        },
+    )
+    .await?;
+    assert_eq!(panel.observation.alias_group, "anoes");
+    assert_eq!(panel.observation.loinc, None);
+    assert_eq!(panel.observation.value_code.as_deref(), Some("negative"));
+    assert_eq!(panel.observation.value_num, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_negative_urine_strip_keeps_numeric_reference_as_printed_text() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let r = row_with(
+        &mut tx,
+        &f,
+        "Glucosa en orina",
+        "Negativo",
+        None,
+        Some("0 - 15"),
+        Opt {
+            pdf: true,
+            ..Opt::default()
+        },
+    )
+    .await?;
+    assert_eq!(r.observation.value_code.as_deref(), Some("negative"));
+    assert_eq!(r.observation.value_num, None);
+    assert_eq!(r.observation.printed_ref_range.as_deref(), Some("0 - 15"));
+    assert_eq!((r.observation.ref_low, r.observation.ref_high), (None, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_glucose_value_cannot_auto_accept() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let r = row(&mut tx, &f, "Glucosa", "12O", "mg/dL", Some("70 - 100")).await?;
+    assert_eq!(r.observation.value_num, None);
+    assert!(has(&r, "implausible"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrecognized_ordinal_pdf_values_require_review() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    for (name, loinc) in [
+        ("Anticuerpos anti-VHC", "16128-1"),
+        ("Ac. Anti-Nucleares (Hep-2) IFA", "59069-5"),
+    ] {
+        for value in [
+            "ver nota",
+            "ilegible",
+            "12/03/2025",
+            "Muestra insuficiente",
+            "Anulado",
+            "Negativo (1/0)",
+            "Negativo (muestra insuficiente)",
+            "Patrón desconocido",
+            "2",
+        ] {
+            let n = row_with(
+                &mut tx,
+                &f,
+                name,
+                value,
+                None,
+                None,
+                Opt {
+                    pdf: true,
+                    loinc: Some(loinc),
+                    ..Opt::default()
+                },
+            )
+            .await?;
+            assert_eq!(n.observation.printed_value, value);
+            assert_eq!(n.observation.value_code, None, "{name}: {value}");
+            assert_eq!(failed(&n), ["implausible"], "{name}: {value}");
+            assert!(!auto_accept(1.0, &n.checks, "rules_text", "matched", MIN_THRESHOLD).auto);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rederive_preserves_the_interpretation_of_annotated_pdf_results() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    for (file, value, range, code, interpretation) in [
+        (b'3', "Positivo 1/320 (AC-4)", None, "positive", Some("A")),
+        (b'4', "Negativo (AC-0)", Some("Positivo ≥ 1/160"), "negative", None),
+    ] {
+        let doc = document(&mut tx, &f, file).await?;
+        let mut observation = row_with(
+            &mut tx,
+            &f,
+            "Ac. Anti-Nucleares (Hep-2) IFA",
+            value,
+            None,
+            range,
+            Opt {
+                document_id: Some(doc),
+                pdf: true,
+                ..Opt::default()
+            },
+        )
+        .await?
+        .observation;
+        assert_eq!(observation.interpretation.as_deref(), interpretation);
+        observation.document_id = Some(doc);
+        // Simulate an older derivation with no method so rederive has a change to write.
+        observation.method = None;
+        let committed = commit_observation(
+            &mut tx,
+            &observation,
+            &SrcRef::New(SrcIn {
+                document_id: Some(doc),
+                page_no: Some(1),
+                bbox: Some([56.0, 100.0, 380.0, 110.0]),
+                ..SrcIn::new("document_region")
+            }),
+            CommitOptions::new("person"),
+        )
+        .await?;
+        assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 1);
+        let current: (Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("select interpretation, value_code, value_text from observation where supersedes = $1")
+                .bind(committed.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        assert_eq!(
+            current,
+            (interpretation.map(String::from), Some(code.into()), Some(value.into())),
+            "{value}"
+        );
+    }
     Ok(())
 }

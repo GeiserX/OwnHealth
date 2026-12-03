@@ -80,6 +80,7 @@ pub struct Group {
     pub plaus_high: Option<Decimal>,
     pub name_en: String,
     pub name_es: String,
+    pub local: bool,
 }
 
 impl Group {
@@ -324,6 +325,7 @@ fn load() -> Tables {
             plaus_high: opt_decimal(cell(&r, "plaus_high")),
             name_en: cell(&r, "name_en").into(),
             name_es: cell(&r, "name_es").into(),
+            local: cell(&r, "loinc") == "local",
         };
         groups.insert(g.alias_group.clone(), g);
     }

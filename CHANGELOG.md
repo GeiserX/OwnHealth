@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Read Spanish lab PDF tables with missing column labels or white headings on shaded bands, including immunology results. Uncertain values still go to review. Sanitas narrative reports still need hand entry.
+- Qualitative PDF results that 1.0.3 accepted as free text, such as “Positivo débil”, “Indeterminado”, and “Dudoso”, now wait in Import & review.
+- Titre ranges that name a result at a cutoff now wait in Import & review.
+- Clearly Spanish pages in an English report use Spanish decimal separators. Values with ambiguous separators wait for review.
+- Pages with lab tables that could only be read in part wait in Import & review.
+
 ## 1.0.3 (2026-12-03)
 
 This release adds care plans, expands lab entry and family history, and lets assistants read more records and propose changes for review. Upgrade in place. From 1.0.0, 1.0.1 or 1.0.2, take a backup, then set `admin` and `app` to `drumsergio/ownhealth:1.0.3` and `ocr` to `drumsergio/ownhealth:1.0.3-ocr` ([UPGRADING.md](UPGRADING.md#every-upgrade)). From 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) first, with these tags. 1.0 needs the secrets key and the keyring folder before it starts. Eight migrations (`1300_…` to `1380_…`) run automatically on start in the `admin` service. They add tables and columns, and one widens the allowed review kinds. The migrations preserve existing data. Passwords, passkeys, access tokens and OAuth connections keep working.

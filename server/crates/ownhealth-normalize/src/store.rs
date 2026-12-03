@@ -16,10 +16,10 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use crate::text::{looks_like_range, py_repr};
+use crate::text::{is_literal_result, looks_like_range, py_repr};
 use crate::{
-    DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, parse_range, parse_value,
-    pick_range, tables,
+    DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, derive_measurement,
+    parse_range, parse_value, pick_range, tables,
 };
 
 const LANE: &str = "lane A (ownhealth-normalize)";
@@ -58,7 +58,12 @@ pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None).await
+    normalize_with_previous(conn, row, None, None, false).await
+}
+
+/// Normalize a lab PDF row, including literal values printed for qualitative analytes.
+pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
+    normalize_with_previous(conn, row, None, None, true).await
 }
 
 /// Normalize edited measurement fields using the stored parse for any unchanged value or range.
@@ -103,7 +108,7 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, Some(previous), corrected_value).await
+    normalize_with_previous(conn, row, Some(previous), corrected_value, false).await
 }
 
 async fn normalize_with_previous(
@@ -111,6 +116,7 @@ async fn normalize_with_previous(
     row: &RowIn<'_>,
     previous: Option<&Observation>,
     corrected_value: Option<ParsedValue>,
+    pdf: bool,
 ) -> Result<Normalized> {
     let prof = profile(&mut *conn, row.profile_id).await?;
     let unchanged_value = previous.filter(|old| corrected_value.is_none() && old.printed_value == row.printed_value);
@@ -128,7 +134,11 @@ async fn normalize_with_previous(
         parse_value(row.printed_value, row.lang, row.printed_unit)?
     };
     let mut checks: Vec<Check> = Vec::new();
-    if let Some(reason) = &pv.reason {
+    let value_is_range = looks_like_range(row.printed_value);
+    let is_titre = crate::text::parse_titre(row.printed_value).is_some();
+    if let Some(reason) = &pv.reason
+        && (!pdf || !value_is_range)
+    {
         checks.push(fail(
             "value",
             reason,
@@ -139,14 +149,13 @@ async fn normalize_with_previous(
             ),
         ));
     }
-    let is_titre = crate::text::parse_titre(row.printed_value).is_some();
-    if looks_like_range(row.printed_value) {
+    if value_is_range {
         checks.push(fail(
             "value_is_range",
             "value_is_range",
             format!("the value {} looks like a range", py_repr(row.printed_value)),
         ));
-    } else if pv.value.is_none() && pv.text_code.is_none() && !is_titre {
+    } else if !pdf && pv.value.is_none() && pv.text_code.is_none() && !is_titre {
         checks.push(fail(
             "value",
             "implausible",
@@ -200,10 +209,19 @@ async fn normalize_with_previous(
         }
     }
 
+    let literal_result = pdf && is_literal_result(row.printed_value);
     if let Some(old) = previous {
         range = judging_range(old, range, range_lang, row.printed_unit)?;
+    } else if pdf
+        && pv.value.is_none()
+        && (pv.text_code.is_some() || literal_result)
+        && let Some(r) = &mut range
+    {
+        // Numeric reference limits on a qualitative slip are only printed context.
+        r.low = None;
+        r.high = None;
     }
-    let (derived, _res, dchecks) = derive(
+    let (derived, _res, dchecks) = derive_measurement(
         Some(&mut *conn),
         &DeriveIn {
             printed_name: row.printed_name,
@@ -221,9 +239,40 @@ async fn normalize_with_previous(
             loinc: row.loinc,
             household_id: prof.household_id,
         },
+        pdf,
     )
     .await?;
     checks.extend(dchecks);
+    let value_text = if let Some(old) = unchanged_value {
+        old.value_text.clone()
+    } else if pdf {
+        let loinc = derived.loinc.as_ref().and_then(|code| tables::loinc_codes().get(code));
+        let has_text = row.printed_value.chars().any(char::is_alphanumeric) && !row.printed_value.contains("(cid:");
+        let qualitative = loinc.is_some_and(|code| matches!(code.scale.as_str(), "Ord" | "Nom"));
+        let recognizable = pv.text_code.is_some() || literal_result;
+        let text_allowed = match loinc {
+            Some(code) if code.property == "Titr" => literal_result,
+            Some(_) if qualitative => recognizable,
+            Some(_) => false,
+            None => recognizable,
+        };
+        let unparsed = pv.value.is_none() && pv.reason.is_none() && !value_is_range;
+        // Derive already flags coded text on quantitative LOINCs.
+        if (unparsed && !text_allowed && pv.text_code.is_none() && !is_titre)
+            || (qualitative && pv.value.is_some() && pv.reason.is_none() && !recognizable)
+        {
+            checks.push(fail(
+                "value",
+                "implausible",
+                format!("no number or known result in {}", py_repr(row.printed_value)),
+            ));
+        }
+        (unparsed && text_allowed && has_text).then(|| row.printed_value.to_string())
+    } else {
+        (pv.text_code.is_some() || is_titre)
+            .then(|| row.printed_value.trim().to_string())
+            .filter(|s| crate::text::is_meaningful_text(s))
+    };
     checks.extend(
         duplicates(
             &mut *conn,
@@ -250,12 +299,7 @@ async fn normalize_with_previous(
         printed_flag: row.printed_flag.map(String::from),
         value_num: pv.value,
         value_cmp: pv.comparator.clone(),
-        value_text: match unchanged_value {
-            Some(old) => old.value_text.clone(),
-            None => (pv.text_code.is_some() || is_titre)
-                .then(|| row.printed_value.trim().to_string())
-                .filter(|s| crate::text::is_meaningful_text(s)),
-        },
+        value_text,
         value_code: pv.text_code.clone(),
         method: derived.method,
         // a correction keeps the bounds the row stored, as rederive does: the range picked again only

@@ -2,7 +2,8 @@
 # si / conventional: the units the "units" preference shows. plaus_low / plaus_high: hard physiological
 # limits in the canonical unit (ingestion.md 9: outside them a value is "implausible"); blank = no check.
 # Reviewed 2026-11-08, lane A. Limits are deliberately wide: they catch parse errors, not disease.
-alias_group	canonical	si	conventional	plaus_low	plaus_high	name_en	name_es
+# loinc: local for a group without a matching code in the shipped terminology.
+alias_group	canonical	si	conventional	plaus_low	plaus_high	name_en	name_es	loinc
 wbc	10*3/uL	10*9/L	10*3/uL	0.1	500	Leukocytes	Leucocitos
 rbc	10*6/uL	10*12/L	10*6/uL	0.5	10	Erythrocytes	Hematíes
 hemoglobin	g/dL	g/L	g/dL	2	25	Hemoglobin	Hemoglobina
@@ -159,3 +160,5 @@ zinc	ug/dL	umol/L	ug/dL	10	1000	Zinc	Zinc
 copper	ug/dL	umol/L	ug/dL	5	1000	Copper	Cobre
 sodium_blood	mmol/L	mmol/L	mmol/L	90	200	Sodium (whole blood)	Sodio (sangre)
 potassium_blood	mmol/L	mmol/L	mmol/L	1	12	Potassium (whole blood)	Potasio (sangre)
+ana_hep2						Antinuclear antibodies (HEp-2 IFA)	Anticuerpos antinucleares (HEp-2 IFA)
+anoes						Liver and gastric autoantibody panel (ANOES)	Panel de autoanticuerpos hepáticos y gástricos (ANOES)	local

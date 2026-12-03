@@ -6,7 +6,7 @@ use std::sync::RwLock;
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
-use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, failed_reasons};
+use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
 use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
@@ -14,7 +14,9 @@ use ownhealth_core::dedup::{
     simhash64, store_page_fingerprint,
 };
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::observations::{ObservationIn, confirm_observation, supersede_observation};
+use ownhealth_core::observations::{
+    CommitOptions, ObservationIn, confirm_observation, supersede_observation_with_options,
+};
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
@@ -32,7 +34,7 @@ use crate::classify::{HouseholdMember, fold, identity_match_in_household, name_t
 use crate::extract::{Extraction, extract, extract_model};
 use crate::pages::page_phashes;
 use crate::tables::Row;
-use crate::textlayer::{ENGINE, ENGINE_VERSION, PageModel, PdfModel, injection_hits, read_pdf};
+use crate::textlayer::{ENGINE, ENGINE_VERSION, PageModel, PdfModel, UNCERTAIN_VISIBILITY, injection_hits, read_pdf};
 
 const GROUND_PAD: f64 = 4.0;
 
@@ -48,12 +50,12 @@ fn fts_config(lang: Option<&str>) -> &'static str {
 
 // ------------------------------------------------------------- normalizer ----
 
-/// Lane A's `normalize_row`, or a stand-in (the synthetic eval and lane B's tests use the
+/// Lane A's `normalize_pdf_row`, or a stand-in (the synthetic eval and lane B's tests use the
 /// catalog-based one of `fixtures/labslips`, as the Python tests monkeypatched it).
 pub type Normalizer = for<'c> fn(&'c mut PgConnection, &'c RowIn<'c>) -> BoxFuture<'c, Result<Normalized>>;
 
 fn lane_a<'c>(conn: &'c mut PgConnection, row: &'c RowIn<'c>) -> BoxFuture<'c, Result<Normalized>> {
-    Box::pin(ownhealth_normalize::normalize_row(conn, row))
+    Box::pin(ownhealth_normalize::normalize_pdf_row(conn, row))
 }
 
 static NORMALIZER: RwLock<Option<Normalizer>> = RwLock::new(None);
@@ -211,7 +213,7 @@ async fn import_inner(
     opts: ImportOptions,
     ocr_in: Option<&OcrPages>,
 ) -> Result<ImportSummary> {
-    let threshold = opts.threshold;
+    let threshold = opts.threshold.max(MIN_THRESHOLD);
     let doc = lock_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
@@ -261,6 +263,7 @@ async fn import_inner(
 
     let pdf = doc.mime == "application/pdf";
     let ext = tokio_blocking_extract(data, pdf, ocr_in.map(|o| o.pages.clone())).await?;
+    let uncertain_visibility = ext.pdf.has_uncertain_visibility();
     let ocr_set: BTreeSet<i32> = ocr_in.map_or_else(BTreeSet::new, |o| o.pages.iter().map(|p| p.page_no).collect());
     let r = sqlx::query("select id, household_id, display_name, birth_date from profile where id = $1")
         .bind(profile_id)
@@ -314,6 +317,11 @@ async fn import_inner(
         profile.birth_date,
         &others,
     );
+    let identity = if uncertain_visibility && identity == "matched" {
+        "hinted"
+    } else {
+        identity
+    };
     let guess = if identity != "matched" {
         guess_profile(&members, &page_lines, &ext)
     } else {
@@ -333,10 +341,14 @@ async fn import_inner(
     }
 
     let lab = cls.doc_type == "lab_report";
-    let mut results = if lab { ext.results() } else { Vec::new() };
+    let mut results: Vec<_> = if lab {
+        ext.rows_with_locale("result").collect()
+    } else {
+        Vec::new()
+    };
     if ocr_in.is_some() {
         // the OCR pass routes only the pages it read; the text-layer pass routed the others
-        results.retain(|(_, r)| ocr_set.contains(&r.page_no));
+        results.retain(|(_, r, _)| ocr_set.contains(&r.page_no));
         let unread: Vec<i32> = ext
             .no_table_pages
             .iter()
@@ -403,8 +415,18 @@ async fn import_inner(
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 
-    let mut normalized: Vec<(f64, f64, &Row, ObservationIn, Vec<Check>)> = Vec::new();
-    for (spec, row) in &results {
+    struct NormalizedRow<'a> {
+        allowance: &'static str,
+        trusted_for_edition: bool,
+        row_conf: f64,
+        row: &'a Row,
+        observation: ObservationIn,
+        checks: Vec<Check>,
+    }
+
+    let mut normalized = Vec::new();
+    for (table, row, locale) in &results {
+        let spec = &table.spec;
         let row_in = RowIn {
             profile_id: profile.id,
             printed_name: row.text("name"),
@@ -413,7 +435,7 @@ async fn import_inner(
             printed_range: Some(row.text("ref_range")).filter(|s| !s.is_empty()),
             printed_flag: Some(row.text("flag")).filter(|s| !s.is_empty()),
             effective_at,
-            lang: ext.locale(),
+            lang: locale,
             specimen: row.specimen.as_deref(),
             provider: provider.as_deref(),
             loinc: None,
@@ -427,11 +449,16 @@ async fn import_inner(
             ..n.observation
         };
         let mut checks = n.checks;
+        if let Some(check) = table.separator_check(row, ext.locale())
+            && !checks.iter().any(|existing| existing.reason == check.reason)
+        {
+            checks.push(check);
+        }
         if doc.reviewed_ingest {
             checks.retain(|check| !matches!(check.name.as_str(), "duplicate" | "conflict"));
         }
         if let Some(page) = pages.get(&row.page_no) {
-            checks.extend(row_checks(row, page));
+            checks.extend(row_checks(row, page, uncertain_visibility));
         }
         checks.push(date_check.clone());
         let mut row_conf = row.conf(spec.prior);
@@ -440,13 +467,36 @@ async fn import_inner(
             checks.extend(more);
             row_conf = row_conf.min(cap);
         }
-        normalized.push((spec.prior, row_conf, *row, obs, checks));
+        let allowance = match (ocr_in.is_some(), spec.prior >= 1.0) {
+            (false, true) => "template_text",
+            (false, false) => "rules_text",
+            (true, true) => "ocr_template",
+            (true, false) => "ocr_rules",
+        };
+        // Same-day duplicates and conflicts are expected between editions. All other evidence
+        // must pass before an analyte can identify or silently confirm an earlier edition.
+        let trusted_for_edition = auto_accept(row_conf, &[], allowance, identity, threshold).auto
+            && checks
+                .iter()
+                .all(|check| check.ok || matches!(check.name.as_str(), "duplicate" | "conflict"));
+        normalized.push(NormalizedRow {
+            allowance,
+            trusted_for_edition,
+            row_conf,
+            row,
+            observation: obs,
+            checks,
+        });
     }
 
-    let groups: BTreeSet<String> = normalized.iter().map(|(_, _, _, o, _)| o.alias_group.clone()).collect();
+    let groups: BTreeSet<String> = normalized
+        .iter()
+        .filter(|result| result.trusted_for_edition)
+        .map(|result| result.observation.alias_group.clone())
+        .collect();
     // A reviewed intake describes the submitted file. Earlier editions and near matches can
     // otherwise expose a value, document or profile outside the permissions of that review.
-    let earlier = if doc.reviewed_ingest {
+    let earlier = if doc.reviewed_ingest || identity != "matched" {
         None
     } else {
         earlier_edition(
@@ -465,7 +515,7 @@ async fn import_inner(
     if earlier.is_none() {
         flag_near(&mut *conn, &doc, near.as_ref(), &mut summary).await?;
     }
-    if let Some(e) = earlier {
+    if let Some((e, _)) = earlier {
         sqlx::query("update document set supersedes_document = $1 where id = $2")
             .bind(e)
             .bind(document_id)
@@ -473,18 +523,26 @@ async fn import_inner(
             .await?;
     }
     let old_rows = match earlier {
-        Some(e) => observations_of(&mut *conn, e).await?,
+        Some((e, _)) => observations_of(&mut *conn, e).await?,
         None => HashMap::new(),
     };
     let provisional = cls.report_status == "preliminary";
 
-    for (prior, row_conf, row, obs, checks) in normalized {
+    for NormalizedRow {
+        allowance,
+        trusted_for_edition,
+        row_conf,
+        row,
+        observation,
+        checks,
+    } in normalized
+    {
         let mut cand = CandidateIn {
             page_no: row.page_no,
             bbox: row.bbox(),
             cells: row.cells.as_dict(),
             row_conf,
-            observation: obs,
+            observation,
             checks,
         };
         if doc.reviewed_ingest {
@@ -496,25 +554,37 @@ async fn import_inner(
             continue;
         }
         if let Some(old) = old_rows.get(&cand.observation.alias_group) {
-            if same_edition_result(old, &cand.observation) {
+            // Analyte overlap can suggest an amendment. Only a matching sample
+            // identifier can establish the edition for automatic confirmation.
+            let same_result = same_edition_result(old, &cand.observation);
+            if earlier.is_some_and(|(_, same_sample)| same_sample) && trusted_for_edition && same_result {
                 insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;
                 if old.status == "provisional" && !provisional {
                     confirm_observation(&mut *conn, old.id).await?;
                 }
                 summary.skipped += 1;
                 bump(&mut summary, "identical_in_earlier_edition");
+                continue;
+            }
+            if same_result {
+                cand.checks.push(Check {
+                    detail: Some("the matching result needs review without replacing the earlier reading".into()),
+                    ..Check::fail("edition", "amended_value")
+                });
             } else {
                 amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
                 summary.queued += 1;
                 bump(&mut summary, "amended_value");
+                continue;
             }
-            continue;
         }
         // dedup level 3: the same fact (analyte, specimen time, value, lab) already stored is linked,
         // not stored twice; a maybe-same fact goes to a person. Only a row that passes every check on a
         // document of this person is cited as one more source; any other waits with the rest. The
         // normalizer's own `duplicate` flag is this very match, so it does not count against it.
-        let clean = identity == "matched" && cand.checks.iter().filter(|c| c.name != "duplicate").all(|c| c.ok);
+        let clean = identity == "matched"
+            && cand.row_conf >= threshold
+            && cand.checks.iter().filter(|c| c.name != "duplicate").all(|c| c.ok);
         match match_observation(&mut *conn, &cand.observation, provider.as_deref(), time_known).await? {
             ObservationMatch::Same { .. } if !clean => cand.checks.push(Check {
                 name: "duplicate".into(),
@@ -569,12 +639,6 @@ async fn import_inner(
                 )),
             });
         }
-        let allowance = match (ocr_in.is_some(), prior >= 1.0) {
-            (false, true) => "template_text",
-            (false, false) => "rules_text",
-            (true, true) => "ocr_template",
-            (true, false) => "ocr_rules",
-        };
         let result = submit_candidate(&mut *conn, run_id, &cand, allowance, identity, threshold, provisional).await?;
         if result.state == "auto_accepted" {
             summary.accepted += 1;
@@ -586,21 +650,37 @@ async fn import_inner(
         }
     }
 
+    let pending: Vec<_> = ext.rows_with_locale("pending").collect();
+    let trusted_pending = pending
+        .iter()
+        .all(|(table, row, _)| row.conf(table.spec.prior) >= threshold && !ext.no_table_pages.contains(&row.page_no));
     sqlx::query("delete from expected_test where report_document_id = $1")
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
-    for row in ext.pending() {
-        let group = alias_group(&mut *conn, row, ext.locale()).await?;
-        sqlx::query(
-            "insert into expected_test (report_document_id, printed_name, alias_group, reason) values ($1, $2, $3, $4)",
-        )
-        .bind(document_id)
-        .bind(row.text("name"))
-        .bind(group)
-        .bind(row.text("value"))
-        .execute(&mut *conn)
-        .await?;
+    if !uncertain_visibility && trusted_pending {
+        for (_, row, locale) in pending {
+            let group = alias_group(&mut *conn, row, locale).await?;
+            sqlx::query(
+                "insert into expected_test (report_document_id, printed_name, alias_group, reason) values ($1, $2, $3, $4)",
+            )
+            .bind(document_id)
+            .bind(row.text("name"))
+            .bind(group)
+            .bind(row.text("value"))
+            .execute(&mut *conn)
+            .await?;
+        }
+    } else {
+        // The expected-test list belongs to the entire report, even during a partial OCR pass.
+        let pages: BTreeSet<_> = pending.iter().map(|(_, row, _)| row.page_no).collect();
+        if !pages.is_empty() {
+            pending_document(&mut *conn, &doc, &pages.into_iter().collect::<Vec<_>>(), "no_table").await?;
+            if !summary.reasons.contains_key("pending_document") {
+                summary.queued += 1;
+                summary.reasons.insert("pending_document".into(), 1);
+            }
+        }
     }
     finish_extraction_run(&mut *conn, run_id, "done", None).await?;
     Ok(summary)
@@ -702,7 +782,8 @@ async fn store_pages(
     ext: &Extraction,
     ocr: Option<&OcrPages>,
 ) -> Result<()> {
-    let cfg = fts_config(ext.cls.language.as_deref());
+    let stored = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
+    let cfg = fts_config(stored.language.as_deref());
     for page in &ext.pdf.pages {
         let is_ocr = ocr.is_some_and(|o| o.pages.iter().any(|p| p.page_no == page.page_no));
         if ocr.is_some() && !is_ocr {
@@ -771,7 +852,7 @@ async fn update_document(
     guess: Option<Uuid>,
     sample_hash: Option<&str>,
 ) -> Result<()> {
-    let c = &ext.cls;
+    let c = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
     let mut flags: Map<String, Value> = ext.pdf.flags.clone();
     if !ext.pdf.metadata.is_empty() || !ext.pdf.annotations.is_empty() {
         let mut m: Map<String, Value> = ext.pdf.metadata.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
@@ -796,8 +877,8 @@ async fn update_document(
             "confirmed": false,
         }),
     );
-    if let Some(h) = sample_hash {
-        flags.insert("sample_hash".into(), json!(h));
+    if sample_hash.is_some() || ext.pdf.has_uncertain_visibility() {
+        flags.insert("sample_hash".into(), json!(sample_hash));
     }
     let name_hash = c.patient_name.as_deref().map(|n| {
         let toks: Vec<String> = name_tokens(n).into_iter().collect();
@@ -1070,14 +1151,22 @@ pub(crate) async fn accept_amended(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| Error::Review("amended_report item without old_observation_id".into()))?;
-    let committed = supersede_observation(
+    let status = if p["provisional"].as_bool() == Some(true) {
+        "provisional"
+    } else {
+        "current"
+    };
+    let committed = supersede_observation_with_options(
         &mut *conn,
         old_id,
         &obs,
         &SrcRef::New(src),
-        "person",
         "amended report",
-        Some(user_id),
+        &CommitOptions {
+            status,
+            reviewed_by: Some(user_id),
+            ..CommitOptions::new("person")
+        },
     )
     .await?;
     if let Some(row) = item.candidate_row_id {
@@ -1230,18 +1319,25 @@ fn inside(inner: &[f64; 4], outer: &[f64; 4], pad: f64) -> bool {
     inner[0] >= outer[0] - pad && inner[1] >= outer[1] - pad && inner[2] <= outer[2] + pad && inner[3] <= outer[3] + pad
 }
 
-fn row_checks(row: &Row, page: &PageModel) -> Vec<Check> {
+fn row_checks(row: &Row, page: &PageModel, uncertain_visibility: bool) -> Vec<Check> {
     let mut checks = Vec::new();
     let value = row.cells.get("value");
     let rb = row.bbox();
     let grounded = value
         .and_then(|v| v.bbox.filter(|_| !v.text.is_empty()))
         .is_some_and(|b| inside(&b, &rb, GROUND_PAD));
+    let grounding_failure = if !grounded {
+        Some("no value token inside the row")
+    } else if uncertain_visibility {
+        Some("the report has text whose visibility needs confirmation")
+    } else {
+        None
+    };
     checks.push(Check {
         name: "grounding".into(),
-        ok: grounded,
-        reason: (!grounded).then(|| "not_grounded".into()),
-        detail: (!grounded).then(|| "no value token inside the row".into()),
+        ok: grounding_failure.is_none(),
+        reason: grounding_failure.map(|_| "not_grounded".into()),
+        detail: grounding_failure.map(String::from),
     });
     let name = row.cells.get("name");
     let on_line = match (
@@ -1267,7 +1363,7 @@ fn row_checks(row: &Row, page: &PageModel) -> Vec<Check> {
     let hidden_inside = page
         .words
         .iter()
-        .any(|w| w.hidden.is_some() && inside(&w.bbox(), &rb, 0.0));
+        .any(|w| w.hidden.as_deref().is_some_and(|kind| kind != UNCERTAIN_VISIBILITY) && inside(&w.bbox(), &rb, 0.0));
     let hits = injection_hits(&row_text);
     if !hits.is_empty() || hidden_inside {
         checks.push(Check {
@@ -1390,7 +1486,7 @@ async fn earlier_edition(
     sample_hash: Option<&str>,
     effective_at: &DateTime<FixedOffset>,
     groups: &BTreeSet<String>,
-) -> Result<Option<Uuid>> {
+) -> Result<Option<(Uuid, bool)>> {
     if ext.cls.collected_at.is_none() {
         return Ok(None);
     }
@@ -1408,14 +1504,14 @@ async fn earlier_edition(
         let id: Uuid = c.try_get("id")?;
         let sh: Option<String> = c.try_get("sh")?;
         if sample_hash.is_some() && sh.as_deref() == sample_hash {
-            return Ok(Some(id));
+            return Ok(Some((id, true)));
         }
         let theirs: BTreeSet<String> = observations_of(&mut *conn, id).await?.into_keys().collect();
         if !theirs.is_empty() && !groups.is_empty() {
             let inter = theirs.intersection(groups).count() as f64;
             let uni = theirs.union(groups).count() as f64;
             if inter / uni >= 0.5 {
-                return Ok(Some(id));
+                return Ok(Some((id, false)));
             }
         }
     }
