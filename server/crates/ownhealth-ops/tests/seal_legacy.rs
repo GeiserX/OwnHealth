@@ -692,6 +692,29 @@ async fn an_imaging_upload_is_sealed_under_its_profile() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn ancestor_evidence_is_sealed_under_its_item_key() -> R {
+    let m = mixed().await?;
+    let evidence = b"synthetic household evidence";
+    let sha = BlobStore::new(m.settings.blobs_path())?.put_bytes(BlobOwner::Reference, evidence)?;
+    let id: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_document (staged_profile_id, blob_sha256, mime, size_bytes)
+         values ($1, decode($2, 'hex'), 'application/octet-stream', $3) returning id",
+    )
+    .bind(m.alex)
+    .bind(&sha)
+    .bind(i64::try_from(evidence.len())?)
+    .fetch_one(&m.db.pool)
+    .await?;
+
+    m.run(false).await?;
+    let owner = BlobOwner::Pending(id);
+    assert!(m.store.is_sealed(owner, &sha)?);
+    assert_eq!(m.store.get_bytes(owner, &sha)?, evidence);
+    assert!(!m.plain(&sha)?);
+    Ok(())
+}
+
 /// The job reads the owners of every blob column profile delete knows: a new blob column must join
 /// both, or its plain files would stay (or, read by another owner, be removed under a reader).
 #[test]

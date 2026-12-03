@@ -852,11 +852,12 @@ async fn an_oversized_stored_file_is_refused_by_the_import() -> R {
 /// C-F10: the import holds its document row from its first read, so a move waits for the import to
 /// commit instead of slipping in while it converts.
 #[tokio::test]
-async fn the_import_locks_its_document_before_it_reads_the_profile() -> R {
+async fn the_import_locks_its_profile_before_its_document_and_holds_both() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
     as_isabella(&mut tx, &fam, "lucia").await?;
+    let profile = fam.profile("lucia");
     let bytes = document(&problems_section(&problem_entry(
         "p",
         r#"code="233604007" displayName="Pneumonia""#,
@@ -865,11 +866,10 @@ async fn the_import_locks_its_document_before_it_reads_the_profile() -> R {
     )));
     let doc = store_doc(&mut tx, &env.blobs, &fam, "lucia", &bytes, "p.xml", ccda::MIME).await?;
     tx.commit().await?;
-    // the profile table is held, so the import stops at its profile read
+    // Hold the FHIR versions advisory lock so the import acquires profile -> document and then
+    // pauses at lock_versions, letting us verify that both profile and document are locked in order.
     let mut gate = env.tx().await?;
-    sqlx::query("lock table profile in access exclusive mode")
-        .execute(&mut *gate)
-        .await?;
+    ownhealth_core::fhir::versions::lock_versions(&mut gate, profile).await?;
     let (pool, blobs) = (env.db.pool.clone(), env.blobs.clone());
     let run = tokio::spawn(async move {
         let mut t = pool.begin().await?;
@@ -879,18 +879,15 @@ async fn the_import_locks_its_document_before_it_reads_the_profile() -> R {
     });
     let mut waiting = 0i64;
     for _ in 0..200 {
-        waiting = sqlx::query_scalar(
-            "select count(*) from pg_locks l join pg_class c on c.oid = l.relation \
-             where c.relname = 'profile' and not l.granted",
-        )
-        .fetch_one(&env.db.pool)
-        .await?;
+        waiting = sqlx::query_scalar("select count(*) from pg_locks where locktype = 'advisory' and not granted")
+            .fetch_one(&env.db.pool)
+            .await?;
         if waiting > 0 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(waiting, 1, "the import never reached its profile read");
+    assert_eq!(waiting, 1, "the import never reached lock_versions");
     let mut mover = env.tx().await?;
     sqlx::query("set local lock_timeout = '500ms'")
         .execute(&mut *mover)

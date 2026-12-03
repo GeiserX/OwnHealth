@@ -927,6 +927,7 @@ pub async fn store(
         identity: String::new(),
         not_imported: Vec::new(),
     };
+    ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
     let mut identity: Option<String> = None;
     for o in opened {
         let (held, document_id, created, one, who) = match o {

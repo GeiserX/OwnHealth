@@ -1070,6 +1070,7 @@ pub async fn store(
         bytes, filename, input, ..
     } = *received;
     let held: Vec<Value> = cards.iter().map(|c| json!({"jws": c.jws_sha})).collect();
+    ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
     // one store per profile at a time, so two forms of one card sent together share a document
     sqlx::query("select pg_advisory_xact_lock(hashtext($1))")
         .bind(format!("shc.store:{}", profile.id))

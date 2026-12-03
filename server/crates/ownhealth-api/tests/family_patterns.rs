@@ -62,6 +62,7 @@ async fn relative(a: &App, code: &str, onset: i32, link: Option<&str>, sensitivi
         code: None,
         onset_age: Some(onset),
         onset_approx: false,
+        ..FamilyCondition::default()
     }];
     m.sensitivity = sensitivity.iter().map(|s| s.to_string()).collect();
     let src = SrcRef::New(SrcIn {

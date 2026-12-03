@@ -479,6 +479,7 @@ async fn relatives(w: &World, slug: &str, rows: &[(&str, &str, Option<i32>, &[&s
             code: None,
             onset_age: *onset,
             onset_approx: false,
+            ..FamilyCondition::default()
         }];
         m.sensitivity = sensitivity.iter().map(|s| s.to_string()).collect();
         let src = SrcRef::New(SrcIn {
