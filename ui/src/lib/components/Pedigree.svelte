@@ -23,7 +23,7 @@
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { ApiError, del, p as profilePath, post, put } from '#lib/api/core';
-	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, saveMemberAndParentLink, selectParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
+	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, reconcileParentLinks, saveMemberAndParentLink, selectParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
 
@@ -250,6 +250,15 @@
 					deleteEdge: (edgeId) => del(`${profilePath(slug)}/family/edges/${edgeId}?reason=edited`),
 					onMemberSaved: (saved) => {
 						if (draft === d) editing = saved;
+					},
+					// the member's edges get new ids with each member save: keep the link choices current,
+					// so a later pick resolves even when this save's link write fails
+					onEdgesListed: (fresh, memberId) => {
+						if (draft !== d) return;
+						const r = reconcileParentLinks(d.linkSession, fresh, memberId);
+						d.memberEdges = r.memberEdges;
+						d.selectedEdgeId = r.selectedEdgeId;
+						d.initialMemberId = memberId;
 					},
 					onConflict: () => load()
 				}),
