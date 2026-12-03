@@ -1174,3 +1174,37 @@ async fn get_trend_gives_no_change_when_the_latest_result_is_text() -> R {
     assert_eq!(stats.get("last_vs_previous_pct"), Some(&Value::Null), "{stats}");
     Ok(())
 }
+
+#[tokio::test]
+async fn get_trend_auto_keeps_a_history_of_bounds_as_raw_points() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 5, 1).ok_or_else(|| anyhow::anyhow!("date"))?;
+    // one more than MAX_POINTS, every one a bound
+    for i in 0..121 {
+        let day = (start + chrono::Days::new(i)).to_string();
+        let bound = obs("Synthetic marker", "5", Some("mg/dL"), "synthetic_marker", None, &day)
+            .printed("value_cmp", json!("<"))
+            .printed("printed_value", json!("<5"));
+        add_obs(&mut conn, pid, bound, None).await?;
+    }
+    drop(conn);
+    let c = w.connect(&w.tok().await?).await?;
+    let mut args = json!({"profile": "alex", "code": "synthetic_marker", "window": "P1Y"});
+    let mut points = Vec::new();
+    // the points come in pages under the response budget
+    for _ in 0..20 {
+        let env = c.call("get_trend", args.clone()).await?.ok();
+        let data = &env["data"];
+        assert_eq!(data["resolution"], "raw", "{data}");
+        points.extend(arr(&data["points"]));
+        if env["next_cursor"].is_null() {
+            break;
+        }
+        args["cursor"] = env["next_cursor"].clone();
+    }
+    assert_eq!(points.len(), 121);
+    assert!(points.iter().all(|p| p["cmp"] == "<"));
+    Ok(())
+}
