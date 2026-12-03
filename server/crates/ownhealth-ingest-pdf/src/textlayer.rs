@@ -769,8 +769,8 @@ mod tests {
         let word = PWord::new("test", 2.0, 2.0, 5.0, 5.0);
         let has_visible_ink = |pixels: &[[u8; 4]]| ink_on_light_background(pixels, 8, 8, (8.0, 8.0), &word);
         assert_eq!(has_visible_ink(&pixels), Some(false));
-        pixels[1] = [0, 0, 0, 255];
-        pixels[2] = [0, 0, 0, 255];
+        pixels[9] = [0, 0, 0, 255];
+        pixels[10] = [0, 0, 0, 255];
         assert_eq!(has_visible_ink(&pixels), Some(false));
         pixels[27] = [0, 0, 0, 255];
         pixels[35] = [0, 0, 0, 255];

@@ -1035,6 +1035,21 @@ fn numeric_result_unit(words: &[PWord], cols: &Region, spec: &TableSpec) -> Opti
 }
 
 pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64>) -> Option<Vec<Row>> {
+    infer_unlabelled_table(page, spec, before)
+        .filter(|table| !table.rows.is_empty())
+        .map(|table| table.rows)
+}
+
+pub(crate) struct UnlabelledTable {
+    pub rows: Vec<Row>,
+    pub needs_review: bool,
+}
+
+pub(crate) fn infer_unlabelled_table(
+    page: &PageModel,
+    spec: &TableSpec,
+    before: Option<f64>,
+) -> Option<UnlabelledTable> {
     let mut lines = group_lines(&page.visible(), 0.5);
     if let Some(stop) = lines.iter().position(|line| is_stop(&fold(&text_of(line)), spec)) {
         lines.truncate(stop);
@@ -1090,7 +1105,10 @@ pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64
                 rows_in_region(&lines[seed.line..=seed.line], &cols, spec, page.page_no, true).0
             })
             .collect::<Vec<_>>();
-        return (!rows.is_empty()).then_some(rows);
+        return Some(UnlabelledTable {
+            rows,
+            needs_review: true,
+        });
     }
     if let Some(x) = unit_x {
         cols.push(("unit".into(), x));
@@ -1171,7 +1189,10 @@ pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64
         }
     }
     let (rows, _) = rows_in_region(&body, &cols, spec, page.page_no, true);
-    (!rows.is_empty()).then_some(rows)
+    (!rows.is_empty()).then_some(UnlabelledTable {
+        rows,
+        needs_review: false,
+    })
 }
 
 // A date in the value column of a known qualitative test still needs review.

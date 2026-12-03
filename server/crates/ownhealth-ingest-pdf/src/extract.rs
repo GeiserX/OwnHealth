@@ -10,12 +10,12 @@ use sha2::{Digest, Sha256};
 
 use crate::classify::{Classification, SPANISH_LOCALE, classify};
 use crate::py::py_round3;
-use crate::tables::{GENERIC, Row, TableSpec, extract_page, extract_unlabelled};
+use crate::tables::{GENERIC, Row, TableSpec, extract_page, infer_unlabelled_table};
 use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-6";
+pub const CODE_VERSION: &str = "b-7";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -36,7 +36,7 @@ pub struct Extraction {
     pub pages: Vec<PageRows>,
     /// no usable text layer
     pub pending_pages: Vec<i32>,
-    /// text layer read, no lab table found
+    /// No lab table found or inferred columns need review for missing rows.
     pub no_table_pages: Vec<i32>,
 }
 
@@ -131,32 +131,37 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
             spec = &GENERIC;
             result = extract_page(page, spec);
         }
-        let page_is_spanish_lab = || {
+        let page_is_spanish_lab = spanish_lab || {
             let lines: Vec<_> = page.text(true).lines().map(String::from).collect();
             let cls = classify(&lines);
             cls.doc_type == "lab_report" && cls.language.as_deref() == Some(SPANISH_LOCALE)
         };
         let mut has_rows = !result.rows.is_empty();
-        if (spanish_lab || (matches!(ext.cls.doc_type.as_str(), "lab_report" | "other") && page_is_spanish_lab()))
-            && let Some(aligned) = extract_unlabelled(page, &GENERIC, result.first_header)
+        let mut needs_review = false;
+        if page_is_spanish_lab
+            && matches!(ext.cls.doc_type.as_str(), "lab_report" | "other")
+            && let Some(table) = infer_unlabelled_table(page, &GENERIC, result.first_header)
         {
-            has_rows = true;
-            recovered_spanish_lab = true;
-            ext.pages.push(PageRows {
-                page_no: page.page_no,
-                spec: GENERIC.clone(),
-                rows: aligned,
-                locale: Some(SPANISH_LOCALE),
-            });
+            needs_review = table.needs_review;
+            if !table.rows.is_empty() {
+                has_rows = true;
+                recovered_spanish_lab = true;
+                ext.pages.push(PageRows {
+                    page_no: page.page_no,
+                    spec: GENERIC.clone(),
+                    rows: table.rows,
+                    locale: Some(SPANISH_LOCALE),
+                });
+            }
         }
-        if !has_rows {
+        if !has_rows || needs_review {
             ext.no_table_pages.push(page.page_no);
         }
         ext.pages.push(PageRows {
             page_no: page.page_no,
             spec: spec.clone(),
             rows: result.rows,
-            locale: None,
+            locale: page_is_spanish_lab.then_some(SPANISH_LOCALE),
         });
     }
     if ext.pages.iter().any(|p| !p.rows.is_empty()) && ext.cls.doc_type == "other" {

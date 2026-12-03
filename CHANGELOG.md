@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Read Spanish lab PDF tables with missing column labels or white headings on shaded bands, including immunology results. Uncertain values still go to review. Sanitas narrative reports still need hand entry.
+- Qualitative PDF results that 1.0.3 accepted as free text, such as “Positivo débil”, “Indeterminado”, and “Dudoso”, now wait in Import & review.
 
 ## 1.0.3 (2026-12-03)
 
