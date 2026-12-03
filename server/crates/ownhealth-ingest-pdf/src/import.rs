@@ -1244,13 +1244,19 @@ pub(crate) async fn accept_amended(
 }
 
 /// The destination of a document identity approval, shared with its authorization check.
-pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Option<Uuid> {
-    edits
+pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Result<Option<Uuid>> {
+    let edited = edits
         .and_then(|e| e.get("profile_id"))
-        .and_then(Value::as_str)
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| Error::Invalid("edits.profile_id must be a string".into()))
+        })
+        .transpose()?;
+    Ok(edited
         .filter(|s| !s.is_empty())
         .or_else(|| item.payload["suggested_profile_id"].as_str())
-        .and_then(|s| Uuid::parse_str(s).ok())
+        .and_then(|s| Uuid::parse_str(s).ok()))
 }
 
 /// Accepting the suggestion moves the document to the profile named on its pages and re-imports it.
@@ -1261,7 +1267,7 @@ pub(crate) async fn accept_identity(
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    let target = identity_destination(item, edits)
+    let target = identity_destination(item, edits)?
         .ok_or_else(|| Error::Invalid("document_identity item without a profile".into()))?;
     let document_id = item
         .document_id

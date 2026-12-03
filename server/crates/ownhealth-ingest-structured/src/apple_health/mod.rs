@@ -744,9 +744,22 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_sweeper = Arc::clone(&stop);
         let sweep_blobs = blobs.clone();
+        let tmp_dir = dir.path().join("tmp");
         let sweeper = std::thread::spawn(move || {
+            let one_hour = std::time::Duration::from_secs(3600);
+            let two_hours_ago = std::time::SystemTime::now() - 2 * one_hour;
             while !stop_sweeper.load(Ordering::Relaxed) {
-                let _ = sweep_blobs.sweep_tmp(std::time::Duration::ZERO);
+                // Age only published copies. The production age bound keeps fresh staging files.
+                if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+                    for entry in entries.flatten() {
+                        if entry.file_name().to_string_lossy().starts_with("copy-ah-")
+                            && let Ok(file) = std::fs::OpenOptions::new().write(true).open(entry.path())
+                        {
+                            let _ = file.set_modified(two_hours_ago);
+                        }
+                    }
+                }
+                let _ = sweep_blobs.sweep_tmp(one_hour);
             }
         });
 

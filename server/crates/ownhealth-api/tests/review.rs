@@ -126,6 +126,40 @@ async fn test_document_identity_target_needs_import() -> R {
 }
 
 #[tokio::test]
+async fn test_document_identity_rejects_non_string_destination_edits() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let lucia = a.family.profile("lucia");
+    let mut tx = a.rt.pool.begin().await?;
+    let (doc, _) = lab_document(&mut tx, &a, "alex").await?;
+    let id = create_item(
+        &mut tx,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(alex),
+            document_id: Some(doc),
+            kind: "document_identity".into(),
+            payload: json!({"suggested_profile_id": lucia}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let uri = format!("/review/{id}/accept");
+    let (status, body) = a.post("alex", &uri, Some(json!({"edits": {"profile_id": 42}}))).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"]["code"], "invalid");
+    assert_eq!(status_of(&a, id).await?, "open");
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(owner, alex);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_caregiver_without_read_sensitive_cannot_see_a_sensitive_held_value() -> R {
     let a = app().await?;
     let hidden = item(

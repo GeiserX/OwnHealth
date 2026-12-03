@@ -955,6 +955,56 @@ async fn waiting_for_exports_of(env: &Env, profile: Uuid) -> anyhow::Result<i64>
 }
 
 #[tokio::test]
+async fn cgm_replay_waits_for_the_profile_delete_lock_before_the_export_key() -> R {
+    let env = Env::new().await?;
+    let (_, result) = import(&env, "libreview-en-mgdl.csv").await?;
+    let doc: Uuid = serde_json::from_value(result["document_id"].clone())?;
+    let lucia = env.fam.profile("lucia");
+    let mut deleting = env.db.pool.begin().await?;
+    // Profile deletion takes this lock before touching the document or wearable rows.
+    assert!(ownhealth_core::access::lock_profile_for_update(&mut deleting, lucia).await?);
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *deleting)
+        .await?;
+    // Hold the export key too so a replay that gets past the profile lock waits where we can see it.
+    ownhealth_ingest_structured::retract::lock_exports(&mut deleting, lucia, "cgm_csv").await?;
+
+    let replay = async {
+        let mut tx = env.db.pool.begin().await?;
+        cgm_csv::import_cgm_csv_again(&mut tx, &env.blobs, doc, None, None, Some(lucia)).await?;
+        tx.commit().await?;
+        anyhow::Ok(())
+    };
+    tokio::pin!(replay);
+    let wait_query = async {
+        loop {
+            let query: Option<String> = sqlx::query_scalar(
+                "select query from pg_stat_activity where datname = current_database()
+                 and $1 = any(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(&env.db.pool)
+            .await?;
+            if let Some(query) = query {
+                return anyhow::Ok(query);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let query = tokio::select! {
+        result = &mut replay => anyhow::bail!("replay finished while the profile was locked: {result:?}"),
+        query = tokio::time::timeout(std::time::Duration::from_secs(10), wait_query) => query??,
+    };
+    deleting.rollback().await?;
+    replay.await?;
+    assert!(
+        query.contains("from profile") && query.ends_with("for share"),
+        "replay must wait on the profile before it takes the export key, waited on: {query}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_run_again_that_waited_for_a_moved_export_takes_its_new_owners_lock() -> R {
     let env = Env::new().await?;
     let (lucia, alex) = (env.fam.profile("lucia"), env.fam.profile("alex"));

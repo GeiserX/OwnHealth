@@ -245,8 +245,8 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
         let mut sp = conn.begin().await?;
         let hint = export_document(&mut sp, document_id, false).await?;
         if let Some((Some(owner), Some(_))) = hint.as_ref() {
-            // Import and retraction may write rows with a foreign key to the owner.
-            ownhealth_core::access::lock_profile_for_key_share(&mut sp, *owner).await?;
+            // Wait for profile deletion before taking the export key or document lock.
+            ownhealth_core::access::lock_profile_for_share(&mut sp, *owner).await?;
         }
         lock_export_snapshot(&mut sp, &hint).await?;
         if export_document(&mut sp, document_id, true).await? == hint {
