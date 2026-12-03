@@ -1090,10 +1090,16 @@ pub(crate) fn infer_unlabelled_table(
         .filter(|x| x - COL_MARGIN >= value_right)
         .min_by(f64::total_cmp);
     let shared_range_fits = range_x - COL_MARGIN >= value_right;
-    let shared_unit_fits = aligned
-        .iter()
-        .all(|seed| seed.unit_last_x.is_none_or(|x| x < range_x - COL_MARGIN));
-    if !shared_range_fits || !shared_unit_fits {
+    let shared_units_fit = aligned.iter().all(|seed| {
+        let before_range = seed.unit_last_x.is_none_or(|x| x < range_x - COL_MARGIN);
+        let fits_unit_column = match (unit_x, seed.unit_x) {
+            (Some(shared), Some(start)) => start >= shared - COL_MARGIN,
+            (Some(shared), None) => seed.unit_last_x.is_none_or(|last| last < shared - COL_MARGIN),
+            (None, _) => true,
+        };
+        before_range && fits_unit_column
+    });
+    if !shared_range_fits || !shared_units_fit {
         // The seeds look aligned but their cells overlap when projected onto common
         // boundaries. Keep the seeded rows with their own bounds and skip extrapolation.
         let rows = aligned

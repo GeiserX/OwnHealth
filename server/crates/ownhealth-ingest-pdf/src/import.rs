@@ -14,7 +14,9 @@ use ownhealth_core::dedup::{
     simhash64, store_page_fingerprint,
 };
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::observations::{ObservationIn, confirm_observation, supersede_observation};
+use ownhealth_core::observations::{
+    CommitOptions, ObservationIn, confirm_observation, supersede_observation_with_options,
+};
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
@@ -643,12 +645,16 @@ async fn import_inner(
         }
     }
 
-    if !uncertain_visibility {
+    let pending: Vec<_> = ext.rows_with_locale("pending").collect();
+    let trusted_pending = pending
+        .iter()
+        .all(|(table, row, _)| row.conf(table.spec.prior) >= threshold && !ext.no_table_pages.contains(&row.page_no));
+    if !uncertain_visibility && trusted_pending {
         sqlx::query("delete from expected_test where report_document_id = $1")
             .bind(document_id)
             .execute(&mut *conn)
             .await?;
-        for (_, row, locale) in ext.rows_with_locale("pending") {
+        for (_, row, locale) in pending {
             let group = alias_group(&mut *conn, row, locale).await?;
             sqlx::query(
                 "insert into expected_test (report_document_id, printed_name, alias_group, reason) values ($1, $2, $3, $4)",
@@ -1130,14 +1136,22 @@ pub(crate) async fn accept_amended(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| Error::Review("amended_report item without old_observation_id".into()))?;
-    let committed = supersede_observation(
+    let status = if p["provisional"].as_bool() == Some(true) {
+        "provisional"
+    } else {
+        "current"
+    };
+    let committed = supersede_observation_with_options(
         &mut *conn,
         old_id,
         &obs,
         &SrcRef::New(src),
-        "person",
         "amended report",
-        Some(user_id),
+        &CommitOptions {
+            status,
+            reviewed_by: Some(user_id),
+            ..CommitOptions::new("person")
+        },
     )
     .await?;
     if let Some(row) = item.candidate_row_id {
