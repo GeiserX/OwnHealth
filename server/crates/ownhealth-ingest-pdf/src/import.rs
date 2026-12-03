@@ -69,11 +69,6 @@ fn normalizer() -> Normalizer {
     NORMALIZER.read().ok().and_then(|g| *g).unwrap_or(lane_a)
 }
 
-// ---------------------------------------------------------------- retract ----
-
-/// `ingest/retract.py retract_document_facts(conn, document_id, reason)`, lane C's.
-pub use ownhealth_ingest_structured::retract::retract_document_facts;
-
 // ------------------------------------------------------------------ import ----
 
 struct Doc {
