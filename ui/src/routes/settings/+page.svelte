@@ -27,7 +27,6 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, scopeText, tf } from '#lib/components/pages1/util.svelte';
-	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
 	import Switch from '#lib/components/pages2/Switch.svelte';
 	import ConnectedApps from '#lib/components/inbox/ConnectedApps.svelte';
 	import ClinvarSwitch from '#lib/components/ClinvarSwitch.svelte';
@@ -478,7 +477,6 @@
 	</div>
 </div>
 
-<StepUpDialog />
 
 <style>
 	.rc {

@@ -64,6 +64,8 @@ export interface Me {
 	demo: boolean;
 }
 
+export type SourceContentWithheld = 'step_up_required' | 'consent_required' | 'minor_rule' | 'insufficient_scope';
+
 export interface SourceDetail {
 	src_id: string;
 	kind: string;
@@ -87,6 +89,7 @@ export interface SourceDetail {
 	import_ref: string | null;
 	created_at: IsoDateTime;
 	text: UntrustedText | null;
+	content_withheld?: SourceContentWithheld;
 }
 
 export interface Check {
@@ -427,6 +430,7 @@ export interface TimelineEvent {
 	provider: string | null; // lab or clinic name when the source records one
 	/** document events only: the document is its own source */
 	document_id?: Uuid;
+	doc_type?: string; // present for a genome file
 	filename?: UntrustedText | null;
 	/** imaging events only (slice 42): one event per study, its linked report folded in */
 	study_id?: Uuid;

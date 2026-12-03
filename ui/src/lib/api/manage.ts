@@ -34,8 +34,12 @@ export const getWearables = (profile: string, lang?: string, days?: number) =>
 export const listDocuments = (profile: string, q: { q?: string; type?: string; latest?: 'fhir'; limit?: number } = {}) =>
 	get<{ items: DocumentSummary[] }>(`${p(profile)}/documents`, q);
 export const getDocument = (id: Uuid) => get<DocumentDetail>(`/documents/${id}`);
-export const pageImageUrl = (id: Uuid, page: number) => `/api/documents/${id}/pages/${page}.png`;
-export const documentFileUrl = (id: Uuid) => `/api/documents/${id}/file`;
+const filePath = (id: Uuid) => `/documents/${id}/file`;
+const pageImagePath = (id: Uuid, page: number) => `/documents/${id}/pages/${page}.png`;
+export const pageImageUrl = (id: Uuid, page: number) => `/api${pageImagePath(id, page)}`;
+export const documentFileUrl = (id: Uuid) => `/api${filePath(id)}`;
+export const requestDocumentFile = (id: Uuid, filename: string) => requestBlob('GET', filePath(id), undefined, filename);
+export const requestPageImage = (id: Uuid, page: number) => requestBlob('GET', pageImagePath(id, page), undefined, 'page.png');
 
 /** `history` adds the superseded and retracted versions of every current record. */
 export const listRecords = (profile: string, kind: RecordOut['kind'], history = false) =>

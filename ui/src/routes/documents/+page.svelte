@@ -3,8 +3,9 @@
 	// over the page text (needs read:documents_text; filenames are always searchable).
 	import '#lib/components/pages2/pages2.css';
 	import { page } from '$app/state';
-	import { documentFileUrl, listDocuments, listJobs, retractDocument } from '#lib/api';
+	import { listDocuments, listJobs, retractDocument } from '#lib/api';
 	import type { DocumentSummary, JobInfo } from '#lib/api/types';
+	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { errText, Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { ApiError } from '#lib/api/core';
@@ -140,7 +141,7 @@
 							<td class="num" style="white-space:nowrap">{day(d.evidence_day)}</td>
 							<td><span class="chip">{cgm ? t('i2_dt_cgm') : t('i2_dt_' + (d.doc_type ?? 'other'))}</span></td>
 							<td class="doc">
-								<a href={documentFileUrl(d.id)} target="_blank" rel="noopener">{plain(d.filename) || d.id.slice(0, 8)}</a>
+								<DocumentFileLink id={d.id} label={plain(d.filename) || d.id.slice(0, 8)} docType={d.doc_type} profile={prof} />
 								<div class="dim tab">{provider ?? '—'} · {t('i2_pages')}: {d.pages ?? '—'}</div>
 								{#if d.snippet}<div class="dim snip">{plain(d.snippet).replace(/<\/?b>/g, '')}</div>{/if}
 							</td>
@@ -211,7 +212,7 @@
 	a.pill {
 		text-decoration: none;
 	}
-	.doc a {
+	.doc :global(a) {
 		overflow-wrap: break-word;
 	}
 	.tab {

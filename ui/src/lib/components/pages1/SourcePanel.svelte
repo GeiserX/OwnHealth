@@ -1,10 +1,12 @@
 <script lang="ts">
 	// Where a value came from: GET /api/sources/{id}, and the page image with the value's box when the
 	// document service can render it. Opened by any SourceChip through openSource().
-	import { getDocument, getSource, pageImageUrl } from '#lib/api';
-	import type { DocumentDetail, SourceDetail } from '#lib/api/types';
+	import { ApiError, getDocument, getSource, pageImageUrl, requestPageImage } from '#lib/api';
+	import type { DocumentDetail, SourceContentWithheld, SourceDetail } from '#lib/api/types';
 	import { t } from '#lib/i18n/index.svelte';
 	import { paperlessLink } from '#lib/logic/inbox';
+	import { isGenomeDocument } from '#lib/logic/documents';
+	import { withStepUp } from '../pages2/stepup.svelte';
 	import { sourceLabel } from '#lib/logic/format';
 	import NotReady from './NotReady.svelte';
 	import { sourcePanel } from './source.svelte';
@@ -14,23 +16,70 @@
 	const src = new Loader<SourceDetail>();
 	let doc = $state<DocumentDetail | null>(null);
 	let imgFailed = $state(false);
+	let imageUrl = $state<string | null>(null);
+	let imageBusy = $state(false);
+	let imageWithheld = $state<SourceContentWithheld>();
+	let sourceVersion = 0;
+
+	const messages: Record<SourceContentWithheld, string> = {
+		step_up_required: 'genome_page_step_up',
+		consent_required: 'genome_document_consent',
+		minor_rule: 'genome_document_minor',
+		insufficient_scope: 'genome_document_scope'
+	};
+
+	async function loadImage(s: SourceDetail, confirm: boolean) {
+		if (!s.document || !s.location || imageBusy) return;
+		const { id } = s.document;
+		const { page } = s.location;
+		const version = sourceVersion;
+		const request = () => requestPageImage(id, page);
+		imageBusy = true;
+		try {
+			const { blob } = confirm ? await withStepUp(request) : await request();
+			if (version !== sourceVersion) return;
+			imageUrl = URL.createObjectURL(blob);
+			imageWithheld = undefined;
+		} catch (e) {
+			if (version !== sourceVersion) return;
+			if (e instanceof ApiError && e.code in messages) imageWithheld = e.code as SourceContentWithheld;
+			else {
+				imageWithheld = undefined;
+				imgFailed = true;
+			}
+		} finally {
+			if (version === sourceVersion) imageBusy = false;
+		}
+	}
 
 	$effect(() => {
 		const id = sourcePanel.src;
 		if (!id || !dialog) return;
 		doc = null;
 		imgFailed = false;
+		imageWithheld = undefined;
+		imageBusy = false;
+		const version = ++sourceVersion;
 		if (!dialog.open) dialog.showModal();
 		src.run(async () => {
 			const s = await getSource(id);
 			// The page size comes from the document; drop it if another source was opened meanwhile.
-			const current = () => sourcePanel.src === id;
+			const current = () => sourceVersion === version && sourcePanel.src === id;
 			if (s.document && s.location)
 				getDocument(s.document.id)
 					.then((d) => current() && (doc = d))
 					.catch(() => current() && (doc = null));
+			if (current() && s.location && s.document?.mime === 'application/pdf' && isGenomeDocument(s.document.doc_type)) {
+				imageWithheld = s.content_withheld;
+				if (!imageWithheld) void loadImage(s, false);
+			}
 			return s;
 		}, id);
+		return () => {
+			sourceVersion += 1;
+			if (imageUrl) URL.revokeObjectURL(imageUrl);
+			imageUrl = null;
+		};
 	});
 
 	function close() {
@@ -94,13 +143,24 @@
 			</table>
 			{#if s.status === 'gone'}<div class="note" style="margin-top:8px">{t('h1_src_gone')}</div>{/if}
 			{#if s.document && s.location}
-				{#if imgFailed}
+				{@const genome = isGenomeDocument(s.document.doc_type)}
+				{@const image = genome ? imageUrl : pageImageUrl(s.document.id, s.location.page)}
+				{#if genome && imageWithheld}
+					<div class="note">
+						{t(messages[imageWithheld])}
+						{#if imageWithheld === 'step_up_required'}
+							<button class="btn sm" type="button" disabled={imageBusy} onclick={() => loadImage(s, true)}>{t('i2_su_t')}</button>
+						{/if}
+					</div>
+				{:else if imgFailed || (genome && s.document.mime !== 'application/pdf')}
 					<div class="empty">{t('h1_src_noimg')}</div>
-				{:else}
+				{:else if image}
 					<div class="pg">
-						<img src={pageImageUrl(s.document.id, s.location.page)} alt="{t('h1_src_page')} {s.location.page}" onerror={() => (imgFailed = true)} />
+						<img src={image} alt="{t('h1_src_page')} {s.location.page}" onerror={() => (imgFailed = true)} />
 						{#if box}<div class="bb" style="position:absolute;left:{box.left};top:{box.top};width:{box.width};height:{box.height}"></div>{/if}
 					</div>
+				{:else if imageBusy}
+					<div class="empty">{t('loading')}</div>
 				{/if}
 			{/if}
 		{/if}

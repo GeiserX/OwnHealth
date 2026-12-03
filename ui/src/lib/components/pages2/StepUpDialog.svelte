@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Asks for the password when a change needs a fresh login and this install has no passkeys (plain-HTTP LAN).
 	// A wrong password stays here: the reason shows inside the dialog and the field is cleared for another try.
+	import './pages2.css';
 	import { tick } from 'svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import { stepUp } from './stepup.svelte';

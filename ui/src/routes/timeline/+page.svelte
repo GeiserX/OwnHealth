@@ -4,6 +4,7 @@
 	// (slice 6): one row per condition and per medicine, a segment per course; phones get it as a list.
 	import { documentFileUrl, getTimeline } from '#lib/api';
 	import type { Timeline, TimelineEvent, TimelineSegment, TimelineSpan } from '#lib/api/types';
+	import DocumentFileLink from '#lib/components/pages2/DocumentFileLink.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
@@ -223,7 +224,7 @@
 							<div>
 								<div class="t1">{e.title}</div>
 								{#if e.detail}<div class="t2">{e.detail}</div>{/if}
-								{#if e.document_id}<a class="t2 fname" href={documentFileUrl(e.document_id)} target="_blank" rel="noopener" title={e.filename?.text}>{e.filename?.text ?? t('i2_open_doc')}</a>
+								{#if e.document_id}<DocumentFileLink id={e.document_id} label={e.filename?.text ?? t('i2_open_doc')} docType={e.doc_type ?? null} {profile} class="t2 fname" title={e.filename?.text} />
 								{:else if e.filename}<div class="t2 fname" title={e.filename.text}>{e.filename.text}</div>{/if}
 								{#if e.type === 'imaging' && (e.report_document_id || e.viewer_open)}
 									<!-- a study and the report the import linked to it are one event (slice 42) -->

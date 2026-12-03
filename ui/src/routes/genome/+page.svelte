@@ -13,7 +13,6 @@
 	import GenomeComparisons from './GenomeComparisons.svelte';
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
@@ -347,7 +346,6 @@
 
 {#if g && prof}<CoupleCarrierCard profile={prof} rev={gen.data} />{/if}
 <SourcePanel />
-<StepUpDialog />
 
 <style>
 	/* On a phone the result and its confidence must show: the category chip, the variant ids and the raw

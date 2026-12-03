@@ -12,6 +12,7 @@
 	import { sharesAny } from './links/logic';
 	import { isTypingTarget } from '#lib/logic/keys';
 	import { searchTarget } from '#lib/logic/search';
+	import StepUpDialog from '#lib/components/pages2/StepUpDialog.svelte';
 	import LoginScreen from '#lib/components/pages2/LoginScreen.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import NotificationOutbox from '#lib/components/NotificationOutbox.svelte';
@@ -213,3 +214,5 @@
 	</div>
 </div>
 {/if}
+
+<StepUpDialog />
