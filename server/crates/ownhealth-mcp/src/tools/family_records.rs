@@ -585,9 +585,8 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                     .collect();
                 based_on.sort_unstable();
                 based_on.dedup();
-                let Some(primary_src) = based_on.first().cloned() else {
-                    continue;
-                };
+                // The visible facts can match a pattern even when every citation is restricted.
+                let primary_src = based_on.first().cloned();
                 let title = pick_lang(&it["title"], lang);
                 let item = json!({
                     "code": code,

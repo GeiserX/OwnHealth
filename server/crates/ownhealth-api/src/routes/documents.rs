@@ -245,6 +245,24 @@ impl Doc {
     }
 }
 
+fn unknown_document() -> ApiError {
+    unknown("Unknown document.")
+}
+
+async fn document_row(conn: &mut PgConnection, document_id: Uuid) -> Result<PgRow, ApiError> {
+    let sql = format!("select {COLS}, d.blob_sha256 from document d where d.id = $1");
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(document_id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(unknown_document)
+}
+
+fn document_profile(row: &PgRow) -> Result<Uuid, ApiError> {
+    row.try_get::<Option<Uuid>, _>("profile_id")?
+        .ok_or_else(unknown_document)
+}
+
 /// The document row and the caller's permission on its profile; 404 when it is not visible.
 /// `content` (the file, page renders, words) also needs `read:sensitive` when a value read from the
 /// document is sensitive.
@@ -255,22 +273,25 @@ pub async fn visible_document(
     scope_extra: Option<&str>,
     content: bool,
 ) -> Result<Doc, ApiError> {
-    let sql = format!("select {COLS}, d.blob_sha256 from document d where d.id = $1");
-    let row: Option<PgRow> = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(document_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let unknown_doc = || unknown("Unknown document.");
-    let Some(row) = row else { return Err(unknown_doc()) };
-    let Some(profile_id) = row.try_get::<Option<Uuid>, _>("profile_id")? else {
-        return Err(unknown_doc());
-    };
+    let row = document_row(conn, document_id).await?;
+    let profile = document_profile(&row)?;
+    check_document_row(conn, principal, row, profile, scope_extra, content).await
+}
+
+async fn check_document_row(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: PgRow,
+    profile_id: Uuid,
+    scope_extra: Option<&str>,
+    content: bool,
+) -> Result<Doc, ApiError> {
     let sha: Vec<u8> = row.try_get("blob_sha256")?;
     let mut json_row = row_to_json(&row)?;
     json_row.shift_remove("blob_sha256");
     let perm = match effective_permission(&mut *conn, principal, profile_id).await {
         Ok(p) => p,
-        Err(Error::AccessDenied { .. }) => return Err(unknown_doc()),
+        Err(Error::AccessDenied { .. }) => return Err(unknown_document()),
         Err(e) => return Err(e.into()),
     };
     let doc_type = json_row.get("doc_type").and_then(Value::as_str);
@@ -292,7 +313,7 @@ pub async fn visible_document(
         }
         require_step_up(&mut *conn, principal, GENOME_STEP_UP_SECONDS).await?;
     }
-    if content && !perm.may_read_sensitive(doc_scope) && document_is_sensitive(&mut *conn, document_id).await? {
+    if content && !perm.may_read_sensitive(doc_scope) && document_is_sensitive(&mut *conn, row.try_get("id")?).await? {
         return Err(Error::access_denied(
             "insufficient_scope",
             "This document holds sensitive results; it needs read:sensitive.",
@@ -762,6 +783,15 @@ async fn assign(
     Ok(Json(result))
 }
 
+async fn document_owner_changed(conn: &mut PgConnection, document_id: Uuid, expected: Uuid) -> Result<bool, Error> {
+    let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(conn)
+        .await?
+        .flatten();
+    Ok(owner != Some(expected))
+}
+
 /// Move a document with import authority on both profiles and keep the blob rekey and job in the
 /// caller's transaction.
 pub async fn reassign_document(
@@ -784,10 +814,26 @@ pub async fn reassign_document(
         }
         // Read current and destination owners without locking, then lock both profiles in ascending
         // UUID order before taking the export and document locks (profile-before-document order).
-        let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
-        doc.may_change("import", "import on this profile")?;
-        let source_id = doc.perm.profile.id;
-        let family_import = doc.str("mime").is_some_and(imports_family_members);
+        let row = document_row(&mut *conn, document_id).await?;
+        let source_id = document_profile(&row)?;
+        let source = check_document_row(&mut *conn, principal, row, source_id, None, false)
+            .await
+            .and_then(|doc| {
+                doc.may_change("import", "import on this profile")?;
+                Ok(doc)
+            });
+        let source = match source {
+            Ok(doc) => doc,
+            Err(error) => {
+                if matches!(error.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN)
+                    && document_owner_changed(&mut *conn, document_id, source_id).await?
+                {
+                    continue;
+                }
+                return Err(error.into());
+            }
+        };
+        let family_import = source.str("mime").is_some_and(imports_family_members);
         let lock_source = async |conn: &mut PgConnection| {
             if family_import {
                 ownhealth_core::access::lock_own_permission_for_update(conn, principal, source_id).await
@@ -808,15 +854,10 @@ pub async fn reassign_document(
             Ok(perm) => perm,
             Err(error @ Error::AccessDenied { .. }) => {
                 sp.rollback().await?;
-                let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
-                    .bind(document_id)
-                    .fetch_optional(&mut *conn)
-                    .await?
-                    .flatten();
-                if owner == Some(source_id) {
-                    return Err(error.into());
+                if document_owner_changed(&mut *conn, document_id, source_id).await? {
+                    continue;
                 }
-                continue;
+                return Err(error.into());
             }
             Err(error) => return Err(error.into()),
         };
