@@ -349,3 +349,32 @@ test('a relative with multiple parent links can add a second link and clear a ch
 	await form.getByRole('button', { name: c.removeOk, exact: true }).click();
 	await expect(form).toHaveCount(0);
 });
+
+test('editing a shared relative submits the revision loaded with the relative', async ({ page }) => {
+	const url = '/api/profiles/alex/family';
+	const created = await page.request.post(url, {
+		data: { relationship: 'GGRFTH', display_name: 'Synthetic relative', deceased: true, shared: true },
+	});
+	expect(created.ok()).toBe(true);
+	const member = await created.json();
+	expect(member.shared_revision).toEqual(expect.any(String));
+	try {
+		await page.goto('/family?lang=en');
+		await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+		await page.getByRole('checkbox', { name: 'Hide names' }).uncheck();
+		await page.getByRole('list', { name: 'Family members' }).getByRole('button', { name: /Synthetic relative/ }).click();
+		const form = page.locator('form.drawer');
+		await form.getByLabel('Name (optional)').fill('Corrected synthetic relative');
+		const update = page.waitForResponse((response) =>
+			response.url().endsWith(`${url}/${member.id}`) && response.request().method() === 'PUT'
+		);
+		await form.getByRole('button', { name: 'Save', exact: true }).click();
+		const response = await update;
+		expect(response.request().postDataJSON().shared_revision).toBe(member.shared_revision);
+		expect(response.ok()).toBe(true);
+		await expect(form).toHaveCount(0);
+		await expect(page.getByRole('list', { name: 'Family members' }).getByRole('button', { name: /Corrected synthetic relative/ })).toBeVisible();
+	} finally {
+		await page.request.delete(`${url}/${member.id}`, { timeout: 5000 });
+	}
+});

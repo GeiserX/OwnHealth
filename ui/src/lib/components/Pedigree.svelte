@@ -228,7 +228,7 @@
 			() =>
 				saveMemberAndParentLink(d.linkSession, m, memberKey, wantParentOf, {
 					createMember: () => addFamilyMember(slug, body),
-					updateMember: (id) => updateFamilyMember(slug, id, body),
+					updateMember: (id) => updateFamilyMember(slug, id, { ...body, shared_revision: m?.shared_revision ?? undefined }),
 					listEdges: async () => ((await listFamily(slug)) as { edges?: PedigreeEdge[] }).edges ?? [],
 					createEdge: (from_id, to_id) => post<PedigreeEdge>(`${profilePath(slug)}/family/edges`, { from_id, to_id, relationship: 'parent_of' }),
 					updateEdge: (edgeId, from_id, to_id) => put<PedigreeEdge>(`${profilePath(slug)}/family/edges/${edgeId}`, { from_id, to_id, relationship: 'parent_of' }),
