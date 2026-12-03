@@ -1237,9 +1237,24 @@ pub async fn document_scope(conn: &mut PgConnection, document_id: Uuid) -> Resul
     Ok(document_profile_scope(conn, document_id).await?.map(|(_, scope)| scope))
 }
 
-/// Whether `GET /documents/{id}/file` serves this document to `perm` (the caller's permission on a
-/// profile): the document is on that profile now, the caller holds the scope its type needs, and
-/// read:sensitive when it is sensitive, as the documents route decides. A review item that only points
+/// Whether the caller may read unfiltered genome content. The original import can hold findings
+/// that the genome view withholds, even if no such finding was projected into the database.
+pub async fn may_read_genome_document(conn: &mut PgConnection, perm: &crate::access::Permission) -> Result<bool> {
+    use crate::access::{PrincipalKind, majority, today};
+
+    let consent = match perm.principal_kind {
+        PrincipalKind::Token => perm.profile.genome_sensitive_agents,
+        _ => perm.profile.genome_sensitive_ui,
+    };
+    if !consent || !perm.own_scopes.contains("read:genome") || !perm.own_scopes.contains("read:sensitive") {
+        return Ok(false);
+    }
+    let age_of_majority = majority(conn, perm.profile.household_id).await?;
+    Ok(!perm.profile.is_minor(today(), age_of_majority))
+}
+
+/// Whether the files route serves this document to the caller: the document is on the permitted
+/// profile, the caller holds the required category scope and can read its contents. A review item that only points
 /// at its document (a pull's `fhir_unmapped_summary`) shows on the same terms, so an item a move left
 /// on the profile the document came from no longer shows through that profile's permission.
 pub async fn file_opens(conn: &mut PgConnection, perm: &crate::access::Permission, document_id: Uuid) -> Result<bool> {
@@ -1262,13 +1277,18 @@ pub async fn files_open(
     .bind(perm.profile.id)
     .fetch_all(&mut *conn)
     .await?;
-    let allowed_by_scope: Vec<_> = rows
+    let mut allowed_by_scope: Vec<_> = rows
         .into_iter()
         .filter_map(|(id, doc_type, cgm)| {
             let scope = scope_for(doc_type.as_deref(), cgm);
             perm.has(scope).then_some((id, scope))
         })
         .collect();
+    if allowed_by_scope.iter().any(|&(_, scope)| scope == "read:genome")
+        && !may_read_genome_document(conn, perm).await?
+    {
+        allowed_by_scope.retain(|&(_, scope)| scope != "read:genome");
+    }
     let check_sensitive: Vec<_> = allowed_by_scope
         .iter()
         .filter_map(|&(id, scope)| (!perm.may_read_sensitive(scope)).then_some(id))

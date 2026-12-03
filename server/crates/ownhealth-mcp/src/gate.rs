@@ -545,12 +545,21 @@ pub async fn page_refusal(
     document_id: Uuid,
     page_no: i32,
 ) -> Result<Option<PageRefusal>> {
-    let Some((doc_profile, _)) = ownhealth_core::documents::document_profile_scope(&mut *conn, document_id).await?
+    let Some((doc_profile, doc_scope)) =
+        ownhealth_core::documents::document_profile_scope(&mut *conn, document_id).await?
     else {
         return Ok(Some(PageRefusal::Foreign));
     };
     if doc_profile != Some(perm.profile.id) {
         return Ok(Some(PageRefusal::Foreign));
+    }
+    if doc_scope == "read:genome" {
+        if gate.minor {
+            return Ok(Some(PageRefusal::Minor));
+        }
+        if !gate.include_sensitive {
+            return Ok(Some(PageRefusal::Sensitive));
+        }
     }
     let src_ids: Vec<String> = sqlx::query_scalar("select id from src where document_id = $1 and page_no = $2")
         .bind(document_id)

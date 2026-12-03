@@ -2953,3 +2953,178 @@ async fn note_quote_writes_ignore_break_glass_document_grants() -> R {
     assert_eq!(bg_corr.json, missing_corr.json);
     Ok(())
 }
+
+#[tokio::test]
+async fn document_list_audits_emergency_categories_only_for_returned_rows() -> R {
+    let mut b = setup().await?;
+    let record_doc = document(&b, "other").await?;
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:records"]).await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:genome"])).await?;
+
+    let base = "/api/profiles/alex/documents";
+    let before = record_uses(&b, id).await?;
+    let r = sam.get(base).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["items"][0]["id"], json!(record_doc));
+    assert_eq!(record_uses(&b, id).await?, before, "no genomic document exists");
+
+    seed_genome(&b).await?;
+    let genome_doc: Uuid =
+        sqlx::query_scalar("select id from document where profile_id = $1 and doc_type = 'genomics'")
+            .bind(b.alex_id())
+            .fetch_one(b.env.pool())
+            .await?;
+    let r = sam.get(&format!("{base}?type=other")).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["items"][0]["id"], json!(record_doc));
+    assert_eq!(record_uses(&b, id).await?, before, "type excluded the genomic document");
+
+    let r = sam.get(&format!("{base}?type=genomics")).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["items"][0]["id"], json!(genome_doc));
+    assert_eq!(record_uses(&b, id).await?, (before.0 + 1, before.1 + 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn imported_genome_facts_require_permission_for_unfiltered_content() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::documents::file_opens;
+
+    let mut b = setup().await?;
+    seed_genome(&b).await?;
+    let doc: Uuid = sqlx::query_scalar("select id from document where profile_id = $1 and doc_type = 'genomics'")
+        .bind(b.alex_id())
+        .fetch_one(b.env.pool())
+        .await?;
+    let metadata = format!("/api/documents/{doc}");
+    let file = format!("{metadata}/file");
+    let r = b
+        .alex
+        .post("/api/profiles/alex/genome/consent", &json!({"ui": true}))
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:genome"]).await?;
+    assert_eq!(
+        sam.get("/api/profiles/alex/documents").await?.json["items"][0]["id"],
+        json!(doc)
+    );
+    assert_eq!(sam.get(&metadata).await?.status, 200);
+    let status = sam.get(&file).await?.status;
+    let mut c = b.env.pool().acquire().await?;
+    let principal = Principal::session(b.env.user("sam"), b.env.fam().household_id);
+    let perm = effective_permission(&mut c, &principal, b.alex_id()).await?;
+    let opens = file_opens(&mut c, &perm, doc).await?;
+    assert_eq!(
+        (status.as_u16(), opens),
+        (403, false),
+        "the ordinary genome scope cannot download the original"
+    );
+    drop(c);
+
+    document_page(&b, doc).await?;
+    b.grant_sam("viewer", &["read:genome", "read:documents_text"]).await?;
+    let search = sam.get("/api/profiles/alex/documents?q=sampleword").await?;
+    assert_eq!(search.status, 200, "{:?}", search.json);
+    assert_eq!(search.json["items"], json!([]), "unfiltered page text must not match");
+
+    b.grant_sam("viewer", &["read:summary", "read:sensitive"]).await?;
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:genome"])).await?;
+    assert_eq!(sam.get(&metadata).await?.status, 200);
+    assert_eq!(
+        sam.get(&file).await?.status,
+        403,
+        "emergency genome access cannot download the original"
+    );
+
+    b.grant_sam("viewer", &["read:genome", "read:sensitive"]).await?;
+    let r = b
+        .alex
+        .post("/api/profiles/alex/genome/consent", &json!({"ui": false}))
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(
+        sam.get(&file).await?.status,
+        403,
+        "the profile has not enabled sensitive genome reads"
+    );
+    let r = b
+        .alex
+        .post("/api/profiles/alex/genome/consent", &json!({"ui": true}))
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let allowed = sam.get(&file).await?;
+    assert_eq!(allowed.status, 200, "{:?}", allowed.json);
+    assert!(!allowed.bytes.is_empty());
+    sqlx::query("update profile set birth_date = current_date - interval '10 years' where id = $1")
+        .bind(b.alex_id())
+        .execute(b.env.pool())
+        .await?;
+    assert_eq!(
+        sam.get(&file).await?.status,
+        403,
+        "the original can contain findings withheld for minors"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_note_audits_emergency_linked_record_handles() -> R {
+    use ownhealth_core::provenance::create_src;
+
+    let mut b = setup().await?;
+    let profile = b.alex_id();
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(profile),
+            ..SrcIn::manual(Some(b.env.user("alex")))
+        },
+    )
+    .await?;
+    let mut linked_notes = Vec::new();
+    for sensitivity in [vec![], vec!["mental_health"]] {
+        let pair: (Uuid, Uuid) = sqlx::query_as(
+            "with visit as (
+                insert into encounter (profile_id, src_id, sensitivity, fhir)
+                values ($1, $2, $3, '{}'::jsonb) returning id
+             )
+             insert into note (profile_id, kind, author_kind, body, src_id, visit_id)
+             select $1, 'journal', 'person', 'Synthetic linked note', $2, visit.id from visit
+             returning visit_id, id",
+        )
+        .bind(profile)
+        .bind(&src)
+        .bind(&sensitivity)
+        .fetch_one(b.env.pool())
+        .await?;
+        linked_notes.push(pair);
+    }
+    let [(visit, note), (_, sensitive_note)] = linked_notes[..] else {
+        anyhow::bail!("expected two linked notes");
+    };
+    let path = format!("/api/profiles/alex/notes/{note}");
+    let list = format!("/api/profiles/alex/notes?kind=journal&visit_id={visit}");
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:summary"]).await?;
+    let ordinary = sam.get(&path).await?;
+    assert_eq!(ordinary.status, 200, "{:?}", ordinary.json);
+    assert_eq!(ordinary.json["visit_id"], Value::Null);
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    for (endpoint, is_list) in [(&*path, false), (&*list, true)] {
+        let before = record_uses(&b, id).await?;
+        let r = sam.get(endpoint).await?;
+        assert_eq!(r.status, 200, "{:?}", r.json);
+        let row = if is_list { &r.json["items"][0] } else { &r.json };
+        assert_eq!(row["visit_id"], json!(visit));
+        assert_eq!(record_uses(&b, id).await?, (before.0 + 1, before.1 + 1), "{endpoint}");
+    }
+    let before = record_uses(&b, id).await?;
+    let hidden = sam.get(&format!("/api/profiles/alex/notes/{sensitive_note}")).await?;
+    assert_eq!(hidden.status, 200, "{:?}", hidden.json);
+    assert_eq!(hidden.json["visit_id"], Value::Null);
+    assert_eq!(record_uses(&b, id).await?, before);
+    Ok(())
+}

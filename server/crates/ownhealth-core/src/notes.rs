@@ -416,19 +416,38 @@ fn fold_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+struct ResolvedQuote {
+    document_id: Uuid,
+    text: String,
+    clipped: bool,
+}
+
+/// Keep the profile-before-document lock order used by document metadata writes.
+async fn lock_quote_profile(conn: &mut PgConnection, profile: Uuid, quotes: &[NoteQuoteIn]) -> Result<()> {
+    if !quotes.is_empty() {
+        sqlx::query("select id from profile where id = $1 for share")
+            .bind(profile)
+            .fetch_optional(conn)
+            .await?
+            .ok_or_else(|| Error::NotFound("This profile is unavailable.".into()))?;
+    }
+    Ok(())
+}
+
 async fn resolve_quote_documents(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     perm: &Permission,
     quotes: &[NoteQuoteIn],
-) -> Result<Vec<Uuid>> {
+) -> Result<Vec<ResolvedQuote>> {
     let own = perm.own_only();
-    let mut doc_ids = Vec::with_capacity(quotes.len());
+    let mut resolved = Vec::with_capacity(quotes.len());
     for q in quotes {
         let unknown = || Error::NotFound("Referenced quote source is not available.".into());
         let (doc_id, pages): (Uuid, Option<i32>) = sqlx::query_as(
             "select d.id, d.pages from src s join document d on d.id = s.document_id \
-             where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active'",
+             where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active' \
+             for share of d",
         )
         .bind(&q.src_id)
         .bind(own.profile.id)
@@ -455,6 +474,8 @@ async fn resolve_quote_documents(
         .bind(q.page_no)
         .fetch_optional(&mut *conn)
         .await?;
+        let mut text = q.quoted_text.clone();
+        let mut clipped = q.clipped;
         match page {
             Some((text_layer_ok, word_layer, text_content, words_blob)) => {
                 let ocr_layer = matches!(word_layer.as_str(), "ocr" | "paperless_ocr");
@@ -480,11 +501,16 @@ async fn resolve_quote_documents(
                         .map(|(text, _)| text)
                         .collect::<Vec<_>>()
                         .join(" ");
-                    if !fold_whitespace(&region).contains(&fold_whitespace(&q.quoted_text)) {
-                        return Err(Error::Invalid(
-                            "quote quoted_text does not appear inside the cited bbox.".into(),
-                        ));
-                    }
+                    let region_words: Vec<_> = region.split_whitespace().collect();
+                    let requested: Vec<_> = q.quoted_text.split_whitespace().collect();
+                    let selected = region_words
+                        .windows(requested.len())
+                        .find(|window| *window == requested.as_slice())
+                        .ok_or_else(|| {
+                            Error::Invalid("quote quoted_text does not appear inside the cited bbox.".into())
+                        })?;
+                    text = selected.join(" ");
+                    clipped = selected.len() < region_words.len();
                 } else if has_layer
                     && let Some(stored) = text_content
                     && !fold_whitespace(&stored).contains(&fold_whitespace(&q.quoted_text))
@@ -517,29 +543,44 @@ async fn resolve_quote_documents(
                 }
             }
         }
-        doc_ids.push(doc_id);
+        resolved.push(ResolvedQuote {
+            document_id: doc_id,
+            text,
+            clipped,
+        });
     }
-    Ok(doc_ids)
+    Ok(resolved)
 }
 
-async fn insert_quotes(conn: &mut PgConnection, note_id: Uuid, quotes: &[NoteQuoteIn], doc_ids: &[Uuid]) -> Result<()> {
-    for (idx, (q, doc_id)) in quotes.iter().zip(doc_ids.iter()).enumerate() {
+async fn insert_quotes(
+    conn: &mut PgConnection,
+    note_id: Uuid,
+    quotes: &[NoteQuoteIn],
+    resolved: &[ResolvedQuote],
+) -> Result<()> {
+    for (idx, (q, quote)) in quotes.iter().zip(resolved).enumerate() {
         let bbox: Option<Vec<f32>> = q.bbox.map(|b| b.to_vec());
-        sqlx::query(
+        let inserted = sqlx::query(
             "insert into note_quote (note_id, position, src_id, document_id, page_no, bbox, origin, quoted_text, clipped) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             select $1, $2, $3, $4, $5, $6, $7, $8, $9 \
+             from note n join document d on d.profile_id = n.profile_id \
+             join src s on s.document_id = d.id and s.profile_id = n.profile_id \
+             where n.id = $1 and d.id = $4 and s.id = $3 and d.status = 'active'",
         )
         .bind(note_id)
         .bind(i16::try_from(idx).unwrap_or(0))
         .bind(&q.src_id)
-        .bind(doc_id)
+        .bind(quote.document_id)
         .bind(q.page_no)
         .bind(bbox)
         .bind(&q.origin)
-        .bind(&q.quoted_text)
-        .bind(q.clipped)
+        .bind(&quote.text)
+        .bind(quote.clipped)
         .execute(&mut *conn)
         .await?;
+        if inserted.rows_affected() == 0 {
+            return Err(Error::NotFound("Referenced quote source is not available.".into()));
+        }
     }
     Ok(())
 }
@@ -607,10 +648,17 @@ async fn visible_quote_ids(conn: &mut PgConnection, perm: &Permission, note_ids:
         .bind(perm.profile.id)
         .fetch_all(&mut *conn)
         .await?;
+    let has_genome_quotes = rows
+        .iter()
+        .any(|(_, _, doc_type, cgm, _)| crate::documents::scope_for(doc_type.as_deref(), *cgm) == "read:genome");
+    let genome_allowed = has_genome_quotes && crate::documents::may_read_genome_document(conn, perm).await?;
     let mut visible = Vec::new();
     for (note_id, quote_id, doc_type, cgm, sensitive) in rows {
         let scope = crate::documents::scope_for(doc_type.as_deref(), cgm);
-        if !perm.has(scope) || (sensitive && !perm.may_read_sensitive(scope)) {
+        if !perm.has(scope)
+            || (sensitive && !perm.may_read_sensitive(scope))
+            || (scope == "read:genome" && !genome_allowed)
+        {
             continue;
         }
         if sensitive {
@@ -761,10 +809,10 @@ pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &Not
         .fetch_all(&mut *conn)
         .await?;
 
+    redact_linked_handles(&mut *conn, perm, &mut rows).await?;
     for row in &rows {
         record_note_read(perm, row);
     }
-    redact_linked_handles(&mut *conn, perm, &mut rows).await?;
     redact_supersedes(&mut *conn, perm, "note", rows.iter_mut().map(|row| &mut row.supersedes)).await?;
     redact_hidden_successor_reasons(
         &mut *conn,
@@ -787,6 +835,9 @@ pub async fn quote_counts(conn: &mut PgConnection, perm: &Permission, note_ids: 
 }
 
 fn record_note_read(perm: &Permission, row: &NoteRow) {
+    if row.visit_id.is_some() || !row.relative_ids.is_empty() {
+        perm.record_read(&["read:records"]);
+    }
     let scope = read_scope(&row.kind);
     if row.is_sensitive() {
         perm.record_read(&[scope, "read:sensitive"]);
@@ -810,8 +861,8 @@ pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid)
     if !readable_note(perm, &row) {
         return Ok(None);
     }
-    record_note_read(perm, &row);
     redact_linked_handles(&mut *conn, perm, std::slice::from_mut(&mut row)).await?;
+    record_note_read(perm, &row);
     redact_supersedes(&mut *conn, perm, "note", std::iter::once(&mut row.supersedes)).await?;
     redact_hidden_successor_reasons(
         &mut *conn,
@@ -865,11 +916,13 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
         }
         current_id = row.supersedes;
         if visible {
-            record_note_read(perm, &row);
             chain.push(row);
         }
     }
     redact_linked_handles(&mut *conn, perm, &mut chain).await?;
+    for row in &chain {
+        record_note_read(perm, row);
+    }
     redact_supersedes(
         &mut *conn,
         perm,
@@ -912,7 +965,8 @@ pub async fn add_note(
         require_sensitive_write(perm, &input.kind)?;
     }
     validate_links(&mut *conn, perm, input.visit_id, &relative_ids).await?;
-    let quote_docs = resolve_quote_documents(&mut *conn, blobs, perm, &input.quotes).await?;
+    lock_quote_profile(&mut *conn, perm.profile.id, &input.quotes).await?;
+    let resolved_quotes = resolve_quote_documents(&mut *conn, blobs, perm, &input.quotes).await?;
 
     let mut supersedes: Option<Uuid> = None;
     if input.kind == "current_state" {
@@ -972,7 +1026,7 @@ pub async fn add_note(
         }
     })?;
 
-    insert_quotes(&mut *conn, id, &input.quotes, &quote_docs).await?;
+    insert_quotes(&mut *conn, id, &input.quotes, &resolved_quotes).await?;
 
     get_note(&mut *conn, perm, id)
         .await?
@@ -1002,6 +1056,7 @@ pub async fn correct_note(
         reason,
     } = correction;
     let reason = validate_reason(reason)?;
+    lock_quote_profile(&mut *conn, perm.profile.id, &input.quotes).await?;
     let sql = format!("select {NOTE_COLS} from note where id = $1 for update");
     let Some(old) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
         .bind(note_id)
@@ -1037,7 +1092,7 @@ pub async fn correct_note(
     }
 
     validate_links(&mut *conn, perm, effective_input.visit_id, &relative_ids).await?;
-    let quote_docs = resolve_quote_documents(&mut *conn, blobs, perm, &effective_input.quotes).await?;
+    let resolved_quotes = resolve_quote_documents(&mut *conn, blobs, perm, &effective_input.quotes).await?;
 
     let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     lifecycle::mark_superseded(&mut *conn, "note", note_id, Some(&reason)).await?;
@@ -1069,7 +1124,7 @@ pub async fn correct_note(
     .fetch_one(&mut *conn)
     .await?;
 
-    insert_quotes(&mut *conn, new_id, &effective_input.quotes, &quote_docs).await?;
+    insert_quotes(&mut *conn, new_id, &effective_input.quotes, &resolved_quotes).await?;
 
     get_note(&mut *conn, perm, new_id)
         .await?
