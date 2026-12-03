@@ -1274,7 +1274,10 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             ));
         }
         if resolution == "auto" {
-            resolution = if raw_points.len() <= MAX_POINTS { "raw" } else { "month" }.into();
+            // buckets average measured values only, so a history of bounds stays raw: monthly
+            // buckets of it would be empty
+            let measured = rows.iter().filter(|r| r.value_cmp.is_none()).count();
+            resolution = if measured <= MAX_POINTS { "raw" } else { "month" }.into();
         }
         let mut measured_keys = rows
             .iter()

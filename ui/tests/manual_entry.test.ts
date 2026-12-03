@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
+import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
 const today = '2026-11-10';
@@ -378,4 +378,27 @@ test('changing a titre comparator preserves the label, dilution and flag', () =>
 	assert.equal(applyLabelledTitreComparator('Negativo (1/80)*', '>'), 'Negativo (>1/80)*');
 	assert.equal(stripInlineComparator('=1/80'), '1/80');
 	assert.equal(parseManualValue('=1/80', '<'), null);
+});
+
+test('a range typed during a save keeps its text mode in the next draft', () => {
+	const baseline: Fields = { ref_mode: 'number', ref_low: '', ref_high: '', ref_text: '' };
+	const submitted: Fields = { ...baseline, ref_mode: 'text', ref_text: '' };
+	const typed: Fields = { ...submitted, ref_text: '<5' };
+	const draft = draftAfterSave(submitted, typed, baseline);
+	assert.equal(draft?.ref_text, '<5');
+	assert.equal(draft?.ref_mode, 'text');
+	// a range left alone during the save still opens in the baseline mode
+	assert.equal(draftAfterSave(submitted, { ...submitted, note: 'x' }, baseline)?.ref_mode, 'number');
+});
+
+test('a typed number is sent as typed, its comparator apart', () => {
+	const parsed = parseManualValue(' ≤ 0,50 ', '<=');
+	assert.ok(parsed?.kind === 'number');
+	assert.equal(manualValueToSend(' ≤ 0,50 ', parsed), '≤ 0,50');
+	const plain = parseManualValue('0,50', '<');
+	assert.ok(plain);
+	assert.equal(manualValueToSend('0,50', plain), '0,50');
+	const text = parseManualValue('Negativo');
+	assert.ok(text);
+	assert.equal(manualValueToSend('Negativo', text), 'Negativo');
 });
