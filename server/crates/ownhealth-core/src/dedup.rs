@@ -575,6 +575,49 @@ pub async fn link_observation(
     Ok(())
 }
 
+/// Level 3 for a fact a person types by hand: the current rows of the profile that already hold this
+/// exact entry, oldest first. The same instant and precision, value, comparator, unit, method, range
+/// and flag. Nothing here is a "maybe": a date-only entry matches only a date-only row stored at the
+/// same instant, and an entry that adds a range, a flag or a note-worthy difference is a new fact. The
+/// caller keeps only the rows it may read.
+pub async fn same_manual_observations(
+    conn: &mut PgConnection,
+    obs: &ObservationIn,
+    precision: &str,
+) -> Result<Vec<crate::observations::Observation>> {
+    Ok(sqlx::query_as(
+        "select * from observation where profile_id = $1 and alias_group = $2 and status = 'current' \
+           and category = $3 and effective_at = $4 and effective_precision = $5 \
+           and value_num is not distinct from $6 \
+           and (value_num is not null or lower(btrim(printed_value)) = lower(btrim($7))) \
+           and value_cmp is not distinct from $8 and value_code is not distinct from $9 \
+           and unit_ucum is not distinct from $10 \
+           and (unit_ucum is not null or lower(btrim(coalesce(printed_unit, ''))) = lower(btrim(coalesce($11, '')))) \
+           and lower(btrim(coalesce(method, ''))) = lower(btrim(coalesce($12, ''))) \
+           and ref_low is not distinct from $13 and ref_high is not distinct from $14 \
+           and printed_ref_range is not distinct from $15 and interpretation is not distinct from $16 \
+         order by recorded_at, id",
+    )
+    .bind(obs.profile_id)
+    .bind(&obs.alias_group)
+    .bind(&obs.category)
+    .bind(obs.effective_at)
+    .bind(precision)
+    .bind(obs.value_num)
+    .bind(&obs.printed_value)
+    .bind(&obs.value_cmp)
+    .bind(&obs.value_code)
+    .bind(&obs.unit_ucum)
+    .bind(&obs.printed_unit)
+    .bind(&obs.method)
+    .bind(obs.ref_low)
+    .bind(obs.ref_high)
+    .bind(&obs.printed_ref_range)
+    .bind(&obs.interpretation)
+    .fetch_all(conn)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
