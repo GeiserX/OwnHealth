@@ -704,7 +704,7 @@ struct QuoteAccess {
     sensitive: bool,
 }
 
-/// Check source visibility independently of the session's confirmation freshness.
+/// Check quote visibility for active documents on this profile, independent of confirmation freshness.
 async fn quote_access(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uuid]) -> Result<Vec<QuoteAccess>> {
     if note_ids.is_empty() {
         return Ok(Vec::new());
@@ -714,7 +714,7 @@ async fn quote_access(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uu
     let sql = format!(
         "select q.note_id, q.id as quote_id, case when s.id is not null then {scope} end as scope, \
                 {sensitive} as sensitive from note_quote q \
-         left join document d on d.id = q.document_id and d.profile_id = $2 and d.status = 'active' \
+         join document d on d.id = q.document_id and d.profile_id = $2 and d.status = 'active' \
          left join src s on s.id = q.src_id and s.document_id = d.id and s.profile_id = $2 \
          where q.note_id = any($1)"
     );

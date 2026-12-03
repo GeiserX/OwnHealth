@@ -3644,19 +3644,23 @@ async fn cr287_review_accept_authorizes_the_refreshed_proposal() -> R {
             }]
         })
     };
+    let proposal = ReviewItemIn {
+        household_id: Some(b.env.fam().household_id),
+        profile_id: Some(b.alex_id()),
+        kind: "agent_proposal".into(),
+        payload: payload(None),
+        ..Default::default()
+    };
     let mut conn = b.env.pool().acquire().await?;
-    let item = create_item(
-        &mut conn,
-        &ReviewItemIn {
-            household_id: Some(b.env.fam().household_id),
-            profile_id: Some(b.alex_id()),
-            kind: "agent_proposal".into(),
-            payload: payload(None::<Uuid>),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let control = create_item(&mut conn, &proposal).await?;
+    let item = create_item(&mut conn, &proposal).await?;
     drop(conn);
+
+    let accepted = sam.post(&format!("/api/review/{control}/accept"), &json!({})).await?;
+    assert_eq!(accepted.status, 200, "{:?}", accepted.json);
+    assert_eq!(accepted.json["status"], "accepted");
+    assert_eq!(accepted.json["result_ids"].as_array().map(Vec::len), Some(1));
+
     let mut refresh = b.env.pool().begin().await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *refresh)
