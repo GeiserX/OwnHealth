@@ -6,6 +6,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use super::{Member, MemberIn, RevisionCitation, add_version};
+use crate::access::Permission;
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueueOptions, enqueue};
 use crate::observations::Committed;
@@ -104,7 +105,8 @@ pub(super) fn apply_revision(
 pub async fn can_edit(conn: &mut PgConnection, ancestor: Uuid, user: Uuid) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "select exists (
-           select 1 from family_ancestor a where a.id = $1 and
+           select 1 from family_ancestor a join app_user creator on creator.id = a.created_by
+           where a.id = $1 and creator.disabled_at is null and
              (a.created_by = $2 or exists (
                select 1 from family_ancestor_editor e where e.ancestor_id = a.id and e.user_id = $2
              ))
@@ -434,19 +436,58 @@ pub async fn moved_ancestor(conn: &mut PgConnection, source: &SrcIn) -> Result<O
     .await?)
 }
 
-/// The import holds the destination profile lock. Keep an independent descendant link intact,
-/// including its relationship, source and pedigree edges.
+/// A settled move can keep an independent link. Its original source remains intact.
+pub async fn already_reused_move(conn: &mut PgConnection, source: &SrcIn) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (
+             select 1 from family_ancestor_document_move f
+             join document d on d.id = f.document_id
+             join family_member m on m.profile_id = d.profile_id and m.ancestor_id = f.ancestor_id
+             where f.document_id = $1 and f.import_ref = $2 and not f.pending
+               and d.profile_id = $3 and d.status = 'active' and m.status = 'current'
+         )",
+    )
+    .bind(source.document_id)
+    .bind(&source.import_ref)
+    .bind(source.profile_id)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Only an authorized editor can carry forward the existing shared history. The caller can
+/// still import the received resource as an independent ancestor when the move cannot link.
 pub async fn relink_document_move(
     conn: &mut PgConnection,
     ancestor: Uuid,
     member: &MemberIn,
-    source: SrcIn,
+    source: &SrcIn,
     accepted_by: &str,
-) -> Result<Uuid> {
+    actor: Option<(&Permission, Uuid)>,
+    received_before_edits: Option<&MemberIn>,
+) -> Result<Option<Uuid>> {
     if source.profile_id != Some(member.profile_id) {
         return Err(unknown());
     }
+    let Some((permission, actor)) = actor else {
+        return Ok(None);
+    };
+    let household = permission.profile.household_id;
+    if permission.profile.id != member.profile_id || !permission.has("read:records") {
+        return Ok(None);
+    }
     lock(&mut *conn, &[ancestor]).await?;
+    if !may_share(
+        conn,
+        ancestor,
+        household,
+        permission.may_read_sensitive("read:records"),
+        actor,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
+
     let current: Option<Uuid> = sqlx::query_scalar(
         "select id from family_member where profile_id = $1 and ancestor_id = $2 and status = 'current'",
     )
@@ -454,35 +495,78 @@ pub async fn relink_document_move(
     .bind(ancestor)
     .fetch_optional(&mut *conn)
     .await?;
-    let document = source.document_id;
-    let reference = source.import_ref.clone();
-    if let Some(id) = current {
+    let src = SrcRef::New(source.clone());
+    let link = if let Some(id) = current {
         sqlx::query(
             "update family_ancestor_document_move set pending = false where document_id = $1 and import_ref = $2",
         )
-        .bind(document)
-        .bind(reference)
-        .execute(conn)
+        .bind(source.document_id)
+        .bind(&source.import_ref)
+        .execute(&mut *conn)
         .await?;
-        return Ok(id);
+        id
+    } else {
+        let added = add_version(conn, member, &src, accepted_by, None, None, Some(ancestor)).await?;
+        // The new link itself now carries the document provenance.
+        sqlx::query("delete from family_ancestor_document_move where document_id = $1 and import_ref = $2")
+            .bind(source.document_id)
+            .bind(&source.import_ref)
+            .execute(&mut *conn)
+            .await?;
+        added.id
+    };
+    if let Some(received) = received_before_edits {
+        correct_moved_facts(conn, ancestor, link, member, received, actor, &src).await?;
     }
-    let added = add_version(
+    prune_links(conn, &[ancestor], household, &[]).await?;
+    Ok(Some(link))
+}
+
+/// Apply only changes made in review, keeping existing corrections to other shared fields.
+async fn correct_moved_facts(
+    conn: &mut PgConnection,
+    ancestor: Uuid,
+    link: Uuid,
+    member: &MemberIn,
+    received: &MemberIn,
+    actor: Uuid,
+    src: &SrcRef,
+) -> Result<()> {
+    let before = facts(received)?;
+    let after = facts(member)?;
+    if before == after {
+        return Ok(());
+    }
+    let (revision, mut latest, relationship): (Uuid, Value, String) = sqlx::query_as(
+        "select r.id, r.facts, m.relationship
+         from family_ancestor a join family_ancestor_revision r on r.id = a.revision_id
+         join family_member m on m.ancestor_id = a.id
+         where a.id = $1 and m.id = $2",
+    )
+    .bind(ancestor)
+    .bind(link)
+    .fetch_one(&mut *conn)
+    .await?;
+    for (field, value) in after.as_object().ok_or_else(unknown)? {
+        if before[field] != *value {
+            latest[field] = value.clone();
+        }
+    }
+    latest["relationship"] = Value::String(relationship);
+    latest["profile_id"] = serde_json::json!(member.profile_id);
+    latest["deceased"] = Value::Bool(true);
+    let merged = serde_json::from_value::<MemberIn>(latest)?.normalized()?;
+    let source = ensure_src(&mut *conn, src, Some(member.profile_id)).await?;
+    write_revision(
         conn,
-        member,
-        &SrcRef::New(source),
-        accepted_by,
-        None,
-        None,
-        Some(ancestor),
+        ancestor,
+        Some(actor),
+        Some(revision),
+        &merged,
+        Some((&source, link)),
     )
     .await?;
-    // The new link itself now carries the document provenance.
-    sqlx::query("delete from family_ancestor_document_move where document_id = $1 and import_ref = $2")
-        .bind(document)
-        .bind(reference)
-        .execute(conn)
-        .await?;
-    Ok(added.id)
+    Ok(())
 }
 
 /// Permanently discard one pending resource. Rejected items remain eligible for reopening.
@@ -537,19 +621,14 @@ pub async fn link_descendant(
     let mut tx = sqlx::Connection::begin(conn).await?;
     let household = lock_profile(&mut tx, target).await?;
     lock(&mut tx, &[ancestor]).await?;
-    let exists: Option<Uuid> = sqlx::query_scalar(
-        "select a.id from family_ancestor a join family_member m on m.ancestor_id = a.id
-         join family_ancestor_revision r on r.id = a.revision_id
-         where a.id = $1 and a.household_id = $2 and m.id = $3 and m.status = 'current'
-           and ($4 or r.facts->'sensitivity' = '[]'::jsonb)",
+    let exists: bool = sqlx::query_scalar(
+        "select exists (select 1 from family_member where id = $1 and ancestor_id = $2 and status = 'current')",
     )
-    .bind(ancestor)
-    .bind(household)
     .bind(current.id)
-    .bind(sensitive)
-    .fetch_optional(&mut *tx)
+    .bind(ancestor)
+    .fetch_one(&mut *tx)
     .await?;
-    if exists.is_none() || !can_edit(&mut tx, ancestor, actor).await? {
+    if !exists || !may_share(&mut tx, ancestor, household, sensitive, actor).await? {
         return Err(unknown());
     }
     let existing: Option<String> = sqlx::query_scalar(
@@ -575,6 +654,27 @@ pub async fn link_descendant(
     Ok(())
 }
 
+async fn may_share(
+    conn: &mut PgConnection,
+    ancestor: Uuid,
+    household: Uuid,
+    sensitive: bool,
+    actor: Uuid,
+) -> Result<bool> {
+    let visible: bool = sqlx::query_scalar(
+        "select exists (
+             select 1 from family_ancestor a join family_ancestor_revision r on r.id = a.revision_id
+             where a.id = $1 and a.household_id = $2 and ($3 or r.facts->'sensitivity' = '[]'::jsonb)
+         )",
+    )
+    .bind(ancestor)
+    .bind(household)
+    .bind(sensitive)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(visible && can_edit(conn, ancestor, actor).await?)
+}
+
 /// Changing the editor ACL belongs to the creator. A recipient must have a linked account.
 pub async fn set_editor(
     conn: &mut PgConnection,
@@ -586,6 +686,7 @@ pub async fn set_editor(
     lock(&mut *conn, &[ancestor]).await?;
     let user: Option<Uuid> = sqlx::query_scalar(
         "select p.user_id from family_ancestor a join profile p on p.household_id = a.household_id
+         join app_user creator on creator.id = a.created_by and creator.disabled_at is null
          join family_member m on m.profile_id = p.id and m.ancestor_id = a.id and m.status = 'current'
          where a.id = $1 and a.created_by = $2 and p.id = $3 and p.user_id is not null",
     )

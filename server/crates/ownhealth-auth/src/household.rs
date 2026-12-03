@@ -1312,6 +1312,25 @@ pub async fn delete_account(conn: &mut PgConnection, user_id: Uuid) -> AuthResul
     ] {
         sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
     }
+    // The creator administers the ACL. Closing that login retires the grants while leaving
+    // descendants' links and the ancestor's history intact. The closed user's own grants also end.
+    let ancestors: Vec<Uuid> = sqlx::query_scalar(
+        "select id from family_ancestor where created_by = $1
+         union select ancestor_id from family_ancestor_editor where user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    ownhealth_core::family::ancestors::lock(conn, &ancestors).await?;
+    sqlx::query(
+        "delete from family_ancestor_editor e using family_ancestor a
+         where a.id = e.ancestor_id and a.id = any($2)
+           and (a.created_by = $1 or e.user_id = $1)",
+    )
+    .bind(user_id)
+    .bind(&ancestors)
+    .execute(&mut *conn)
+    .await?;
     Ok(json!({"user_id": user_id, "disabled": true}))
 }
 

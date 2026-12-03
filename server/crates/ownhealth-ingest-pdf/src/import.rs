@@ -1364,11 +1364,18 @@ pub async fn assign_document(
         "document moved to another profile",
     )
     .await?;
-    sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
-        .bind(profile_id)
-        .bind(document_id)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "update document set profile_id = $1, identity_match = null,
+         flags = (flags - 'fhir_move_actor') || case when exists (
+             select 1 from family_ancestor_document_move where document_id = $2 and pending
+         ) then jsonb_build_object('fhir_move_actor', $3::uuid) else '{}'::jsonb end
+         where id = $2",
+    )
+    .bind(profile_id)
+    .bind(document_id)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, document_id, doc.profile_id, Some(profile_id)).await?;
     let key = format!("{kind}:{document_id}:{profile_id}");

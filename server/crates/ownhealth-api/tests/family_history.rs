@@ -1678,6 +1678,7 @@ async fn imported_ancestor_with_evidence(a: &App) -> anyhow::Result<(Uuid, Uuid,
     let profile = ownhealth_core::access::get_profile(&mut tx, alex).await?.expect("Alex");
     let bundle = serde_json::to_vec(&json!({
         "resourceType": "Bundle", "type": "collection", "id": "synthetic-family-register",
+        "identifier": {"system": "https://example.test/fhir", "value": "register"},
         "entry": [
             {"resource": {
                 "resourceType": "Patient", "id": "alex",
@@ -1821,6 +1822,12 @@ async fn move_imported_ancestor(target: &str, already_shared: bool) -> R {
         .await?;
     }
     let existing = family::list(&mut conn, lucia, true).await?.pop();
+    // Alex is an editor of Sam's ancestor. Moving away from Alex's only link must end that grant.
+    sqlx::query("update family_ancestor set created_by = $2 where id = $1")
+        .bind(ancestor)
+        .bind(a.family.user("sam"))
+        .execute(&mut *conn)
+        .await?;
     drop(conn);
     let (status, fixed) = send(
         &a, "alex", "PUT", &format!("/profiles/alex/family/{}", old.id),
@@ -1890,7 +1897,8 @@ async fn move_imported_ancestor(target: &str, already_shared: bool) -> R {
     .bind(a.family.user("alex"))
     .fetch_one(&a.db.pool)
     .await?;
-    assert_eq!(state, (1, 1, false, "retracted".into()));
+    assert_eq!(state, (1, 0, false, "retracted".into()));
+    assert!(!family::ancestors::can_edit(&mut conn, ancestor, a.family.user("alex")).await?);
     ownhealth_core::jobs::drain(
         &a.rt.job_context(),
         "core",
@@ -1911,6 +1919,268 @@ async fn moving_a_fhir_bundle_keeps_the_ancestor_shared_with_another_profile() -
 #[tokio::test]
 async fn moving_a_fhir_bundle_to_an_existing_descendant_reuses_its_link() -> R {
     move_imported_ancestor("lucia", true).await
+}
+
+#[tokio::test]
+async fn reimporting_a_fhir_move_that_reused_a_link_does_not_duplicate_the_ancestor() -> R {
+    let a = app().await?;
+    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let alex = a.family.profile("alex");
+    let target = a.family.profile("lucia");
+    let mut tx = a.db.pool.begin().await?;
+    let row = family::list(&mut tx, alex, true).await?.pop().expect("Alex's relative");
+    family::ancestors::link_descendant(
+        &mut tx,
+        &row,
+        target,
+        "GGRFTH",
+        false,
+        a.family.user("alex"),
+        &manual(target),
+    )
+    .await?;
+    let existing = family::list(&mut tx, target, true).await?.pop().expect("Lucia's link");
+    tx.commit().await?;
+    match_fhir_patient(&a, target).await?;
+    assign_family_bundle(&a, "alex", doc, "lucia").await?;
+    sqlx::query("update document set flags = flags - 'import' where id = $1")
+        .bind(doc)
+        .execute(&a.db.pool)
+        .await?;
+    let mut tx = a.db.pool.begin().await?;
+    let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &a.rt.blobs, doc).await?;
+    let rows = family::list(&mut tx, target, true).await?;
+    assert_eq!(rows.len(), 1, "{summary:?}");
+    assert_eq!((rows[0].id, rows[0].ancestor_id), (existing.id, Some(ancestor)));
+    assert_eq!(summary.reasons.get("duplicate"), Some(&1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fhir_move_dedupes_an_identical_family_resource_from_the_same_issuer() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_ingest_structured::fhir::import_fhir;
+
+    let a = app().await?;
+    let (doc, _, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let alex = a.family.profile("alex");
+    let target = a.family.profile("lucia");
+    match_fhir_patient(&a, target).await?;
+    let mut tx = a.db.pool.begin().await?;
+    let hash: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut bundle: Value = serde_json::from_slice(&a.rt.blobs.get_bytes(BlobOwner::Profile(alex), &hash)?)?;
+    bundle["id"] = json!("second-synthetic-register-bundle");
+    let bytes = serde_json::to_vec(&bundle)?;
+    let hash = a.rt.blobs.put_bytes(BlobOwner::Profile(target), &bytes)?;
+    let other = create_document(
+        &mut tx,
+        &NewDocument::upload(
+            a.family.household_id,
+            Some(target),
+            &hash,
+            "application/fhir+json",
+            bytes.len() as i64,
+        ),
+    )
+    .await?
+    .id;
+    assert_eq!(import_fhir(&mut tx, &a.rt.blobs, other).await?.accepted, 1);
+    let existing = family::list(&mut tx, target, true).await?.pop().expect("first import");
+    tx.commit().await?;
+
+    assign_family_bundle(&a, "alex", doc, "lucia").await?;
+    let rows = family::list(&mut *a.db.pool.acquire().await?, target, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, existing.id);
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from family_ancestor_document_move where document_id = $1 and pending",
+            doc
+        )
+        .await?,
+        0
+    );
+    Ok(())
+}
+
+async fn match_fhir_patient(a: &App, target: Uuid) -> R {
+    sqlx::query(
+        "update profile target set display_name = source.display_name, birth_date = source.birth_date
+         from profile source where target.id = $1 and source.id = $2",
+    )
+    .bind(target)
+    .bind(a.family.profile("alex"))
+    .execute(&a.db.pool)
+    .await?;
+    Ok(())
+}
+
+async fn assign_family_bundle(a: &App, actor: &str, doc: Uuid, target: &str) -> R {
+    ownhealth_ingest_structured::register();
+    let (status, body) = send(
+        a,
+        actor,
+        "POST",
+        &format!("/documents/{doc}/assign"),
+        Some(json!({"profile": target})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&["import.fhir_bundle".into()])).await?,
+        1,
+    );
+    Ok(())
+}
+
+async fn moved_family_review(a: &App, doc: Uuid) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'fhir_unmapped' and status = 'open'",
+    )
+    .bind(doc)
+    .fetch_one(&a.db.pool)
+    .await?)
+}
+
+async fn accept_moved_family_item(a: &App, actor: &str, doc: Uuid, edits: Value) -> R {
+    let item = moved_family_review(a, doc).await?;
+    let (status, body) = send(
+        a,
+        actor,
+        "POST",
+        &format!("/review/{item}/accept"),
+        Some(json!({"edits": edits})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+async fn fhir_move_without_sharing_authority(auto: bool, editor: bool, read_records: bool, sensitive: bool) -> R {
+    let a = app().await?;
+    let (doc, ancestor, _, evidence, _) = imported_ancestor_with_evidence(&a).await?;
+    let alex = a.family.profile("alex");
+    let sam = a.family.profile("sam");
+    let target = a.family.profile("lucia");
+    let alex_user = a.family.user("alex");
+    let sam_user = a.family.user("sam");
+    let mut tx = a.db.pool.begin().await?;
+    let row = family::list(&mut tx, alex, true).await?.pop().expect("Alex's relative");
+    family::ancestors::link_descendant(&mut tx, &row, sam, "GGRFTH", false, alex_user, &manual(sam)).await?;
+    if editor {
+        family::ancestors::set_editor(&mut tx, ancestor, alex_user, sam, true).await?;
+    }
+    let mut corrected = MemberIn::new(alex, &row.relationship);
+    corrected.deceased = true;
+    corrected.display_name = Some("Private correction".into());
+    if sensitive {
+        corrected.sensitivity = vec!["mental_health".into()];
+    }
+    family::ancestors::correct(&mut tx, &row, &corrected, alex_user).await?;
+    let mut scopes = scope_set(["read:summary", "read:labs"]);
+    if read_records {
+        scopes.insert("read:records".into());
+    }
+    set_grant(&mut tx, sam_user, alex, "caregiver", None, Some(alex_user), None).await?;
+    set_grant(
+        &mut tx,
+        sam_user,
+        target,
+        "caregiver",
+        Some(&scopes),
+        Some(alex_user),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    if auto {
+        match_fhir_patient(&a, target).await?;
+    }
+    assign_family_bundle(&a, "sam", doc, "lucia").await?;
+    if !auto {
+        if read_records {
+            accept_moved_family_item(&a, "sam", doc, json!({})).await?;
+        } else {
+            // The HTTP endpoint already hides FHIR review items without read:records.
+            // Exercise the accept handler's own checks, as it also serves in-process callers.
+            let item = moved_family_review(&a, doc).await?;
+            let mut tx = a.db.pool.begin().await?;
+            ownhealth_core::review::accept(&mut tx, item, sam_user, None).await?;
+            tx.commit().await?;
+        }
+    }
+    let mut conn = a.db.pool.acquire().await?;
+    let rows = family::list(&mut conn, target, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ancestor_id.is_some());
+    assert_ne!(
+        rows[0].ancestor_id,
+        Some(ancestor),
+        "the moved document shared private history and evidence"
+    );
+    assert_eq!(rows[0].display_name, None);
+    assert!(rows[0].sensitivity.is_empty());
+    let original = family::list(&mut conn, sam, true).await?;
+    assert_eq!(original[0].display_name.as_deref(), Some("Private correction"));
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from family_ancestor_document where id = $1 and revoked_at is null",
+            evidence
+        )
+        .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_move_auto_accept_cannot_share_an_ancestor_without_editor_access() -> R {
+    fhir_move_without_sharing_authority(true, false, true, false).await
+}
+
+#[tokio::test]
+async fn fhir_move_review_cannot_share_a_sensitive_ancestor_without_sensitive_read() -> R {
+    fhir_move_without_sharing_authority(false, true, true, true).await
+}
+
+#[tokio::test]
+async fn fhir_move_review_cannot_share_an_ancestor_without_records_read() -> R {
+    fhir_move_without_sharing_authority(false, true, false, false).await
+}
+
+#[tokio::test]
+async fn a_reviewed_fhir_move_keeps_the_reviewers_clinical_edits() -> R {
+    let a = app().await?;
+    let_alex_import_for_sam(&a).await?;
+    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    assign_family_bundle(&a, "alex", doc, "sam").await?;
+    accept_moved_family_item(
+        &a,
+        "alex",
+        doc,
+        json!({
+            "display_name": "Corrected synthetic relative",
+            "born_year": 1901,
+            "notes": "Verified in the fictional family register",
+            "conditions": [mi_at(39)],
+        }),
+    )
+    .await?;
+    let rows = family::list(&mut *a.db.pool.acquire().await?, a.family.profile("sam"), true).await?;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.ancestor_id, Some(ancestor));
+    assert_eq!(row.display_name.as_deref(), Some("Corrected synthetic relative"));
+    assert_eq!(row.born_year, Some(1901));
+    assert_eq!(row.notes.as_deref(), Some("Verified in the fictional family register"));
+    assert_eq!(row.conditions.0[0].onset_age, Some(39));
+    Ok(())
 }
 
 #[tokio::test]
@@ -2058,11 +2328,7 @@ async fn a_pending_fhir_move_does_not_keep_another_descendants_withdrawn_editor_
         .bind(ancestor)
         .fetch_all(&mut *conn)
         .await?;
-    assert_eq!(
-        editors,
-        [alex],
-        "the move keeps Alex's grant and Sam's withdrawal takes effect"
-    );
+    assert!(editors.is_empty(), "the settled move retained grants: {editors:?}");
     Ok(())
 }
 
@@ -3466,5 +3732,34 @@ async fn a_detail_read_overlapping_evidence_detach_gets_the_accepted_receipt() -
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "accepted");
     assert_eq!(body["result_ids"], json!([link]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_a_shared_ancestors_creator_revokes_editor_grants_and_keeps_the_links() -> R {
+    let a = app().await?;
+    let (_, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let alex = a.family.profile("alex");
+    let sam = a.family.profile("sam");
+    let alex_user = a.family.user("alex");
+    let sam_user = a.family.user("sam");
+    let mut tx = a.db.pool.begin().await?;
+    let row = family::list(&mut tx, alex, true).await?.pop().expect("Alex's relative");
+    family::ancestors::link_descendant(&mut tx, &row, sam, "GGRFTH", false, alex_user, &manual(sam)).await?;
+    family::ancestors::set_editor(&mut tx, ancestor, alex_user, sam, true).await?;
+    for profile in [alex, a.family.profile("carmen")] {
+        set_grant(&mut tx, sam_user, profile, "guardian", None, Some(alex_user), None).await?;
+    }
+    assert!(family::ancestors::can_edit(&mut tx, ancestor, sam_user).await?);
+    ownhealth_auth::household::delete_account(&mut tx, alex_user).await?;
+    let grants: i64 = sqlx::query_scalar("select count(*) from family_ancestor_editor where ancestor_id = $1")
+        .bind(ancestor)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(grants, 0);
+    assert!(!family::ancestors::can_edit(&mut tx, ancestor, sam_user).await?);
+    assert_eq!(family::list(&mut tx, sam, true).await?[0].ancestor_id, Some(ancestor));
+    assert_eq!(family::list(&mut tx, alex, true).await?[0].ancestor_id, Some(ancestor));
+    tx.commit().await?;
     Ok(())
 }

@@ -1763,6 +1763,7 @@ export const fr: Table = {
 	fam_cond_which_cancer: "Quel cancer (par exemple, poumon)",
 	fam_cond_which_gene: "Quel gène ou quel variant (par exemple, BRCA2)",
 	fam_cond_name_only: "La précision répète le nom de la maladie ; elle doit dire quel cancer, quel gène ou quelle maladie.",
+	fam_shared_stale: "Cette fiche familiale partagée a changé. Rouvrez-la pour examiner la dernière version avant de l’enregistrer.",
 	fam_cond_detail: "Précision (facultatif)",
 	fam_onset: "Âge au début",
 	fam_approx: "approximatif",
