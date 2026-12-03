@@ -691,6 +691,49 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
     Ok(())
 }
 
+#[derive(sqlx::FromRow)]
+struct QuoteAccess {
+    note_id: Uuid,
+    quote_id: Uuid,
+    scope: Option<String>,
+    sensitive: bool,
+}
+
+/// Check source visibility independently of the session's confirmation freshness.
+async fn quote_access(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uuid]) -> Result<Vec<QuoteAccess>> {
+    if note_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scope = crate::documents::scope_sql();
+    let sensitive = crate::documents::sensitive_document_sql("d.id");
+    let sql = format!(
+        "select q.note_id, q.id as quote_id, case when s.id is not null then {scope} end as scope, \
+                {sensitive} as sensitive from note_quote q \
+         left join document d on d.id = q.document_id and d.profile_id = $2 and d.status = 'active' \
+         left join src s on s.id = q.src_id and s.document_id = d.id and s.profile_id = $2 \
+         where q.note_id = any($1)"
+    );
+    let mut quotes: Vec<QuoteAccess> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(note_ids)
+        .bind(perm.profile.id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let genome_allowed = perm.has("read:genome")
+        && quotes.iter().any(|quote| quote.scope.as_deref() == Some("read:genome"))
+        && crate::documents::may_read_genome_document(conn, perm).await?;
+    for quote in &mut quotes {
+        let readable = quote.scope.as_deref().is_some_and(|scope| {
+            perm.has(scope)
+                && (!quote.sensitive || perm.may_read_sensitive(scope))
+                && (scope != "read:genome" || genome_allowed)
+        });
+        if !readable {
+            quote.scope = None;
+        }
+    }
+    Ok(quotes)
+}
+
 /// Resolve quote handles only when the cited source and its document are still active and visible.
 async fn visible_quote_ids(
     conn: &mut PgConnection,
@@ -698,42 +741,18 @@ async fn visible_quote_ids(
     note_ids: &[Uuid],
     allow_genome_quotes: bool,
 ) -> Result<Vec<(Uuid, Uuid)>> {
-    if note_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let cgm = crate::documents::CGM_SQL;
-    let sensitive = crate::documents::sensitive_document_sql("d.id");
-    let sql = format!(
-        "select q.note_id, q.id, d.doc_type, {cgm}, {sensitive} from note_quote q \
-         join document d on d.id = q.document_id \
-         join src s on s.id = q.src_id and s.document_id = d.id \
-         where q.note_id = any($1) and d.profile_id = $2 and s.profile_id = $2 and d.status = 'active'"
-    );
-    let rows: Vec<(Uuid, Uuid, Option<String>, bool, bool)> = sqlx::query_as(AssertSqlSafe(sql))
-        .bind(note_ids)
-        .bind(perm.profile.id)
-        .fetch_all(&mut *conn)
-        .await?;
-    let has_genome_quotes = rows
-        .iter()
-        .any(|(_, _, doc_type, cgm, _)| crate::documents::scope_for(doc_type.as_deref(), *cgm) == "read:genome");
-    let genome_allowed =
-        allow_genome_quotes && has_genome_quotes && crate::documents::may_read_genome_document(conn, perm).await?;
     let mut visible = Vec::new();
-    for (note_id, quote_id, doc_type, cgm, sensitive) in rows {
-        let scope = crate::documents::scope_for(doc_type.as_deref(), cgm);
-        if !perm.has(scope)
-            || (sensitive && !perm.may_read_sensitive(scope))
-            || (scope == "read:genome" && !genome_allowed)
-        {
+    for quote in quote_access(conn, perm, note_ids).await? {
+        let Some(scope) = quote.scope.as_deref() else { continue };
+        if scope == "read:genome" && !allow_genome_quotes {
             continue;
         }
-        if sensitive {
+        if quote.sensitive {
             perm.record_read(&[scope, "read:sensitive"]);
         } else {
             perm.record_read(&[scope]);
         }
-        visible.push((note_id, quote_id));
+        visible.push((quote.note_id, quote.quote_id));
     }
     Ok(visible)
 }
@@ -1026,21 +1045,18 @@ async fn check_predecessor_quotes(
     note_id: Uuid,
     allow_genome_quotes: bool,
 ) -> Result<()> {
-    if !allow_genome_quotes {
-        let quoted: Vec<Uuid> = sqlx::query_scalar("select distinct document_id from note_quote where note_id = $1")
-            .bind(note_id)
-            .fetch_all(&mut *conn)
-            .await?;
-        for doc_id in quoted {
-            if crate::documents::document_profile_scope(&mut *conn, doc_id).await?
-                == Some((Some(perm.profile.id), "read:genome"))
-            {
-                return Err(Error::access_denied(
-                    "step_up_required",
-                    "Confirm it is you before replacing a note that quotes a genome document.",
-                ));
-            }
-        }
+    let quotes = quote_access(conn, perm, &[note_id]).await?;
+    if quotes.iter().any(|quote| quote.scope.is_none()) {
+        return Err(Error::access_denied(
+            "insufficient_scope",
+            "You need access to the excerpts before replacing this note.",
+        ));
+    }
+    if !allow_genome_quotes && quotes.iter().any(|quote| quote.scope.as_deref() == Some("read:genome")) {
+        return Err(Error::access_denied(
+            "step_up_required",
+            "Confirm it is you before replacing a note that quotes a genome document.",
+        ));
     }
     Ok(())
 }
