@@ -131,6 +131,29 @@ test('code chips show the primary code first and every received code once', () =
 	assert.deepEqual(codeChips({ codes: 'not a list' }), []);
 });
 
+test('a code under an OID names its system, and the same code under two systems shows twice', () => {
+	const chips = codeChips({
+		codes: [
+			{ system: 'urn:oid:2.16.840.1.113883.6.69', code: '000000' },
+			{ system: 'urn:oid:2.16.840.1.113883.6.88', code: '000000' },
+			{ system: 'urn:oid:2.16.840.1.113883.6.96', code: '000000' },
+			{ system: 'urn:oid:2.16.840.1.113883.6.73', code: '000000' },
+			{ system: 'urn:oid:1.2.3.4.5', code: '000000' },
+			{ system: 'urn:oid:1.2.3.4.6', code: '000000' }
+		]
+	});
+	assert.deepEqual(
+		chips.map((c) => `${c.label} ${c.code}`),
+		['NDC 000000', 'RxNorm 000000', 'SNOMED 000000', 'ATC 000000', 'urn:oid:1.2.3.4.5 000000', 'urn:oid:1.2.3.4.6 000000']
+	);
+	assert.equal(new Set(chips.map((c) => c.key)).size, chips.length, 'one key per chip');
+	// an OID and the URL of one system are one code
+	assert.deepEqual(
+		codeChips({ code_system: 'http://www.nlm.nih.gov/research/umls/rxnorm', code: '860975', codes: [{ system: 'urn:oid:2.16.840.1.113883.6.88', code: '860975' }] }).map((c) => c.label),
+		['RxNorm']
+	);
+});
+
 test('an agent proposal reason splits into a translatable action and the reason text', () => {
 	assert.deepEqual(replacedReason('agent proposal stop'), { action: 'stop', text: null });
 	assert.deepEqual(replacedReason('agent proposal change: moved to the morning'), { action: 'change', text: 'moved to the morning' });
