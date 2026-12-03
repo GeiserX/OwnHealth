@@ -943,5 +943,10 @@ async fn a_fresh_apple_health_job_returns_the_saved_import_without_staging() -> 
     };
     let actual = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job).await?;
     assert_eq!(actual, Some(summary));
+    let arrivals: i64 = sqlx::query_scalar("select count(*) from document_source where document_id = $1")
+        .bind(doc)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(arrivals, 2);
     Ok(())
 }

@@ -454,8 +454,8 @@ pub async fn already_reused_move(conn: &mut PgConnection, source: &SrcIn) -> Res
     .await?)
 }
 
-/// Only an authorized editor can carry forward the existing shared history. The caller can
-/// still import the received resource as an independent ancestor when the move cannot link.
+/// Reuse a current link, or let an authorized editor share the history with a new descendant.
+/// The caller can import an independent ancestor when the move cannot link.
 pub async fn relink_document_move(
     conn: &mut PgConnection,
     ancestor: Uuid,
@@ -476,15 +476,7 @@ pub async fn relink_document_move(
         return Ok(None);
     }
     lock(&mut *conn, &[ancestor]).await?;
-    if !may_share(
-        conn,
-        ancestor,
-        household,
-        permission.may_read_sensitive("read:records"),
-        actor,
-    )
-    .await?
-    {
+    if !visible_in_household(conn, ancestor, household, permission.may_read_sensitive("read:records")).await? {
         return Ok(None);
     }
 
@@ -496,28 +488,30 @@ pub async fn relink_document_move(
     .fetch_optional(&mut *conn)
     .await?;
     let src = SrcRef::New(source.clone());
-    let link = if let Some(id) = current {
-        sqlx::query(
+    let (link, settle_move) = if let Some(id) = current {
+        (
+            id,
             "update family_ancestor_document_move set pending = false where document_id = $1 and import_ref = $2",
         )
-        .bind(source.document_id)
-        .bind(&source.import_ref)
-        .execute(&mut *conn)
-        .await?;
-        id
     } else {
+        if !can_edit(conn, ancestor, actor).await? {
+            return Ok(None);
+        }
         let added = add_version(conn, member, &src, accepted_by, None, None, Some(ancestor)).await?;
         // The new link itself now carries the document provenance.
-        sqlx::query("delete from family_ancestor_document_move where document_id = $1 and import_ref = $2")
-            .bind(source.document_id)
-            .bind(&source.import_ref)
-            .execute(&mut *conn)
-            .await?;
-        added.id
+        (
+            added.id,
+            "delete from family_ancestor_document_move where document_id = $1 and import_ref = $2",
+        )
     };
     if let Some(received) = received_before_edits {
         correct_moved_facts(conn, ancestor, link, member, received, actor, &src).await?;
     }
+    sqlx::query(settle_move)
+        .bind(source.document_id)
+        .bind(&source.import_ref)
+        .execute(&mut *conn)
+        .await?;
     prune_links(conn, &[ancestor], household, &[]).await?;
     Ok(Some(link))
 }
@@ -536,6 +530,9 @@ async fn correct_moved_facts(
     let after = facts(member)?;
     if before == after {
         return Ok(());
+    }
+    if !can_edit(conn, ancestor, actor).await? {
+        return Err(unknown());
     }
     let (revision, mut latest, relationship): (Uuid, Value, String) = sqlx::query_as(
         "select r.id, r.facts, m.relationship
@@ -633,7 +630,10 @@ pub async fn link_descendant(
     .bind(ancestor)
     .fetch_one(&mut *tx)
     .await?;
-    if !exists || !may_share(&mut tx, ancestor, household, sensitive, actor).await? {
+    if !exists
+        || !visible_in_household(&mut tx, ancestor, household, sensitive).await?
+        || !can_edit(&mut tx, ancestor, actor).await?
+    {
         return Err(unknown());
     }
     let existing: Option<String> = sqlx::query_scalar(
@@ -659,14 +659,13 @@ pub async fn link_descendant(
     Ok(())
 }
 
-async fn may_share(
+async fn visible_in_household(
     conn: &mut PgConnection,
     ancestor: Uuid,
     household: Uuid,
     sensitive: bool,
-    actor: Uuid,
 ) -> Result<bool> {
-    let visible: bool = sqlx::query_scalar(
+    Ok(sqlx::query_scalar(
         "select exists (
              select 1 from family_ancestor a join family_ancestor_revision r on r.id = a.revision_id
              where a.id = $1 and a.household_id = $2 and ($3 or r.facts->'sensitivity' = '[]'::jsonb)
@@ -675,9 +674,8 @@ async fn may_share(
     .bind(ancestor)
     .bind(household)
     .bind(sensitive)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(visible && can_edit(conn, ancestor, actor).await?)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Changing the editor ACL belongs to the creator. A recipient must have a linked account.

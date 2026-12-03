@@ -24,6 +24,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::family::ancestors;
+use ownhealth_core::provenance::SrcIn;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
@@ -650,7 +652,9 @@ async fn reject(
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
     let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
+    let moved_source = lock_moved_family_source(&mut tx, &item).await?;
     review::reject(&mut tx, item_id, principal.user_id.unwrap_or_default(), &reason).await?;
+    discard_closed_move(&mut tx, moved_source).await?;
     audit(&mut tx, principal, &item, "review_reject").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
     tx.commit().await?;
@@ -690,14 +694,7 @@ async fn dismiss(
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
     let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
-    let moved_source = if item.kind == "fhir_unmapped" && item.payload["projection"] == "family_member" {
-        if let Some(profile) = item.profile_id {
-            ownhealth_core::access::lock_profile_for_update(&mut tx, profile).await?;
-        }
-        serde_json::from_value::<ownhealth_core::provenance::SrcIn>(item.payload["src"].clone()).ok()
-    } else {
-        None
-    };
+    let moved_source = lock_moved_family_source(&mut tx, &item).await?;
     review::dismiss(
         &mut tx,
         item_id,
@@ -705,15 +702,31 @@ async fn dismiss(
         reason.as_deref(),
     )
     .await?;
-    if let Some(source) = moved_source
-        && let Some(ancestor) = ownhealth_core::family::ancestors::moved_ancestor(&mut tx, &source).await?
-    {
-        ownhealth_core::family::ancestors::discard_document_move(&mut tx, ancestor, &source).await?;
-    }
+    discard_closed_move(&mut tx, moved_source).await?;
     audit(&mut tx, principal, &item, "review_dismiss").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
     tx.commit().await?;
     Ok(Json(closed(item_id, "dismissed", removed)))
+}
+
+/// Serialize closing a held family resource with moves and approvals on the same profile.
+async fn lock_moved_family_source(conn: &mut PgConnection, item: &ReviewItem) -> R<Option<SrcIn>> {
+    if item.kind == "fhir_unmapped" && item.payload["projection"] == "family_member" {
+        if let Some(profile) = item.profile_id {
+            ownhealth_core::access::lock_profile_for_update(conn, profile).await?;
+        }
+        return Ok(serde_json::from_value(item.payload["src"].clone()).ok());
+    }
+    Ok(None)
+}
+
+async fn discard_closed_move(conn: &mut PgConnection, source: Option<SrcIn>) -> R<()> {
+    if let Some(source) = source
+        && let Some(ancestor) = ancestors::moved_ancestor(conn, &source).await?
+    {
+        ancestors::discard_document_move(conn, ancestor, &source).await?;
+    }
+    Ok(())
 }
 
 /// After a reject or a dismiss: closing the last held study of an upload that put nothing on the
