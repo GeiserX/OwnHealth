@@ -4,7 +4,7 @@
 
 use chrono::NaiveDate;
 use ownhealth_core::family::{FamilyCondition, catalog};
-use ownhealth_rules::family::{Relative, document, document_with, parse, render, status_section};
+use ownhealth_rules::family::{DETAIL_KINDS, Relative, document, document_with, parse, render, status_section};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -277,6 +277,32 @@ fn two_different_cancers_or_gene_variants_on_one_side_are_not_the_same_condition
         rel(2, "PAUNT", "cancer_pancreas", Some(60)),
     ];
     assert!(fires(&picked, r), "{}", doc(&picked));
+}
+
+/// The UI asks for detail text on the same kinds that `same_kind` skips. A kind added to one list
+/// and not the other would bring back the pairing of two different conditions, so this test fails.
+#[test]
+fn the_detail_kinds_match_the_ui_and_the_catalog() {
+    let ts = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../ui/src/lib/logic/pedigree.ts"
+    ));
+    let line = ts
+        .lines()
+        .find(|l| l.contains("const DETAIL_REQUIRED"))
+        .expect("DETAIL_REQUIRED in pedigree.ts");
+    let mut ui: Vec<&str> = line.split('\'').skip(1).step_by(2).collect();
+    ui.sort_unstable();
+    let mut rules = DETAIL_KINDS.to_vec();
+    rules.sort_unstable();
+    assert_eq!(
+        ui, rules,
+        "pedigree.ts DETAIL_REQUIRED and family.rs DETAIL_KINDS differ"
+    );
+    let cat = catalog().expect("catalog");
+    for k in DETAIL_KINDS {
+        assert!(cat.condition(k).is_some(), "{k} is not in conditions.yaml");
+    }
 }
 
 #[test]
