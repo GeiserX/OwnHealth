@@ -2563,8 +2563,7 @@ async fn note_quotes_validate_page_number_and_page_text() -> R {
             "kind": "note", "body": "Synthetic note",
             "quotes": [
                 {"src_id": layered_src, "page_no": 1, "quoted_text": "LDL cholesterol was 142"},
-                {"src_id": layered_src, "page_no": 2, "quoted_text": "Follow-up in 6 weeks"},
-                {"src_id": scan_src, "page_no": 1, "quoted_text": "Manual transcription"}
+                {"src_id": layered_src, "page_no": 2, "quoted_text": "Follow-up in 6 weeks"}
             ]
         })),
     )
@@ -2579,7 +2578,7 @@ async fn note_quotes_validate_page_number_and_page_text() -> R {
         &format!("/profiles/alex/notes/{note_id}/correct"),
         Some(json!({
             "kind": "note", "body": "Corrected note", "reason": "Synthetic fix",
-            "quotes": [{"src_id": scan_src, "page_no": 2, "quoted_text": "Manual transcription"}]
+            "quotes": [{"src_id": scan_src, "page_no": 1, "quoted_text": "Manual transcription"}]
         })),
     )
     .await?;
@@ -3862,5 +3861,43 @@ async fn cr287_notes_limit_the_resolved_text_of_each_quote_and_all_quotes() -> R
             (StatusCode::CREATED, true),
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_notes_reject_quotes_without_verifiable_page_text() -> R {
+    let a = app().await?;
+    let (doc, _) = quoted_note(&a, "other", json!({})).await?;
+    let src: String = sqlx::query_scalar("select src_id from note_quote where document_id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let mut results = Vec::new();
+    for (layer, text_ok, text) in [("none", false, Some("Synthetic excerpt.")), ("text_layer", true, None)] {
+        sqlx::query(
+            "update document_page set word_layer = $2, text_layer_ok = $3, text_content = $4
+             where document_id = $1 and page_no = 1",
+        )
+        .bind(doc)
+        .bind(layer)
+        .bind(text_ok)
+        .bind(text)
+        .execute(&a.rt.pool)
+        .await?;
+        results.push(
+            req_as(
+                &a,
+                "alex",
+                Method::POST,
+                "/profiles/alex/notes",
+                Some(quote_payload(&src)),
+            )
+            .await?,
+        );
+    }
+    for (status, body) in results {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.to_string().contains("cannot be verified"), "{body}");
+    }
     Ok(())
 }

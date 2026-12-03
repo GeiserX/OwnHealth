@@ -538,13 +538,18 @@ async fn resolve_quote_documents(
                     .ok_or_else(|| Error::Invalid("quote quoted_text does not appear inside the cited bbox.".into()))?;
             text = selected.join(" ");
             clipped = selected.len() < region_words.len();
-        } else if has_layer
-            && let Some(stored) = text_content
-            && !fold_whitespace(&stored).contains(&fold_whitespace(&q.quoted_text))
-        {
-            return Err(Error::Invalid(
-                "quote quoted_text does not appear in the cited page text.".into(),
-            ));
+        } else {
+            let Some(stored) = text_content.filter(|_| has_layer) else {
+                return Err(Error::Invalid(format!(
+                    "quote page_no {} cannot be verified without stored page text.",
+                    q.page_no
+                )));
+            };
+            if !fold_whitespace(&stored).contains(&fold_whitespace(&q.quoted_text)) {
+                return Err(Error::Invalid(
+                    "quote quoted_text does not appear in the cited page text.".into(),
+                ));
+            }
         }
         total_quote_chars += validate_quote_length(&text)?;
         resolved.push(ResolvedQuote {
