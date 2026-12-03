@@ -1107,18 +1107,19 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
             .await?;
     let mut shared = None;
     if let Some((profile, ancestor)) = link {
-        let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1 for no key update")
-            .bind(profile)
-            .fetch_one(&mut *tx)
-            .await?;
+        let (household, user): (Uuid, Option<Uuid>) =
+            sqlx::query_as("select household_id, user_id from profile where id = $1 for no key update")
+                .bind(profile)
+                .fetch_one(&mut *tx)
+                .await?;
         if let Some(ancestor) = ancestor {
             ancestors::lock(&mut tx, &[ancestor]).await?;
-            shared = Some((ancestor, household));
+            shared = Some((ancestor, household, user.map(|user| (ancestor, user))));
         }
     }
     withdraw_member(&mut tx, member_id, reason).await?;
-    if let Some((ancestor, household)) = shared {
-        ancestors::prune_links(&mut tx, &[ancestor], household).await?;
+    if let Some((ancestor, household, withdrawn_editor)) = shared {
+        ancestors::prune_links(&mut tx, &[ancestor], household, withdrawn_editor.as_slice()).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -1140,12 +1141,16 @@ pub async fn retract_document_members(
     .fetch_all(&mut *tx)
     .await?;
     let profiles: Vec<_> = members.iter().map(|(_, profile, _)| *profile).collect();
-    if !profiles.is_empty() {
-        sqlx::query("select id from profile where id = any($1) order by id for no key update")
-            .bind(&profiles)
-            .execute(&mut *tx)
-            .await?;
-    }
+    let owners = if profiles.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+            "select id, user_id from profile where id = any($1) order by id for no key update",
+        )
+        .bind(&profiles)
+        .fetch_all(&mut *tx)
+        .await?
+    };
     let mut ancestors: Vec<Uuid> = sqlx::query_scalar(
         "select ancestor_id from family_ancestor_document_move where document_id = $1 and (pending or $2)",
     )
@@ -1171,7 +1176,18 @@ pub async fn retract_document_members(
             .bind(document)
             .fetch_one(&mut *tx)
             .await?;
-        ancestors::prune_links(&mut tx, &ancestors, household).await?;
+        let withdrawn_editors = if moving {
+            Vec::new()
+        } else {
+            members
+                .iter()
+                .filter_map(|(_, profile, ancestor)| {
+                    let owner = owners.binary_search_by_key(profile, |(id, _)| *id).ok()?;
+                    Some(((*ancestor)?, owners[owner].1?))
+                })
+                .collect()
+        };
+        ancestors::prune_links(&mut tx, &ancestors, household, &withdrawn_editors).await?;
     }
     tx.commit().await?;
     Ok(members.into_iter().map(|(id, _, _)| id).collect())
