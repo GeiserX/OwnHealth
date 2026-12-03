@@ -74,8 +74,7 @@ test('a genome file shows why it is unavailable when consent is off', async ({ p
 	await expect(page.getByRole('button', { name: filename })).toHaveCount(0);
 });
 
-test('a genome source preview confirms a stale sign-in before showing the page', async ({ page }) => {
-	const fresh = await stepUp(page);
+async function openGenomeSource(page: Page, fresh: () => boolean) {
 	const attempts: boolean[] = [];
 	await page.route('**/api/profiles/alex/timeline?*', async (route) => {
 		const response = await route.fetch();
@@ -100,11 +99,55 @@ test('a genome source preview confirms a stale sign-in before showing the page',
 
 	await page.goto('/timeline?lang=en');
 	await page.getByRole('button', { name: /open source.*synthetic genome source/i }).click();
-	const panel = page.getByRole('dialog', { name: 'Synthetic genome source' });
+	return { panel: page.getByRole('dialog', { name: 'Synthetic genome source' }), attempts };
+}
+
+test('a genome source preview confirms a stale sign-in before showing the page', async ({ page }) => {
+	const { panel, attempts } = await openGenomeSource(page, await stepUp(page));
 	await expect(panel.getByRole('img')).toHaveCount(0);
 	await expect(panel.getByText('Confirm it is you to see this page.')).toBeVisible();
 	await panel.getByRole('button', { name: 'Confirm it is you' }).click();
 	await confirm(page);
 	await expect(panel.getByRole('img', { name: 'Page 1' })).toBeVisible();
 	expect(attempts).toEqual([false, true]);
+});
+
+test('a cancelled passkey keeps confirmation available on the genome source preview', async ({ page }) => {
+	await page.addInitScript(() => {
+		Object.defineProperty(CredentialsContainer.prototype, 'get', {
+			value: async () => { throw new DOMException('The request was cancelled', 'NotAllowedError'); }
+		});
+	});
+	await page.route('**/api/auth/step-up/begin', (route) => route.fulfill({
+		json: { method: 'passkey', options: { challenge: 'AA' } }
+	}));
+	const { panel, attempts } = await openGenomeSource(page, () => false);
+	const button = panel.getByRole('button', { name: 'Confirm it is you' });
+	await button.click();
+	await expect(panel.getByText('Confirmation was cancelled.')).toBeVisible();
+	await expect(button).toBeEnabled();
+	await expect(panel.getByRole('img')).toHaveCount(0);
+	expect(attempts).toEqual([false]);
+});
+
+test('import review previews a JPEG missing from the document summaries', async ({ page }) => {
+	const item = 'f8249a0e-9c12-4f04-8ef2-6863dfa7c175';
+	const photo = 'synthetic-scan.jpg';
+	await page.route('**/api/review?*', (route) => route.fulfill({ json: { items: [{
+		id: item, kind: 'pending_document', status: 'open', document_id: id, created_at: '2026-04-21T00:00:00Z', reasons: [], payload: { why: 'no_text', pages: [1] }
+	}] } }));
+	await page.route('**/api/profiles/alex/documents**', (route) => route.fulfill({ json: { items: [] } }));
+	await page.route('**/api/documents/' + id, (route) => route.fulfill({ json: {
+		id, filename: { text: photo }, doc_type: 'lab_report', mime: 'image/jpeg', pages_info: []
+	} }));
+	await page.route('**' + file, (route) => route.fulfill({
+		path: new URL('../../fixtures/shc/vaccine-photo.jpg', import.meta.url).pathname,
+		contentType: 'image/jpeg'
+	}));
+	await page.goto('/import-review?lang=en');
+	await page.getByRole('button', { name: 'Open', exact: true }).click();
+	const viewer = page.getByRole('dialog', { name: photo });
+	const preview = viewer.getByRole('img', { name: photo });
+	await expect(preview).toBeVisible();
+	await expect.poll(() => preview.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
 });

@@ -64,7 +64,7 @@ export interface Me {
 	demo: boolean;
 }
 
-export type SourceContentWithheld = 'step_up_required' | 'consent_required' | 'minor_rule' | 'insufficient_scope';
+export type SourceContentWithheld = 'step_up_required' | 'consent_required' | 'minor_rule' | 'insufficient_scope' | 'sensitive';
 
 export interface SourceDetail {
 	src_id: string;

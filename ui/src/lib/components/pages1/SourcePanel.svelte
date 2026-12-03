@@ -18,6 +18,7 @@
 	let imgFailed = $state(false);
 	let imageUrl = $state<string | null>(null);
 	let imageBusy = $state(false);
+	let confirmationCancelled = $state(false);
 	let imageWithheld = $state<SourceContentWithheld>();
 	let sourceVersion = 0;
 
@@ -25,7 +26,8 @@
 		step_up_required: 'genome_page_step_up',
 		consent_required: 'genome_document_consent',
 		minor_rule: 'genome_document_minor',
-		insufficient_scope: 'genome_document_scope'
+		insufficient_scope: 'genome_document_scope',
+		sensitive: 'source_page_sensitive'
 	};
 
 	async function loadImage(s: SourceDetail, confirm: boolean) {
@@ -35,6 +37,7 @@
 		const version = sourceVersion;
 		const request = () => requestPageImage(id, page);
 		imageBusy = true;
+		confirmationCancelled = false;
 		try {
 			const { blob } = confirm ? await withStepUp(request) : await request();
 			if (version !== sourceVersion) return;
@@ -42,8 +45,12 @@
 			imageWithheld = undefined;
 		} catch (e) {
 			if (version !== sourceVersion) return;
-			if (e instanceof ApiError && e.code in messages) imageWithheld = e.code as SourceContentWithheld;
-			else {
+			if (confirm) {
+				imageWithheld = 'step_up_required';
+				confirmationCancelled = true;
+			} else if (e instanceof ApiError && e.code in messages) {
+				imageWithheld = e.code as SourceContentWithheld;
+			} else {
 				imageWithheld = undefined;
 				imgFailed = true;
 			}
@@ -59,6 +66,7 @@
 		imgFailed = false;
 		imageWithheld = undefined;
 		imageBusy = false;
+		confirmationCancelled = false;
 		const version = ++sourceVersion;
 		if (!dialog.open) dialog.showModal();
 		src.run(async () => {
@@ -148,6 +156,7 @@
 				{#if genome && imageWithheld}
 					<div class="note">
 						{t(messages[imageWithheld])}
+						{#if confirmationCancelled}<span role="status">{t('source_confirmation_cancelled')}</span>{/if}
 						{#if imageWithheld === 'step_up_required'}
 							<button class="btn sm" type="button" disabled={imageBusy} onclick={() => loadImage(s, true)}>{t('i2_su_t')}</button>
 						{/if}
