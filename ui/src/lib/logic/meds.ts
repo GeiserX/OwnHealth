@@ -81,26 +81,47 @@ export function courseDates(r: MedRecord): { start: string | null; end: string |
 const SYSTEMS: Record<string, string> = {
 	rxnorm: 'RxNorm',
 	'http://www.nlm.nih.gov/research/umls/rxnorm': 'RxNorm',
+	'urn:oid:2.16.840.1.113883.6.88': 'RxNorm',
 	atc: 'ATC',
 	'http://www.whocc.no/atc': 'ATC',
+	'urn:oid:2.16.840.1.113883.6.73': 'ATC',
 	snomed: 'SNOMED',
-	'http://snomed.info/sct': 'SNOMED'
+	'http://snomed.info/sct': 'SNOMED',
+	'urn:oid:2.16.840.1.113883.6.96': 'SNOMED',
+	ndc: 'NDC',
+	'http://hl7.org/fhir/sid/ndc': 'NDC',
+	'urn:oid:2.16.840.1.113883.6.69': 'NDC'
 };
-const FULL: Record<string, string> = { rxnorm: 'http://www.nlm.nih.gov/research/umls/rxnorm', atc: 'http://www.whocc.no/atc', snomed: 'http://snomed.info/sct' };
+// One name per system, so a code sent under a short name, its URL or its OID shows once
+const FULL: Record<string, string> = {
+	rxnorm: 'http://www.nlm.nih.gov/research/umls/rxnorm',
+	'urn:oid:2.16.840.1.113883.6.88': 'http://www.nlm.nih.gov/research/umls/rxnorm',
+	atc: 'http://www.whocc.no/atc',
+	'urn:oid:2.16.840.1.113883.6.73': 'http://www.whocc.no/atc',
+	snomed: 'http://snomed.info/sct',
+	'urn:oid:2.16.840.1.113883.6.96': 'http://snomed.info/sct',
+	ndc: 'http://hl7.org/fhir/sid/ndc',
+	'urn:oid:2.16.840.1.113883.6.69': 'http://hl7.org/fhir/sid/ndc'
+};
 
-/** A short name for a code system: ours, else the host of its URL, else the system as sent. */
+/**
+ * A short name for a code system: ours, else the host of its URL, else the system as sent (an
+ * unknown `urn:oid:` has no host, so it shows in full rather than as an empty name).
+ */
 function systemLabel(system: string | null): string {
 	if (!system) return '';
 	const known = SYSTEMS[system.toLowerCase()];
 	if (known) return known;
 	try {
-		return new URL(system).hostname.replace(/^www\./, '');
+		return new URL(system).hostname.replace(/^www\./, '') || system;
 	} catch {
 		return system;
 	}
 }
 
 export interface CodeChip {
+	/** The system and the code: unique in a list, where two systems may send the same code. */
+	key: string;
 	label: string;
 	code: string;
 	display: string | null;
@@ -117,7 +138,7 @@ export function codeChips(detail: Record<string, unknown>): CodeChip[] {
 		const k = `${full}|${code}`;
 		if (seen.has(k)) return;
 		seen.add(k);
-		out.push({ label: systemLabel(system), code, display, system });
+		out.push({ key: k, label: systemLabel(system), code, display, system });
 	};
 	add(str(detail.code_system), str(detail.code), null);
 	if (Array.isArray(detail.codes)) {
