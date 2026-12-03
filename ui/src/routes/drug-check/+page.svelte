@@ -35,6 +35,15 @@
 		meds.run(async () => (await listRecords(slug, 'medication', true)).items, slug);
 	}
 	$effect(load);
+	// An open form belongs to the profile it was opened for: another profile closes it, so a draft
+	// typed for one person is never saved to another. Before the DOM updates, so no frame shows it.
+	const profSlug = $derived(prof?.slug);
+	$effect.pre(() => {
+		void profSlug;
+		adding = false;
+		correcting = null;
+		stopping = null;
+	});
 	function saved() {
 		adding = false;
 		correcting = null;
@@ -92,7 +101,7 @@
 		</h3>
 		{#if adding && prof}
 			<!-- `more`: a name typed while the save was on its way stays in the open form -->
-			<ManualEntry profile={prof.slug} kinds={['medication']} onsaved={(_k, _id, more) => (more ? load() : saved())} oncancel={() => (adding = false)} />
+			{#key prof.slug}<ManualEntry profile={prof.slug} kinds={['medication']} onsaved={(_k, _id, more) => (more ? load() : saved())} oncancel={() => (adding = false)} />{/key}
 		{/if}
 		{#if meds.error}
 			<NotReady error={meds.error} onretry={load} />
@@ -129,7 +138,7 @@
 										><i aria-hidden="true"></i>{na ? tf('med_pgx_na', { gene: x.gene }) : `${x.gene} · ${phenotypeText(x.phenotype, t) ?? x.diplotype}`}</a
 									>
 								{/each}
-								{#each chips as c (c.label + c.code)}<span class="chip mono" title={[t('med_codes'), c.display, c.system].filter(Boolean).join(' · ')}>{c.label} {c.code}</span>{/each}
+								{#each chips as c (c.key)}<span class="chip mono" title={[t('med_codes'), c.display, c.system].filter(Boolean).join(' · ')}>{c.label} {c.code}</span>{/each}
 								<SourceChip label="" name={r.title} src={r.src} onopen={openSource} />
 							</div>{/if}
 						</div>
@@ -139,9 +148,9 @@
 						</div>{/if}
 					</div>
 					{#if correcting === r.id && prof}
-						<ManualEntry profile={prof.slug} correcting={r} onsaved={saved} oncancel={() => (correcting = null)} />
+						{#key prof.slug}<ManualEntry profile={prof.slug} correcting={r} onsaved={saved} oncancel={() => (correcting = null)} />{/key}
 					{:else if stopping === r.id && prof}
-						<ManualEntry profile={prof.slug} correcting={r} stopping onsaved={saved} oncancel={() => (stopping = null)} />
+						{#key prof.slug}<ManualEntry profile={prof.slug} correcting={r} stopping onsaved={saved} oncancel={() => (stopping = null)} />{/key}
 					{/if}
 				</div>
 			{:else}
