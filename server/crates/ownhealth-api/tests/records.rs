@@ -504,6 +504,13 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{guess}");
+    // a relapse with no end date still says so on the timeline
+    let (s, back) = add(
+        "condition",
+        json!({"text": "Migraña sintética", "onset": "2020-01-01", "clinical_status": "relapse"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{back}");
     let (s, allergy) = add(
         "allergy",
         json!({"substance": "Amoxicilina sintética", "reaction_text": null, "verification_status": "unconfirmed",
@@ -542,18 +549,20 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
     let (s, out) = add("allergy", json!({"substance": "X", "criticality": "severe"})).await?;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
 
-    for (lang, resolved, suspected, recorded) in [
+    for (lang, resolved, suspected, recorded, relapse) in [
         (
             "en",
             "confirmed · resolved, date unknown",
             "suspected, not confirmed · inactive",
             "suspected, not confirmed · resolved, date unknown · recorded on ",
+            "relapse",
         ),
         (
             "es",
             "confirmado · resuelto, fecha desconocida",
             "sospecha, sin confirmar · inactivo",
             "sospecha, sin confirmar · resuelto, fecha desconocida · registrado el ",
+            "recaída",
         ),
     ] {
         let (s, tl) = get(a, "alex", &format!("/profiles/lucia/timeline?lang={lang}")).await?;
@@ -568,6 +577,11 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
         };
         assert_eq!(detail("Bronquitis sintética"), Some(json!(resolved)), "{lang}: {tl}");
         assert_eq!(detail("Asma sintética"), Some(json!(suspected)), "{lang}: {tl}");
+        let relapsed = detail("Migraña sintética").unwrap_or_default();
+        assert!(
+            relapsed.as_str().unwrap_or_default().contains(relapse),
+            "{lang}: {relapsed}"
+        );
         let undated = detail("Sinusitis sintética").expect("a diagnosis with no onset or end date still appears");
         assert!(
             undated.as_str().unwrap_or_default().starts_with(recorded),

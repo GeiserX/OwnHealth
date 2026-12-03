@@ -220,6 +220,12 @@ test('the list says a resolved diagnosis with no date is resolved, date unknown,
 	}
 	assert.deepEqual(statusParts('condition', { clinical_status: 'inactive', verification_status: 'provisional' }), [{ k: 'me_l_inactive' }, { k: 'me_l_suspected', mark: true }]);
 	assert.deepEqual(statusParts('condition', { clinical_status: 'active', verification_status: 'confirmed' }), [{ k: 'me_l_cond_confirmed' }]);
+	for (const status of ['recurrence', 'relapse']) {
+		assert.deepEqual(statusParts('condition', { clinical_status: status, abatement: null }), [{ k: `me_l_${status}` }]);
+	}
+	assert.deepEqual(statusParts('allergy', { clinical_status: 'inactive', criticality: 'low' }), [{ k: 'me_l_inactive' }, { k: 'me_l_crit_low' }]);
+	assert.deepEqual(statusParts('allergy', { clinical_status: 'resolved' }), [{ k: 'me_l_resolved_dated' }]);
+	assert.deepEqual(statusParts('allergy', { clinical_status: 'active' }), []);
 	assert.deepEqual(statusParts('allergy', { criticality: 'high', verification_status: 'confirmed' }), [{ k: 'me_l_crit_high' }, { k: 'me_l_allergy_confirmed' }]);
 	assert.deepEqual(statusParts('allergy', { criticality: 'unable-to-assess', verification_status: 'unconfirmed' }), [{ k: 'me_l_crit_unknown' }, { k: 'me_l_suspected', mark: true }]);
 	assert.deepEqual(statusParts('allergy', { criticality: null, verification_status: 'refuted' }), [{ k: 'me_l_refuted', mark: true }]);
