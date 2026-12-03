@@ -1921,10 +1921,8 @@ async fn moving_a_fhir_bundle_to_an_existing_descendant_reuses_its_link() -> R {
     move_imported_ancestor("lucia", true).await
 }
 
-#[tokio::test]
-async fn reimporting_a_fhir_move_that_reused_a_link_does_not_duplicate_the_ancestor() -> R {
-    let a = app().await?;
-    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+async fn fhir_bundle_shared_with_lucia(a: &App) -> anyhow::Result<(Uuid, family::Member)> {
+    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(a).await?;
     let alex = a.family.profile("alex");
     let target = a.family.profile("lucia");
     let mut tx = a.db.pool.begin().await?;
@@ -1940,9 +1938,24 @@ async fn reimporting_a_fhir_move_that_reused_a_link_does_not_duplicate_the_ances
     )
     .await?;
     let existing = family::list(&mut tx, target, true).await?.pop().expect("Lucia's link");
+    let sam = a.family.user("sam");
+    let alex_user = a.family.user("alex");
+    set_grant(&mut tx, sam, alex, "caregiver", None, Some(alex_user), None).await?;
+    assert!(!family::ancestors::can_edit(&mut tx, ancestor, sam).await?);
     tx.commit().await?;
+    Ok((doc, existing))
+}
+
+#[tokio::test]
+async fn a_non_editor_can_move_and_reimport_a_fhir_bundle_without_duplicating_an_existing_link() -> R {
+    let a = app().await?;
+    let (doc, existing) = fhir_bundle_shared_with_lucia(&a).await?;
+    let target = a.family.profile("lucia");
     match_fhir_patient(&a, target).await?;
-    assign_family_bundle(&a, "alex", doc, "lucia").await?;
+    assign_family_bundle(&a, "sam", doc, "lucia").await?;
+    let moved = family::list(&mut *a.db.pool.acquire().await?, target, true).await?;
+    assert_eq!(moved.len(), 1);
+    assert_eq!((moved[0].id, moved[0].ancestor_id), (existing.id, existing.ancestor_id));
     sqlx::query("update document set flags = flags - 'import' where id = $1")
         .bind(doc)
         .execute(&a.db.pool)
@@ -1951,8 +1964,35 @@ async fn reimporting_a_fhir_move_that_reused_a_link_does_not_duplicate_the_ances
     let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &a.rt.blobs, doc).await?;
     let rows = family::list(&mut tx, target, true).await?;
     assert_eq!(rows.len(), 1, "{summary:?}");
-    assert_eq!((rows[0].id, rows[0].ancestor_id), (existing.id, Some(ancestor)));
+    assert_eq!((rows[0].id, rows[0].ancestor_id), (existing.id, existing.ancestor_id));
     assert_eq!(summary.reasons.get("duplicate"), Some(&1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_non_editor_cannot_correct_shared_facts_when_reusing_an_existing_link() -> R {
+    let a = app().await?;
+    let (doc, existing) = fhir_bundle_shared_with_lucia(&a).await?;
+    assign_family_bundle(&a, "sam", doc, "lucia").await?;
+    let item = moved_family_review(&a, doc).await?;
+    let (status, body) = send(
+        &a,
+        "sam",
+        "POST",
+        &format!("/review/{item}/accept"),
+        Some(json!({"edits": {"notes": "Reviewed against a fictional register"}})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(moved_family_review(&a, doc).await?, item);
+
+    accept_moved_family_item(&a, "sam", doc, json!({})).await?;
+    let rows = family::list(&mut *a.db.pool.acquire().await?, a.family.profile("lucia"), true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].id, rows[0].ancestor_revision),
+        (existing.id, existing.ancestor_revision)
+    );
     Ok(())
 }
 
@@ -2228,44 +2268,50 @@ async fn a_matching_fhir_move_relinks_on_auto_accept() -> R {
     Ok(())
 }
 
-#[tokio::test]
-async fn dismissing_the_last_pending_fhir_move_retires_the_ancestor_evidence() -> R {
-    ownhealth_ingest_structured::register();
+async fn close_pending_fhir_move(action: &str, closed_status: &str) -> R {
     let a = app().await?;
     let_alex_import_for_sam(&a).await?;
-    let (doc, _, _, evidence, sha) = imported_ancestor_with_evidence(&a).await?;
+    let (doc, ancestor, _, evidence, sha) = imported_ancestor_with_evidence(&a).await?;
+    // Alex holds an editor grant and loses his only descendant link when the document moves.
+    sqlx::query("update family_ancestor set created_by = $2 where id = $1")
+        .bind(ancestor)
+        .bind(a.family.user("sam"))
+        .execute(&a.db.pool)
+        .await?;
+    assign_family_bundle(&a, "alex", doc, "sam").await?;
+    let item = moved_family_review(&a, doc).await?;
+    let move_state = "select count(*) from family_ancestor_document_move where document_id = $1 and pending";
+    let editor_state = "select count(*) from family_ancestor_editor where ancestor_id = $1";
+    assert_eq!(count(&a, move_state, doc).await?, 1);
+    assert_eq!(count(&a, editor_state, ancestor).await?, 1);
+    let revoked: bool = sqlx::query_scalar("select revoked_at is not null from family_ancestor_document where id = $1")
+        .bind(evidence)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert!(!revoked, "evidence was revoked while the move was pending");
     let (status, body) = send(
         &a,
         "alex",
         "POST",
-        &format!("/documents/{doc}/assign"),
-        Some(json!({"profile": "sam"})),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&["import.fhir_bundle".into()])).await?,
-        1,
-    );
-    let (item, revoked): (Uuid, bool) = sqlx::query_as(
-        "select id, (select revoked_at is not null from family_ancestor_document where id = $2)
-         from review_item where document_id = $1 and kind = 'fhir_unmapped' and status = 'open'",
-    )
-    .bind(doc)
-    .bind(evidence)
-    .fetch_one(&a.db.pool)
-    .await?;
-    assert!(!revoked, "evidence was revoked before the pending move was dismissed");
-    let (status, body) = send(
-        &a,
-        "alex",
-        "POST",
-        &format!("/review/{item}/dismiss"),
+        &format!("/review/{item}/{action}"),
         Some(json!({"reason": "the fictional register belongs elsewhere"})),
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], closed_status);
+    assert_eq!(count(&a, move_state, doc).await?, 0);
+    assert_eq!(count(&a, editor_state, ancestor).await?, 0);
     assert_evidence_retired(&a, evidence, &sha).await
+}
+
+#[tokio::test]
+async fn dismissing_the_last_pending_fhir_move_retires_the_ancestor_evidence() -> R {
+    close_pending_fhir_move("dismiss", "dismissed").await
+}
+
+#[tokio::test]
+async fn rejecting_the_last_pending_fhir_move_revokes_unlinked_editor_grants() -> R {
+    close_pending_fhir_move("reject", "rejected").await
 }
 
 #[tokio::test]
