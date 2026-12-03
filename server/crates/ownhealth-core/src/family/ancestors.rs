@@ -323,21 +323,34 @@ pub async fn lock_profile_links_for_delete(conn: &mut PgConnection, profile: Uui
     Ok(ancestors)
 }
 
-/// Remove editor grants whose owner no longer has a current descendant link. When the last link
-/// goes, keep the historical member and revisions for provenance and retire all evidence.
-pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household: Uuid) -> Result<()> {
+/// Remove editor grants whose owner lost a current descendant link. A pending move keeps its
+/// editors and evidence, but an explicit withdrawal still revokes that descendant's grant.
+pub async fn prune_links(
+    conn: &mut PgConnection,
+    ancestors: &[Uuid],
+    household: Uuid,
+    withdrawn_editors: &[(Uuid, Uuid)],
+) -> Result<()> {
     if ancestors.is_empty() {
         return Ok(());
     }
+    let (withdrawn_ancestors, withdrawn_users): (Vec<_>, Vec<_>) = withdrawn_editors.iter().copied().unzip();
     sqlx::query(
         "delete from family_ancestor_editor e where e.ancestor_id = any($1)
-         and not exists (select 1 from family_ancestor_document_move f where f.ancestor_id = e.ancestor_id and f.pending)
+         and (
+             (e.ancestor_id, e.user_id) in (select * from unnest($2::uuid[], $3::uuid[]))
+             or not exists (
+                 select 1 from family_ancestor_document_move f where f.ancestor_id = e.ancestor_id and f.pending
+             )
+         )
          and not exists (
              select 1 from family_member m join profile p on p.id = m.profile_id
              where m.ancestor_id = e.ancestor_id and m.status = 'current' and p.user_id = e.user_id
          )",
     )
     .bind(ancestors)
+    .bind(withdrawn_ancestors)
+    .bind(withdrawn_users)
     .execute(&mut *conn)
     .await?;
     let revoked = sqlx::query_as(
@@ -486,7 +499,7 @@ pub async fn discard_document_move(conn: &mut PgConnection, ancestor: Uuid, sour
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(household) = household {
-        prune_links(conn, &[ancestor], household).await?;
+        prune_links(conn, &[ancestor], household, &[]).await?;
     }
     Ok(())
 }

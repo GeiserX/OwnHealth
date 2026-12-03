@@ -1994,6 +1994,79 @@ async fn dismissing_the_last_pending_fhir_move_retires_the_ancestor_evidence() -
 }
 
 #[tokio::test]
+async fn a_pending_fhir_move_does_not_keep_another_descendants_withdrawn_editor_grant() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let alex = a.family.user("alex");
+    let sam = a.family.user("sam");
+    let sam_profile = a.family.profile("sam");
+    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let mut conn = a.db.pool.acquire().await?;
+    let source = family::list(&mut conn, a.family.profile("alex"), true)
+        .await?
+        .pop()
+        .expect("Alex's link");
+    family::ancestors::link_descendant(
+        &mut conn,
+        &source,
+        sam_profile,
+        "GGRFTH",
+        false,
+        alex,
+        &manual(sam_profile),
+    )
+    .await?;
+    family::ancestors::set_editor(&mut conn, ancestor, alex, sam_profile, true).await?;
+    let withdrawn = family::list(&mut conn, sam_profile, true)
+        .await?
+        .pop()
+        .expect("Sam's link");
+    assert!(family::ancestors::can_edit(&mut conn, ancestor, sam).await?);
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{doc}/assign"),
+        Some(json!({"profile": "lucia"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        &a,
+        "sam",
+        "DELETE",
+        &format!("/profiles/sam/family/{}", withdrawn.id),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!family::ancestors::can_edit(&mut conn, ancestor, sam).await?);
+
+    assert_eq!(
+        ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&["import.fhir_bundle".into()])).await?,
+        1,
+    );
+    let item: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'fhir_unmapped' and status = 'open'",
+    )
+    .bind(doc)
+    .fetch_one(&mut *conn)
+    .await?;
+    let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/accept"), Some(json!({}))).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let editors: Vec<Uuid> = sqlx::query_scalar("select user_id from family_ancestor_editor where ancestor_id = $1")
+        .bind(ancestor)
+        .fetch_all(&mut *conn)
+        .await?;
+    assert_eq!(
+        editors,
+        [alex],
+        "the move keeps Alex's grant and Sam's withdrawal takes effect"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn document_retraction_locks_ancestors_in_id_order() -> R {
     use std::time::Duration;
 
