@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::Word;
 use crate::classify::fold;
 use crate::pdfium::{pdf_error, pdfium};
-use crate::textlayer::read_pdf;
+use crate::textlayer::read_pdf_page;
 
 /// The stored word layer of one page (hidden words included and marked). [] for an unknown page.
 pub async fn page_words(
@@ -43,10 +43,10 @@ pub async fn page_words(
     let words: Vec<Value> = if mime == "application/pdf" {
         let sha: Vec<u8> = row.try_get("blob_sha256")?;
         let data = blobs.get_bytes(owner, &hex::encode(sha))?;
-        let model = tokio::task::spawn_blocking(move || read_pdf(&data))
+        let page = tokio::task::spawn_blocking(move || read_pdf_page(&data, page_no))
             .await
             .map_err(|e| Error::Other(anyhow::anyhow!("PDF read panicked: {e}")))??;
-        let Some(page) = usize::try_from(page_no - 1).ok().and_then(|i| model.pages.get(i)) else {
+        let Some(page) = page else {
             return Ok(Vec::new());
         };
         page.words.iter().map(|w| w.as_dict()).collect()

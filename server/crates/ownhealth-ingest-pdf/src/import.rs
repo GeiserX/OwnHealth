@@ -638,21 +638,23 @@ async fn import_inner(
         }
     }
 
-    sqlx::query("delete from expected_test where report_document_id = $1")
-        .bind(document_id)
-        .execute(&mut *conn)
-        .await?;
-    for (_, row, locale) in ext.rows_with_locale("pending") {
-        let group = alias_group(&mut *conn, row, locale).await?;
-        sqlx::query(
-            "insert into expected_test (report_document_id, printed_name, alias_group, reason) values ($1, $2, $3, $4)",
-        )
-        .bind(document_id)
-        .bind(row.text("name"))
-        .bind(group)
-        .bind(row.text("value"))
-        .execute(&mut *conn)
-        .await?;
+    if !uncertain_visibility {
+        sqlx::query("delete from expected_test where report_document_id = $1")
+            .bind(document_id)
+            .execute(&mut *conn)
+            .await?;
+        for (_, row, locale) in ext.rows_with_locale("pending") {
+            let group = alias_group(&mut *conn, row, locale).await?;
+            sqlx::query(
+                "insert into expected_test (report_document_id, printed_name, alias_group, reason) values ($1, $2, $3, $4)",
+            )
+            .bind(document_id)
+            .bind(row.text("name"))
+            .bind(group)
+            .bind(row.text("value"))
+            .execute(&mut *conn)
+            .await?;
+        }
     }
     finish_extraction_run(&mut *conn, run_id, "done", None).await?;
     Ok(summary)
@@ -754,7 +756,8 @@ async fn store_pages(
     ext: &Extraction,
     ocr: Option<&OcrPages>,
 ) -> Result<()> {
-    let cfg = fts_config(ext.cls.language.as_deref());
+    let stored = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
+    let cfg = fts_config(stored.language.as_deref());
     for page in &ext.pdf.pages {
         let is_ocr = ocr.is_some_and(|o| o.pages.iter().any(|p| p.page_no == page.page_no));
         if ocr.is_some() && !is_ocr {
@@ -823,7 +826,7 @@ async fn update_document(
     guess: Option<Uuid>,
     sample_hash: Option<&str>,
 ) -> Result<()> {
-    let c = &ext.cls;
+    let c = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
     let mut flags: Map<String, Value> = ext.pdf.flags.clone();
     if !ext.pdf.metadata.is_empty() || !ext.pdf.annotations.is_empty() {
         let mut m: Map<String, Value> = ext.pdf.metadata.iter().map(|(k, v)| (k.clone(), json!(v))).collect();

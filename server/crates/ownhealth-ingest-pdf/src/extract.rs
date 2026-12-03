@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-9";
+pub const CODE_VERSION: &str = "b-10";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -68,6 +68,7 @@ fn has_three_digit_separator(printed: &str) -> bool {
 pub struct Extraction {
     pub pdf: PdfModel,
     pub cls: Classification,
+    pub(crate) trusted_cls: Option<Classification>,
     pub template: Option<Template>,
     pub template_score: f64,
     pub pages: Vec<PageRows>,
@@ -141,22 +142,25 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
         .flat_map(|p| p.table_text().lines().map(String::from).collect::<Vec<_>>())
         .collect();
     let table_guess = classify(&head_lines);
-    let (mut cls, fingerprint_text) = if pdf.has_uncertain_visibility() {
+    let (mut cls, trusted_cls, fingerprint_text) = if pdf.has_uncertain_visibility() {
         let trusted_lines: Vec<_> = pdf
             .pages
             .iter()
             .take(2)
             .flat_map(|p| p.text(true).lines().map(String::from).collect::<Vec<_>>())
             .collect();
-        let mut trusted = classify(&trusted_lines);
+        let trusted = classify(&trusted_lines);
         // Keep the table guess for candidate discovery. Patient, date, sample and
         // report status come from words whose visibility is established.
-        trusted.doc_type = table_guess.doc_type;
-        trusted.language = table_guess.language;
-        trusted.scores = table_guess.scores;
-        (trusted, trusted_lines.join("\n"))
+        let candidates = Classification {
+            doc_type: table_guess.doc_type,
+            language: table_guess.language,
+            scores: table_guess.scores,
+            ..trusted.clone()
+        };
+        (candidates, Some(trusted), trusted_lines.join("\n"))
     } else {
-        (table_guess, head_lines.join("\n"))
+        (table_guess, None, head_lines.join("\n"))
     };
     let (template, score) = match_template(&fingerprint_text, templates);
     if let Some(t) = template
@@ -167,6 +171,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
     let mut ext = Extraction {
         pdf,
         cls,
+        trusted_cls,
         template: template.cloned(),
         template_score: py_round3(score),
         pages: Vec::new(),

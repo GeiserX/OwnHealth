@@ -1088,12 +1088,13 @@ pub(crate) fn infer_unlabelled_table(
         .filter(|x| x - COL_MARGIN >= value_right)
         .min_by(f64::total_cmp);
     let shared_range_fits = range_x - COL_MARGIN >= value_right;
-    let shared_unit_fits = unit_x.is_none_or(|x| x <= range_x);
+    let shared_unit_fits = unit_x.is_none_or(|x| x < range_x);
     if !shared_range_fits || !shared_unit_fits {
         // The seeds look aligned but their cells overlap when projected onto common
         // boundaries. Keep the seeded rows with their own bounds and skip extrapolation.
         let rows = aligned
             .into_iter()
+            .filter(|seed| !matches!((seed.unit_x, seed.range_x), (Some(unit), Some(range)) if unit >= range))
             .flat_map(|seed| {
                 let mut cols = vec![("name".into(), seed.name_x), ("value".into(), seed.value_x)];
                 if let Some(x) = seed.unit_x {
