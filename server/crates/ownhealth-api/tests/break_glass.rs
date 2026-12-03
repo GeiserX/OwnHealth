@@ -3012,6 +3012,7 @@ async fn document_list_audits_emergency_categories_only_for_returned_rows() -> R
 async fn imported_genome_facts_require_permission_for_unfiltered_content() -> R {
     use ownhealth_core::access::{Principal, effective_permission};
     use ownhealth_core::documents::file_opens;
+    use ownhealth_core::provenance::create_src;
 
     let mut b = setup().await?;
     seed_genome(&b).await?;
@@ -3086,6 +3087,47 @@ async fn imported_genome_facts_require_permission_for_unfiltered_content() -> R 
     let mut stale_session = b.env.login(b.env.user("sam"), false, "passkey").await?;
     let stale = stale_session.get(&file).await?;
     assert_eq!((stale.status.as_u16(), stale.code()), (403, "step_up_required"));
+    b.grant_sam(
+        "viewer",
+        &[
+            "read:genome",
+            "read:genome_raw",
+            "read:sensitive",
+            "read:documents_text",
+        ],
+    )
+    .await?;
+    let page_query = "/api/profiles/alex/documents?q=sampleword";
+    let results = stale_session.get(page_query).await?;
+    assert_eq!(results.status, 200);
+    assert_eq!(results.json["items"], json!([]), "page text requires fresh step-up");
+    let metadata_search = stale_session.get("/api/profiles/alex/documents?q=genome-facts").await?;
+    assert_eq!(metadata_search.status, 200);
+    assert_eq!(metadata_search.json["items"][0]["id"], json!(doc));
+    assert!(metadata_search.json["items"][0]["snippet"].is_null());
+    let fresh_search = sam.get(page_query).await?;
+    assert_eq!(fresh_search.status, 200);
+    assert_eq!(fresh_search.json["items"][0]["id"], json!(doc));
+    assert!(fresh_search.json["items"][0]["snippet"]["text"].as_str().is_some());
+
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            page_no: Some(1),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let source = format!("/api/sources/{src}?include_text=true");
+    let stale_source = stale_session.get(&source).await?;
+    assert_eq!(stale_source.status, 200, "{:?}", stale_source.json);
+    assert!(stale_source.json["text"].is_null());
+    let fresh_source = sam.get(&source).await?;
+    assert_eq!(fresh_source.status, 200, "{:?}", fresh_source.json);
+    assert!(fresh_source.json["text"]["text"].as_str().is_some());
+
     let allowed = sam.get(&file).await?;
     assert_eq!(allowed.status, 200, "{:?}", allowed.json);
     let original: Value = serde_json::from_slice(&allowed.bytes)?;

@@ -65,6 +65,15 @@ pub fn router() -> Router<Runtime> {
 
 const GENOME_STEP_UP_SECONDS: i64 = 300;
 
+/// Page-text searches and previews can still return metadata when a login needs confirmation.
+pub(super) async fn genome_step_up_is_fresh(conn: &mut PgConnection, principal: &Principal) -> Result<bool, ApiError> {
+    match require_step_up(conn, principal, GENOME_STEP_UP_SECONDS).await {
+        Ok(()) => Ok(true),
+        Err(Error::AccessDenied { code, .. }) if code == "step_up_required" => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 const COLS: &str = "d.id, d.profile_id, d.filename, d.doc_type, d.provider_name, d.collected_at, d.pages, d.status, \
                     d.flags, d.mime, d.size_bytes, d.created_at";
 
@@ -340,7 +349,10 @@ pub async fn list_for(
     }
     let q = q.filter(|q| !q.is_empty());
     let with_text = q.is_some() && perm.has("read:documents_text");
-    let genome_text = with_text && perm.has("read:genome") && may_read_genome_document(&mut *conn, &perm).await?;
+    let genome_text = with_text
+        && perm.has("read:genome")
+        && may_read_genome_document(&mut *conn, &perm).await?
+        && genome_step_up_is_fresh(&mut *conn, principal).await?;
     // without read:sensitive, the page text of a sensitive document neither matches nor is quoted,
     // the rule visible_document applies to its file, renders and words
     let scope = scope_sql();
