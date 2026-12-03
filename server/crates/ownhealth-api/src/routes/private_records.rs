@@ -246,7 +246,10 @@ async fn list_notes(
     let perm = caller.require(&mut tx, &p, None, None).await?;
     let rows = notes::list_notes(&mut tx, &perm, &filter).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    let counts = notes::quote_counts(&mut tx, &perm, &ids).await?;
+    let allow_genome_quotes = perm.has("read:genome")
+        && !ids.is_empty()
+        && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
+    let counts = notes::quote_counts(&mut tx, &perm, &ids, allow_genome_quotes).await?;
     let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
     audit(&mut tx, &caller.0, &perm, "read", "note", &id_strings).await?;
     let items: Vec<Value> = rows
@@ -261,7 +264,9 @@ async fn get_note(State(rt): State<Runtime>, caller: Caller, Path((p, note_id)):
     let note_id = parse_uuid(&note_id, "note_id")?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, None).await?;
-    let Some(detail) = notes::get_note(&mut tx, &perm, note_id).await? else {
+    let allow_genome_quotes =
+        perm.has("read:genome") && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
+    let Some(detail) = notes::get_note(&mut tx, &perm, note_id, allow_genome_quotes).await? else {
         return Err(unknown("No such note."));
     };
     audit(&mut tx, &caller.0, &perm, "read", "note", &[note_id.to_string()]).await?;
@@ -293,7 +298,19 @@ async fn add_note(
         quotes: body.quotes,
     };
     let src = manual_src(&caller.0, perm.profile.id, "manual");
-    let detail = notes::add_note(&mut tx, &rt.blobs, &perm, &input, &src, body.supersedes).await?;
+    let allow_genome_quotes = perm.has("read:genome")
+        && !input.quotes.is_empty()
+        && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
+    let detail = notes::add_note(
+        &mut tx,
+        &rt.blobs,
+        &perm,
+        &input,
+        &src,
+        body.supersedes,
+        allow_genome_quotes,
+    )
+    .await?;
     audit(
         &mut tx,
         &caller.0,
@@ -332,6 +349,9 @@ async fn correct_note(
         quotes: body.quotes,
     };
     let src = manual_src(&caller.0, perm.profile.id, "manual");
+    let allow_genome_quotes = perm.has("read:genome")
+        && !input.quotes.is_empty()
+        && super::documents::genome_step_up_is_fresh(&mut tx, &caller.0).await?;
     let detail = notes::correct_note(
         &mut tx,
         &rt.blobs,
@@ -343,6 +363,7 @@ async fn correct_note(
             reason: &body.reason,
         },
         &src,
+        allow_genome_quotes,
     )
     .await?;
     audit(

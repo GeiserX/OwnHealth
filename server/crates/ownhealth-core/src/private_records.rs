@@ -63,8 +63,8 @@ pub const CYCLE_SYMPTOMS: [&str; 20] = [
 pub fn validate_postgres_date(field: &str, date: NaiveDate) -> Result<()> {
     // PostgreSQL's lower bound is 4713-01-01 BC Julian (-4713-11-24 proleptic Gregorian).
     // PostgreSQL also accepts every date up through chrono's maximum (+262142-12-31).
-    let min_date = NaiveDate::from_ymd_opt(-4713, 11, 24).expect("valid minimum date");
-    if date < min_date {
+    const MIN_DATE: NaiveDate = NaiveDate::from_ymd_opt(-4713, 11, 24).expect("valid minimum date");
+    if date < MIN_DATE {
         return Err(Error::Invalid(format!(
             "{field} must be within the PostgreSQL date range (4713 BC to 5874897 AD)."
         )));
@@ -157,10 +157,6 @@ impl DirectiveRow {
     pub fn is_sensitive(&self) -> bool {
         !self.sensitivity.is_empty()
     }
-
-    pub fn effective_date(&self) -> NaiveDate {
-        self.effective_on.unwrap_or_else(|| self.recorded_at.date_naive())
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -231,32 +227,21 @@ pub async fn list_directives(
          where profile_id = $1 \
            and ($2::bool or cardinality(sensitivity) = 0) \
            and ($3::text is null or directive_status = $3) \
+           and status = any($4) \
+           and ($5::date is null or coalesce(effective_on, (recorded_at at time zone 'UTC')::date) >= $5) \
+           and ($6::date is null or coalesce(effective_on, (recorded_at at time zone 'UTC')::date) <= $6) \
          order by coalesce(effective_on, (recorded_at at time zone 'UTC')::date) desc, recorded_at desc, id desc"
     );
     let mut rows: Vec<DirectiveRow> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
         .bind(perm.profile.id)
         .bind(include_sensitive)
         .bind(filter.directive_status.as_deref())
+        .bind(filter.lifecycle.statuses())
+        .bind(filter.from)
+        .bind(filter.to)
         .fetch_all(&mut *conn)
         .await?;
 
-    rows.retain(|r| {
-        if !filter.lifecycle.matches_status(&r.status) {
-            return false;
-        }
-        let day = r.effective_date();
-        if let Some(from) = filter.from
-            && day < from
-        {
-            return false;
-        }
-        if let Some(to) = filter.to
-            && day > to
-        {
-            return false;
-        }
-        true
-    });
     redact_supersedes(
         &mut *conn,
         perm,
@@ -616,30 +601,19 @@ pub async fn list_cycle_entries(
     require_sensitive_read(perm, "cycle records")?;
     let sql = format!(
         "select {CYCLE_COLS} from cycle_entry \
-         where profile_id = $1 \
+         where profile_id = $1 and status = any($2) \
+           and ($3::date is null or entry_date >= $3) \
+           and ($4::date is null or entry_date <= $4) \
          order by entry_date desc, id desc"
     );
-    let mut rows: Vec<CycleEntryRow> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+    let rows: Vec<CycleEntryRow> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
         .bind(perm.profile.id)
+        .bind(filter.lifecycle.statuses())
+        .bind(filter.from)
+        .bind(filter.to)
         .fetch_all(&mut *conn)
         .await?;
 
-    rows.retain(|r| {
-        if !filter.lifecycle.matches_status(&r.status) {
-            return false;
-        }
-        if let Some(from) = filter.from
-            && r.entry_date < from
-        {
-            return false;
-        }
-        if let Some(to) = filter.to
-            && r.entry_date > to
-        {
-            return false;
-        }
-        true
-    });
     Ok(rows)
 }
 

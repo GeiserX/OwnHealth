@@ -1666,7 +1666,7 @@ async fn concurrent_first_current_state_note_returns_conflict() -> R {
         .fetch_one(&mut *first)
         .await?;
     let perm = effective_permission(&mut first, &principal, profile_id).await?;
-    let winner = add_note(&mut first, &a.rt.blobs, &perm, &input, &src, None).await?;
+    let winner = add_note(&mut first, &a.rt.blobs, &perm, &input, &src, None, true).await?;
 
     let request = req_as(
         &a,
@@ -1780,11 +1780,11 @@ async fn note_writes_reject_cross_profile_sources() -> R {
     }))?;
     let mut seed = a.rt.pool.begin().await?;
     let perm = effective_permission(&mut seed, &principal, pid).await?;
-    let old = add_note(&mut seed, &a.rt.blobs, &perm, &input, &same, None).await?;
+    let old = add_note(&mut seed, &a.rt.blobs, &perm, &input, &same, None, true).await?;
     seed.commit().await?;
 
     let mut tx = a.rt.pool.begin().await?;
-    let add = add_note(&mut tx, &a.rt.blobs, &perm, &input, &foreign, None).await;
+    let add = add_note(&mut tx, &a.rt.blobs, &perm, &input, &foreign, None, true).await;
     tx.rollback().await?;
     let mut tx = a.rt.pool.begin().await?;
     let correct = correct_note(
@@ -1798,6 +1798,7 @@ async fn note_writes_reject_cross_profile_sources() -> R {
             reason: "Correction",
         },
         &foreign,
+        true,
     )
     .await;
     tx.rollback().await?;
@@ -3414,6 +3415,11 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
         {"text": "mg/dL,", "x0": 67, "top": 81, "x1": 97, "bottom": 89},
         {"text": "142", "x0": 11, "top": 101, "x1": 33, "bottom": 109},
         {"text": "-142", "x0": 11, "top": 121, "x1": 33, "bottom": 129},
+        {"text": "„Hb", "x0": 11, "top": 141, "x1": 33, "bottom": 149},
+        {"text": "‹Hb›…", "x0": 11, "top": 161, "x1": 40, "bottom": 169},
+        {"text": "Hb", "x0": 11, "top": 181, "x1": 33, "bottom": 189},
+        {"text": "142", "x0": 38, "top": 181, "x1": 62, "bottom": 189},
+        {"text": "4.1–5.0", "x0": 11, "top": 201, "x1": 65, "bottom": 209},
         {"text": "Invisible", "x0": 70, "top": 51, "x1": 95, "bottom": 59, "hidden": "tiny"}
     ]});
     let hash = a.rt.blobs.put_bytes(
@@ -3443,6 +3449,7 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
         ([10, 80, 99, 90], "Hb 142 mg/dL"),
         ([10, 100, 35, 110], "42"),
         ([10, 120, 35, 130], "142"),
+        ([10, 200, 70, 210], "4.1"),
     ] {
         // Creation accepts the same quote shape, without a correction reason.
         let mut create = payload(bbox, quote);
@@ -3459,6 +3466,10 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
         ([37, 80, 64, 90], "142", "142*"),
         ([66, 80, 99, 90], "mg/dL", "mg/dL,"),
         ([10, 80, 99, 90], "Hb 142* mg/dL", "Hb: 142* mg/dL,"),
+        ([10, 140, 35, 150], "Hb", "„Hb"),
+        ([10, 160, 42, 170], "Hb", "‹Hb›…"),
+        ([10, 180, 65, 190], "Hb 142.", "Hb 142"),
+        ([10, 180, 65, 190], "„Hb 142…", "Hb 142"),
     ] {
         let mut create = payload(bbox, requested);
         create.as_object_mut().expect("object").shift_remove("reason");
@@ -3656,7 +3667,7 @@ async fn note_quote_locks_its_document_until_the_note_commits() -> R {
     let src = SrcRef::New(SrcIn::manual(Some(user_id)));
     let mut writer = a.rt.pool.begin().await?;
     let perm = effective_permission(&mut writer, &principal, profile_id).await?;
-    let saved = add_note(&mut writer, &a.rt.blobs, &perm, &input, &src, None).await?;
+    let saved = add_note(&mut writer, &a.rt.blobs, &perm, &input, &src, None, true).await?;
     assert_eq!(saved.quotes.len(), 1);
 
     // FOR NO KEY UPDATE conflicts with the resolver's share lock, but not with the foreign key's
