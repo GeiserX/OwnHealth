@@ -1981,7 +1981,14 @@ async fn dismissing_the_last_pending_fhir_move_retires_the_ancestor_evidence() -
     .fetch_one(&a.db.pool)
     .await?;
     assert!(!revoked, "evidence was revoked before the pending move was dismissed");
-    let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/dismiss"), Some(json!({}))).await?;
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/review/{item}/dismiss"),
+        Some(json!({"reason": "the fictional register belongs elsewhere"})),
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_evidence_retired(&a, evidence, &sha).await
 }
