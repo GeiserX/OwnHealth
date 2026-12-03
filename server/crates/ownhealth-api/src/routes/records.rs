@@ -1325,19 +1325,29 @@ async fn manual_observation(
         }
         None => {
             // the same fact already stored (as level 3 finds it for an import): cite this entry as one
-            // more source of it, instead of storing a second copy
+            // more source of it, instead of storing a second copy. Only a current row of the same
+            // precision that the caller may read is reused; anything else is stored as before.
             let time_known = body.effective_precision == EffectivePrecision::Exact;
-            match ownhealth_core::dedup::match_observation(&mut tx, &obs, None, time_known).await? {
+            let same = match ownhealth_core::dedup::match_observation(&mut tx, &obs, None, time_known).await? {
                 ownhealth_core::dedup::ObservationMatch::Same { observation_id } => {
-                    let src_id = create_src(&mut tx, &src_in).await?;
-                    ownhealth_core::dedup::link_observation(&mut tx, observation_id, &src_id, None).await?;
-                    linked = true;
-                    ownhealth_core::observations::Committed {
-                        id: observation_id,
-                        src_id,
-                    }
+                    get_observation(&mut tx, observation_id).await?.filter(|row| {
+                        let scope = category_scope(&row.category);
+                        row.status == "current"
+                            && row.effective_precision == body.effective_precision.as_str()
+                            && perm.has(scope)
+                            && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
+                    })
                 }
-                _ => {
+                _ => None,
+            };
+            match same {
+                Some(row) => {
+                    let src_id = create_src(&mut tx, &src_in).await?;
+                    ownhealth_core::dedup::link_observation(&mut tx, row.id, &src_id, None).await?;
+                    linked = true;
+                    ownhealth_core::observations::Committed { id: row.id, src_id }
+                }
+                None => {
                     commit_observation(
                         &mut tx,
                         &obs,

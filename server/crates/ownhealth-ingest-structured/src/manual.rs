@@ -490,9 +490,23 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
         None => {
             // the same fact already stored: cite this entry as one more source, as an import does.
             // A value stored at midnight UTC reads as date-only, as the matcher reads stored rows.
+            // Only a current row stored with the same (unspecified) precision is reused.
             let time_known = m.effective_at.with_timezone(&Utc).time() != chrono::NaiveTime::MIN;
-            match ownhealth_core::dedup::match_observation(&mut *conn, &obs, None, time_known).await? {
+            let same = match ownhealth_core::dedup::match_observation(&mut *conn, &obs, None, time_known).await? {
                 ownhealth_core::dedup::ObservationMatch::Same { observation_id } => {
+                    ownhealth_core::observations::get_observation(&mut *conn, observation_id)
+                        .await?
+                        .filter(|row| {
+                            row.status == "current"
+                                && row.effective_precision
+                                    == ownhealth_core::observations::EffectivePrecision::Unspecified.as_str()
+                        })
+                        .map(|row| row.id)
+                }
+                _ => None,
+            };
+            match same {
+                Some(observation_id) => {
                     let src_id = ownhealth_core::provenance::create_src(&mut *conn, &src_in).await?;
                     ownhealth_core::dedup::link_observation(&mut *conn, observation_id, &src_id, None).await?;
                     Committed {
@@ -500,7 +514,7 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
                         src_id,
                     }
                 }
-                _ => {
+                None => {
                     commit_observation(
                         &mut *conn,
                         &obs,

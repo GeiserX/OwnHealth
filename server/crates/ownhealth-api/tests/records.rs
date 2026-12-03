@@ -2300,3 +2300,66 @@ async fn the_same_result_typed_twice_is_linked_not_stored_again() -> R {
     assert_eq!(second["linked"], true);
     Ok(())
 }
+
+#[tokio::test]
+async fn only_a_current_row_of_the_same_precision_takes_a_repeated_entry() -> R {
+    let a = app().await?;
+    let base = json!({"name": "Synthetic marker", "value": "4,2", "unit": "mg/dL"});
+    // a date-only entry is stored at noon UTC: an exact time at that instant is another fact
+    let (s, dated) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        merge(&base, json!({"date": "2026-03-02"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{dated}");
+    let exact = merge(&base, json!({"effective_at": "2026-03-02T12:00:00+00:00"}));
+    let (s, timed) = post(&a, "alex", "/profiles/alex/manual-observations", exact.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{timed}");
+    assert!(timed.get("linked").is_none(), "{timed}");
+    assert_ne!(timed["id"], dated["id"]);
+    // a provisional row is not reused: the typed value is stored as current
+    let mut tx = a.rt.pool.begin().await?;
+    // rows are immutable; the test bypasses the trigger to plant a provisional row
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set status = 'provisional' where id = $1")
+        .bind(serde_json::from_value::<Uuid>(timed["id"].clone())?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (s, again) = post(&a, "alex", "/profiles/alex/manual-observations", exact).await?;
+    assert_eq!(s, StatusCode::CREATED, "{again}");
+    assert!(again.get("linked").is_none(), "{again}");
+    assert_eq!(again["status"], "current");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_entry_never_reuses_a_row_the_writer_cannot_read() -> R {
+    let a = app().await?;
+    let body = json!({
+        "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/carmen/manual-observations", body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    // the stored row turns sensitive; alex writes here without read:sensitive
+    let mut tx = a.rt.pool.begin().await?;
+    // rows are immutable; the test bypasses the trigger to plant a sensitive row
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set sensitivity = '{reproductive}' where id = $1")
+        .bind(serde_json::from_value::<Uuid>(first["id"].clone())?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (s, second) = post(&a, "alex", "/profiles/carmen/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    assert!(second.get("linked").is_none(), "{second}");
+    assert_ne!(second["id"], first["id"]);
+    Ok(())
+}
