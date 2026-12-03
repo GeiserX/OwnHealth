@@ -17,6 +17,7 @@ export interface FamilyCondition {
 
 export interface FamilyMember {
 	id: Uuid;
+	shared_revision: Uuid | null;
 	relationship: string;
 	display_name: string | null;
 	/** The name to show: the one recorded, else the linked profile's when the caller can read it. */
@@ -164,6 +165,8 @@ export interface FamilyShares {
 /** A new version: the whole relative. `linked_profile` absent keeps the link, null removes it. */
 export interface MemberIn {
 	relationship: string;
+	/** The revision shown by the form, required when editing a shared relative. */
+	shared_revision?: Uuid;
 	display_name?: string | null;
 	sex_at_birth?: Sex | null;
 	born_year?: number | null;
