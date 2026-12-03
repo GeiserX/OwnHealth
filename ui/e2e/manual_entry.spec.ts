@@ -375,6 +375,51 @@ for (const lang of ['en', 'es'] as const) {
 	});
 }
 
+test('a medicine name typed while the save is on its way stays in the form', async ({ page }) => {
+	await page.goto('/timeline?lang=es');
+	const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
+	const open = card.getByRole('button', { name: 'Añadir a mano' });
+	const dialog = page.getByRole('dialog');
+	const name = dialog.getByLabel('Medicamento o suplemento');
+	const save = dialog.getByRole('button', { name: 'Guardar', exact: true });
+	const endpoint = '**/api/profiles/lucia/records/medication';
+	const posted = (r: import('@playwright/test').Response) => r.url().endsWith('/api/profiles/lucia/records/medication') && r.request().method() === 'POST';
+
+	// control: with nothing typed during the save, the form resets and the dialog closes
+	await open.click();
+	await name.fill('Synthetic Medicine Control');
+	let done = page.waitForResponse(posted);
+	await save.click();
+	expect((await done).ok()).toBe(true);
+	await expect(dialog).toBeHidden();
+
+	await open.click();
+	await name.fill('Synthetic Medicine One');
+	let release = () => {};
+	const held = new Promise<void>((resolve) => (release = resolve));
+	await page.route(endpoint, async (route) => {
+		if (route.request().method() === 'POST') await held;
+		await route.continue();
+	});
+	done = page.waitForResponse(posted);
+	try {
+		await save.click();
+		await expect(save).toBeDisabled();
+		await name.fill('Synthetic Medicine Two');
+	} finally {
+		release();
+	}
+	expect((await done).ok()).toBe(true);
+	await expect(save).toBeEnabled();
+	// the late edit is kept as a new draft, and the first medicine is stored as sent
+	await expect(dialog).toBeVisible();
+	await expect(name).toHaveValue('Synthetic Medicine Two');
+	const names = (await meds(page)).map((m) => m.detail.name);
+	expect(names).toContain('Synthetic Medicine One');
+	expect(names).toContain('Synthetic Medicine Control');
+	expect(names).not.toContain('Synthetic Medicine Two');
+});
+
 for (const [lang, width] of [['en', 390], ['es', 390], ['en', 1920]] as const) {
 	test('wide event labels that collide move below the chart (' + lang + ', ' + width + ' px)', async ({ page }) => {
 		await page.setViewportSize({ width, height: width === 390 ? 844 : 1080 });
