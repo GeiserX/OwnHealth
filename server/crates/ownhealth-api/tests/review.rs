@@ -2009,6 +2009,15 @@ async fn test_document_identity_locks_destination_profile_and_grant_before_docum
 
 #[tokio::test]
 async fn assignment_retries_when_the_old_source_grant_disappears() -> R {
+    assignment_retries_after_owner_and_grant_change(false).await
+}
+
+#[tokio::test]
+async fn assignment_retries_when_the_owner_changes_during_the_initial_grant_check() -> R {
+    assignment_retries_after_owner_and_grant_change(true).await
+}
+
+async fn assignment_retries_after_owner_and_grant_change(pause_initial_grant_check: bool) -> R {
     ownhealth_ingest_pdf::register();
     let a = app().await?;
     let actor = a.family.user("alex");
@@ -2025,6 +2034,12 @@ async fn assignment_retries_when_the_old_source_grant_disappears() -> R {
     setup.commit().await?;
 
     let mut competing = a.rt.pool.begin().await?;
+    if pause_initial_grant_check {
+        // The first grant check reaches this table after reading the committed owner.
+        sqlx::query("lock table profile_grant in access exclusive mode")
+            .execute(&mut *competing)
+            .await?;
+    }
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
         .bind(source)
         .fetch_one(&mut *competing)

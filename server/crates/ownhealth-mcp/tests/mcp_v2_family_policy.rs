@@ -2017,3 +2017,57 @@ async fn a_living_status_correction_must_clear_the_death_place() -> R {
     assert_eq!(rows["data"]["items"][0]["fields"]["deceased"], false);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() -> anyhow::Result<()> {
+    let w = world().await?;
+    let sam = w.pid("sam");
+    let alex = w.pid("alex");
+    let actor = w.user("sam");
+    let mut input = MemberIn::new(sam, "MGRMTH");
+    input.deceased = true;
+    input.conditions.push(FamilyCondition {
+        kind: "cancer_ovary".into(),
+        ..FamilyCondition::default()
+    });
+    let mut conn = w.db.pool.acquire().await?;
+    let created = family::ancestors::create(&mut conn, &input, &manual_src(sam), "person", Some(actor)).await?;
+    let relative = family::get(&mut conn, created.id).await?.context("Sam's relative")?;
+    family::ancestors::link_descendant(&mut conn, &relative, alex, "MGRMTH", false, actor, &manual_src(alex)).await?;
+    let token = w
+        .token(Tok {
+            scopes: scopes(&["read:records"]),
+            profiles: vec!["alex"],
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&token).await?;
+    let args = json!({"profile": "alex", "view": "patterns", "limit": 100});
+    let before = family_view(&client, args.clone()).await?;
+    assert!(
+        before["data"]["items"]
+            .as_array()
+            .context("patterns")?
+            .iter()
+            .any(|item| item["code"] == "fam.hboc" && item["src"].is_string()),
+        "{before}"
+    );
+
+    input.notes = Some("Synthetic note correction.".into());
+    let revision = family::ancestors::correct(&mut conn, &relative, &input, actor).await?;
+    let restricted_src: String = sqlx::query_scalar("select src_id from family_ancestor_revision where id = $1")
+        .bind(revision)
+        .fetch_one(&mut *conn)
+        .await?;
+    let after = family_view(&client, args).await?;
+    let pattern = after["data"]["items"]
+        .as_array()
+        .context("patterns")?
+        .iter()
+        .find(|item| item["code"] == "fam.hboc")
+        .context("the visible relative still matches")?;
+    assert!(pattern["src"].is_null(), "{pattern}");
+    assert_eq!(pattern["based_on"], json!([]), "{pattern}");
+    assert!(!after.to_string().contains(&restricted_src));
+    Ok(())
+}
