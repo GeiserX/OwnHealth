@@ -12,8 +12,23 @@ alter table family_member
 
 -- Lifecycle rules apply to clinical edits. Backfill the representation without adding versions.
 alter table family_member disable trigger family_member_lifecycle;
-update family_member set born_date = lpad(born_year::text, 4, '0'), born_precision = 'year'
-where born_year is not null;
+with dates as (
+  select id, lpad(born_year::text, 4, '0') as year, fhir->>'bornDate' as received
+  from family_member where born_year is not null
+), recovered as (
+  select id, case
+    when left(received, 4) = year and (
+      received ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'
+      or (received ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' and pg_input_is_valid(received, 'date'))
+    ) then received
+    else year
+  end as born
+  from dates
+)
+update family_member m set
+  born_date = r.born,
+  born_precision = case length(r.born) when 10 then 'day' when 7 then 'month' else 'year' end
+from recovered r where m.id = r.id;
 alter table family_member enable trigger family_member_lifecycle;
 
 create table family_member_document (
@@ -32,11 +47,13 @@ create table family_ancestor (
   revision_id uuid
 );
 create index on family_ancestor (household_id);
+create index on family_ancestor (created_by);
 create table family_ancestor_editor (
   ancestor_id uuid not null references family_ancestor on delete cascade,
   user_id uuid not null references app_user on delete cascade,
   primary key (ancestor_id, user_id)
 );
+create index on family_ancestor_editor (user_id);
 create table family_ancestor_revision (
   id uuid primary key default gen_random_uuid(),
   ancestor_id uuid not null references family_ancestor on delete cascade,
@@ -46,17 +63,22 @@ create table family_ancestor_revision (
     and not (facts ?| array['profile_id', 'relationship', 'fhir', 'linked_profile', 'deceased'])
   ),
   changed_by uuid references app_user on delete set null,
+  src_id text references src on delete set null,
   received_fhir jsonb,
   recorded_at timestamptz not null default now(),
   unique (ancestor_id, id),
   foreign key (ancestor_id, previous_id) references family_ancestor_revision (ancestor_id, id)
 );
 create index on family_ancestor_revision (ancestor_id, recorded_at desc, id);
+create index on family_ancestor_revision (ancestor_id, previous_id);
+create index on family_ancestor_revision (changed_by);
+create index on family_ancestor_revision (src_id);
 alter table family_ancestor add foreign key (id, revision_id)
   references family_ancestor_revision (ancestor_id, id) deferrable initially deferred;
 
 -- The existing family_member id remains the versioned, profile-specific endpoint of the pedigree.
 alter table family_member add column ancestor_id uuid references family_ancestor;
+create index on family_member (ancestor_id);
 create unique index family_member_current_ancestor
   on family_member (profile_id, ancestor_id) where ancestor_id is not null and status = 'current';
 alter table family_member add constraint family_member_ancestor_has_no_private_facts
@@ -83,50 +105,12 @@ create table family_ancestor_document (
   check ((ancestor_id is null) <> (staged_profile_id is null))
 );
 create index on family_ancestor_document (ancestor_id, created_at, id);
-create index on family_ancestor_document (staged_profile_id, uploaded_by) where ancestor_id is null;
+create index on family_ancestor_document (staged_profile_id, uploaded_by, created_at desc, id);
+create index on family_ancestor_document (uploaded_by);
+create index on family_ancestor_document (blob_sha256);
 
--- Legacy deceased relatives without a personal profile become shared records with one link.
--- A name match is not proof that two households recorded the same person.
-alter table family_member disable trigger family_member_lifecycle;
-do $$
-declare
-  old record;
-  anchor uuid;
-  revision uuid;
-begin
-  for old in
-    select m.*, p.household_id, coalesce(p.user_id, (
-      select g.user_id from profile_grant g where g.profile_id = p.id
-      and g.role in ('owner', 'guardian') and not g.break_glass
-      and (g.expires_at is null or g.expires_at > now())
-      order by g.granted_at, g.user_id limit 1
-    )) as user_id
-    from family_member m join profile p on p.id = m.profile_id
-    where m.deceased and m.status = 'current'
-    and not exists (select 1 from family_member_link l where l.family_member_id = m.id)
-  loop
-    insert into family_ancestor (household_id, created_by, created_at)
-      values (old.household_id, old.user_id, old.recorded_at) returning id into anchor;
-    insert into family_ancestor_revision (ancestor_id, facts, recorded_at, received_fhir)
-      values (anchor, jsonb_build_object(
-        'display_name', old.display_name, 'sex_at_birth', old.sex_at_birth,
-        'born_year', old.born_year, 'born_date', old.born_date, 'born_precision', old.born_precision,
-        'born_place', old.born_place, 'death_age', old.death_age,
-        'death_date', old.death_date, 'death_precision', old.death_precision,
-        'death_place', old.death_place, 'notes', old.notes, 'conditions', old.conditions,
-        'sensitivity', old.sensitivity
-      ), old.recorded_at, old.fhir) returning id into revision;
-    update family_ancestor set revision_id = revision where id = anchor;
-    update family_member set ancestor_id = anchor, display_name = null, sex_at_birth = null,
-      born_year = null, born_date = null, born_precision = null, born_place = null,
-      death_age = null, death_date = null, death_precision = null, death_place = null,
-      notes = null, conditions = '[]', sensitivity = '{}',
-      fhir = jsonb_build_object('resourceType', 'FamilyMemberHistory', 'status', 'completed', 'deceasedBoolean', true)
-      where id = old.id;
-  end loop;
-end;
-$$;
-alter table family_member enable trigger family_member_lifecycle;
+-- Existing relatives stay profile-local until an editor explicitly shares them.
+-- This preserves their editable relationship, living status, and received FHIR.
 
 -- Sources and edges use the current shared sensitivity and membership as well as old local tags.
 create view family_member_access as
@@ -138,3 +122,16 @@ from family_member m
 join profile p on p.id = m.profile_id
 left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
 left join family_ancestor_revision r on r.id = a.revision_id;
+
+create view family_ancestor_revision_access as
+select r.src_id, s.profile_id,
+  coalesce(jsonb_array_length(r.facts->'sensitivity') > 0, true)
+    or coalesce(jsonb_array_length(current_revision.facts->'sensitivity') > 0, true) as sensitive,
+  m.id is null as unavailable
+from family_ancestor_revision r
+join src s on s.id = r.src_id
+join family_ancestor a on a.id = r.ancestor_id
+left join family_ancestor_revision current_revision on current_revision.id = a.revision_id
+left join profile p on p.id = s.profile_id and p.household_id = a.household_id
+left join family_member m on m.ancestor_id = a.id and m.profile_id = p.id and m.status = 'current'
+where s.profile_id is not null;

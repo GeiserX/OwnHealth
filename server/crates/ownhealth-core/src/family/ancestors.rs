@@ -9,7 +9,7 @@ use super::{Member, MemberIn, add_version};
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueueOptions, enqueue};
 use crate::observations::Committed;
-use crate::provenance::SrcRef;
+use crate::provenance::{SrcIn, SrcRef, ensure_src};
 
 pub const FHIR_TAG: &str = "urn:ownhealth:shared-ancestor";
 
@@ -48,10 +48,11 @@ pub async fn hydrate(conn: &mut PgConnection, member: &mut Member, cutoff: Optio
     let Some(ancestor) = member.ancestor_id else {
         return Ok(true);
     };
-    let row: Option<(Uuid, Value)> = sqlx::query_as(
-        "select r.id, r.facts from family_ancestor a
+    let row: Option<(Uuid, Value, Option<String>)> = sqlx::query_as(
+        "select r.id, r.facts, s.id from family_ancestor a
          join profile p on p.id = $2 and a.household_id = p.household_id
          join family_ancestor_revision r on r.ancestor_id = a.id
+         left join src s on s.id = r.src_id and s.profile_id = p.id
          where a.id = $1 and (($3::timestamptz is null and r.id = a.revision_id) or r.recorded_at <= $3)
          order by r.recorded_at desc, (r.id = a.revision_id) desc, r.id desc limit 1",
     )
@@ -60,14 +61,27 @@ pub async fn hydrate(conn: &mut PgConnection, member: &mut Member, cutoff: Optio
     .bind(cutoff)
     .fetch_optional(conn)
     .await?;
-    let Some((revision, mut value)) = row else {
+    let Some((revision, value, source)) = row else {
         return Ok(false);
     };
+    apply_revision(member, revision, value, source)?;
+    Ok(true)
+}
+
+pub(super) fn apply_revision(
+    member: &mut Member,
+    revision: Uuid,
+    mut value: Value,
+    source: Option<String>,
+) -> Result<()> {
     value["profile_id"] = serde_json::json!(member.profile_id);
     value["relationship"] = serde_json::json!(member.relationship);
     value["deceased"] = serde_json::json!(true);
     let stored: MemberIn = serde_json::from_value(value)?;
     member.ancestor_revision = Some(revision);
+    if let Some(source) = source {
+        member.src_id = source;
+    }
     member.display_name = stored.display_name;
     member.sex_at_birth = stored.sex_at_birth;
     member.born_year = stored.born_year;
@@ -81,7 +95,7 @@ pub async fn hydrate(conn: &mut PgConnection, member: &mut Member, cutoff: Optio
     member.notes = stored.notes;
     member.conditions = Json(stored.conditions);
     member.sensitivity = stored.sensitivity;
-    Ok(true)
+    Ok(())
 }
 
 pub async fn can_edit(conn: &mut PgConnection, ancestor: Uuid, user: Uuid) -> Result<bool> {
@@ -105,12 +119,15 @@ async fn write_revision(
     user: Option<Uuid>,
     previous: Option<Uuid>,
     member: &MemberIn,
+    source: Option<&str>,
 ) -> Result<Uuid> {
     let revision: Uuid = sqlx::query_scalar(
-        "insert into family_ancestor_revision (ancestor_id, previous_id, facts, changed_by, received_fhir, recorded_at)
-         values ($1, $2, $3, $4, $5,
-             greatest(clock_timestamp(), (select recorded_at + interval '1 microsecond'
-                                          from family_ancestor_revision where id = $2)))
+        "insert into family_ancestor_revision
+            (ancestor_id, previous_id, facts, changed_by, received_fhir, recorded_at, src_id)
+         select $1, $2, $3, $4, coalesce($5, previous.received_fhir),
+                greatest(clock_timestamp(), previous.recorded_at + interval '1 microsecond'), $6
+         from (values ($2::uuid)) as parent(id)
+         left join family_ancestor_revision previous on previous.id = parent.id
          returning id",
     )
     .bind(ancestor)
@@ -118,6 +135,7 @@ async fn write_revision(
     .bind(facts(member)?)
     .bind(user)
     .bind(&member.fhir)
+    .bind(source)
     .fetch_one(&mut *conn)
     .await?;
     sqlx::query("update family_ancestor set revision_id = $2 where id = $1")
@@ -190,7 +208,7 @@ async fn create_record(
             .bind(actor)
             .fetch_one(&mut *tx)
             .await?;
-    write_revision(&mut tx, id, actor, None, &member).await?;
+    write_revision(&mut tx, id, actor, None, &member, None).await?;
     if let Some((old, reason)) = replaces {
         crate::lifecycle::lock_current(&mut tx, super::TABLE, old).await?;
         crate::lifecycle::mark_superseded(&mut tx, super::TABLE, old, Some(reason)).await?;
@@ -213,6 +231,21 @@ async fn create_record(
 }
 
 pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn, actor: Uuid) -> Result<Uuid> {
+    let source = SrcRef::New(SrcIn {
+        profile_id: Some(current.profile_id),
+        ..SrcIn::manual(Some(actor))
+    });
+    Ok(correct_from(conn, current, input, actor, &source).await?.0)
+}
+
+/// Record the correction and its source together, keeping the descendant's original link intact.
+pub async fn correct_from(
+    conn: &mut PgConnection,
+    current: &Member,
+    input: &MemberIn,
+    actor: Uuid,
+    source: &SrcRef,
+) -> Result<(Uuid, String)> {
     let ancestor = current.ancestor_id.ok_or_else(unknown)?;
     let mut input = input.clone();
     input.deceased = true;
@@ -226,7 +259,7 @@ pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn
     let household = lock_profile(&mut tx, current.profile_id).await?;
     let previous = sqlx::query_scalar::<_, Uuid>(
         "select a.revision_id from family_ancestor a join family_member m on m.ancestor_id = a.id
-         where a.id = $1 and a.household_id = $2 and m.id = $3 and m.status = 'current' for update of a",
+         where a.id = $1 and a.household_id = $2 and m.id = $3 and m.status = 'current' for no key update of a",
     )
     .bind(ancestor)
     .bind(household)
@@ -240,9 +273,10 @@ pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn
     if current.ancestor_revision != Some(previous) {
         return Err(Error::Lifecycle("the shared relative has changed".into()));
     }
-    let revision = write_revision(&mut tx, ancestor, Some(actor), Some(previous), &input).await?;
+    let source = ensure_src(&mut tx, source, Some(current.profile_id)).await?;
+    let revision = write_revision(&mut tx, ancestor, Some(actor), Some(previous), &input, Some(&source)).await?;
     tx.commit().await?;
-    Ok(revision)
+    Ok((revision, source))
 }
 
 /// Serialize changes to shared evidence and descendant links after locking any affected profiles.
@@ -257,8 +291,13 @@ pub async fn lock(conn: &mut PgConnection, ancestors: &[Uuid]) -> Result<()> {
 }
 
 /// Lock a profile and its shared ancestors before removing its family member rows.
-pub async fn lock_profile_links(conn: &mut PgConnection, profile: Uuid) -> Result<Vec<Uuid>> {
-    lock_profile(&mut *conn, profile).await?;
+pub async fn lock_profile_links_for_delete(conn: &mut PgConnection, profile: Uuid) -> Result<Vec<Uuid>> {
+    // DELETE needs FOR UPDATE. Take it before acquiring any dependent row locks.
+    sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for update")
+        .bind(profile)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(unknown)?;
     let ancestors: Vec<Uuid> = sqlx::query_scalar(
         "select ancestor_id from family_member where profile_id = $1 and status = 'current' and ancestor_id is not null",
     )
@@ -483,15 +522,24 @@ async fn member_document(
     .await?)
 }
 
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub struct StagedDocument {
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub document: super::FamilyDocument,
+    #[serde(skip_serializing)]
+    pub created_at: DateTime<Utc>,
+}
+
 pub async fn staged_documents(
     conn: &mut PgConnection,
     profile: Uuid,
     actor: Uuid,
     sensitive: bool,
     cutoff: Option<DateTime<Utc>>,
-) -> Result<Vec<super::FamilyDocument>> {
+) -> Result<Vec<StagedDocument>> {
     Ok(sqlx::query_as(
-        "select id, filename, null::timestamptz as collected_at
+        "select id, filename, null::timestamptz as collected_at, created_at
          from family_ancestor_document where staged_profile_id = $1 and uploaded_by = $2
          and revoked_at is null and ($3 or not sensitivity)
          and ($4::timestamptz is null or created_at <= $4) order by created_at desc, id",

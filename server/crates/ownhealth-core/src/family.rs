@@ -1140,20 +1140,45 @@ pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: Option<Dat
 /// The current relatives of a profile, oldest first. Rows with a sensitivity tag only with
 /// `include_sensitive`.
 pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: bool) -> Result<Vec<Member>> {
+    #[derive(sqlx::FromRow)]
+    struct ListedMember {
+        #[sqlx(flatten)]
+        member: Member,
+        revision_id: Option<Uuid>,
+        revision_facts: Option<Value>,
+        revision_source: Option<String>,
+    }
+
     let sql = format!(
-        "select {MEMBER_COLUMNS} from family_member m left join family_member_link l on l.family_member_id = m.id \
-         where m.profile_id = $1 and m.status = 'current' and ($2 or m.sensitivity = '{{}}') \
+        "select {MEMBER_COLUMNS}, r.id as revision_id, r.facts as revision_facts, s.id as revision_source
+         from family_member m left join family_member_link l on l.family_member_id = m.id
+         join profile p on p.id = m.profile_id
+         left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
+         left join family_ancestor_revision r on r.id = a.revision_id and r.ancestor_id = a.id
+         left join src s on s.id = r.src_id and s.profile_id = p.id
+         where m.profile_id = $1 and m.status = 'current' and ($2 or m.sensitivity = '{{}}')
          order by m.recorded_at, m.id"
     );
-    let rows = sqlx::query_as::<_, Member>(sqlx::AssertSqlSafe(sql))
+    let rows = sqlx::query_as::<_, ListedMember>(sqlx::AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(include_sensitive)
         .fetch_all(&mut *conn)
         .await?;
     let mut visible = Vec::with_capacity(rows.len());
-    for mut row in rows {
-        if ancestors::hydrate(conn, &mut row, None).await? && (include_sensitive || row.sensitivity.is_empty()) {
-            visible.push(row);
+    for ListedMember {
+        mut member,
+        revision_id,
+        revision_facts,
+        revision_source,
+    } in rows
+    {
+        if let Some((revision, facts)) = revision_id.zip(revision_facts) {
+            ancestors::apply_revision(&mut member, revision, facts, revision_source)?;
+        } else if member.ancestor_id.is_some() {
+            continue;
+        }
+        if include_sensitive || member.sensitivity.is_empty() {
+            visible.push(member);
         }
     }
     Ok(visible)

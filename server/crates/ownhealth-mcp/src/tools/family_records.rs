@@ -1,6 +1,7 @@
 //! Family history read tool (`get_family_history`) and reviewed write providers
 //! (`family_member`, `family_edge`) for MCP v2 (docs/design/mcp-v2.md, lane D).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
@@ -96,6 +97,7 @@ fn unknown_record() -> ToolError {
 struct VisibleMemberRow {
     #[sqlx(flatten)]
     member: Member,
+    link_src_id: String,
     src_kind: String,
 }
 
@@ -106,7 +108,7 @@ async fn load_member_candidates(
     include_sensitive: bool,
 ) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
     let candidates = sqlx::query_as::<_, VisibleMemberRow>(sqlx::AssertSqlSafe(format!(
-        "select {}, s.kind as src_kind
+        "select {}, m.src_id as link_src_id, s.kind as src_kind
          from family_member m \
          join family_member_access visible on visible.id = m.id
          join src s on s.id = m.src_id \
@@ -128,6 +130,12 @@ async fn load_member_candidates(
         if ancestors::hydrate(conn, &mut candidate.member, Some(cutoff)).await?
             && (include_sensitive || candidate.member.sensitivity.is_empty())
         {
+            if candidate.member.src_id != candidate.link_src_id {
+                candidate.src_kind = sqlx::query_scalar("select kind from src where id = $1")
+                    .bind(&candidate.member.src_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            }
             visible.push(candidate);
         }
     }
@@ -188,14 +196,19 @@ fn member_version(secret: &str, principal: &access::Principal, row: &Member) -> 
     }
 }
 
+fn evidence_handle(secret: &str, principal: &access::Principal, id: Uuid) -> String {
+    v2::record_handle(secret, principal, "family_ancestor_document", id)
+}
+
 fn member_view(
     row: &VisibleMemberRow,
     handle: &str,
     version: String,
-    mode: &str,
+    call: &Call<'_>,
     linked_handles: &HashMap<Uuid, String>,
     documents: &[family::FamilyDocument],
 ) -> ToolResult<Value> {
+    let mode = call.mode.as_str();
     let m = &row.member;
     let origin = source::origin_for_kind(Some(&row.src_kind));
     let linked_handle = m.linked_profile_id.and_then(|id| linked_handles.get(&id));
@@ -274,7 +287,7 @@ fn member_view(
             for document in documents {
                 let label_date = (mode == "full").then_some(document.collected_at).flatten();
                 let id = if m.ancestor_id.is_some() {
-                    document.id.to_string()
+                    evidence_handle(&call.rt.settings.secret_key, call.principal, document.id)
                 } else {
                     doc_handle(document.id, label_date)
                 };
@@ -310,15 +323,22 @@ fn pick_lang(obj: &Value, lang: &str) -> String {
 async fn gate_family_rows<T>(
     call: &mut Call<'_>,
     mut rows: Vec<T>,
-    source: impl Fn(&T) -> &str,
+    sources: impl Fn(&T) -> (&str, Option<&str>),
 ) -> ToolResult<(Vec<T>, Withheld)> {
     let perm = call.perm()?.clone();
     let policy = call.gate()?;
-    let ids: Vec<String> = rows.iter().map(|row| source(row).to_owned()).collect();
+    let ids: Vec<String> = rows
+        .iter()
+        .flat_map(|row| {
+            let (link, revision) = sources(row);
+            [Some(link), revision].into_iter().flatten().map(str::to_owned)
+        })
+        .collect();
     let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None).await?;
     let mut withheld = Withheld::default();
     rows.retain(|row| {
-        if let Some(why) = hidden.get(source(row)) {
+        let (link, revision) = sources(row);
+        if let Some(why) = hidden.get(link).or_else(|| revision.and_then(|src| hidden.get(src))) {
             withheld.record(why);
             false
         } else {
@@ -399,8 +419,9 @@ async fn staged_evidence(call: &mut Call<'_>, cutoff: DateTime<Utc>) -> ToolResu
     .await?;
     let mut backing = HashMap::new();
     let mut items = Vec::with_capacity(docs.len());
-    for doc in docs {
-        let id = doc.id.to_string();
+    for staged in docs {
+        let doc = staged.document;
+        let id = evidence_handle(&call.rt.settings.secret_key, call.principal, doc.id);
         let mut item = json!({"id": id});
         if call.mode == "full"
             && let Some(name) = doc.filename
@@ -408,7 +429,7 @@ async fn staged_evidence(call: &mut Call<'_>, cutoff: DateTime<Utc>) -> ToolResu
             item["filename"] = untrusted(Some(&name), "person_note")?;
         }
         backing.insert(id, doc.id);
-        items.push((doc.id, item));
+        items.push(((Reverse(staged.created_at), doc.id), item));
     }
     page(call, "staged_evidence", items, Withheld::default(), &backing)
 }
@@ -441,7 +462,11 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     let secret = call.rt.settings.secret_key.clone();
 
     let candidates = load_member_candidates(&mut *call.conn, profile_id, cutoff, include_sensitive).await?;
-    let (rows, member_withheld) = gate_family_rows(call, candidates, |row| &row.member.src_id).await?;
+    let (rows, member_withheld) = gate_family_rows(call, candidates, |row| {
+        let revision = (row.link_src_id != row.member.src_id).then_some(row.member.src_id.as_str());
+        (&row.link_src_id, revision)
+    })
+    .await?;
     let visible_ids: BTreeSet<Uuid> = rows.iter().map(|r| r.member.id).collect();
     let linked_handles =
         readable_linked_handles(&mut *call.conn, call.principal, &secret, perm.profile.household_id).await?;
@@ -450,7 +475,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         (Vec::new(), Withheld::default(), BTreeMap::new())
     } else {
         let candidates = load_edge_candidates(&mut *call.conn, profile_id, cutoff, &visible_ids).await?;
-        let (edges, withheld) = gate_family_rows(call, candidates, |edge| &edge.src_id).await?;
+        let (edges, withheld) = gate_family_rows(call, candidates, |edge| (&edge.src_id, None)).await?;
         let members: Vec<Member> = rows.iter().map(|r| r.member.clone()).collect();
         let placements = family::derive_placements(&members, &edges, family::catalog()?);
         (edges, withheld, placements)
@@ -483,7 +508,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 } else {
                     Vec::new()
                 };
-                let item = member_view(row, &handle, version, &call.mode, &linked_handles, &documents)?;
+                let item = member_view(row, &handle, version, call, &linked_handles, &documents)?;
                 backing.insert(handle.clone(), id);
                 items.push(((member_depth(id), handle), item));
             }
@@ -846,23 +871,59 @@ async fn document_ids(
     if handles.len() > family::MAX_DOCUMENT_CHANGES {
         return Err(v2::bad_input().into());
     }
+    if handles.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut ids = Vec::new();
     let perm = ctx.permission;
-    for handle in handles {
-        if shared {
-            let id = Uuid::parse_str(&handle).map_err(|_| unknown_record())?;
-            let actor = ctx.principal.user_id.ok_or_else(unknown_record)?;
-            let detach_from = if key == "detach_document_ids" {
-                Some(ancestor.ok_or_else(unknown_record)?)
+    if shared {
+        let actor = ctx.principal.user_id.ok_or_else(unknown_record)?;
+        let detach_from = if key == "detach_document_ids" {
+            Some(ancestor.ok_or_else(unknown_record)?)
+        } else {
+            None
+        };
+        let secret = &ctx.runtime.settings.secret_key;
+        let restricted = ctx.principal.identity_mode != "full";
+        let visible = if !restricted {
+            Vec::new()
+        } else if let Some(ancestor) = detach_from {
+            ancestors::documents(&mut *conn, ancestor, perm.may_read_sensitive("read:records"), None)
+                .await?
+                .into_iter()
+                .map(|doc| doc.id)
+                .collect()
+        } else {
+            ancestors::staged_documents(
+                &mut *conn,
+                perm.profile.id,
+                actor,
+                perm.may_read_sensitive("read:records"),
+                None,
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.document.id)
+            .collect()
+        };
+        for handle in handles {
+            let id = if restricted {
+                visible
+                    .iter()
+                    .copied()
+                    .find(|&id| evidence_handle(secret, ctx.principal, id) == handle)
             } else {
-                None
-            };
+                Uuid::parse_str(&handle).ok()
+            }
+            .ok_or_else(unknown_record)?;
             if !ancestors::evidence_for_proposer(&mut *conn, perm, id, actor, detach_from).await? {
                 return Err(unknown_record().into());
             }
             ids.push(id);
-            continue;
         }
+        return Ok(ids);
+    }
+    for handle in handles {
         if let Ok(id) = Uuid::parse_str(&handle) {
             if !ownhealth_core::documents::file_opens(&mut *conn, perm, id).await? {
                 return Err(unknown_record().into());
@@ -1152,9 +1213,6 @@ async fn prepare_member(
         Some(_) => return Err(v2::bad_input().into()),
         None => old.as_ref().is_some_and(|r| r.deceased),
     };
-    if patch.get("deceased") == Some(&Value::Bool(false)) && death_date.is_some() {
-        return Err(v2::bad_input().into());
-    }
     let death_age = optional_field(patch, "death_age", None)?;
     let recorded_death_age = visible_old
         .filter(|_| deceased && !patch.contains_key("death_age"))
@@ -1219,6 +1277,9 @@ async fn prepare_member(
     .normalized_with_recorded_death_age(recorded_death_age)
     .map_err(|_| v2::bad_input())?;
 
+    if patch.get("deceased") == Some(&Value::Bool(false)) && member.deceased {
+        return Err(v2::bad_input().into());
+    }
     let existing_shared = old.as_ref().is_some_and(|row| row.ancestor_id.is_some());
     let shared = optional_field(patch, "ancestor_record", None)?.unwrap_or(existing_shared);
     if (existing_shared && !shared)
@@ -1260,6 +1321,10 @@ async fn apply_member(
         .execute(&mut *conn)
         .await?;
     if let Some(old) = resolve_member_target(&mut *conn, &ctx.proposer, &change.draft).await? {
+        if let Some(ancestor) = old.ancestor_id {
+            // Recheck the proposal's version while edits from every descendant are serialized.
+            ancestors::lock(&mut *conn, &[ancestor]).await?;
+        }
         sqlx::query("select id from family_member where id = $1 for update")
             .bind(old.id)
             .execute(&mut *conn)
@@ -1341,18 +1406,17 @@ async fn apply_member(
             }
             let proposer = ctx.proposer.principal.user_id.ok_or_else(unknown_record)?;
             if let Some(ancestor) = row.ancestor_id {
-                ancestors::lock(conn, &[ancestor]).await?;
                 let reviewer = ctx.reviewer.user_id.ok_or_else(unknown_record)?;
                 if !ancestors::can_edit(conn, ancestor, reviewer).await? {
                     return Err(unknown_record().into());
                 }
-                ancestors::correct(conn, &row, &member, proposer)
+                let (_, source) = ancestors::correct_from(conn, &row, &member, proposer, &SrcRef::New(source))
                     .await
                     .map_err(|error| match error {
                         ownhealth_core::Error::Lifecycle(_) => super::Fail::from(v2::stale_version()),
                         other => super::Fail::from(other),
                     })?;
-                (old_id, create_src(conn, &source).await?)
+                (old_id, source)
             } else {
                 let committed = ancestors::promote(conn, &row, &member, &SrcRef::New(source), proposer, reason).await?;
                 (committed.id, committed.src_id)

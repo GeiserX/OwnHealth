@@ -28,6 +28,7 @@ pub struct ResourceVersion {
     pub id: Uuid,
     pub same_json: bool,
     pub same_issuer: bool,
+    pub ancestor_revision: Option<Uuid>,
     document_id: Option<Uuid>,
     sensitive: bool,
     category: Option<String>,
@@ -57,9 +58,10 @@ pub async fn resource_versions(
         ""
     };
     let row_lock = if lock { " for update of f" } else { "" };
-    let (received_revision, sensitive, family_joins, available) = if table == crate::family::TABLE {
+    let (received_revision, revision_id, sensitive, family_joins, available) = if table == crate::family::TABLE {
         (
             "ancestor_revision.received_fhir, ",
+            "ancestor_revision.id",
             "family_access.sensitive",
             "join family_member_access family_access on family_access.id = f.id
              left join family_ancestor ancestor on ancestor.id = f.ancestor_id
@@ -67,7 +69,7 @@ pub async fn resource_versions(
             "and not family_access.unavailable",
         )
     } else {
-        ("", "cardinality(f.sensitivity) > 0", "", "")
+        ("", "null::uuid", "cardinality(f.sensitivity) > 0", "", "")
     };
     // An accepted review item already keeps the received version and links it to the
     // fact it created. Use that snapshot even if approval rewrote the projected FHIR.
@@ -77,7 +79,7 @@ pub async fn resource_versions(
                   {same_medicine}, false) as same_json,
          coalesce(s.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4), false)
             as same_issuer,
-         s.document_id, {sensitive} as sensitive, {category} as category
+         s.document_id, {sensitive} as sensitive, {category} as category, {revision_id} as ancestor_revision
          from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id
          {family_joins}
          left join lateral (

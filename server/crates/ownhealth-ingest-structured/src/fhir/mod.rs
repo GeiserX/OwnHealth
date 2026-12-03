@@ -33,7 +33,7 @@ use ownhealth_core::access::{Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
-    ResourceIdentity, Version, lock_versions, reference_pattern, resource_versions, reviewed_version,
+    ResourceIdentity, ResourceVersion, Version, lock_versions, reference_pattern, resource_versions, reviewed_version,
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::ObservationIn;
@@ -835,7 +835,7 @@ impl Run<'_> {
         resource: &Value,
         medicine: Option<(&str, Option<&str>)>,
         checks: &mut Vec<Check>,
-    ) -> Result<(bool, Option<Uuid>)> {
+    ) -> Result<(bool, Option<ResourceVersion>)> {
         if self.pending(&mut *conn, tail).await? {
             return Ok((true, None));
         }
@@ -862,14 +862,15 @@ impl Run<'_> {
         if existing.iter().any(|version| version.same_issuer && version.same_json) {
             return Ok((true, None));
         }
-        if let Some(version) = existing.iter().find(|version| version.same_issuer) {
+        let same_resource_elsewhere = existing.iter().any(|version| version.same_json);
+        if let Some(version) = existing.into_iter().find(|version| version.same_issuer) {
             checks.push(Check {
                 detail: Some("changed since import".into()),
                 ..Check::fail("upstream_version", "conflict")
             });
-            return Ok((false, Some(version.id)));
+            return Ok((false, Some(version)));
         }
-        if existing.iter().any(|version| version.same_json) {
+        if same_resource_elsewhere {
             return Ok((true, None));
         }
         Ok((false, None))
@@ -1212,7 +1213,7 @@ impl Run<'_> {
         let mut extra = Map::new();
         extra.insert("json_pointer".into(), json!(e.pointer));
         extra.insert("resource_type".into(), json!("Observation"));
-        extra.insert("supersedes".into(), json!(previous.map(|p| p.to_string())));
+        extra.insert("supersedes".into(), json!(previous.as_ref().map(|p| p.id)));
         let result = route_fact(
             conn,
             RouteFact {
@@ -1348,7 +1349,7 @@ impl Run<'_> {
             "record_kind": record.kind(),
             "record": record_json(record)?,
             "src": serde_json::to_value(&src)?,
-            "supersedes": previous.map(|p| p.to_string()),
+            "supersedes": previous.as_ref().map(|p| p.id),
             "checks": serde_json::to_value(&checks)?,
             "identity": self.identity,
             "why_not": decision.why_not,
@@ -1414,7 +1415,8 @@ impl Run<'_> {
             "projection": "family_member",
             "member": serde_json::to_value(member)?,
             "src": serde_json::to_value(&src)?,
-            "supersedes": previous.map(|p| p.to_string()),
+            "supersedes": previous.as_ref().map(|p| p.id),
+            "supersedes_ancestor_revision": previous.and_then(|p| p.ancestor_revision),
             "checks": serde_json::to_value(&checks)?,
             "identity": self.identity,
             "why_not": decision.why_not,
@@ -1675,6 +1677,14 @@ async fn accept_family_item(
             if let Some(row) = family::get(conn, old).await?
                 && row.ancestor_id.is_some()
             {
+                if item.payload["supersedes"].is_string()
+                    && item.payload["supersedes_ancestor_revision"]
+                        .as_str()
+                        .and_then(|raw| Uuid::parse_str(raw).ok())
+                        != row.ancestor_revision
+                {
+                    return Err(Error::Lifecycle("the shared relative has changed".into()));
+                }
                 let household = item.household_id.ok_or_else(family::ancestors::unknown)?;
                 let principal = ownhealth_core::access::Principal::session(user_id, household);
                 let permission =
@@ -1689,7 +1699,7 @@ async fn accept_family_item(
                     fhir: received.get("fhir").filter(|value| !value.is_null()).cloned(),
                     ..member
                 };
-                family::ancestors::correct(conn, &row, &member, user_id).await?;
+                family::ancestors::correct_from(conn, &row, &member, user_id, &src).await?;
                 return Ok(vec![old]);
             }
             family::supersede(

@@ -124,41 +124,10 @@ async fn truth(conn: &mut PgConnection, columns: Option<&Truth>) -> anyhow::Resu
                 .await?
             }
         };
-        // The ancestor migration moves some relative facts into shared revisions. Compare the
-        // original columns through that storage so moved facts and raw imported FHIR still match.
-        let moved_family =
-            table == "family_member" && columns.is_some() && table_exists(conn, "family_ancestor").await?;
-        let list: Vec<String> = cols
-            .iter()
-            .map(|c| {
-                let col = quoted(c);
-                let shared = if moved_family {
-                    match c.as_str() {
-                        "display_name" | "sex_at_birth" => Some(format!("r.facts->>'{c}'")),
-                        "born_year" | "death_age" => Some(format!("(r.facts->>'{c}')::int")),
-                        "conditions" => Some("r.facts->'conditions'".into()),
-                        "sensitivity" => Some("array(select jsonb_array_elements_text(r.facts->'sensitivity'))".into()),
-                        "fhir" => Some("r.received_fhir".into()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                match shared {
-                    Some(value) => format!("case when m.ancestor_id is null then m.{col} else {value} end"),
-                    None => format!("m.{col}"),
-                }
-            })
-            .collect();
-        let joins = if moved_family {
-            "left join family_ancestor a on a.id = m.ancestor_id
-             left join family_ancestor_revision r on r.id = a.revision_id"
-        } else {
-            ""
-        };
+        let list: Vec<String> = cols.iter().map(|c| quoted(c)).collect();
         let q = format!(
-            "select count(*), coalesce(md5(string_agg(result::text, E'\\n' order by result::text)), '')
-             from (select {} from {} m {joins}) result",
+            "select count(*), coalesce(md5(string_agg(r::text, E'\\n' order by r::text)), '') \
+             from (select {} from {}) r",
             list.join(", "),
             quoted(&table)
         );
@@ -352,4 +321,95 @@ async fn a_database_written_by_0_3_0_migrates_to_its_golden_state() -> anyhow::R
 #[tokio::test]
 async fn a_database_written_by_0_4_0_migrates_with_the_hash_its_backup_recorded() -> anyhow::Result<()> {
     upgrade("0.4.0").await
+}
+
+#[tokio::test]
+async fn legacy_deceased_relatives_keep_editable_links_and_received_birth_dates() -> anyhow::Result<()> {
+    use ownhealth_core::blobs::BlobStore;
+    use ownhealth_core::demo::create_rivera_family;
+    use ownhealth_core::provenance::{SrcIn, create_src};
+    use std::io::{Cursor, Read};
+
+    let db = TestDb::empty().await?;
+    let all = embedded()?;
+    let split = all.partition_point(|migration| migration.version < 1381);
+    migrate(&db.pool, &all[..split]).await?;
+    let mut tx = db.pool.begin().await?;
+    let household = create_rivera_family(&mut tx, "Synthetic legacy family").await?;
+    let alex = household.profile("alex");
+    let lucia = household.profile("lucia");
+    sqlx::query("delete from profile_grant where profile_id = $1")
+        .bind(lucia)
+        .execute(&mut *tx)
+        .await?;
+    let mut rows = Vec::new();
+    for (profile, kind) in [(alex, "owner"), (lucia, "no-editor")] {
+        let src = create_src(
+            &mut tx,
+            &SrcIn {
+                profile_id: Some(profile),
+                import_ref: Some(format!("synthetic/FamilyMemberHistory/{kind}")),
+                ..SrcIn::new("fhir_import")
+            },
+        )
+        .await?;
+        let received = json!({
+            "resourceType":"FamilyMemberHistory", "status":"completed", "bornDate":"1847-05-12",
+            "deceasedBoolean":true, "name": format!("Synthetic {kind}"),
+        });
+        let id: Uuid = sqlx::query_scalar(
+            "insert into family_member (profile_id, relationship, born_year, deceased, src_id, fhir)
+             values ($1, 'PGRFTH', 1847, true, $2, $3) returning id",
+        )
+        .bind(profile)
+        .bind(src)
+        .bind(received)
+        .fetch_one(&mut *tx)
+        .await?;
+        rows.push((profile, id, kind));
+    }
+    tx.commit().await?;
+    migrate(&db.pool, &all).await?;
+
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut conn = db.pool.acquire().await?;
+    let mut outcomes = Vec::new();
+    for (profile, id, kind) in rows {
+        let mut bytes = Cursor::new(Vec::new());
+        ownhealth_ops::export::export_profile(&mut conn, &blobs, profile, &mut bytes, "zip").await?;
+        let mut archive = zip::ZipArchive::new(bytes)?;
+        let mut resources = String::new();
+        archive
+            .by_name("fhir/FamilyMemberHistory.ndjson")?
+            .read_to_string(&mut resources)?;
+        let exported: Value = serde_json::from_str(resources.trim())?;
+        let (ancestor, born, precision): (Option<Uuid>, String, String) =
+            sqlx::query_as("select ancestor_id, born_date, born_precision from family_member where id = $1")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?;
+        let correction = ownhealth_core::family::MemberIn::new(profile, "MGRFTH");
+        let amended = ownhealth_core::family::supersede(
+            &mut conn,
+            id,
+            &correction,
+            &ownhealth_core::provenance::SrcRef::New(SrcIn::manual(None)),
+            "person",
+            "corrected relationship and living status",
+            ownhealth_core::family::LinkChange::Keep,
+        )
+        .await;
+        outcomes.push((kind, ancestor.is_none(), exported["bornDate"].clone(), amended.is_ok()));
+        assert_eq!((born.as_str(), precision.as_str()), ("1847-05-12", "day"));
+    }
+    assert_eq!(
+        outcomes,
+        [
+            ("owner", true, json!("1847-05-12"), true),
+            ("no-editor", true, json!("1847-05-12"), true),
+        ],
+        "existing relatives stay editable and preserve the original precision",
+    );
+    Ok(())
 }
