@@ -564,6 +564,13 @@ async fn derive_measurement(
     {
         interp = text::interpret_titre_with_code(pv, &r.text, r.text_code.as_deref());
     }
+    if pdf
+        && interp.is_none()
+        && let (Some(printed), Some(code)) = (x.printed_value, x.text_code)
+    {
+        // An explicit positive/negative result with a pattern can state its own interpretation.
+        interp = text::annotation_interpretation(printed, code);
+    }
     let flag = text::printed_flag_code(x.printed_flag);
     if let Some(f @ ("HH" | "LL")) = flag
         && interp == Some(&f[..1])

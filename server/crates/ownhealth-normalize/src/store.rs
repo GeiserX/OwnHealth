@@ -248,15 +248,19 @@ async fn normalize_with_previous(
     } else if pdf {
         let loinc = derived.loinc.as_ref().and_then(|code| tables::loinc_codes().get(code));
         let has_text = row.printed_value.chars().any(char::is_alphanumeric) && !row.printed_value.contains("(cid:");
+        let qualitative = loinc.is_some_and(|code| matches!(code.scale.as_str(), "Ord" | "Nom"));
+        let recognizable = pv.text_code.is_some() || literal_result;
         let text_allowed = match loinc {
             Some(code) if code.property == "Titr" => literal_result,
-            Some(code) if matches!(code.scale.as_str(), "Ord" | "Nom") => has_text || pv.text_code.is_some(),
+            Some(_) if qualitative => recognizable,
             Some(_) => false,
-            None => pv.text_code.is_some() || literal_result,
+            None => recognizable,
         };
         let unparsed = pv.value.is_none() && pv.reason.is_none() && !value_is_range;
         // Derive already flags coded text on quantitative LOINCs.
-        if unparsed && !text_allowed && pv.text_code.is_none() && !is_titre {
+        if (unparsed && !text_allowed && pv.text_code.is_none() && !is_titre)
+            || (qualitative && pv.value.is_some() && pv.reason.is_none() && !recognizable)
+        {
             checks.push(fail(
                 "value",
                 "implausible",
