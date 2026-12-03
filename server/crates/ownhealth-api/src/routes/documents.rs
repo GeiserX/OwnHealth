@@ -747,15 +747,15 @@ pub async fn reassign_document(
 
         let mut sp = conn.begin().await?;
         let (source_perm, target_perm) = if source_id == target_id {
-            let perm = lock_own_permission(&mut sp, principal, source_id).await?;
+            let perm = ownhealth_core::access::lock_own_permission_for_update(&mut sp, principal, source_id).await?;
             (perm.clone(), perm)
         } else if source_id < target_id {
-            let src = lock_own_permission(&mut sp, principal, source_id).await?;
+            let src = ownhealth_core::access::lock_own_permission_for_update(&mut sp, principal, source_id).await?;
             let dst = lock_own_permission(&mut sp, principal, target_id).await?;
             (src, dst)
         } else {
             let dst = lock_own_permission(&mut sp, principal, target_id).await?;
-            let src = lock_own_permission(&mut sp, principal, source_id).await?;
+            let src = ownhealth_core::access::lock_own_permission_for_update(&mut sp, principal, source_id).await?;
             (src, dst)
         };
         if !target_perm.can("import") {
@@ -874,8 +874,8 @@ pub async fn retract_document(
     document_id: Uuid,
     reason: &str,
 ) -> R<Value> {
-    // As in assign: take the export lock, then the row lock, then read the owner. A move that
-    // commits while this waits gives the document its new owner, and the permission is checked on it.
+    // As in assign: lock the FHIR or export profile first, then the export key and document row.
+    // Read the owner under those locks so a concurrent move is authorized on its new profile.
     ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
     let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
     doc.may_change("write", "change this profile")?;

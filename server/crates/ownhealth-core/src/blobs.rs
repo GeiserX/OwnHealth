@@ -2146,6 +2146,23 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn the_spool_sweep_leaves_an_old_locked_init_file() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = BlobStore::new(dir.path())?;
+        let path = store.staging_path(".init-held")?;
+        let file = create_private(&path)?;
+        file.lock()?;
+        let hour = std::time::Duration::from_secs(3600);
+        file.set_modified(std::time::SystemTime::now() - 2 * hour)?;
+        assert_eq!(store.sweep_tmp(hour)?, 0);
+        assert!(path.exists());
+        drop(file);
+        assert_eq!(store.sweep_tmp(hour)?, 1);
+        assert!(!path.exists());
+        Ok(())
+    }
+
     /// A decrypted local copy that a long import still reads (an Apple Health export, a Gadgetbridge
     /// database) outlives the sweep's age bound: the sweep leaves it while its LocalCopy lives, in
     /// this process or another, and removes it once that is gone and the copy is old.

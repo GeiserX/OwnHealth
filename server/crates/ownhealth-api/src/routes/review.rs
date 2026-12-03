@@ -77,10 +77,16 @@ fn item_out(item: &ReviewItem) -> R<Value> {
     for k in OUT_KEYS {
         out.insert(k.into(), full.get(k).cloned().unwrap_or(Value::Null));
     }
-    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
-        && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
-    {
-        payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+    if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+        match item.kind.as_str() {
+            ownhealth_core::review::MCP_CHANGE_KIND => {
+                payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+            }
+            "fhir_unmapped" => {
+                payload.shift_remove("supersedes_ancestor_revision");
+            }
+            _ => {}
+        }
     }
     // v0.2: the documents the proposing token read before the proposal; only on items that have them,
     // so the 0.2.0 item shape is unchanged everywhere else
@@ -187,13 +193,13 @@ async fn check(
     if !perm.can("review") {
         return Err(cannot_review(&perm));
     }
-    let for_approval = matches!(access, ReviewAccess::Accept);
-    if !visible(&item, &perm) || !opens_review_documents(conn, &item, &perm, for_approval).await? {
+    let allow_detach_receipt = !matches!(access, ReviewAccess::Change);
+    if !visible(&item, &perm) || !opens_review_documents(conn, &item, &perm, allow_detach_receipt).await? {
         return Err(no_item());
     }
     let own = perm.own_only();
     if !matches!(access, ReviewAccess::Read) {
-        if !visible(&item, &own) || !opens_review_documents(conn, &item, &own, for_approval).await? {
+        if !visible(&item, &own) || !opens_review_documents(conn, &item, &own, allow_detach_receipt).await? {
             return Err(Error::access_denied(
                 "break_glass",
                 "Emergency access only reads; this item needs your own grant.",
@@ -420,7 +426,13 @@ async fn accept(
             let mut missing_doc_owner = false;
             let mut grant_locked = false;
             for pid in profiles {
-                if !ownhealth_core::access::lock_profile_for_share(&mut sp, pid).await? {
+                let profile_exists = if Some(pid) == doc_owner_hint {
+                    // Moving a FHIR document can retract family members on the source profile.
+                    ownhealth_core::access::lock_profile_for_update(&mut sp, pid).await?
+                } else {
+                    ownhealth_core::access::lock_profile_for_share(&mut sp, pid).await?
+                };
+                if !profile_exists {
                     if Some(pid) == item_profile {
                         missing_item_profile = true;
                         break;
@@ -733,6 +745,41 @@ fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64
     }
 }
 
+/// Retry a concurrent owner change with a fresh profile lock before taking the document again.
+async fn lock_bulk_source(conn: &mut PgConnection, document: Uuid) -> R<Option<Uuid>> {
+    for _ in 0..ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+        let mut attempt = conn.begin().await?;
+        let hint: Option<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
+            .bind(document)
+            .fetch_optional(&mut *attempt)
+            .await?
+            .flatten();
+        let Some(hint) = hint else {
+            return Ok(None);
+        };
+        if ownhealth_core::access::lock_profile_for_share(&mut attempt, hint).await? {
+            let locked: Option<Option<Uuid>> =
+                sqlx::query_scalar("select profile_id from document where id = $1 for share")
+                    .bind(document)
+                    .fetch_optional(&mut *attempt)
+                    .await?;
+            match locked {
+                Some(Some(owner)) if owner == hint => {
+                    attempt.commit().await?;
+                    return Ok(Some(owner));
+                }
+                None | Some(None) => return Ok(None),
+                _ => {}
+            }
+        }
+        attempt.rollback().await?;
+    }
+    Err(Error::Lifecycle(format!(
+        "document {document} was reassigned repeatedly during bulk approval"
+    ))
+    .into())
+}
+
 async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
     let principal = &caller.0;
     let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
@@ -759,39 +806,9 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let document_id = document_id.unwrap_or_default();
 
     let mut tx = rt.pool.begin().await?;
-    // Lock the profile FOR SHARE before the document FOR SHARE, then verify the owner under lock.
-    let hint_profile: Option<Uuid> =
-        sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
-            .bind(document_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
-    let Some(hint_profile) = hint_profile else {
-        return Err(Fail::Api(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "No such document.",
-        )));
-    };
-    if !ownhealth_core::access::lock_profile_for_share(&mut tx, hint_profile).await? {
-        return Err(Fail::Api(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "No such document.",
-        )));
-    }
-    // Keep the source owner and category stable until every selected row is decided.
-    let profile: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from document where id = $1 for share")
-        .bind(document_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let Some(Some(profile_id)) = profile.filter(|p| *p == Some(hint_profile)) else {
-        return Err(Fail::Api(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "No such document.",
-        )));
-    };
+    let profile_id = lock_bulk_source(&mut tx, document_id)
+        .await?
+        .ok_or_else(|| Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such document.")))?;
     let perm = effective_permission(&mut tx, principal, profile_id).await?;
     if !perm.can("review") {
         return Err(cannot_review(&perm));

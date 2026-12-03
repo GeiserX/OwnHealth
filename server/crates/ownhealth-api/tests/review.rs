@@ -117,6 +117,15 @@ async fn test_document_identity_rejects_non_string_destination_edits() -> R {
         .fetch_one(&a.rt.pool)
         .await?;
     assert_eq!(owner, alex);
+    let (status, body) = a
+        .post("alex", &uri, Some(json!({"edits": {"profile_id": null}})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(owner, lucia);
     Ok(())
 }
 
@@ -378,6 +387,33 @@ async fn test_bulk_accept_takes_only_clean_rows_of_a_document() -> R {
     .fetch_one(&a.rt.pool)
     .await?;
     assert_eq!(rows, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bulk_approval_retries_when_the_document_moves_to_another_profile() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let lucia = a.family.profile("lucia");
+    let mut setup = a.rt.pool.begin().await?;
+    let (doc, _) = lab_document(&mut setup, &a, "alex").await?;
+    setup.commit().await?;
+    let mut mover = a.rt.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(alex)
+        .fetch_one(&mut *mover)
+        .await?;
+    let approve = a.post("alex", "/review/bulk-accept", Some(json!({"document_id": doc})));
+    let move_document = async {
+        wait_for_review_lock(&a.rt.pool, holder, None).await?;
+        ownhealth_ingest_pdf::assign_document(&mut mover, &a.rt.blobs, doc, lucia, a.family.user("alex"), None).await?;
+        mover.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, moved) = tokio::join!(approve, move_document);
+    moved?;
+    let (status, answer) = result?;
+    assert_eq!((status, answer), (StatusCode::OK, json!({"accepted": []})));
     Ok(())
 }
 
@@ -1646,6 +1682,32 @@ async fn test_open_by_kind_counts_the_whole_queue_past_the_first_page() -> R {
     Ok(())
 }
 
+/// Wait until a backend in this test's database is blocked by the given transaction.
+async fn wait_for_review_lock(pool: &sqlx::PgPool, blocker: i32, waiter: Option<i32>) -> R {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (
+                select 1 from pg_stat_activity
+                where datname = current_database() and wait_event_type = 'Lock'
+                  and ($2::int is null or pid = $2) and $1 = any(pg_blocking_pids(pid))
+            )",
+        )
+        .bind(blocker)
+        .bind(waiter)
+        .fetch_one(pool)
+        .await?;
+        if waiting {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "no lock wait behind backend {blocker}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
 /// Accepting a `document_identity` item filed on a profile locks the profile before locking the
 /// document, matching `delete_profile`, so concurrent profile deletion never deadlocks (40P01).
 #[tokio::test]
@@ -1675,40 +1737,34 @@ async fn test_document_identity_accept_and_profile_delete_do_not_deadlock() -> R
     .await?;
     tx.commit().await?;
 
-    // Hold Alex's profile row FOR UPDATE, matching delete_profile's first lock.
-    let mut del_tx = a.rt.pool.begin().await?;
-    sqlx::query("select 1 from profile where id = $1 for update")
-        .bind(alex)
-        .execute(&mut *del_tx)
+    // Hold the document so the real deletion pauses after locking Alex. Approval must
+    // wait on the deletion's profile lock, even though the document is locked elsewhere.
+    let mut hold = a.rt.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+        .bind(doc)
+        .fetch_one(&mut *hold)
         .await?;
-
+    let mut del_tx = a.rt.pool.begin().await?;
+    let deleter: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *del_tx)
+        .await?;
     let uri = format!("/review/{id}/accept");
-    let accept_fut = a.post("alex", &uri, Some(json!({})));
     let delete_fut = async {
-        // Wait until the accept transaction is blocked waiting for a lock in Postgres.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid \
-                 where not l.granted and a.datname = current_database()",
-            )
-            .fetch_one(&a.rt.pool)
-            .await?;
-            if waiting > 0 {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "accept never blocked on the held profile lock"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
-        // Deleting Alex now must not deadlock against the accept transaction.
         ownhealth_auth::household::delete_profile(&mut del_tx, alex).await?;
         del_tx.commit().await?;
         Ok::<_, anyhow::Error>(())
     };
-    let (accept_res, delete_res) = tokio::join!(accept_fut, delete_fut);
+    let accept_fut = async {
+        wait_for_review_lock(&a.rt.pool, holder, Some(deleter)).await?;
+        a.post("alex", &uri, Some(json!({}))).await
+    };
+    let release_fut = async {
+        let blocked = wait_for_review_lock(&a.rt.pool, deleter, None).await;
+        hold.commit().await?;
+        blocked
+    };
+    let (accept_res, delete_res, released) = tokio::join!(accept_fut, delete_fut, release_fut);
+    released?;
     delete_res?;
     let (status, body) = accept_res?;
     assert_ne!(
@@ -1721,6 +1777,39 @@ async fn test_document_identity_accept_and_profile_delete_do_not_deadlock() -> R
         "expected 404 or 403 after profile deletion, got {status}: {body}"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn profile_delete_does_not_upgrade_its_profile_lock() -> R {
+    use ownhealth_core::access::{lock_profile_for_key_share, lock_profile_for_share};
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut fk = a.rt.pool.begin().await?;
+    assert!(lock_profile_for_key_share(&mut fk, profile).await?);
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *fk)
+        .await?;
+    let mut del_tx = a.rt.pool.begin().await?;
+    let deleter: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *del_tx)
+        .await?;
+    let delete = async {
+        ownhealth_auth::household::delete_profile(&mut del_tx, profile).await?;
+        del_tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let share = async {
+        wait_for_review_lock(&a.rt.pool, holder, Some(deleter)).await?;
+        // PostgreSQL deadlock detection reports 40P01 on either side if delete
+        // already holds NO KEY UPDATE and is now waiting to upgrade it.
+        assert!(lock_profile_for_share(&mut fk, profile).await?);
+        fk.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (deleted, shared) = tokio::join!(delete, share);
+    shared?;
+    deleted
 }
 
 /// Rejecting an Alex `document_identity` item, moving its PDF to Lucía, and reopening the item:
@@ -1745,7 +1834,7 @@ async fn test_document_identity_reopened_after_move_locks_current_owner() -> R {
             payload: json!({
                 "document_id": doc.to_string(),
                 "uploaded_to": alex.to_string(),
-                "suggested_profile_id": lucia.to_string(),
+                "suggested_profile_id": alex.to_string(),
             }),
             reasons: vec!["identity_mismatch".into()],
             ..ReviewItemIn::default()
@@ -1778,33 +1867,20 @@ async fn test_document_identity_reopened_after_move_locks_current_owner() -> R {
     let (s, v) = a.post("alex", &format!("/review/{id}/reopen"), None).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
 
-    // 4. Hold Lucía's profile FOR NO KEY UPDATE (e.g., concurrent import or profile delete).
+    // 4. Hold Lucía's profile FOR NO KEY UPDATE (e.g., concurrent import).
     let mut hold_tx = a.rt.pool.begin().await?;
     sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(lucia)
         .execute(&mut *hold_tx)
         .await?;
 
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *hold_tx)
+        .await?;
     let uri = format!("/review/{id}/accept");
     let accept_fut = a.post("alex", &uri, Some(json!({})));
     let hold_fut = async {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "select count(*) from pg_locks l join pg_stat_activity act on act.pid = l.pid \
-                 where not l.granted and act.datname = current_database()",
-            )
-            .fetch_one(&a.rt.pool)
-            .await?;
-            if waiting > 0 {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "accept never blocked on the current owner's held profile lock"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
+        wait_for_review_lock(&a.rt.pool, holder, None).await?;
         // Because accept must lock Lucía before locking the document, the document row is still
         // unlocked and NOWAIT succeeds immediately without deadlocking.
         sqlx::query("select 1 from document where id = $1 for update nowait")
@@ -1819,6 +1895,11 @@ async fn test_document_identity_reopened_after_move_locks_current_owner() -> R {
     hold_res?;
     let (s, v) = accept_res?;
     assert_eq!(s, StatusCode::OK, "{v}");
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(owner, alex);
     Ok(())
 }
 

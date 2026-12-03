@@ -654,8 +654,8 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
 /// Lock order for every transaction that locks a `profile` row together with `document`,
 /// FHIR version locks (`lock_versions`), `review_item`, or `import_transfer` rows:
 /// always lock `profile` first in the strongest mode the transaction will need
-/// (`FOR NO KEY UPDATE` when any write or family mutation may follow; never upgrade
-/// from `FOR SHARE`), then take the other row or advisory locks.
+/// (`FOR UPDATE` for deletion and `FOR NO KEY UPDATE` for other writes and family
+/// mutations), then take the other row or advisory locks.
 pub async fn lock_profile_for_update(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
     let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
         .bind(profile_id)
@@ -692,14 +692,34 @@ pub async fn lock_own_permission(
     principal: &Principal,
     profile_id: Uuid,
 ) -> Result<Permission> {
-    let found: Option<Uuid> = sqlx::query_scalar(
-        "select p.id from profile p join profile_grant g on g.profile_id = p.id \
-         where p.id = $1 and g.user_id = $2 for share of p, g",
-    )
-    .bind(profile_id)
-    .bind(principal.user_id)
-    .fetch_optional(&mut *conn)
-    .await?;
+    lock_own_permission_in_mode(conn, principal, profile_id, false).await
+}
+
+/// Hold the profile for a family mutation and hold the caller's grant against changes.
+pub async fn lock_own_permission_for_update(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    profile_id: Uuid,
+) -> Result<Permission> {
+    lock_own_permission_in_mode(conn, principal, profile_id, true).await
+}
+
+async fn lock_own_permission_in_mode(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    profile_id: Uuid,
+    update: bool,
+) -> Result<Permission> {
+    let profile_lock = if update { "no key update" } else { "share" };
+    let sql = format!(
+        "select p.id from profile p join profile_grant g on g.profile_id = p.id
+         where p.id = $1 and g.user_id = $2 for {profile_lock} of p for share of g"
+    );
+    let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(principal.user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
     if found.is_none() {
         return Err(Error::access_denied(
             "profile_not_granted",

@@ -488,10 +488,10 @@ pub(crate) async fn review_documents_open(
     permission: &Permission,
     item: &ReviewItem,
     change: &McpChange,
-    for_approval: bool,
+    allow_detach_receipt: bool,
 ) -> ownhealth_core::Result<bool> {
     let receipt_member = match (
-        for_approval,
+        allow_detach_receipt,
         item.status.as_str(),
         change.draft.record_kind.as_str(),
         change.draft.op,
@@ -500,21 +500,25 @@ pub(crate) async fn review_documents_open(
         (true, "accepted", ownhealth_core::family::TABLE, ChangeOp::Correct, Some([member])) => Some(*member),
         _ => None,
     };
-    let detach = change
+    // Family proposals store authorized attachments first and authorized detachments last.
+    let detach_count = change
         .draft
         .fields
         .as_ref()
         .and_then(|fields| fields.get("detach_document_ids"))
-        .and_then(Value::as_array);
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let detach = change
+        .required_documents
+        .len()
+        .checked_sub(detach_count)
+        .map(|start| &change.required_documents[start..]);
     for &doc in &change.required_documents {
         if required_document_opens(&mut *conn, permission, doc).await? {
             continue;
         }
         if let Some(member) = receipt_member
-            && detach.is_some_and(|ids| {
-                ids.iter()
-                    .any(|id| id.as_str().and_then(|raw| Uuid::parse_str(raw).ok()) == Some(doc))
-            })
+            && detach.is_some_and(|ids| ids.contains(&doc))
             && ownhealth_core::family::ancestors::detached_evidence_for_receipt(&mut *conn, permission, member, doc)
                 .await?
         {

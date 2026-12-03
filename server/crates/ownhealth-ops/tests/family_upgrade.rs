@@ -134,14 +134,11 @@ async fn family_medical_history_migration_keeps_existing_versions_and_years() ->
     assert_eq!(row.death_age, Some(61));
     assert_eq!(row.src_id, src);
     assert_eq!(row.status, "current");
-    assert!(row.ancestor_id.is_some());
-    let after: serde_json::Value = sqlx::query_scalar(
-        "select r.received_fhir from family_member m join family_ancestor a on a.id = m.ancestor_id
-         join family_ancestor_revision r on r.id = a.revision_id where m.id = $1",
-    )
-    .bind(id)
-    .fetch_one(&mut *c)
-    .await?;
+    assert!(row.ancestor_id.is_none());
+    let after: serde_json::Value = sqlx::query_scalar("select fhir from family_member where id = $1")
+        .bind(id)
+        .fetch_one(&mut *c)
+        .await?;
     assert_eq!(after, fhir);
     Ok(())
 }
