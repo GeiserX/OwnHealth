@@ -2283,3 +2283,34 @@ async fn a_text_result_does_not_assess_the_first_numeric_chart_point() -> R {
     assert_eq!(trend["points"][1]["status"], Value::Null, "{trend}");
     Ok(())
 }
+
+#[tokio::test]
+async fn the_same_result_typed_twice_is_linked_not_stored_again() -> R {
+    let a = app().await?;
+    let body = json!({
+        "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    assert!(first.get("linked").is_none(), "{first}");
+    let (s, second) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    let current: i64 = sqlx::query_scalar(
+        "select count(*) from observation where profile_id = $1 and printed_name = 'Synthetic marker' and status = 'current'",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(current, 1, "the second entry is not stored as a copy");
+    let first_id: Uuid = serde_json::from_value(first["id"].clone())?;
+    let links: Vec<String> = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(first_id)
+        .fetch_all(&a.rt.pool)
+        .await?;
+    assert_eq!(links.len(), 1, "the second entry is cited as one more source");
+    assert_ne!(links[0], first["src"].as_str().unwrap_or_default());
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["linked"], true);
+    Ok(())
+}
