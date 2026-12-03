@@ -1150,6 +1150,58 @@ async fn get_trend_bound_only_switch_adds_no_method_limitation() -> R {
 }
 
 #[tokio::test]
+async fn get_trend_keeps_same_day_readings_in_time_order() -> R {
+    // Two synthetic readings on one day: 120 at 08:00, then 100 at 10:00.
+    // The later one is stored first, so only the reading time gives the order.
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    for (value, at) in [
+        ("100", "2026-10-20T10:00:00+00:00"),
+        ("120", "2026-10-20T08:00:00+00:00"),
+    ] {
+        let o = obs(
+            "Synthetic marker",
+            value,
+            Some("mg/dL"),
+            "synthetic_marker",
+            None,
+            "2026-10-20",
+        )
+        .printed("effective_at", json!(at));
+        add_obs(&mut conn, pid, o, None).await?;
+    }
+    drop(conn);
+
+    let c = w
+        .connect(
+            &w.token(Tok {
+                units: "as_reported",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    let env = c
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "synthetic_marker", "window": "P90D", "resolution": "raw"}),
+        )
+        .await?
+        .ok();
+    let data = &env["data"];
+    assert_eq!(col(&data["points"], "value"), vec![json!(120), json!(100)], "{data}");
+    assert_eq!(data["stats"]["n"], 2, "{data}");
+    assert_eq!(
+        data["stats"]["last_vs_previous_pct"],
+        json!(py_round_pct(100.0, 120.0)),
+        "{data}"
+    );
+    assert_eq!(data["stats"]["last_vs_previous_pct"], -17, "{data}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_trend_gives_no_change_when_the_latest_result_is_text() -> R {
     let w = world().await?;
     let o = obs(
