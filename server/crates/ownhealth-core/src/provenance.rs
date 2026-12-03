@@ -318,6 +318,29 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
             }
         }
     }
+    for row in sqlx::query(
+        "select m.id, m.profile_id,
+                case when m.status = 'current' and r.id <> a.revision_id then 'superseded' else m.status end as status,
+                m.status_reason, r.src_id
+         from family_ancestor_revision r
+         join family_ancestor a on a.id = r.ancestor_id
+         join src s on s.id = r.src_id
+         join profile p on p.id = s.profile_id and p.household_id = a.household_id
+         join family_member m on m.ancestor_id = a.id and m.profile_id = p.id
+         where r.src_id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?
+    {
+        let id: &str = row.try_get("src_id")?;
+        if let Some(source) = sources.get_mut(id) {
+            let mut fact = row_to_json(&row)?;
+            fact.shift_remove("src_id");
+            fact.insert("table".into(), Value::String(crate::family::TABLE.into()));
+            source.facts.push(fact);
+        }
+    }
     let document_ids: HashSet<_> = sources
         .values()
         .filter_map(|s| uuid_of(s.src.get("document_id")))

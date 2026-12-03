@@ -324,7 +324,9 @@ pub(crate) async fn hidden_reasons_for(
     }
 
     let relatives: Vec<(String, Uuid, bool, bool)> = sqlx::query_as(
-        "select src_id, profile_id, sensitive, unavailable from family_member_access where src_id = any($1)",
+        "select src_id, profile_id, sensitive, unavailable from family_member_access where src_id = any($1)
+         union all
+         select src_id, profile_id, sensitive, unavailable from family_ancestor_revision_access where src_id = any($1)",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)

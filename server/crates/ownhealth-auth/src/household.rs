@@ -919,7 +919,7 @@ impl Deleted {
 /// The audit log keeps its events (ids only, no payloads). Tokens drop the profile; a token left with
 /// no profile is deleted.
 pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthResult<Deleted> {
-    let ancestors = ownhealth_core::family::ancestors::lock_profile_links(&mut *conn, profile_id).await?;
+    let ancestors = ownhealth_core::family::ancestors::lock_profile_links_for_delete(&mut *conn, profile_id).await?;
     let candidates = profile_blobs(&mut *conn, profile_id).await?;
     // The credentials the profile's inboxes keep (a mailbox password, a Nightscout token) and the PDF
     // passwords of the sender rules that file mail to it, as removing the inbox does: the source and

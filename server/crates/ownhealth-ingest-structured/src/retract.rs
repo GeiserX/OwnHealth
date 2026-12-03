@@ -16,8 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::BoxFuture;
-use ownhealth_core::Result;
 use ownhealth_core::lifecycle::{self, LIFECYCLE_TABLES};
+use ownhealth_core::{Result, family};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use uuid::Uuid;
@@ -65,7 +65,11 @@ pub fn retract_document_facts<'c>(
                 .fetch_all(&mut *conn)
                 .await?;
             for id in &ids {
-                lifecycle::retract(&mut *conn, table, *id, reason).await?;
+                if table == family::TABLE {
+                    family::retract(&mut *conn, *id, reason).await?;
+                } else {
+                    lifecycle::retract(&mut *conn, table, *id, reason).await?;
+                }
             }
             let ids: Vec<Value> = ids.iter().map(|i| json!(i.to_string())).collect();
             if table == "observation" {
@@ -206,13 +210,20 @@ pub async fn queue_after(conn: &mut PgConnection, job: &str, base: &str, payload
     Err(ownhealth_core::Error::Other(why.into()))
 }
 
-type ExportDocument = Option<(Option<Uuid>, Option<String>)>;
+#[derive(PartialEq, sqlx::FromRow)]
+struct ExportDocument {
+    profile_id: Option<Uuid>,
+    export_kind: Option<String>,
+    family_import: bool,
+}
 
-async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> Result<ExportDocument> {
+async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> Result<Option<ExportDocument>> {
     let lock = if lock_row { " for update" } else { "" };
     Ok(sqlx::query_as(AssertSqlSafe(format!(
         "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
-         when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end \
+         when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
+         (mime in ('application/fhir+json', 'application/fhir+ndjson', 'application/zip')
+            or flags ? 'apple_health') as family_import
          from document where id = $1{lock}"
     )))
     .bind(id)
@@ -220,9 +231,11 @@ async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> R
     .await?)
 }
 
-async fn lock_export_snapshot(conn: &mut PgConnection, hint: &ExportDocument) -> Result<()> {
-    if let Some((Some(owner), Some(flag))) = hint {
-        lock_exports(conn, *owner, flag).await?;
+async fn lock_export_snapshot(conn: &mut PgConnection, hint: Option<&ExportDocument>) -> Result<()> {
+    if let Some(hint) = hint
+        && let (Some(owner), Some(kind)) = (hint.profile_id, &hint.export_kind)
+    {
+        lock_exports(conn, owner, kind).await?;
     }
     Ok(())
 }
@@ -231,24 +244,30 @@ async fn lock_export_snapshot(conn: &mut PgConnection, hint: &ExportDocument) ->
 /// the caller must roll back its savepoint before retrying with fresh profile and export locks.
 pub async fn try_lock_export_document(conn: &mut PgConnection, document_id: Uuid, owner: Option<Uuid>) -> Result<bool> {
     let hint = export_document(&mut *conn, document_id, false).await?;
-    if hint.as_ref().and_then(|row| row.0) != owner {
+    if hint.as_ref().and_then(|row| row.profile_id) != owner {
         return Ok(false);
     }
-    lock_export_snapshot(&mut *conn, &hint).await?;
+    lock_export_snapshot(&mut *conn, hint.as_ref()).await?;
     Ok(export_document(conn, document_id, true).await? == hint)
 }
 
-/// Lock a projected export's profile, advisory key, then document row. Release stale locks before
-/// retrying so concurrent moves in opposite directions cannot make us wait with different keys held.
+/// Lock a family-producing import or projected export's profile before its advisory key and document row.
+/// Release stale locks before retrying if a concurrent move changes the owner.
 pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
     for _ in 0..crate::jobs::MAX_REASSIGN_RETRIES {
         let mut sp = conn.begin().await?;
         let hint = export_document(&mut sp, document_id, false).await?;
-        if let Some((Some(owner), Some(_))) = hint.as_ref() {
-            // Wait for profile deletion before taking the export key or document lock.
-            ownhealth_core::access::lock_profile_for_share(&mut sp, *owner).await?;
+        if let Some(hint) = &hint
+            && let Some(owner) = hint.profile_id
+        {
+            if hint.family_import {
+                // Family-member retraction needs this mode before the document lock.
+                ownhealth_core::access::lock_profile_for_update(&mut sp, owner).await?;
+            } else if hint.export_kind.is_some() {
+                ownhealth_core::access::lock_profile_for_share(&mut sp, owner).await?;
+            }
         }
-        lock_export_snapshot(&mut sp, &hint).await?;
+        lock_export_snapshot(&mut sp, hint.as_ref()).await?;
         if export_document(&mut sp, document_id, true).await? == hint {
             sp.commit().await?;
             return Ok(());

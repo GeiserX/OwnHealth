@@ -1794,3 +1794,226 @@ async fn marking_living_while_death_date_remains_is_rejected() -> R {
     assert_eq!(err["code"], json!("bad_input"), "{err}");
     Ok(())
 }
+
+#[tokio::test]
+async fn restricted_evidence_handles_are_token_bound_before_and_after_attachment() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let first = w
+        .connect(
+            &w.token(Tok {
+                identity_mode: "pseudonymous",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    let second = w
+        .connect(
+            &w.token(Tok {
+                identity_mode: "minimal",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_document (staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+         select $1, $2, blob_sha256, mime, size_bytes from document where id = $3 returning id",
+    )
+    .bind(w.pid("alex"))
+    .bind(w.user("alex"))
+    .bind(w.doc_id)
+    .fetch_one(&w.db.pool)
+    .await?;
+    let args = json!({"profile":"alex", "view":"staged_evidence"});
+    let staged = family_view(&first, args.clone()).await?;
+    let staged_other = family_view(&second, args).await?;
+    let handle = &staged["data"]["items"][0]["id"];
+    let other_handle = &staged_other["data"]["items"][0]["id"];
+    assert_ne!(handle, &json!(doc));
+    assert_ne!(handle, other_handle);
+    let fields = |id: &Value| {
+        json!({
+            "relationship":"GGRFTH", "deceased":true, "ancestor_record":true, "attach_document_ids":[id]
+        })
+    };
+    for denied in [json!(doc), other_handle.clone()] {
+        let result = first
+            .call("propose_change", member_change("add", None, fields(&denied)))
+            .await?
+            .err();
+        assert_eq!(result["code"], "unknown", "{result}");
+    }
+    let add = proposal(&first, member_change("add", None, fields(handle))).await?;
+    let ids = review(&w, &owner, add)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let view = family_view(&first, json!({"profile":"alex"})).await?;
+    let row = &view["data"]["items"][0];
+    assert_eq!(&row["fields"]["documents"][0]["id"], handle);
+    let view = family_view(&second, json!({"profile":"alex"})).await?;
+    assert_eq!(&view["data"]["items"][0]["fields"]["documents"][0]["id"], other_handle);
+    let detach = proposal(
+        &first,
+        member_change("correct", Some(row), json!({"detach_document_ids":[handle]})),
+    )
+    .await?;
+    for _ in 0..2 {
+        assert_eq!(
+            review(&w, &owner, detach)
+                .await?
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?,
+            ids
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_evidence_pages_newest_first_even_when_uuids_sort_older_first() -> R {
+    let w = world().await?;
+    let old = Uuid::from_u128(1);
+    let new = Uuid::from_u128(2);
+    for (id, days) in [(old, 2_i32), (new, 1_i32)] {
+        sqlx::query(
+            "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes, created_at)
+             select $1, $2, $3, blob_sha256, mime, size_bytes, now() - make_interval(days => $4)
+             from document where id = $5",
+        )
+        .bind(id)
+        .bind(w.pid("alex"))
+        .bind(w.user("alex"))
+        .bind(days)
+        .bind(w.doc_id)
+        .execute(&w.db.pool)
+        .await?;
+    }
+    let agent = w.connect(&w.tok().await?).await?;
+    let mut args = json!({"profile":"alex", "view":"staged_evidence", "limit":1});
+    let first = family_view(&agent, args.clone()).await?;
+    assert_eq!(first["data"]["items"][0]["id"], json!(new));
+    args["cursor"] = first["next_cursor"].clone();
+    assert!(args["cursor"].is_string());
+    let second = family_view(&agent, args).await?;
+    assert_eq!(second["data"]["items"][0]["id"], json!(old));
+    assert!(second["next_cursor"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_retraction_checks_the_version_after_waiting_on_another_editor() -> R {
+    let w = world().await?;
+    let row = shared_edit_fixture(&w).await?;
+    let ancestor = row.ancestor_id.context("shared ancestor")?;
+    let alex = Principal::session(w.user("alex"), w.family.household_id);
+    let token = w.connect(&w.tok().await?).await?;
+    let prior = family_view(&token, json!({"profile":"alex", "id":row.id})).await?;
+    let queued = proposal(
+        &token,
+        member_change("retract", Some(&prior["data"]["items"][0]), Value::Null),
+    )
+    .await?;
+
+    let mut editor = w.db.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from family_ancestor where id = $1 for update")
+        .bind(ancestor)
+        .fetch_one(&mut *editor)
+        .await?;
+    let sam = w.pid("sam");
+    family::ancestors::set_editor(&mut editor, ancestor, w.user("alex"), sam, true).await?;
+    let sam_row = family::list(&mut editor, sam, true)
+        .await?
+        .pop()
+        .context("Sam's link")?;
+    let mut correction = MemberIn::new(sam, &sam_row.relationship);
+    correction.notes = Some("Sam corrected the fictional register".into());
+
+    let revise = async {
+        let timeout = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database()
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&w.db.pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < timeout,
+                "approval did not wait for the editor"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        family::ancestors::correct(&mut editor, &sam_row, &correction, w.user("sam")).await?;
+        editor.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, revised) = tokio::join!(review(&w, &alex, queued), revise);
+    revised?;
+    let result = result?;
+    assert!(
+        matches!(&result, Err(Fail::Tool(error)) if error.code == "stale_version"),
+        "{result:?}"
+    );
+    assert_eq!(
+        family::get(&mut *w.conn().await?, row.id)
+            .await?
+            .context("Alex's shared member")?
+            .status,
+        "current",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_living_status_correction_must_clear_the_death_place() -> R {
+    let w = world().await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let add = proposal(
+        &agent,
+        member_change(
+            "add",
+            None,
+            json!({
+                "relationship":"GGRFTH", "death_place":"Fictional town"
+            }),
+        ),
+    )
+    .await?;
+    let id = review(&w, &owner, add)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?[0];
+    let rows = family_view(&agent, json!({"profile":"alex", "id":id})).await?;
+    let row = &rows["data"]["items"][0];
+    assert_eq!(row["fields"]["deceased"], true);
+    let denied = agent
+        .call(
+            "propose_change",
+            member_change("correct", Some(row), json!({"deceased":false})),
+        )
+        .await?
+        .err();
+    assert_eq!(denied["code"], "bad_input");
+    let correct = proposal(
+        &agent,
+        member_change(
+            "correct",
+            Some(row),
+            json!({
+                "deceased":false, "death_place":null
+            }),
+        ),
+    )
+    .await?;
+    let new_id = review(&w, &owner, correct)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?[0];
+    let rows = family_view(&agent, json!({"profile":"alex", "id":new_id})).await?;
+    assert_eq!(rows["data"]["items"][0]["fields"]["deceased"], false);
+    Ok(())
+}

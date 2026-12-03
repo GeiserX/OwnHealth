@@ -709,9 +709,7 @@ async fn update(
         if body.get("linked_profile").is_some_and(|value| !value.is_null()) {
             return Err(bad_input("A shared ancestor has their own record."));
         }
-        if let Some(value) = body.get("shared_revision")
-            && value != &json!(old.ancestor_revision)
-        {
+        if body.get("shared_revision") != Some(&json!(old.ancestor_revision)) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "stale_version",
@@ -719,7 +717,7 @@ async fn update(
             ));
         }
         let user = caller.0.user_id.ok_or_else(unknown)?;
-        ancestors::correct(&mut tx, &old, &member, user).await?;
+        ancestors::correct_from(&mut tx, &old, &member, user, &src(&caller.0, old.profile_id)).await?;
         ancestors::change_documents(
             &mut tx,
             &own,
@@ -926,7 +924,7 @@ async fn staged_evidence(State(rt): State<Runtime>, caller: Caller, Path(p): Pat
         None,
     )
     .await?;
-    let ids: Vec<_> = docs.iter().map(|doc| doc.id.to_string()).collect();
+    let ids: Vec<_> = docs.iter().map(|doc| doc.document.id.to_string()).collect();
     let mut event = event(&caller.0, &own, "read", &ids);
     event.resource_type = Some("family_ancestor_document".into());
     write_audit(&mut tx, &event).await?;

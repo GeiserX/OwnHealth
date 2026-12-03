@@ -1487,6 +1487,106 @@ async fn edited_shared_family_review_matches_reimports_against_the_latest_receiv
 }
 
 #[tokio::test]
+async fn manual_shared_corrections_keep_the_latest_received_fhir_version() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let actor = fam.user("alex");
+    let issuer = "urn:synthetic-version-test";
+    let v1 = json!({
+        "resourceType":"FamilyMemberHistory", "id":"synthetic-fmh", "status":"completed",
+        "patient":{"reference":"Patient/alex-rivera"},
+        "relationship":{"coding":[{"system":ownhealth_core::family::ROLE_CODE,"code":"GGRFTH"}]},
+        "deceasedDate":"1951",
+        "meta":{"tag":[{"system":ownhealth_core::family::ancestors::FHIR_TAG,"code":"shared"}]}
+    });
+    let mut v2 = v1.clone();
+    v2["deceasedDate"] = json!("1954");
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v1", issuer, &v1).await?;
+    let link = review::accept(&mut tx, first.id, actor, None).await?[0];
+    let second = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v2", issuer, &v2).await?;
+    assert_eq!(review::accept(&mut tx, second.id, actor, None).await?, vec![link]);
+    let current = ownhealth_core::family::get(&mut tx, link)
+        .await?
+        .expect("shared member");
+    let mut manual = ownhealth_core::family::MemberIn::new(current.profile_id, &current.relationship);
+    manual.notes = Some("Manually checked the fictional register".into());
+    ownhealth_core::family::ancestors::correct(&mut tx, &current, &manual, actor).await?;
+    let repeat = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v2-repeat", issuer, &v2).await?;
+    assert!(
+        review::accept(&mut tx, repeat.id, actor, None).await?.is_empty(),
+        "already received v2"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_fhir_update_cannot_overwrite_a_newer_shared_correction() -> R {
+    use ownhealth_core::{documents::NewDocument, family};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let actor = fam.user("alex");
+    let profile = fam.profile("alex");
+    let patient = ownhealth_core::access::get_profile(&mut tx, profile)
+        .await?
+        .expect("synthetic patient");
+    let make = |date| {
+        json!({
+            "resourceType":"Bundle", "type":"collection", "id":"synthetic-registry",
+            "entry":[{"resource":{"resourceType":"Patient","id":"alex-rivera",
+                "name":[{"text":patient.display_name}],"birthDate":patient.birth_date}},
+                {"resource":{
+                    "resourceType":"FamilyMemberHistory","id":"synthetic-register-entry","status":"completed",
+                    "patient":{"reference":"Patient/alex-rivera"},"deceasedDate":date,
+                    "relationship":{"coding":[{"system":family::ROLE_CODE,"code":"GGRFTH"}]},
+                    "meta":{"tag":[{"system":family::ancestors::FHIR_TAG,"code":"shared"}]}
+                }}]
+        })
+    };
+    let mut docs = Vec::new();
+    for date in ["1951", "1954"] {
+        let bytes = serde_json::to_vec(&make(date))?;
+        let sha = env
+            .blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile), &bytes)?;
+        let doc = ownhealth_core::documents::create_document(
+            &mut tx,
+            &NewDocument::upload(
+                fam.household_id,
+                Some(profile),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            ),
+        )
+        .await?
+        .id;
+        import_fhir(&mut tx, &env.blobs, doc).await?;
+        docs.push(doc);
+    }
+    let held = items(&mut tx, docs[1], None).await?;
+    let item = held
+        .iter()
+        .find(|item| item.payload["projection"] == "family_member")
+        .expect("held family update");
+    let current = family::list(&mut tx, profile, true)
+        .await?
+        .pop()
+        .expect("initial shared member");
+    let mut corrected = family::MemberIn::new(profile, &current.relationship);
+    corrected.notes = Some("Direct correction made after the update arrived".into());
+    family::ancestors::correct(&mut tx, &current, &corrected, actor).await?;
+    let outcome = review::accept(&mut tx, item.id, actor, None).await;
+    assert!(
+        matches!(outcome, Err(ownhealth_core::Error::Lifecycle(_))),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_reviewed_birth_year_correction_drops_an_incompatible_inherited_death_age() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;

@@ -1247,6 +1247,7 @@ pub(crate) async fn accept_amended(
 pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Result<Option<Uuid>> {
     let edited = edits
         .and_then(|e| e.get("profile_id"))
+        .filter(|value| !value.is_null())
         .map(|value| {
             value
                 .as_str()

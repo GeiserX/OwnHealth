@@ -513,7 +513,8 @@ pub(crate) enum LinkedAccess {
 /// The relatives of one profile the caller may read, as the store knew them at the end of `as_of`:
 /// sensitive rows only when `sensitive` (`Permission::may_read_sensitive("read:records")`), and no
 /// relative linked to a profile the caller cannot read (read:records there). Exports restrict
-/// linked profiles to the caller's ordinary grant.
+/// linked profiles to the caller's ordinary grant. A shared ancestor's current sensitivity
+/// restricts access to the link, and the cutoff revision can also restrict its historical facts.
 pub(crate) async fn relatives(
     conn: &mut PgConnection,
     principal: &Principal,
@@ -536,8 +537,17 @@ pub(crate) async fn relatives(
         .bind(sensitive)
         .fetch_all(&mut *conn)
         .await?;
+    let own_permission = if rows.iter().any(|(_, _, _, _, _, _, shared)| *shared) {
+        Some(
+            effective_permission(&mut *conn, principal, profile_id)
+                .await?
+                .own_only(),
+        )
+    } else {
+        None
+    };
     let mut out = Vec::with_capacity(rows.len());
-    for (id, relationship, mut sex, mut conditions, src, linked, shared) in rows {
+    for (id, relationship, mut sex, mut conditions, mut src, linked, shared) in rows {
         if shared {
             let Some(row) = ownhealth_core::family::get_at(conn, id, Some(day_end(as_of))).await? else {
                 continue;
@@ -546,16 +556,15 @@ pub(crate) async fn relatives(
             if row.status != "current" {
                 continue;
             }
-            let own = effective_permission(&mut *conn, principal, profile_id)
-                .await?
-                .own_only();
-            if !own.has("read:records")
-                || (!row.sensitivity.is_empty() && (!sensitive || !own.may_read_sensitive("read:records")))
-            {
+            if !own_permission.as_ref().is_some_and(|own| {
+                own.has("read:records")
+                    && (row.sensitivity.is_empty() || (sensitive && own.may_read_sensitive("read:records")))
+            }) {
                 continue;
             }
             sex = row.sex_at_birth;
             conditions = row.conditions;
+            src = row.src_id;
         }
         if let Some(linked) = linked {
             let readable = match effective_permission(&mut *conn, principal, linked).await {
@@ -1297,6 +1306,34 @@ mod shared_history_tests {
     use ownhealth_core::testing::TestDb;
 
     #[tokio::test]
+    async fn shared_relatives_use_one_profile_grant_lookup() -> anyhow::Result<()> {
+        let db = TestDb::new().await?;
+        let mut conn = db.pool.acquire().await?;
+        let household = ownhealth_core::demo::create_rivera_family(&mut conn, "Synthetic family grants").await?;
+        let alex = household.profile("alex");
+        let actor = household.user("alex");
+        let principal = Principal::session(actor, household.household_id);
+        let src = SrcRef::New(SrcIn::manual(Some(actor)));
+        let mut member = MemberIn::new(alex, "GGRFTH");
+        member.deceased = true;
+        for _ in 0..4 {
+            ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
+        }
+
+        let mut tx = db.pool.begin().await?;
+        let day = ownhealth_core::access::today_utc().succ_opt().expect("next day");
+        let rows = relatives(&mut tx, &principal, alex, true, day, LinkedAccess::Ordinary).await?;
+        assert_eq!(rows.len(), 4);
+        let grant_scans: i64 = sqlx::query_scalar(
+            "select seq_scan + idx_scan from pg_stat_xact_user_tables where relid = 'profile_grant'::regclass",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(grant_scans, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn report_sensitivity_applies_to_the_shared_revision_at_cutoff() -> anyhow::Result<()> {
         let db = TestDb::new().await?;
         let mut conn = db.pool.acquire().await?;
@@ -1332,6 +1369,24 @@ mod shared_history_tests {
             report.iter().map(|row| row.id).collect::<Vec<_>>(),
             before.iter().map(|row| row.id).collect::<Vec<_>>()
         );
+        let authorized = relatives(&mut conn, &owner, alex, true, day, LinkedAccess::Ordinary).await?;
+        assert!(authorized.iter().any(|row| row.id == link.id));
+        let later = day_end(day) + chrono::Duration::seconds(2);
+        sqlx::query("update family_ancestor_revision set recorded_at = $2 where id = $1")
+            .bind(current)
+            .bind(day_end(day) - chrono::Duration::seconds(1))
+            .execute(&mut *conn)
+            .await?;
+        member.sensitivity.push("mental_health".into());
+        let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
+        let now_sensitive = ancestors::correct(&mut conn, &shared, &member, actor).await?;
+        sqlx::query("update family_ancestor_revision set recorded_at = $2 where id = $1")
+            .bind(now_sensitive)
+            .bind(later)
+            .execute(&mut *conn)
+            .await?;
+        let report = relatives(&mut conn, &owner, alex, false, day, LinkedAccess::Ordinary).await?;
+        assert!(report.iter().all(|row| row.id != link.id));
         let authorized = relatives(&mut conn, &owner, alex, true, day, LinkedAccess::Ordinary).await?;
         assert!(authorized.iter().any(|row| row.id == link.id));
         Ok(())
