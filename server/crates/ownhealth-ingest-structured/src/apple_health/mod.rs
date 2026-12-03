@@ -227,10 +227,9 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf) -> Result<ParsedExport> {
         let mut z = open_zip(path)?;
         let f = z.by_index(m.export).map_err(unreadable)?;
         let mut reader = ExportReader::new(BufReader::with_capacity(64 * 1024, f));
-        let out = ownhealth_core::blobs::create_private(samples_file.path())?;
-        // Hold a file lock while live so BlobStore::sweep_tmp leaves this file alone while
-        // still sweeping leftovers from killed workers.
-        out.lock()?;
+        // Create under an unswept name, acquire the exclusive lock, and rename into place so
+        // BlobStore::sweep_tmp can never observe or unlink an unlocked live temp file.
+        let out = ownhealth_core::blobs::create_locked_private(samples_file.path())?;
         let mut writer = BufWriter::with_capacity(64 * 1024, out);
         while let Some(s) = reader.next_sample().map_err(unreadable)? {
             let dev_idx = match device_indices.get(&s.device) {
@@ -288,13 +287,10 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf) -> Result<ParsedExport> {
 
 pub(crate) async fn parse_export(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<ParsedExport> {
     let copy = blobs.with_local_copy(owner, sha)?;
-    let path = copy.path().to_path_buf();
     let temp_path = blobs.staging_path(&format!("copy-ah-{}.tsv", Uuid::new_v4()))?;
-    let parsed = tokio::task::spawn_blocking(move || parse_export_sync(&path, temp_path))
+    tokio::task::spawn_blocking(move || parse_export_sync(copy.path(), temp_path))
         .await
-        .map_err(unreadable)??;
-    drop(copy);
-    Ok(parsed)
+        .map_err(unreadable)?
 }
 
 fn not_assigned_or_retracted(document_id: Uuid) -> ImportSummary {
@@ -720,6 +716,54 @@ mod tests {
         assert_eq!(blobs.sweep_tmp(one_hour)?, 1, "leftover samples file must be swept");
         drop(parsed);
         assert!(!path.exists(), "samples temp file must be removed on drop");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apple_health_temp_tsv_never_unlinked_by_concurrent_sweep() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::new(dir.path())?;
+        let pid = Uuid::new_v4();
+        let owner = BlobOwner::Profile(pid);
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><HealthData><Record type=\"HKQuantityTypeIdentifierHeartRate\" sourceName=\"Watch\" unit=\"count/min\" startDate=\"2026-11-01 08:00:00 +0000\" endDate=\"2026-11-01 08:00:00 +0000\" value=\"64\"/></HealthData>";
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            z.start_file(
+                "apple_health_export/export.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .map_err(unreadable)?;
+            z.write_all(xml)?;
+            z.finish().map_err(unreadable)?;
+        }
+        let sha = blobs.put_bytes(owner, &buf.into_inner())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sweeper = Arc::clone(&stop);
+        let sweep_blobs = blobs.clone();
+        let sweeper = std::thread::spawn(move || {
+            while !stop_sweeper.load(Ordering::Relaxed) {
+                let _ = sweep_blobs.sweep_tmp(std::time::Duration::ZERO);
+            }
+        });
+
+        let missing = async {
+            for _ in 0..80 {
+                let parsed = parse_export(&blobs, owner, &sha).await?;
+                let path = parsed.samples_file.path();
+                if !path.is_file() {
+                    return Ok::<_, Error>(Some(path.to_owned()));
+                }
+            }
+            Ok(None)
+        }
+        .await;
+        stop.store(true, Ordering::Relaxed);
+        sweeper.join().expect("sweeper thread panicked");
+        assert!(missing?.is_none(), "sweep_tmp unlinked a live Apple Health temp file");
         Ok(())
     }
 }

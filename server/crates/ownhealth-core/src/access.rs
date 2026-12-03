@@ -675,6 +675,15 @@ pub async fn lock_profile_for_share(conn: &mut PgConnection, profile_id: Uuid) -
     Ok(found.is_some())
 }
 
+/// Keep a profile from being deleted while an export transaction writes its dependent rows.
+pub async fn lock_profile_for_key_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
+    let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for key share")
+        .bind(profile_id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(found.is_some())
+}
+
 /// Hold the grant and profile rows while validating and applying a reviewed change.
 pub async fn lock_own_permission(
     conn: &mut PgConnection,

@@ -85,18 +85,6 @@ fn item_out(item: &ReviewItem) -> R<Value> {
     Ok(Value::Object(out))
 }
 
-/// Python truthiness of a JSON value.
-fn truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
-}
-
 /// The caller's permission on the profile document `doc` is on now and the scope it needs, when the
 /// caller may read it there; None for an unknown document, one with no profile, or one the caller
 /// cannot read. The rule `GET /api/jobs` applies to a document's job.
@@ -399,11 +387,13 @@ async fn accept(
     // document row as the assign route does so a move running at the same time commits before this
     // one reads the owner
     let mut source_document = None;
+    let mut locked_destination = None;
     if let Some(item) = &found
         && item.kind == "document_identity"
         && let Some(d) = item.document_id
     {
         let item_profile = item.profile_id;
+        let destination = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref());
         let mut doc_owner_hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
             .bind(d)
             .fetch_optional(&mut *tx)
@@ -411,20 +401,41 @@ async fn accept(
             .flatten();
         let mut attempts = 0usize;
         loop {
-            let mut profiles: Vec<Uuid> = [item_profile, doc_owner_hint].into_iter().flatten().collect();
+            let mut profiles: Vec<Uuid> = [item_profile, doc_owner_hint, destination]
+                .into_iter()
+                .flatten()
+                .collect();
             profiles.sort_unstable();
             profiles.dedup();
             let mut sp = tx.begin().await?;
             let mut missing_item_profile = false;
             let mut missing_doc_owner = false;
+            let mut grant_locked = false;
             for pid in profiles {
                 if !ownhealth_core::access::lock_profile_for_share(&mut sp, pid).await? {
                     if Some(pid) == item_profile {
                         missing_item_profile = true;
-                    } else {
-                        missing_doc_owner = true;
+                        break;
                     }
-                    break;
+                    if Some(pid) == doc_owner_hint {
+                        missing_doc_owner = true;
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(uid) = principal.user_id {
+                    // Lock the caller's grant row FOR SHARE in the same ascending profile order
+                    // so a concurrent grant revoke/downgrade serializes with approval before the
+                    // document row is locked.
+                    let grant =
+                        sqlx::query("select 1 from profile_grant where profile_id = $1 and user_id = $2 for share")
+                            .bind(pid)
+                            .bind(uid)
+                            .fetch_optional(&mut *sp)
+                            .await?;
+                    if Some(pid) == destination {
+                        grant_locked = grant.is_some();
+                    }
                 }
             }
             if missing_item_profile {
@@ -432,7 +443,9 @@ async fn accept(
                 found = None;
                 break;
             }
-            if missing_doc_owner {
+            if missing_doc_owner
+                || !ownhealth_ingest_structured::retract::try_lock_export_document(&mut sp, d, doc_owner_hint).await?
+            {
                 sp.rollback().await?;
                 attempts += 1;
                 if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
@@ -448,24 +461,10 @@ async fn accept(
                     .flatten();
                 continue;
             }
-            // a CGM export's lock before its row, as the assign route takes them
-            ownhealth_ingest_structured::retract::lock_export_of(&mut sp, d).await?;
-            let locked_owner = ownhealth_core::documents::lock_owner(&mut sp, d).await?;
-            if locked_owner != doc_owner_hint {
-                sp.rollback().await?;
-                attempts += 1;
-                if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
-                    return Err(Error::Lifecycle(format!(
-                        "document {d} was reassigned repeatedly during review approval"
-                    ))
-                    .into());
-                }
-                doc_owner_hint = locked_owner;
-                continue;
-            }
-            if locked_owner.is_some() {
+            if doc_owner_hint.is_some() {
                 source_document = Some(d);
             }
+            locked_destination = destination.filter(|_| grant_locked);
             sp.commit().await?;
             break;
         }
@@ -561,15 +560,13 @@ async fn accept(
         if let Some(d) = source_document {
             changeable_document(&mut tx, principal, d, "import", "import on this profile").await?;
         }
-        // accepting moves the document: the target needs the same check as POST /documents/{id}/assign
-        let from_edits = edits
-            .as_ref()
-            .and_then(|e| e.get("profile_id"))
-            .filter(|v| truthy(Some(v)));
-        let target = from_edits.or_else(|| item.payload.get("suggested_profile_id").filter(|v| truthy(Some(v))));
-        if let Some(t) = target {
-            let t = t.as_str().map_or_else(|| t.to_string(), str::to_string);
-            caller.require(&mut tx, &t, None, Some("import")).await?;
+        if let Some(target) = ownhealth_ingest_pdf::identity_destination(&item, edits.as_ref()) {
+            caller
+                .require(&mut tx, &target.to_string(), None, Some("import"))
+                .await?;
+            if locked_destination != Some(target) {
+                return Err(Error::access_denied("profile_not_granted", "This profile is unavailable.").into());
+            }
         }
     }
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_document)

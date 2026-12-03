@@ -42,6 +42,10 @@ pub const APPROX: &str = "~";
 /// The catalog kind used to restore a condition from an OwnHealth export.
 pub const CONDITION_KIND_EXTENSION: &str =
     "https://raw.githubusercontent.com/GeiserX/OwnHealth/main/data/family/fhir-condition-kind.json";
+/// Explicit marker on an exported FHIR R4 `Range` representing 0 completed years (< 1 year),
+/// distinguishing it from an external inclusive `[0 a, 1 a]` range.
+pub const SUB_YEAR_AGE_EXTENSION: &str =
+    "https://raw.githubusercontent.com/GeiserX/OwnHealth/main/data/family/fhir-sub-year-age.json";
 pub const MAX_CONDITION_DETAIL_CHARS: usize = 200;
 pub const MAX_PLACE_CHARS: usize = 200;
 pub const MAX_NOTES_CHARS: usize = 2000;
@@ -657,9 +661,10 @@ fn age(value: i32) -> Value {
     json!({"value": value, "unit": "a", "system": UCUM, "code": "a"})
 }
 
-/// FHIR R4 Age.value must be positive, so represent 0 completed years (< 1 year) as a Range [0 a, 1 a].
+/// FHIR R4 Age.value must be positive, so represent 0 completed years (< 1 year) as a marked Range [0 a, 1 a].
 fn sub_year_range() -> Value {
     json!({
+        "extension": [{"url": SUB_YEAR_AGE_EXTENSION, "valueBoolean": true}],
         "low": {"value": 0, "unit": "a", "system": UCUM, "code": "a"},
         "high": {"value": 1, "unit": "a", "system": UCUM, "code": "a"},
     })

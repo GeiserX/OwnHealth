@@ -1787,3 +1787,107 @@ async fn test_document_identity_reopened_after_move_locks_current_owner() -> R {
     assert_eq!(s, StatusCode::OK, "{v}");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_document_identity_locks_destination_profile_and_grant_before_document() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let f = &a.family;
+    let alex = f.profile("alex");
+    let lucia = f.profile("lucia");
+    let mut tx = a.rt.pool.begin().await?;
+    let (doc, _) = lab_document(&mut tx, &a, "alex").await?;
+    let id = create_item(
+        &mut tx,
+        &ReviewItemIn {
+            household_id: Some(f.household_id),
+            profile_id: Some(alex),
+            document_id: Some(doc),
+            kind: "document_identity".into(),
+            payload: json!({
+                "document_id": doc.to_string(),
+                "uploaded_to": alex.to_string(),
+                "suggested_profile_id": lucia.to_string(),
+            }),
+            reasons: vec!["identity_mismatch".into()],
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Concurrently revoke Alex's import authority on the destination profile (Lucía).
+    let mut revoke_tx = a.rt.pool.begin().await?;
+    sqlx::query("update profile_grant set role = 'viewer' where profile_id = $1 and user_id = $2")
+        .bind(lucia)
+        .bind(f.user("alex"))
+        .execute(&mut *revoke_tx)
+        .await?;
+
+    let uri = format!("/review/{id}/accept");
+    let accept_fut = a.post("alex", &uri, Some(json!({})));
+    let revoke_fut = async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_locks l join pg_stat_activity act on act.pid = l.pid \
+                 where not l.granted and act.datname = current_database()",
+            )
+            .fetch_one(&a.rt.pool)
+            .await?;
+            if waiting > 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // On unfixed code, accept never waits on the destination grant and already finished.
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let mut probe = a.rt.pool.begin().await?;
+        let destination_lock = sqlx::query("select 1 from profile where id = $1 for no key update nowait")
+            .bind(lucia)
+            .execute(&mut *probe)
+            .await;
+        probe.rollback().await?;
+        let destination_locked = match destination_lock {
+            Ok(_) => false,
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => true,
+            Err(e) => return Err(e.into()),
+        };
+        // If accept locked the destination grant before the document, the document is still unlocked.
+        let doc_free = sqlx::query("select 1 from document where id = $1 for update nowait")
+            .bind(doc)
+            .execute(&mut *revoke_tx)
+            .await
+            .is_ok();
+        revoke_tx.commit().await?;
+        Ok::<_, anyhow::Error>((doc_free, destination_locked))
+    };
+
+    let (accept_res, doc_free_res) = tokio::join!(accept_fut, revoke_fut);
+    let (doc_free, destination_locked) = doc_free_res?;
+    let (status, body) = accept_res?;
+    assert!(
+        doc_free,
+        "accept must lock destination grant before locking the document"
+    );
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "accept must reject after destination import grant is revoked: {body}"
+    );
+    assert!(
+        destination_locked,
+        "accept must hold the destination profile while waiting on its grant"
+    );
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(
+        owner, alex,
+        "document must stay on Alex when destination grant was revoked"
+    );
+    Ok(())
+}

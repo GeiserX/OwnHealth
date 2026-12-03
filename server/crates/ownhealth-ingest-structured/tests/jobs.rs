@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{Env, R};
-use ownhealth_core::jobs::{Job, JobContext};
+use ownhealth_core::jobs::{EnqueueOptions, Job, JobContext, enqueue};
 use ownhealth_ingest_structured::jobs::import_fhir_job;
 use serde_json::{Value, json};
 
@@ -315,6 +315,22 @@ async fn lock_profile_then_document_releases_old_profile_lock_and_bounds_retries
     Ok(())
 }
 
+async fn apple_health_job(conn: &mut sqlx::PgConnection, payload: Value) -> anyhow::Result<Job> {
+    let kind = "import.apple_health";
+    let id = enqueue(conn, kind, &payload, EnqueueOptions::default())
+        .await?
+        .expect("no dedupe key");
+    Ok(Job {
+        id,
+        queue: "core".into(),
+        kind: kind.into(),
+        payload,
+        attempts: 1,
+        max_attempts: 3,
+        dedupe_key: None,
+    })
+}
+
 #[tokio::test]
 async fn blob_backed_apple_health_retry_returns_stored_summary_without_parsing() -> R {
     let env = Env::new().await?;
@@ -348,7 +364,7 @@ async fn blob_backed_apple_health_retry_returns_stored_summary_without_parsing()
         "unmapped": 0,
         "reasons": {}
     });
-    sqlx::query("update document set flags = jsonb_set(flags, '{import}', $1) where id = $2")
+    sqlx::query("update document set flags = flags || jsonb_build_object('import', cast($1 as jsonb)) where id = $2")
         .bind(&stored)
         .bind(doc.id)
         .execute(&mut *tx)
@@ -357,20 +373,21 @@ async fn blob_backed_apple_health_retry_returns_stored_summary_without_parsing()
 
     let settings = Arc::new(env.db.settings(env.dir.path())?);
     let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
-    let job = Job {
-        id: 1,
-        queue: "core".into(),
-        kind: "import.apple_health".into(),
-        payload: json!({
-            "household_id": fam.household_id.to_string(),
-            "profile_id": alex.to_string(),
-            "blob_sha256": sha,
-            "filename": "export.zip",
-        }),
-        attempts: 2,
-        max_attempts: 3,
-        dedupe_key: None,
-    };
+    let payload = json!({
+        "household_id": fam.household_id.to_string(),
+        "profile_id": alex.to_string(),
+        "blob_sha256": sha,
+        "filename": "export.zip",
+    });
+    let mut c = env.db.pool.acquire().await?;
+    let mut job = apple_health_job(&mut c, payload).await?;
+    sqlx::query("update job set result = $2 where id = $1")
+        .bind(job.id)
+        .bind(stored)
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+    job.attempts = 2;
     let out = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job)
         .await
         .expect("retry with stored summary must return it without parsing the archive")
@@ -378,5 +395,149 @@ async fn blob_backed_apple_health_retry_returns_stored_summary_without_parsing()
     assert_eq!(out["accepted"], 7);
     assert_eq!(out["skipped"], 1);
     assert_eq!(out["document_id"], doc.id.to_string());
+    Ok(())
+}
+
+#[tokio::test]
+async fn blob_backed_apple_health_retry_ignores_replacement_document_from_another_job() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.db.pool.begin().await?;
+    let fam = common::family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let raw = b"not a valid zip archive";
+    let sha = env
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), raw)?;
+    // The same bytes appear under a new document after the first document was removed.
+    let replacement = ownhealth_core::documents::create_document(
+        &mut tx,
+        &ownhealth_core::documents::NewDocument {
+            filename: Some("export.zip"),
+            channel: "apple_health",
+            ..ownhealth_core::documents::NewDocument::upload(
+                fam.household_id,
+                Some(alex),
+                &sha,
+                "application/zip",
+                raw.len() as i64,
+            )
+        },
+    )
+    .await?;
+    let stored = json!({
+        "document_id": replacement.id.to_string(),
+        "accepted": 7,
+        "queued": 0,
+        "skipped": 0,
+        "unmapped": 0,
+        "reasons": {}
+    });
+    sqlx::query("update document set flags = flags || jsonb_build_object('import', cast($1 as jsonb)) where id = $2")
+        .bind(&stored)
+        .bind(replacement.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let settings = Arc::new(env.db.settings(env.dir.path())?);
+    let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+    let payload = json!({
+        "household_id": fam.household_id.to_string(),
+        "profile_id": alex.to_string(),
+        "blob_sha256": sha,
+        "filename": "export.zip",
+    });
+    let mut c = env.db.pool.acquire().await?;
+    let mut old_job = apple_health_job(&mut c, payload).await?;
+    let mut old_result = stored;
+    old_result["document_id"] = json!(uuid::Uuid::new_v4());
+    sqlx::query("update job set result = $2 where id = $1")
+        .bind(old_job.id)
+        .bind(old_result)
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+    old_job.attempts = 2;
+    let err = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, old_job)
+        .await
+        .expect_err("old job retry must not return a replacement document's stored summary");
+    assert!(err.permanent, "expected permanent parse failure, got {err:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn blob_backed_apple_health_fresh_upload_records_document_source_even_when_already_imported() -> R {
+    use std::io::Write;
+
+    let env = Env::new().await?;
+    let mut tx = env.db.pool.begin().await?;
+    let fam = common::family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    tx.commit().await?;
+
+    let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><HealthData><Record type=\"HKQuantityTypeIdentifierHeartRate\" sourceName=\"Watch\" unit=\"count/min\" startDate=\"2026-11-01 08:00:00 +0000\" endDate=\"2026-11-01 08:00:00 +0000\" value=\"64\"/></HealthData>";
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut buf);
+        z.start_file(
+            "apple_health_export/export.xml",
+            zip::write::SimpleFileOptions::default(),
+        )?;
+        z.write_all(xml)?;
+        z.finish()?;
+    }
+    let sha = env
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &buf.into_inner())?;
+
+    let settings = Arc::new(env.db.settings(env.dir.path())?);
+    let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+    let payload = json!({
+        "household_id": fam.household_id.to_string(),
+        "profile_id": alex.to_string(),
+        "blob_sha256": sha,
+        "filename": "export.zip",
+    });
+    let mut c = env.db.pool.acquire().await?;
+    let first_job = apple_health_job(&mut c, payload.clone()).await?;
+    let second_job = apple_health_job(&mut c, payload).await?;
+    drop(c);
+    let first = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx.clone(), first_job)
+        .await?
+        .expect("first import summary");
+    let doc_id = uuid::Uuid::parse_str(first["document_id"].as_str().expect("document_id"))?;
+    let before: i64 = sqlx::query_scalar("select count(*) from document_source where document_id = $1")
+        .bind(doc_id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(before, 1);
+
+    // A second fresh upload of the same export must still record its document_source arrival row.
+    let second = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx.clone(), second_job.clone())
+        .await?
+        .expect("second import summary");
+    assert_eq!(second["document_id"], first["document_id"]);
+    let after: i64 = sqlx::query_scalar("select count(*) from document_source where document_id = $1")
+        .bind(doc_id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(
+        after, 2,
+        "fresh duplicate upload must record a second document_source row"
+    );
+    let retry = Job {
+        attempts: 2,
+        ..second_job
+    };
+    let replayed = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, retry).await?;
+    assert_eq!(replayed, Some(second));
+    let after_retry: i64 = sqlx::query_scalar("select count(*) from document_source where document_id = $1")
+        .bind(doc_id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(
+        after_retry, 2,
+        "retrying the second job must not record another arrival"
+    );
     Ok(())
 }

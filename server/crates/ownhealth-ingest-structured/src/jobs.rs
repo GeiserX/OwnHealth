@@ -218,6 +218,28 @@ fn map_apple_health_err(e: Error) -> JobError {
     }
 }
 
+/// The result of this job's committed arrival, while its document is still an active import
+/// on the original profile. Matching the document ID rules out a replacement with the same blob.
+async fn apple_health_result<'c>(
+    executor: impl sqlx::PgExecutor<'c>,
+    job_id: i64,
+    household_id: Uuid,
+    profile_id: Uuid,
+    sha: &str,
+) -> Result<Option<Value>, JobError> {
+    Ok(sqlx::query_scalar(
+        "select j.result from job j join document d on d.id = (j.result->>'document_id')::uuid \
+         where j.id = $1 and j.kind = 'import.apple_health' and d.household_id = $2 and d.profile_id = $3 \
+         and d.blob_sha256 = decode($4, 'hex') and d.status = 'active' and d.flags ? 'import'",
+    )
+    .bind(job_id)
+    .bind(household_id)
+    .bind(profile_id)
+    .bind(sha)
+    .fetch_optional(executor)
+    .await?)
+}
+
 pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option<Value>, JobError> {
     if py::truthy(job.payload.get("document_id")) {
         let doc = uuid_field(&job.payload, "document_id")?;
@@ -228,7 +250,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         tx.commit().await?;
         return Ok(Some(summary.to_value()));
     }
-    let _household_id = uuid_field(&job.payload, "household_id")?;
+    let household_id = uuid_field(&job.payload, "household_id")?;
     let profile_id = uuid_field(&job.payload, "profile_id")?;
     let owner = BlobOwner::Profile(profile_id);
     let sha = job
@@ -242,18 +264,10 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
                 py::py_str(job.payload.get("filename"))
             ))
         })?;
-    // Return a stored import summary before inflating/parsing the archive, matching the document-id path.
-    let existing: Option<(String, Value)> =
-        sqlx::query_as("select status, flags from document where profile_id = $1 and blob_sha256 = decode($2, 'hex')")
-            .bind(profile_id)
-            .bind(sha)
-            .fetch_optional(&ctx.pool)
-            .await?;
-    if let Some((status, flags)) = existing
-        && status == "active"
-        && let Some(done) = flags.get("import").filter(|d| py::truthy(Some(d)))
+    if job.attempts > 1
+        && let Some(done) = apple_health_result(&ctx.pool, job.id, household_id, profile_id, sha).await?
     {
-        return Ok(Some(crate::fhir::summary_from(done).to_value()));
+        return Ok(Some(done));
     }
     // Parse the ZIP before taking the profile lock so the lock covers only database writes.
     let parsed = crate::apple_health::parse_export(&ctx.blobs, owner, sha)
@@ -261,10 +275,22 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         .map_err(map_apple_health_err)?;
     let mut tx = ctx.pool.begin().await?;
     ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
+    // A different lease may have committed while this worker was parsing.
+    if let Some(done) = apple_health_result(&mut *tx, job.id, household_id, profile_id, sha).await? {
+        tx.commit().await?;
+        return Ok(Some(done));
+    }
     let doc = document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
     let summary = crate::apple_health::import_apple_health_parsed(&mut tx, &ctx.blobs, doc, profile_id, parsed)
         .await
-        .map_err(map_apple_health_err)?;
+        .map_err(map_apple_health_err)?
+        .to_value();
+    // Commit the result with the import and its arrival, before the worker acknowledges the lease.
+    sqlx::query("update job set result = $2 where id = $1")
+        .bind(job.id)
+        .bind(&summary)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    Ok(Some(summary.to_value()))
+    Ok(Some(summary))
 }

@@ -739,7 +739,7 @@ pub async fn reassign_document(
     let target = loop {
         // Read current and destination owners without locking, then lock both profiles in ascending
         // UUID order before taking the export and document locks (profile-before-document order).
-        let mut doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
+        let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
         doc.may_change("import", "import on this profile")?;
         let source_id = doc.perm.profile.id;
         let target_hint = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
@@ -758,17 +758,12 @@ pub async fn reassign_document(
             let src = lock_own_permission(&mut sp, principal, source_id).await?;
             (src, dst)
         };
-        doc.perm = source_perm;
-        doc.may_change("import", "import on this profile")?;
         if !target_perm.can("import") {
             return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
         }
-        // Take the CGM or Garmin export lock before the row, in the order its importer uses.
-        ownhealth_ingest_structured::retract::lock_export_of(&mut sp, document_id).await?;
-        // A move running at the same time commits before the owner is read here, so permission and
-        // re-keying both see the owner it left.
-        let locked_owner = ownhealth_core::documents::lock_owner(&mut sp, document_id).await?;
-        if locked_owner != Some(source_id) {
+        if !ownhealth_ingest_structured::retract::try_lock_export_document(&mut sp, document_id, Some(source_id))
+            .await?
+        {
             sp.rollback().await?;
             attempts += 1;
             if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
@@ -778,6 +773,10 @@ pub async fn reassign_document(
             }
             continue;
         }
+        // Classification and scope flags may have changed while we waited for the locks.
+        let mut doc = visible_document(&mut sp, principal, document_id, None, false).await?;
+        doc.perm = source_perm;
+        doc.may_change("import", "import on this profile")?;
         sp.commit().await?;
         break target_perm;
     };
@@ -878,7 +877,6 @@ pub async fn retract_document(
     // As in assign: take the export lock, then the row lock, then read the owner. A move that
     // commits while this waits gives the document its new owner, and the permission is checked on it.
     ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
-    ownhealth_core::documents::lock_owner(&mut *conn, document_id).await?;
     let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
     doc.may_change("write", "change this profile")?;
     let reason = ownhealth_core::documents::document_reason(reason)

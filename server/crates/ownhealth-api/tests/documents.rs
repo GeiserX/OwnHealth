@@ -1347,3 +1347,191 @@ async fn assign_locks_profile_before_document_and_never_deadlocks_with_import() 
     assert_eq!(owner, lucia);
     Ok(())
 }
+
+#[tokio::test]
+async fn assign_opposite_direction_cgm_moves_never_deadlock_on_advisory_export_locks() -> R {
+    let a = app().await?;
+    let alex = a.fam.profile("alex");
+    let lucia = a.fam.profile("lucia");
+    let mut tx = a.rt.pool.begin().await?;
+    let sha_a =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), b"cgm-a-bytes")?;
+    let doc_a = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm_a.csv"),
+            channel: "upload",
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.fam.household_id, Some(alex), &sha_a, "text/csv", 11)
+        },
+    )
+    .await?
+    .id;
+    let sha_b =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(lucia), b"cgm-b-bytes")?;
+    let doc_b = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("cgm_b.csv"),
+            channel: "upload",
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(a.fam.household_id, Some(lucia), &sha_b, "text/csv", 11)
+        },
+    )
+    .await?
+    .id;
+    sqlx::query("update document set flags = flags || '{\"cgm_csv\": {}}'::jsonb where id in ($1, $2)")
+        .bind(doc_a)
+        .bind(doc_b)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Two concurrent moves hold Alex's and Lucía's CGM export locks while swapping doc_a and doc_b.
+    let mut move_a = a.rt.pool.begin().await?;
+    ownhealth_core::documents::lock_exports(&mut move_a, alex, "cgm_csv").await?;
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(lucia)
+        .bind(doc_a)
+        .execute(&mut *move_a)
+        .await?;
+
+    let mut move_b = a.rt.pool.begin().await?;
+    ownhealth_core::documents::lock_exports(&mut move_b, lucia, "cgm_csv").await?;
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(alex)
+        .bind(doc_b)
+        .execute(&mut *move_b)
+        .await?;
+
+    let path_a = format!("/documents/{doc_a}/assign");
+    let path_b = format!("/documents/{doc_b}/assign");
+    let assign_a = post(&a, "alex", &path_a, json!({"profile": "lucia"}));
+    let assign_b = post(&a, "alex", &path_b, json!({"profile": "alex"}));
+    let release = async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_locks l join pg_stat_activity act on act.pid = l.pid \
+                 where not l.granted and l.locktype = 'advisory' and act.datname = current_database()",
+            )
+            .fetch_one(&a.rt.pool)
+            .await?;
+            if waiting >= 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "both assigns must wait on their old owners' CGM advisory locks (saw {waiting})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        // Commit both opposite-direction moves so each waiting assign wakes up with a stale owner.
+        move_a.commit().await?;
+        move_b.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let (res_a, res_b, rel) = tokio::join!(assign_a, assign_b, release);
+    rel?;
+    let res_a = res_a?;
+    let res_b = res_b?;
+    assert_eq!(res_a.status, StatusCode::OK, "assign_a failed: {}", res_a.json());
+    assert_eq!(res_b.status, StatusCode::OK, "assign_b failed: {}", res_b.json());
+    Ok(())
+}
+
+#[tokio::test]
+async fn assign_rechecks_document_scope_after_concurrent_classification_as_lab_report() -> R {
+    let a = app().await?;
+    let alex = a.fam.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), b"untyped-pdf-bytes")?;
+    let doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("incoming.pdf"),
+            channel: "upload",
+            doc_type: None,
+            ..NewDocument::upload(a.fam.household_id, Some(alex), &sha, "application/pdf", 17)
+        },
+    )
+    .await?
+    .id;
+    let lucia = a.fam.profile("lucia");
+    // Give Sam caregiver import access on Alex with read:records ONLY (no read:labs), and caregiver on Lucía.
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories) \
+         values ($1, $2, 'caregiver', array['read:records']) \
+         on conflict (profile_id, user_id) do update set role = 'caregiver', categories = array['read:records']",
+    )
+    .bind(alex)
+    .bind(a.fam.user("sam"))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories) \
+         values ($1, $2, 'caregiver', array['read:records', 'read:labs']) \
+         on conflict (profile_id, user_id) do update set role = 'caregiver', categories = array['read:records', 'read:labs']",
+    )
+    .bind(lucia)
+    .bind(a.fam.user("sam"))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // Hold Alex's profile FOR NO KEY UPDATE as PDF import does while classifying the document.
+    let mut classify_tx = a.rt.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for no key update")
+        .bind(alex)
+        .execute(&mut *classify_tx)
+        .await?;
+
+    let path = format!("/documents/{doc}/assign");
+    let assign_fut = post(&a, "sam", &path, json!({"profile": "lucia"}));
+    let classify_fut = async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_locks l join pg_stat_activity act on act.pid = l.pid \
+                 where not l.granted and act.datname = current_database()",
+            )
+            .fetch_one(&a.rt.pool)
+            .await?;
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "assign never blocked on Alex's profile lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+            .bind(doc)
+            .execute(&mut *classify_tx)
+            .await?;
+        classify_tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let (resp, classify_res) = tokio::join!(assign_fut, classify_fut);
+    classify_res?;
+    let resp = resp?;
+    assert_eq!(
+        resp.status,
+        StatusCode::FORBIDDEN,
+        "caregiver without read:labs must not move a newly classified lab_report: {}",
+        resp.json()
+    );
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(owner, alex, "document must remain on Alex after denied assign");
+    Ok(())
+}

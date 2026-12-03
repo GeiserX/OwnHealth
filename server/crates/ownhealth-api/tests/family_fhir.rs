@@ -322,7 +322,7 @@ async fn a_1_0_1_archive_restores_a_coded_other_condition() -> anyhow::Result<()
             "tag": [{"system": "urn:ownhealth:lifecycle", "code": "current"}]
         },
         "condition": [{
-            "code": {"coding": [{"system": "http://hl7.org/fhir/sid/icd-10", "code": "J45.9"}], "text": "hypertension"}
+            "code": {"coding": [{"system": "http://hl7.org/fhir/sid/icd-10", "code": "J45.9"}], "text": "asthma"}
         }]
     });
     let ndjson = format!("{patient}\n{relative}\n");
@@ -334,7 +334,7 @@ async fn a_1_0_1_archive_restores_a_coded_other_condition() -> anyhow::Result<()
         restored[0].conditions.0,
         [FamilyCondition {
             kind: "other".into(),
-            text: Some("hypertension".into()),
+            text: Some("asthma".into()),
             code_system: Some("icd10".into()),
             code: Some("J45.9".into()),
             onset_age: None,
@@ -852,6 +852,18 @@ async fn sub_year_death_and_onset_age_zero_round_trip_through_fhir_export_and_im
     assert_eq!(conds[0]["onsetRange"]["low"]["code"], "a", "{r}");
     assert_eq!(conds[0]["onsetRange"]["high"]["value"], 1, "{r}");
     assert_eq!(conds[0]["onsetRange"]["high"]["code"], "a", "{r}");
+    assert_eq!(
+        r["deceasedRange"]["extension"][0]["url"],
+        family::SUB_YEAR_AGE_EXTENSION,
+        "{r}"
+    );
+    assert_eq!(r["deceasedRange"]["extension"][0]["valueBoolean"], true, "{r}");
+    assert_eq!(
+        conds[0]["onsetRange"]["extension"][0]["url"],
+        family::SUB_YEAR_AGE_EXTENSION,
+        "{r}"
+    );
+    assert_eq!(conds[0]["onsetRange"]["extension"][0]["valueBoolean"], true, "{r}");
     assert_eq!(conds[1]["onsetString"], "~0", "{r}");
 
     let mut c = db.pool.acquire().await?;
@@ -876,5 +888,70 @@ async fn sub_year_death_and_onset_age_zero_round_trip_through_fhir_export_and_im
     assert_eq!(back[0].conditions[1].onset_age, Some(0));
     assert!(back[0].conditions[1].onset_approx);
     assert_eq!(essence(&back), essence(&now));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmarked_external_sub_year_range_is_not_imported_as_exact_age_zero() -> anyhow::Result<()> {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut tx = db.pool.begin().await?;
+    let hh = create_household(&mut tx, "Synthetic").await?;
+    let alex = create_profile(
+        &mut tx,
+        &ProfileIn {
+            household_id: hh,
+            slug: "alex".into(),
+            display_name: "Alex Rivera".into(),
+            birth_date: chrono::NaiveDate::from_ymd_opt(1985, 5, 15),
+            ..ProfileIn::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let external_profile = Uuid::from_u128(10);
+    let patient = serde_json::json!({
+        "resourceType": "Patient",
+        "id": external_profile,
+        "name": [{"text": "Alex Rivera", "given": ["Alex"], "family": "Rivera"}],
+        "birthDate": "1985-05-15",
+    });
+    let relative = serde_json::json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": Uuid::from_u128(11),
+        "status": "completed",
+        "patient": {"reference": format!("Patient/{external_profile}")},
+        "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "BRO"}], "text": "brother"},
+        "deceasedRange": {
+            "low": {"value": 0, "unit": "a", "system": "http://unitsofmeasure.org", "code": "a"},
+            "high": {"value": 1, "unit": "a", "system": "http://unitsofmeasure.org", "code": "a"}
+        },
+        "condition": [{
+            "code": {"coding": [{"system": family::SNOMED, "code": "38341003"}], "text": "Hypertension"},
+            "onsetRange": {
+                "low": {"value": 0, "unit": "mo", "system": "http://unitsofmeasure.org", "code": "mo"},
+                "high": {"value": 12, "unit": "mo", "system": "http://unitsofmeasure.org", "code": "mo"}
+            }
+        }]
+    });
+    let ndjson = format!("{patient}\n{relative}\n");
+    let mut c = db.pool.acquire().await?;
+    let (fresh, summary) = import_fresh(&mut c, &blobs, alex, "External range", ndjson.as_bytes()).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let back = family::list(&mut c, fresh, true).await?;
+    assert_eq!(back.len(), 1);
+    assert!(back[0].deceased, "external deceasedRange still marks relative deceased");
+    assert_eq!(
+        back[0].death_age, None,
+        "unmarked external inclusive deceasedRange [0 a, 1 a] must not be read as exact age 0"
+    );
+    assert_eq!(back[0].conditions.len(), 1);
+    assert_eq!(back[0].conditions[0].onset_age, Some(0));
+    assert!(
+        back[0].conditions[0].onset_approx,
+        "unmarked external inclusive onsetRange [0 mo, 12 mo] must remain approximate"
+    );
     Ok(())
 }
