@@ -1246,7 +1246,7 @@ pub async fn may_read_genome_document(conn: &mut PgConnection, perm: &crate::acc
         PrincipalKind::Token => perm.profile.genome_sensitive_agents,
         _ => perm.profile.genome_sensitive_ui,
     };
-    if !consent || !perm.own_scopes.contains("read:genome") || !perm.own_scopes.contains("read:sensitive") {
+    if !consent || !perm.own_only().may_read_sensitive("read:genome") {
         return Ok(false);
     }
     let age_of_majority = majority(conn, perm.profile.household_id).await?;
