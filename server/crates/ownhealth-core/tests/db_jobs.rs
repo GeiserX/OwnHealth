@@ -407,3 +407,46 @@ async fn heartbeat_renews_the_lease() -> R {
     assert!(left > 290.0, "{left}");
     Ok(())
 }
+
+#[tokio::test]
+async fn an_apple_health_receipt_survives_a_failed_worker_or_final_lease_expiry() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let kind = "import.apple_health";
+    for expired in [false, true] {
+        let id = add(
+            &db.pool,
+            kind,
+            json!({}),
+            EnqueueOptions {
+                max_attempts: 1,
+                ..EnqueueOptions::default()
+            },
+        )
+        .await?
+        .expect("new job");
+        let job = claim(&db.pool, "core", "replacement", Some(&only(kind)))
+            .await?
+            .expect("claimed");
+        assert_eq!(job.id, id);
+        let receipt = json!({"document_id": uuid::Uuid::new_v4(), "accepted": 6});
+        sqlx::query("update job set result = $2 where id = $1")
+            .bind(id)
+            .bind(&receipt)
+            .execute(&db.pool)
+            .await?;
+        if expired {
+            expire(&db.pool, id).await?;
+            assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+        } else {
+            let failure = JobError::permanent("staging failed after the previous worker committed");
+            assert_eq!(jobs::fail(&db.pool, &job, &failure, "replacement").await?, "done");
+        }
+        let (state, result, error): (String, Value, Option<String>) =
+            sqlx::query_as("select state, result, last_error from job where id = $1")
+                .bind(id)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!((state.as_str(), result, error), ("done", receipt, None));
+    }
+    Ok(())
+}

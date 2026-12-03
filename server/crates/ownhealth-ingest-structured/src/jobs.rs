@@ -249,31 +249,51 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         tx.commit().await?;
         return Ok(Some(summary.to_value()));
     }
-    uuid_field(&job.payload, "household_id")?;
+    let household = uuid_field(&job.payload, "household_id")?;
     let profile_id = uuid_field(&job.payload, "profile_id")?;
     let owner = BlobOwner::Profile(profile_id);
     let sha = job
         .payload
         .get("blob_sha256")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && ctx.blobs.exists(owner, s))
-        .ok_or_else(|| {
-            JobError::permanent(format!(
-                "{}: the uploaded file is not in the blob store",
-                py::py_str(job.payload.get("filename"))
-            ))
-        })?;
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let hash = ownhealth_core::blobs::sha256_hex_to_bytes(sha).map_err(|_| missing_apple_health_blob(&job.payload))?;
+    if let Some(done) = saved_apple_health_import(&ctx.pool, household, profile_id, &hash).await? {
+        return Ok(Some(done));
+    }
     // Parse the ZIP before taking the profile lock so the lock covers only database writes.
-    let parsed = crate::apple_health::parse_export(&ctx.blobs, owner, sha)
-        .await
-        .map_err(map_apple_health_err)?;
+    let parsed = if ctx.blobs.exists(owner, sha) {
+        crate::apple_health::parse_export(&ctx.blobs, owner, sha)
+            .await
+            .map_err(map_apple_health_err)
+    } else {
+        Err(missing_apple_health_blob(&job.payload))
+    };
     let mut tx = ctx.pool.begin().await?;
     ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
-    // A different lease may have committed while this worker was parsing.
-    if let Some(done) = apple_health_result(&mut *tx, job.id).await? {
+    // A different lease may have committed while this worker was staging, even if staging failed.
+    // Hold the queue row through the writes and receipt so lease expiry cannot terminally fail
+    // the job between the clinical commit and acknowledgement.
+    let stored: Option<(String, Option<Value>)> =
+        sqlx::query_as("select state, result from job where id = $1 and kind = 'import.apple_health' for update")
+            .bind(job.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some((state, receipt)) = stored {
+        if let Some(done) = receipt.filter(|value| value["document_id"].is_string()) {
+            tx.commit().await?;
+            return Ok(Some(done));
+        }
+        if state == "dead" {
+            return Err(JobError::retry("Apple Health job ended before staging finished"));
+        }
+    }
+    if let Some(done) = saved_apple_health_import(&mut *tx, household, profile_id, &hash).await? {
         tx.commit().await?;
         return Ok(Some(done));
     }
+    let parsed = parsed?;
     let doc = document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
     let summary = crate::apple_health::import_apple_health_parsed(&mut tx, &ctx.blobs, doc, profile_id, parsed)
         .await
@@ -287,4 +307,29 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         .await?;
     tx.commit().await?;
     Ok(Some(summary))
+}
+
+fn missing_apple_health_blob(payload: &Value) -> JobError {
+    JobError::permanent(format!(
+        "{}: the uploaded file is not in the blob store",
+        py::py_str(payload.get("filename"))
+    ))
+}
+
+async fn saved_apple_health_import<'c>(
+    executor: impl sqlx::PgExecutor<'c>,
+    household: Uuid,
+    profile: Uuid,
+    hash: &[u8],
+) -> Result<Option<Value>, JobError> {
+    Ok(sqlx::query_scalar(
+        "select flags->'import' from document
+         where household_id = $1 and profile_id = $2 and blob_sha256 = $3
+           and status = 'active' and flags->'import'->>'document_id' is not null",
+    )
+    .bind(household)
+    .bind(profile)
+    .bind(hash)
+    .fetch_optional(executor)
+    .await?)
 }
