@@ -601,22 +601,28 @@ async fn fhir_review_cannot_update_a_shared_ancestor_for_a_non_editor() -> anyho
     member.deceased = true;
     member.notes = Some("Fictional original note".into());
     let added = family::ancestors::create(&mut conn, &member, &SrcRef::New(src.clone()), "person", Some(owner)).await?;
+    let revision = family::get(&mut conn, added.id)
+        .await?
+        .expect("shared member")
+        .ancestor_revision
+        .expect("shared revision");
     member.notes = Some("Fictional supplied correction".into());
-    let item = create_item(
-        &mut conn,
-        &ReviewItemIn {
-            kind: "fhir_unmapped".into(),
-            profile_id: Some(alex),
-            household_id: Some(demo.household_id),
-            payload: json!({"projection":"family_member", "supersedes":added.id, "member":member, "src":src}),
-            ..ReviewItemIn::default()
-        },
-    )
-    .await?;
+    let make_item = |expected: Uuid| ReviewItemIn {
+        kind: "fhir_unmapped".into(),
+        profile_id: Some(alex),
+        household_id: Some(demo.household_id),
+        payload: json!({
+            "projection":"family_member", "supersedes":added.id,
+            "supersedes_ancestor_revision":expected, "member":member, "src":src,
+        }),
+        ..ReviewItemIn::default()
+    };
+    let item = create_item(&mut conn, &make_item(revision)).await?;
+    let stale = create_item(&mut conn, &make_item(Uuid::new_v4())).await?;
 
-    {
+    for id in [item, stale] {
         let mut tx = db.pool.begin().await?;
-        let error = accept(&mut tx, item, reviewer, None).await;
+        let error = accept(&mut tx, id, reviewer, None).await;
         assert!(matches!(error, Err(ownhealth_core::Error::NotFound(_))), "{error:?}");
         tx.rollback().await?;
     }

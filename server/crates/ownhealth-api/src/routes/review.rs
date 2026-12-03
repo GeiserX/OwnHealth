@@ -425,13 +425,18 @@ async fn accept(
         let destination = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref())
             .ok()
             .flatten();
-        let mut doc_owner_hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
-            .bind(d)
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
+        use ownhealth_ingest_structured::retract::{imports_family_members, try_lock_export_document};
+        let document_hint = async |conn: &mut PgConnection| {
+            sqlx::query_as::<_, (Option<Uuid>, String)>("select profile_id, mime from document where id = $1")
+                .bind(d)
+                .fetch_optional(conn)
+                .await
+        };
+        let mut hint = document_hint(&mut tx).await?;
         let mut attempts = 0usize;
         loop {
+            let doc_owner_hint = hint.as_ref().and_then(|row| row.0);
+            let family_import = hint.as_ref().is_some_and(|row| imports_family_members(&row.1));
             let mut profiles: Vec<Uuid> = [item_profile, doc_owner_hint, destination]
                 .into_iter()
                 .flatten()
@@ -443,7 +448,7 @@ async fn accept(
             let mut missing_doc_owner = false;
             let mut grant_locked = false;
             for pid in profiles {
-                let profile_exists = if Some(pid) == doc_owner_hint {
+                let profile_exists = if Some(pid) == doc_owner_hint && family_import {
                     // Moving a FHIR document can retract family members on the source profile.
                     ownhealth_core::access::lock_profile_for_update(&mut sp, pid).await?
                 } else {
@@ -480,9 +485,7 @@ async fn accept(
                 found = None;
                 break;
             }
-            if missing_doc_owner
-                || !ownhealth_ingest_structured::retract::try_lock_export_document(&mut sp, d, doc_owner_hint).await?
-            {
+            if missing_doc_owner || !try_lock_export_document(&mut sp, d, doc_owner_hint, family_import).await? {
                 sp.rollback().await?;
                 attempts += 1;
                 if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
@@ -491,11 +494,7 @@ async fn accept(
                     ))
                     .into());
                 }
-                doc_owner_hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
-                    .bind(d)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .flatten();
+                hint = document_hint(&mut tx).await?;
                 continue;
             }
             if doc_owner_hint.is_some() {

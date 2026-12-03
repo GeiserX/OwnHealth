@@ -1676,17 +1676,9 @@ async fn accept_family_item(
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
         Version::Changed(old) => {
-            if let Some(row) = family::get(conn, old).await?
+            if let Some(mut row) = family::get(conn, old).await?
                 && row.ancestor_id.is_some()
             {
-                if item.payload["supersedes"].is_string()
-                    && item.payload["supersedes_ancestor_revision"]
-                        .as_str()
-                        .and_then(|raw| Uuid::parse_str(raw).ok())
-                        != row.ancestor_revision
-                {
-                    return Err(Error::Lifecycle("the shared relative has changed".into()));
-                }
                 let household = item.household_id.ok_or_else(family::ancestors::unknown)?;
                 let principal = ownhealth_core::access::Principal::session(user_id, household);
                 let permission =
@@ -1695,6 +1687,12 @@ async fn accept_family_item(
                     || (!row.sensitivity.is_empty() && !permission.may_read_sensitive("read:records"))
                 {
                     return Err(family::ancestors::unknown());
+                }
+                if item.payload["supersedes"].is_string() {
+                    // Compare the held revision under the ancestor lock after authorizing the editor.
+                    row.ancestor_revision = item.payload["supersedes_ancestor_revision"]
+                        .as_str()
+                        .and_then(|raw| Uuid::parse_str(raw).ok());
                 }
                 // The shared revision stores the received resource separately from the edited facts.
                 let member = MemberIn {
