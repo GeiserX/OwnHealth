@@ -765,6 +765,7 @@ pub fn is_value(text: &str) -> bool {
     let f = fold(text);
     let f = strip(&f);
     VALUE_RE.is_match(f)
+        || ownhealth_normalize::parse_titre(f).is_some()
         || TEXT_RESULTS.iter().any(|t| {
             f.strip_prefix(t)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '(', ':', '.']))
@@ -783,7 +784,7 @@ fn is_split_titre(words: &[PWord], head: usize) -> bool {
     let Some([separator, denominator]) = words.get(head..head + 2) else {
         return false;
     };
-    if !matches!(separator.text.as_str(), ":" | "/") {
+    if !matches!(separator.text.as_str(), ":" | "/" | "∶") {
         return false;
     }
     let unflagged = GLUED_FLAG.captures(&denominator.text);
@@ -792,7 +793,7 @@ fn is_split_titre(words: &[PWord], head: usize) -> bool {
         .and_then(|m| m.get(1))
         .map_or(denominator.text.as_str(), |m| m.as_str());
     let titre = format!("{} {token}", text_of(&words[..head + 1]));
-    ownhealth_normalize::text::is_titre(&fold(&titre))
+    ownhealth_normalize::parse_titre(&titre).is_some()
 }
 
 /// Split a value cell into (value words, unit words, flag words, spilled name words).
