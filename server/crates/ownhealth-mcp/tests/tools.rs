@@ -1220,7 +1220,7 @@ async fn get_trend_keeps_same_day_readings_in_time_order() -> R {
     let env = c
         .call(
             "get_trend",
-            json!({"profile": "alex", "code": "synthetic_marker", "window": "P90D", "resolution": "raw"}),
+            json!({"profile": "alex", "code": "synthetic_marker", "window": "all", "resolution": "raw"}),
         )
         .await?
         .ok();
