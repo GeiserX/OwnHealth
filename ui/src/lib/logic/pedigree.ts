@@ -477,7 +477,22 @@ export interface SaveMemberAndLinkOps<M extends { id: string }> {
 	updateEdge: (edgeId: string, fromId: string, toId: string | null) => Promise<PedigreeEdge>;
 	deleteEdge: (edgeId: string) => Promise<unknown>;
 	onMemberSaved?: (member: M) => void;
+	/** The current edges, each time the tracked link was resolved against them for the member `memberId`. */
+	onEdgesListed?: (fresh: PedigreeEdge[], memberId: string) => void;
 	onConflict?: () => void;
+}
+
+/**
+ * The drawer's link choices for the member as it now stands: its current parent_of edges, and the
+ * tracked edge selected. Every member save gives the member's edges new ids, so choices read when the
+ * drawer opened no longer resolve once a save went through and its link write failed.
+ */
+export function reconcileParentLinks(
+	session: ParentLinkSession,
+	fresh: readonly PedigreeEdge[],
+	memberId: string
+): { memberEdges: PedigreeEdge[]; selectedEdgeId: string } {
+	return { memberEdges: parentLinksFor(fresh, memberId), selectedEdgeId: session.edgeId ?? '' };
 }
 
 /**
@@ -505,6 +520,7 @@ export async function saveMemberAndParentLink<M extends { id: string }>(
 			}
 			session.edgeId = cur.id;
 			session.edgeNeedsSuccessor = false;
+			ops.onEdgesListed?.(fresh, editing.id);
 		}
 		const hadMember = !!editing;
 		saved = editing ? await ops.updateMember(editing.id) : await ops.createMember();
@@ -530,6 +546,7 @@ export async function saveMemberAndParentLink<M extends { id: string }>(
 		}
 		session.edgeId = cur.id;
 		session.edgeNeedsSuccessor = false;
+		ops.onEdgesListed?.(fresh, saved.id);
 		if (!wantParentOf) {
 			await ops.deleteEdge(cur.id);
 			session.edgeId = null;
