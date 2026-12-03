@@ -771,6 +771,8 @@ pub async fn reassign_document(
     document_id: Uuid,
     profile: &str,
 ) -> R<Value> {
+    use ownhealth_ingest_structured::retract::{imports_family_members, try_lock_export_document};
+
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
     let mut attempts = 0usize;
     let target = loop {
@@ -779,28 +781,34 @@ pub async fn reassign_document(
         let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
         doc.may_change("import", "import on this profile")?;
         let source_id = doc.perm.profile.id;
+        let family_import = doc.str("mime").is_some_and(imports_family_members);
+        let lock_source = async |conn: &mut PgConnection| {
+            if family_import {
+                ownhealth_core::access::lock_own_permission_for_update(conn, principal, source_id).await
+            } else {
+                lock_own_permission(conn, principal, source_id).await
+            }
+        };
         let target_hint = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
         let target_id = target_hint.profile.id;
 
         let mut sp = conn.begin().await?;
         let (source_perm, target_perm) = if source_id == target_id {
-            let perm = ownhealth_core::access::lock_own_permission_for_update(&mut sp, principal, source_id).await?;
+            let perm = lock_source(&mut sp).await?;
             (perm.clone(), perm)
         } else if source_id < target_id {
-            let src = ownhealth_core::access::lock_own_permission_for_update(&mut sp, principal, source_id).await?;
+            let src = lock_source(&mut sp).await?;
             let dst = lock_own_permission(&mut sp, principal, target_id).await?;
             (src, dst)
         } else {
             let dst = lock_own_permission(&mut sp, principal, target_id).await?;
-            let src = ownhealth_core::access::lock_own_permission_for_update(&mut sp, principal, source_id).await?;
+            let src = lock_source(&mut sp).await?;
             (src, dst)
         };
         if !target_perm.can("import") {
             return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
         }
-        if !ownhealth_ingest_structured::retract::try_lock_export_document(&mut sp, document_id, Some(source_id))
-            .await?
-        {
+        if !try_lock_export_document(&mut sp, document_id, Some(source_id), family_import).await? {
             sp.rollback().await?;
             attempts += 1;
             if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {

@@ -214,7 +214,7 @@ pub async fn queue_after(conn: &mut PgConnection, job: &str, base: &str, payload
 struct ExportDocument {
     profile_id: Option<Uuid>,
     export_kind: Option<String>,
-    family_import: bool,
+    mime: String,
 }
 
 async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> Result<Option<ExportDocument>> {
@@ -222,13 +222,19 @@ async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> R
     Ok(sqlx::query_as(AssertSqlSafe(format!(
         "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
          when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
-         (mime in ('application/fhir+json', 'application/fhir+ndjson', 'application/zip')
-            or flags ? 'apple_health') as family_import
-         from document where id = $1{lock}"
+         mime from document where id = $1{lock}"
     )))
     .bind(id)
     .fetch_optional(conn)
     .await?)
+}
+
+/// Apple Health ZIP files can include FHIR clinical resources.
+pub fn imports_family_members(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/fhir+json" | "application/fhir+ndjson" | "application/zip"
+    )
 }
 
 async fn lock_export_snapshot(conn: &mut PgConnection, hint: Option<&ExportDocument>) -> Result<()> {
@@ -242,9 +248,16 @@ async fn lock_export_snapshot(conn: &mut PgConnection, hint: Option<&ExportDocum
 
 /// Take the hinted owner's export lock, then the document row. If the owner or export kind changed,
 /// the caller must roll back its savepoint before retrying with fresh profile and export locks.
-pub async fn try_lock_export_document(conn: &mut PgConnection, document_id: Uuid, owner: Option<Uuid>) -> Result<bool> {
+pub async fn try_lock_export_document(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    owner: Option<Uuid>,
+    family_import: bool,
+) -> Result<bool> {
     let hint = export_document(&mut *conn, document_id, false).await?;
-    if hint.as_ref().and_then(|row| row.profile_id) != owner {
+    if hint.as_ref().and_then(|row| row.profile_id) != owner
+        || hint.as_ref().is_some_and(|row| imports_family_members(&row.mime)) != family_import
+    {
         return Ok(false);
     }
     lock_export_snapshot(&mut *conn, hint.as_ref()).await?;
@@ -260,7 +273,7 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
         if let Some(hint) = &hint
             && let Some(owner) = hint.profile_id
         {
-            if hint.family_import {
+            if imports_family_members(&hint.mime) {
                 // Family-member retraction needs this mode before the document lock.
                 ownhealth_core::access::lock_profile_for_update(&mut sp, owner).await?;
             } else if hint.export_kind.is_some() {
