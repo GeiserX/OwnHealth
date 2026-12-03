@@ -856,3 +856,51 @@ async fn apple_health_parses_zip_before_taking_profile_lock() -> R {
     hold_tx.rollback().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_stored_apple_health_job_cannot_read_its_former_profiles_document() -> R {
+    use ownhealth_core::jobs::Job;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "sam",
+        b"intentionally unreadable zip",
+        "stale.zip",
+        ZIP,
+    )
+    .await?;
+    tx.commit().await?;
+    let settings = env.db.settings(env.dir.path())?;
+    let ctx = JobContext::new(env.db.pool.clone(), Arc::new(settings), env.blobs.clone());
+    let job = Job {
+        id: 1,
+        queue: "core".into(),
+        kind: "import.apple_health".into(),
+        payload: json!({"document_id": doc, "profile_id": fam.profile("alex"), "household_id": fam.household_id}),
+        attempts: 1,
+        max_attempts: 3,
+        dedupe_key: None,
+    };
+    for cached in [true, false] {
+        let flags = if cached {
+            json!({"import":{"document_id":doc,"accepted":17}})
+        } else {
+            json!({})
+        };
+        sqlx::query("update document set flags = $2 where id = $1")
+            .bind(doc)
+            .bind(flags)
+            .execute(&env.db.pool)
+            .await?;
+        let out = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx.clone(), job.clone())
+            .await?
+            .expect("stale-job summary");
+        assert_eq!(out["reasons"]["not_assigned_or_retracted"], 1, "{out}");
+    }
+    Ok(())
+}

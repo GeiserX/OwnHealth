@@ -238,7 +238,12 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
     if py::truthy(job.payload.get("document_id")) {
         let doc = uuid_field(&job.payload, "document_id")?;
         let mut tx = ctx.pool.begin().await?;
-        let summary = crate::apple_health::import_apple_health(&mut tx, &ctx.blobs, doc)
+        let queued_profile = job
+            .payload
+            .get("profile_id")
+            .map(|_| uuid_field(&job.payload, "profile_id"))
+            .transpose()?;
+        let summary = crate::apple_health::import_apple_health_for_profile(&mut tx, &ctx.blobs, doc, queued_profile)
             .await
             .map_err(map_apple_health_err)?;
         tx.commit().await?;

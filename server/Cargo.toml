@@ -54,6 +54,7 @@ uuid = { version = "1.29", features = ["v4", "serde"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 chrono-tz = "0.10.4"
 rust_decimal = { version = "1.43", features = ["serde-with-str", "maths"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 jsonschema = { version = "0.60", default-features = false }
 regex = "1"
 indexmap = { version = "2", features = ["serde"] }

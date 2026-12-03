@@ -870,23 +870,56 @@ async fn the_import_locks_its_profile_before_its_document_and_holds_both() -> R 
     // pauses at lock_versions, letting us verify that both profile and document are locked in order.
     let mut gate = env.tx().await?;
     ownhealth_core::fhir::versions::lock_versions(&mut gate, profile).await?;
-    let (pool, blobs) = (env.db.pool.clone(), env.blobs.clone());
-    let run = tokio::spawn(async move {
-        let mut t = pool.begin().await?;
-        let s = import_ccda(&mut t, &blobs, doc).await?;
-        t.commit().await?;
-        anyhow::Ok(s)
-    });
-    let mut waiting = 0i64;
-    for _ in 0..200 {
-        waiting = sqlx::query_scalar("select count(*) from pg_locks where locktype = 'advisory' and not granted")
-            .fetch_one(&env.db.pool)
+    // A separate operation waits on its own key while this import is paused.
+    let unrelated_key = 1246048842543_i64;
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(unrelated_key)
+        .execute(&mut *gate)
+        .await?;
+    let mut import_tx = env.tx().await?;
+    let importer: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *import_tx)
+        .await?;
+    let mut decoy_tx = env.tx().await?;
+    let decoy: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *decoy_tx)
+        .await?;
+    let decoy_task = tokio::spawn(async move {
+        sqlx::query("select pg_advisory_xact_lock($1)")
+            .bind(unrelated_key)
+            .execute(&mut *decoy_tx)
             .await?;
-        if waiting > 0 {
+        decoy_tx.rollback().await
+    });
+    let blobs = env.blobs.clone();
+    let run = tokio::spawn(async move {
+        let imported = import_ccda(&mut import_tx, &blobs, doc).await?;
+        import_tx.commit().await?;
+        Ok::<_, anyhow::Error>(imported)
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let n: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where pid in ($1, $2) and wait_event_type = 'Lock'",
+        )
+        .bind(importer)
+        .bind(decoy)
+        .fetch_one(&env.db.pool)
+        .await?;
+        if n == 2 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "both waiters should reach their advisory locks"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
+    let waiting: i64 =
+        sqlx::query_scalar("select count(*) from pg_locks where pid = $1 and locktype = 'advisory' and not granted")
+            .bind(importer)
+            .fetch_one(&env.db.pool)
+            .await?;
     assert_eq!(waiting, 1, "the import never reached lock_versions");
     let mut mover = env.tx().await?;
     sqlx::query("set local lock_timeout = '500ms'")
@@ -898,6 +931,7 @@ async fn the_import_locks_its_profile_before_its_document_and_holds_both() -> R 
         .await;
     mover.rollback().await?;
     gate.rollback().await?;
+    decoy_task.await??;
     let s = run.await??;
     assert_eq!(s.accepted, 1, "{s:?}");
     let e = moved

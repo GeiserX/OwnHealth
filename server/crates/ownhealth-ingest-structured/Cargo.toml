@@ -22,6 +22,7 @@ quick-xml.workspace = true
 roxmltree.workspace = true
 rxing.workspace = true
 rust_decimal.workspace = true
+
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -33,6 +34,9 @@ unicode-normalization.workspace = true
 url.workspace = true
 uuid.workspace = true
 zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 ownhealth-core = { workspace = true, features = ["testing"] }
