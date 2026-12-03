@@ -1207,7 +1207,7 @@ async fn get_source_keeps_superseded_reason_without_successor_row() -> R {
     let mcp = w.connect(&w.tok_scopes(scopes(&["read:genome"])).await?).await?;
     let res = mcp.call("get_source", json!({"src_id": finding_src})).await?.ok();
     assert_eq!(res["data"]["status"], "superseded", "{res}");
-    assert!(res["data"]["superseded_by"].is_null(), "{res}");
+    assert_eq!(res["data"].get("superseded_by"), Some(&Value::Null), "{res}");
     assert_eq!(res["data"]["reason"]["text"], "re-run", "{res}");
     Ok(())
 }

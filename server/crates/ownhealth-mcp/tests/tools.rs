@@ -1032,8 +1032,18 @@ async fn private_record_source(kind: &str) -> R {
         let before = source_audit_rows(&w.db.pool).await?;
         let missing_err = reader.call("get_source", missing.clone()).await?.err();
         let after_missing = source_audit_rows(&w.db.pool).await?;
+        assert_eq!(
+            after_missing.len(),
+            before.len() + 1,
+            "missing source lookup must add one audit row"
+        );
         let hidden_err = reader.call("get_source", linked.clone()).await?.err();
         let after_hidden = source_audit_rows(&w.db.pool).await?;
+        assert_eq!(
+            after_hidden.len(),
+            after_missing.len() + 1,
+            "hidden source lookup must add one audit row"
+        );
         assert_eq!(hidden_err, missing_err);
         assert_eq!(
             &after_hidden[after_missing.len()..],
@@ -1128,11 +1138,21 @@ async fn get_source_hides_moved_document_and_its_page_text() -> R {
             .await?
             .err();
         let after_missing = source_audit_rows(&w.db.pool).await?;
+        assert_eq!(
+            after_missing.len(),
+            before.len() + 1,
+            "missing source lookup must add one audit row"
+        );
         let moved_err = c
             .call("get_source", json!({"src_id": quote_src, "include_text": include_text}))
             .await?
             .err();
         let after_moved = source_audit_rows(&w.db.pool).await?;
+        assert_eq!(
+            after_moved.len(),
+            after_missing.len() + 1,
+            "moved source lookup must add one audit row"
+        );
         assert_eq!(moved_err, missing_err);
         assert_eq!(
             &after_moved[after_missing.len()..],
