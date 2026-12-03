@@ -243,6 +243,29 @@ fn the_same_kind_on_one_side_counts_and_free_text_never_does() {
     assert_eq!(d["items"][0]["kinds"], serde_json::json!(["hypertension"]));
 }
 
+/// A relative with one condition of `kind` and its detail text.
+fn detailed(n: u128, code: &str, kind: &str, text: &str) -> Relative {
+    let mut r = rel(n, code, kind, Some(55));
+    r.conditions[0].text = Some(text.into());
+    r
+}
+
+#[test]
+fn two_different_cancers_or_gene_variants_on_one_side_are_not_the_same_condition() {
+    let r = "fam.same_side";
+    let cancers = [
+        detailed(1, "FTH", "cancer_other", "pancreas"),
+        detailed(2, "PAUNT", "cancer_other", "skin"),
+    ];
+    assert!(!fires(&cancers, r), "{}", doc(&cancers));
+    let variants = [
+        detailed(1, "FTH", "hereditary_variant", "BRCA2"),
+        detailed(2, "PAUNT", "hereditary_variant", "MLH1"),
+    ];
+    assert!(!fires(&variants, r), "{}", doc(&variants));
+    assert!(fires(&variants, "fam.variant"));
+}
+
 #[test]
 fn every_item_cites_its_rule_and_names_its_sources() {
     let d = doc(&[rel(1, "FTH", "mi", Some(52)), rel(2, "PUNCLE", "mi", Some(60))]);
