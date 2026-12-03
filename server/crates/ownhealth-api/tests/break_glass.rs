@@ -3047,6 +3047,23 @@ async fn note_genome_quotes_need_a_fresh_browser_session() -> R {
     let denied = stale_session.post(notes, &payload).await?;
     assert_eq!(denied.status, 403, "{:?}", denied.json);
     assert_eq!(denied.json["detail"]["code"], "step_up_required");
+
+    // A stale session sees only the record excerpt; its correction must not drop the genome one unseen.
+    let correct = format!("{path}/correct");
+    let record_only = json!({
+        "kind": "note", "body": "Synthetic note", "reason": "Synthetic correction",
+        "quotes": [payload["quotes"][1].clone()]
+    });
+    let dropped = stale_session.post(&correct, &record_only).await?;
+    assert_eq!(dropped.status, 403, "{:?}", dropped.json);
+    assert_eq!(dropped.json["detail"]["code"], "step_up_required");
+    let still = b.alex.get(&path).await?;
+    assert_eq!(still.status, 200, "{:?}", still.json);
+    assert_eq!(still.json["quotes"].as_array().expect("quotes").len(), 2);
+    // After confirming, the owner may drop it on purpose.
+    let chosen = b.alex.post(&correct, &record_only).await?;
+    assert_eq!(chosen.status, 201, "{:?}", chosen.json);
+    assert_eq!(chosen.json["quotes"].as_array().expect("quotes").len(), 1);
     Ok(())
 }
 

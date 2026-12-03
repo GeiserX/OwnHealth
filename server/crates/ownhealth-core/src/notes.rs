@@ -574,13 +574,48 @@ fn quote_word_matches(page: &str, quote: &str, edge: bool) -> bool {
     let leading = |c| {
         matches!(
             c,
-            '(' | '[' | '{' | '"' | '\'' | '“' | '„' | '‘' | '«' | '‹' | '›' | '¿' | '¡' | '…'
+            '(' | '['
+                | '{'
+                | '"'
+                | '\''
+                | '“'
+                | '”'
+                | '„'
+                | '‘'
+                | '’'
+                | '‚'
+                | '«'
+                | '»'
+                | '‹'
+                | '›'
+                | '¿'
+                | '¡'
+                | '…'
         )
     };
     let trailing = |c| {
         matches!(
             c,
-            ')' | ']' | '}' | '"' | '\'' | '”' | '’' | '»' | '‹' | '›' | '.' | ',' | ':' | ';' | '!' | '?' | '*' | '…'
+            ')' | ']'
+                | '}'
+                | '"'
+                | '\''
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '«'
+                | '»'
+                | '‹'
+                | '›'
+                | '.'
+                | ','
+                | ':'
+                | ';'
+                | '!'
+                | '?'
+                | '*'
+                | '…'
         )
     };
     let quote = quote.trim_start_matches(leading).trim_end_matches(trailing);
@@ -1130,6 +1165,23 @@ pub async fn correct_note(
     if old.kind != input.kind {
         return Err(Error::Invalid("note kind cannot change on correction.".into()));
     }
+    if !allow_genome_quotes {
+        // The caller cannot see the genome excerpts, so a correction would drop them unseen.
+        let quoted: Vec<Uuid> = sqlx::query_scalar("select distinct document_id from note_quote where note_id = $1")
+            .bind(note_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        for doc_id in quoted {
+            if crate::documents::document_profile_scope(&mut *conn, doc_id).await?
+                == Some((Some(perm.profile.id), "read:genome"))
+            {
+                return Err(Error::access_denied(
+                    "step_up_required",
+                    "Confirm it is you before correcting a note that quotes a genome document.",
+                ));
+            }
+        }
+    }
 
     let mut effective_input = input.clone();
     effective_input.profile_id = perm.profile.id;
@@ -1210,6 +1262,15 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quote_edges_accept_either_quote_style() {
+        for page in ["„Hb“", "‚Hb‘", "»Hb«", "«Hb»", "“Hb”", "‹Hb›…"] {
+            assert!(super::quote_word_matches(page, "Hb", true), "{page}");
+        }
+        assert!(!super::quote_word_matches("„Hbx“", "Hb", true));
+        assert!(!super::quote_word_matches("„Hb“", "Hb", false));
+    }
+
     use super::*;
 
     #[test]
