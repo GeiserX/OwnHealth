@@ -2281,7 +2281,8 @@ async fn the_same_result_typed_twice_is_linked_not_stored_again() -> R {
     assert_eq!(s, StatusCode::CREATED, "{first}");
     assert!(first.get("linked").is_none(), "{first}");
     let (s, second) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
-    assert_eq!(s, StatusCode::CREATED, "{second}");
+    // nothing new was created: the answer names the stored row
+    assert_eq!(s, StatusCode::OK, "{second}");
     let current: i64 = sqlx::query_scalar(
         "select count(*) from observation where profile_id = $1 and printed_name = 'Synthetic marker' and status = 'current'",
     )
@@ -2361,5 +2362,106 @@ async fn a_repeated_entry_never_reuses_a_row_the_writer_cannot_read() -> R {
     assert_eq!(s, StatusCode::CREATED, "{second}");
     assert!(second.get("linked").is_none(), "{second}");
     assert_ne!(second["id"], first["id"]);
+    Ok(())
+}
+
+async fn current_rows(a: &App, name: &str) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "select count(*) from observation where profile_id = $1 and printed_name = $2 and status = 'current'",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(name)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn a_date_only_result_typed_twice_is_linked_not_stored_again() -> R {
+    let a = app().await?;
+    let body = json!({"name": "Synthetic marker", "value": "4,2", "unit": "mg/dL", "date": "2026-03-02"});
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let (s, second) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::OK, "{second}");
+    assert_eq!(second["linked"], true, "{second}");
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(current_rows(&a, "Synthetic marker").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_result_with_a_typed_range_keeps_its_range() -> R {
+    let a = app().await?;
+    let body = json!({
+        "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let ranged = merge(&body, json!({"ref_low": "1", "ref_high": "3"}));
+    let (s, second) = post(&a, "alex", "/profiles/alex/manual-observations", ranged).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    assert!(second.get("linked").is_none(), "{second}");
+    assert_ne!(second["id"], first["id"]);
+    let (high, interpretation): (Option<String>, Option<String>) =
+        sqlx::query_as("select ref_high::text, interpretation from observation where id = $1")
+            .bind(serde_json::from_value::<Uuid>(second["id"].clone())?)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(high.as_deref(), Some("3"), "the typed range is stored");
+    assert!(interpretation.is_some(), "the value above the range is flagged");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_note_typed_with_a_repeated_result_attaches_to_the_stored_observation() -> R {
+    let a = app().await?;
+    let body = json!({
+        "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let noted = merge(&body, json!({"note": "synthetic fasting note"}));
+    let (s, second) = post(&a, "alex", "/profiles/alex/manual-observations", noted).await?;
+    assert_eq!(s, StatusCode::OK, "{second}");
+    assert_eq!(second["linked"], true, "{second}");
+    let attach_to: String = sqlx::query_scalar("select attach_to from note where body = 'synthetic fasting note'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(
+        attach_to,
+        first["src"].as_str().unwrap_or_default(),
+        "readers find a note by the row's src"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fractional_json_bound_is_refused_and_a_text_bound_keeps_its_digits() -> R {
+    let a = app().await?;
+    let base = json!({"name": "Synthetic marker", "value": "0,5", "unit": "mg/dL", "date": "2026-03-02"});
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        merge(&base, json!({"ref_high": 0.99999999999999999_f64})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert_eq!(out["detail"][0]["loc"][1], "ref_high", "{out}");
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        merge(&base, json!({"ref_high": "0.99999999999999999"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{out}");
+    let high: Option<String> = sqlx::query_scalar("select ref_high::text from observation where id = $1")
+        .bind(serde_json::from_value::<Uuid>(out["id"].clone())?)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(high.as_deref(), Some("0.99999999999999999"));
     Ok(())
 }

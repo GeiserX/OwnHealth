@@ -193,7 +193,8 @@ export function draftAfterSave(submitted: Fields, typed: Fields, baseline: Field
 	for (const key of Object.keys({ ...submitted, ...typed })) {
 		if (val(typed, key) !== val(submitted, key)) {
 			draft[key] = typed[key];
-			if (key.startsWith('ref_')) rangeEdited = true;
+			// a range bound or text typed during the save, not one cleared
+			if (key !== 'ref_mode' && key.startsWith('ref_') && val(typed, key)) rangeEdited = true;
 		}
 	}
 	// a range typed during the save keeps the mode it was typed in, even when that mode did not change
