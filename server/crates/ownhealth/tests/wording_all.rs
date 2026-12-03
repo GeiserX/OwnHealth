@@ -170,7 +170,35 @@ fn manual_entry_results_words() -> anyhow::Result<Vec<Value>> {
         words.len(),
         KEYS.len() * LANGS.len()
     );
+    // The server's own refusals reach the person too, when the UI has no key for them.
+    let messages = manual_entry_server_messages();
+    anyhow::ensure!(
+        messages.len() >= 12 && messages.iter().any(|m| m.starts_with("Comparator does not match")),
+        "manual.rs messages not collected: {messages:?}"
+    );
+    words.push(json!({ "en": messages }));
     Ok(words)
+}
+
+/// Every sentence `manual.rs` can send back to a person: its string literals outside the tests that
+/// start with a capital letter and end with a full stop. Read from the source, so a new message is
+/// linted with no change here.
+fn manual_entry_server_messages() -> Vec<String> {
+    const SRC: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ownhealth-ingest-structured/src/manual.rs"
+    ));
+    let code = SRC.split("#[cfg(test)]").next().unwrap_or(SRC);
+    let mut out: Vec<String> = code
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|s| s.starts_with(|c: char| c.is_ascii_uppercase()) && s.ends_with('.') && s.contains(' '))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn session_report_words() -> anyhow::Result<Vec<Value>> {
