@@ -23,7 +23,8 @@ pub mod synthetic;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{BufReader, BufWriter, Read, Write as _};
+use std::fs::File;
+use std::io::{BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -216,14 +217,27 @@ pub(crate) struct ParsedExport {
     ecg_count: usize,
 }
 
-/// Limit a spool by both its configured ceiling and the space left on its own volume.
-#[cfg(unix)]
-fn remaining_spool_space(writer: &BufWriter<std::fs::File>) -> std::io::Result<u64> {
-    let fs = rustix::fs::fstatvfs(writer.get_ref())?;
-    Ok(fs
-        .f_bavail
-        .saturating_mul(fs.f_frsize)
-        .saturating_sub(SAMPLE_SPOOL_HEADROOM + writer.buffer().len() as u64))
+/// Recheck free space and write under the same lock for every spool on this store.
+fn write_sample_batch(out: &mut File, dir: &File, batch: &[u8]) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    dir.lock()?;
+    let written = (|| {
+        #[cfg(unix)]
+        {
+            let fs = rustix::fs::fstatvfs(&*out).map_err(std::io::Error::from)?;
+            let available = fs.f_bavail.saturating_mul(fs.f_frsize);
+            if available.saturating_sub(SAMPLE_SPOOL_HEADROOM) < batch.len() as u64 {
+                return Err(staging_volume_full());
+            }
+        }
+        out.write_all(batch).map_err(spool_io)
+    })();
+    let unlocked = dir.unlock();
+    written?;
+    unlocked?;
+    Ok(())
 }
 
 fn spool_full() -> Error {
@@ -262,11 +276,14 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<
         let mut reader = ExportReader::new(BufReader::with_capacity(64 * 1024, f));
         // Create under an unswept name, acquire the exclusive lock, and rename into place so
         // BlobStore::sweep_tmp can never observe or unlink an unlocked live temp file.
-        let out = ownhealth_core::blobs::create_locked_private(samples_file.path())?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, out);
-        let mut line = String::new();
-        #[cfg(unix)]
-        let mut disk_remaining = 0u64;
+        let mut out = ownhealth_core::blobs::create_locked_private(samples_file.path())?;
+        let dir = File::open(
+            samples_file
+                .path()
+                .parent()
+                .ok_or_else(|| unreadable("missing staging directory"))?,
+        )?;
+        let mut batch = String::new();
         let mut budget_remaining = max_bytes;
         while let Some(s) = reader.next_sample().map_err(unreadable)? {
             let dev_idx = match device_indices.get(&s.device) {
@@ -279,14 +296,10 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<
                 }
             };
             metrics.insert(s.metric.to_string());
-            #[cfg(unix)]
-            if staged % BATCH as i64 == 0 {
-                disk_remaining = remaining_spool_space(&writer)?;
-            }
             let t_end = s.t_end.as_ref().map_or_else(|| "\\N".to_string(), copy_ts);
-            line.clear();
+            let start = batch.len();
             writeln!(
-                line,
+                batch,
                 "{}\t{}\t{t_end}\t{}\t{}\t{dev_idx}",
                 s.metric,
                 copy_ts(&s.t),
@@ -294,16 +307,15 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<
                 s.tz_offset_min
             )
             .expect("writing to a string");
-            let bytes = line.len() as u64;
+            let bytes = (batch.len() - start) as u64;
             budget_remaining = budget_remaining.checked_sub(bytes).ok_or_else(spool_full)?;
-            #[cfg(unix)]
-            {
-                disk_remaining = disk_remaining.checked_sub(bytes).ok_or_else(staging_volume_full)?;
-            }
-            writer.write_all(line.as_bytes()).map_err(spool_io)?;
             staged += 1;
+            if staged % BATCH as i64 == 0 {
+                write_sample_batch(&mut out, &dir, batch.as_bytes())?;
+                batch.clear();
+            }
         }
-        let out = writer.into_inner().map_err(|e| spool_io(e.into_error()))?;
+        write_sample_batch(&mut out, &dir, batch.as_bytes())?;
         samples_file._held = Some(out);
         ReadInfo {
             birth_date: reader.birth_date(),
@@ -865,6 +877,41 @@ mod tests {
 #[cfg(test)]
 mod spool_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sample_spools_wait_for_the_shared_free_space_check_and_write() -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let zip = dir.path().join("synthetic.zip");
+        let staged = dir.path().join("copy-synthetic.tsv");
+        synthetic::write_export_to(
+            &mut File::create(&zip)?,
+            &synthetic::ExportSpec {
+                days: 1,
+                ..Default::default()
+            },
+        )?;
+        let writer = File::open(dir.path())?;
+        writer.lock()?;
+        let spool = staged.clone();
+        let mut parse = tokio::task::spawn_blocking(move || parse_export_sync(&zip, spool, MAX_SAMPLE_SPOOL_BYTES));
+        // The spool exists before its writer performs the shared check. Its first batch cannot
+        // land until the other writer releases the volume check.
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            while !staged.exists() && !parse.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::timeout(Duration::from_millis(100), &mut parse).await
+        })
+        .await;
+        writer.unlock()?;
+        let pending = result?;
+        assert!(pending.is_err(), "a spool bypassed the shared write lock");
+        assert!(parse.await??.staged > 0);
+        Ok(())
+    }
 
     #[test]
     fn sample_staging_rejects_an_export_beyond_its_disk_budget() -> anyhow::Result<()> {

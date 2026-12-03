@@ -369,6 +369,24 @@ async fn record_failure(
         Guard::Worker(w) => ("locked_by = $3", Some(w)),
         Guard::Expired => ("locked_until < now() and $3::text is null", None),
     };
+    // Apple Health commits its import and job result in one transaction. A replacement worker
+    // or the final-attempt reaper can acknowledge that receipt even after the original lease ends.
+    if job.kind == "import.apple_health"
+        && sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update job set state = 'done', finished_at = now(), locked_by = null, locked_until = null,
+             last_error = null where id = $1 and state = 'running' and result->>'document_id' is not null
+               and $2::text = kind and {guard_sql}"
+        )))
+        .bind(job.id)
+        .bind(&job.kind)
+        .bind(worker)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+            > 0
+    {
+        return Ok("done");
+    }
     let text = err.text();
     if !dead {
         // a wait gives back the attempt the claim took
@@ -527,7 +545,9 @@ pub async fn run_one(ctx: &JobContext, queue: &str, kinds: Option<&[String]>) ->
         }
         Err(err) => {
             let state = fail(&ctx.pool, &job, &err, &ctx.worker_id).await?;
-            tracing::warn!(job = job.id, kind = %job.kind, state, error = %err.text(), "job failed");
+            if state != "done" {
+                tracing::warn!(job = job.id, kind = %job.kind, state, error = %err.text(), "job failed");
+            }
         }
     }
     Ok(Some(job))
