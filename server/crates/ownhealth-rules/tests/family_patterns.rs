@@ -264,6 +264,19 @@ fn two_different_cancers_or_gene_variants_on_one_side_are_not_the_same_condition
     ];
     assert!(!fires(&variants, r), "{}", doc(&variants));
     assert!(fires(&variants, "fam.variant"));
+    // The kind alone cannot tell a match, so the rule gives up even when the typed detail agrees:
+    // two paternal pancreas cancers entered as cancer_other do not fire. Pick cancer_pancreas
+    // from the list to make them count.
+    let same_text = [
+        detailed(1, "FTH", "cancer_other", "pancreas"),
+        detailed(2, "PAUNT", "cancer_other", "pancreas"),
+    ];
+    assert!(!fires(&same_text, r), "{}", doc(&same_text));
+    let picked = [
+        rel(1, "FTH", "cancer_pancreas", Some(55)),
+        rel(2, "PAUNT", "cancer_pancreas", Some(60)),
+    ];
+    assert!(fires(&picked, r), "{}", doc(&picked));
 }
 
 #[test]
