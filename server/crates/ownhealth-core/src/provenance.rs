@@ -291,6 +291,8 @@ pub async fn resolve_src(conn: &mut PgConnection, src_id: &str) -> Result<Option
             facts.push(m);
         }
     }
+    // A revision source describes the link present when the correction was made. A later relink
+    // has its own provenance and is never part of that historical source.
     for row in sqlx::query(
         "select m.id, m.profile_id,
                 case when m.status = 'current' and r.id <> a.revision_id then 'superseded' else m.status end as status,
@@ -299,7 +301,7 @@ pub async fn resolve_src(conn: &mut PgConnection, src_id: &str) -> Result<Option
          join family_ancestor a on a.id = r.ancestor_id
          join src s on s.id = r.src_id
          join profile p on p.id = s.profile_id and p.household_id = a.household_id
-         join family_member m on m.ancestor_id = a.id and m.profile_id = p.id
+         join family_member m on m.id = r.source_member_id and m.ancestor_id = a.id and m.profile_id = p.id
          where r.src_id = $1",
     )
     .bind(src_id)

@@ -5,7 +5,7 @@ use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use super::{Member, MemberIn, add_version};
+use super::{Member, MemberIn, RevisionCitation, add_version};
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueueOptions, enqueue};
 use crate::observations::Committed;
@@ -48,8 +48,8 @@ pub async fn hydrate(conn: &mut PgConnection, member: &mut Member, cutoff: Optio
     let Some(ancestor) = member.ancestor_id else {
         return Ok(true);
     };
-    let row: Option<(Uuid, Value, Option<String>)> = sqlx::query_as(
-        "select r.id, r.facts, s.id from family_ancestor a
+    let row: Option<(Uuid, Value, Option<String>, bool)> = sqlx::query_as(
+        "select r.id, r.facts, s.id, r.previous_id is not null from family_ancestor a
          join profile p on p.id = $2 and a.household_id = p.household_id
          join family_ancestor_revision r on r.ancestor_id = a.id
          left join src s on s.id = r.src_id and s.profile_id = p.id
@@ -61,10 +61,10 @@ pub async fn hydrate(conn: &mut PgConnection, member: &mut Member, cutoff: Optio
     .bind(cutoff)
     .fetch_optional(conn)
     .await?;
-    let Some((revision, value, source)) = row else {
+    let Some((revision, value, source, is_correction)) = row else {
         return Ok(false);
     };
-    apply_revision(member, revision, value, source)?;
+    apply_revision(member, revision, value, source, is_correction)?;
     Ok(true)
 }
 
@@ -73,15 +73,18 @@ pub(super) fn apply_revision(
     revision: Uuid,
     mut value: Value,
     source: Option<String>,
+    is_correction: bool,
 ) -> Result<()> {
     value["profile_id"] = serde_json::json!(member.profile_id);
     value["relationship"] = serde_json::json!(member.relationship);
     value["deceased"] = serde_json::json!(true);
     let stored: MemberIn = serde_json::from_value(value)?;
     member.ancestor_revision = Some(revision);
-    if let Some(source) = source {
-        member.src_id = source;
-    }
+    member.revision_citation = match source {
+        Some(source) => RevisionCitation::Available(source),
+        None if is_correction => RevisionCitation::Restricted,
+        None => RevisionCitation::LinkSource,
+    };
     member.display_name = stored.display_name;
     member.sex_at_birth = stored.sex_at_birth;
     member.born_year = stored.born_year;
@@ -119,13 +122,13 @@ async fn write_revision(
     user: Option<Uuid>,
     previous: Option<Uuid>,
     member: &MemberIn,
-    source: Option<&str>,
+    citation: Option<(&str, Uuid)>,
 ) -> Result<Uuid> {
     let revision: Uuid = sqlx::query_scalar(
         "insert into family_ancestor_revision
-            (ancestor_id, previous_id, facts, changed_by, received_fhir, recorded_at, src_id)
+            (ancestor_id, previous_id, facts, changed_by, received_fhir, recorded_at, src_id, source_member_id)
          select $1, $2, $3, $4, coalesce($5, previous.received_fhir),
-                greatest(clock_timestamp(), previous.recorded_at + interval '1 microsecond'), $6
+                greatest(clock_timestamp(), previous.recorded_at + interval '1 microsecond'), $6, $7
          from (values ($2::uuid)) as parent(id)
          left join family_ancestor_revision previous on previous.id = parent.id
          returning id",
@@ -135,7 +138,8 @@ async fn write_revision(
     .bind(facts(member)?)
     .bind(user)
     .bind(&member.fhir)
-    .bind(source)
+    .bind(citation.map(|(source, _)| source))
+    .bind(citation.map(|(_, link)| link))
     .fetch_one(&mut *conn)
     .await?;
     sqlx::query("update family_ancestor set revision_id = $2 where id = $1")
@@ -274,7 +278,15 @@ pub async fn correct_from(
         return Err(Error::Lifecycle("the shared relative has changed".into()));
     }
     let source = ensure_src(&mut tx, source, Some(current.profile_id)).await?;
-    let revision = write_revision(&mut tx, ancestor, Some(actor), Some(previous), &input, Some(&source)).await?;
+    let revision = write_revision(
+        &mut tx,
+        ancestor,
+        Some(actor),
+        Some(previous),
+        &input,
+        Some((&source, current.id)),
+    )
+    .await?;
     tx.commit().await?;
     Ok((revision, source))
 }

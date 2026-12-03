@@ -615,6 +615,15 @@ pub enum LinkChange {
     Remove,
 }
 
+/// Provenance of the hydrated shared facts. The pedigree link keeps its own source.
+#[derive(Debug, Clone, Default, PartialEq)]
+enum RevisionCitation {
+    #[default]
+    LinkSource,
+    Available(String),
+    Restricted,
+}
+
 /// A stored version, with its link.
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct Member {
@@ -644,6 +653,19 @@ pub struct Member {
     pub ancestor_id: Option<Uuid>,
     #[sqlx(skip)]
     pub ancestor_revision: Option<Uuid>,
+    #[sqlx(skip)]
+    #[serde(skip)]
+    revision_citation: RevisionCitation,
+}
+
+impl Member {
+    pub fn citation(&self) -> Option<&str> {
+        match &self.revision_citation {
+            RevisionCitation::LinkSource => Some(&self.src_id),
+            RevisionCitation::Available(source) => Some(source),
+            RevisionCitation::Restricted => None,
+        }
+    }
 }
 
 // --------------------------------------------------------------------- FHIR ----
@@ -1147,10 +1169,12 @@ pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: 
         revision_id: Option<Uuid>,
         revision_facts: Option<Value>,
         revision_source: Option<String>,
+        is_correction: bool,
     }
 
     let sql = format!(
-        "select {MEMBER_COLUMNS}, r.id as revision_id, r.facts as revision_facts, s.id as revision_source
+        "select {MEMBER_COLUMNS}, r.id as revision_id, r.facts as revision_facts, s.id as revision_source,
+                r.previous_id is not null as is_correction
          from family_member m left join family_member_link l on l.family_member_id = m.id
          join profile p on p.id = m.profile_id
          left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
@@ -1170,10 +1194,11 @@ pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: 
         revision_id,
         revision_facts,
         revision_source,
+        is_correction,
     } in rows
     {
         if let Some((revision, facts)) = revision_id.zip(revision_facts) {
-            ancestors::apply_revision(&mut member, revision, facts, revision_source)?;
+            ancestors::apply_revision(&mut member, revision, facts, revision_source, is_correction)?;
         } else if member.ancestor_id.is_some() {
             continue;
         }
@@ -1849,6 +1874,7 @@ mod tests {
             linked_profile_id: None,
             ancestor_id: None,
             ancestor_revision: None,
+            revision_citation: RevisionCitation::default(),
         }
     }
 

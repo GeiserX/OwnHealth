@@ -227,12 +227,20 @@ fn remaining_spool_space(writer: &BufWriter<std::fs::File>) -> std::io::Result<u
 }
 
 fn spool_full() -> Error {
-    Error::Upload("Apple Health sample spool exceeds the available staging disk budget".into())
+    Error::Upload("Apple Health sample spool exceeds the configured staging disk budget".into())
+}
+
+fn staging_volume_full() -> Error {
+    std::io::Error::new(
+        std::io::ErrorKind::StorageFull,
+        "Apple Health sample spool has insufficient free space on the staging volume",
+    )
+    .into()
 }
 
 fn spool_io(error: std::io::Error) -> Error {
     if error.kind() == std::io::ErrorKind::StorageFull {
-        spool_full()
+        staging_volume_full()
     } else {
         error.into()
     }
@@ -258,8 +266,8 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<
         let mut writer = BufWriter::with_capacity(64 * 1024, out);
         let mut line = String::new();
         #[cfg(unix)]
-        let mut written = 0u64;
-        let mut remaining = max_bytes;
+        let mut disk_remaining = 0u64;
+        let mut budget_remaining = max_bytes;
         while let Some(s) = reader.next_sample().map_err(unreadable)? {
             let dev_idx = match device_indices.get(&s.device) {
                 Some(&idx) => idx,
@@ -273,7 +281,7 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<
             metrics.insert(s.metric.to_string());
             #[cfg(unix)]
             if staged % BATCH as i64 == 0 {
-                remaining = remaining_spool_space(&writer)?.min(max_bytes - written);
+                disk_remaining = remaining_spool_space(&writer)?;
             }
             let t_end = s.t_end.as_ref().map_or_else(|| "\\N".to_string(), copy_ts);
             line.clear();
@@ -287,12 +295,12 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<
             )
             .expect("writing to a string");
             let bytes = line.len() as u64;
-            remaining = remaining.checked_sub(bytes).ok_or_else(spool_full)?;
-            writer.write_all(line.as_bytes()).map_err(spool_io)?;
+            budget_remaining = budget_remaining.checked_sub(bytes).ok_or_else(spool_full)?;
             #[cfg(unix)]
             {
-                written += bytes;
+                disk_remaining = disk_remaining.checked_sub(bytes).ok_or_else(staging_volume_full)?;
             }
+            writer.write_all(line.as_bytes()).map_err(spool_io)?;
             staged += 1;
         }
         let out = writer.into_inner().map_err(|e| spool_io(e.into_error()))?;
@@ -725,6 +733,13 @@ mod tests {
             Err(Error::Upload(m)) => assert!(m.starts_with("a: over"), "{m}"),
             other => panic!("expected the size refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn temporary_sample_spool_exhaustion_stays_retryable() {
+        let error = spool_io(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        assert!(!ownhealth_core::jobs::JobError::from(error).permanent);
     }
 
     #[tokio::test]

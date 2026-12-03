@@ -2997,7 +2997,7 @@ async fn a_shared_correction_cites_its_source_on_the_editing_profile() -> R {
     let mut conn = a.db.pool.acquire().await?;
     let alex = a.family.profile("alex");
     let sam = a.family.profile("sam");
-    let mut row = family::list(&mut conn, alex, true)
+    let row = family::list(&mut conn, alex, true)
         .await?
         .pop()
         .expect("shared ancestor");
@@ -3049,11 +3049,98 @@ async fn a_shared_correction_cites_its_source_on_the_editing_profile() -> R {
         (old_src, doc),
         "keep the originating link's document for retraction"
     );
-    row = family::get(&mut conn, sam_link.id).await?.expect("Sam's current link");
-    assert_eq!(row.src_id, sam_link.src_id, "another profile cannot open Alex's source");
-    assert_eq!(
-        row.notes.as_deref(),
-        Some("Manual correction to the fictional register")
+    let (status, family) = send(&a, "sam", "GET", "/profiles/sam/family", None).await?;
+    assert_eq!(status, StatusCode::OK, "{family}");
+    let descendant = family["items"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .find(|relative| relative["id"] == json!(sam_link.id))
+        .expect("Sam's link");
+    assert_eq!(descendant["notes"], "Manual correction to the fictional register");
+    assert!(
+        descendant["src"].is_null(),
+        "restricted correction cited an unrelated link: {descendant}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_revision_source_does_not_cite_a_later_relink() -> R {
+    let a = app().await?;
+    let (doc, _, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let mut conn = a.db.pool.acquire().await?;
+    let alex = a.family.profile("alex");
+    let sam = a.family.profile("sam");
+    let actor = a.family.user("alex");
+    let original = family::list(&mut conn, alex, true)
+        .await?
+        .pop()
+        .expect("shared relative");
+    family::ancestors::link_descendant(&mut conn, &original, sam, "GGRFTH", false, actor, &manual(sam)).await?;
+    let sam_id = family::list(&mut conn, sam, true).await?.pop().expect("Sam's link").id;
+    let (_, corrected) = send(
+        &a, "alex", "PUT", &format!("/profiles/alex/family/{}", original.id),
+        Some(json!({"relationship":"GGRFTH", "deceased":true, "notes":"Synthetic correction", "shared_revision":original.ancestor_revision})),
+    ).await?;
+    let revision_source = corrected["src"].as_str().expect("revision source");
+    family::retract(&mut conn, original.id, "synthetic relink fixture").await?;
+    let sam_link = family::get(&mut conn, sam_id).await?.expect("remaining descendant");
+    family::ancestors::link_descendant(&mut conn, &sam_link, alex, "GGRFTH", false, actor, &manual(alex)).await?;
+    let relink = family::list(&mut conn, alex, true).await?.pop().expect("relink").id;
+    assert_ne!(original.id, relink);
+    let resolved = ownhealth_core::provenance::resolve_src(&mut conn, revision_source)
+        .await?
+        .expect("known correction source");
+    assert!(resolved.facts.iter().any(|fact| fact["id"] == json!(original.id)));
+    assert!(
+        resolved.facts.iter().all(|fact| fact["id"] != json!(relink)),
+        "{:?}",
+        resolved.facts
+    );
+    let status: String = sqlx::query_scalar("select status from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(status, "active");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_detail_read_overlapping_evidence_detach_gets_the_accepted_receipt() -> R {
+    use ownhealth_core::access::Principal;
+
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    drop(c);
+    let (row, doc, _) = shared_with_evidence(&a).await?;
+    let link: Uuid = row["id"].as_str().expect("shared member ID").parse()?;
+    let item = open_detach_proposal(&a, link, doc).await?;
+    let path = format!("/review/{item}");
+    let owner = Principal::session(a.family.user("alex"), a.family.household_id);
+    let mut approving = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(a.family.profile("alex"))
+        .fetch_one(&mut *approving)
+        .await?;
+    sqlx::query("lock table document in access exclusive mode")
+        .execute(&mut *approving)
+        .await?;
+    let rt = a.rt.clone();
+    let mut read = tokio::spawn(async move { send_with_secret(rt, secret, "GET", &path, None).await });
+    tokio::select! {
+        result = &mut read => anyhow::bail!("detail read finished before approval: {:?}", result?),
+        waiting = wait_for_any_lock_wait(&a.db.pool, blocker) => waiting?,
+    }
+    ownhealth_mcp::tools::change::accept_queued(&mut approving, &a.rt, &owner, item, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    approving.commit().await?;
+    let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), read).await???;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "accepted");
+    assert_eq!(body["result_ids"], json!([link]));
     Ok(())
 }
