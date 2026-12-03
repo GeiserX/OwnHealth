@@ -120,36 +120,114 @@ async fn observations_are_checked_and_queued() -> R {
 }
 
 #[tokio::test]
-async fn proposals_cannot_ground_observations_on_a_withheld_genome_page() -> R {
+async fn proposals_treat_withheld_pages_like_an_unknown_document() -> R {
     let w = world().await?;
-    sqlx::query("update document set doc_type = 'genomics' where id = $1")
-        .bind(w.doc_id)
-        .execute(&w.db.pool)
-        .await?;
-    sqlx::query("update profile set genome_sensitive_agents = true where id = $1")
+    let args = |id| {
+        json!({"profile": "alex", "kind": "observations", "payload": {
+            "doc_id": id, "rows": [
+                {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
+            ]
+        }})
+    };
+    let adult: Option<chrono::NaiveDate> = sqlx::query_scalar("select birth_date from profile where id = $1")
         .bind(w.pid("alex"))
-        .execute(&w.db.pool)
+        .fetch_one(&w.db.pool)
         .await?;
-    let handle = format!("doc_2026-09-14_{}", &w.doc_id.simple().to_string()[..8]);
-    let args = json!({"profile": "alex", "kind": "observations", "based_on": [handle], "payload": {
-        "doc_id": w.doc_id, "rows": [
-            {"name": "Colesterol LDL", "value": 97, "unit": "mg/dL", "date": "2026-09-14", "page": 1}
-        ]
-    }});
-    let allowed = w.connect(&w.tok().await?).await?;
-    let result = allowed.call_tool("propose", args.clone()).await?.ok();
-    assert_eq!(result["data"]["rows"][0]["grounded"], true);
-    assert!(result["data"]["rows"][0]["bbox"].is_array());
-
-    let restricted = w.connect(&w.tok_scopes(without(&["read:genome_raw"])).await?).await?;
-    let result = restricted.call_tool("propose", args).await?.ok();
-    assert_eq!(result["data"]["rows"][0]["grounded"], false);
-    assert!(result["data"]["rows"][0]["bbox"].is_null());
-    let proposal = item(&w, result["data"]["proposal_id"].as_str().unwrap_or_default()).await?;
-    assert!(proposal["document_id"].is_null());
-    assert!(proposal["payload"]["document_id"].is_null());
-    assert!(proposal["payload"]["rows"][0]["observation"].is_object());
-    assert!(proposal["payload"]["rows"][0]["observation"]["document_id"].is_null());
+    for (case, doc_type, sensitive, minor, consent, scopes) in [
+        (
+            "missing genome raw",
+            "genomics",
+            false,
+            false,
+            true,
+            without(&["read:genome_raw"]),
+        ),
+        (
+            "sensitive lab",
+            "lab_report",
+            true,
+            false,
+            true,
+            without(&["read:sensitive"]),
+        ),
+        ("minor", "genomics", false, true, true, all()),
+        ("agents consent off", "genomics", false, false, false, all()),
+        (
+            "unextracted lab",
+            "lab_report",
+            false,
+            false,
+            true,
+            scopes(&["read:documents_text", "read:labs", "write:propose"]),
+        ),
+    ] {
+        sqlx::query("update document set doc_type = $2, flags = $3 where id = $1")
+            .bind(w.doc_id)
+            .bind(doc_type)
+            .bind(if sensitive {
+                json!({"sensitive": true})
+            } else {
+                json!({})
+            })
+            .execute(&w.db.pool)
+            .await?;
+        sqlx::query("update profile set genome_sensitive_agents = $2, birth_date = $3 where id = $1")
+            .bind(w.pid("alex"))
+            .bind(consent)
+            .bind(if minor {
+                chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
+            } else {
+                adult
+            })
+            .execute(&w.db.pool)
+            .await?;
+        if case == "unextracted lab" {
+            sqlx::query(
+                "insert into review_item (household_id, profile_id, kind, payload, document_id) \
+                 values ($1, $2, 'pending_document', '{\"pages\": [1]}'::jsonb, $3)",
+            )
+            .bind(w.family.household_id)
+            .bind(w.pid("alex"))
+            .bind(w.doc_id)
+            .execute(&w.db.pool)
+            .await?;
+        }
+        if case == "missing genome raw" {
+            let allowed = w.connect(&w.tok().await?).await?;
+            let control = allowed.call_tool("propose", args(w.doc_id)).await?.ok();
+            assert_eq!(control["data"]["rows"][0]["grounded"], true);
+            assert!(control["data"]["rows"][0]["bbox"].is_array());
+        }
+        let c = w.connect(&w.tok_scopes(scopes).await?).await?;
+        let unknown = c.call_tool("propose", args(Uuid::nil())).await?.ok();
+        let refused = c.call_tool("propose", args(w.doc_id)).await?.ok();
+        assert_eq!(refused["data"]["rows"], unknown["data"]["rows"], "{case}");
+        for answer in [unknown, refused] {
+            let row = &answer["data"]["rows"][0];
+            assert_eq!(row["grounded"], false, "{case}");
+            assert!(row["bbox"].is_null(), "{case}");
+            let proposal = item(&w, answer["data"]["proposal_id"].as_str().expect("proposal id")).await?;
+            assert!(proposal["document_id"].is_null(), "{case}");
+            assert!(proposal["context_documents"].is_null(), "{case}");
+            assert!(proposal["payload"]["document_id"].is_null(), "{case}");
+            let stored = &proposal["payload"]["rows"][0];
+            assert!(stored["bbox"].is_null(), "{case}");
+            assert!(stored["observation"].is_object(), "{case}");
+            assert!(stored["observation"]["document_id"].is_null(), "{case}");
+            let grounding = stored["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .find(|check| check["name"] == "grounding");
+            assert_eq!(
+                grounding,
+                Some(
+                    &json!({"name": "grounding", "ok": false, "reason": "not_grounded", "detail": "No document with that id is available to this token."})
+                ),
+                "{case}"
+            );
+        }
+    }
     Ok(())
 }
 
