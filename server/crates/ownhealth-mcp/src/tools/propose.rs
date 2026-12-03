@@ -5,11 +5,13 @@
 //!
 //! The accept handler at the bottom runs only when a person accepts the item in the review queue.
 
-use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::future::BoxFuture;
+use ownhealth_core::documents::document_is_sensitive;
 use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src, resolve_src};
 use ownhealth_core::records::{
@@ -515,7 +517,7 @@ async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<D
     let row: Option<Row> = match (uid, m) {
         (Some(u), _) => {
             sqlx::query_as(
-                "select id, pages, collected_at, reported_at from document where profile_id = $1 and id = $2 \
+                "select id, pages, collected_at, reported_at from document where status = 'active' and profile_id = $1 and id = $2 \
                  order by created_at limit 1",
             )
             .bind(pid)
@@ -525,7 +527,7 @@ async fn find_document(call: &mut Call<'_>, doc_id: &str) -> ToolResult<Option<D
         }
         (None, Some(m)) => {
             sqlx::query_as(
-                "select id, pages, collected_at, reported_at from document where profile_id = $1 \
+                "select id, pages, collected_at, reported_at from document where status = 'active' and profile_id = $1 \
                  and replace(id::text, '-', '') like $2 order by created_at limit 1",
             )
             .bind(pid)
@@ -584,14 +586,39 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
         )
         .into());
     }
-    let doc = find_document(call, &p.doc_id).await?;
-    let pid = call.profile_id()?;
+    let perm = call.perm()?.clone();
+    let g = call.gate()?;
+    let pid = perm.profile.id;
+    let mut doc = find_document(call, &p.doc_id).await?;
+    if let Some(d) = &doc
+        && (!perm.has("read:documents_text")
+            || (!perm.may_read_sensitive("read:documents_text")
+                && document_is_sensitive(&mut *call.conn, d.id).await?))
+    {
+        doc = None;
+    }
+    let mut page_access = HashMap::new();
+    let mut document_id = None;
     let blobs = call.rt.blobs.clone();
     let mut rows_out = Vec::new();
     let mut stored = Vec::new();
     let mut reasons = Vec::new();
     let mut any_ungrounded = false;
     for row in &p.rows {
+        let page = i32::try_from(row.page).unwrap_or(i32::MAX);
+        let row_doc = if let Some(doc) = &doc {
+            let allowed = match page_access.entry(page) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => *entry.insert(
+                    gate::page_refusal(&mut *call.conn, &perm, g, doc.id, page)
+                        .await?
+                        .is_none(),
+                ),
+            };
+            allowed.then_some(doc)
+        } else {
+            None
+        };
         let mut checks: Vec<Value> = Vec::new();
         let input = ProposedRow {
             profile_id: pid,
@@ -609,7 +636,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
             Ok(norm) => {
                 sp.commit().await?;
                 let mut obs = norm.observation;
-                obs.document_id = doc.as_ref().map(|d| d.id);
+                obs.document_id = row_doc.map(|d| d.id);
                 for c in norm.checks {
                     checks.push(check(
                         &c.name,
@@ -638,12 +665,12 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
         }
         let mut bbox = None;
         let mut grounding = "ungrounded";
-        match &doc {
+        match row_doc {
             None => checks.push(check(
                 "grounding",
                 false,
                 "not_grounded",
-                Some("document not found on this profile"),
+                Some(super::page::DOCUMENT_UNAVAILABLE),
             )),
             Some(d) if d.pages.is_some_and(|n| n != 0 && row.page > i64::from(n)) => {
                 checks.push(check(
@@ -654,7 +681,6 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                 ));
             }
             Some(d) => {
-                let page = i32::try_from(row.page).unwrap_or(i32::MAX);
                 let mut sp = Connection::begin(&mut *call.conn).await?;
                 match call
                     .svc
@@ -713,7 +739,8 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                 }
             }
         }
-        if let Some(d) = &doc {
+        if let Some(d) = row_doc {
+            document_id = Some(d.id);
             let days: Vec<NaiveDate> = [d.collected_at, d.reported_at]
                 .iter()
                 .flatten()
@@ -767,13 +794,13 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     shown.insert("rows".into(), json!(rows_out));
     let mut st = Map::new();
     st.insert("rows".into(), json!(stored));
-    st.insert("document_id".into(), json!(doc.as_ref().map(|d| d.id.to_string())));
+    st.insert("document_id".into(), json!(document_id));
     Ok(Outcome {
         shown,
         stored: st,
         reasons,
         limitations: Vec::new(),
-        document_id: doc.map(|d| d.id),
+        document_id,
         any_ungrounded,
     })
 }
@@ -1063,11 +1090,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
                 profile_id: Some(pid),
                 payload: Value::Object(stored_payload),
                 reasons: reasons.into_iter().collect(),
-                document_id: if kind == "observations" {
-                    docs.last().copied()
-                } else {
-                    None
-                },
+                document_id: out.document_id,
                 row_conf: (kind == "observations" && out.any_ungrounded).then_some(0.0),
                 proposed_by_token: call.principal.token_id,
                 context_documents: (!unique_docs.is_empty()).then_some(unique_docs),

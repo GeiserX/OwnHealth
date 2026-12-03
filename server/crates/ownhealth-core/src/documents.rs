@@ -5,6 +5,7 @@
 //! handles it.
 
 pub mod import_transfer;
+pub mod page_words;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1183,17 +1184,34 @@ pub async fn document_is_sensitive(conn: &mut PgConnection, document_id: Uuid) -
     Ok(v.unwrap_or(false))
 }
 
+const DOCUMENT_TYPE_SCOPES: [(&str, &[&str]); 3] = [
+    ("read:wearables", &[WEARABLES_DOC_TYPE, "cgm", "apple_health"]),
+    ("read:labs", &["lab_report", "lab"]),
+    ("read:genome", &["genomics", "genome", "vcf"]),
+];
+
 /// The scope a document needs, by its type; a document whose flags hold a CGM import (`cgm`) holds every
 /// reading of the export, so it needs read:wearables whatever its type.
 pub fn scope_for(doc_type: Option<&str>, cgm: bool) -> &'static str {
     if cgm {
         return "read:wearables";
     }
-    match doc_type {
-        Some("lab_report") => "read:labs",
-        Some(WEARABLES_DOC_TYPE) => "read:wearables",
-        _ => "read:records",
+    DOCUMENT_TYPE_SCOPES
+        .iter()
+        .find(|(_, types)| types.contains(&doc_type.unwrap_or_default()))
+        .map_or("read:records", |(scope, _)| *scope)
+}
+
+/// The same scope classification as [`scope_for`], over the document alias `d`.
+pub fn scope_sql() -> String {
+    use std::fmt::Write;
+    let mut sql = format!("case when {CGM_SQL} then 'read:wearables'");
+    for (scope, types) in DOCUMENT_TYPE_SCOPES {
+        let types = types.join("', '");
+        let _ = write!(sql, " when d.doc_type in ('{types}') then '{scope}'");
     }
+    sql.push_str(" else 'read:records' end");
+    sql
 }
 
 /// [`scope_for`]'s `cgm` as a SQL boolean over the document alias `d`.
@@ -1219,11 +1237,71 @@ pub async fn document_scope(conn: &mut PgConnection, document_id: Uuid) -> Resul
     Ok(document_profile_scope(conn, document_id).await?.map(|(_, scope)| scope))
 }
 
-/// Whether `GET /documents/{id}/file` serves this document to `perm` (the caller's permission on a
-/// profile): the document is on that profile now, the caller holds the scope its type needs, and
-/// read:sensitive when it is sensitive, as the documents route decides. A review item that only points
-/// at its document (a pull's `fhir_unmapped_summary`) shows on the same terms, so an item a move left
-/// on the profile the document came from no longer shows through that profile's permission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenomeDocumentRefusal {
+    Scope(Vec<&'static str>),
+    Minor,
+    Consent,
+}
+
+impl GenomeDocumentRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Scope(_) => "insufficient_scope",
+            Self::Minor => "minor_rule",
+            Self::Consent => "consent_required",
+        }
+    }
+}
+
+/// Original genome files can carry raw genotypes and findings that filtered views withhold.
+/// The required scopes must come from the ordinary grant, even during emergency access.
+pub fn genome_document_refusal(
+    perm: &crate::access::Permission,
+    consent: bool,
+    is_minor: bool,
+) -> Option<GenomeDocumentRefusal> {
+    let missing: Vec<_> = ["read:genome", "read:genome_raw", "read:sensitive"]
+        .into_iter()
+        .filter(|scope| !perm.own_scopes.contains(*scope))
+        .collect();
+    if !missing.is_empty() {
+        Some(GenomeDocumentRefusal::Scope(missing))
+    } else if is_minor {
+        Some(GenomeDocumentRefusal::Minor)
+    } else if !consent {
+        Some(GenomeDocumentRefusal::Consent)
+    } else {
+        None
+    }
+}
+
+pub async fn http_genome_document_refusal(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+) -> Result<Option<GenomeDocumentRefusal>> {
+    use crate::access::{PrincipalKind, majority, today};
+
+    let consent = match perm.principal_kind {
+        PrincipalKind::Token => perm.profile.genome_sensitive_agents,
+        _ => perm.profile.genome_sensitive_ui,
+    };
+    let age_of_majority = majority(conn, perm.profile.household_id).await?;
+    Ok(genome_document_refusal(
+        perm,
+        consent,
+        perm.profile.is_minor(today(), age_of_majority),
+    ))
+}
+
+pub async fn may_read_genome_document(conn: &mut PgConnection, perm: &crate::access::Permission) -> Result<bool> {
+    Ok(http_genome_document_refusal(conn, perm).await?.is_none())
+}
+
+/// Whether the document is on the permitted profile and the caller is authorized to read its
+/// contents. Genome downloads also check for a fresh step-up at the HTTP route.
+/// A review item that only points at its document (a pull's `fhir_unmapped_summary`) uses this check
+/// so it stays hidden from the original profile after a document move.
 pub async fn file_opens(conn: &mut PgConnection, perm: &crate::access::Permission, document_id: Uuid) -> Result<bool> {
     Ok(files_open(conn, perm, &[document_id]).await?.contains(&document_id))
 }
@@ -1244,13 +1322,18 @@ pub async fn files_open(
     .bind(perm.profile.id)
     .fetch_all(&mut *conn)
     .await?;
-    let allowed_by_scope: Vec<_> = rows
+    let mut allowed_by_scope: Vec<_> = rows
         .into_iter()
         .filter_map(|(id, doc_type, cgm)| {
             let scope = scope_for(doc_type.as_deref(), cgm);
             perm.has(scope).then_some((id, scope))
         })
         .collect();
+    if allowed_by_scope.iter().any(|&(_, scope)| scope == "read:genome")
+        && !may_read_genome_document(conn, perm).await?
+    {
+        allowed_by_scope.retain(|&(_, scope)| scope != "read:genome");
+    }
     let check_sensitive: Vec<_> = allowed_by_scope
         .iter()
         .filter_map(|&(id, scope)| (!perm.may_read_sensitive(scope)).then_some(id))

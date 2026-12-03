@@ -36,7 +36,7 @@ use ownhealth_normalize as normalize;
 use ownhealth_rules::calc::cardio::{SMOKING, SMOKING_LOINC};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -541,11 +541,60 @@ async fn fetch(conn: &mut PgConnection, kind: &str, id: Uuid) -> Result<Map<Stri
 /// (`labels`: document ids, newest first).
 async fn records_out(
     conn: &mut PgConnection,
+    principal: &Principal,
     perm: &Permission,
     kind: &str,
     rows: &[Map<String, Value>],
 ) -> Result<Vec<Value>, ApiError> {
     let mut out: Vec<Value> = rows.iter().map(|r| record_out(kind, r)).collect();
+    let superseded_ids: Vec<Uuid> = out
+        .iter()
+        .filter(|o| {
+            o.get("status").and_then(Value::as_str) == Some("superseded")
+                && !o.get("status_reason").is_none_or(Value::is_null)
+        })
+        .filter_map(|o| {
+            o.get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+        })
+        .collect();
+    if !superseded_ids.is_empty() {
+        let table = rec::table_of(kind)?;
+        let sensitive = perm.may_read_sensitive("read:records");
+        let sql = format!(
+            "select supersedes, profile_id, cardinality(sensitivity) > 0, src_id \
+             from {table} where supersedes = any($1)"
+        );
+        let successors: Vec<(Uuid, Uuid, bool, Option<String>)> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(&superseded_ids)
+            .fetch_all(&mut *conn)
+            .await?;
+        let candidates: Vec<_> = successors
+            .iter()
+            .filter(|(_, profile_id, is_sensitive, _)| *profile_id == perm.profile.id && (sensitive || !is_sensitive))
+            .filter_map(|(_, _, _, src_id)| src_id.as_deref())
+            .collect();
+        let visible = super::core::visible_sources(conn, principal, &candidates).await?;
+        let hidden: HashSet<_> = successors
+            .into_iter()
+            .filter_map(|(id, profile_id, is_sensitive, src_id)| {
+                (profile_id != perm.profile.id
+                    || (!sensitive && is_sensitive)
+                    || src_id.is_none_or(|src| !visible.contains(&src)))
+                .then_some(id)
+            })
+            .collect();
+        for o in &mut out {
+            if o.get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_some_and(|id| hidden.contains(&id))
+            {
+                o["status_reason"] = Value::Null;
+            }
+        }
+    }
     if matches!(kind, "condition" | "allergy") {
         let ids: Vec<_> = rows
             .iter()
@@ -589,9 +638,15 @@ async fn records_out(
     Ok(out)
 }
 
-async fn one_out(conn: &mut PgConnection, perm: &Permission, kind: &str, id: Uuid) -> Result<Value, ApiError> {
+async fn one_out(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &Permission,
+    kind: &str,
+    id: Uuid,
+) -> Result<Value, ApiError> {
     let row = fetch(conn, kind, id).await?;
-    let mut out = records_out(conn, perm, kind, std::slice::from_ref(&row)).await?;
+    let mut out = records_out(conn, principal, perm, kind, std::slice::from_ref(&row)).await?;
     Ok(out.pop().unwrap_or(Value::Null))
 }
 
@@ -640,7 +695,7 @@ async fn list(
     }
     let ids: Vec<String> = rows.iter().map(id_of).collect();
     audit(&mut tx, &caller.0, &perm, "read", kind, &ids).await?;
-    let items = records_out(&mut tx, &perm, kind, &rows).await?;
+    let items = records_out(&mut tx, &caller.0, &perm, kind, &rows).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(json!({ "items": items }))))
 }
@@ -658,7 +713,7 @@ async fn read(
     if row["status"] == "provisional" {
         return Err(unknown("No such record.").into());
     }
-    let mut result = records_out(&mut tx, &perm, kind, &[row]).await?;
+    let mut result = records_out(&mut tx, &caller.0, &perm, kind, &[row]).await?;
     audit(&mut tx, &caller.0, &perm, "read", kind, &[record_id.to_string()]).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(result.pop().unwrap_or(Value::Null))))
@@ -686,7 +741,7 @@ async fn add(
     let src = manual_src(&mut tx, &caller.0, &record, &body, None).await?;
     let committed = rec::add_record(&mut tx, &record, &src, RecordOptions::new("person")).await?;
     audit(&mut tx, &caller.0, &perm, "write", kind, &[committed.id.to_string()]).await?;
-    let row = one_out(&mut tx, &perm, kind, committed.id).await?;
+    let row = one_out(&mut tx, &caller.0, &perm, kind, committed.id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
@@ -726,7 +781,7 @@ async fn correct(
     .await?;
     let ids = [record_id.to_string(), committed.id.to_string()];
     audit(&mut tx, &caller.0, &perm, "correct", kind, &ids).await?;
-    let row = one_out(&mut tx, &perm, kind, committed.id).await?;
+    let row = one_out(&mut tx, &caller.0, &perm, kind, committed.id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
@@ -776,7 +831,7 @@ async fn retract(
     owned(&mut tx, kind, record_id, &perm).await?;
     rec::retract_record(&mut tx, kind, record_id, reason.trim()).await?;
     audit(&mut tx, &caller.0, &perm, "retract", kind, &[record_id.to_string()]).await?;
-    let row = one_out(&mut tx, &perm, kind, record_id).await?;
+    let row = one_out(&mut tx, &caller.0, &perm, kind, record_id).await?;
     tx.commit().await?;
     Ok((StatusCode::OK, Json(row)))
 }

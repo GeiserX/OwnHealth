@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::sync::LazyLock;
 
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::documents::page_words::{read_words, word_from};
 use ownhealth_core::{Error, Result};
 use pdfium_render::prelude::*;
 use regex::Regex;
@@ -16,18 +17,6 @@ use crate::Word;
 use crate::classify::fold;
 use crate::pdfium::{pdf_error, pdfium};
 use crate::textlayer::read_pdf;
-
-fn word_from(w: &Value) -> Option<Word> {
-    let f = |k: &str| w.get(k).and_then(Value::as_f64);
-    Some(Word {
-        text: w.get("text")?.as_str()?.to_string(),
-        bbox: [f("x0")?, f("top")?, f("x1")?, f("bottom")?],
-        font: w.get("font").and_then(Value::as_str).unwrap_or("").to_string(),
-        size: f("size").unwrap_or(0.0),
-        bold: w.get("bold").and_then(Value::as_bool).unwrap_or(false),
-        hidden: w.get("hidden").and_then(Value::as_str).map(String::from),
-    })
-}
 
 /// The stored word layer of one page (hidden words included and marked). [] for an unknown page.
 pub async fn page_words(
@@ -48,14 +37,10 @@ pub async fn page_words(
     let words_blob: Option<Vec<u8>> = row.try_get("words_blob")?;
     let mime: String = row.try_get("mime")?;
     let owner = BlobOwner::of_document(row.try_get("profile_id")?, document_id);
-    let words: Vec<Value> = if let Some(wb) = words_blob {
-        let layer: Value = serde_json::from_slice(&blobs.get_bytes(owner, &hex::encode(wb))?)?;
-        layer
-            .get("words")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    } else if mime == "application/pdf" {
+    if let Some(wb) = words_blob {
+        return read_words(blobs, owner, &wb);
+    }
+    let words: Vec<Value> = if mime == "application/pdf" {
         let sha: Vec<u8> = row.try_get("blob_sha256")?;
         let data = blobs.get_bytes(owner, &hex::encode(sha))?;
         let model = tokio::task::spawn_blocking(move || read_pdf(&data))

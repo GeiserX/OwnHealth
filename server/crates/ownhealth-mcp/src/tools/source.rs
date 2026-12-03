@@ -7,17 +7,17 @@
 
 use chrono::{DateTime, Utc};
 use ownhealth_core::Error;
-use ownhealth_core::access::effective_permission;
-use ownhealth_core::documents::document_is_sensitive;
-use ownhealth_core::provenance::{FACT_TABLES, resolve_src};
+use ownhealth_core::access::{self, Permission, Principal, effective_permission};
+use ownhealth_core::documents::{document_is_sensitive, file_opens};
+use ownhealth_core::provenance::{FACT_TABLES, ResolvedSrc, resolve_src};
 use ownhealth_core::pyjson::{py_date, row_to_json};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use super::records::{SourceDocumentGate, providers_allow_sources};
-use super::{Answer, Call, ToolResult, ToolSpec, parse_iso_datetime};
+use super::{Answer, Call, Fail, ToolResult, ToolSpec, parse_iso_datetime};
 use crate::envelope::{ToolError, z_time};
 use crate::gate::{self, PageRefusal, READ_SCOPES, Why};
 use crate::tools::observations::py_round;
@@ -151,23 +151,40 @@ fn requires_provider_gate(kind: Option<&str>, has_document: bool, facts: &[Map<S
             .any(|fact| fact.get("table").and_then(Value::as_str) == Some("observation"))
 }
 
-pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) -> ToolResult<Answer> {
-    if is_profile_source(src_id) {
-        return super::profiles::resolve_source(call, src_id).await;
-    }
-    let Some(resolved) = resolve_src(&mut *call.conn, src_id).await? else {
+async fn authorize_source(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    majority: i32,
+    src_id: &str,
+) -> ToolResult<(ResolvedSrc, Permission)> {
+    let Some(resolved) = resolve_src(&mut *conn, src_id).await? else {
         return Err(unknown().into());
     };
     let Some(profile_id) = resolved.profile_id else {
         return Err(unknown().into());
     };
-    let perm = match effective_permission(&mut *call.conn, call.principal, profile_id).await {
+    let perm = match effective_permission(&mut *conn, principal, profile_id).await {
         Ok(p) => p,
         Err(Error::AccessDenied { .. } | Error::NotFound(_)) => return Err(unknown().into()),
         Err(e) => return Err(e.into()),
     };
     if !READ_SCOPES.iter().any(|s| perm.has(s)) {
         return Err(unknown().into());
+    }
+    if let Some(did) = uuid_of(resolved.src.get("document_id")) {
+        let Some(doc_profile_id) = resolved.document.as_ref().and_then(|d| uuid_of(d.get("profile_id"))) else {
+            return Err(unknown().into());
+        };
+        let doc_perm = match effective_permission(&mut *conn, principal, doc_profile_id).await {
+            Ok(p) => p,
+            Err(Error::AccessDenied { .. } | Error::NotFound(_)) => return Err(unknown().into()),
+            Err(e) => return Err(e.into()),
+        };
+        if (doc_profile_id != profile_id || resolved.facts.is_empty())
+            && !file_opens(&mut *conn, &doc_perm, did).await?
+        {
+            return Err(unknown().into());
+        }
     }
     let kind = resolved.src.get("kind").and_then(Value::as_str);
     if requires_provider_gate(kind, resolved.document.is_some(), &resolved.facts) {
@@ -177,12 +194,11 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
             Some("device" | "agent_proposal") => SourceDocumentGate::File,
             _ => SourceDocumentGate::Provider,
         };
-        if !providers_allow_sources(call.conn, &perm, &[src_id.to_string()], documents).await? {
+        if !providers_allow_sources(conn, &perm, &[src_id.to_string()], documents).await? {
             return Err(unknown().into());
         }
     }
-    call.perm = Some(perm.clone());
-    let g = call.gate()?;
+    let g = gate::genome_gate(&perm, access::today(), majority);
     let citations = [src_id.to_string()];
     let care_plan = resolved.facts.iter().any(|fact| {
         matches!(
@@ -191,9 +207,9 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
         )
     });
     let hidden = if care_plan {
-        gate::hidden_v2_record_sources(&mut *call.conn, &perm, g, &citations).await?
+        gate::hidden_v2_record_sources(conn, &perm, g, &citations).await?
     } else {
-        gate::hidden_reasons_for(&mut *call.conn, &perm, g, &citations, true).await?
+        gate::hidden_reasons_for(conn, &perm, g, &citations, true).await?
     };
     if let Some(why) = hidden.get(src_id) {
         if let Why::Scope(label) = why
@@ -208,6 +224,16 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
         }
         return Err(unknown().into());
     }
+    Ok((resolved, perm))
+}
+
+pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) -> ToolResult<Answer> {
+    if is_profile_source(src_id) {
+        return super::profiles::resolve_source(call, src_id).await;
+    }
+    let (resolved, perm) = authorize_source(call.conn, call.principal, call.majority, src_id).await?;
+    call.perm = Some(perm.clone());
+    let g = call.gate()?;
 
     let src = &resolved.src;
     let origin = origin_for_kind(src.get("kind").and_then(Value::as_str));
@@ -245,15 +271,33 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
             .await?;
         let r = row_to_json(&r)?;
         let status = fact.get("status").and_then(Value::as_str).unwrap_or_default();
+        let mut successor_hidden = false;
         if status == "superseded" {
             let sql = format!("select src_id from {table} where supersedes = $1");
             let by: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(sql))
                 .bind(fid)
                 .fetch_optional(&mut *call.conn)
                 .await?;
-            data.insert("superseded_by".into(), json!(by.flatten()));
+            match by {
+                None => {
+                    data.insert("superseded_by".into(), Value::Null);
+                }
+                Some(None) => {
+                    successor_hidden = true;
+                }
+                Some(Some(by_src)) => match authorize_source(call.conn, call.principal, call.majority, &by_src).await {
+                    Ok(_) => {
+                        data.insert("superseded_by".into(), json!(by_src));
+                    }
+                    Err(Fail::Tool(_)) => {
+                        successor_hidden = true;
+                    }
+                    Err(err) => return Err(err),
+                },
+            }
         }
         if matches!(status, "retracted" | "superseded")
+            && !(status == "superseded" && successor_hidden)
             && let Some(Value::String(reason)) = fact.get("status_reason")
             && !reason.is_empty()
         {

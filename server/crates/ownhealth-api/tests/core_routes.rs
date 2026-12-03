@@ -305,6 +305,26 @@ async fn test_source_page_text_needs_documents_text_and_a_valid_flag() -> R {
     assert_eq!(v["location"]["bbox"], json!([10.0, 20.0, 30.0, 40.0]));
     let (_, plain) = a.get("alex", &format!("/sources/{}", done.src_id)).await?;
     assert_eq!(plain["text"], Value::Null);
+    sqlx::query(
+        "update profile_grant set categories = array_remove(categories, 'read:sensitive') \
+         where profile_id = $1 and user_id = $2",
+    )
+    .bind(pid)
+    .bind(a.family.user("alex"))
+    .execute(&a.rt.pool)
+    .await?;
+    let path = format!("/sources/{}?include_text=true", done.src_id);
+    let (s, shown) = a.get("alex", &path).await?;
+    assert_eq!(s, StatusCode::OK, "{shown}");
+    assert_eq!(shown["text"]["text"], "Colesterol LDL 97 mg/dL", "{shown}");
+    sqlx::query("update document set flags = flags || '{\"sensitive\": true}' where id = $1")
+        .bind(doc_id)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, hidden) = a.get("alex", &path).await?;
+    assert_eq!(s, StatusCode::OK, "{hidden}");
+    assert!(hidden["text"].is_null(), "{hidden}");
+    assert_eq!(hidden["content_withheld"], "sensitive", "{hidden}");
     let (s, bad) = a
         .get("alex", &format!("/sources/{}?include_text=maybe", done.src_id))
         .await?;

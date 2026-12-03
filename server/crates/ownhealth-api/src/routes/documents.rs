@@ -32,13 +32,13 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use ownhealth_auth::sessions::require_step_up;
 use ownhealth_core::access::{Permission, Principal, ProfileRef, effective_permission, lock_own_permission, require};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{
-    CGM_SQL, WEARABLES_DOC_TYPE, document_is_sensitive, record_document_sql, scope_for, sensitive_document_sql,
+    document_is_sensitive, may_read_genome_document, scope_for, scope_sql, sensitive_document_sql,
 };
-pub use ownhealth_core::documents::{document_scope, file_opens};
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
 use ownhealth_core::{Error, Runtime};
 use serde_json::{Map, Value, json};
@@ -60,6 +60,17 @@ pub fn router() -> Router<Runtime> {
         .route("/documents/{document_id}/pages/{page_no}/words", get(page_word_layer))
         .route("/documents/{document_id}/assign", post(assign))
         .route("/documents/{document_id}/retract", post(retract))
+}
+
+const GENOME_STEP_UP_SECONDS: i64 = 300;
+
+/// Page-text searches and previews can still return metadata when a login needs confirmation.
+pub(super) async fn genome_step_up_is_fresh(conn: &mut PgConnection, principal: &Principal) -> Result<bool, ApiError> {
+    match require_step_up(conn, principal, GENOME_STEP_UP_SECONDS).await {
+        Ok(()) => Ok(true),
+        Err(Error::AccessDenied { code, .. }) if code == "step_up_required" => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 const COLS: &str = "d.id, d.profile_id, d.filename, d.doc_type, d.provider_name, d.collected_at, d.pages, d.status, \
@@ -264,11 +275,21 @@ pub async fn visible_document(
     let doc_type = json_row.get("doc_type").and_then(Value::as_str);
     let cgm = json_row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
     let doc_scope = scope_for(doc_type, cgm);
-    for scope in [Some(doc_scope), scope_extra].into_iter().flatten() {
+    let scopes = [Some(doc_scope), scope_extra];
+    for scope in scopes.into_iter().flatten() {
         if !perm.has(scope) {
             return Err(Error::access_denied("insufficient_scope", format!("This needs {scope}.")).into());
         }
-        perm.record_read(&[scope]);
+    }
+    if content && doc_scope == "read:genome" {
+        if !may_read_genome_document(&mut *conn, &perm).await? {
+            return Err(Error::access_denied(
+                "insufficient_scope",
+                "Permission to read unfiltered genome content is required.",
+            )
+            .into());
+        }
+        require_step_up(&mut *conn, principal, GENOME_STEP_UP_SECONDS).await?;
     }
     if content && !perm.may_read_sensitive(doc_scope) && document_is_sensitive(&mut *conn, document_id).await? {
         return Err(Error::access_denied(
@@ -276,6 +297,9 @@ pub async fn visible_document(
             "This document holds sensitive results; it needs read:sensitive.",
         )
         .into());
+    }
+    for scope in scopes.into_iter().flatten() {
+        perm.record_read(&[scope]);
     }
     Ok(Doc {
         row: json_row,
@@ -313,51 +337,38 @@ pub async fn list_for(
         Err(_) => ProfileRef::Name(p),
     };
     let perm = require(&mut *conn, principal, r, None, None).await?;
-    let (labs, records, wearables) = (
-        perm.has("read:labs"),
-        perm.has("read:records"),
-        perm.has("read:wearables"),
-    );
-    if !labs && !records && !wearables {
+    let scopes = ["read:labs", "read:records", "read:wearables", "read:genome"];
+    let readable: Vec<_> = scopes.into_iter().filter(|scope| perm.has(scope)).collect();
+    if readable.is_empty() {
         return Err(Error::access_denied(
             "insufficient_scope",
-            "This needs read:labs, read:records or read:wearables.",
+            "This needs read:labs, read:records, read:wearables or read:genome.",
         )
         .into());
     }
-    perm.record_read(&["read:labs", "read:records", "read:wearables"]);
     let q = q.filter(|q| !q.is_empty());
     let with_text = q.is_some() && perm.has("read:documents_text");
-    if with_text {
-        perm.record_read(&["read:documents_text"]);
-    }
+    let genome_text = with_text
+        && perm.has("read:genome")
+        && may_read_genome_document(&mut *conn, &perm).await?
+        && genome_step_up_is_fresh(&mut *conn, principal).await?;
     // without read:sensitive, the page text of a sensitive document neither matches nor is quoted,
     // the rule visible_document applies to its file, renders and words
+    let scope = scope_sql();
+    let sensitive: Vec<_> = readable
+        .iter()
+        .copied()
+        .filter(|scope| perm.may_read_sensitive(scope))
+        .collect();
     let text_ok = format!(
-        "(case when {CGM_SQL} or d.doc_type = '{WEARABLES_DOC_TYPE}' then {}
-         when d.doc_type = 'lab_report' then {} else {} end or not {})",
-        perm.may_read_sensitive("read:wearables"),
-        perm.may_read_sensitive("read:labs"),
-        perm.may_read_sensitive("read:records"),
+        "((({scope}) <> 'read:genome' or {genome_text}) and (({scope}) in ('{}') or not {}))",
+        sensitive.join("', '"),
         sensitive_document_sql("d.id"),
     );
-    let mut wh = vec!["d.profile_id = $1".to_string()];
-    // each type under the scope it needs (scope_for): a wearables export, or any document with CGM
-    // import flags, only with read:wearables
-    let mut types = Vec::new();
-    if labs {
-        types.push(format!("(d.doc_type = 'lab_report' and not {CGM_SQL})"));
-    }
-    if records {
-        types.push(format!(
-            "(d.doc_type is distinct from 'lab_report' and {} and not {CGM_SQL})",
-            record_document_sql("d")
-        ));
-    }
-    if wearables {
-        types.push(format!("(d.doc_type = '{WEARABLES_DOC_TYPE}' or {CGM_SQL})"));
-    }
-    wh.push(format!("({})", types.join(" or ")));
+    let mut wh = vec![
+        "d.profile_id = $1".to_string(),
+        format!("({scope}) in ('{}')", readable.join("', '")),
+    ];
     wh.push("($3::text is null or d.doc_type = $3)".into());
     if fhir_newest {
         wh.push(FHIR_IMPORT.into());
@@ -391,7 +402,7 @@ pub async fn list_for(
         format!("{EVIDENCE_AT} desc nulls last, d.created_at desc")
     };
     let sql = format!(
-        "select {COLS}, {EVIDENCE_AT}::date as evidence_day{snippet} \
+        "select {COLS}, ({scope}) as access_scope, {EVIDENCE_AT}::date as evidence_day{snippet} \
          from document d where {} and ($4::text is null or true) \
          order by {order} limit $2",
         wh.join(" and ")
@@ -403,6 +414,10 @@ pub async fn list_for(
         .bind(q)
         .fetch_all(&mut *conn)
         .await?;
+    // Even an empty result can disclose that no readable page text matched the query.
+    if with_text {
+        perm.record_read(&["read:documents_text"]);
+    }
     let docs: Vec<Uuid> = rows.iter().map(|row| row.try_get("id")).collect::<Result<_, _>>()?;
     let open = super::review::shown_per_document(&mut *conn, &perm, &docs).await?;
     let mut items = Vec::new();
@@ -415,6 +430,7 @@ pub async fn list_for(
         } else {
             None
         };
+        perm.record_read(&[row.try_get("access_scope")?]);
         let hide = card_rows_hidden(&mut *conn, &j, &perm).await?;
         let mut item = summary(&j, snip, &perm, open.get(doc).copied().unwrap_or(0), hide);
         // the day this document counts as `done` evidence from: its collection day, else its report

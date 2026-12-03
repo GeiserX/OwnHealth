@@ -186,6 +186,8 @@ An active break-glass request adds its read scopes to the contact's browser sess
 
 Personal access tokens reach `/mcp` only: every `/api` route answers 403 `forbidden` to a bearer token, so the review queue, rate limit, egress budget, page and genome caps and identity mode apply to every agent read. `tools/list` returns only tools the token can call.
 
+HTTP serves original genome files only to browser sessions confirmed in the last five minutes. API tokens can read authorized genome pages through MCP with agent consent, the required scopes, and the MCP page limits.
+
 ### 6.2 Roles
 
 | Role | Can | Cannot |
@@ -334,7 +336,7 @@ https://build.fhir.org/ig/HL7/smart-health-cards-and-links/links-specification.h
 
 | Action | Output | Surface | Phase |
 |---|---|---|---|
-| Full export | Zip: FHIR R4 Bundle (`collection`) of every resource with Provenance, original blobs, genome facts file, `export-manifest.json` with versions and hashes | UI, step-up | v0.1 |
+| Full export | Zip: FHIR R4 Bundle (`collection`) of every resource with Provenance, original blobs, genome facts file, raw OwnHealth rows including note versions and their document quotes (`ownhealth/note_quote.ndjson`, excluding quotes from retracted, deleted, or moved documents), `export-manifest.json` with versions and hashes | UI, step-up | v0.1 |
 | Round-trip | Import of a full export into an empty instance reproduces each profile's `state_hash`; CI test, first shown to fail on a corrupted zip | CI | v0.1 |
 | IPS summary | FHIR Bundle (`document`) per IPS, plus printable PDF (es/en) | UI | v0.3 |
 | Genome | FHIR Genomics Reporting IG resources inside the export; Phenopackets v2 is a moonshot | UI | v2 |

@@ -6,21 +6,26 @@
 //! GET /api/sources/{src_id}    provenance of one value (?include_text=true adds the page text)
 //! ```
 
+use std::collections::{HashMap, HashSet};
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::access::{
     Permission, Principal, accessible_profiles, effective_permission, env_majority, majority,
 };
-use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::provenance::resolve_src;
+use ownhealth_core::audit::{AuditEvent, write_audit_at};
+use ownhealth_core::documents::{
+    document_is_sensitive, document_profile_scope, file_opens, files_open, http_genome_document_refusal,
+};
+use ownhealth_core::provenance::{ResolvedSrc, resolve_sources};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::gate::{self, Why};
 use serde_json::{Map, Value, json};
-use sqlx::Row;
+use sqlx::{AssertSqlSafe, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -151,8 +156,192 @@ async fn profiles(State(rt): State<Runtime>, caller: crate::Caller) -> Result<Js
     Ok(Json(Value::Array(summaries(&perms, &caller.0, aom))))
 }
 
+const SUPERSEDABLE_FACT_TABLES: [&str; 15] = [
+    "observation",
+    "condition",
+    "medication_statement",
+    "allergy",
+    "immunization",
+    "procedure",
+    "encounter",
+    "genome_finding",
+    "note",
+    "family_member",
+    "family_edge",
+    "care_directive",
+    "cycle_entry",
+    "appointment",
+    "supplement_plan",
+];
+
 fn unknown_source() -> Fail {
     Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown source."))
+}
+
+struct AuthorizedSource {
+    resolved: ResolvedSrc,
+    profile_id: Uuid,
+    perm: Permission,
+    document_id: Option<Uuid>,
+}
+
+enum SourceAccess {
+    Allowed(Box<AuthorizedSource>),
+    Denied(Fail),
+}
+
+pub(crate) async fn visible_sources(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    src_ids: &[&str],
+) -> ownhealth_core::Result<HashSet<String>> {
+    Ok(authorize_http_sources(conn, principal, src_ids)
+        .await?
+        .into_iter()
+        .filter_map(|(id, result)| matches!(result, SourceAccess::Allowed(_)).then_some(id))
+        .collect())
+}
+
+async fn authorize_http_source(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    src_id: &str,
+) -> ownhealth_core::Result<SourceAccess> {
+    Ok(authorize_http_sources(conn, principal, &[src_id])
+        .await?
+        .remove(src_id)
+        .unwrap_or_else(|| SourceAccess::Denied(unknown_source())))
+}
+
+fn source_uuid(fields: &Map<String, Value>, key: &str) -> Option<Uuid> {
+    fields
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+async fn authorize_http_sources(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    src_ids: &[&str],
+) -> ownhealth_core::Result<HashMap<String, SourceAccess>> {
+    let mut by_profile: HashMap<Uuid, Vec<(String, ResolvedSrc)>> = HashMap::new();
+    for (id, resolved) in resolve_sources(conn, src_ids).await? {
+        if let Some(profile_id) = resolved.profile_id {
+            by_profile.entry(profile_id).or_default().push((id, resolved));
+        }
+    }
+    let mut results = HashMap::new();
+    for (profile_id, sources) in by_profile {
+        let perm = match effective_permission(&mut *conn, principal, profile_id).await {
+            Ok(p) => p,
+            Err(Error::AccessDenied { .. } | Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        // The scope of the fact behind the source decides, as in MCP get_source.
+        if !gate::READ_SCOPES.iter().any(|s| perm.has(s)) {
+            continue;
+        }
+        let g = gate::genome_gate(
+            &perm,
+            ownhealth_core::access::today(),
+            majority(&mut *conn, perm.profile.household_id).await?,
+        );
+        let ids: Vec<_> = sources.iter().map(|(id, _)| id.clone()).collect();
+        let hidden = gate::hidden_reasons(&mut *conn, &perm, g, &ids).await?;
+        let mut allowed = Vec::new();
+        let mut files = Vec::new();
+        for (id, resolved) in sources {
+            match hidden.get(&id) {
+                Some(Why::Scope(label)) if label != "genome" => {
+                    let error = Error::access_denied("insufficient_scope", format!("This needs read:{label}."));
+                    results.insert(id, SourceAccess::Denied(error.into()));
+                    continue;
+                }
+                Some(_) => continue,
+                None => {}
+            }
+            let document_id = source_uuid(&resolved.src, "document_id");
+            if let Some(doc_id) = document_id {
+                // The gate hides all sources on documents outside the source's profile.
+                let doc_profile = resolved.document.as_ref().and_then(|d| source_uuid(d, "profile_id"));
+                if doc_profile != Some(profile_id) {
+                    continue;
+                }
+                if resolved.facts.is_empty() {
+                    files.push(doc_id);
+                }
+            }
+            allowed.push((id, resolved, document_id));
+        }
+        let open = files_open(conn, &perm, &files).await?;
+        for (id, resolved, document_id) in allowed {
+            if resolved.facts.is_empty() && document_id.is_some_and(|doc| !open.contains(&doc)) {
+                continue;
+            }
+            results.insert(
+                id,
+                SourceAccess::Allowed(Box::new(AuthorizedSource {
+                    resolved,
+                    profile_id,
+                    perm: perm.clone(),
+                    document_id,
+                })),
+            );
+        }
+    }
+    Ok(results)
+}
+
+async fn redact_hidden_source_fact_reasons(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    facts: &mut [Map<String, Value>],
+) -> ownhealth_core::Result<()> {
+    let mut by_table: HashMap<&str, Vec<(usize, Uuid)>> = HashMap::new();
+    for (index, fact) in facts.iter().enumerate() {
+        if fact.get("status").and_then(Value::as_str) != Some("superseded")
+            || fact.get("status_reason").is_none_or(Value::is_null)
+        {
+            continue;
+        }
+        let Some(table) = fact
+            .get("table")
+            .and_then(Value::as_str)
+            .and_then(|t| SUPERSEDABLE_FACT_TABLES.iter().find(|k| **k == t).copied())
+        else {
+            continue;
+        };
+        if let Some(id) = source_uuid(fact, "id") {
+            by_table.entry(table).or_default().push((index, id));
+        }
+    }
+    let mut successor_sources = Vec::new();
+    for (table, candidates) in by_table {
+        let ids: Vec<Uuid> = candidates.iter().map(|(_, id)| *id).collect();
+        let sql = format!("select supersedes, src_id from {table} where supersedes = any($1)");
+        let successors: HashMap<Uuid, Option<String>> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+        for (index, id) in candidates {
+            if let Some(src_id) = successors.get(&id) {
+                successor_sources.push((index, src_id.clone()));
+            }
+        }
+    }
+    let mut src_ids: Vec<&str> = successor_sources.iter().filter_map(|(_, id)| id.as_deref()).collect();
+    src_ids.sort_unstable();
+    src_ids.dedup();
+    let visible = visible_sources(&mut *conn, principal, &src_ids).await?;
+    for (index, src_id) in successor_sources {
+        if src_id.as_ref().is_none_or(|id| !visible.contains(id)) {
+            facts[index].insert("status_reason".into(), Value::Null);
+        }
+    }
+    Ok(())
 }
 
 /// Provenance of one value: document, page, bbox, extraction, and the facts that cite it.
@@ -167,56 +356,58 @@ async fn source(
     let include_text = bool_param(&q, "include_text", false)?;
     let principal = &caller.0;
     let mut tx = rt.pool.begin().await?;
-    let resolved = match resolve_src(&mut tx, &src_id).await? {
-        Some(r) => r,
-        None => return Err(unknown_source()),
+    // Authorize the fact and its successor on one snapshot, including during a profile purge.
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let read_at: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
+    let AuthorizedSource {
+        mut resolved,
+        profile_id,
+        perm,
+        document_id,
+    } = match authorize_http_source(&mut tx, principal, &src_id).await? {
+        SourceAccess::Allowed(ok) => *ok,
+        SourceAccess::Denied(fail) => return Err(fail),
     };
-    let Some(profile_id) = resolved.profile_id else {
-        return Err(unknown_source());
-    };
-    let perm = match effective_permission(&mut tx, principal, profile_id).await {
-        Ok(p) => p,
-        Err(Error::AccessDenied { .. }) => return Err(unknown_source()),
-        Err(e) => return Err(e.into()),
-    };
-    // the scope of the fact behind the source decides, as in MCP get_source (mcp.md 5.7)
-    if !gate::READ_SCOPES.iter().any(|s| perm.has(s)) {
-        return Err(unknown_source());
-    }
-    let g = gate::genome_gate(
-        &perm,
-        ownhealth_core::access::today(),
-        majority(&mut tx, perm.profile.household_id).await?,
-    );
-    let hidden = gate::hidden_reasons(&mut tx, &perm, g, std::slice::from_ref(&src_id)).await?;
-    match hidden.get(&src_id) {
-        Some(Why::Scope(label)) if label != "genome" => {
-            return Err(Error::access_denied("insufficient_scope", format!("This needs read:{label}.")).into());
-        }
-        Some(_) => return Err(unknown_source()),
-        None => {}
-    }
+    redact_hidden_source_fact_reasons(&mut tx, principal, &mut resolved.facts).await?;
     perm.read_scopes();
     let s = &resolved.src;
-    let document_id = s
-        .get("document_id")
-        .and_then(Value::as_str)
-        .and_then(|d| Uuid::parse_str(d).ok());
     let page_no = s.get("page_no").and_then(Value::as_i64).filter(|n| *n != 0);
     let mut page_text: Option<String> = None;
-    if include_text
-        && let (Some(doc), Some(page)) = (document_id, page_no)
-        && perm.has("read:documents_text")
-        && super::documents::file_opens(&mut tx, &perm, doc).await?
-    {
-        page_text = sqlx::query_scalar::<_, Option<String>>(
-            "select text_content from document_page where document_id = $1 and page_no = $2",
-        )
-        .bind(doc)
-        .bind(i32::try_from(page).unwrap_or(i32::MAX))
-        .fetch_optional(&mut *tx)
-        .await?
-        .flatten();
+    let mut content_withheld = None;
+    if let (Some(doc), Some(page)) = (document_id, page_no) {
+        let document_scope = document_profile_scope(&mut tx, doc).await?;
+        if document_scope == Some((Some(profile_id), "read:genome")) {
+            if let Some(refusal) = http_genome_document_refusal(&mut tx, &perm).await? {
+                content_withheld = Some(refusal.code());
+            } else if !super::documents::genome_step_up_is_fresh(&mut tx, principal).await? {
+                content_withheld = Some("step_up_required");
+            }
+        }
+        if include_text && content_withheld.is_none() {
+            if !perm.has("read:documents_text") {
+                content_withheld = Some("insufficient_scope");
+            } else if !file_opens(&mut tx, &perm, doc).await? {
+                let sensitivity_only = document_scope.is_some_and(|(owner, scope)| {
+                    owner == Some(profile_id) && perm.has(scope) && !perm.may_read_sensitive(scope)
+                }) && document_is_sensitive(&mut tx, doc).await?;
+                content_withheld = Some(if sensitivity_only {
+                    "sensitive"
+                } else {
+                    "insufficient_scope"
+                });
+            } else {
+                page_text = sqlx::query_scalar::<_, Option<String>>(
+                    "select text_content from document_page where document_id = $1 and page_no = $2",
+                )
+                .bind(doc)
+                .bind(i32::try_from(page).unwrap_or(i32::MAX))
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+            }
+        }
     }
     let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "read");
     audit.actor_id = principal.user_id;
@@ -225,8 +416,11 @@ async fn source(
     audit.profile_id = Some(profile_id);
     audit.resource_type = Some("src".into());
     audit.src_ids = Some(vec![src_id.clone()]);
-    write_audit(&mut tx, &audit).await?;
     tx.commit().await?;
+    // The audit chain links entries in a read committed transaction.
+    let mut audit_tx = rt.pool.begin().await?;
+    write_audit_at(&mut audit_tx, &audit, Some(read_at)).await?;
+    audit_tx.commit().await?;
 
     let status = resolved
         .facts
@@ -268,6 +462,9 @@ async fn source(
         "created_at": field("created_at"),
         "text": text,
     });
+    if let Some(reason) = content_withheld {
+        out["content_withheld"] = json!(reason);
+    }
     // `-> dict`: pydantic's JSON mode writes the datetimes with `Z`
     pydantic_datetimes(&mut out, &["created_at"]);
     Ok(Json(out))

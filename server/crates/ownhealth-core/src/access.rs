@@ -204,6 +204,7 @@ impl Profile {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Permission {
+    pub(crate) principal_kind: PrincipalKind,
     pub profile: Profile,
     pub role: String,
     pub scopes: Scopes,
@@ -411,6 +412,7 @@ fn combine(
         scopes.extend(e.added.iter().cloned());
     }
     Some(Permission {
+        principal_kind: principal.kind,
         profile,
         role,
         scopes,

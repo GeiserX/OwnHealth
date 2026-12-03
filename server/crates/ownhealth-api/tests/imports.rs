@@ -592,13 +592,13 @@ async fn a_wearables_document_needs_read_wearables_to_be_listed_opened_or_downlo
     let mut ids = listed(&v);
     ids.sort();
     assert_eq!(ids, want);
-    // none of the three: the refusal names every scope that lists documents
+    // The refusal names every scope that lists documents.
     grant(&["read:summary"]).await?;
     let (s, v) = a.get("sam", "/profiles/alex/documents").await?;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert!(
         v.to_string()
-            .contains("This needs read:labs, read:records or read:wearables."),
+            .contains("This needs read:labs, read:records, read:wearables or read:genome."),
         "{v}"
     );
     Ok(())

@@ -44,7 +44,8 @@ pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// (v1.0: which stored zip each imaging import read; the studies themselves are `imaging_study`),
 /// break-glass contacts, requests and the owner's notices (v1.0: access control), and tables that only
 /// repeat the profile. MCP receipts and staged import transfers are tied to an access token.
-/// Staged bytes enter the profile record only through document intake.
+/// Staged bytes enter the profile record only through document intake. The profile archive
+/// includes cycle records in every lifecycle state.
 const SKIP_RAW: [&str; 16] = [
     "imaging_import",
     "profile",
@@ -500,6 +501,7 @@ pub async fn export_profile<W: Write + Seek>(
         }
     }
     counts.insert("DocumentReference".into(), json!(docs.len()));
+    let exported_docs: HashSet<Uuid> = docs.iter().map(|d| d.0).collect();
 
     // provenance: one per src id of the profile
     w.touch("fhir/Provenance.ndjson");
@@ -534,7 +536,7 @@ pub async fn export_profile<W: Write + Seek>(
             );
             let mut ext = vec![json!({"url": "urn:ownhealth:src", "valueString": id})];
             let mut entity = None;
-            if let Some(doc) = document_id {
+            if let Some(doc) = document_id.filter(|d| exported_docs.contains(d)) {
                 entity = Some(json!([{"role": "source", "what": {"reference": format!("DocumentReference/{doc}")}}]));
                 ext.push(
                     json!({"url": "urn:ownhealth:location", "valueString": location(doc, page_no, bbox.as_deref())}),
@@ -583,28 +585,86 @@ pub async fn export_profile<W: Write + Seek>(
             .bind(profile_id)
             .fetch(&mut *conn);
         let mut n = 0u64;
-        while let Some(row) = rows.try_next().await? {
+        while let Some(mut row) = rows.try_next().await? {
+            if table == "review_item"
+                && let Some(obj) = row.as_object()
+            {
+                let doc_moved = obj
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id));
+                let ctx_moved = obj
+                    .get("context_documents")
+                    .and_then(Value::as_array)
+                    .is_some_and(|docs| {
+                        docs.iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(|s| Uuid::parse_str(s).ok())
+                            .any(|doc_id| !exported_docs.contains(&doc_id))
+                    });
+                if doc_moved || ctx_moved {
+                    continue;
+                }
+            }
+            if table == "src"
+                && let Some(obj) = row.as_object_mut()
+            {
+                let detached = obj
+                    .shift_remove("document_detached")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let moved = obj
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id));
+                if detached || moved {
+                    obj.shift_remove("document_id");
+                    obj.shift_remove("page_no");
+                    obj.shift_remove("bbox");
+                    obj.shift_remove("label");
+                }
+            }
             w.line(&path, &row)?;
             n += 1;
         }
         counts.insert(format!("ownhealth/{table}"), json!(n));
     }
-    // label photos (migration 1101): the link has no profile_id, so it is reached through its record
-    {
-        let path = "ownhealth/medication_label.ndjson";
-        w.touch(path);
-        let mut rows = sqlx::query_scalar::<_, Value>(
+    // Linked rows without their own profile_id are reached through their parent record.
+    for (table, query) in [
+        (
+            "medication_label",
             "select to_jsonb(l.*) from medication_label l join medication_statement m on m.id = l.medication_id \
              where m.profile_id = $1 order by l.medication_id, l.document_id",
-        )
-        .bind(profile_id)
-        .fetch(&mut *conn);
+        ),
+        (
+            "note_quote",
+            "select to_jsonb(q.*) from note_quote q join note n on n.id = q.note_id \
+             join document d on d.id = q.document_id \
+             join src s on s.id = q.src_id and s.document_id = d.id \
+             where n.profile_id = $1 and d.profile_id = $1 and s.profile_id = $1 and d.status = 'active' \
+             order by q.note_id, q.position",
+        ),
+    ] {
+        let path = format!("ownhealth/{table}.ndjson");
+        w.touch(&path);
+        let mut rows = sqlx::query_scalar::<_, Value>(query).bind(profile_id).fetch(&mut *conn);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
-            w.line(path, &row)?;
+            if table == "medication_label"
+                && row
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .is_some_and(|doc_id| !exported_docs.contains(&doc_id))
+            {
+                continue;
+            }
+            w.line(&path, &row)?;
             n += 1;
         }
-        counts.insert("ownhealth/medication_label".into(), json!(n));
+        counts.insert(format!("ownhealth/{table}"), json!(n));
     }
     blocking(|| w.close_lines())?;
     let versions: Vec<i32> = sqlx::query_scalar("select version from schema_migrations order by version")

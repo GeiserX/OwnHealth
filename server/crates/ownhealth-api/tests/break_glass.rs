@@ -2367,6 +2367,27 @@ async fn document_search_records_emergency_text_access() -> R {
     assert_use_and_fail_closed(&b, &mut sam, id, path).await
 }
 
+#[tokio::test]
+async fn empty_document_text_search_audits_emergency_access() -> R {
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    document_page(&b, doc).await?;
+    b.grant_sam("viewer", &["read:labs"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b
+        .open_for(b.env.user("sam"), &mut sam, json!(["read:documents_text"]))
+        .await?;
+    let miss = sam.get("/api/profiles/alex/documents?q=unmatchedsyntheticword").await?;
+    assert_eq!(miss.status, 200, "{:?}", miss.json);
+    assert_eq!(miss.json["items"], json!([]));
+    assert_eq!(
+        record_uses(&b, id).await?,
+        (1, 1),
+        "a negative text search uses emergency access"
+    );
+    Ok(())
+}
+
 async fn seed_labs(b: &Bg) -> R {
     let mut tx = b.env.pool().begin().await?;
     let src = SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))));
@@ -2846,5 +2867,462 @@ async fn the_use_count_covers_every_read_and_unread_steps_outlast_the_window() -
     let r = b.alex.get("/api/notifications").await?;
     assert_eq!(r.json["uses"][0]["count"], total);
     assert_eq!(r.json["uses"][0]["unread"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_quotes_audit_emergency_document_scope() -> R {
+    use ownhealth_core::provenance::create_src;
+
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let note = b
+        .alex
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({
+                "kind": "note", "body": "Synthetic visit note",
+                "quotes": [{"src_id": src, "page_no": 1, "quoted_text": "Synthetic report excerpt"}],
+            }),
+        )
+        .await?;
+    assert_eq!(note.status, 201, "{:?}", note.json);
+    let path = format!(
+        "/api/profiles/alex/notes/{}",
+        note.json["id"].as_str().expect("note id")
+    );
+
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:records"]).await?;
+    let ordinary = sam.get(&path).await?;
+    assert_eq!(ordinary.status, 200, "{:?}", ordinary.json);
+    assert_eq!(ordinary.json["quotes"], json!([]));
+
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let access = sam.get(&path).await?;
+    assert_eq!(access.status, 200, "{:?}", access.json);
+    assert_eq!(access.json["quotes"][0]["quoted_text"], "Synthetic report excerpt");
+    assert_use_and_fail_closed(&b, &mut sam, id, &path).await
+}
+
+#[tokio::test]
+async fn note_quote_writes_ignore_break_glass_document_grants() -> R {
+    use ownhealth_core::provenance::create_src;
+
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let existing = b
+        .alex
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({"kind": "note", "body": "Synthetic baseline note"}),
+        )
+        .await?;
+    assert_eq!(existing.status, 201, "{:?}", existing.json);
+    let existing_id = existing.json["id"].as_str().expect("note id");
+
+    let mut sam = b.sam().await?;
+    b.grant_sam("caregiver", &["read:records"]).await?;
+    let _bg = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+
+    let missing_payload = json!({
+        "kind": "note", "body": "Synthetic quote write",
+        "quotes": [{"src_id": "src_neverexisted", "page_no": 1, "quoted_text": "Excerpt"}]
+    });
+    let bg_payload = json!({
+        "kind": "note", "body": "Synthetic quote write",
+        "quotes": [{"src_id": src, "page_no": 1, "quoted_text": "Excerpt"}]
+    });
+
+    let missing = sam.post("/api/profiles/alex/notes", &missing_payload).await?;
+    let created = sam.post("/api/profiles/alex/notes", &bg_payload).await?;
+    assert_eq!(missing.status, 404, "{:?}", missing.json);
+    assert_eq!(created.status, missing.status, "{:?}", created.json);
+    assert_eq!(created.json, missing.json);
+
+    let mut corr_missing = missing_payload;
+    corr_missing["reason"] = json!("Synthetic correction");
+    let mut corr_bg = bg_payload;
+    corr_bg["reason"] = json!("Synthetic correction");
+    let corr_path = format!("/api/profiles/alex/notes/{existing_id}/correct");
+    let missing_corr = sam.post(&corr_path, &corr_missing).await?;
+    let bg_corr = sam.post(&corr_path, &corr_bg).await?;
+    assert_eq!(missing_corr.status, 404, "{:?}", missing_corr.json);
+    assert_eq!(bg_corr.status, missing_corr.status, "{:?}", bg_corr.json);
+    assert_eq!(bg_corr.json, missing_corr.json);
+
+    b.grant_sam("caregiver", &["read:records", "read:labs"]).await?;
+    let ordinary = sam.post(&corr_path, &corr_bg).await?;
+    assert_eq!(ordinary.status, 201, "{:?}", ordinary.json);
+    assert_eq!(ordinary.json["quotes"][0]["quoted_text"], "Excerpt");
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_genome_quotes_need_a_fresh_browser_session() -> R {
+    let mut b = setup().await?;
+    sqlx::query("update profile set genome_sensitive_ui = true where id = $1")
+        .bind(b.alex_id())
+        .execute(b.env.pool())
+        .await?;
+    let mut quotes = Vec::new();
+    for (kind, text) in [
+        ("genomics", "Synthetic genome excerpt"),
+        ("other", "Synthetic record excerpt"),
+    ] {
+        let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+        bytes.extend_from_slice(format!("\n% Synthetic {kind} fixture\n").as_bytes());
+        let profile = b.alex_id();
+        let sha = b.env.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+        let doc = create_document(
+            &mut *b.env.pool().acquire().await?,
+            &NewDocument {
+                doc_type: Some(kind),
+                pages: Some(1),
+                ..NewDocument::upload(
+                    b.env.fam().household_id,
+                    Some(profile),
+                    &sha,
+                    "application/pdf",
+                    bytes.len() as i64,
+                )
+            },
+        )
+        .await?
+        .id;
+        let src = ownhealth_core::provenance::create_src(
+            &mut *b.env.pool().acquire().await?,
+            &SrcIn {
+                profile_id: Some(b.alex_id()),
+                document_id: Some(doc),
+                page_no: Some(1),
+                bbox: Some([0.1, 0.2, 0.8, 0.3]),
+                ..SrcIn::new("document_region")
+            },
+        )
+        .await?;
+        quotes.push(json!({"src_id": src, "page_no": 1, "quoted_text": text}));
+    }
+    let payload = json!({"kind": "note", "body": "Synthetic note", "quotes": quotes});
+    let notes = "/api/profiles/alex/notes";
+    let created = b.alex.post(notes, &payload).await?;
+    assert_eq!(created.status, 201, "{:?}", created.json);
+    let path = format!("{notes}/{}", created.json["id"].as_str().expect("note id"));
+    let fresh = b.alex.get(&path).await?;
+    assert_eq!(fresh.status, 200, "{:?}", fresh.json);
+    assert_eq!(fresh.json["quotes"][0]["quoted_text"], "Synthetic genome excerpt");
+    assert_eq!(fresh.json["quotes"][1]["quoted_text"], "Synthetic record excerpt");
+
+    let mut stale_session = b.env.stale(b.env.user("alex")).await?;
+    let stale = stale_session.get(&path).await?;
+    assert_eq!(stale.status, 200, "{:?}", stale.json);
+    let quotes = stale.json["quotes"].as_array().expect("quotes");
+    assert_eq!(quotes.len(), 1, "{:?}", stale.json);
+    assert_eq!(quotes[0]["quoted_text"], "Synthetic record excerpt");
+    assert_eq!(quotes[0]["position"], 0);
+    let list = stale_session.get(notes).await?;
+    assert_eq!(list.json["items"][0]["quote_count"], 1);
+    let denied = stale_session.post(notes, &payload).await?;
+    assert_eq!(denied.status, 403, "{:?}", denied.json);
+    assert_eq!(denied.json["detail"]["code"], "step_up_required");
+
+    // A stale session sees only the record excerpt; its correction must not drop the genome one unseen.
+    let correct = format!("{path}/correct");
+    let record_only = json!({
+        "kind": "note", "body": "Synthetic note", "reason": "Synthetic correction",
+        "quotes": [payload["quotes"][1].clone()]
+    });
+    let dropped = stale_session.post(&correct, &record_only).await?;
+    assert_eq!(dropped.status, 403, "{:?}", dropped.json);
+    assert_eq!(dropped.json["detail"]["code"], "step_up_required");
+    let still = b.alex.get(&path).await?;
+    assert_eq!(still.status, 200, "{:?}", still.json);
+    assert_eq!(still.json["quotes"].as_array().expect("quotes").len(), 2);
+    // After confirming, the owner may drop it on purpose.
+    let chosen = b.alex.post(&correct, &record_only).await?;
+    assert_eq!(chosen.status, 201, "{:?}", chosen.json);
+    assert_eq!(chosen.json["quotes"].as_array().expect("quotes").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn document_list_audits_emergency_categories_only_for_returned_rows() -> R {
+    let mut b = setup().await?;
+    let record_doc = document(&b, "other").await?;
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:records"]).await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:genome"])).await?;
+
+    let base = "/api/profiles/alex/documents";
+    let before = record_uses(&b, id).await?;
+    let r = sam.get(base).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["items"][0]["id"], json!(record_doc));
+    assert_eq!(record_uses(&b, id).await?, before, "no genomic document exists");
+
+    seed_genome(&b).await?;
+    let genome_doc: Uuid =
+        sqlx::query_scalar("select id from document where profile_id = $1 and doc_type = 'genomics'")
+            .bind(b.alex_id())
+            .fetch_one(b.env.pool())
+            .await?;
+    let r = sam.get(&format!("{base}?type=other")).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["items"][0]["id"], json!(record_doc));
+    assert_eq!(record_uses(&b, id).await?, before, "type excluded the genomic document");
+
+    let r = sam.get(&format!("{base}?type=genomics")).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["items"][0]["id"], json!(genome_doc));
+    assert_eq!(record_uses(&b, id).await?, (before.0 + 1, before.1 + 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn imported_genome_facts_require_permission_for_unfiltered_content() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::documents::file_opens;
+    use ownhealth_core::provenance::create_src;
+
+    let mut b = setup().await?;
+    seed_genome(&b).await?;
+    let doc: Uuid = sqlx::query_scalar("select id from document where profile_id = $1 and doc_type = 'genomics'")
+        .bind(b.alex_id())
+        .fetch_one(b.env.pool())
+        .await?;
+    let metadata = format!("/api/documents/{doc}");
+    let file = format!("{metadata}/file");
+    let r = b
+        .alex
+        .post("/api/profiles/alex/genome/consent", &json!({"ui": true}))
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:genome"]).await?;
+    assert_eq!(
+        sam.get("/api/profiles/alex/documents").await?.json["items"][0]["id"],
+        json!(doc)
+    );
+    assert_eq!(sam.get(&metadata).await?.status, 200);
+    let status = sam.get(&file).await?.status;
+    let mut c = b.env.pool().acquire().await?;
+    let principal = Principal::session(b.env.user("sam"), b.env.fam().household_id);
+    let perm = effective_permission(&mut c, &principal, b.alex_id()).await?;
+    let opens = file_opens(&mut c, &perm, doc).await?;
+    assert_eq!(
+        (status.as_u16(), opens),
+        (403, false),
+        "the ordinary genome scope cannot download the original"
+    );
+    drop(c);
+
+    document_page(&b, doc).await?;
+    b.grant_sam("viewer", &["read:genome", "read:documents_text"]).await?;
+    let search = sam.get("/api/profiles/alex/documents?q=sampleword").await?;
+    assert_eq!(search.status, 200, "{:?}", search.json);
+    assert_eq!(search.json["items"], json!([]), "unfiltered page text must not match");
+
+    b.grant_sam("viewer", &["read:summary", "read:sensitive"]).await?;
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:genome"])).await?;
+    assert_eq!(sam.get(&metadata).await?.status, 200);
+    assert_eq!(
+        sam.get(&file).await?.status,
+        403,
+        "emergency genome access cannot download the original"
+    );
+
+    b.grant_sam("viewer", &["read:genome", "read:sensitive"]).await?;
+    assert_eq!(
+        sam.get(&file).await?.status,
+        403,
+        "whole-file access also needs read:genome_raw"
+    );
+    b.grant_sam("viewer", &["read:genome", "read:genome_raw", "read:sensitive"])
+        .await?;
+    let r = b
+        .alex
+        .post("/api/profiles/alex/genome/consent", &json!({"ui": false}))
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(
+        sam.get(&file).await?.status,
+        403,
+        "the profile has not enabled sensitive genome reads"
+    );
+    let r = b
+        .alex
+        .post("/api/profiles/alex/genome/consent", &json!({"ui": true}))
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let mut stale_session = b.env.login(b.env.user("sam"), false, "passkey").await?;
+    let stale = stale_session.get(&file).await?;
+    assert_eq!((stale.status.as_u16(), stale.code()), (403, "step_up_required"));
+    b.grant_sam(
+        "viewer",
+        &[
+            "read:genome",
+            "read:genome_raw",
+            "read:sensitive",
+            "read:documents_text",
+        ],
+    )
+    .await?;
+    let page_query = "/api/profiles/alex/documents?q=sampleword";
+    let results = stale_session.get(page_query).await?;
+    assert_eq!(results.status, 200);
+    assert_eq!(results.json["items"], json!([]), "page text requires fresh step-up");
+    let metadata_search = stale_session.get("/api/profiles/alex/documents?q=genome-facts").await?;
+    assert_eq!(metadata_search.status, 200);
+    assert_eq!(metadata_search.json["items"][0]["id"], json!(doc));
+    assert!(metadata_search.json["items"][0]["snippet"].is_null());
+    let fresh_search = sam.get(page_query).await?;
+    assert_eq!(fresh_search.status, 200);
+    assert_eq!(fresh_search.json["items"][0]["id"], json!(doc));
+    assert!(fresh_search.json["items"][0]["snippet"]["text"].as_str().is_some());
+
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    // A visible finding keeps its provenance visible even when page contents are withheld.
+    sqlx::query(
+        "insert into genome_finding (profile_id, dataset_id, fact_id, category, evidence, confidence, \
+         sensitive, adult_onset, src_id, fact) \
+         select profile_id, id, 'f_f000000000000001', 'pgx', 'E1', 'high', false, false, $1, '{}' \
+         from genome_dataset where profile_id = $2",
+    )
+    .bind(&src)
+    .bind(b.alex_id())
+    .execute(b.env.pool())
+    .await?;
+    let source = format!("/api/sources/{src}?include_text=true");
+    let stale_source = stale_session.get(&source).await?;
+    assert_eq!(stale_source.status, 200, "{:?}", stale_source.json);
+    assert!(stale_source.json["text"].is_null());
+    assert_eq!(stale_source.json["content_withheld"], "step_up_required");
+    let fresh_source = sam.get(&source).await?;
+    assert_eq!(fresh_source.status, 200, "{:?}", fresh_source.json);
+    assert!(fresh_source.json["text"]["text"].as_str().is_some());
+
+    let allowed = sam.get(&file).await?;
+    assert_eq!(allowed.status, 200, "{:?}", allowed.json);
+    let original: Value = serde_json::from_slice(&allowed.bytes)?;
+    assert!(original["subject"]["fingerprint"]["genotypes"].as_str().is_some());
+    assert!(fresh_source.json["content_withheld"].is_null());
+    assert_eq!(
+        b.alex
+            .post("/api/profiles/alex/genome/consent", &json!({"ui": false}))
+            .await?
+            .status,
+        200
+    );
+    let consent_off = stale_session.get(&format!("/api/sources/{src}")).await?;
+    assert_eq!(consent_off.status, 200);
+    assert_eq!(consent_off.json["content_withheld"], "consent_required");
+    assert!(consent_off.json["text"].is_null());
+    assert_eq!(
+        b.alex
+            .post("/api/profiles/alex/genome/consent", &json!({"ui": true}))
+            .await?
+            .status,
+        200
+    );
+    sqlx::query("update profile set birth_date = current_date - interval '10 years' where id = $1")
+        .bind(b.alex_id())
+        .execute(b.env.pool())
+        .await?;
+    assert_eq!(
+        sam.get(&file).await?.status,
+        403,
+        "the original can contain findings withheld for minors"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_note_audits_emergency_linked_record_handles() -> R {
+    use ownhealth_core::provenance::create_src;
+
+    let mut b = setup().await?;
+    let profile = b.alex_id();
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(profile),
+            ..SrcIn::manual(Some(b.env.user("alex")))
+        },
+    )
+    .await?;
+    let mut linked_notes = Vec::new();
+    for sensitivity in [vec![], vec!["mental_health"]] {
+        let pair: (Uuid, Uuid) = sqlx::query_as(
+            "with visit as (
+                insert into encounter (profile_id, src_id, sensitivity, fhir)
+                values ($1, $2, $3, '{}'::jsonb) returning id
+             )
+             insert into note (profile_id, kind, author_kind, body, src_id, visit_id)
+             select $1, 'journal', 'person', 'Synthetic linked note', $2, visit.id from visit
+             returning visit_id, id",
+        )
+        .bind(profile)
+        .bind(&src)
+        .bind(&sensitivity)
+        .fetch_one(b.env.pool())
+        .await?;
+        linked_notes.push(pair);
+    }
+    let [(visit, note), (_, sensitive_note)] = linked_notes[..] else {
+        anyhow::bail!("expected two linked notes");
+    };
+    let path = format!("/api/profiles/alex/notes/{note}");
+    let list = format!("/api/profiles/alex/notes?kind=journal&visit_id={visit}");
+    let mut sam = b.sam().await?;
+    b.grant_sam("viewer", &["read:summary"]).await?;
+    let ordinary = sam.get(&path).await?;
+    assert_eq!(ordinary.status, 200, "{:?}", ordinary.json);
+    assert_eq!(ordinary.json["visit_id"], Value::Null);
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    for (endpoint, is_list) in [(&*path, false), (&*list, true)] {
+        let before = record_uses(&b, id).await?;
+        let r = sam.get(endpoint).await?;
+        assert_eq!(r.status, 200, "{:?}", r.json);
+        let row = if is_list { &r.json["items"][0] } else { &r.json };
+        assert_eq!(row["visit_id"], json!(visit));
+        assert_eq!(record_uses(&b, id).await?, (before.0 + 1, before.1 + 1), "{endpoint}");
+    }
+    let before = record_uses(&b, id).await?;
+    let hidden = sam.get(&format!("/api/profiles/alex/notes/{sensitive_note}")).await?;
+    assert_eq!(hidden.status, 200, "{:?}", hidden.json);
+    assert_eq!(hidden.json["visit_id"], Value::Null);
+    assert_eq!(record_uses(&b, id).await?, before);
     Ok(())
 }
