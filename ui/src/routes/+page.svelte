@@ -90,6 +90,8 @@
 	// without the Due screen the card itself reveals the rows past the first six
 	let dueAll = $state(false);
 	const dueView = $derived(dueCardView(dueRows, DUE_MAX, dueLinked, dueAll));
+	// Due rows whose rule id the Technical details list as text
+	const ruled = $derived(dueView.rows.filter((x) => x.rule && x.area !== 'document'));
 	const duePartial = $derived(dash.data ? partialScopes(dueRows, dash.data.prevention_withheld) : null);
 	const DUE_ICON: Record<string, string> = {
 		lab: '<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3"/>',
@@ -291,6 +293,12 @@
 			<span>{fmtTime(d.generated_at)}</span>
 			<span>{t('h1_snapshot')} <span class="mono">get_health_status(profile="{d.profile}")</span></span>
 		</div>
+		<!-- the rule behind each Due row, readable by keyboard, touch and screen reader, not only on hover -->
+		{#if ruled.length}
+			<div class="tech-row">
+				{#each ruled as x (x.key)}<span>{x.title}: <span class="mono">{tf('h1_src_rule', { rule: x.rule ?? '' })}</span></span>{/each}
+			</div>
+		{/if}
 	</details>
 {/if}
 

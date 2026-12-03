@@ -82,16 +82,16 @@ pub const MANUAL_RESULT_MAX_LENGTH: usize = 100;
 /// falls back to lab-report thousands-separator heuristics.
 pub fn parse_manual_value(value: &str, value_cmp: Option<&str>) -> std::result::Result<ManualValueKind, &'static str> {
     if value.len() > MANUAL_RESULT_MAX_LENGTH && value.encode_utf16().count() > MANUAL_RESULT_MAX_LENGTH {
-        return Err("The value must be at most 100 characters.");
+        return Err("The value is longer than 100 characters.");
     }
     let v = value.trim();
     if v.is_empty() {
         return Err(
-            "The value must be a number, comparator, qualitative result or titre (for example 5.4, <10, Negative or 1/160).",
+            "The value is not read as a number, comparator, qualitative result or titre (for example 5.4, <10, Negative or 1/160).",
         );
     }
     let ext_cmp = match value_cmp.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(c) => Some(normalize_comparator(c).ok_or("Comparator must be <, <=, >, or >=.")?),
+        Some(c) => Some(normalize_comparator(c).ok_or("The comparator is not one of <, <=, > or >=.")?),
         None => None,
     };
     if let Some(code) = manual_text_code(v) {
@@ -144,7 +144,7 @@ pub fn parse_manual_value(value: &str, value_cmp: Option<&str>) -> std::result::
         .unwrap_or((None, v));
     let Some(dec) = normalize::parse_manual_decimal(rest) else {
         return Err(
-            "The value must be a number, comparator, qualitative result or titre (for example 5.4, <10, Negative or 1/160).",
+            "The value is not read as a number, comparator, qualitative result or titre (for example 5.4, <10, Negative or 1/160).",
         );
     };
     if let (Some(a), Some(b)) = (inline_cmp, ext_cmp)
@@ -190,7 +190,7 @@ pub fn value_refusal(value: &str) -> Option<&'static str> {
 /// The date may not be later than tomorrow.
 pub fn future(effective_at: DateTime<FixedOffset>, now: DateTime<Utc>) -> Option<&'static str> {
     (effective_at.with_timezone(&Utc) > now + TimeDelta::days(1))
-        .then_some("The date is in the future. Use the day the value was measured.")
+        .then_some("The date is in the future. A value is dated on the day it was measured.")
 }
 
 /// Build an `ObservationIn` for a hand-entered observation using one authoritative decimal parse,
@@ -210,7 +210,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         .is_some_and(|r| r.encode_utf16().count() > MANUAL_RESULT_MAX_LENGTH)
     {
         return Err(Error::Invalid(
-            "The reference range must be at most 100 characters.".into(),
+            "The reference range is longer than 100 characters.".into(),
         ));
     }
     let ref_text = input.ref_text.map(str::trim).filter(|s| !s.is_empty());
@@ -229,9 +229,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
     if let (Some(lo), Some(hi)) = (input.ref_low, input.ref_high)
         && lo >= hi
     {
-        return Err(Error::Invalid(
-            "Reference low must be lower than reference high.".into(),
-        ));
+        return Err(Error::Invalid("Reference low is not lower than reference high.".into()));
     }
     let is_text_result = matches!(
         parsed_value,
@@ -270,9 +268,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         if let (Some(lo), Some(hi)) = (parsed_r.low, parsed_r.high)
             && lo >= hi
         {
-            return Err(Error::Invalid(
-                "Reference low must be lower than reference high.".into(),
-            ));
+            return Err(Error::Invalid("Reference low is not lower than reference high.".into()));
         }
         if is_text_result && (parsed_r.low.is_some() || parsed_r.high.is_some()) {
             return Err(Error::Invalid(
