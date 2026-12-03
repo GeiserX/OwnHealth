@@ -57,16 +57,29 @@ pub async fn resource_versions(
         ""
     };
     let row_lock = if lock { " for update of f" } else { "" };
+    let (received_revision, sensitive, family_joins, available) = if table == crate::family::TABLE {
+        (
+            "ancestor_revision.received_fhir, ",
+            "family_access.sensitive",
+            "join family_member_access family_access on family_access.id = f.id
+             left join family_ancestor ancestor on ancestor.id = f.ancestor_id
+             left join family_ancestor_revision ancestor_revision on ancestor_revision.id = ancestor.revision_id",
+            "and not family_access.unavailable",
+        )
+    } else {
+        ("", "cardinality(f.sensitivity) > 0", "", "")
+    };
     // An accepted review item already keeps the received version and links it to the
     // fact it created. Use that snapshot even if approval rewrote the projected FHIR.
     // Imports without a review snapshot retain the stored-FHIR comparison.
     let sql = format!(
-        "select f.id, coalesce(coalesce(nullif(received.data->'fhir', 'null'::jsonb), f.fhir) = $5
+        "select f.id, coalesce(coalesce({received_revision}nullif(received.data->'fhir', 'null'::jsonb), f.fhir) = $5
                   {same_medicine}, false) as same_json,
          coalesce(s.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4), false)
             as same_issuer,
-         s.document_id, cardinality(f.sensitivity) > 0 as sensitive, {category} as category
+         s.document_id, {sensitive} as sensitive, {category} as category
          from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id
+         {family_joins}
          left join lateral (
             select coalesce(r.payload->'observation', r.payload->'record', r.payload->'member') as data
             from review_item r
@@ -76,7 +89,7 @@ pub async fn resource_versions(
             limit 1
          ) received on true
          where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ('current', 'provisional')
-            and s.import_ref like $2
+            and s.import_ref like $2 {available}
          order by f.recorded_at desc, f.id{row_lock}"
     );
     let mut query = sqlx::query_as(AssertSqlSafe(sql.as_str()))
@@ -91,6 +104,8 @@ pub async fn resource_versions(
     Ok(query.fetch_all(conn).await?)
 }
 
+/// Callers must already hold the `profile` row lock in the strongest mode the transaction will need
+/// (`lock_profile_for_update` or `lock_profile_for_share`) before calling `lock_versions`.
 pub async fn lock_versions(conn: &mut PgConnection, profile_id: Uuid) -> Result<()> {
     // Concurrent imports and approvals must see each other's committed versions, including
     // when both start with no current row. One lock per profile covers the whole bundle.

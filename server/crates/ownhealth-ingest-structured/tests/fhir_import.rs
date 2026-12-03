@@ -1429,6 +1429,102 @@ async fn hold_reviewed_resource(
 }
 
 #[tokio::test]
+async fn edited_shared_family_review_matches_reimports_against_the_latest_received_resource() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-lab-a";
+    let v1 = json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-fmh-1", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+        "deceasedDate": "1951",
+        "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
+    });
+    let actor = fam.user("alex");
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v1", issuer, &v1).await?;
+    let created = review::accept(&mut tx, first.id, actor, None).await?;
+    let [link] = created.as_slice() else {
+        anyhow::bail!("expected one shared family member, got {created:?}");
+    };
+
+    let mut v2 = v1.clone();
+    v2["deceasedDate"] = json!("1954");
+    let second = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v2", issuer, &v2).await?;
+    let edits = json!({"notes": "Verified against the fictional register."});
+    assert_eq!(
+        review::accept(&mut tx, second.id, actor, Some(&edits)).await?,
+        vec![*link]
+    );
+    let member = ownhealth_core::family::get(&mut tx, *link)
+        .await?
+        .expect("accepted ancestor link");
+    assert_eq!(
+        member.notes.as_deref(),
+        Some("Verified against the fictional register.")
+    );
+    let revision = member.ancestor_revision.expect("shared revision");
+
+    let mut outcomes = Vec::new();
+    // Check both re-imports against the same edited version.
+    for (export, resource) in [("synthetic-v2-repeat", &v2), ("synthetic-v1-repeat", &v1)] {
+        let item = hold_reviewed_resource(&mut tx, &env, &fam, export, issuer, resource).await?;
+        let mut approval = sqlx::Connection::begin(&mut *tx).await?;
+        outcomes.push(review::accept(&mut approval, item.id, actor, None).await?);
+        approval.rollback().await?;
+    }
+    assert_eq!(
+        outcomes,
+        [vec![], vec![*link]],
+        "current v2 is unchanged and stale v1 is changed"
+    );
+    let received: Value = sqlx::query_scalar("select received_fhir from family_ancestor_revision where id = $1")
+        .bind(revision)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(received, v2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reviewed_birth_year_correction_drops_an_incompatible_inherited_death_age() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-fern-register";
+    let resource = json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-age-correction", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+        "bornDate":"1900-01-01", "deceasedDate": "1980-01-01",
+        "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
+    });
+    let actor = fam.user("alex");
+    let original = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-age-first", issuer, &resource).await?;
+    let first = review::accept(&mut tx, original.id, actor, None).await?;
+    let [link] = first.as_slice() else {
+        anyhow::bail!("expected one shared ancestor, got {first:?}");
+    };
+    let row = ownhealth_core::family::get(&mut tx, *link)
+        .await?
+        .expect("shared ancestor");
+    assert_eq!(row.death_age, Some(80));
+
+    let update = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-age-next", issuer, &resource).await?;
+    let edits = json!({"born_year":1901});
+    assert_eq!(
+        review::accept(&mut tx, update.id, actor, Some(&edits)).await?,
+        vec![*link]
+    );
+    let corrected = ownhealth_core::family::get(&mut tx, *link)
+        .await?
+        .expect("shared ancestor");
+    assert_eq!(corrected.born_date.as_deref(), Some("1901"));
+    assert_eq!(corrected.death_age, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn reviewed_fhir_reexport_preserves_observation_correction() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
@@ -1688,5 +1784,257 @@ async fn reviewer_edits_never_replace_the_received_resource() -> R {
     assert_eq!(fhir, member, "an edit replaced the received family resource");
     let again = hold_reviewed_resource(&mut tx, &env, &fam, "member-again", "urn:labnorte", &member).await?;
     assert!(review::accept(&mut tx, again.id, reviewer, None).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn family_review_edits_drop_impossible_or_living_inherited_death_age() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+
+    let member = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-ancestor-age-bound",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "GGRFTH"}]},
+        "bornDate": "1900-01-01",
+        "deceasedDate": "1980-01-01",
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "age-bound", "urn:labnorte", &member).await?;
+    let edits = json!({"born_year": 2000, "death_date": null});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let (born_year, death_date, death_age, deceased): (Option<i32>, Option<String>, Option<i32>, bool) =
+        sqlx::query_as("select born_year, death_date, death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(born_year, Some(2000));
+    assert_eq!(death_date, None);
+    assert_eq!(death_age, None);
+    assert!(deceased);
+
+    let unshared = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-relative-living",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+        "bornDate": "1900-01-01",
+        "deceasedDate": "1980-01-01",
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "living", "urn:labnorte", &unshared).await?;
+    let edits = json!({"deceased": false, "death_date": null});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let (death_date, death_age, deceased): (Option<String>, Option<i32>, bool) =
+        sqlx::query_as("select death_date, death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(death_date, None);
+    assert_eq!(death_age, None);
+    assert!(!deceased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_age_only_import_marked_living_drops_death_age() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+
+    let age_only = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-relative-age-only",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+        "bornDate": "1920-01-01",
+        "deceasedAge": {"value": 80, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"},
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "age-only", "urn:labnorte", &age_only).await?;
+    let edits = json!({"deceased": false});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let (death_date, death_age, deceased): (Option<String>, Option<i32>, bool) =
+        sqlx::query_as("select death_date, death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(death_date, None);
+    assert_eq!(death_age, None);
+    assert!(!deceased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_fhir_family_item_with_impossible_death_age_is_rejected_when_only_notes_edited() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let profile = fam.profile("alex");
+
+    let item_id = review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(fam.household_id),
+            profile_id: Some(profile),
+            payload: json!({
+                "projection": "family_member",
+                "member": {
+                    "profile_id": profile,
+                    "relationship": "GGRFTH",
+                    "born_date": "2000",
+                    "born_year": 2000,
+                    "death_age": 80,
+                    "deceased": true,
+                    "fhir": {
+                        "resourceType": "FamilyMemberHistory",
+                        "id": "synthetic-held-impossible-age",
+                        "status": "completed",
+                        "patient": {"reference": "Patient/alex-rivera"},
+                        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "GGRFTH"}]},
+                        "bornDate": "2000",
+                        "deceasedAge": {"value": 80, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"}
+                    }
+                },
+                "src": {
+                    "profile_id": profile,
+                    "kind": "fhir_import",
+                    "actor_kind": "user",
+                    "actor_id": reviewer,
+                    "label": "Synthetic FHIR import",
+                    "import_ref": "urn:labnorte/FamilyMemberHistory/synthetic-held-impossible-age"
+                },
+                "resource_type": "FamilyMemberHistory",
+            }),
+            ..review::ReviewItemIn::default()
+        },
+    )
+    .await?;
+
+    let edits = json!({"notes": "Reviewed"});
+    let err = review::accept(&mut tx, item_id, reviewer, Some(&edits))
+        .await
+        .expect_err("held FHIR item with bornDate 2000 and death_age 80 must be rejected");
+    assert!(matches!(err, ownhealth_core::Error::Invalid(_)), "{err:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fractional_fhir_death_age_within_elapsed_years_maps_to_family_projection() -> R {
+    use chrono::{Datelike, NaiveDate, Utc};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+
+    // Pick a birth date 16 years and ~6 months before today so completed years since birth is 16:
+    // 16.5 years is plausible, whereas rounding to 17 would exceed the elapsed-age bound.
+    let today = Utc::now().date_naive();
+    let born = NaiveDate::from_ymd_opt(today.year() - 16, 1, 1)
+        .filter(|d| today.years_since(*d) == Some(16))
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(today.year() - 17, 7, 1).expect("valid fallback date"));
+    assert_eq!(today.years_since(born), Some(16));
+
+    let fractional = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-relative-fractional-age",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "SIB"}]},
+        "bornDate": born.format("%Y-%m-%d").to_string(),
+        "deceasedAge": {"value": 16.5, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"},
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "fractional-age", "urn:labnorte", &fractional).await?;
+    assert_eq!(
+        item.payload.get("projection").and_then(Value::as_str),
+        Some("family_member"),
+        "plausible fractional age must keep an editable family_member projection: {:?}",
+        item.payload
+    );
+    assert_eq!(item.payload["member"]["death_age"], json!(16));
+
+    let created = review::accept(&mut tx, item.id, reviewer, None).await?[0];
+    let (death_age, deceased): (Option<i32>, bool) =
+        sqlx::query_as("select death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(death_age, Some(16));
+    assert!(deceased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_fhir_shared_ancestor_normalizes_deceased_before_shared_check_on_notes_edit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let profile = fam.profile("alex");
+
+    // Isolates the early `member.normalized()?` call in `accept_family_item`: `deceased` starts
+    // false while `death_age` is set, and the resource carries the shared-ancestor tag. Without
+    // early normalization before `shared_import`, `accept_family_item` takes `family::add` and
+    // leaves `ancestor_id` null instead of creating a shared ancestor.
+    let item_id = review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(fam.household_id),
+            profile_id: Some(profile),
+            payload: json!({
+                "projection": "family_member",
+                "member": {
+                    "profile_id": profile,
+                    "relationship": "FTH",
+                    "born_date": "1920-01-01",
+                    "born_year": 1920,
+                    "death_age": 80,
+                    "deceased": false,
+                    "fhir": {
+                        "resourceType": "FamilyMemberHistory",
+                        "id": "synthetic-held-shared-normalize",
+                        "meta": {"tag": [{"system": "urn:ownhealth:shared-ancestor", "code": "shared"}]},
+                        "status": "completed",
+                        "patient": {"reference": "Patient/alex-rivera"},
+                        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+                        "bornDate": "1920-01-01",
+                        "deceasedAge": {"value": 80, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"}
+                    }
+                },
+                "src": {
+                    "profile_id": profile,
+                    "kind": "fhir_import",
+                    "actor_kind": "user",
+                    "actor_id": reviewer,
+                    "label": "Synthetic FHIR import",
+                    "import_ref": "urn:labnorte/FamilyMemberHistory/synthetic-held-shared-normalize"
+                },
+                "resource_type": "FamilyMemberHistory",
+            }),
+            ..review::ReviewItemIn::default()
+        },
+    )
+    .await?;
+
+    let edits = json!({"notes": "Reviewed"});
+    let created = review::accept(&mut tx, item_id, reviewer, Some(&edits)).await?[0];
+    let (ancestor_id, deceased): (Option<Uuid>, bool) =
+        sqlx::query_as("select ancestor_id, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert!(deceased);
+    assert!(
+        ancestor_id.is_some(),
+        "expected shared ancestor to be created when early normalization sets deceased=true"
+    );
     Ok(())
 }

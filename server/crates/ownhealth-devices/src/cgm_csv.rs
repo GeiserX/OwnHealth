@@ -90,7 +90,7 @@ use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 use ownhealth_ingest_structured::fhir::mark_imported;
 use ownhealth_ingest_structured::jobs::document_of_type;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::cgm;
@@ -969,24 +969,35 @@ async fn import_in(
     read: Read<'_>,
     queued_for: Option<Uuid>,
 ) -> Result<(ImportSummary, Value)> {
-    // one CGM import of a profile at a time: a run that replaces its readings and queues the others
-    // again never interleaves with another's run (retract::lock_exports). A move that committed while
-    // this run waited gives the document another owner: the run then takes that owner's lock too, and
-    // reads the row again, until the owner it read is one whose lock it holds.
-    let mut locked: Vec<Uuid> = Vec::new();
+    // Match assign's export-before-document order. Drop a stale key with its savepoint before
+    // trying another owner, since a replay can race moves in both directions.
+    let mut attempts = 0;
     let (profile_id, sha, flags, status, doc_type) = loop {
+        let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+            .bind(document_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        let mut sp = conn.begin().await?;
+        if let Some(owner) = owner.filter(|owner| queued_for.is_none_or(|p| p == *owner)) {
+            ownhealth_core::access::lock_profile_for_key_share(&mut sp, owner).await?;
+            ownhealth_ingest_structured::retract::lock_exports(&mut sp, owner, "cgm_csv").await?;
+        }
         let row: (Option<Uuid>, String, Value, String, Option<String>) = sqlx::query_as(
-            "select profile_id, encode(blob_sha256, 'hex'), flags, status, doc_type from document where id = $1",
+            "select profile_id, encode(blob_sha256, 'hex'), flags, status, doc_type from document where id = $1 for no key update",
         )
         .bind(document_id)
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *sp)
         .await?;
-        match row.0 {
-            Some(owner) if !locked.contains(&owner) => {
-                ownhealth_ingest_structured::retract::lock_exports(&mut *conn, owner, "cgm_csv").await?;
-                locked.push(owner);
-            }
-            _ => break row,
+        if row.0 == owner {
+            sp.commit().await?;
+            break row;
+        }
+        sp.rollback().await?;
+        attempts += 1;
+        if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+            return Err(Error::Lifecycle(format!(
+                "document {document_id} was reassigned repeatedly during CGM import"
+            )));
         }
     };
     if let Some(p) = queued_for
@@ -1186,6 +1197,7 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         // the profile's export lock before the document row: the same file uploaded again links its
         // arrival to the stored row (a foreign key share lock on it), and a move or a retraction of that
         // row holds this lock while it waits for the row (retract::lock_export_of)
+        ownhealth_core::access::lock_profile_for_key_share(&mut tx, p).await?;
         ownhealth_ingest_structured::retract::lock_exports(&mut tx, p, "cgm_csv").await?;
     }
     let doc = document_of_type(&mut tx, &ctx.blobs, &job.payload, mime, &channel, WEARABLES_DOC_TYPE).await?;
@@ -1195,7 +1207,7 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         import_cgm_csv_again(&mut tx, &ctx.blobs, doc, source_id, server.as_deref(), profile).await
     } else {
         let zone = zone_choice(server.as_deref(), browser.as_deref());
-        import_cgm_csv(&mut tx, &ctx.blobs, doc, source_id, zone).await
+        import_in(&mut tx, &ctx.blobs, doc, source_id, Read::Upload(zone), profile).await
     };
     let (summary, details) = done.map_err(|e| match e {
         Error::Upload(m) | Error::Invalid(m) => JobError::permanent(m),

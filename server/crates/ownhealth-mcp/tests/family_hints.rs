@@ -24,6 +24,7 @@ async fn relative(c: &mut PgConnection, of: Uuid, code: &str, link: Option<Uuid>
             code: None,
             onset_age: Some(onset),
             onset_approx: false,
+            ..FamilyCondition::default()
         }];
     }
     family::add(&mut *c, &m, &SrcRef::New(manual(of)), "person", None, link).await?;

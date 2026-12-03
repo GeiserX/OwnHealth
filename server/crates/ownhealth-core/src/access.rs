@@ -651,6 +651,39 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
     }))
 }
 
+/// Lock order for every transaction that locks a `profile` row together with `document`,
+/// FHIR version locks (`lock_versions`), `review_item`, or `import_transfer` rows:
+/// always lock `profile` first in the strongest mode the transaction will need
+/// (`FOR NO KEY UPDATE` when any write or family mutation may follow; never upgrade
+/// from `FOR SHARE`), then take the other row or advisory locks.
+pub async fn lock_profile_for_update(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
+    let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
+        .bind(profile_id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(found.is_some())
+}
+
+/// Lock a `profile` row `FOR SHARE` first in transactions that only need a shared profile lock
+/// (for example non-family review approvals that call `lock_versions` / `reviewed_version`)
+/// and will never upgrade the lock to `FOR NO KEY UPDATE`.
+pub async fn lock_profile_for_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
+    let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for share")
+        .bind(profile_id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(found.is_some())
+}
+
+/// Keep a profile from being deleted while an export transaction writes its dependent rows.
+pub async fn lock_profile_for_key_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
+    let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for key share")
+        .bind(profile_id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(found.is_some())
+}
+
 /// Hold the grant and profile rows while validating and applying a reviewed change.
 pub async fn lock_own_permission(
     conn: &mut PgConnection,
