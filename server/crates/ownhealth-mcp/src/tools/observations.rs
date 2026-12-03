@@ -848,8 +848,11 @@ pub fn theil_sen_per_year(points: &[(NaiveDate, f64)]) -> Option<f64> {
     median(slopes).map(|m| py_round(m, 3))
 }
 
+/// Stats of a series in collection-time order. The sort is stable and keys on the date only, so
+/// readings on the same day keep the caller's order (effective time, then recorded time), as on the
+/// web chart. Sorting them by value would flip `last_vs_previous_pct` and the Mann-Kendall direction.
 pub fn stats_of(mut series: Vec<(NaiveDate, f64)>) -> Value {
-    series.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    series.sort_by_key(|p| p.0);
     let vals: Vec<f64> = series.iter().map(|(_, v)| *v).collect();
     let mut out = Map::new();
     out.insert("n".into(), json!(vals.len()));
@@ -1409,6 +1412,24 @@ mod tests {
                    "last_vs_previous_pct": 18, "trend": "no significant trend", "mk_z": 1.04,
                    "slope_per_year": 1.353, "method": "Mann-Kendall (two-sided, p<0.05), Theil-Sen slope"})
         );
+    }
+
+    #[test]
+    fn same_day_readings_keep_collection_order() {
+        let d = NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+        // 120 at 08:00, then 100 at 10:00: the change is -17%, not +20%
+        let s = stats_of(vec![(d, 120.0), (d, 100.0)]);
+        assert_eq!(s["last_vs_previous_pct"], json!(-17));
+        // three falling readings in one day: Mann-Kendall sees a fall, not a rise
+        let s = stats_of(vec![(d, 3.0), (d, 2.0), (d, 1.0)]);
+        assert_eq!(s["mk_z"], json!(-1.04));
+        assert_eq!(s["slope_per_year"], Value::Null);
+        // an earlier day still sorts first whatever its value or input position
+        let e = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        let s = stats_of(vec![(d, 120.0), (d, 100.0), (e, 500.0)]);
+        assert_eq!(s["first"], json!("2026-03-01"));
+        assert_eq!(s["last_vs_previous_pct"], json!(-17));
+        assert_eq!(s["mk_z"], json!(-1.04));
     }
 
     #[test]
