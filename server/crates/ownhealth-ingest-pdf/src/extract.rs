@@ -15,7 +15,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-5";
+pub const CODE_VERSION: &str = "b-6";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -23,6 +23,8 @@ pub struct PageRows {
     pub page_no: i32,
     pub spec: TableSpec,
     pub rows: Vec<Row>,
+    /// A recovered Spanish table can follow pages classified in another language.
+    pub locale: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,17 +70,23 @@ impl Extraction {
     }
 
     pub fn results(&self) -> Vec<(&TableSpec, &Row)> {
-        self.pages
-            .iter()
-            .flat_map(|p| p.rows.iter().filter(|r| r.kind == "result").map(move |r| (&p.spec, r)))
+        self.rows_with_locale("result")
+            .map(|(spec, row, _)| (spec, row))
             .collect()
     }
 
     pub fn pending(&self) -> Vec<&Row> {
-        self.pages
-            .iter()
-            .flat_map(|p| p.rows.iter().filter(|r| r.kind == "pending"))
-            .collect()
+        self.rows_with_locale("pending").map(|(_, row, _)| row).collect()
+    }
+
+    pub(crate) fn rows_with_locale(&self, kind: &'static str) -> impl Iterator<Item = (&TableSpec, &Row, &str)> {
+        self.pages.iter().flat_map(move |p| {
+            let lang = p.locale.unwrap_or_else(|| self.locale());
+            p.rows
+                .iter()
+                .filter(move |r| r.kind == kind)
+                .map(move |r| (&p.spec, r, lang))
+        })
     }
 }
 
@@ -130,20 +138,16 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
         };
         let mut has_rows = !result.rows.is_empty();
         if (spanish_lab || (matches!(ext.cls.doc_type.as_str(), "lab_report" | "other") && page_is_spanish_lab()))
-            && let Some(mut aligned) = extract_unlabelled(page, &GENERIC, result.first_header)
+            && let Some(aligned) = extract_unlabelled(page, &GENERIC, result.first_header)
         {
             has_rows = true;
             recovered_spanish_lab = true;
-            if spec.extractor == GENERIC.extractor {
-                aligned.append(&mut result.rows);
-                result.rows = aligned;
-            } else {
-                ext.pages.push(PageRows {
-                    page_no: page.page_no,
-                    spec: GENERIC.clone(),
-                    rows: aligned,
-                });
-            }
+            ext.pages.push(PageRows {
+                page_no: page.page_no,
+                spec: GENERIC.clone(),
+                rows: aligned,
+                locale: Some(SPANISH_LOCALE),
+            });
         }
         if !has_rows {
             ext.no_table_pages.push(page.page_no);
@@ -152,6 +156,7 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
             page_no: page.page_no,
             spec: spec.clone(),
             rows: result.rows,
+            locale: None,
         });
     }
     if ext.pages.iter().any(|p| !p.rows.is_empty()) && ext.cls.doc_type == "other" {
