@@ -3746,21 +3746,48 @@ async fn cr287_source_checks_every_successor_before_showing_the_reason() -> R {
     let input: AppointmentIn = serde_json::from_value(visible)?;
     let mut opts = CarePlanOptions::new("person", true);
     opts.supersedes = Some(id);
-    add_appointment(
+    let other = add_appointment(
         &mut *a.rt.pool.acquire().await?,
         &input,
         &SrcRef::New(SrcIn::manual(Some(a.family.user("alex")))),
         opts,
     )
     .await?;
+    // A journal shares the second successor's source, so it requires read:summary.
+    sqlx::query(
+        "insert into note (profile_id, kind, author_kind, body, src_id) values ($1, 'journal', 'person', $2, $3)",
+    )
+    .bind(a.family.profile("alex"))
+    .bind("Synthetic journal")
+    .bind(&other.src_id)
+    .execute(&a.rt.pool)
+    .await?;
 
     let uri = format!("/sources/{src}");
     let (status, owner) = req_as(&a, "alex", Method::GET, &uri, None).await?;
     assert_eq!(status, StatusCode::OK, "{owner}");
     assert_eq!(owner["facts"][0]["status_reason"], "Synthetic change");
-    let (status, reader) = req_as(&a, "sam", Method::GET, &uri, None).await?;
-    assert_eq!(status, StatusCode::OK, "{reader}");
-    assert_eq!(reader["facts"][0].get("status_reason"), Some(&Value::Null), "{reader}");
+    // Each grant hides a different successor. Keeping either row alone exposes the reason
+    // to one of these readers, regardless of which row the database returns last.
+    let hidden_src = hidden["src"].as_str().expect("sensitive appointment source");
+    let mut reasons = Vec::new();
+    for (extra, shown_src) in [("read:summary", other.src_id.as_str()), ("read:sensitive", hidden_src)] {
+        sqlx::query(
+            "update profile_grant set categories = array['read:records', $3]
+             where user_id = $1 and profile_id = $2",
+        )
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(extra)
+        .execute(&a.rt.pool)
+        .await?;
+        let (status, shown) = req_as(&a, "sam", Method::GET, &format!("/sources/{shown_src}"), None).await?;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        let (status, reader) = req_as(&a, "sam", Method::GET, &uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{reader}");
+        reasons.push(reader["facts"][0].get("status_reason").cloned());
+    }
+    assert_eq!(reasons, [Some(Value::Null), Some(Value::Null)]);
     Ok(())
 }
 
