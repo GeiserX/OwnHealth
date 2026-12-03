@@ -393,15 +393,15 @@ export type ParsedManualValue =
 	| { kind: 'qualitative'; text: string }
 	| { kind: 'titre'; text: string; comparator: Comparator | null };
 
-/**
- * Parse a hand-entered observation value: a number (with optional inline or separate comparator),
- * a qualitative word in any shipped UI language, or a serology titre (`1/160`, `<1/80`, `Positivo 1/320`).
- */
 /** The value a manual observation sends: a number as typed (trimmed), so the stored printed value is what the person saw; its comparator travels apart. */
 export function manualValueToSend(raw: string, parsed: ParsedManualValue): string {
 	return parsed.kind === 'number' ? trimSpace(raw) : raw;
 }
 
+/**
+ * Parse a hand-entered observation value: a number (with optional inline or separate comparator),
+ * a qualitative word in any shipped UI language, or a serology titre (`1/160`, `<1/80`, `Positivo 1/320`).
+ */
 export function parseManualValue(raw: string, selectedCmp?: Comparator | null): ParsedManualValue | null {
 	if (raw.length > MANUAL_RESULT_MAX_LENGTH) return null;
 	const v = trimSpace(raw);
