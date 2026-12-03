@@ -1,0 +1,1 @@
+- **Assistant trends follow reading time within a day.** When a day has several readings, the MCP trend change and direction now follow the order they were taken, as the web chart does.
