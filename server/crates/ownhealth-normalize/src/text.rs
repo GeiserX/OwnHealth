@@ -72,16 +72,22 @@ pub fn result_annotation(printed: &str) -> Option<&str> {
     annotated_result(printed).map(|(_, note)| note)
 }
 
-pub(crate) fn annotation_disagrees(printed: &str, code: &str) -> bool {
-    let Some(note) = result_annotation(printed) else {
+pub(crate) fn annotation_disagrees(printed: &str, code: Option<&str>) -> bool {
+    let folded = fold(printed);
+    let unflagged = FLAG_TAIL.replace_all(&folded, "");
+    let Some((base, pattern)) = annotated_result(&unflagged) else {
         return false;
     };
-    let pattern = fold(note);
-    let pattern = pattern.strip_prefix("patron ").unwrap_or(&pattern);
-    let Some(number) = pattern.strip_prefix("ac-") else {
-        return false;
-    };
-    (is_negative_code(code) && number != "0") || (code == "positive" && number == "0")
+    let pattern = pattern.strip_prefix("patron ").unwrap_or(pattern);
+    let code = code.or_else(|| {
+        let titre = parse_titre(base)?;
+        // Without a result word, check the pattern against the reported dilution.
+        Some(titre.label.unwrap_or(match titre.comparator {
+            Some("<" | "<=") => "negative",
+            _ => "positive",
+        }))
+    });
+    code.is_some_and(|code| (is_negative_code(code) && pattern != "ac-0") || (code == "positive" && pattern == "ac-0"))
 }
 
 pub(crate) fn annotation_interpretation(printed: &str, code: &str) -> Option<&'static str> {
