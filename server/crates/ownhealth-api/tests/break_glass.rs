@@ -3116,6 +3116,7 @@ async fn imported_genome_facts_require_permission_for_unfiltered_content() -> R 
             profile_id: Some(b.alex_id()),
             document_id: Some(doc),
             page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
             ..SrcIn::new("document_region")
         },
     )
