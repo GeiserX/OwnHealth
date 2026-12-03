@@ -929,6 +929,7 @@ struct RowAlignment {
     value_x: f64,
     value_right: f64,
     unit_x: Option<f64>,
+    unit_last_x: Option<f64>,
     range_x: Option<f64>,
     known_unit: bool,
 }
@@ -1013,6 +1014,7 @@ fn row_alignment(i: usize, line: &[PWord]) -> Option<RowAlignment> {
             value_x: line[start].x0,
             value_right,
             unit_x: unit.first().filter(|w| w.x0 - value_right >= COL_MARGIN).map(|w| w.x0),
+            unit_last_x: unit.last().map(|w| w.x0),
             range_x: range.map(|j| line[j].x0),
             known_unit,
         });
@@ -1088,7 +1090,9 @@ pub(crate) fn infer_unlabelled_table(
         .filter(|x| x - COL_MARGIN >= value_right)
         .min_by(f64::total_cmp);
     let shared_range_fits = range_x - COL_MARGIN >= value_right;
-    let shared_unit_fits = unit_x.is_none_or(|x| x < range_x);
+    let shared_unit_fits = aligned
+        .iter()
+        .all(|seed| seed.unit_last_x.is_none_or(|x| x < range_x - COL_MARGIN));
     if !shared_range_fits || !shared_unit_fits {
         // The seeds look aligned but their cells overlap when projected onto common
         // boundaries. Keep the seeded rows with their own bounds and skip extrapolation.

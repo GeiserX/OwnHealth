@@ -513,7 +513,7 @@ async fn import_inner(
     if earlier.is_none() {
         flag_near(&mut *conn, &doc, near.as_ref(), &mut summary).await?;
     }
-    if let Some(e) = earlier {
+    if let Some((e, _)) = earlier {
         sqlx::query("update document set supersedes_document = $1 where id = $2")
             .bind(e)
             .bind(document_id)
@@ -521,7 +521,7 @@ async fn import_inner(
             .await?;
     }
     let old_rows = match earlier {
-        Some(e) => observations_of(&mut *conn, e).await?,
+        Some((e, _)) => observations_of(&mut *conn, e).await?,
         None => HashMap::new(),
     };
     let provisional = cls.report_status == "preliminary";
@@ -552,7 +552,12 @@ async fn import_inner(
             continue;
         }
         if let Some(old) = old_rows.get(&cand.observation.alias_group) {
-            if trusted_for_edition && same_edition_result(old, &cand.observation) {
+            // Analyte overlap can suggest an amendment. Only a matching sample
+            // identifier can establish the edition for automatic confirmation.
+            if earlier.is_some_and(|(_, same_sample)| same_sample)
+                && trusted_for_edition
+                && same_edition_result(old, &cand.observation)
+            {
                 insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;
                 if old.status == "provisional" && !provisional {
                     confirm_observation(&mut *conn, old.id).await?;
@@ -1452,7 +1457,7 @@ async fn earlier_edition(
     sample_hash: Option<&str>,
     effective_at: &DateTime<FixedOffset>,
     groups: &BTreeSet<String>,
-) -> Result<Option<Uuid>> {
+) -> Result<Option<(Uuid, bool)>> {
     if ext.cls.collected_at.is_none() {
         return Ok(None);
     }
@@ -1470,14 +1475,14 @@ async fn earlier_edition(
         let id: Uuid = c.try_get("id")?;
         let sh: Option<String> = c.try_get("sh")?;
         if sample_hash.is_some() && sh.as_deref() == sample_hash {
-            return Ok(Some(id));
+            return Ok(Some((id, true)));
         }
         let theirs: BTreeSet<String> = observations_of(&mut *conn, id).await?.into_keys().collect();
         if !theirs.is_empty() && !groups.is_empty() {
             let inter = theirs.intersection(groups).count() as f64;
             let uni = theirs.union(groups).count() as f64;
             if inter / uni >= 0.5 {
-                return Ok(Some(id));
+                return Ok(Some((id, false)));
             }
         }
     }

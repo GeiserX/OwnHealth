@@ -1262,10 +1262,10 @@ async fn inferred_duplicate_at_a_subminimum_threshold_requires_review() -> anyho
 }
 
 #[tokio::test]
-async fn inferred_rows_cannot_link_or_confirm_an_earlier_edition_without_review() -> anyhow::Result<()> {
-    fn edition(labelled: bool, sample: &str) -> Vec<u8> {
+async fn uncertain_rows_or_editions_cannot_confirm_earlier_results_without_review() -> anyhow::Result<()> {
+    fn edition(labelled: bool, preliminary: bool, sample: &str) -> Vec<u8> {
         let mut w = Writer::new();
-        let title = if labelled {
+        let title = if preliminary {
             "LabNorte. Informe provisional de análisis clínicos"
         } else {
             "LabNorte. Informe final de análisis clínicos"
@@ -1304,12 +1304,12 @@ async fn inferred_rows_cannot_link_or_confirm_an_earlier_edition_without_review(
         w.finish().pdf
     }
 
-    for sample_matches in [false, true] {
+    for (labelled, sample_matches) in [(false, false), (false, true), (true, false)] {
         let e = env().await?;
         let mut c = e.conn().await?;
         let previous_sample = "Muestra: LN-SYN-E1";
         let first = e
-            .store_pdf(&mut c, &edition(true, previous_sample), "preliminary.pdf")
+            .store_pdf(&mut c, &edition(true, true, previous_sample), "preliminary.pdf")
             .await?;
         let opts = ImportOptions {
             threshold: DEFAULT_THRESHOLD,
@@ -1318,15 +1318,15 @@ async fn inferred_rows_cannot_link_or_confirm_an_earlier_edition_without_review(
         let initial = import_pdf_opts(&mut c, &e.blobs, first, false, opts).await?;
         assert_eq!(initial.accepted, 2, "{}", initial.to_value());
         let final_sample = if sample_matches { previous_sample } else { "" };
-        let inferred = edition(false, final_sample);
-        let ext = extract(&inferred)?;
+        let final_pdf = edition(labelled, false, final_sample);
+        let ext = extract(&final_pdf)?;
         assert_eq!(ext.results().len(), 2);
         assert!(
             ext.results()
                 .iter()
-                .all(|(spec, row)| row.conf(spec.prior) < MIN_THRESHOLD)
+                .all(|(spec, row)| (row.conf(spec.prior) >= DEFAULT_THRESHOLD) == labelled)
         );
-        let second = e.store_pdf(&mut c, &inferred, "final.pdf").await?;
+        let second = e.store_pdf(&mut c, &final_pdf, "final.pdf").await?;
         let result = import_pdf_opts(&mut c, &e.blobs, second, false, opts).await?;
         assert_eq!(result.accepted, 0);
         let old = obs(&mut c, first).await?;
@@ -1336,12 +1336,9 @@ async fn inferred_rows_cannot_link_or_confirm_an_earlier_edition_without_review(
                 .bind(second)
                 .fetch_one(&mut *c)
                 .await?;
-        assert_eq!(supersedes, sample_matches.then_some(first));
-        let kind = if sample_matches {
-            "amended_report"
-        } else {
-            "candidate_row"
-        };
+        let linked = sample_matches || labelled;
+        assert_eq!(supersedes, linked.then_some(first));
+        let kind = if linked { "amended_report" } else { "candidate_row" };
         assert_eq!(items(&mut c, second, Some(kind)).await?.len(), 2);
     }
     Ok(())
@@ -1913,6 +1910,36 @@ fn unit_and_range_at_the_same_column_start_keep_separate_cells() -> anyhow::Resu
         cells(&ext),
         [
             ["Glucosa", "86", "", "70 - 100"],
+            ["Creatinina", "0,9", "mg/dL", "0,5 - 1,2"]
+        ]
+    );
+    assert_eq!(ext.no_table_pages, [1]);
+    Ok(())
+}
+
+#[test]
+fn shifted_units_cannot_cross_the_shared_reference_boundary() -> anyhow::Result<()> {
+    let mut w = report("Informe de análisis clínicos");
+    line(
+        &mut w,
+        648.0,
+        &[(56.0, "Glucosa"), (210.0, "86"), (245.0, "mg/dL"), (281.0, "70 - 100")],
+    );
+    line(
+        &mut w,
+        630.0,
+        &[
+            (56.0, "Creatinina"),
+            (210.0, "0,9"),
+            (280.0, "mg/dL"),
+            (317.0, "0,5 - 1,2"),
+        ],
+    );
+    let ext = extract(&w.finish().pdf)?;
+    assert_eq!(
+        cells(&ext),
+        [
+            ["Glucosa", "86", "mg/dL", "70 - 100"],
             ["Creatinina", "0,9", "mg/dL", "0,5 - 1,2"]
         ]
     );
