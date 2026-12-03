@@ -259,54 +259,72 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
     let hash = ownhealth_core::blobs::sha256_hex_to_bytes(sha).map_err(|_| missing_apple_health_blob(&job.payload))?;
-    if let Some(done) = saved_apple_health_import(&ctx.pool, household, profile_id, &hash).await? {
-        return Ok(Some(done));
-    }
-    // Parse the ZIP before taking the profile lock so the lock covers only database writes.
-    let parsed = if ctx.blobs.exists(owner, sha) {
-        crate::apple_health::parse_export(&ctx.blobs, owner, sha)
-            .await
-            .map_err(map_apple_health_err)
-    } else {
-        Err(missing_apple_health_blob(&job.payload))
-    };
-    let mut tx = ctx.pool.begin().await?;
-    ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
-    // A different lease may have committed while this worker was staging, even if staging failed.
-    // Hold the queue row through the writes and receipt so lease expiry cannot terminally fail
-    // the job between the clinical commit and acknowledgement.
-    let stored: Option<(String, Option<Value>)> =
-        sqlx::query_as("select state, result from job where id = $1 and kind = 'import.apple_health' for update")
+    let mut needs_staging = saved_apple_health_import(&ctx.pool, household, profile_id, &hash)
+        .await?
+        .is_none();
+    loop {
+        // Parse the ZIP before taking the profile lock so the lock covers only database writes.
+        let parsed = if needs_staging {
+            Some(if ctx.blobs.exists(owner, sha) {
+                crate::apple_health::parse_export(&ctx.blobs, owner, sha)
+                    .await
+                    .map_err(map_apple_health_err)
+            } else {
+                Err(missing_apple_health_blob(&job.payload))
+            })
+        } else {
+            None
+        };
+        let mut tx = ctx.pool.begin().await?;
+        ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
+        // A different lease may have committed while this worker was staging, even if staging failed.
+        // Hold the queue row through the writes and receipt so lease expiry cannot terminally fail
+        // the job between the clinical commit and acknowledgement.
+        let stored: Option<(String, Option<Value>)> =
+            sqlx::query_as("select state, result from job where id = $1 and kind = 'import.apple_health' for update")
+                .bind(job.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((state, receipt)) = stored {
+            if let Some(done) = receipt.filter(|value| value["document_id"].is_string()) {
+                tx.commit().await?;
+                return Ok(Some(done));
+            }
+            if state == "dead" {
+                return Err(JobError::retry("Apple Health job ended before staging finished"));
+            }
+        }
+        let saved = saved_apple_health_import(&mut *tx, household, profile_id, &hash).await?;
+        let summary = match (saved, parsed) {
+            (Some(done), _) => {
+                // A fresh job records an arrival even when the document is already imported.
+                document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
+                done
+            }
+            (None, Some(parsed)) => {
+                let parsed = parsed?;
+                let doc = document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
+                crate::apple_health::import_apple_health_parsed(&mut tx, &ctx.blobs, doc, profile_id, parsed)
+                    .await
+                    .map_err(map_apple_health_err)?
+                    .to_value()
+            }
+            (None, None) => {
+                // The saved document disappeared before we got its profile lock. Stage outside the lock.
+                tx.rollback().await?;
+                needs_staging = true;
+                continue;
+            }
+        };
+        // Commit the result with the import and its arrival, before the worker acknowledges the lease.
+        sqlx::query("update job set result = $2 where id = $1")
             .bind(job.id)
-            .fetch_optional(&mut *tx)
+            .bind(&summary)
+            .execute(&mut *tx)
             .await?;
-    if let Some((state, receipt)) = stored {
-        if let Some(done) = receipt.filter(|value| value["document_id"].is_string()) {
-            tx.commit().await?;
-            return Ok(Some(done));
-        }
-        if state == "dead" {
-            return Err(JobError::retry("Apple Health job ended before staging finished"));
-        }
-    }
-    if let Some(done) = saved_apple_health_import(&mut *tx, household, profile_id, &hash).await? {
         tx.commit().await?;
-        return Ok(Some(done));
+        return Ok(Some(summary));
     }
-    let parsed = parsed?;
-    let doc = document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
-    let summary = crate::apple_health::import_apple_health_parsed(&mut tx, &ctx.blobs, doc, profile_id, parsed)
-        .await
-        .map_err(map_apple_health_err)?
-        .to_value();
-    // Commit the result with the import and its arrival, before the worker acknowledges the lease.
-    sqlx::query("update job set result = $2 where id = $1")
-        .bind(job.id)
-        .bind(&summary)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(Some(summary))
 }
 
 fn missing_apple_health_blob(payload: &Value) -> JobError {
