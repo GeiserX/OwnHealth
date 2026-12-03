@@ -381,7 +381,8 @@ pub async fn export_profile<W: Write + Seek>(
         let q = if table == family::TABLE {
             // An edited review item generates a fresh snapshot while keeping the import provenance.
             // Compare against the received FHIR to preserve untouched imports, including those accepted in review.
-            "select m.id::text, m.fhir, m.status, coalesce(rs.id, m.src_id), case when s.kind <> 'fhir_import' or ( \
+            "select m.id::text, m.fhir, m.status, case when r.previous_id is not null then rs.id else coalesce(rs.id, m.src_id) end,
+             case when s.kind <> 'fhir_import' or ( \
                m.accepted_by = 'person' and exists ( \
                  select 1 from review_item ri where ri.document_id = s.document_id and ri.profile_id = m.profile_id \
                  and ri.kind = 'fhir_unmapped' and ri.payload->>'projection' = 'family_member' \
