@@ -1010,10 +1010,11 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     let existing: Option<(Uuid, Option<Uuid>, Option<Value>)> = sqlx::query_as(
         "select id, document_id, payload->'rows' from review_item \
          where kind = 'agent_proposal' and proposed_by_token = $1 \
-         and payload->>'payload_hash' = $2 and status = 'open' limit 1 for update",
+         and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' limit 1 for update",
     )
     .bind(call.principal.token_id)
     .bind(&phash)
+    .bind(pid)
     .fetch_optional(&mut *call.conn)
     .await?;
     if existing.is_none() && call.usage.proposals >= call.limits.proposals_per_day {
@@ -1102,10 +1103,22 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
                 ..ReviewItemIn::default()
             };
             if let Some((id, _, _)) = existing.as_ref() {
-                // Review decisions lock this row too. Refresh open grounding before returning its id.
+                // Keep the first-seen order and the original context when the audit window advances.
+                // Both sets of references still have to belong to this profile.
                 sqlx::query(
-                    "update review_item set payload = $1, reasons = $2, document_id = $3, row_conf = $4, \
-                     context_documents = $5, context_src_ids = $6 where id = $7",
+                    "update review_item as item set payload = $1, reasons = $2, document_id = $3, row_conf = $4,
+                     context_documents = nullif(array(
+                         select d.id from unnest(item.context_documents || $5::uuid[]) with ordinality as ctx(id, pos)
+                         join document d on d.id = ctx.id and d.profile_id = item.profile_id
+                         group by d.id order by min(ctx.pos)
+                     ), '{}'),
+                     context_src_ids = nullif(array(
+                         select s.id from unnest(item.context_src_ids || $6::text[]) with ordinality as ctx(id, pos)
+                         join src s on s.id = ctx.id and s.profile_id = item.profile_id
+                         left join document d on d.id = s.document_id
+                         where not s.document_detached and (s.document_id is null or d.profile_id = item.profile_id)
+                         group by s.id order by min(ctx.pos) limit $8
+                     ), '{}') where item.id = $7",
                 )
                 .bind(&item.payload)
                 .bind(&item.reasons)
@@ -1114,6 +1127,7 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
                 .bind(&item.context_documents)
                 .bind(&item.context_src_ids)
                 .bind(id)
+                .bind(crate::context::MAX_SRC_IDS as i64)
                 .execute(&mut *call.conn)
                 .await?;
                 *id

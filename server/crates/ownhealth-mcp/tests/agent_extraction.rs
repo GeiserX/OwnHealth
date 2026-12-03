@@ -627,3 +627,86 @@ async fn cr287_proposal_retry_reports_the_grounding_saved_in_the_queue() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cr287_proposal_refresh_preserves_the_original_context() -> R {
+    use ownhealth_core::audit::{AuditEvent, write_audit};
+
+    let w = world().await?;
+    let doc = scanned_page(&w).await?;
+    let (old_doc, new_doc): (Uuid, Uuid) = (w.doc_id, Uuid::new_v4());
+    sqlx::query(
+        "insert into document (id, household_id, profile_id, blob_sha256, mime, size_bytes)
+         values ($1, $2, $3, '\\x5a', 'image/png', 1)",
+    )
+    .bind(new_doc)
+    .bind(w.family.household_id)
+    .bind(w.pid("alex"))
+    .execute(&w.db.pool)
+    .await?;
+    let old_src = w.s("vitd");
+    let new_src = "src_new_context";
+    sqlx::query("insert into src (id, profile_id, kind, actor_kind) values ($1, $2, 'manual', 'user')")
+        .bind(new_src)
+        .bind(w.pid("alex"))
+        .execute(&w.db.pool)
+        .await?;
+    let tok = w.token(extraction_token()).await?;
+    let token_id = w.token_id(&tok).await?;
+    let read = |doc: Uuid, src: &str| AuditEvent {
+        token_id: Some(token_id),
+        profile_id: Some(w.pid("alex")),
+        resource_type: Some("document".into()),
+        resource_ids: Some(vec![doc.to_string()]),
+        src_ids: Some(vec![src.into()]),
+        ..AuditEvent::new("token", "mcp", "read")
+    };
+    let old_read = write_audit(&mut *w.conn().await?, &read(old_doc, &old_src)).await?;
+    let c = w.connect_real(&tok).await?;
+    let args = json!({"profile": "alex", "kind": "observations", "payload": {
+        "doc_id": doc, "rows": [{"name": "Glucosa", "value": 92, "unit": "mg/dL", "date": "2026-11-03", "page": 1}]
+    }});
+    let first = c.call("propose", args.clone()).await?;
+    assert!(!first.is_error, "{}", first.raw);
+    let handle = first.sc["data"]["proposal_id"].as_str().expect("proposal id");
+    let item = review_item(&w, handle).await?;
+    assert_eq!(item["context_documents"], json!([old_doc]), "{item}");
+    assert_eq!(item["context_src_ids"], json!([old_src]), "{item}");
+
+    // Advance the first read beyond the one-hour window without delaying the test.
+    let mut tx = w.db.pool.begin().await?;
+    sqlx::query("alter table audit_event disable trigger audit_event_no_update")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update audit_event set ts = ts - interval '2 hours' where id = $1")
+        .bind(old_read)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("alter table audit_event enable trigger audit_event_no_update")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    write_audit(&mut *w.conn().await?, &read(new_doc, new_src)).await?;
+    let unchanged = c.call("propose", args.clone()).await?;
+    assert_eq!(unchanged.sc["data"]["proposal_id"], handle);
+    assert_eq!(review_item(&w, handle).await?, item);
+    w.set_switch("alex", true).await?;
+    ocr_words(
+        &w,
+        doc,
+        &[
+            ("Glucosa", [56.0, 150.0, 100.0, 160.0]),
+            ("92", [300.0, 150.0, 312.0, 160.0]),
+            ("mg/dL", [330.0, 150.0, 360.0, 160.0]),
+        ],
+    )
+    .await?;
+    let refreshed = c.call("propose", args).await?;
+    assert!(!refreshed.is_error, "{}", refreshed.raw);
+    assert_eq!(refreshed.sc["data"]["proposal_id"], handle);
+    assert_eq!(refreshed.sc["data"]["rows"][0]["grounded"], true);
+    let item = review_item(&w, handle).await?;
+    assert_eq!(item["context_documents"], json!([old_doc, doc, new_doc]), "{item}");
+    assert_eq!(item["context_src_ids"], json!([old_src, new_src]), "{item}");
+    Ok(())
+}
