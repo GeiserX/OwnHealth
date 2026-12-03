@@ -505,7 +505,11 @@ async fn resolve_quote_documents(
                     let requested: Vec<_> = q.quoted_text.split_whitespace().collect();
                     let selected = region_words
                         .windows(requested.len())
-                        .find(|window| *window == requested.as_slice())
+                        .find(|window| {
+                            window.iter().zip(&requested).enumerate().all(|(i, (page, quote))| {
+                                quote_word_matches(page, quote, i == 0 || i + 1 == requested.len())
+                            })
+                        })
                         .ok_or_else(|| {
                             Error::Invalid("quote quoted_text does not appear inside the cited bbox.".into())
                         })?;
@@ -550,6 +554,25 @@ async fn resolve_quote_documents(
         });
     }
     Ok(resolved)
+}
+
+fn quote_word_matches(page: &str, quote: &str, edge: bool) -> bool {
+    if !edge || page == quote {
+        return page == quote;
+    }
+    // A leading sign, comparator or decimal point can be part of a measured value.
+    let leading = |c| matches!(c, '(' | '[' | '{' | '"' | '\'' | '“' | '‘' | '«' | '¿' | '¡');
+    let trailing = |c| {
+        matches!(
+            c,
+            ')' | ']' | '}' | '"' | '\'' | '”' | '’' | '»' | '.' | ',' | ':' | ';' | '!' | '?' | '*'
+        )
+    };
+    page.match_indices(quote).any(|(offset, _)| {
+        let prefix = &page[..offset];
+        let suffix = &page[offset + quote.len()..];
+        prefix.chars().all(leading) && suffix.chars().all(trailing)
+    })
 }
 
 async fn insert_quotes(
