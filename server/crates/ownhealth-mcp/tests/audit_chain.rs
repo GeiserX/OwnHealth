@@ -16,6 +16,7 @@ const RUNS: usize = 20;
 const BUDGET_MS: f64 = 300.0;
 
 #[tokio::test]
+#[ignore = "latency budget: runs alone in CI"]
 async fn get_health_status_is_under_300ms_p95_with_the_chain() -> R {
     let w = world().await?;
     let tok = w.tok().await?;

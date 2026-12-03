@@ -40,8 +40,11 @@ async fn the_rate_bucket_is_per_token() -> anyhow::Result<()> {
     Mcp::new(&other)?
         .ok("get_health_status", json!({"profile": "alex"}))
         .await?;
-    // the default bucket: a burst of 20, then refused
+    // a burst of 20, then refused. rate_per_min 20 keeps the burst at 20 and refills one call every
+    // 3 s, so the 21st call is refused unless the loop takes 3 s or more (the default 60 per minute
+    // refills one every second, which a slow machine reached and the 21st call passed)
     let (_, fast) = c.token(json!({"scopes": ["read:summary"]})).await?;
+    set_limit(&fast, "rate_per_min", 20)?;
     let m = Mcp::new(&fast)?;
     let mut codes = Vec::new();
     for _ in 0..21 {
