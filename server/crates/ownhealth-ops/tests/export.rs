@@ -606,7 +606,7 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
             "profile_id": profile_id, "kind": "note", "body": "Synthetic note",
             "quotes": [{"src_id": citation, "page_no": 1, "quoted_text": "Synthetic excerpt"}]
         }))?;
-        let original = add_note(&mut tx, &blobs, &perm, &input, &source, None).await?;
+        let original = add_note(&mut tx, &blobs, &perm, &input, &source, None, true).await?;
         if name == "alex" {
             alex_quotes.extend(original.quotes);
             input.quotes[0].quoted_text = "Corrected synthetic excerpt".into();
@@ -621,6 +621,7 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
                     reason: "Corrected excerpt",
                 },
                 &source,
+                true,
             )
             .await?;
             alex_quotes.extend(corrected.quotes);
@@ -706,7 +707,7 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
             {"src_id": cits[2], "page_no": 1, "quoted_text": "Retracted excerpt"}
         ]
     }))?;
-    let note = add_note(&mut tx, &blobs, &perm, &input, &source, None).await?;
+    let note = add_note(&mut tx, &blobs, &perm, &input, &source, None, true).await?;
     let staying_quote = note.quotes[0].clone();
 
     sqlx::query("update document set profile_id = $1 where id = $2")

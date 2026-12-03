@@ -2944,7 +2944,7 @@ async fn note_quote_writes_ignore_break_glass_document_grants() -> R {
     let existing_id = existing.json["id"].as_str().expect("note id");
 
     let mut sam = b.sam().await?;
-    b.grant_sam("caregiver", &["read:records", "write:records"]).await?;
+    b.grant_sam("caregiver", &["read:records"]).await?;
     let _bg = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
 
     let missing_payload = json!({
@@ -2972,6 +2972,81 @@ async fn note_quote_writes_ignore_break_glass_document_grants() -> R {
     assert_eq!(missing_corr.status, 404, "{:?}", missing_corr.json);
     assert_eq!(bg_corr.status, missing_corr.status, "{:?}", bg_corr.json);
     assert_eq!(bg_corr.json, missing_corr.json);
+
+    b.grant_sam("caregiver", &["read:records", "read:labs"]).await?;
+    let ordinary = sam.post(&corr_path, &corr_bg).await?;
+    assert_eq!(ordinary.status, 201, "{:?}", ordinary.json);
+    assert_eq!(ordinary.json["quotes"][0]["quoted_text"], "Excerpt");
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_genome_quotes_need_a_fresh_browser_session() -> R {
+    let mut b = setup().await?;
+    sqlx::query("update profile set genome_sensitive_ui = true where id = $1")
+        .bind(b.alex_id())
+        .execute(b.env.pool())
+        .await?;
+    let mut quotes = Vec::new();
+    for (kind, text) in [
+        ("genomics", "Synthetic genome excerpt"),
+        ("other", "Synthetic record excerpt"),
+    ] {
+        let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+        bytes.extend_from_slice(format!("\n% Synthetic {kind} fixture\n").as_bytes());
+        let profile = b.alex_id();
+        let sha = b.env.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+        let doc = create_document(
+            &mut *b.env.pool().acquire().await?,
+            &NewDocument {
+                doc_type: Some(kind),
+                pages: Some(1),
+                ..NewDocument::upload(
+                    b.env.fam().household_id,
+                    Some(profile),
+                    &sha,
+                    "application/pdf",
+                    bytes.len() as i64,
+                )
+            },
+        )
+        .await?
+        .id;
+        let src = ownhealth_core::provenance::create_src(
+            &mut *b.env.pool().acquire().await?,
+            &SrcIn {
+                profile_id: Some(b.alex_id()),
+                document_id: Some(doc),
+                page_no: Some(1),
+                bbox: Some([0.1, 0.2, 0.8, 0.3]),
+                ..SrcIn::new("document_region")
+            },
+        )
+        .await?;
+        quotes.push(json!({"src_id": src, "page_no": 1, "quoted_text": text}));
+    }
+    let payload = json!({"kind": "note", "body": "Synthetic note", "quotes": quotes});
+    let notes = "/api/profiles/alex/notes";
+    let created = b.alex.post(notes, &payload).await?;
+    assert_eq!(created.status, 201, "{:?}", created.json);
+    let path = format!("{notes}/{}", created.json["id"].as_str().expect("note id"));
+    let fresh = b.alex.get(&path).await?;
+    assert_eq!(fresh.status, 200, "{:?}", fresh.json);
+    assert_eq!(fresh.json["quotes"][0]["quoted_text"], "Synthetic genome excerpt");
+    assert_eq!(fresh.json["quotes"][1]["quoted_text"], "Synthetic record excerpt");
+
+    let mut stale_session = b.env.stale(b.env.user("alex")).await?;
+    let stale = stale_session.get(&path).await?;
+    assert_eq!(stale.status, 200, "{:?}", stale.json);
+    let quotes = stale.json["quotes"].as_array().expect("quotes");
+    assert_eq!(quotes.len(), 1, "{:?}", stale.json);
+    assert_eq!(quotes[0]["quoted_text"], "Synthetic record excerpt");
+    assert_eq!(quotes[0]["position"], 0);
+    let list = stale_session.get(notes).await?;
+    assert_eq!(list.json["items"][0]["quote_count"], 1);
+    let denied = stale_session.post(notes, &payload).await?;
+    assert_eq!(denied.status, 403, "{:?}", denied.json);
+    assert_eq!(denied.json["detail"]["code"], "step_up_required");
     Ok(())
 }
 

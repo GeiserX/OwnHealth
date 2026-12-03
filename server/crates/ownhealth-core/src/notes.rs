@@ -75,11 +75,11 @@ impl LifecycleFilter {
         }
     }
 
-    pub fn matches_status(self, status: &str) -> bool {
+    pub(crate) fn statuses(self) -> &'static [&'static str] {
         match self {
-            Self::Current => status == "current",
-            Self::History => matches!(status, "superseded" | "retracted"),
-            Self::All => matches!(status, "current" | "superseded" | "retracted"),
+            Self::Current => &["current"],
+            Self::History => &["superseded", "retracted"],
+            Self::All => &["current", "superseded", "retracted"],
         }
     }
 }
@@ -439,6 +439,7 @@ async fn resolve_quote_documents(
     blobs: &BlobStore,
     perm: &Permission,
     quotes: &[NoteQuoteIn],
+    allow_genome_quotes: bool,
 ) -> Result<Vec<ResolvedQuote>> {
     let own = perm.own_only();
     let mut resolved = Vec::with_capacity(quotes.len());
@@ -456,6 +457,15 @@ async fn resolve_quote_documents(
         .ok_or_else(unknown)?;
         if !crate::documents::file_opens(&mut *conn, &own, doc_id).await? {
             return Err(unknown());
+        }
+        if !allow_genome_quotes
+            && crate::documents::document_profile_scope(&mut *conn, doc_id).await?
+                == Some((Some(own.profile.id), "read:genome"))
+        {
+            return Err(Error::access_denied(
+                "step_up_required",
+                "Confirm it is you before quoting a genome document.",
+            ));
         }
         if let Some(page_count) = pages
             && q.page_no > page_count
@@ -561,18 +571,20 @@ fn quote_word_matches(page: &str, quote: &str, edge: bool) -> bool {
         return page == quote;
     }
     // A leading sign, comparator or decimal point can be part of a measured value.
-    let leading = |c| matches!(c, '(' | '[' | '{' | '"' | '\'' | '“' | '‘' | '«' | '¿' | '¡');
+    let leading = |c| {
+        matches!(
+            c,
+            '(' | '[' | '{' | '"' | '\'' | '“' | '„' | '‘' | '«' | '‹' | '›' | '¿' | '¡' | '…'
+        )
+    };
     let trailing = |c| {
         matches!(
             c,
-            ')' | ']' | '}' | '"' | '\'' | '”' | '’' | '»' | '.' | ',' | ':' | ';' | '!' | '?' | '*'
+            ')' | ']' | '}' | '"' | '\'' | '”' | '’' | '»' | '‹' | '›' | '.' | ',' | ':' | ';' | '!' | '?' | '*' | '…'
         )
     };
-    page.match_indices(quote).any(|(offset, _)| {
-        let prefix = &page[..offset];
-        let suffix = &page[offset + quote.len()..];
-        prefix.chars().all(leading) && suffix.chars().all(trailing)
-    })
+    let quote = quote.trim_start_matches(leading).trim_end_matches(trailing);
+    !quote.is_empty() && page.trim_start_matches(leading).trim_end_matches(trailing) == quote
 }
 
 async fn insert_quotes(
@@ -654,7 +666,12 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
 }
 
 /// Resolve quote handles only when the cited source and its document are still active and visible.
-async fn visible_quote_ids(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uuid]) -> Result<Vec<(Uuid, Uuid)>> {
+async fn visible_quote_ids(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    note_ids: &[Uuid],
+    allow_genome_quotes: bool,
+) -> Result<Vec<(Uuid, Uuid)>> {
     if note_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -674,7 +691,8 @@ async fn visible_quote_ids(conn: &mut PgConnection, perm: &Permission, note_ids:
     let has_genome_quotes = rows
         .iter()
         .any(|(_, _, doc_type, cgm, _)| crate::documents::scope_for(doc_type.as_deref(), *cgm) == "read:genome");
-    let genome_allowed = has_genome_quotes && crate::documents::may_read_genome_document(conn, perm).await?;
+    let genome_allowed =
+        allow_genome_quotes && has_genome_quotes && crate::documents::may_read_genome_document(conn, perm).await?;
     let mut visible = Vec::new();
     for (note_id, quote_id, doc_type, cgm, sensitive) in rows {
         let scope = crate::documents::scope_for(doc_type.as_deref(), cgm);
@@ -849,9 +867,14 @@ pub async fn list_notes(conn: &mut PgConnection, perm: &Permission, filter: &Not
 }
 
 /// Count visible quotes per note ID for list metadata.
-pub async fn quote_counts(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uuid]) -> Result<HashMap<Uuid, i64>> {
+pub async fn quote_counts(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    note_ids: &[Uuid],
+    allow_genome_quotes: bool,
+) -> Result<HashMap<Uuid, i64>> {
     let mut counts = HashMap::new();
-    for (note_id, _) in visible_quote_ids(conn, perm, note_ids).await? {
+    for (note_id, _) in visible_quote_ids(conn, perm, note_ids, allow_genome_quotes).await? {
         *counts.entry(note_id).or_insert(0) += 1;
     }
     Ok(counts)
@@ -870,7 +893,12 @@ fn record_note_read(perm: &Permission, row: &NoteRow) {
 }
 
 /// Read one note and its read-time-gated quotes. Returns `None` if hidden or missing.
-pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid) -> Result<Option<NoteDetail>> {
+pub async fn get_note(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    note_id: Uuid,
+    allow_genome_quotes: bool,
+) -> Result<Option<NoteDetail>> {
     require_note_read(perm)?;
     let sql = format!("select {NOTE_COLS} from note where id = $1 and profile_id = $2");
     let Some(mut row) = sqlx::query_as::<_, NoteRow>(AssertSqlSafe(sql.as_str()))
@@ -895,7 +923,7 @@ pub async fn get_note(conn: &mut PgConnection, perm: &Permission, note_id: Uuid)
     )
     .await?;
 
-    let quote_ids: Vec<Uuid> = visible_quote_ids(&mut *conn, perm, &[note_id])
+    let quote_ids: Vec<Uuid> = visible_quote_ids(&mut *conn, perm, &[note_id], allow_genome_quotes)
         .await?
         .into_iter()
         .map(|(_, quote_id)| quote_id)
@@ -974,6 +1002,7 @@ pub async fn add_note(
     input: &NoteIn,
     src: &SrcRef,
     expected_supersedes: Option<Uuid>,
+    allow_genome_quotes: bool,
 ) -> Result<NoteDetail> {
     if input.profile_id != perm.profile.id {
         return Err(Error::Invalid("note profile_id does not match target profile.".into()));
@@ -989,7 +1018,7 @@ pub async fn add_note(
     }
     validate_links(&mut *conn, perm, input.visit_id, &relative_ids).await?;
     lock_quote_profile(&mut *conn, perm.profile.id, &input.quotes).await?;
-    let resolved_quotes = resolve_quote_documents(&mut *conn, blobs, perm, &input.quotes).await?;
+    let resolved_quotes = resolve_quote_documents(&mut *conn, blobs, perm, &input.quotes, allow_genome_quotes).await?;
 
     let mut supersedes: Option<Uuid> = None;
     if input.kind == "current_state" {
@@ -1051,7 +1080,7 @@ pub async fn add_note(
 
     insert_quotes(&mut *conn, id, &input.quotes, &resolved_quotes).await?;
 
-    get_note(&mut *conn, perm, id)
+    get_note(&mut *conn, perm, id, allow_genome_quotes)
         .await?
         .ok_or_else(|| Error::NotFound("Inserted note could not be read back.".into()))
 }
@@ -1072,6 +1101,7 @@ pub async fn correct_note(
     note_id: Uuid,
     correction: NoteCorrection<'_>,
     src: &SrcRef,
+    allow_genome_quotes: bool,
 ) -> Result<NoteDetail> {
     let NoteCorrection {
         input,
@@ -1115,7 +1145,8 @@ pub async fn correct_note(
     }
 
     validate_links(&mut *conn, perm, effective_input.visit_id, &relative_ids).await?;
-    let resolved_quotes = resolve_quote_documents(&mut *conn, blobs, perm, &effective_input.quotes).await?;
+    let resolved_quotes =
+        resolve_quote_documents(&mut *conn, blobs, perm, &effective_input.quotes, allow_genome_quotes).await?;
 
     let src_id = ensure_src(&mut *conn, src, Some(perm.profile.id)).await?;
     lifecycle::mark_superseded(&mut *conn, "note", note_id, Some(&reason)).await?;
@@ -1149,7 +1180,7 @@ pub async fn correct_note(
 
     insert_quotes(&mut *conn, new_id, &effective_input.quotes, &resolved_quotes).await?;
 
-    get_note(&mut *conn, perm, new_id)
+    get_note(&mut *conn, perm, new_id, allow_genome_quotes)
         .await?
         .ok_or_else(|| Error::NotFound("Corrected note could not be read back.".into()))
 }
