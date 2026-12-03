@@ -992,10 +992,11 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
     .bind(profile_id.simple().to_string())
     .execute(&mut *conn)
     .await?;
-    let household_id: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
-        .bind(profile_id)
-        .fetch_one(&mut *conn)
-        .await?;
+    let (household_id, profile_user): (Uuid, Option<Uuid>) =
+        sqlx::query_as("select household_id, user_id from profile where id = $1")
+            .bind(profile_id)
+            .fetch_one(&mut *conn)
+            .await?;
     // The folder inboxes whose folders hold the profile's files: the caller removes them after the commit.
     let folders: Vec<(Value, bool)> = sqlx::query_as(
         "select s.config, coalesce(s.profile_id = $1, false) from source s join profile p \
@@ -1107,7 +1108,11 @@ pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthRe
         .bind(profile_id)
         .execute(&mut *conn)
         .await?;
-    ownhealth_core::family::ancestors::prune_links(&mut *conn, &ancestors, household_id).await?;
+    let withdrawn_editors: Vec<_> = profile_user
+        .into_iter()
+        .flat_map(|user| ancestors.iter().map(move |&ancestor| (ancestor, user)))
+        .collect();
+    ownhealth_core::family::ancestors::prune_links(&mut *conn, &ancestors, household_id, &withdrawn_editors).await?;
     let mut orphans = Vec::new();
     for sha in candidates {
         if !still_referenced(&mut *conn, &sha).await? {
