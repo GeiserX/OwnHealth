@@ -50,8 +50,8 @@ const BOTH_SIDES: [&str; 8] = ["BRO", "SIS", "SIB", "SON", "DAU", "CHILD", "GRND
 pub const STATUS_TOP: usize = 3;
 /// The kinds that say nothing without their detail text (which condition, which cancer, which gene),
 /// so two relatives with one of them need not share a condition. `same_kind` never counts them. The
-/// UI keeps the same list (ui/src/lib/logic/pedigree.ts, DETAIL_REQUIRED).
-const DETAIL_KINDS: [&str; 3] = ["other", "cancer_other", "hereditary_variant"];
+/// UI keeps the same list (ui/src/lib/logic/pedigree.ts, DETAIL_REQUIRED); a test holds the two equal.
+pub const DETAIL_KINDS: [&str; 3] = ["other", "cancer_other", "hereditary_variant"];
 
 /// One clause of a rule; the rule fires when any clause matches.
 #[derive(Debug, Clone)]
