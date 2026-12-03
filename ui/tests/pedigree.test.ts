@@ -572,6 +572,29 @@ test('two member saves whose new-link writes fail leave link choices that a late
 	assert.equal(session.confirmedParentOf, 'C');
 });
 
+test('a failed edge read after a member save does not stop the new link create', async () => {
+	const session = { edgeId: null as string | null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null as string | null };
+	const created: string[] = [];
+	let listed = 0;
+	const saved = await saveMemberAndParentLink(session, { id: 'm1' }, '{"n":"v1"}', 'B', {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => ({ id: 'm2' }),
+		listEdges: async () => { throw new Error('temporary network error'); },
+		createEdge: async (from_id: string, to_id: string | null) => {
+			created.push(`${from_id}->${to_id}`);
+			return { id: 'n1', from_id, to_id, relationship: 'parent_of' };
+		},
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async () => { throw new Error('unexpected delete'); },
+		onEdgesListed: () => { listed++; }
+	});
+	assert.equal(saved.id, 'm2');
+	assert.deepEqual(created, ['m2->B']);
+	assert.equal(listed, 0);
+	assert.equal(session.edgeId, 'n1');
+	assert.equal(session.confirmedParentOf, 'B');
+});
+
 test('canEditParentLinks requires write role, read:records, read:sensitive, and no break-glass', () => {
 	assert.equal(canEditParentLinks({ role: 'owner', scopes: ['read:records', 'read:sensitive'], break_glass: false }), true);
 	assert.equal(canEditParentLinks({ role: 'caregiver', scopes: ['read:records', 'read:sensitive'], break_glass: false }), true);
