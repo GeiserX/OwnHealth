@@ -71,9 +71,12 @@ fn parse_uuid(v: &str, label: &str) -> Result<Uuid, ApiError> {
 fn parse_opt_date(v: Option<&str>, label: &str) -> Result<Option<NaiveDate>, ApiError> {
     match v.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
-        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .map(Some)
-            .map_err(|_| bad_input(format!("Invalid {label} date; expected YYYY-MM-DD."))),
+        Some(s) => {
+            let date = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| bad_input(format!("Invalid {label} date; expected YYYY-MM-DD.")))?;
+            pr::validate_postgres_date(label, date)?;
+            Ok(Some(date))
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! Lane C (MCP v2) data layer & REST routes: long notes, source quotations, care directives,
 //! cycle records, sensitivity gating, PAT refusal (AI writes go through review), and profile deletion.
 
+use anyhow::Context;
 use axum::body::Body;
 use http::{Method, Request, StatusCode, header};
 use ownhealth_auth::household::delete_profile;
@@ -60,7 +61,12 @@ async fn req_as(
     let res = ownhealth_api::router().with_state(a.rt.clone()).oneshot(req).await?;
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
-    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).with_context(|| format!("{uri} returned invalid JSON ({status})"))?
+    };
+    Ok((status, body))
 }
 
 async fn post_with_pat(a: &App, pat: &str, uri: &str, body: Value) -> anyhow::Result<(StatusCode, Value)> {
@@ -2560,6 +2566,76 @@ async fn note_quotes_validate_page_number_and_page_text() -> R {
 }
 
 #[tokio::test]
+async fn note_date_filters_require_postgres_dates() -> R {
+    let a = app().await?;
+    for (date, expected) in [
+        ("-5000-01-01", StatusCode::UNPROCESSABLE_ENTITY),
+        ("-4713-11-23", StatusCode::UNPROCESSABLE_ENTITY),
+        ("-4713-11-24", StatusCode::OK),
+        ("%2B262142-12-31", StatusCode::OK),
+        ("%2B262143-01-01", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        for field in ["from", "to"] {
+            let uri = format!("/profiles/alex/notes?{field}={date}");
+            let (status, body) = req_as(&a, "alex", Method::GET, &uri, None).await?;
+            assert_eq!(status, expected, "{uri}: {body}");
+        }
+    }
+    Ok(())
+}
+
+async fn directive_effective_dates_require_postgres_dates(correct: bool) -> R {
+    let a = app().await?;
+    let base = "/profiles/alex/directives";
+    for (date, expected) in [
+        ("-5000-01-01", StatusCode::UNPROCESSABLE_ENTITY),
+        ("-4713-11-23", StatusCode::UNPROCESSABLE_ENTITY),
+        ("-4713-11-24", StatusCode::CREATED),
+        ("+262142-12-31", StatusCode::CREATED),
+    ] {
+        let uri = if correct {
+            let (status, original) = req_as(
+                &a,
+                "alex",
+                Method::POST,
+                base,
+                Some(json!({"title": "Original", "body": "Synthetic directive"})),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED, "{original}");
+            let id = original["id"].as_str().expect("directive id");
+            format!("{base}/{id}/correct")
+        } else {
+            base.to_owned()
+        };
+        let mut payload = json!({
+            "title": "Updated",
+            "body": "Synthetic directive",
+            "effective_on": date,
+        });
+        if correct {
+            payload["reason"] = json!("Synthetic correction");
+        }
+        let (status, body) = req_as(&a, "alex", Method::POST, &uri, Some(payload)).await?;
+        assert_eq!(status, expected, "{uri} effective_on={date}: {body}");
+        if status == StatusCode::CREATED {
+            assert_eq!(body["effective_on"], date, "{body}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn directive_create_requires_postgres_dates() -> R {
+    directive_effective_dates_require_postgres_dates(false).await
+}
+
+#[tokio::test]
+async fn directive_correction_requires_postgres_dates() -> R {
+    directive_effective_dates_require_postgres_dates(true).await
+}
+
+#[tokio::test]
 async fn cycle_entry_rejects_out_of_range_date_and_allows_historical() -> R {
     let a = app().await?;
 
@@ -2893,6 +2969,61 @@ async fn read_summary_only_cannot_read_private_note_source_but_keeps_legacy_note
     let (st, legacy_body) = req_as(&a, "sam", Method::GET, &format!("/sources/{legacy_src}"), None).await?;
     assert_eq!(st, StatusCode::OK, "{legacy_body}");
     Ok(())
+}
+
+async fn source_redacts_sensitive_care_plan_correction(path: &str, table: &str, original: Value) -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let base = format!("/profiles/alex/{path}");
+    let (status, v1) = req_as(&a, "alex", Method::POST, &base, Some(original.clone())).await?;
+    assert_eq!(status, StatusCode::CREATED, "{v1}");
+    let id = v1["id"].as_str().expect("original id");
+    let src = v1["src"].as_str().expect("original source");
+    let reason = "Synthetic sensitive correction";
+    let mut correction = original;
+    correction["sensitivity"] = json!(["mental_health"]);
+    correction["reason"] = json!(reason);
+    let (status, v2) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("{base}/{id}/correct"),
+        Some(correction),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{v2}");
+
+    let source_uri = format!("/sources/{src}");
+    for (reader, expected) in [("sam", Value::Null), ("alex", json!(reason))] {
+        let (status, body) = req_as(&a, reader, Method::GET, &source_uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let fact = &body["facts"][0];
+        assert_eq!(fact["table"], table, "{body}");
+        assert_eq!(fact["id"], id, "{body}");
+        assert_eq!(fact["status"], "superseded", "{body}");
+        assert_eq!(fact.get("status_reason"), Some(&expected), "{reader}: {body}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_source_redacts_sensitive_appointment_correction() -> R {
+    source_redacts_sensitive_care_plan_correction(
+        "appointments",
+        "appointment",
+        json!({"title": "Synthetic appointment", "starts_at": "2027-02-12T10:30:00Z"}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn http_source_redacts_sensitive_supplement_plan_correction() -> R {
+    source_redacts_sensitive_care_plan_correction(
+        "supplement-plans",
+        "supplement_plan",
+        json!({"name": "Synthetic supplement", "decision": "planned"}),
+    )
+    .await
 }
 
 #[tokio::test]

@@ -51,7 +51,7 @@ alter table src
     check (kind <> 'document_region' or page_no is not null);
 
 -- Bounded quotations are stored separately from authored note text. Reads require a visible
--- document and source, even when deletion leaves the quote text in storage.
+-- document and source.
 create table note_quote (
   id uuid primary key default gen_random_uuid(),
   note_id uuid not null references note(id) on delete cascade,
