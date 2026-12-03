@@ -3526,3 +3526,94 @@ async fn cr287_fresh_correction_can_remove_the_last_genome_quote() -> R {
     assert_eq!(updated.json["quotes"], json!([]));
     Ok(())
 }
+
+#[tokio::test]
+async fn cr287_fresh_session_cannot_correct_a_hidden_genome_quote() -> R {
+    check_hidden_genome_quote_replacement("note").await
+}
+
+#[tokio::test]
+async fn cr287_fresh_session_cannot_replace_a_hidden_current_state_quote() -> R {
+    check_hidden_genome_quote_replacement("current_state").await
+}
+
+async fn check_hidden_genome_quote_replacement(kind: &str) -> R {
+    let mut b = setup().await?;
+    let original = cr287_note_with_genome_quote(&mut b, kind).await?;
+    let root = "/api/profiles/alex/notes";
+    let path = format!("{root}/{}", original["id"].as_str().expect("note id"));
+    let (write_path, input) = if kind == "note" {
+        (
+            format!("{path}/correct"),
+            json!({
+                "kind": kind, "body": "Updated synthetic note", "reason": "Synthetic edit", "quotes": []
+            }),
+        )
+    } else {
+        (
+            root.to_string(),
+            json!({
+                "kind": kind, "body": "Updated synthetic note", "supersedes": original["id"], "quotes": []
+            }),
+        )
+    };
+
+    sqlx::query("update profile set genome_sensitive_ui = false where id = $1")
+        .bind(b.alex_id())
+        .execute(b.env.pool())
+        .await?;
+    let hidden = b.alex.get(&path).await?;
+    assert_eq!(hidden.status, 200, "{:?}", hidden.json);
+    assert_eq!(hidden.json["quotes"], json!([]));
+    let denied = b.alex.post(&write_path, &input).await?;
+    assert_eq!(
+        (denied.status.as_u16(), denied.code()),
+        (403, "insufficient_scope"),
+        "{kind}: {:?}",
+        denied.json
+    );
+    let mut stale = b.env.stale(b.env.user("alex")).await?;
+    let denied = stale.post(&write_path, &input).await?;
+    assert_eq!(
+        (denied.status.as_u16(), denied.code()),
+        (403, "insufficient_scope"),
+        "{:?}",
+        denied.json
+    );
+
+    sqlx::query("update profile set genome_sensitive_ui = true where id = $1")
+        .bind(b.alex_id())
+        .execute(b.env.pool())
+        .await?;
+    sqlx::query("update profile set birth_date = current_date - interval '10 years' where id = $1")
+        .bind(b.alex_id())
+        .execute(b.env.pool())
+        .await?;
+    let denied = b.alex.post(&write_path, &input).await?;
+    assert_eq!(
+        (denied.status.as_u16(), denied.code()),
+        (403, "insufficient_scope"),
+        "{:?}",
+        denied.json
+    );
+    sqlx::query("update profile set birth_date = '1979-05-14' where id = $1")
+        .bind(b.alex_id())
+        .execute(b.env.pool())
+        .await?;
+    b.grant_sam("guardian", &["read:records", "read:genome"]).await?;
+    let mut sam = b.sam().await?;
+    let denied = sam.post(&write_path, &input).await?;
+    assert_eq!(
+        (denied.status.as_u16(), denied.code()),
+        (403, "insufficient_scope"),
+        "{:?}",
+        denied.json
+    );
+    let original = b.alex.get(&path).await?;
+    assert_eq!(original.json["status"], "current");
+    assert_eq!(original.json["quotes"].as_array().map(Vec::len), Some(1));
+    let updated = b.alex.post(&write_path, &input).await?;
+    assert_eq!(updated.status, 201, "{:?}", updated.json);
+    assert_eq!(updated.json["quotes"], json!([]));
+    Ok(())
+}
