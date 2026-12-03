@@ -79,12 +79,15 @@ export function statusParts(kind: string, d: Record<string, unknown>): { k: stri
 		const status = s('clinical_status');
 		const end = s('abatement');
 		if (status && end && Object.hasOwn(DATED_STATUS, status)) out.push({ k: DATED_STATUS[status] });
-		else if (status && OVER.includes(status)) out.push({ k: `me_l_${status}` });
+		else if (status && (OVER.includes(status) || status === 'recurrence' || status === 'relapse')) out.push({ k: `me_l_${status}` });
 		if (end) out.push({ k: 'me_f_abate', d: end });
 		if (verification === 'confirmed') out.push({ k: d.doctor_confirmed === true ? 'me_vs_cond_confirmed' : 'me_l_cond_confirmed' });
 		if (verification && ['provisional', 'unconfirmed', 'differential'].includes(verification)) out.push({ k: 'me_l_suspected', mark: true });
 	}
 	if (kind === 'allergy') {
+		const status = s('clinical_status');
+		if (status === 'inactive') out.push({ k: 'me_l_inactive' });
+		else if (status === 'resolved') out.push({ k: 'me_l_resolved_dated' });
 		const crit = s('criticality');
 		if (crit && ['low', 'high', 'unable-to-assess'].includes(crit)) out.push({ k: crit === 'unable-to-assess' ? 'me_l_crit_unknown' : `me_l_crit_${crit}` });
 		if (verification === 'confirmed') out.push({ k: d.doctor_confirmed === true ? 'me_vs_allergy_confirmed' : 'me_l_allergy_confirmed' });
