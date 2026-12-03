@@ -211,7 +211,8 @@
 		busy = true;
 		const k = kind;
 		const dated = k === 'observation' || k === 'smoking';
-		const submitted = dated ? { ...f } : undefined;
+		// what was sent, so an edit typed while the save is on its way survives the reset
+		const submitted = correcting ? undefined : { ...f };
 		const submittedDate = val('date') ?? today;
 		let id: string | undefined;
 		try {
