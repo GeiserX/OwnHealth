@@ -48,6 +48,21 @@ fn is_pattern(printed: &str) -> bool {
     ) || PATTERN_CODE.is_match(pattern)
 }
 
+/// The ICAP groups for the unqualified pattern names recognized here.
+fn pattern_name_matches_code(name: &str, code: &str) -> bool {
+    match name {
+        "homogeneo" => code == "ac-1",
+        "moteado" => matches!(code, "ac-2" | "ac-4" | "ac-5" | "ac-30" | "ac-31"),
+        "centromerico" => code == "ac-3",
+        "nucleolar" => matches!(code, "ac-8" | "ac-9" | "ac-10"),
+        "citoplasmatico" => matches!(
+            code,
+            "ac-15" | "ac-16" | "ac-17" | "ac-18" | "ac-19" | "ac-20" | "ac-21" | "ac-22" | "ac-23"
+        ),
+        _ => false,
+    }
+}
+
 fn annotated_result(printed: &str) -> Option<(&str, &str)> {
     let (base, note) = split_result_annotation(printed)?;
     let folded_base = fold(base);
@@ -79,6 +94,12 @@ pub(crate) fn annotation_disagrees(printed: &str, code: Option<&str>) -> bool {
         return false;
     };
     let pattern = pattern.strip_prefix("patron ").unwrap_or(pattern);
+    if is_pattern(base) {
+        let base = base.strip_prefix("patron ").unwrap_or(base);
+        return base != pattern
+            && !pattern_name_matches_code(base, pattern)
+            && !pattern_name_matches_code(pattern, base);
+    }
     let code = code.or_else(|| {
         let titre = parse_titre(base)?;
         // Without a result word, check the pattern against the reported dilution.
@@ -293,6 +314,7 @@ fn grouped(s: &str, sep: char) -> bool {
     let parts: Vec<&str> = s.split(sep).collect();
     let first = parts[0].chars().count();
     (1..=3).contains(&first)
+        && parts[0].bytes().any(|digit| digit != b'0')
         && parts[1..].iter().all(|p| p.chars().count() == 3)
         && parts.iter().all(|p| !p.is_empty() && p.chars().all(char::is_numeric))
 }

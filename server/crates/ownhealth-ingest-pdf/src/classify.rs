@@ -914,7 +914,7 @@ pub fn classify(lines: &[String]) -> Classification {
     classify_with_language_margin(lines).0
 }
 
-/// Also return the language that strictly outscores all the others, if one does.
+/// Also return the page language when it leads every other language by at least two words.
 pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification, Option<&'static str>) {
     let mut c = Classification::default();
     let folded: Vec<String> = lines.iter().map(|x| fold(x)).collect();
@@ -934,7 +934,10 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
             }
         }
         c.language = Some(best.0.to_string());
-        if lang_scores.iter().filter(|(_, score)| *score == best.1).count() == 1 {
+        if lang_scores
+            .iter()
+            .all(|(lang, score)| *lang == best.0 || best.1 >= *score + 2)
+        {
             clear_language = Some(best.0);
         }
     }

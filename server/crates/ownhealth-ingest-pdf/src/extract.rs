@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-11";
+pub const CODE_VERSION: &str = "b-12";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -32,35 +32,44 @@ pub struct PageRows {
 impl PageRows {
     /// Flag a value or reference bound that can be read as a decimal or a grouped number.
     pub fn separator_check(&self, row: &Row, report_locale: &str) -> Option<Check> {
-        let language = self.language.filter(|language| *language != report_locale)?;
+        let applied_locale = self.locale.unwrap_or(report_locale);
+        // Preserve review on mixed reports even when a page supplies its own locale.
+        let unclear_locale = self.language != Some(applied_locale) || applied_locale != report_locale;
         let value: String = row
             .text("value")
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '\'')
             .collect();
-        let field = if has_three_digit_separator(&value) {
+        let ambiguous = |printed: &str| grouped_number(printed, unclear_locale);
+        let field = if ambiguous(&value) {
             "value"
-        } else if has_three_digit_separator(row.text("ref_range")) {
+        } else if ambiguous(row.text("ref_range")) {
             "range"
         } else {
             return None;
         };
         Some(Check {
             detail: Some(format!(
-                "the page language ({language}) and report locale ({report_locale}) disagree on the separator"
+                "the printed separator needs review (page language: {}, applied locale: {applied_locale})",
+                self.language.unwrap_or("unclear")
             )),
             ..Check::fail(field, "ambiguous_separator")
         })
     }
 }
 
-fn has_three_digit_separator(printed: &str) -> bool {
+fn grouped_number(printed: &str, check_single_separator: bool) -> bool {
     printed
         .split(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
         .any(|token| {
-            token
-                .split_once(['.', ','])
-                .is_some_and(|(_, fraction)| fraction.len() == 3 && fraction.bytes().all(|b| b.is_ascii_digit()))
+            let Some((whole, tail)) = token.split_once(['.', ',']) else {
+                return false;
+            };
+            (!whole.is_empty() && tail.contains(['.', ',']) && tail.split(['.', ',']).all(|part| !part.is_empty()))
+                || (check_single_separator
+                    && whole.bytes().any(|digit| digit != b'0')
+                    && tail.len() == 3
+                    && tail.bytes().all(|digit| digit.is_ascii_digit()))
         })
 }
 
@@ -193,8 +202,11 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
         }
         let lines: Vec<_> = page.table_text().lines().map(String::from).collect();
         let (page_cls, language) = classify_with_language_margin(&lines);
-        let page_is_spanish_lab = page_cls.doc_type == "lab_report" && language == Some(SPANISH_LOCALE);
-        let locale = (ext.template.is_none() && page_is_spanish_lab).then_some(SPANISH_LOCALE);
+        // A language guess can help find review candidates. A locale override needs a clear winner.
+        let page_is_spanish_lab =
+            page_cls.doc_type == "lab_report" && page_cls.language.as_deref() == Some(SPANISH_LOCALE);
+        let locale = (ext.template.is_none() && page_is_spanish_lab && language == Some(SPANISH_LOCALE))
+            .then_some(SPANISH_LOCALE);
         let mut has_rows = !result.rows.is_empty();
         let mut needs_review = false;
         if (spanish_lab || page_is_spanish_lab)
@@ -202,9 +214,9 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
             && let Some(table) = infer_unlabelled_table(page, &GENERIC, result.first_header)
         {
             needs_review = table.needs_review || table.rows.iter().any(|r| r.kind == "pending");
+            recovered_spanish_lab |= needs_review || !table.rows.is_empty();
             if !table.rows.is_empty() {
                 has_rows = true;
-                recovered_spanish_lab = true;
                 ext.pages.push(PageRows {
                     page_no: page.page_no,
                     spec: GENERIC.clone(),
@@ -225,7 +237,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
             language,
         });
     }
-    if ext.pages.iter().any(|p| !p.rows.is_empty()) && ext.cls.doc_type == "other" {
+    if (recovered_spanish_lab || ext.pages.iter().any(|p| !p.rows.is_empty())) && ext.cls.doc_type == "other" {
         ext.cls.doc_type = "lab_report".into();
         if recovered_spanish_lab && ext.template.is_none() {
             ext.cls.language = Some(SPANISH_LOCALE.into());
@@ -237,10 +249,17 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::templates::parse_template;
+    use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
+    use ownhealth_core::demo::create_rivera_family;
+    use ownhealth_core::documents::{NewDocument, create_document};
     use ownhealth_core::pdfwrite::{Font, Writer};
+    use ownhealth_core::review::{CandidateIn, create_extraction_run, get_item, submit_candidate};
+    use ownhealth_core::testing::TestDb;
+    use ownhealth_normalize::{RowIn, normalize_pdf_row};
 
-    #[test]
-    fn an_explicit_english_template_wins_on_a_spanish_page() -> Result<()> {
+    #[tokio::test]
+    async fn an_explicit_english_template_wins_on_a_spanish_page() -> anyhow::Result<()> {
         let mut template = load_templates()?[0].clone();
         template.locale = "en".into();
         template.spec.locale = Some("en".into());
@@ -288,6 +307,144 @@ mod tests {
         let rows: Vec<_> = ext.rows_with_locale("result").collect();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2, "en");
+        assert_separator_review(&ext).await
+    }
+
+    async fn assert_separator_review(ext: &Extraction) -> anyhow::Result<()> {
+        assert!(ext.template.is_some());
+        let (page, row, locale) = ext.rows_with_locale("result").next().expect("result row");
+        let db = TestDb::new().await?;
+        let mut conn = db.pool.acquire().await?;
+        let family = create_rivera_family(&mut conn, "Rivera").await?;
+        let profile = family.profile("alex");
+        let doc = create_document(
+            &mut conn,
+            &NewDocument::upload(
+                family.household_id,
+                Some(profile),
+                &"ab".repeat(32),
+                "application/pdf",
+                1,
+            ),
+        )
+        .await?;
+        let run = create_extraction_run(
+            &mut conn,
+            doc.id,
+            ext.extractor(),
+            ext.extractor_version(),
+            &ext.config_hash(),
+            None,
+            None,
+        )
+        .await?;
+        let normalized = normalize_pdf_row(
+            &mut conn,
+            &RowIn {
+                profile_id: profile,
+                printed_name: row.text("name"),
+                printed_value: row.text("value"),
+                printed_unit: Some(row.text("unit")),
+                printed_range: Some(row.text("ref_range")),
+                printed_flag: None,
+                effective_at: "2026-06-18T00:00:00+00:00".parse()?,
+                lang: locale,
+                specimen: None,
+                provider: ext.template.as_ref().map(|t| t.provider_name.as_str()),
+                loinc: None,
+                method: None,
+                document_id: Some(doc.id),
+            },
+        )
+        .await?;
+        let mut checks = normalized.checks;
+        checks.extend(page.separator_check(row, ext.locale()));
+        let candidate = CandidateIn {
+            page_no: row.page_no,
+            bbox: row.bbox(),
+            cells: row.cells.as_dict(),
+            row_conf: row.conf(page.spec.prior),
+            observation: normalized.observation,
+            checks,
+        };
+        let outcome = submit_candidate(
+            &mut conn,
+            run,
+            &candidate,
+            "template_text",
+            "matched",
+            DEFAULT_THRESHOLD,
+            false,
+        )
+        .await?;
+        assert!(outcome.observation_id.is_none(), "{outcome:?}");
+        let id = outcome.review_item_id.expect("an actual review item");
+        let item = get_item(&mut conn, id).await?.expect("stored review item");
+        assert_eq!(item.kind, "candidate_row");
+        assert!(
+            item.reasons.iter().any(|reason| reason == "ambiguous_separator"),
+            "{:?}",
+            item.reasons
+        );
         Ok(())
+    }
+
+    fn mixed_template_page(locale: &str, collection_label: &str) -> Result<Extraction> {
+        let template = parse_template(&format!(
+            "id: locale-test\nversion: '1'\nprovider_name: LabNorte\nlocale: {locale}\n\
+             fingerprint: {{all: [laboratorio]}}\n\
+             columns: {{name: [analyte], value: [result], unit: [unit], ref_range: [ref. range]}}"
+        ))?;
+        let mut w = Writer::new();
+        for (y, text) in [
+            (750.0, "Laboratorio de la Costa"),
+            (732.0, "Patient: Alex Rivera  Date of birth: 1979-05-14"),
+            (714.0, &format!("{collection_label}: 2026-06-18")),
+            (100.0, "Calle de la Paz y del Mar"),
+            (82.0, "Consultas externas. Recepción central."),
+        ] {
+            w.text(56.0, y, text, Font::Regular, 10.0);
+        }
+        for (x, header, result) in [
+            (56.0, "Analyte", "Ferritin"),
+            (245.0, "Result", "1,250"),
+            (340.0, "Unit", "ng/mL"),
+            (430.0, "Ref. range", "30 - 400"),
+        ] {
+            w.text(x, 666.0, header, Font::Regular, 10.0);
+            w.text(x, 648.0, result, Font::Regular, 10.0);
+        }
+        extract_with_templates(read_pdf(&w.finish().pdf)?, &[template])
+    }
+
+    #[tokio::test]
+    async fn an_explicit_spanish_template_does_not_resolve_a_tie() -> anyhow::Result<()> {
+        let ext = mixed_template_page("es", "Collected")?;
+        assert_eq!(ext.rows_with_locale("result").next().expect("result row").2, "es");
+        assert_separator_review(&ext).await
+    }
+
+    #[tokio::test]
+    async fn an_explicit_spanish_template_does_not_resolve_a_one_word_margin() -> anyhow::Result<()> {
+        let ext = mixed_template_page("es", "Drawn")?;
+        assert_eq!(ext.rows_with_locale("result").next().expect("result row").2, "es");
+        assert_separator_review(&ext).await
+    }
+
+    #[tokio::test]
+    async fn an_explicit_english_template_does_not_resolve_a_tie() -> anyhow::Result<()> {
+        let ext = mixed_template_page("en", "Collected")?;
+        assert_eq!(ext.rows_with_locale("result").next().expect("result row").2, "en");
+        assert_separator_review(&ext).await
+    }
+
+    #[test]
+    fn grouped_separators_are_ambiguous_except_a_leading_zero_decimal() {
+        for value in ["1,250", "1.250,0", "1,250,000", "1,250.00 - 2,500.00", "1.234.567,89"] {
+            assert!(grouped_number(value, true), "{value}");
+        }
+        for value in ["0,125", "0.125", "0,125 - 0,250", "1,25", "1200.00"] {
+            assert!(!grouped_number(value, true), "{value}");
+        }
     }
 }
