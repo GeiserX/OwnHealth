@@ -12,13 +12,15 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::access::{
     Permission, Principal, accessible_profiles, effective_permission, env_majority, majority,
 };
-use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::documents::{document_profile_scope, file_opens, files_open, http_genome_document_refusal};
+use ownhealth_core::audit::{AuditEvent, write_audit_at};
+use ownhealth_core::documents::{
+    document_is_sensitive, document_profile_scope, file_opens, files_open, http_genome_document_refusal,
+};
 use ownhealth_core::provenance::{ResolvedSrc, resolve_sources};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::gate::{self, Why};
@@ -296,11 +298,11 @@ async fn redact_hidden_source_fact_reasons(
     principal: &Principal,
     facts: &mut [Map<String, Value>],
 ) -> ownhealth_core::Result<()> {
-    for fact in facts {
-        if fact.get("status").and_then(Value::as_str) != Some("superseded") {
-            continue;
-        }
-        if fact.get("status_reason").is_none_or(Value::is_null) {
+    let mut by_table: HashMap<&str, Vec<(usize, Uuid)>> = HashMap::new();
+    for (index, fact) in facts.iter().enumerate() {
+        if fact.get("status").and_then(Value::as_str) != Some("superseded")
+            || fact.get("status_reason").is_none_or(Value::is_null)
+        {
             continue;
         }
         let Some(table) = fact
@@ -310,28 +312,33 @@ async fn redact_hidden_source_fact_reasons(
         else {
             continue;
         };
-        let Some(fid) = fact
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-        else {
-            continue;
-        };
-        let sql = format!("select src_id from {table} where supersedes = $1");
-        let by: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(fid)
-            .fetch_optional(&mut *conn)
-            .await?;
-        let successor_hidden = match by {
-            None => false,
-            Some(None) => true,
-            Some(Some(by_src)) => !matches!(
-                authorize_http_source(&mut *conn, principal, &by_src).await?,
-                SourceAccess::Allowed(_)
-            ),
-        };
-        if successor_hidden {
-            fact.insert("status_reason".into(), Value::Null);
+        if let Some(id) = source_uuid(fact, "id") {
+            by_table.entry(table).or_default().push((index, id));
+        }
+    }
+    let mut successor_sources = Vec::new();
+    for (table, candidates) in by_table {
+        let ids: Vec<Uuid> = candidates.iter().map(|(_, id)| *id).collect();
+        let sql = format!("select supersedes, src_id from {table} where supersedes = any($1)");
+        let successors: HashMap<Uuid, Option<String>> = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+        for (index, id) in candidates {
+            if let Some(src_id) = successors.get(&id) {
+                successor_sources.push((index, src_id.clone()));
+            }
+        }
+    }
+    let mut src_ids: Vec<&str> = successor_sources.iter().filter_map(|(_, id)| id.as_deref()).collect();
+    src_ids.sort_unstable();
+    src_ids.dedup();
+    let visible = visible_sources(&mut *conn, principal, &src_ids).await?;
+    for (index, src_id) in successor_sources {
+        if src_id.as_ref().is_none_or(|id| !visible.contains(id)) {
+            facts[index].insert("status_reason".into(), Value::Null);
         }
     }
     Ok(())
@@ -349,6 +356,11 @@ async fn source(
     let include_text = bool_param(&q, "include_text", false)?;
     let principal = &caller.0;
     let mut tx = rt.pool.begin().await?;
+    // Authorize the fact and its successor on one snapshot, including during a profile purge.
+    sqlx::query("set transaction isolation level repeatable read")
+        .execute(&mut *tx)
+        .await?;
+    let read_at: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let AuthorizedSource {
         mut resolved,
         profile_id,
@@ -365,7 +377,8 @@ async fn source(
     let mut page_text: Option<String> = None;
     let mut content_withheld = None;
     if let (Some(doc), Some(page)) = (document_id, page_no) {
-        if document_profile_scope(&mut tx, doc).await? == Some((Some(profile_id), "read:genome")) {
+        let document_scope = document_profile_scope(&mut tx, doc).await?;
+        if document_scope == Some((Some(profile_id), "read:genome")) {
             if let Some(refusal) = http_genome_document_refusal(&mut tx, &perm).await? {
                 content_withheld = Some(refusal.code());
             } else if !super::documents::genome_step_up_is_fresh(&mut tx, principal).await? {
@@ -373,8 +386,17 @@ async fn source(
             }
         }
         if include_text && content_withheld.is_none() {
-            if !perm.has("read:documents_text") || !file_opens(&mut tx, &perm, doc).await? {
+            if !perm.has("read:documents_text") {
                 content_withheld = Some("insufficient_scope");
+            } else if !file_opens(&mut tx, &perm, doc).await? {
+                let sensitivity_only = document_scope.is_some_and(|(owner, scope)| {
+                    owner == Some(profile_id) && perm.has(scope) && !perm.may_read_sensitive(scope)
+                }) && document_is_sensitive(&mut tx, doc).await?;
+                content_withheld = Some(if sensitivity_only {
+                    "sensitive"
+                } else {
+                    "insufficient_scope"
+                });
             } else {
                 page_text = sqlx::query_scalar::<_, Option<String>>(
                     "select text_content from document_page where document_id = $1 and page_no = $2",
@@ -394,8 +416,11 @@ async fn source(
     audit.profile_id = Some(profile_id);
     audit.resource_type = Some("src".into());
     audit.src_ids = Some(vec![src_id.clone()]);
-    write_audit(&mut tx, &audit).await?;
     tx.commit().await?;
+    // The audit chain links entries in a read committed transaction.
+    let mut audit_tx = rt.pool.begin().await?;
+    write_audit_at(&mut audit_tx, &audit, Some(read_at)).await?;
+    audit_tx.commit().await?;
 
     let status = resolved
         .facts
