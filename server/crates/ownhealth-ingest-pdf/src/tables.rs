@@ -1066,7 +1066,12 @@ pub(crate) fn infer_unlabelled_table(
     let seeds: Vec<RowAlignment> = lines
         .iter()
         .enumerate()
-        .filter_map(|(i, line)| row_alignment(i, line).filter(|_| !is_metadata(&text_of(line))))
+        .filter_map(|(i, line)| {
+            row_alignment(i, line).filter(|_| {
+                // A strip test's numeric reference range is not a quantitative result.
+                !is_metadata(&text_of(line)) && qualitative_range_parts(line, spec).is_none()
+            })
+        })
         .collect();
     let anchor = seeds
         .iter()
@@ -1121,6 +1126,8 @@ pub(crate) fn infer_unlabelled_table(
                     }
                 }
                 cols
+            } else if let Some(parts) = qualitative_range_parts(line, spec) {
+                parts.into_iter().map(|(kind, words)| (kind, words[0].x0)).collect()
             } else {
                 let Some(value) = (1..line.len()).find(|&start| {
                     (line[0].x0 - anchor.name_x).abs() <= 36.0

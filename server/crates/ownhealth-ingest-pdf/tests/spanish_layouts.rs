@@ -1695,8 +1695,17 @@ fn a_qualitative_strip_row_keeps_its_range_when_columns_shift() -> anyhow::Resul
             (500.0, "10 - 120"),
         ],
     );
-    let ext = checked(w)?;
-    assert_eq!(cells(&ext)[1], ["Glucosa", "Negativo", "", "0 - 15"]);
+    let ext = extract(&w.finish().pdf)?;
+    assert_eq!(
+        cells(&ext),
+        [
+            ["Calcio", "8,6", "mg/dL", "7 - 10"],
+            ["Glucosa", "Negativo", "", "0 - 15"],
+            ["Creatinina", "97", "mg/dL", "10 - 120"],
+        ]
+    );
+    assert!(ext.pending_pages.is_empty());
+    assert_eq!(ext.no_table_pages, Vec::<i32>::new());
     assert_inferred(&ext);
     Ok(())
 }
@@ -2337,7 +2346,7 @@ async fn labelled_spanish_page_uses_its_own_decimal_separator() -> anyhow::Resul
 }
 
 #[tokio::test]
-async fn english_table_with_spanish_footer_uses_the_report_locale() -> anyhow::Result<()> {
+async fn tied_english_table_uses_the_report_locale_for_its_review_candidate() -> anyhow::Result<()> {
     let mut w = english_lab_pages(1);
     // Enough text for a usable layer, without changing the header and footer's 2–2 language score.
     line(
@@ -2392,12 +2401,20 @@ async fn english_table_with_spanish_footer_uses_the_report_locale() -> anyhow::R
         },
     )
     .await?;
-    let rows = obs(&mut c, doc).await?;
-    let row = rows
+    assert_eq!(summary.reasons.get("ambiguous_separator"), Some(&1));
+    let queued = items(&mut c, doc, Some("candidate_row")).await?;
+    let ferritin = queued
         .iter()
-        .find(|row| row["printed_name"] == "Ferritin")
-        .unwrap_or_else(|| panic!("the English result should be accepted: {:?}", summary.reasons));
-    assert_eq!(row["value_num"].to_string(), "1250");
+        .find(|item| item["payload"]["observation"]["printed_name"] == "Ferritin")
+        .expect("the tied page sends Ferritin to review");
+    let preview = ownhealth_core::observations::ObservationIn::from_json(ferritin["payload"]["observation"].clone())?;
+    assert_eq!(preview.value_num, Some(Decimal::new(1250, 0)));
+    assert!(
+        obs(&mut c, doc)
+            .await?
+            .iter()
+            .all(|row| row["printed_name"] != "Ferritin")
+    );
     Ok(())
 }
 
