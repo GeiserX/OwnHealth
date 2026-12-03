@@ -638,7 +638,7 @@ async fn records(
             let status = text(&r, "clinical_status")?;
             let end = day(&r, "abatement")?;
             let clinical = match (end, status.as_deref()) {
-                (Some(_), _) | (None, Some("inactive" | "remission")) => t.word(status),
+                (Some(_), _) | (None, Some("inactive" | "remission" | "recurrence" | "relapse")) => t.word(status),
                 (None, Some("resolved")) => Some(t.resolved_undated.to_string()),
                 _ => None,
             };
