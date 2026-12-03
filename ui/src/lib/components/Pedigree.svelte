@@ -22,7 +22,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, cap, errRaw, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
-	import { del, p as profilePath, post, put } from '#lib/api/core';
+	import { ApiError, del, p as profilePath, post, put } from '#lib/api/core';
 	import { addEach, asksSex, canEditParentLinks, conditionLabel, detailHint, detailMissing, fromHousehold, kindNames, layout, needsDetail, parentLinksFor, patternWho, saveMemberAndParentLink, selectParentLink, sexOnRelChange, type Box, type ParentLinkSession, type PedigreeEdge } from '#lib/logic/pedigree';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { tick, untrack } from 'svelte';
@@ -104,6 +104,7 @@
 	let busy = $state(false);
 	let error = $state<{ text: string; raw: string } | null>(null);
 	let confirming = $state(false);
+	let staleSharedDraft = $state(false);
 	const rels = $derived(catalog?.relationships ?? []);
 	// a new relative starts as a father, so the sex the relationship says is filled before anyone answers
 	const blank = (): Draft => ({ relationship: 'FTH', display_name: '', sex_at_birth: sexOnRelChange(rels, null, 'FTH', ''), born_year: null, deceased: false, death_age: null, linked_profile: '', parent_of: '', selectedEdgeId: '', memberEdges: [], initialMemberId: null, addingLink: false, linkSession: { edgeId: null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null }, conditions: [], sensitivity: [] });
@@ -131,6 +132,7 @@
 		if (busy) return;
 		editing = null;
 		draft = blank();
+		staleSharedDraft = false;
 		error = null;
 		confirming = false;
 	}
@@ -142,6 +144,7 @@
 		if (!m || !canWrite) return;
 		opener = fromNode ? m.id : null;
 		editing = m;
+		staleSharedDraft = false;
 		error = null;
 		confirming = false;
 		// linked to a profile the caller cannot read: it can only be removed
@@ -178,6 +181,7 @@
 	}
 	function close() {
 		draft = null;
+		staleSharedDraft = false;
 		editing = null;
 		error = null;
 		confirming = false;
@@ -201,7 +205,7 @@
 	function save(e: SubmitEvent) {
 		e.preventDefault();
 		const d = draft;
-		if (!d) return;
+		if (!d || staleSharedDraft) return;
 		// "required" only rejects an empty box: a detail that only repeats the kind's name says nothing either
 		const bad = d.conditions.findIndex((c) => detailMissing(c.kind, c.text, condNames(c.kind)));
 		if (bad >= 0) {
@@ -228,7 +232,18 @@
 			() =>
 				saveMemberAndParentLink(d.linkSession, m, memberKey, wantParentOf, {
 					createMember: () => addFamilyMember(slug, body),
-					updateMember: (id) => updateFamilyMember(slug, id, { ...body, shared_revision: m?.shared_revision ?? undefined }),
+					updateMember: async (id) => {
+						try {
+							return await updateFamilyMember(slug, id, { ...body, shared_revision: m?.shared_revision ?? undefined });
+						} catch (e) {
+							if (draft === d && m?.shared_revision && e instanceof ApiError && e.code === 'stale_version') {
+								staleSharedDraft = true;
+								load();
+								throw new Error(t('fam_shared_stale'));
+							}
+							throw e;
+						}
+					},
 					listEdges: async () => ((await listFamily(slug)) as { edges?: PedigreeEdge[] }).edges ?? [],
 					createEdge: (from_id, to_id) => post<PedigreeEdge>(`${profilePath(slug)}/family/edges`, { from_id, to_id, relationship: 'parent_of' }),
 					updateEdge: (edgeId, from_id, to_id) => put<PedigreeEdge>(`${profilePath(slug)}/family/edges/${edgeId}`, { from_id, to_id, relationship: 'parent_of' }),
@@ -461,7 +476,7 @@
 				<ConfirmRow text={tf('fam_remove_q', { rel: cap(relLabel(editing.relationship)) })} confirmLabel={t('fam_remove_ok')} onconfirm={remove} oncancel={() => (confirming = false)} {busy} />
 			{:else}
 				<div class="p2row">
-					<button class="btn pri" type="submit" disabled={busy}>{t('fam_save')}</button>
+					<button class="btn pri" type="submit" disabled={busy || staleSharedDraft}>{t('fam_save')}</button>
 					<button class="btn" type="button" onclick={close}>{t('i2_cancel')}</button>
 					{#if editing}<span class="grow"></span><button class="btn danger" type="button" disabled={busy} onclick={() => (confirming = true)}>{t('fam_remove')}</button>{/if}
 				</div>

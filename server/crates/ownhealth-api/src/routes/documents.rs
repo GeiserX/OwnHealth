@@ -152,7 +152,8 @@ fn summary(
         .and_then(Value::as_object)
         .map(|f| {
             f.iter()
-                .filter(|(k, _)| *k != "metadata_text" && (sensitive || !SENSITIVE_FLAGS.contains(&k.as_str())))
+                .filter(|(k, _)| !matches!(k.as_str(), "metadata_text" | "fhir_move_actor"))
+                .filter(|(k, _)| sensitive || !SENSITIVE_FLAGS.contains(&k.as_str()))
                 .filter(|(k, _)| !(hide_card_rows && *k == SHC_FLAG))
                 .map(|(k, v)| {
                     let mut v = v.clone();
