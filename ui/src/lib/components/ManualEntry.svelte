@@ -13,7 +13,7 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { errText } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, validateRefRange, type Comparator, type EntryKind, type Fields } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 
 	let {
@@ -232,7 +232,7 @@
 				const p = obsParsed!;
 				id = (await addManualObservation(profile, {
 					name: val('name')!,
-					value: p.kind === 'number' ? p.value : rawObs,
+					value: manualValueToSend(rawObs, p),
 					value_cmp: p.kind === 'qualitative' ? null : p.comparator,
 					unit: p.kind === 'number' ? val('unit') : null,
 					ref_low: obsRange?.ref_low ?? null,

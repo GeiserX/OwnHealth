@@ -476,27 +476,57 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
         },
     )
     .await?;
-    let src = SrcRef::New(SrcIn {
+    let src_in = SrcIn {
         profile_id: Some(m.profile_id),
         label: Some("manual".into()), // a code: the UI says "entered by hand" in its language
         ..SrcIn::manual(Some(m.user_id))
-    });
+    };
+    let src = SrcRef::New(src_in.clone());
     let committed = match m.corrects {
         Some(old) => {
             let reason = m.reason.filter(|r| !r.is_empty()).unwrap_or("corrected");
             supersede_observation(&mut *conn, old, &obs, &src, "person", reason, Some(m.user_id)).await?
         }
         None => {
-            commit_observation(
-                &mut *conn,
-                &obs,
-                &src,
-                CommitOptions {
-                    reviewed_by: Some(m.user_id),
-                    ..CommitOptions::new("person")
-                },
-            )
-            .await?
+            // the same fact already stored: cite this entry as one more source, as an import does.
+            // A value stored at midnight UTC reads as date-only, as the matcher reads stored rows.
+            // Only a current row stored with the same (unspecified) precision is reused.
+            let time_known = m.effective_at.with_timezone(&Utc).time() != chrono::NaiveTime::MIN;
+            let same = match ownhealth_core::dedup::match_observation(&mut *conn, &obs, None, time_known).await? {
+                ownhealth_core::dedup::ObservationMatch::Same { observation_id } => {
+                    ownhealth_core::observations::get_observation(&mut *conn, observation_id)
+                        .await?
+                        .filter(|row| {
+                            row.status == "current"
+                                && row.effective_precision
+                                    == ownhealth_core::observations::EffectivePrecision::Unspecified.as_str()
+                        })
+                        .map(|row| row.id)
+                }
+                _ => None,
+            };
+            match same {
+                Some(observation_id) => {
+                    let src_id = ownhealth_core::provenance::create_src(&mut *conn, &src_in).await?;
+                    ownhealth_core::dedup::link_observation(&mut *conn, observation_id, &src_id, None).await?;
+                    Committed {
+                        id: observation_id,
+                        src_id,
+                    }
+                }
+                None => {
+                    commit_observation(
+                        &mut *conn,
+                        &obs,
+                        &src,
+                        CommitOptions {
+                            reviewed_by: Some(m.user_id),
+                            ..CommitOptions::new("person")
+                        },
+                    )
+                    .await?
+                }
+            }
         }
     };
     if let Some(note) = m.note.map(str::trim).filter(|n| !n.is_empty()) {

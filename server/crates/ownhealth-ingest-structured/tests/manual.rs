@@ -289,3 +289,87 @@ async fn a_hand_correction_keeps_the_report_lab_in_an_unmapped_group() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn the_same_typed_value_twice_is_linked_to_the_first() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let at = FixedOffset::east_opt(3600)
+        .and_then(|z| z.with_ymd_and_hms(2026, 3, 2, 8, 30, 0).single())
+        .ok_or_else(|| anyhow::anyhow!("date"))?;
+    let entry = ManualObservation {
+        profile_id: fam.profile("alex"),
+        user_id: fam.user("alex"),
+        name: "Synthetic marker",
+        value: "4,2",
+        unit: Some("mg/dL"),
+        effective_at: at,
+        note: None,
+        category: None,
+        loinc: None,
+        value_code: None,
+        corrects: None,
+        reason: None,
+    };
+    let first = add_manual_observation(&mut tx, &entry).await?;
+    let second = add_manual_observation(&mut tx, &entry).await?;
+    let current: i64 = sqlx::query_scalar(
+        "select count(*) from observation where profile_id = $1 and printed_name = 'Synthetic marker' and status = 'current'",
+    )
+    .bind(fam.profile("alex"))
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(current, 1);
+    let links: Vec<String> = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(first.id)
+        .fetch_all(&mut *tx)
+        .await?;
+    assert_eq!(links, vec![second.src_id.clone()]);
+    assert_eq!(second.id, first.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_typed_value_is_stored_current_when_its_match_is_provisional() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let at = FixedOffset::east_opt(3600)
+        .and_then(|z| z.with_ymd_and_hms(2026, 3, 2, 8, 30, 0).single())
+        .ok_or_else(|| anyhow::anyhow!("date"))?;
+    let entry = ManualObservation {
+        profile_id: fam.profile("alex"),
+        user_id: fam.user("alex"),
+        name: "Synthetic marker",
+        value: "4,2",
+        unit: Some("mg/dL"),
+        effective_at: at,
+        note: None,
+        category: None,
+        loinc: None,
+        value_code: None,
+        corrects: None,
+        reason: None,
+    };
+    let first = add_manual_observation(&mut tx, &entry).await?;
+    // rows are immutable; the test bypasses the trigger to plant a provisional row, then restores it
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set status = 'provisional' where id = $1")
+        .bind(first.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("set local session_replication_role = origin")
+        .execute(&mut *tx)
+        .await?;
+    let second = add_manual_observation(&mut tx, &entry).await?;
+    assert_ne!(second.id, first.id);
+    let status: String = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(second.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(status, "current");
+    Ok(())
+}

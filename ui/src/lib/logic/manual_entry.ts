@@ -189,9 +189,15 @@ function hasEdits(fields: Fields, baseline: Fields): boolean {
 /** Keep fields edited during the request on top of the baseline for the next entry. */
 export function draftAfterSave(submitted: Fields, typed: Fields, baseline: Fields): Fields | undefined {
 	const draft = { ...baseline };
+	let rangeEdited = false;
 	for (const key of Object.keys({ ...submitted, ...typed })) {
-		if (val(typed, key) !== val(submitted, key)) draft[key] = typed[key];
+		if (val(typed, key) !== val(submitted, key)) {
+			draft[key] = typed[key];
+			if (key.startsWith('ref_')) rangeEdited = true;
+		}
 	}
+	// a range typed during the save keeps the mode it was typed in, even when that mode did not change
+	if (rangeEdited && 'ref_mode' in typed) draft.ref_mode = typed.ref_mode;
 	return hasEdits(draft, baseline) ? draft : undefined;
 }
 
@@ -381,6 +387,11 @@ export type ParsedManualValue =
 	| { kind: 'number'; value: string; comparator: Comparator | null }
 	| { kind: 'qualitative'; text: string }
 	| { kind: 'titre'; text: string; comparator: Comparator | null };
+
+/** The value a manual observation sends: a number as typed (trimmed), so the stored printed value is what the person saw; its comparator travels apart. */
+export function manualValueToSend(raw: string, parsed: ParsedManualValue): string {
+	return parsed.kind === 'number' ? trimSpace(raw) : raw;
+}
 
 /**
  * Parse a hand-entered observation value: a number (with optional inline or separate comparator),

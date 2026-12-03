@@ -2269,3 +2269,97 @@ async fn a_text_result_does_not_assess_the_first_numeric_chart_point() -> R {
     assert_eq!(trend["points"][1]["status"], Value::Null, "{trend}");
     Ok(())
 }
+
+#[tokio::test]
+async fn the_same_result_typed_twice_is_linked_not_stored_again() -> R {
+    let a = app().await?;
+    let body = json!({
+        "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    assert!(first.get("linked").is_none(), "{first}");
+    let (s, second) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    let current: i64 = sqlx::query_scalar(
+        "select count(*) from observation where profile_id = $1 and printed_name = 'Synthetic marker' and status = 'current'",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(current, 1, "the second entry is not stored as a copy");
+    let first_id: Uuid = serde_json::from_value(first["id"].clone())?;
+    let links: Vec<String> = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
+        .bind(first_id)
+        .fetch_all(&a.rt.pool)
+        .await?;
+    assert_eq!(links.len(), 1, "the second entry is cited as one more source");
+    assert_ne!(links[0], first["src"].as_str().unwrap_or_default());
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["linked"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_current_row_of_the_same_precision_takes_a_repeated_entry() -> R {
+    let a = app().await?;
+    let base = json!({"name": "Synthetic marker", "value": "4,2", "unit": "mg/dL"});
+    // a date-only entry is stored at noon UTC: an exact time at that instant is another fact
+    let (s, dated) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        merge(&base, json!({"date": "2026-03-02"})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{dated}");
+    let exact = merge(&base, json!({"effective_at": "2026-03-02T12:00:00+00:00"}));
+    let (s, timed) = post(&a, "alex", "/profiles/alex/manual-observations", exact.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{timed}");
+    assert!(timed.get("linked").is_none(), "{timed}");
+    assert_ne!(timed["id"], dated["id"]);
+    // a provisional row is not reused: the typed value is stored as current
+    let mut tx = a.rt.pool.begin().await?;
+    // rows are immutable; the test bypasses the trigger to plant a provisional row
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set status = 'provisional' where id = $1")
+        .bind(serde_json::from_value::<Uuid>(timed["id"].clone())?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (s, again) = post(&a, "alex", "/profiles/alex/manual-observations", exact).await?;
+    assert_eq!(s, StatusCode::CREATED, "{again}");
+    assert!(again.get("linked").is_none(), "{again}");
+    assert_eq!(again["status"], "current");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_entry_never_reuses_a_row_the_writer_cannot_read() -> R {
+    let a = app().await?;
+    let body = json!({
+        "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/carmen/manual-observations", body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    // the stored row turns sensitive; alex writes here without read:sensitive
+    let mut tx = a.rt.pool.begin().await?;
+    // rows are immutable; the test bypasses the trigger to plant a sensitive row
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set sensitivity = '{reproductive}' where id = $1")
+        .bind(serde_json::from_value::<Uuid>(first["id"].clone())?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (s, second) = post(&a, "alex", "/profiles/carmen/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    assert!(second.get("linked").is_none(), "{second}");
+    assert_ne!(second["id"], first["id"]);
+    Ok(())
+}
