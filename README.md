@@ -16,32 +16,33 @@ You run it yourself.
   <img src="https://raw.githubusercontent.com/GeiserX/OwnHealth/main/docs/images/screenshots/dashboard.png" alt="OwnHealth: the family dashboard in the dark theme, with synthetic data" width="800">
 </p>
 
-**Status: 1.0.2.** Upgrades from every 0.x release keep your data: see [UPGRADING.md](UPGRADING.md) for the steps, and the [changelog](CHANGELOG.md).
+**Status: 1.0.3.** Upgrades from every 0.x release keep your data: see [UPGRADING.md](UPGRADING.md) for the steps, and the [changelog](CHANGELOG.md).
 
 ## What it does
 
-In 1.0.2:
-
 - One dashboard for the whole family, one profile per person, with OK, Watch, Out, Stale or No data per body system
-- Lab reports read from PDFs into trendable values, each linked to its page and position on the page; anything uncertain waits in a review queue
+- Track lab results from PDFs over time. Each result links to the exact page and position. Uncertain results wait in Import & review. Corrected results keep their source links.
 - Inboxes, so data arrives without an upload: a mailbox of its own (allowed senders go to their profile, everything else waits in quarantine until you release it), a watched folder for a scanner or a synced phone folder, Paperless-ngx, the Android share target and an iOS Shortcut
-- Local OCR for scans and photos, in the `drumsergio/ownhealth:<version>-ocr` image and the `ocr` compose profile, on CPU; every value it reads is checked against the page. Without it, scans wait for your own agent to read them over MCP
-- FHIR and IPS bundles, C-CDA files, SMART Health Cards and Links, the Apple Health export, Health Auto Export, Gadgetbridge, Nightscout with a CGM summary, and manual entry
+- Local OCR for scans and photos. The `ocr` Compose profile runs the `drumsergio/ownhealth:<version>-ocr` image on the CPU and checks each result against the page. With OCR off, scans wait in Import & review. You can enter the results by hand or use your own agent over MCP.
+- FHIR and IPS bundles, C-CDA files, SMART Health Cards and Links, the Apple Health export, Health Auto Export, Gadgetbridge, and Nightscout with a CGM summary
+- Manual lab entry for numbers, comparators such as `<10`, text results, titres and reference ranges. You can record the time of day when you know it.
 - US patient portals (Epic, Oracle Health, athenahealth, eClinicalWorks, MEDITECH, NextGen, VA) through SMART on FHIR, and Medicare claims through CMS Blue Button, each with your own registered vendor app, synced every day
 - Wearables: Oura, WHOOP, Polar and Withings through the optional `wearables` profile, and Garmin, Strava, Fitbit, FIT, LibreView and Dexcom Clarity exports; a sync alert when a source stops
 - Imaging: hospital CDs imported into Orthanc in the optional `imaging` profile, opened in a sandboxed viewer next to their report
 - Genome findings from [OwnGenome](https://github.com/GeiserX/OwnGenome): drug response, carrier status and risk variants, joined with your medications and labs
 - A drug check that quotes the CPIC guideline for your genotype, and DPWG text from your genome file, next to your current medicines, supplements and relevant labs
 - Medicines with their schedule and prescriber, and supplements with a label photo and your recorded decision
+- Appointments and supplement plans with version history and links to completed visits and recorded supplement courses
 - Calculators with their citation and sourced inputs: eGFR (CKD-EPI 2021), FIB-4, HOMA-IR, SCORE2 and PREVENT, or the reason one does not apply
 - The screenings and vaccines due for each person by their country's guideline (Spain and the US), the tests to ask for at the next blood draw, and a private calendar feed
-- Family history as a pedigree with its cited patterns, exported as FHIR, and ClinVar changes to the variants you carry, checked every week
+- Family history with parent links for earlier generations, cited patterns and FHIR exports
+- Weekly ClinVar checks for carried variants, with comparison status and the last successful release for each genome import
 - A two-page doctor summary and an International Patient Summary, in Spanish or English, where every value names its source; share it through a SMART Health Link with a PIN and revoke, or as an emergency card
-- An MCP server with 10 tools, scoped per person and per token, with a citation behind every answer; connect with a token or with OAuth 2.1 (claude.ai and Claude Code, no client registration)
+- An MCP server for reading cited records, timelines, wearable summaries, and family history. Use a token or connect through OAuth 2.1 in claude.ai or Claude Code. Access follows the profile and token permissions. Proposed changes and assistant uploads wait in Import & review.
 - Passkeys, a hash-chained audit log, each profile's files under its own key, emergency access that opens after a delay once the owner's calendar feed has shown the request (the owner can cancel it), a full export, and restic backups with a scripted restore test
 - Dark theme, Spanish and English, and German, French, Catalan, Italian and Portuguese as beta languages
 
-Limits in 1.0.2. Lab PDFs are read with generic table rules plus one template, for the fictional LabNorte lab. Real lab layouts come later as contributed templates. The LOINC set is a curated subset of 202 codes, so a test outside it waits in review. OCR rows go to review unless a vendor template matches. Only Polar wearable data reach agents; the other vendors stay withheld until their terms allow it ([docs/connectors](docs/connectors/README.md)). No US vendor is verified live yet.
+Lab PDFs use generic table rules and one template for the fictional LabNorte lab. The LOINC subset contains 206 codes. Results outside that subset wait in review. OCR rows wait in review unless they match a template and pass the acceptance checks. MCP can read Polar API data and supported personal exports. Data from the Oura, WHOOP, Withings and Dexcom APIs stays on the Wearables page and its REST routes. See [vendor terms](docs/connectors/README.md). The US connectors still await live verification.
 
 Later: EU formats, a connector SDK and a companion app. See the [roadmap](docs/ROADMAP.md).
 
@@ -84,7 +85,7 @@ OwnHealth is for personal record keeping and for showing values computed from pu
 Full documentation: [geiserx.github.io/OwnHealth](https://geiserx.github.io/OwnHealth/).
 
 - [Quick start](https://geiserx.github.io/OwnHealth/quickstart/) and [deploy, back up, restore](deploy/README.md)
-- [MCP tool reference](https://geiserx.github.io/OwnHealth/mcp-tools/): every tool, with example responses
+- [MCP tool reference](https://geiserx.github.io/OwnHealth/mcp-tools/) for connection setup and example responses
 - [Recipes](https://geiserx.github.io/OwnHealth/recipes/) for the inboxes and the claude.ai connector, and [agent-assisted extraction](https://geiserx.github.io/OwnHealth/agent-extraction/)
 - [Plan](docs/PLAN.md): the problem, principles and decisions
 - [Roadmap](docs/ROADMAP.md): phases, deliverables and exit criteria

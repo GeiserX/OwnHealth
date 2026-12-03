@@ -2,17 +2,22 @@
 
 ## Unreleased
 
-- MCP v2 omits facts with unavailable source citations and shows relative dates in minimal identity mode.
+## 1.0.3 (2026-12-03)
 
-- MCP clients can propose procedure changes for a person to review in Import & review.
+This release adds care plans, expands lab entry and family history, and lets assistants read more records and propose changes for review. Upgrade in place. From 1.0.0, 1.0.1 or 1.0.2, take a backup, then set `admin` and `app` to `drumsergio/ownhealth:1.0.3` and `ocr` to `drumsergio/ownhealth:1.0.3-ocr` ([UPGRADING.md](UPGRADING.md#every-upgrade)). From 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) first, with these tags. 1.0 needs the secrets key and the keyring folder before it starts. Eight migrations (`1300_…` to `1380_…`) run automatically on start in the `admin` service. They add tables and columns, and one widens the allowed review kinds. The migrations preserve existing data. Passwords, passkeys, access tokens and OAuth connections keep working.
 
-- **Mark a profile deceased.** An owner or guardian can now mark or clear a profile's deceased status in Settings under Personal details, after step-up, without changing logins, grants, consent or family-history member flags.
-- MCP clients can list the profiles their token may read. Profile names follow the token’s identity setting.
-- **MCP v2 design.** Documents the tools and app review steps for managing health records, importing documents, and preparing doctor summaries through OwnHealth.
-- **Exact time of day for manual observations.** Add an optional time-of-day field when entering a manual observation, keeping the entered local date and UTC offset for timed readings while storing date-only entries separately with distinct deduplication keys.
-- **ClinVar status and backfill for every imported genome.** Every retained genome dataset, including older superseded imports, now tracks its own ClinVar comparison state (`awaiting_comparison`, `compared`, `failed`, or `unsupported`), basis (`vcf` or `facts_only`), and last successful release. Genomes imported after a weekly check ran are now backfilled on the next scheduler pass instead of waiting a week, and a per-dataset failure retains the last successful release.
+The migrations are `1300_mcp_receipts`, `1301_mcp_change_review`, `1310_observation_timing`, `1330_family_edges`, `1340_import_transfer`, `1341_reviewed_import_documents`, `1350_genome_comparison_status`, and `1380_care_plans`.
 
-- MCP records whether a token has read document text or images.
+- **Enter lab results as the report prints them.** Type values such as `<10`, `Negativo` or `1/160`. Add numeric bounds or a text reference range to flag the result. Text results appear in the measurement table. Add a time when you know it. OwnHealth keeps the local date and UTC offset for timed entries and stores date-only entries separately.
+- **Keep corrections traceable.** Withdrawn clinical records stay visible in history. Corrected lab results keep their links to the original import and stay in the report lab's trend series.
+- **Review assistant uploads before import.** Assistant files wait in Import & review. Approving a file starts its import. The clinical facts extracted from it wait for their own review.
+- **Appointments and supplement plans.** Add, correct or withdraw either from Care plans and see earlier versions. Link an appointment to a completed visit or a supplement plan to a recorded course.
+- **Family history beyond grandparents.** Link relatives to their parents in Family History. The pedigree uses visible links to work out each relative's generation, degree of relationship and side of the family.
+- **Mark a profile deceased.** An owner or guardian can mark or clear a profile's deceased status under Personal details in Settings after a fresh sign-in check.
+- **ClinVar status for each genome import.** The Genome page shows the comparison status, coverage and last successful ClinVar release for each retained import. The next scheduler pass can compare new imports between weekly checks. A failed comparison keeps the last successful release visible.
+- **More records through MCP v2.** Clients can find the profiles their token can read. They can look up clinical records, care plans, timeline events, wearable summaries, family history, and ClinVar comparisons and reclassifications. Tokens in minimal identity mode see relative dates. MCP omits facts whose citations are unavailable and records when a token reads document text or images. Clients can propose additions, corrections and withdrawals for supported record types. Accept or reject each proposal in Import & review.
+- **One language menu.** Open the language picker on the sign-in page or in the header to see the language names.
+- **Rust dependency update.** The lockfiles now use `pin-project-lite` 0.2.19 to replace a yanked release and restore the dependency check.
 
 ## 1.0.2 (2026-11-30)
 
