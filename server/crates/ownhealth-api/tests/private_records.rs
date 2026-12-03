@@ -97,6 +97,18 @@ async fn grant_caregiver_without_sensitive(a: &App) -> R {
     Ok(())
 }
 
+async fn seed_quote_page(conn: &mut sqlx::PgConnection, doc: Uuid, text: &str) -> R {
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content) \
+         values ($1, 1, 595, 842, true, $2)",
+    )
+    .bind(doc)
+    .bind(text)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn notes_lifecycle_current_state_quotes_and_sensitivity() -> R {
     let a = app().await?;
@@ -174,6 +186,7 @@ async fn notes_lifecycle_current_state_quotes_and_sensitivity() -> R {
     .bind(vec![1u8; 32])
     .fetch_one(&mut *c)
     .await?;
+    seed_quote_page(&mut c, doc_id, "Synthetic excerpt from report.").await?;
     let quote_src = format!("src_doc_{}", ownhealth_core::ids::token_hex(4));
     sqlx::query(
         "insert into src (id, profile_id, kind, document_id, page_no, actor_kind, actor_id, label) \
@@ -528,6 +541,7 @@ async fn quote_visibility_uses_canonical_document_sensitivity() -> R {
     .bind(vec![7u8; 32])
     .fetch_one(&mut *c)
     .await?;
+    seed_quote_page(&mut c, doc_id, "Sensitive procedure excerpt.").await?;
     let src_id = format!("src_proc_{}", ownhealth_core::ids::token_hex(4));
     sqlx::query(
         "insert into src (id, profile_id, kind, document_id, page_no, actor_kind, actor_id, label) \
@@ -1475,6 +1489,12 @@ async fn quoted_note(a: &App, doc_type: &str, flags: Value) -> anyhow::Result<(U
     .bind(flags)
     .bind(i64::try_from(bytes.len())?)
     .fetch_one(&a.rt.pool)
+    .await?;
+    seed_quote_page(
+        &mut *a.rt.pool.acquire().await?,
+        doc_id,
+        "Synthetic excerpt. Hidden lab quote. Visible record quote.",
+    )
     .await?;
     let run: Uuid = sqlx::query_scalar(
         "insert into extraction_run (document_id, extractor, extractor_version, config_hash, status) \
@@ -3428,7 +3448,9 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
     )?;
     sqlx::query(
         "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, words_blob, text_content) \
-         values ($1, 1, 595, 842, true, $2, 'Different region Synthetic excerpt. Invisible')",
+         values ($1, 1, 595, 842, true, $2, 'Different region Synthetic excerpt. Invisible') \
+         on conflict (document_id, page_no) do update \
+         set words_blob = excluded.words_blob, text_content = excluded.text_content",
     )
     .bind(doc_id)
     .bind(sha256_hex_to_bytes(&hash)?)
@@ -3524,7 +3546,10 @@ async fn bounded_ocr_quote_accepts_the_rounded_source_box() -> R {
     sqlx::query(
         "insert into document_page \
          (document_id, page_no, width_pt, height_pt, text_layer_ok, word_layer, words_blob, text_content) \
-         values ($1, 1, 595, 842, false, 'ocr', $2, '14,2 23,5')",
+         values ($1, 1, 595, 842, false, 'ocr', $2, '14,2 23,5') \
+         on conflict (document_id, page_no) do update \
+         set words_blob = excluded.words_blob, text_content = excluded.text_content, \
+             word_layer = excluded.word_layer, text_layer_ok = excluded.text_layer_ok",
     )
     .bind(doc_id)
     .bind(sha256_hex_to_bytes(&hash)?)
@@ -3687,5 +3712,155 @@ async fn note_quote_locks_its_document_until_the_note_commits() -> R {
         .fetch_one(&a.rt.pool)
         .await?;
     assert_eq!(unlocked, doc_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_source_checks_every_successor_before_showing_the_reason() -> R {
+    use ownhealth_core::care_plans::{AppointmentIn, CarePlanOptions, add_appointment};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let root = "/profiles/alex/appointments";
+    let draft = json!({"title": "Synthetic appointment", "starts_at": "2027-02-12T10:30:00Z"});
+    let (status, original) = req_as(&a, "alex", Method::POST, root, Some(draft.clone())).await?;
+    assert_eq!(status, StatusCode::CREATED, "{original}");
+    let id: Uuid = serde_json::from_value(original["id"].clone())?;
+    let src = original["src"].as_str().expect("appointment source");
+    let mut correction = draft.clone();
+    correction["reason"] = json!("Synthetic change");
+    correction["sensitivity"] = json!(["mental_health"]);
+    let (status, hidden) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("{root}/{id}/correct"),
+        Some(correction),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{hidden}");
+
+    // Stored branches can contain a second, independently written successor.
+    let mut visible = draft;
+    visible["profile_id"] = json!(a.family.profile("alex"));
+    let input: AppointmentIn = serde_json::from_value(visible)?;
+    let mut opts = CarePlanOptions::new("person", true);
+    opts.supersedes = Some(id);
+    add_appointment(
+        &mut *a.rt.pool.acquire().await?,
+        &input,
+        &SrcRef::New(SrcIn::manual(Some(a.family.user("alex")))),
+        opts,
+    )
+    .await?;
+
+    let uri = format!("/sources/{src}");
+    let (status, owner) = req_as(&a, "alex", Method::GET, &uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{owner}");
+    assert_eq!(owner["facts"][0]["status_reason"], "Synthetic change");
+    let (status, reader) = req_as(&a, "sam", Method::GET, &uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{reader}");
+    assert_eq!(reader["facts"][0].get("status_reason"), Some(&Value::Null), "{reader}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_notes_reject_quotes_on_a_document_without_stored_pages() -> R {
+    let a = app().await?;
+    let (doc, _) = quoted_note(&a, "other", json!({})).await?;
+    let src: String = sqlx::query_scalar("select src_id from note_quote where document_id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    sqlx::query("delete from document_page where document_id = $1")
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await?;
+    let (status, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(quote_payload(&src)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("cannot be verified"), "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_notes_limit_the_resolved_text_of_each_quote_and_all_quotes() -> R {
+    use ownhealth_core::blobs::{BlobOwner, sha256_hex_to_bytes};
+
+    let a = app().await?;
+    let (doc, _) = quoted_note(&a, "other", json!({})).await?;
+    let src: String = sqlx::query_scalar("select src_id from note_quote where document_id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let long = "x".repeat(2000);
+    let medium = "y".repeat(1999);
+    let words = json!({"words": [
+        {"text": format!("“{long}"), "x0": 11, "top": 11, "x1": 33, "bottom": 19},
+        {"text": format!("“{medium}"), "x0": 11, "top": 41, "x1": 33, "bottom": 49},
+        {"text": "zz", "x0": 11, "top": 81, "x1": 33, "bottom": 89}
+    ]});
+    let hash = a.rt.blobs.put_bytes(
+        BlobOwner::Profile(a.family.profile("alex")),
+        &serde_json::to_vec(&words)?,
+    )?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, words_blob) \
+         values ($1, 1, 595, 842, true, $2) on conflict (document_id, page_no) do update \
+         set words_blob = excluded.words_blob, text_layer_ok = true, word_layer = 'text_layer'",
+    )
+    .bind(doc)
+    .bind(sha256_hex_to_bytes(&hash)?)
+    .execute(&a.rt.pool)
+    .await?;
+
+    let quote = |quoted_text: &str, top: i32| {
+        json!({
+            "src_id": src, "page_no": 1, "bbox": [10, top, 34, top + 10], "quoted_text": quoted_text
+        })
+    };
+    let mut observed = Vec::new();
+    for (quotes, error) in [
+        (vec![quote(&long, 10)], "each quote"),
+        (
+            vec![quote(&medium, 40), quote(&medium, 40), quote("zz", 80)],
+            "total quote text",
+        ),
+        (vec![quote(&medium, 40), quote(&medium, 40)], ""),
+    ] {
+        let (status, body) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/notes",
+            Some(json!({
+                "kind": "note", "body": "Synthetic note", "quotes": quotes
+            })),
+        )
+        .await?;
+        let expected_text = if error.is_empty() {
+            body["quotes"][0]["quoted_text"] == format!("“{medium}")
+        } else {
+            body["detail"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(error))
+        };
+        observed.push((status, expected_text));
+    }
+    assert_eq!(
+        observed,
+        [
+            (StatusCode::UNPROCESSABLE_ENTITY, true),
+            (StatusCode::UNPROCESSABLE_ENTITY, true),
+            (StatusCode::CREATED, true),
+        ]
+    );
     Ok(())
 }

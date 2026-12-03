@@ -23,6 +23,18 @@ use uuid::Uuid;
 
 type R = anyhow::Result<()>;
 
+async fn seed_export_quote_page(conn: &mut PgConnection, doc: Uuid, text: &str) -> R {
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content) \
+         values ($1, 1, 595, 842, true, $2)",
+    )
+    .bind(doc)
+    .bind(text)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 fn obs(profile_id: Uuid, value: &str, day: &str) -> anyhow::Result<ObservationIn> {
     Ok(ObservationIn::from_json(json!({
         "profile_id": profile_id, "printed_name": "Colesterol LDL", "printed_value": value,
@@ -587,6 +599,7 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
         );
         new_doc.pages = Some(1);
         let doc = create_document(&mut tx, &new_doc).await?;
+        seed_export_quote_page(&mut tx, doc.id, "Synthetic excerpt. Corrected synthetic excerpt").await?;
         let citation = create_src(
             &mut tx,
             &SrcIn {
@@ -680,6 +693,8 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
         );
         new_doc.pages = Some(1);
         let doc = create_document(&mut tx, &new_doc).await?;
+        let text = ["Staying excerpt", "Moved excerpt", "Retracted excerpt"][usize::from(idx)];
+        seed_export_quote_page(&mut tx, doc.id, text).await?;
         let cit = create_src(
             &mut tx,
             &SrcIn {
@@ -892,22 +907,18 @@ async fn export_scrubs_moved_review_items_src_labels_and_medication_labels() -> 
     .await?;
 
     // Medication statement with label photos on staying and moved documents.
-    let med_src = create_src(
+    let medication = ownhealth_core::records::RecordIn::from_json(
+        "medication",
+        json!({"profile_id": alex, "name": "Synthetic Statin"}),
+    )?;
+    let med_id = ownhealth_core::records::add_record(
         &mut tx,
-        &SrcIn {
-            profile_id: Some(alex),
-            ..SrcIn::manual(Some(user))
-        },
+        &medication,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        ownhealth_core::records::RecordOptions::new("person"),
     )
-    .await?;
-    let med_id: Uuid = sqlx::query_scalar(
-        "insert into medication_statement (profile_id, name, src_id, fhir) \
-         values ($1, 'Synthetic Statin', $2, '{}'::jsonb) returning id",
-    )
-    .bind(alex)
-    .bind(&med_src)
-    .fetch_one(&mut *tx)
-    .await?;
+    .await?
+    .id;
     sqlx::query("insert into medication_label (medication_id, document_id) values ($1, $2), ($1, $3)")
         .bind(med_id)
         .bind(docs[0])
@@ -951,6 +962,10 @@ async fn export_scrubs_moved_review_items_src_labels_and_medication_labels() -> 
         "review_item leaked moved document id: {:?}",
         reviews[0]
     );
+
+    assert_eq!(manifest["counts"]["MedicationStatement"], 1);
+    let meds = ndjson(&read(&mut zip, "fhir/MedicationStatement.ndjson")?)?;
+    assert!(meds.iter().any(|row| row["id"] == json!(med_id)));
 
     // 3. medication_label.ndjson omits moved document UUIDs.
     let labels = ndjson(&read(&mut zip, "ownhealth/medication_label.ndjson")?)?;

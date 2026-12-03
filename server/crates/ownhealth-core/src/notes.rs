@@ -295,13 +295,7 @@ fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Optio
         if q.quoted_text.trim().is_empty() {
             return Err(Error::Invalid("quoted_text must not be blank.".into()));
         }
-        let n = q.quoted_text.chars().count();
-        if n > MAX_QUOTE_CHARS {
-            return Err(Error::Invalid(format!(
-                "each quote must be at most {MAX_QUOTE_CHARS} characters."
-            )));
-        }
-        total_quote_chars += n;
+        total_quote_chars += validate_quote_length(&q.quoted_text)?;
         if q.page_no < 1 {
             return Err(Error::Invalid("quote page_no must be >= 1.".into()));
         }
@@ -316,11 +310,7 @@ fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Optio
             ));
         }
     }
-    if total_quote_chars > MAX_TOTAL_QUOTE_CHARS {
-        return Err(Error::Invalid(format!(
-            "total quote text must be at most {MAX_TOTAL_QUOTE_CHARS} characters."
-        )));
-    }
+    validate_total_quote_length(total_quote_chars)?;
 
     let mut seen_rel = HashSet::new();
     let mut relative_ids = Vec::with_capacity(input.relative_ids.len());
@@ -434,6 +424,25 @@ async fn lock_quote_profile(conn: &mut PgConnection, profile: Uuid, quotes: &[No
     Ok(())
 }
 
+fn validate_quote_length(text: &str) -> Result<usize> {
+    let count = text.chars().count();
+    if count > MAX_QUOTE_CHARS {
+        return Err(Error::Invalid(format!(
+            "each quote must be at most {MAX_QUOTE_CHARS} characters."
+        )));
+    }
+    Ok(count)
+}
+
+fn validate_total_quote_length(count: usize) -> Result<()> {
+    if count > MAX_TOTAL_QUOTE_CHARS {
+        return Err(Error::Invalid(format!(
+            "total quote text must be at most {MAX_TOTAL_QUOTE_CHARS} characters."
+        )));
+    }
+    Ok(())
+}
+
 async fn resolve_quote_documents(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -443,6 +452,7 @@ async fn resolve_quote_documents(
 ) -> Result<Vec<ResolvedQuote>> {
     let own = perm.own_only();
     let mut resolved = Vec::with_capacity(quotes.len());
+    let mut total_quote_chars = 0;
     for q in quotes {
         let unknown = || Error::NotFound("Referenced quote source is not available.".into());
         let (doc_id, pages): (Uuid, Option<i32>) = sqlx::query_as(
@@ -486,83 +496,64 @@ async fn resolve_quote_documents(
         .await?;
         let mut text = q.quoted_text.clone();
         let mut clipped = q.clipped;
-        match page {
-            Some((text_layer_ok, word_layer, text_content, words_blob)) => {
-                let ocr_layer = matches!(word_layer.as_str(), "ocr" | "paperless_ocr");
-                let has_layer = word_layer != "none" && (text_layer_ok || ocr_layer);
-                if let Some(bbox) = q.bbox {
-                    let Some(hash) = words_blob.filter(|_| has_layer) else {
-                        return Err(Error::Invalid("quote bbox needs a stored word layer.".into()));
-                    };
-                    let owner = BlobOwner::Profile(own.profile.id);
-                    let mut words = read_words(blobs, owner, &hash)?;
-                    // Source boxes round to hundredths of a point, while OCR words keep full precision.
-                    let tolerance_pt = if ocr_layer { 0.01 } else { 0.0 };
-                    words.retain(|word| {
-                        let [left, top, right, bottom] = word.bbox.map(|point| point as f32);
-                        word.hidden.is_none()
-                            && left >= bbox[0] - tolerance_pt
-                            && top >= bbox[1] - tolerance_pt
-                            && right <= bbox[2] + tolerance_pt
-                            && bottom <= bbox[3] + tolerance_pt
-                    });
-                    let region = lines(&words)
-                        .into_iter()
-                        .map(|(text, _)| text)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let region_words: Vec<_> = region.split_whitespace().collect();
-                    let requested: Vec<_> = q.quoted_text.split_whitespace().collect();
-                    let selected = region_words
-                        .windows(requested.len())
-                        .find(|window| {
-                            window.iter().zip(&requested).enumerate().all(|(i, (page, quote))| {
-                                quote_word_matches(page, quote, i == 0 || i + 1 == requested.len())
-                            })
+        let Some((text_layer_ok, word_layer, text_content, words_blob)) = page else {
+            return Err(Error::Invalid(format!(
+                "quote page_no {} cannot be verified without a stored document page.",
+                q.page_no
+            )));
+        };
+        let ocr_layer = matches!(word_layer.as_str(), "ocr" | "paperless_ocr");
+        let has_layer = word_layer != "none" && (text_layer_ok || ocr_layer);
+        if let Some(bbox) = q.bbox {
+            let Some(hash) = words_blob.filter(|_| has_layer) else {
+                return Err(Error::Invalid("quote bbox needs a stored word layer.".into()));
+            };
+            let owner = BlobOwner::Profile(own.profile.id);
+            let mut words = read_words(blobs, owner, &hash)?;
+            // Source boxes round to hundredths of a point, while OCR words keep full precision.
+            let tolerance_pt = if ocr_layer { 0.01 } else { 0.0 };
+            words.retain(|word| {
+                let [left, top, right, bottom] = word.bbox.map(|point| point as f32);
+                word.hidden.is_none()
+                    && left >= bbox[0] - tolerance_pt
+                    && top >= bbox[1] - tolerance_pt
+                    && right <= bbox[2] + tolerance_pt
+                    && bottom <= bbox[3] + tolerance_pt
+            });
+            let region = lines(&words)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let region_words: Vec<_> = region.split_whitespace().collect();
+            let requested: Vec<_> = q.quoted_text.split_whitespace().collect();
+            let selected =
+                region_words
+                    .windows(requested.len())
+                    .find(|window| {
+                        window.iter().zip(&requested).enumerate().all(|(i, (page, quote))| {
+                            quote_word_matches(page, quote, i == 0 || i + 1 == requested.len())
                         })
-                        .ok_or_else(|| {
-                            Error::Invalid("quote quoted_text does not appear inside the cited bbox.".into())
-                        })?;
-                    text = selected.join(" ");
-                    clipped = selected.len() < region_words.len();
-                } else if has_layer
-                    && let Some(stored) = text_content
-                    && !fold_whitespace(&stored).contains(&fold_whitespace(&q.quoted_text))
-                {
-                    return Err(Error::Invalid(
-                        "quote quoted_text does not appear in the cited page text.".into(),
-                    ));
-                }
-            }
-            None => {
-                if q.bbox.is_some() {
-                    return Err(Error::Invalid("quote bbox needs a stored word layer.".into()));
-                }
-                if pages.is_none() {
-                    return Err(Error::Invalid(format!(
-                        "quote page_no {} cannot be verified without document page metadata.",
-                        q.page_no
-                    )));
-                }
-                let has_pages: bool =
-                    sqlx::query_scalar("select exists(select 1 from document_page where document_id = $1)")
-                        .bind(doc_id)
-                        .fetch_one(&mut *conn)
-                        .await?;
-                if has_pages {
-                    return Err(Error::Invalid(format!(
-                        "quote page_no {} does not exist in the cited document.",
-                        q.page_no
-                    )));
-                }
-            }
+                    })
+                    .ok_or_else(|| Error::Invalid("quote quoted_text does not appear inside the cited bbox.".into()))?;
+            text = selected.join(" ");
+            clipped = selected.len() < region_words.len();
+        } else if has_layer
+            && let Some(stored) = text_content
+            && !fold_whitespace(&stored).contains(&fold_whitespace(&q.quoted_text))
+        {
+            return Err(Error::Invalid(
+                "quote quoted_text does not appear in the cited page text.".into(),
+            ));
         }
+        total_quote_chars += validate_quote_length(&text)?;
         resolved.push(ResolvedQuote {
             document_id: doc_id,
             text,
             clipped,
         });
     }
+    validate_total_quote_length(total_quote_chars)?;
     Ok(resolved)
 }
 
@@ -1028,6 +1019,32 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
     Ok(chain)
 }
 
+/// A replacement must not drop excerpts the caller could not see.
+async fn check_predecessor_quotes(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    note_id: Uuid,
+    allow_genome_quotes: bool,
+) -> Result<()> {
+    if !allow_genome_quotes {
+        let quoted: Vec<Uuid> = sqlx::query_scalar("select distinct document_id from note_quote where note_id = $1")
+            .bind(note_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        for doc_id in quoted {
+            if crate::documents::document_profile_scope(&mut *conn, doc_id).await?
+                == Some((Some(perm.profile.id), "read:genome"))
+            {
+                return Err(Error::access_denied(
+                    "step_up_required",
+                    "Confirm it is you before replacing a note that quotes a genome document.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Add a new note. For `current_state`, atomically supersedes the existing current version
 /// (verifying `expected_supersedes` when supplied).
 pub async fn add_note(
@@ -1070,6 +1087,7 @@ pub async fn add_note(
             (Some((old_id, old_sens)), expected)
                 if (old_sens.is_empty() || may_replace_sensitive) && expected.is_none_or(|id| id == old_id) =>
             {
+                check_predecessor_quotes(&mut *conn, perm, old_id, allow_genome_quotes).await?;
                 supersedes = Some(old_id);
             }
             // Creating a first version and replacing a hidden head must answer alike.
@@ -1165,23 +1183,7 @@ pub async fn correct_note(
     if old.kind != input.kind {
         return Err(Error::Invalid("note kind cannot change on correction.".into()));
     }
-    if !allow_genome_quotes {
-        // The caller cannot see the genome excerpts, so a correction would drop them unseen.
-        let quoted: Vec<Uuid> = sqlx::query_scalar("select distinct document_id from note_quote where note_id = $1")
-            .bind(note_id)
-            .fetch_all(&mut *conn)
-            .await?;
-        for doc_id in quoted {
-            if crate::documents::document_profile_scope(&mut *conn, doc_id).await?
-                == Some((Some(perm.profile.id), "read:genome"))
-            {
-                return Err(Error::access_denied(
-                    "step_up_required",
-                    "Confirm it is you before correcting a note that quotes a genome document.",
-                ));
-            }
-        }
-    }
+    check_predecessor_quotes(&mut *conn, perm, note_id, allow_genome_quotes).await?;
 
     let mut effective_input = input.clone();
     effective_input.profile_id = perm.profile.id;

@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_auth::household::can_manage;
 use ownhealth_core::access::{
-    Permission, Principal, accessible_profiles, effective_permission, env_majority, majority,
+    Permission, Principal, PrincipalKind, accessible_profiles, effective_permission, env_majority, majority,
 };
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
 use ownhealth_core::documents::{
@@ -242,11 +242,17 @@ async fn authorize_http_sources(
         if !gate::READ_SCOPES.iter().any(|s| perm.has(s)) {
             continue;
         }
-        let g = gate::genome_gate(
-            &perm,
-            ownhealth_core::access::today(),
-            majority(&mut *conn, perm.profile.household_id).await?,
-        );
+        let consent = match principal.kind {
+            PrincipalKind::Token => perm.profile.genome_sensitive_agents,
+            _ => perm.profile.genome_sensitive_ui,
+        };
+        let g = gate::GenomeGate {
+            include_sensitive: consent && perm.may_read_sensitive("read:genome"),
+            minor: perm.profile.is_minor(
+                ownhealth_core::access::today(),
+                majority(&mut *conn, perm.profile.household_id).await?,
+            ),
+        };
         let ids: Vec<_> = sources.iter().map(|(id, _)| id.clone()).collect();
         let hidden = gate::hidden_reasons(&mut *conn, &perm, g, &ids).await?;
         let mut allowed = Vec::new();
@@ -320,14 +326,16 @@ async fn redact_hidden_source_fact_reasons(
     for (table, candidates) in by_table {
         let ids: Vec<Uuid> = candidates.iter().map(|(_, id)| *id).collect();
         let sql = format!("select supersedes, src_id from {table} where supersedes = any($1)");
-        let successors: HashMap<Uuid, Option<String>> = sqlx::query_as(AssertSqlSafe(sql))
+        let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(AssertSqlSafe(sql))
             .bind(ids)
             .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .collect();
+            .await?;
+        let mut successors = HashMap::<Uuid, Vec<Option<String>>>::new();
+        for (id, src_id) in rows {
+            successors.entry(id).or_default().push(src_id);
+        }
         for (index, id) in candidates {
-            if let Some(src_id) = successors.get(&id) {
+            for src_id in successors.get(&id).into_iter().flatten() {
                 successor_sources.push((index, src_id.clone()));
             }
         }

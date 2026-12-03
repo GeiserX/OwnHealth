@@ -1245,3 +1245,99 @@ async fn observation_timing_distinguishes_date_only_exact_and_unspecified() -> R
     assert_eq!(fixed_row.effective_at_with_offset(), Some(corrected.effective_at));
     Ok(())
 }
+
+#[tokio::test]
+async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::notes::{NoteIn, add_note};
+    use ownhealth_core::provenance::create_src;
+
+    let db = TestDb::empty().await?;
+    let migrations = migrate::embedded()?;
+    let before: Vec<_> = migrations.iter().filter(|m| m.version <= 1380).cloned().collect();
+    migrate::migrate(&db.pool, &before).await?;
+    let temp = tempfile::tempdir()?;
+    let blobs = BlobStore::new(temp.path())?;
+    let mut tx = db.pool.begin().await?;
+    let f = ownhealth_core::demo::create_rivera_family(&mut tx, "Synthetic pre-1390 provenance").await?;
+    let profile = f.profile("alex");
+    let user = f.user("alex");
+    let bytes = include_bytes!("fixtures/demo-report.pdf");
+    let sha = blobs.put_bytes(BlobOwner::Profile(profile), bytes)?;
+    let mut doc = NewDocument::upload(
+        f.household_id,
+        Some(profile),
+        &sha,
+        "application/pdf",
+        bytes.len() as i64,
+    );
+    doc.pages = Some(1);
+    let doc = create_document(&mut tx, &doc).await?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content) \
+         values ($1, 1, 595, 842, true, 'Synthetic excerpt')",
+    )
+    .bind(doc.id)
+    .execute(&mut *tx)
+    .await?;
+    let unlinked = SrcIn {
+        profile_id: Some(profile),
+        label: Some("Synthetic label".into()),
+        page_no: Some(1),
+        bbox: Some([10.0, 20.0, 30.0, 40.0]),
+        import_ref: Some("Synthetic reference".into()),
+        ..SrcIn::manual(Some(user))
+    };
+    let linked_id = create_src(
+        &mut tx,
+        &SrcIn {
+            document_id: Some(doc.id),
+            ..unlinked.clone()
+        },
+    )
+    .await?;
+    let unlinked_id = create_src(&mut tx, &unlinked).await?;
+    let perm = effective_permission(&mut tx, &session(&f, "alex"), profile).await?;
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": profile, "kind": "note", "body": "Synthetic note",
+        "quotes": [{"src_id": linked_id, "page_no": 1, "quoted_text": "Synthetic excerpt"}]
+    }))?;
+    add_note(
+        &mut tx,
+        &blobs,
+        &perm,
+        &input,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        None,
+        false,
+    )
+    .await?;
+    sqlx::query("delete from document where id = $1")
+        .bind(doc.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    migrate::migrate(&db.pool, &migrations).await?;
+    let source = |id| sqlx::query_scalar::<_, Value>("select to_jsonb(s) from src s where id = $1").bind(id);
+    let scrubbed = source(linked_id).fetch_one(&db.pool).await?;
+    assert_eq!(scrubbed["document_detached"], true, "{scrubbed}");
+    for key in [
+        "document_id",
+        "label",
+        "page_no",
+        "bbox",
+        "import_ref",
+        "extraction_run_id",
+        "candidate_row_id",
+    ] {
+        assert!(scrubbed[key].is_null(), "{key}: {scrubbed}");
+    }
+    let preserved = source(unlinked_id).fetch_one(&db.pool).await?;
+    assert_eq!(preserved["document_detached"], false);
+    assert_eq!(preserved["label"], "Synthetic label");
+    assert_eq!(preserved["import_ref"], "Synthetic reference");
+    assert_eq!(preserved["page_no"], 1);
+    Ok(())
+}

@@ -226,7 +226,28 @@ pub async fn get_document_page(call: &mut Call<'_>) -> ToolResult<Answer> {
     let Some(doc) = find(call, &raw).await? else {
         return Err(unknown().into());
     };
-    let perm = effective_permission(&mut *call.conn, call.principal, doc.profile_id).await?;
+    let perm = match effective_permission(&mut *call.conn, call.principal, doc.profile_id).await {
+        Ok(perm) => perm,
+        Err(Error::AccessDenied { .. } | Error::NotFound(_)) => return Err(unknown().into()),
+        Err(e) => return Err(e.into()),
+    };
+    let Some((doc_profile, doc_scope)) =
+        ownhealth_core::documents::document_profile_scope(&mut *call.conn, doc.id).await?
+    else {
+        return Err(unknown().into());
+    };
+    if doc_profile != Some(perm.profile.id) {
+        return Err(unknown().into());
+    }
+    let majority = ownhealth_core::access::majority(&mut *call.conn, perm.profile.household_id).await?;
+    let g = gate::genome_gate(&perm, ownhealth_core::access::today(), majority);
+    let genome = doc_scope == "read:genome";
+    if genome
+        && ownhealth_core::documents::genome_document_refusal(&perm, perm.profile.genome_sensitive_agents, g.minor)
+            .is_some()
+    {
+        return Err(unknown().into());
+    }
     let missing: Vec<&str> = ["read:documents_text", "write:propose"]
         .into_iter()
         .filter(|s| !perm.has(s))
@@ -262,7 +283,6 @@ pub async fn get_document_page(call: &mut Call<'_>) -> ToolResult<Answer> {
         )
         .into());
     }
-    let g = call.gate()?;
     let mut by_scope: Vec<String> = Vec::new();
     let mut withheld = Map::new();
     if !perm.may_read_sensitive("read:documents_text") && document_is_sensitive(&mut *call.conn, doc.id).await? {
@@ -276,13 +296,13 @@ pub async fn get_document_page(call: &mut Call<'_>) -> ToolResult<Answer> {
             PageRefusal::Minor => {
                 withheld.insert("minor_rule".into(), json!(1));
             }
-            PageRefusal::Foreign => {}
-        }
-        if by_scope.is_empty() && withheld.is_empty() {
-            by_scope.push("records".into());
+            PageRefusal::Foreign => return Err(unknown().into()),
         }
     }
     if !by_scope.is_empty() || !withheld.is_empty() {
+        if genome {
+            return Err(unknown().into());
+        }
         // say which switch is missing: the token's categories, or the profile's consent for agents
         let fix = if withheld.contains_key("sensitive") {
             "A page waiting for extraction may hold sensitive facts: the profile's owner must turn on \

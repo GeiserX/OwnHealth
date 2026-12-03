@@ -10,7 +10,7 @@
 	import { sourceLabel } from '#lib/logic/format';
 	import NotReady from './NotReady.svelte';
 	import { sourcePanel } from './source.svelte';
-	import { Loader } from './util.svelte';
+	import { errText, Loader } from './util.svelte';
 
 	let dialog: HTMLDialogElement | undefined = $state();
 	const src = new Loader<SourceDetail>();
@@ -19,6 +19,7 @@
 	let imageUrl = $state<string | null>(null);
 	let imageBusy = $state(false);
 	let confirmationCancelled = $state(false);
+	let imageError = $state<string | null>(null);
 	let imageWithheld = $state<SourceContentWithheld>();
 	let sourceVersion = 0;
 
@@ -36,21 +37,25 @@
 		const { page } = s.location;
 		const version = sourceVersion;
 		const request = () => requestPageImage(id, page);
-		let confirmationFailed = false;
+		let cancelled = false;
 		imageBusy = true;
 		confirmationCancelled = false;
+		imageError = null;
 		try {
-			const { blob } = confirm ? await withStepUp(request, () => { confirmationFailed = true; }) : await request();
+			const { blob } = confirm ? await withStepUp(request, () => { cancelled = true; }) : await request();
 			if (version !== sourceVersion) return;
 			imageUrl = URL.createObjectURL(blob);
 			imageWithheld = undefined;
 		} catch (e) {
 			if (version !== sourceVersion) return;
-			if (confirmationFailed) {
+			if (cancelled) {
 				imageWithheld = 'step_up_required';
 				confirmationCancelled = true;
 			} else if (e instanceof ApiError && e.code in messages) {
 				imageWithheld = e.code as SourceContentWithheld;
+			} else if (confirm) {
+				imageWithheld = 'step_up_required';
+				imageError = errText(e);
 			} else {
 				imageWithheld = undefined;
 				imgFailed = true;
@@ -68,6 +73,7 @@
 		imageWithheld = undefined;
 		imageBusy = false;
 		confirmationCancelled = false;
+		imageError = null;
 		const version = ++sourceVersion;
 		if (!dialog.open) dialog.showModal();
 		src.run(async () => {
@@ -158,6 +164,7 @@
 					<div class="note">
 						{t(messages[imageWithheld])}
 						{#if confirmationCancelled}<span role="status">{t('source_confirmation_cancelled')}</span>{/if}
+						{#if imageError}<span role="alert">{imageError}</span>{/if}
 						{#if imageWithheld === 'step_up_required'}
 							<button class="btn sm" type="button" disabled={imageBusy} onclick={() => loadImage(s, true)}>{t('i2_su_t')}</button>
 						{/if}

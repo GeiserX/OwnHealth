@@ -52,10 +52,16 @@ export async function createPasskey(options: Json): Promise<Json> {
 	return credentialJson(c);
 }
 
+export class PasskeyCancelled extends Error {
+	constructor() {
+		super('cancelled');
+	}
+}
+
 /** Sign in with a passkey from the backend's login options. */
 export async function usePasskey(options: Json): Promise<Json> {
 	const c = (await navigator.credentials.get({ publicKey: requestOptions(options) })) as PublicKeyCredential | null;
-	if (!c) throw new Error('cancelled');
+	if (!c) throw new PasskeyCancelled();
 	return credentialJson(c);
 }
 

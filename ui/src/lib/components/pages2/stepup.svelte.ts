@@ -5,7 +5,7 @@ import { ApiError } from '#lib/api/core';
 import { stepUpBegin, stepUpFinish } from '#lib/api/manage';
 import { errText } from '#lib/components/pages1/util.svelte';
 import { askUntilRight } from '#lib/logic/people';
-import { usePasskey } from './webauthn';
+import { PasskeyCancelled, usePasskey } from './webauthn';
 
 export const stepUp = $state<{
 	asking: boolean;
@@ -47,7 +47,7 @@ function ask(error: string | null): Promise<string | null> {
 	});
 }
 
-async function confirmItIsYou(): Promise<boolean> {
+async function confirmItIsYou(): Promise<boolean | undefined> {
 	const how = await stepUpBegin();
 	if (how.method === 'passkey' && how.options) {
 		await stepUpFinish({ credential: await usePasskey(how.options) });
@@ -67,23 +67,24 @@ async function confirmItIsYou(): Promise<boolean> {
 		}
 	}
 	if (how.method === 'oidc' && how.url) location.href = how.url;
-	return false;
 }
 
-let confirmation: Promise<boolean> | null = null;
+let confirmation: Promise<boolean | undefined> | null = null;
 
-export async function withStepUp<T>(fn: () => Promise<T>, onConfirmationFailure?: () => void): Promise<T> {
+export async function withStepUp<T>(fn: () => Promise<T>, onCancelled?: () => void): Promise<T> {
 	try {
 		return await fn();
 	} catch (e) {
 		if (!(e instanceof ApiError && e.code === 'step_up_required')) throw e;
 		confirmation ??= confirmItIsYou().finally(() => (confirmation = null));
-		let confirmed = false;
+		let confirmed: boolean | undefined;
 		try {
 			confirmed = await confirmation;
-		} finally {
-			if (!confirmed) onConfirmationFailure?.();
+		} catch (error) {
+			if (error instanceof PasskeyCancelled) onCancelled?.();
+			throw error;
 		}
+		if (confirmed === false) onCancelled?.();
 		if (!confirmed) throw e;
 		return fn();
 	}

@@ -113,7 +113,7 @@ test('a genome source preview confirms a stale sign-in before showing the page',
 	expect(attempts).toEqual([false, true]);
 });
 
-test('a cancelled passkey keeps confirmation available on the genome source preview', async ({ page }) => {
+test('an inconclusive passkey failure keeps confirmation available on the genome source preview', async ({ page }) => {
 	await page.addInitScript(() => {
 		Object.defineProperty(CredentialsContainer.prototype, 'get', {
 			value: async () => { throw new DOMException('The request was cancelled', 'NotAllowedError'); }
@@ -125,7 +125,8 @@ test('a cancelled passkey keeps confirmation available on the genome source prev
 	const { panel, attempts } = await openGenomeSource(page, () => false);
 	const button = panel.getByRole('button', { name: 'Confirm it is you' });
 	await button.click();
-	await expect(panel.getByText('Confirmation was cancelled.')).toBeVisible();
+	await expect(panel.getByRole('alert')).toHaveText('The passkey request was cancelled or timed out. Try again when you are ready.');
+	await expect(panel.getByText('Confirmation was cancelled.')).toHaveCount(0);
 	await expect(button).toBeEnabled();
 	await expect(panel.getByRole('img')).toHaveCount(0);
 	expect(attempts).toEqual([false]);
@@ -161,4 +162,66 @@ test('import review previews a JPEG missing from the document summaries', async 
 	const preview = viewer.getByRole('img', { name: photo });
 	await expect(preview).toBeVisible();
 	await expect.poll(() => preview.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+});
+
+test('the source preview reports a failed confirmation and can retry', async ({ page }) => {
+	await page.route('**/api/auth/step-up/begin', (route) => route.fulfill({
+		status: 500, json: { detail: { code: 'synthetic_failure', message: 'Synthetic confirmation error' } }
+	}));
+	const { panel, attempts } = await openGenomeSource(page, () => false);
+	const button = panel.getByRole('button', { name: 'Confirm it is you' });
+	await button.click();
+	await expect(panel.getByRole('alert')).toContainText('Synthetic confirmation error');
+	await expect(panel.getByText('Confirmation was cancelled.')).toHaveCount(0);
+	await expect(button).toBeEnabled();
+	expect(attempts).toEqual([false]);
+});
+
+test('a file refusal after confirmation is visible', async ({ page }) => {
+	await consent(page, true);
+	await documentList(page);
+	const fresh = await stepUp(page);
+	const attempts: boolean[] = [];
+	await page.route('**' + file, (route) => {
+		attempts.push(fresh());
+		return route.fulfill({
+			status: 403, json: { detail: { code: 'step_up_required', message: 'Confirm again to open this file' } }
+		});
+	});
+	await page.goto('/documents?lang=en');
+	await page.getByText(filename, { exact: true }).click();
+	await confirm(page);
+	await expect(page.getByRole('alert')).toHaveText('Confirm it is you first: log in again in this browser.');
+	expect(attempts).toEqual([false, true]);
+});
+
+test('the import entry form waits for a document summary before displaying a scan', async ({ page }) => {
+	const item = 'f8249a0e-9c12-4f04-8ef2-6863dfa7c175';
+	await page.route('**/api/review?*', (route) => route.fulfill({ json: { items: [{
+		id: item, kind: 'pending_document', status: 'open', document_id: id, created_at: '2026-04-21T00:00:00Z', reasons: [], payload: { why: 'no_text', pages: [1] }
+	}] } }));
+	await page.route('**/api/profiles/alex/documents**', (route) => route.fulfill({
+		status: 500, json: { detail: { code: 'synthetic_failure' } }
+	}));
+	const requests: string[] = [];
+	await page.route('**' + file, (route) => {
+		requests.push(route.request().url());
+		return route.fulfill({ body: image, contentType: 'image/svg+xml' });
+	});
+	await page.goto('/import-review?lang=en');
+	await page.getByRole('button', { name: 'Enter values' }).click();
+	await expect(page.locator('.entry')).toBeVisible();
+	await expect(page.locator('.entry img.scan')).toHaveCount(0);
+	expect(requests).toEqual([]);
+});
+
+test('dismissing the password dialog reports cancellation and allows another attempt', async ({ page }) => {
+	const { panel, attempts } = await openGenomeSource(page, await stepUp(page));
+	const button = panel.getByRole('button', { name: 'Confirm it is you' });
+	await button.click();
+	await page.getByRole('dialog', { name: 'Confirm it is you' }).getByRole('button', { name: 'Cancel' }).click();
+	await expect(panel.getByText('Confirmation was cancelled.')).toBeVisible();
+	await expect(panel.getByRole('alert')).toHaveCount(0);
+	await expect(button).toBeEnabled();
+	expect(attempts).toEqual([false]);
 });

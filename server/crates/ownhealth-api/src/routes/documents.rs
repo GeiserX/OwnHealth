@@ -369,10 +369,11 @@ pub async fn list_for(
         "d.profile_id = $1".to_string(),
         format!("({scope}) in ('{}')", readable.join("', '")),
     ];
-    wh.push("($3::text is null or d.doc_type = $3)".into());
+    wh.push("($2::text is null or d.doc_type = $2)".into());
     if fhir_newest {
         wh.push(FHIR_IMPORT.into());
     }
+    let emergency_text_filter = (with_text && perm.emergency.is_some()).then(|| wh.join(" and "));
     if q.is_some() {
         // page text is searchable only with read:documents_text; the filename always is
         wh.push(if with_text {
@@ -402,21 +403,41 @@ pub async fn list_for(
         format!("{EVIDENCE_AT} desc nulls last, d.created_at desc")
     };
     let sql = format!(
-        "select {COLS}, ({scope}) as access_scope, {EVIDENCE_AT}::date as evidence_day{snippet} \
+        "select {COLS}, d.reported_at, ({scope}) as access_scope, {EVIDENCE_AT}::date as evidence_day{snippet} \
          from document d where {} and ($4::text is null or true) \
-         order by {order} limit $2",
+         order by {order} limit $3",
         wh.join(" and ")
     );
-    let rows: Vec<PgRow> = sqlx::query(sqlx::AssertSqlSafe(sql))
+    // Use the search snapshot for the audit, including when the match query returns no rows.
+    let sql = match &emergency_text_filter {
+        Some(filter) => format!(
+            "select d.*, inspected.scopes as inspected_scopes from ( \
+               select array_agg(distinct ({scope})) as scopes from document d \
+               where {filter} and {text_ok} \
+                 and exists (select 1 from document_page pg where pg.document_id = d.id) \
+             ) inspected left join ({sql}) d on true order by {order}"
+        ),
+        None => sql,
+    };
+    let mut rows: Vec<PgRow> = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(perm.profile.id)
-        .bind(limit)
         .bind(doc_type)
+        .bind(limit)
         .bind(q)
         .fetch_all(&mut *conn)
         .await?;
     // Even an empty result can disclose that no readable page text matched the query.
     if with_text {
         perm.record_read(&["read:documents_text"]);
+    }
+    if let Some(row) = rows.first().filter(|_| emergency_text_filter.is_some()) {
+        let scopes: Option<Vec<String>> = row.try_get("inspected_scopes")?;
+        for scope in scopes.iter().flatten() {
+            perm.record_read(&[scope]);
+        }
+        if row.try_get::<Option<Uuid>, _>("id")?.is_none() {
+            rows.clear();
+        }
     }
     let docs: Vec<Uuid> = rows.iter().map(|row| row.try_get("id")).collect::<Result<_, _>>()?;
     let open = super::review::shown_per_document(&mut *conn, &perm, &docs).await?;
