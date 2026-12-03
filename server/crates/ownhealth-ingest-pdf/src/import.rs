@@ -1363,7 +1363,12 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
-    retract_document_facts(&mut *conn, document_id, "document moved to another profile").await?;
+    ownhealth_ingest_structured::retract::retract_for_document_move(
+        &mut *conn,
+        document_id,
+        "document moved to another profile",
+    )
+    .await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)

@@ -670,6 +670,7 @@ async fn import_with(
     .execute(&mut *conn)
     .await?;
     lock_versions(&mut *conn, profile.id).await?;
+    family::ancestors::lock_document_moves(conn, document_id).await?;
     let mut run = Run {
         profile,
         document_id,
@@ -1389,9 +1390,31 @@ impl Run<'_> {
         tail: &str,
         reference: &str,
     ) -> Result<bool> {
-        let (skip, previous) = self
-            .dedupe(&mut *conn, family::TABLE, tail, &e.resource, None, &mut checks)
-            .await?;
+        let src = self.src(reference, None);
+        let shared = member.deceased && family::ancestors::tagged(&e.resource);
+        let moved = if shared {
+            family::ancestors::moved_ancestor(conn, &src).await?
+        } else {
+            None
+        };
+        let (skip, previous) = match moved {
+            Some(_) => {
+                let held: bool = sqlx::query_scalar(
+                    "select exists (select 1 from review_item where document_id = $1 and profile_id = $2
+                     and status = 'open' and kind = 'fhir_unmapped' and payload->'src'->>'import_ref' = $3)",
+                )
+                .bind(self.document_id)
+                .bind(self.profile.id)
+                .bind(reference)
+                .fetch_one(&mut *conn)
+                .await?;
+                (held, None)
+            }
+            None => {
+                self.dedupe(conn, family::TABLE, tail, &e.resource, None, &mut checks)
+                    .await?
+            }
+        };
         if skip {
             self.skipped("duplicate");
             return Ok(false);
@@ -1403,9 +1426,10 @@ impl Run<'_> {
         };
         let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
-        let src = self.src(reference, None);
         if decision.auto {
-            if member.deceased && family::ancestors::tagged(&e.resource) {
+            if let Some(ancestor) = moved {
+                family::ancestors::relink_document_move(conn, ancestor, member, src, "import").await?;
+            } else if shared {
                 family::ancestors::create(conn, member, &SrcRef::New(src), "import", None).await?;
             } else {
                 family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
@@ -1668,10 +1692,23 @@ async fn accept_family_item(
     } else {
         member.normalized()?
     };
-    let src = SrcRef::New(held_src(payload, user_id)?);
     let shared_import = member.deceased && received.get("fhir").is_some_and(family::ancestors::tagged);
     ownhealth_core::access::lock_profile_for_update(&mut *conn, member.profile_id).await?;
     lock_versions(conn, member.profile_id).await?;
+    let source = held_src(payload, user_id)?;
+    if let Some(ancestor) = family::ancestors::moved_ancestor(conn, &source).await? {
+        let id = if shared_import {
+            family::ancestors::relink_document_move(conn, ancestor, &member, source, "person").await?
+        } else {
+            // A reviewer who marks the relative living leaves the shared record and creates a local one.
+            family::ancestors::discard_document_move(conn, ancestor, &source).await?;
+            family::add(conn, &member, &SrcRef::New(source), "person", None, None)
+                .await?
+                .id
+        };
+        return Ok(vec![id]);
+    }
+    let src = SrcRef::New(source);
     let version = held_version(conn, item, user_id, family::TABLE, received.get("fhir"), None, edited).await?;
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),

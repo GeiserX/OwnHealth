@@ -707,6 +707,14 @@ async fn dismiss(
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
     let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
+    let moved_source = if item.kind == "fhir_unmapped" && item.payload["projection"] == "family_member" {
+        if let Some(profile) = item.profile_id {
+            ownhealth_core::access::lock_profile_for_update(&mut tx, profile).await?;
+        }
+        serde_json::from_value::<ownhealth_core::provenance::SrcIn>(item.payload["src"].clone()).ok()
+    } else {
+        None
+    };
     review::dismiss(
         &mut tx,
         item_id,
@@ -714,6 +722,11 @@ async fn dismiss(
         reason.as_deref(),
     )
     .await?;
+    if let Some(source) = moved_source
+        && let Some(ancestor) = ownhealth_core::family::ancestors::moved_ancestor(&mut tx, &source).await?
+    {
+        ownhealth_core::family::ancestors::discard_document_move(&mut tx, ancestor, &source).await?;
+    }
     audit(&mut tx, principal, &item, "review_dismiss").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
     tx.commit().await?;

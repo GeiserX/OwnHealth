@@ -32,6 +32,21 @@ pub fn retract_document_facts<'c>(
     document_id: Uuid,
     reason: &'c str,
 ) -> BoxFuture<'c, Result<Value>> {
+    retract_facts(conn, document_id, false, reason)
+}
+
+/// Like a retraction, but keep the accepted shared relatives available to this document's re-import.
+pub async fn retract_for_document_move(conn: &mut PgConnection, document: Uuid, reason: &str) -> Result<()> {
+    retract_facts(conn, document, true, reason).await?;
+    Ok(())
+}
+
+fn retract_facts<'c>(
+    conn: &'c mut PgConnection,
+    document_id: Uuid,
+    moving: bool,
+    reason: &'c str,
+) -> BoxFuture<'c, Result<Value>> {
     Box::pin(async move {
         // Wait for a running CGM or Garmin import so its readings are retracted too.
         lock_export_of(&mut *conn, document_id).await?;
@@ -51,26 +66,27 @@ pub fn retract_document_facts<'c>(
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
         tables.sort_unstable();
         for table in tables {
-            let direct = if table == "observation" {
-                " or f.document_id = $1"
+            let ids = if table == family::TABLE {
+                family::retract_document_members(&mut *conn, document_id, moving, reason).await?
             } else {
-                ""
-            };
-            let sql = format!(
-                "select f.id from {table} f left join src s on s.id = f.src_id \
-                 where (s.document_id = $1{direct}) and f.status in ('current', 'provisional') order by f.id"
-            );
-            let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
-                .bind(document_id)
-                .fetch_all(&mut *conn)
-                .await?;
-            for id in &ids {
-                if table == family::TABLE {
-                    family::retract(&mut *conn, *id, reason).await?;
+                let direct = if table == "observation" {
+                    " or f.document_id = $1"
                 } else {
+                    ""
+                };
+                let sql = format!(
+                    "select f.id from {table} f left join src s on s.id = f.src_id
+                     where (s.document_id = $1{direct}) and f.status in ('current', 'provisional') order by f.id"
+                );
+                let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
+                    .bind(document_id)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                for id in &ids {
                     lifecycle::retract(&mut *conn, table, *id, reason).await?;
                 }
-            }
+                ids
+            };
             let ids: Vec<Value> = ids.iter().map(|i| json!(i.to_string())).collect();
             if table == "observation" {
                 observations = ids;
