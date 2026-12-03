@@ -540,12 +540,15 @@ async fn an_export_does_not_cite_the_link_for_a_correction_from_another_profile(
         let family = ndjson(&read(&mut zip, "fhir/FamilyMemberHistory.ndjson")?)?;
         assert_eq!(family.len(), 1);
         assert_eq!(family[0]["name"], "Corrected Rivera");
-        assert_eq!(family[0]["meta"]["source"], expected, "{family:?}");
         if profile == sam {
-            let raw = read(&mut zip, "fhir/Provenance.ndjson").unwrap_or_default();
-            let false_citation = format!("urn:ownhealth:src:{}", sam_link.src_id);
-            assert!(!std::str::from_utf8(&raw)?.contains(&false_citation));
+            let provenance = ndjson(&read(&mut zip, "fhir/Provenance.ndjson")?)?;
+            let source = provenance
+                .iter()
+                .find(|p| p["extension"][0] == json!({"url": "urn:ownhealth:src", "valueString": sam_link.src_id}))
+                .expect("Sam's link source");
+            assert_eq!(source["target"], json!([{"reference": format!("Patient/{sam}")}]));
         }
+        assert_eq!(family[0]["meta"]["source"], expected, "{family:?}");
     }
     Ok(())
 }
