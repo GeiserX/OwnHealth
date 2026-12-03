@@ -1906,6 +1906,13 @@ async fn unlinked_note(a: &App) -> anyhow::Result<Uuid> {
 #[tokio::test]
 async fn note_list_counts_only_quotes_that_the_reader_can_open() -> R {
     let a = app().await?;
+    ownhealth_core::access::set_genome_switches(
+        &mut *a.rt.pool.acquire().await?,
+        a.family.profile("alex"),
+        Some(true),
+        None,
+    )
+    .await?;
     grant_caregiver_without_sensitive(&a).await?;
     let unlinked_id = unlinked_note(&a).await?;
     let mut linked_ids = Vec::new();
@@ -1985,6 +1992,13 @@ fn quote_payload(src_id: &str) -> Value {
 #[tokio::test]
 async fn quote_writes_hide_unreadable_and_inactive_document_sources() -> R {
     let a = app().await?;
+    ownhealth_core::access::set_genome_switches(
+        &mut *a.rt.pool.acquire().await?,
+        a.family.profile("alex"),
+        Some(true),
+        None,
+    )
+    .await?;
     grant_guardian_without_sensitive(&a).await?;
     let uri = "/profiles/alex/notes";
     let unlinked_id = unlinked_note(&a).await?;
@@ -3394,6 +3408,7 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
         {"text": "region", "x0": 60, "top": 11, "x1": 85, "bottom": 19},
         {"text": "Synthetic", "x0": 11, "top": 41, "x1": 55, "bottom": 49},
         {"text": "excerpt.", "x0": 60, "top": 40, "x1": 85, "bottom": 50},
+        {"text": "142", "x0": 11, "top": 61, "x1": 33, "bottom": 69},
         {"text": "Invisible", "x0": 70, "top": 51, "x1": 95, "bottom": 59, "hidden": "tiny"}
     ]});
     let hash = a.rt.blobs.put_bytes(
@@ -3412,13 +3427,14 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
     let payload = |bbox: [i32; 4], quoted_text: &str| {
         json!({
             "kind": "note", "body": "Synthetic note", "reason": "Corrected quote",
-            "quotes": [{"src_id": src_id, "page_no": 1, "bbox": bbox, "quoted_text": quoted_text}]
+            "quotes": [{"src_id": src_id, "page_no": 1, "bbox": bbox, "quoted_text": quoted_text, "clipped": quoted_text != "excerpt."}]
         })
     };
     for (bbox, quote) in [
         ([10, 10, 90, 20], "Synthetic excerpt."),
         ([10, 39, 80, 60], "Synthetic excerpt."),
         ([10, 39, 100, 60], "Invisible"),
+        ([10, 60, 35, 70], "42"),
     ] {
         // Creation accepts the same quote shape, without a correction reason.
         let mut create = payload(bbox, quote);
@@ -3430,16 +3446,23 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     }
     let bbox = [10, 39, 90, 51];
+    let mut create = payload(bbox, "excerpt.");
+    create.as_object_mut().expect("object").shift_remove("reason");
+    let (status, body) = req_as(&a, "alex", Method::POST, "/profiles/alex/notes", Some(create)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["quotes"][0]["quoted_text"], "excerpt.");
+    assert_eq!(body["quotes"][0]["clipped"], true);
     let (status, body) = req_as(
         &a,
         "alex",
         Method::POST,
         &path(),
-        Some(payload(bbox, "Synthetic excerpt.")),
+        Some(payload(bbox, "Synthetic   excerpt.")),
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["quotes"][0]["quoted_text"], "Synthetic excerpt.");
+    assert_eq!(body["quotes"][0]["clipped"], false);
     assert_eq!(body["quotes"][0]["bbox"], json!([10.0, 39.0, 90.0, 51.0]));
     Ok(())
 }
@@ -3586,5 +3609,50 @@ async fn clinical_history_batches_successor_visibility() -> R {
         };
         assert_eq!(row["status_reason"], reason, "{row}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn note_quote_locks_its_document_until_the_note_commits() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteIn, add_note};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let a = app().await?;
+    let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let src_id: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(note_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let profile_id = a.family.profile("alex");
+    let user_id = a.family.user("alex");
+    let principal = Principal::session(user_id, a.family.household_id);
+    let input: NoteIn = serde_json::from_value(json!({
+        "profile_id": profile_id, "kind": "note", "body": "Synthetic note with evidence",
+        "quotes": [{"src_id": src_id, "page_no": 1, "quoted_text": "Synthetic excerpt."}]
+    }))?;
+    let src = SrcRef::New(SrcIn::manual(Some(user_id)));
+    let mut writer = a.rt.pool.begin().await?;
+    let perm = effective_permission(&mut writer, &principal, profile_id).await?;
+    let saved = add_note(&mut writer, &a.rt.blobs, &perm, &input, &src, None).await?;
+    assert_eq!(saved.quotes.len(), 1);
+
+    // FOR NO KEY UPDATE conflicts with the resolver's share lock, but not with the foreign key's
+    // key-share lock. A second transaction must be able to acquire it as soon as the note commits.
+    let update_lock = "select id from document where id = $1 for no key update nowait";
+    let result = sqlx::query_scalar::<_, Uuid>(update_lock)
+        .bind(doc_id)
+        .fetch_one(&a.rt.pool)
+        .await;
+    assert!(
+        matches!(&result, Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("55P03")),
+        "the quote transaction must hold the document: {result:?}"
+    );
+    writer.commit().await?;
+    let unlocked: Uuid = sqlx::query_scalar(update_lock)
+        .bind(doc_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(unlocked, doc_id);
     Ok(())
 }

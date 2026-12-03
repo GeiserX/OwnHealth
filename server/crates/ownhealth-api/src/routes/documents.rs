@@ -35,7 +35,9 @@ use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, ProfileRef, effective_permission, lock_own_permission, require};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
-use ownhealth_core::documents::{document_is_sensitive, scope_for, scope_sql, sensitive_document_sql};
+use ownhealth_core::documents::{
+    document_is_sensitive, may_read_genome_document, scope_for, scope_sql, sensitive_document_sql,
+};
 pub use ownhealth_core::documents::{document_scope, file_opens};
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
 use ownhealth_core::{Error, Runtime};
@@ -262,11 +264,18 @@ pub async fn visible_document(
     let doc_type = json_row.get("doc_type").and_then(Value::as_str);
     let cgm = json_row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
     let doc_scope = scope_for(doc_type, cgm);
-    for scope in [Some(doc_scope), scope_extra].into_iter().flatten() {
+    let scopes = [Some(doc_scope), scope_extra];
+    for scope in scopes.into_iter().flatten() {
         if !perm.has(scope) {
             return Err(Error::access_denied("insufficient_scope", format!("This needs {scope}.")).into());
         }
-        perm.record_read(&[scope]);
+    }
+    if content && doc_scope == "read:genome" && !may_read_genome_document(&mut *conn, &perm).await? {
+        return Err(Error::access_denied(
+            "insufficient_scope",
+            "Permission to read unfiltered genome content is required.",
+        )
+        .into());
     }
     if content && !perm.may_read_sensitive(doc_scope) && document_is_sensitive(&mut *conn, document_id).await? {
         return Err(Error::access_denied(
@@ -274,6 +283,9 @@ pub async fn visible_document(
             "This document holds sensitive results; it needs read:sensitive.",
         )
         .into());
+    }
+    for scope in scopes.into_iter().flatten() {
+        perm.record_read(&[scope]);
     }
     Ok(Doc {
         row: json_row,
@@ -320,12 +332,9 @@ pub async fn list_for(
         )
         .into());
     }
-    perm.record_read(&readable);
     let q = q.filter(|q| !q.is_empty());
     let with_text = q.is_some() && perm.has("read:documents_text");
-    if with_text {
-        perm.record_read(&["read:documents_text"]);
-    }
+    let genome_text = with_text && perm.has("read:genome") && may_read_genome_document(&mut *conn, &perm).await?;
     // without read:sensitive, the page text of a sensitive document neither matches nor is quoted,
     // the rule visible_document applies to its file, renders and words
     let scope = scope_sql();
@@ -335,7 +344,7 @@ pub async fn list_for(
         .filter(|scope| perm.may_read_sensitive(scope))
         .collect();
     let text_ok = format!(
-        "(({scope}) in ('{}') or not {})",
+        "((({scope}) <> 'read:genome' or {genome_text}) and (({scope}) in ('{}') or not {}))",
         sensitive.join("', '"),
         sensitive_document_sql("d.id"),
     );
@@ -376,7 +385,7 @@ pub async fn list_for(
         format!("{EVIDENCE_AT} desc nulls last, d.created_at desc")
     };
     let sql = format!(
-        "select {COLS}, {EVIDENCE_AT}::date as evidence_day{snippet} \
+        "select {COLS}, ({scope}) as access_scope, {EVIDENCE_AT}::date as evidence_day{snippet} \
          from document d where {} and ($4::text is null or true) \
          order by {order} limit $2",
         wh.join(" and ")
@@ -400,6 +409,10 @@ pub async fn list_for(
         } else {
             None
         };
+        perm.record_read(&[row.try_get("access_scope")?]);
+        if snip.is_some() {
+            perm.record_read(&["read:documents_text"]);
+        }
         let hide = card_rows_hidden(&mut *conn, &j, &perm).await?;
         let mut item = summary(&j, snip, &perm, open.get(doc).copied().unwrap_or(0), hide);
         // the day this document counts as `done` evidence from: its collection day, else its report
