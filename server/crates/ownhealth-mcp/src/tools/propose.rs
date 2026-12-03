@@ -670,7 +670,7 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
                 "grounding",
                 false,
                 "not_grounded",
-                Some("document not found on this profile"),
+                Some(super::page::DOCUMENT_UNAVAILABLE),
             )),
             Some(d) if d.pages.is_some_and(|n| n != 0 && row.page > i64::from(n)) => {
                 checks.push(check(

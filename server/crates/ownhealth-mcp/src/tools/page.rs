@@ -72,10 +72,12 @@ value against this same word layer and a person reviews it.",
     read_only: true,
 };
 
+pub(super) const DOCUMENT_UNAVAILABLE: &str = "No document with that id is available to this token.";
+
 fn unknown() -> ToolError {
     ToolError::fix(
         "unknown",
-        "No document with that id is available to this token.",
+        DOCUMENT_UNAVAILABLE,
         "Use a doc_id from list_pending_documents.",
     )
 }
