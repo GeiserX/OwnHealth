@@ -29,7 +29,7 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let dialog = $state<HTMLDialogElement>();
-	let opened = $state<{ url: string; filename: string; preview: boolean } | null>(null);
+	let opened = $state<{ url: string; filename: string; preview: 'frame' | 'image' | null } | null>(null);
 	let destroyed = false;
 
 	function release() {
@@ -68,13 +68,14 @@
 			}
 			const { blob, filename } = await withStepUp(() => requestDocumentFile(documentId, fallbackName));
 			if (!current()) return;
-			// The server's sandbox header does not follow a Blob URL. Display only PDF and inert
-			// text, and use a download for every other type.
+			// The server's sandbox header does not follow a Blob URL. Use an img for raster scans
+			// and frame only PDFs and inert text.
 			const type = blob.type.split(';')[0];
-			const previewType = type === 'application/pdf' ? type
+			const scan = !genome && ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(type);
+			const previewType = scan || type === 'application/pdf' ? type
 				: type === 'application/json' || type === 'text/plain' ? 'text/plain;charset=utf-8' : null;
 			const url = URL.createObjectURL(blob.slice(0, blob.size, previewType ?? 'application/octet-stream'));
-			opened = { url, filename, preview: previewType !== null };
+			opened = { url, filename, preview: scan ? 'image' : previewType ? 'frame' : null };
 		} catch (e) {
 			if (current() && !(e instanceof ApiError && e.code === 'step_up_required')) error = errText(e);
 		} finally {
@@ -100,7 +101,11 @@
 			<a class="btn sm" href={opened.url} download={opened.filename}>{t('genome_document_download')}</a>
 			<button class="btn sm" type="button" onclick={() => dialog?.close()}>{t('h1_close')}</button>
 		</header>
-		{#if opened.preview}<iframe title={opened.filename} src={opened.url}></iframe>{/if}
+		{#if opened.preview === 'image'}
+			<img alt={opened.filename} src={opened.url} />
+		{:else if opened.preview === 'frame'}
+			<iframe title={opened.filename} src={opened.url}></iframe>
+		{/if}
 	</dialog>
 {/if}
 
@@ -121,5 +126,6 @@
 	.document-view::backdrop { background: rgb(0 0 0 / 55%); }
 	header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
 	header strong { flex: 1; overflow-wrap: anywhere; }
+	img { display: block; max-width: 100%; max-height: 70vh; margin: 0 auto; }
 	iframe { display: block; width: 100%; height: 70vh; border: 0; color-scheme: dark; }
 </style>
