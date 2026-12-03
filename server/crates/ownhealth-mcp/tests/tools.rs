@@ -867,6 +867,42 @@ async fn get_source_text_of_a_pending_page_needs_every_category_and_the_genome_s
 }
 
 #[tokio::test]
+async fn genomic_page_refuses_missing_scopes_before_consent() -> R {
+    use ownhealth_core::access::{Principal, effective_permission, set_genome_switches, today};
+    use ownhealth_mcp::gate::{PageRefusal, genome_gate, page_refusal};
+
+    let w = world().await?;
+    let profile = w.pid("alex");
+    let mut conn = w.conn().await?;
+    sqlx::query("update document set doc_type = 'genomics' where id = $1")
+        .bind(w.doc_id)
+        .execute(&mut *conn)
+        .await?;
+    set_genome_switches(&mut conn, profile, None, Some(true)).await?;
+    let mut principal = Principal::session(w.family.user("alex"), w.family.household_id);
+    for (scope, label) in [
+        ("read:genome", "genome"),
+        ("read:genome_raw", "genome_raw"),
+        ("read:sensitive", "sensitive"),
+    ] {
+        principal.scopes = without(&[scope]);
+        let perm = effective_permission(&mut conn, &principal, profile).await?;
+        let gate = genome_gate(&perm, today(), 18);
+        let refusal = page_refusal(&mut conn, &perm, gate, w.doc_id, 1).await?;
+        assert_eq!(refusal, Some(PageRefusal::Scope(vec![label.into()])));
+    }
+    set_genome_switches(&mut conn, profile, None, Some(false)).await?;
+    principal.scopes = all();
+    let perm = effective_permission(&mut conn, &principal, profile).await?;
+    let gate = genome_gate(&perm, today(), 18);
+    assert_eq!(
+        page_refusal(&mut conn, &perm, gate, w.doc_id, 1).await?,
+        Some(PageRefusal::Sensitive)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_source_text_of_a_minors_pending_page_is_withheld() -> R {
     let w = world().await?;
     let lucia = w.pid("lucia");

@@ -554,6 +554,17 @@ pub async fn page_refusal(
         return Ok(Some(PageRefusal::Foreign));
     }
     if doc_scope == "read:genome" {
+        let missing: Vec<_> = ["read:genome", "read:genome_raw"]
+            .into_iter()
+            .filter(|scope| !perm.has(scope))
+            .map(scope_label)
+            .collect();
+        if !missing.is_empty() {
+            return Ok(Some(PageRefusal::Scope(missing)));
+        }
+        if !perm.may_read_sensitive("read:genome") {
+            return Ok(Some(PageRefusal::Scope(vec![scope_label("read:sensitive")])));
+        }
         if gate.minor {
             return Ok(Some(PageRefusal::Minor));
         }
