@@ -672,11 +672,8 @@ async fn import_inner(
             .await?;
         }
     } else {
-        let pages: BTreeSet<_> = pending
-            .iter()
-            .map(|(_, row, _)| row.page_no)
-            .filter(|page| ocr_in.is_none() || ocr_set.contains(page))
-            .collect();
+        // The expected-test list belongs to the entire report, even during a partial OCR pass.
+        let pages: BTreeSet<_> = pending.iter().map(|(_, row, _)| row.page_no).collect();
         if !pages.is_empty() {
             pending_document(&mut *conn, &doc, &pages.into_iter().collect::<Vec<_>>(), "no_table").await?;
             if !summary.reasons.contains_key("pending_document") {
