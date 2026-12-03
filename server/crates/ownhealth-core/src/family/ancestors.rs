@@ -547,6 +547,11 @@ async fn correct_moved_facts(
     .bind(link)
     .fetch_one(&mut *conn)
     .await?;
+    // Optional fields disappear from the projection when a reviewer clears them.
+    latest
+        .as_object_mut()
+        .ok_or_else(unknown)?
+        .retain(|field, _| before.get(field).is_none() || after.get(field).is_some());
     for (field, value) in after.as_object().ok_or_else(unknown)? {
         if before[field] != *value {
             latest[field] = value.clone();
