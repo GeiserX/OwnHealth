@@ -1100,6 +1100,17 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                     None
                 }
             },
+            // a JSON fraction has already passed through f64 and may have lost digits
+            // (0.99999999999999999 reads as 1), so only whole numbers are taken as numbers
+            Some(Value::Number(n)) if !(n.is_i64() || n.is_u64()) => {
+                err(
+                    "decimal_type",
+                    field,
+                    "Input should be a string or a whole number: send a decimal bound as text",
+                    Value::Number(n.clone()),
+                );
+                None
+            }
             Some(Value::Number(n)) => match n.to_string().parse::<Decimal>() {
                 Ok(d) => Some(d),
                 Err(_) => {
@@ -1379,22 +1390,17 @@ async fn manual_observation(
             correct_observation(&mut tx, &previous, obs, &src, reason, user_id, body.effective_precision).await?
         }
         None => {
-            // the same fact already stored (as level 3 finds it for an import): cite this entry as one
-            // more source of it, instead of storing a second copy. Only a current row of the same
-            // precision that the caller may read is reused; anything else is stored as before.
-            let time_known = body.effective_precision == EffectivePrecision::Exact;
-            let same = match ownhealth_core::dedup::match_observation(&mut tx, &obs, None, time_known).await? {
-                ownhealth_core::dedup::ObservationMatch::Same { observation_id } => {
-                    get_observation(&mut tx, observation_id).await?.filter(|row| {
+            // the same entry already stored exactly as typed (a result saved twice): cite this entry as
+            // one more source of that row instead of storing a copy. Only a current row the caller may
+            // read is reused; another time, precision, range or flag is a new fact, stored as before.
+            let same =
+                ownhealth_core::dedup::same_manual_observations(&mut tx, &obs, body.effective_precision.as_str())
+                    .await?
+                    .into_iter()
+                    .find(|row| {
                         let scope = category_scope(&row.category);
-                        row.status == "current"
-                            && row.effective_precision == body.effective_precision.as_str()
-                            && perm.has(scope)
-                            && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
-                    })
-                }
-                _ => None,
-            };
+                        perm.has(scope) && (row.sensitivity.is_empty() || perm.may_read_sensitive(scope))
+                    });
             match same {
                 Some(row) => {
                     let src_id = create_src(&mut tx, &src_in).await?;
@@ -1429,16 +1435,20 @@ async fn manual_observation(
             .flatten();
         let lang = lang.filter(|l| !l.is_empty()).unwrap_or_else(|| "es".into());
         let text: String = note.chars().take(4000).collect();
+        // the note belongs to the observation, so it attaches to the observation's own source: for a
+        // linked entry that is the stored row's, not the new entry's
+        let attach_to = if linked { &row.src_id } else { &committed.src_id };
         sqlx::query(
             "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id, sensitivity) \
-             values ($1, 'journal', 'person', $2, $3, $4, $5, $6, $4, $7)",
+             values ($1, 'journal', 'person', $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(perm.profile.id)
         .bind(user_id)
         .bind(&lang)
-        .bind(&committed.src_id)
+        .bind(attach_to)
         .bind(text)
         .bind(effective_at)
+        .bind(&committed.src_id)
         .bind(&row.sensitivity)
         .execute(&mut *tx)
         .await?;
@@ -1465,8 +1475,10 @@ async fn manual_observation(
         "effective_at": pydantic_datetime_utc(&row.effective_at),
     });
     if linked {
-        // the stored observation, now with this entry as one more source
+        // the stored observation, now with this entry as one more source: nothing new was created, so
+        // the id is not this request's to undo
         out["linked"] = json!(true);
+        return Ok((StatusCode::OK, Json(out)));
     }
     Ok((StatusCode::CREATED, Json(out)))
 }

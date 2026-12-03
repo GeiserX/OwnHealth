@@ -446,6 +446,8 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
 }
 
 /// Commit one typed value. `corrects` names the observation this one replaces (with `reason`).
+/// A value already stored exactly as typed is linked instead of stored again; the caller must have
+/// checked that it may read the profile's observations, as this writer does not filter by scope.
 pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservation<'_>) -> Result<Committed> {
     let previous = if let Some(id) = m.corrects {
         Some(
@@ -482,37 +484,24 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
         ..SrcIn::manual(Some(m.user_id))
     };
     let src = SrcRef::New(src_in.clone());
+    // a note on a linked entry attaches to the stored row's source, where readers look for it
+    let mut attach_to = None;
     let committed = match m.corrects {
         Some(old) => {
             let reason = m.reason.filter(|r| !r.is_empty()).unwrap_or("corrected");
             supersede_observation(&mut *conn, old, &obs, &src, "person", reason, Some(m.user_id)).await?
         }
         None => {
-            // the same fact already stored: cite this entry as one more source, as an import does.
-            // A value stored at midnight UTC reads as date-only, as the matcher reads stored rows.
-            // Only a current row stored with the same (unspecified) precision is reused.
-            let time_known = m.effective_at.with_timezone(&Utc).time() != chrono::NaiveTime::MIN;
-            let same = match ownhealth_core::dedup::match_observation(&mut *conn, &obs, None, time_known).await? {
-                ownhealth_core::dedup::ObservationMatch::Same { observation_id } => {
-                    ownhealth_core::observations::get_observation(&mut *conn, observation_id)
-                        .await?
-                        .filter(|row| {
-                            row.status == "current"
-                                && row.effective_precision
-                                    == ownhealth_core::observations::EffectivePrecision::Unspecified.as_str()
-                        })
-                        .map(|row| row.id)
-                }
-                _ => None,
-            };
-            match same {
-                Some(observation_id) => {
+            // the same entry already stored exactly as typed: cite this entry as one more source of
+            // that row instead of storing a copy. This writer stores with no stated precision.
+            let unspecified = ownhealth_core::observations::EffectivePrecision::Unspecified.as_str();
+            let same = ownhealth_core::dedup::same_manual_observations(&mut *conn, &obs, unspecified).await?;
+            match same.into_iter().next() {
+                Some(row) => {
                     let src_id = ownhealth_core::provenance::create_src(&mut *conn, &src_in).await?;
-                    ownhealth_core::dedup::link_observation(&mut *conn, observation_id, &src_id, None).await?;
-                    Committed {
-                        id: observation_id,
-                        src_id,
-                    }
+                    ownhealth_core::dedup::link_observation(&mut *conn, row.id, &src_id, None).await?;
+                    attach_to = Some(row.src_id);
+                    Committed { id: row.id, src_id }
                 }
                 None => {
                     commit_observation(
@@ -539,14 +528,15 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
         let body: String = note.chars().take(4000).collect();
         sqlx::query(
             "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, effective_at, src_id) \
-             values ($1, 'journal', 'person', $2, $3, $4, $5, $6, $4)",
+             values ($1, 'journal', 'person', $2, $3, $4, $5, $6, $7)",
         )
         .bind(m.profile_id)
         .bind(m.user_id)
         .bind(&lang)
-        .bind(&committed.src_id)
+        .bind(attach_to.as_ref().unwrap_or(&committed.src_id))
         .bind(body)
         .bind(m.effective_at)
+        .bind(&committed.src_id)
         .execute(conn)
         .await?;
     }

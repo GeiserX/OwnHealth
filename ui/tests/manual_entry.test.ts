@@ -402,3 +402,10 @@ test('a typed number is sent as typed, its comparator apart', () => {
 	assert.ok(text);
 	assert.equal(manualValueToSend('Negativo', text), 'Negativo');
 });
+
+test('a range cleared during a save leaves no draft behind', () => {
+	const baseline: Fields = { ref_mode: 'number', ref_low: '', ref_high: '', ref_text: '' };
+	const submitted: Fields = { ...baseline, ref_mode: 'text', ref_text: '<5' };
+	const typed: Fields = { ...submitted, ref_text: '' };
+	assert.equal(draftAfterSave(submitted, typed, baseline), undefined);
+});
