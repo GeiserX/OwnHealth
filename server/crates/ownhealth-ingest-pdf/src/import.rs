@@ -333,10 +333,14 @@ async fn import_inner(
     }
 
     let lab = cls.doc_type == "lab_report";
-    let mut results = if lab { ext.results() } else { Vec::new() };
+    let mut results: Vec<_> = if lab {
+        ext.rows_with_locale("result").collect()
+    } else {
+        Vec::new()
+    };
     if ocr_in.is_some() {
         // the OCR pass routes only the pages it read; the text-layer pass routed the others
-        results.retain(|(_, r)| ocr_set.contains(&r.page_no));
+        results.retain(|(_, r, _)| ocr_set.contains(&r.page_no));
         let unread: Vec<i32> = ext
             .no_table_pages
             .iter()
@@ -404,7 +408,7 @@ async fn import_inner(
     let normalize = normalizer();
 
     let mut normalized: Vec<(f64, f64, &Row, ObservationIn, Vec<Check>)> = Vec::new();
-    for (spec, row) in &results {
+    for (spec, row, locale) in &results {
         let row_in = RowIn {
             profile_id: profile.id,
             printed_name: row.text("name"),
@@ -413,7 +417,7 @@ async fn import_inner(
             printed_range: Some(row.text("ref_range")).filter(|s| !s.is_empty()),
             printed_flag: Some(row.text("flag")).filter(|s| !s.is_empty()),
             effective_at,
-            lang: ext.locale(),
+            lang: locale,
             specimen: row.specimen.as_deref(),
             provider: provider.as_deref(),
             loinc: None,
@@ -592,8 +596,8 @@ async fn import_inner(
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
-    for row in ext.pending() {
-        let group = alias_group(&mut *conn, row, ext.locale()).await?;
+    for (_, row, locale) in ext.rows_with_locale("pending") {
+        let group = alias_group(&mut *conn, row, locale).await?;
         sqlx::query(
             "insert into expected_test (report_document_id, printed_name, alias_group, reason) values ($1, $2, $3, $4)",
         )

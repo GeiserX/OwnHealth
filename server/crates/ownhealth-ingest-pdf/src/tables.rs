@@ -945,6 +945,10 @@ impl RowAlignment {
 }
 
 static NUMERIC_CELL: LazyLock<Regex> = LazyLock::new(|| rx(r"^[<>≤≥=]{0,2}\s*[-+]?\d+(?:[.,']\d+)*\*{0,2}$"));
+fn is_numeric_or_titre(text: &str) -> bool {
+    NUMERIC_CELL.is_match(text) || ownhealth_normalize::parse_titre(text).is_some()
+}
+
 static RANGE_START: LazyLock<Regex> =
     LazyLock::new(|| rx(r"^\(?\s*(?:[<>≤≥=]{1,2}\s*[-+]?\d|[-+]?\d[\d.,]*\s*(?:[-–—]|\ba\b)\s*[-+]?\d)"));
 static REPORT_FOOTER: LazyLock<Regex> = LazyLock::new(|| {
@@ -986,7 +990,7 @@ fn row_alignment(i: usize, line: &[PWord]) -> Option<RowAlignment> {
         };
         let end = start + count;
         let Some(head) = line.get(start..end) else { continue };
-        if !NUMERIC_CELL.is_match(&text_of(head)) {
+        if !is_numeric_or_titre(&text_of(head)) {
             continue;
         }
         let end = if is_split_titre(&line[start..], count) {
@@ -1019,7 +1023,7 @@ fn row_alignment(i: usize, line: &[PWord]) -> Option<RowAlignment> {
 fn numeric_result_unit(words: &[PWord], cols: &Region, spec: &TableSpec) -> Option<String> {
     let parts = assign(words, cols);
     let (value, inline_unit, _, _) = split_value(part(&parts, "value"), spec);
-    if !NUMERIC_CELL.is_match(&text_of(&value)) {
+    if !is_numeric_or_titre(&text_of(&value)) {
         return None;
     }
     let unit = text_of(if has_part(&parts, "unit") {
@@ -1063,13 +1067,33 @@ pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64
         cols.push(("ref_range".into(), range_x));
     }
     let value_right = aligned.iter().map(|a| a.value_right).fold(f64::NEG_INFINITY, f64::max);
-    if let Some(unit_x) = aligned
+    let unit_x = aligned
         .iter()
         .filter_map(|a| a.unit_x)
         .filter(|x| x - COL_MARGIN >= value_right)
-        .min_by(f64::total_cmp)
-    {
-        cols.push(("unit".into(), unit_x));
+        .min_by(f64::total_cmp);
+    let shared_range_fits = range_x - COL_MARGIN >= value_right;
+    let shared_unit_fits = unit_x.is_none_or(|x| x <= range_x);
+    if !shared_range_fits || !shared_unit_fits {
+        // The seeds look aligned but their cells overlap when projected onto common
+        // boundaries. Keep the seeded rows with their own bounds and skip extrapolation.
+        let rows = aligned
+            .into_iter()
+            .flat_map(|seed| {
+                let mut cols = vec![("name".into(), seed.name_x), ("value".into(), seed.value_x)];
+                if let Some(x) = seed.unit_x {
+                    cols.push(("unit".into(), x));
+                }
+                if let Some(x) = seed.range_x {
+                    cols.push(("ref_range".into(), x));
+                }
+                rows_in_region(&lines[seed.line..=seed.line], &cols, spec, page.page_no, true).0
+            })
+            .collect::<Vec<_>>();
+        return (!rows.is_empty()).then_some(rows);
+    }
+    if let Some(x) = unit_x {
+        cols.push(("unit".into(), x));
     }
 
     // Read rows with the same name alignment, including ambiguous results bracketed by
@@ -1150,6 +1174,30 @@ pub fn extract_unlabelled(page: &PageModel, spec: &TableSpec, before: Option<f64
     (!rows.is_empty()).then_some(rows)
 }
 
+// A date in the value column of a known qualitative test still needs review.
+fn ordinal_date_cell(parts: &Parts) -> bool {
+    parse_date(&text_of(part(parts, "value"))).is_some()
+        && {
+            let name = ownhealth_normalize::tables::fold(&text_of(part(parts, "name")));
+            ownhealth_normalize::tables::aliases()
+                .get(&name)
+                .is_some_and(|aliases| {
+                    aliases.iter().any(|a| {
+                        ownhealth_normalize::tables::codes_by_group()
+                            .get(&a.alias_group)
+                            .is_some_and(|codes| codes.iter().any(|c| matches!(c.scale.as_str(), "Ord" | "Nom")))
+                    })
+                })
+        }
+        && !is_metadata(&text_of(
+            &parts
+                .iter()
+                .filter(|(kind, _)| kind != "value" && kind != "annotation")
+                .flat_map(|(_, words)| words.iter().cloned())
+                .collect::<Vec<_>>(),
+        ))
+}
+
 fn rows_in_region(
     segs: &[Vec<PWord>],
     cols: &Region,
@@ -1165,6 +1213,10 @@ fn rows_in_region(
         let line_text = text_of(seg);
         let folded = fold(&line_text);
         let txt = strip(&folded);
+        // Page numbering can sit between two results in a headed table.
+        if !implicit_columns && txt.starts_with("pagina ") {
+            continue;
+        }
         if is_stop(txt, spec) {
             break;
         }
@@ -1210,7 +1262,7 @@ fn rows_in_region(
             && NUMERIC_CELL.is_match(&text_of(value))
             && ownhealth_normalize::to_ucum(&text_of(part(&parts, "unit"))).as_deref() == Some("s")
             && RANGE_START.is_match(&fold(&text_of(part(&parts, "ref_range"))));
-        if is_metadata(&row_text) && !patient_time {
+        if is_metadata(&row_text) && !patient_time && (implicit_columns || !ordinal_date_cell(&parts)) {
             continue;
         }
         if implicit_columns {
