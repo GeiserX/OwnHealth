@@ -40,6 +40,8 @@
 
 	const items = $derived(doc.data?.items ?? []);
 	const hidden = $derived(doc.data?.hidden ?? []);
+	// rows whose rule id the Technical details list as text (lab rows name their rule elsewhere)
+	const ruled = $derived([...items, ...hidden].filter((i) => i.rule && i.area !== 'lab'));
 	const TITLES = { again: 'due_g_again', open: 'due_g_open', done: 'due_g_done', na: 'due_g_na' } as const;
 	const groups = $derived(dueGroups(items).map((g) => ({ ...g, title: t(TITLES[g.id]) })));
 	const ICON: Record<string, string> = {
@@ -258,6 +260,12 @@
 			{#if d.rules}<span>{t('due_rules')} <span class="mono">{d.rules}</span></span>{/if}
 			<span>{t('due_asof')} <span class="num">{d.as_of}</span></span>
 		</div>
+		<!-- the rule behind each row, readable by keyboard, touch and screen reader, not only on hover -->
+		{#if ruled.length}
+			<div class="tech-row">
+				{#each ruled as i (i.key)}<span>{i.title ?? i.key}: <span class="mono">{tf('h1_src_rule', { rule: i.rule })}</span></span>{/each}
+			</div>
+		{/if}
 	</details>
 {/if}
 
