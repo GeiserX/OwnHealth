@@ -1155,6 +1155,73 @@ async fn a_date_only_correction_judges_the_result_at_the_new_age() -> R {
     Ok(())
 }
 
+/// A report row with an unmapped name saved with a bare group (as MCP corrections did before they
+/// knew the report's lab) moves to the lab's group when a correction changes only its date, so it
+/// joins the trend series the import and rederive use.
+#[tokio::test]
+async fn a_date_only_correction_moves_a_report_row_to_its_lab_group() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
+    tx.commit().await?;
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    sqlx::query("update document set provider_name = 'LabNorte' where id = $1")
+        .bind(document)
+        .execute(&w.db.pool)
+        .await?;
+    let mut conn = w.conn().await?;
+    let mut row = ownhealth_normalize::normalize_row(
+        &mut conn,
+        &ownhealth_normalize::RowIn {
+            profile_id: w.pid("alex"),
+            printed_name: "Synthetic rare factor",
+            printed_value: "5",
+            printed_unit: Some("U/L"),
+            printed_range: None,
+            printed_flag: None,
+            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-02T12:00:00Z")?,
+            lang: "en",
+            specimen: None,
+            provider: Some("LabNorte"),
+            loinc: None,
+            method: None,
+            document_id: Some(document),
+        },
+    )
+    .await?
+    .observation;
+    assert_eq!(row.alias_group, "synthetic_rare_factor@labnorte");
+    row.alias_group = "synthetic_rare_factor".into();
+    row.source_kind = "clinical".into();
+    row.document_id = Some(document);
+    let row = commit_observation(
+        &mut conn,
+        &row,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    drop(conn);
+
+    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2024-03-03"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+    assert_eq!(saved.alias_group, "synthetic_rare_factor@labnorte");
+    assert_eq!(Some(saved.local_date()), chrono::NaiveDate::from_ymd_opt(2024, 3, 3));
+    let mut tx = w.db.pool.begin().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
+        0
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_correction_reads_a_stored_range_in_its_document_language() -> R {
     use ownhealth_core::observations::get_observation;

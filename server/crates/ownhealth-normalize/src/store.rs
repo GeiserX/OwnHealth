@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::fhir::received_ucum;
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
-use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation};
+use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation_with_precision};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -61,9 +61,6 @@ pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<N
     normalize_with_previous(conn, row, None, None).await
 }
 
-/// Normalize edited measurement fields using the stored parse for any unchanged value or range.
-/// A validated value or ordinal-code edit can supply a fresh parse.
-/// The language a stored row's printed range is read in: its document's, else English (rederive's rule).
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
 /// name with this lab, as the import and rederive do; otherwise it lands in another trend series.
 pub async fn report_provider(conn: &mut PgConnection, document_id: Option<Uuid>) -> Result<Option<String>> {
@@ -77,6 +74,7 @@ pub async fn report_provider(conn: &mut PgConnection, document_id: Option<Uuid>)
     })
 }
 
+/// The language a stored row's printed range is read in: its document's, else English (rederive's rule).
 pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) -> Result<&'static str> {
     let doc_lang: Option<String> = match document_id {
         Some(id) => sqlx::query_scalar("select language from document where id = $1")
@@ -97,6 +95,8 @@ pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) 
     )
 }
 
+/// Normalize edited measurement fields using the stored parse for any unchanged value or range.
+/// A validated value or ordinal-code edit can supply a fresh parse.
 pub async fn normalize_correction(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
@@ -444,8 +444,10 @@ struct RederiveRow {
     sex_at_birth: Option<String>,
     birth_date: Option<NaiveDate>,
     src_kind: Option<String>,
-    /// `effective_at.date()` as psycopg gives it: in the session's time zone.
-    effective_date: NaiveDate,
+    /// `effective_at.date()` as psycopg gives it: in the session's time zone. Only rows with no
+    /// stored local date use it; named apart from `o.effective_date`, which a duplicate column
+    /// would overwrite.
+    session_date: NaiveDate,
 }
 
 /// `_json`: decimals as their `str`, everything else as it is.
@@ -581,7 +583,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .map(|t| t.with_timezone(&Utc))
     });
     let sql = "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, \
-               p.sex_at_birth, p.birth_date, s.kind as src_kind, o.effective_at::date as effective_date \
+               p.sex_at_birth, p.birth_date, s.kind as src_kind, o.effective_at::date as session_date \
                from observation o join profile p on p.id = o.profile_id left join src s on s.id = o.src_id \
                left join document d on d.id = o.document_id where o.status = 'current' and o.superseded_at is null \
                and o.category = 'laboratory' and ($1::uuid is null or o.profile_id = $1) \
@@ -600,7 +602,8 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             _ => "en",
         };
         let sex = row.sex_at_birth.as_deref();
-        let age_then = age_at(row.birth_date, row.effective_date);
+        // the local date the result was printed with, as import and corrections judge it
+        let age_then = age_at(row.birth_date, r.effective_date.unwrap_or(row.session_date));
         let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
         let parsed = printed_range
             .map(|pr| reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then))
@@ -676,14 +679,17 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             unit_canonical: derived.unit_canonical,
             interpretation: derived.interpretation,
             derivation_version: version.clone(),
-            effective_at: r.effective_at.fixed_offset(),
+            // keep the entered offset, so the copy stores the same local date and time
+            effective_at: r
+                .effective_at_with_offset()
+                .unwrap_or_else(|| r.effective_at.fixed_offset()),
             document_id: r.document_id,
             candidate_row_id: r.candidate_row_id,
             report_key: r.report_key.clone(),
             sensitivity: r.sensitivity.clone(),
             fhir: if received { Some(r.fhir.clone()) } else { None },
         };
-        let committed = supersede_observation(
+        let committed = supersede_observation_with_precision(
             &mut *conn,
             r.id,
             &new,
@@ -691,6 +697,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             &r.accepted_by,
             &format!("rederive {version}"),
             r.reviewed_by,
+            r.precision(),
         )
         .await?;
         changes
