@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Family History keeps a relative's parent-link choices current after a save whose link change failed. Picking another link no longer reports a conflict until the drawer is reopened.
+
 ## 1.0.3 (2026-12-03)
 
 This release adds care plans, expands lab entry and family history, and lets assistants read more records and propose changes for review. Upgrade in place. From 1.0.0, 1.0.1 or 1.0.2, take a backup, then set `admin` and `app` to `drumsergio/ownhealth:1.0.3` and `ocr` to `drumsergio/ownhealth:1.0.3-ocr` ([UPGRADING.md](UPGRADING.md#every-upgrade)). From 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) first, with these tags. 1.0 needs the secrets key and the keyring folder before it starts. Eight migrations (`1300_…` to `1380_…`) run automatically on start in the `admin` service. They add tables and columns, and one widens the allowed review kinds. The migrations preserve existing data. Passwords, passkeys, access tokens and OAuth connections keep working.
