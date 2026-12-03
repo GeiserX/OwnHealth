@@ -69,6 +69,7 @@ struct Opt<'a> {
     loinc: Option<&'a str>,
     document_id: Option<Uuid>,
     profile: Option<&'a str>,
+    pdf: bool,
 }
 
 async fn row_with(
@@ -80,25 +81,26 @@ async fn row_with(
     rng: Option<&str>,
     o: Opt<'_>,
 ) -> anyhow::Result<Normalized> {
-    Ok(normalize_row(
-        c,
-        &RowIn {
-            profile_id: f.profile(o.profile.unwrap_or("alex")),
-            printed_name: name,
-            printed_value: value,
-            printed_unit: unit,
-            printed_range: rng,
-            printed_flag: o.flag,
-            effective_at: when(),
-            lang: o.lang.unwrap_or("es"),
-            specimen: None,
-            provider: o.provider,
-            loinc: o.loinc,
-            method: None,
-            document_id: o.document_id,
-        },
-    )
-    .await?)
+    let input = RowIn {
+        profile_id: f.profile(o.profile.unwrap_or("alex")),
+        printed_name: name,
+        printed_value: value,
+        printed_unit: unit,
+        printed_range: rng,
+        printed_flag: o.flag,
+        effective_at: when(),
+        lang: o.lang.unwrap_or("es"),
+        specimen: None,
+        provider: o.provider,
+        loinc: o.loinc,
+        method: None,
+        document_id: o.document_id,
+    };
+    if o.pdf {
+        Ok(ownhealth_normalize::normalize_pdf_row(c, &input).await?)
+    } else {
+        Ok(normalize_row(c, &input).await?)
+    }
 }
 
 async fn row(
@@ -349,6 +351,10 @@ async fn quantitative_text_and_malformed_numbers_require_review_once() -> R {
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
     let f = family(&mut tx).await?;
+    let pdf = || Opt {
+        pdf: true,
+        ..Opt::default()
+    };
     for value in [
         "ver nota",
         "ilegible",
@@ -360,7 +366,7 @@ async fn quantitative_text_and_malformed_numbers_require_review_once() -> R {
         "Negativo",
         "1,2,3",
     ] {
-        let n = row(&mut tx, &f, "Glucosa", value, "mg/dL", None).await?;
+        let n = row_with(&mut tx, &f, "Glucosa", value, Some("mg/dL"), None, pdf()).await?;
         assert_eq!(n.observation.loinc.as_deref(), Some("2345-7"));
         let reason = if value == "1,2,3" {
             "suspect_separator"
@@ -383,7 +389,7 @@ async fn quantitative_text_and_malformed_numbers_require_review_once() -> R {
             None,
             Opt {
                 loinc: Some("16128-1"),
-                ..Opt::default()
+                ..pdf()
             },
         )
         .await?;
@@ -391,7 +397,7 @@ async fn quantitative_text_and_malformed_numbers_require_review_once() -> R {
         assert_eq!(n.observation.value_text.as_deref(), Some(value));
     }
     for value in ["", "---", "+"] {
-        let n = row_with(&mut tx, &f, "Nitritos", value, None, None, Opt::default()).await?;
+        let n = row_with(&mut tx, &f, "Nitritos", value, None, None, pdf()).await?;
         assert_eq!(n.observation.value_text, None, "{value:?}");
         assert_eq!(failed(&n).is_empty(), value == "+", "{value:?}");
     }
@@ -940,7 +946,10 @@ async fn hospital_immunology_uses_the_printed_analyte_and_text_result() -> R {
             value,
             None,
             None,
-            Opt::default(),
+            Opt {
+                pdf: true,
+                ..Opt::default()
+            },
         )
         .await?;
         assert_eq!(row.observation.alias_group, "ana_hep2");
@@ -956,7 +965,10 @@ async fn hospital_immunology_uses_the_printed_analyte_and_text_result() -> R {
         "Negativo",
         None,
         None,
-        Opt::default(),
+        Opt {
+            pdf: true,
+            ..Opt::default()
+        },
     )
     .await?;
     assert_eq!(panel.observation.alias_group, "anoes");
@@ -978,7 +990,10 @@ async fn a_negative_urine_strip_keeps_numeric_reference_as_printed_text() -> R {
         "Negativo",
         None,
         Some("0 - 15"),
-        Opt::default(),
+        Opt {
+            pdf: true,
+            ..Opt::default()
+        },
     )
     .await?;
     assert_eq!(r.observation.value_code.as_deref(), Some("negative"));

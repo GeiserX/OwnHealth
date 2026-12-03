@@ -48,12 +48,12 @@ fn fts_config(lang: Option<&str>) -> &'static str {
 
 // ------------------------------------------------------------- normalizer ----
 
-/// Lane A's `normalize_row`, or a stand-in (the synthetic eval and lane B's tests use the
+/// Lane A's `normalize_pdf_row`, or a stand-in (the synthetic eval and lane B's tests use the
 /// catalog-based one of `fixtures/labslips`, as the Python tests monkeypatched it).
 pub type Normalizer = for<'c> fn(&'c mut PgConnection, &'c RowIn<'c>) -> BoxFuture<'c, Result<Normalized>>;
 
 fn lane_a<'c>(conn: &'c mut PgConnection, row: &'c RowIn<'c>) -> BoxFuture<'c, Result<Normalized>> {
-    Box::pin(ownhealth_normalize::normalize_row(conn, row))
+    Box::pin(ownhealth_normalize::normalize_pdf_row(conn, row))
 }
 
 static NORMALIZER: RwLock<Option<Normalizer>> = RwLock::new(None);
