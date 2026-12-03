@@ -18,6 +18,12 @@
 # from a host in `fake404` therefore counts as could not be checked. The host is the one the link
 # ends on after its redirects. In November 2026 (issue #89) www.fda.gov did that for two live pages,
 # and snomedbrowser.org, where every snomed.info concept link ends, did it for all of them.
+#
+# A link on a `servers:` line of a connectors/connectors.yaml is a FHIR base address, not a page: a
+# FHIR server can answer 404 or 401 at its base and still serve its API. The run fetches such a base
+# at <base>/metadata (the CapabilityStatement every FHIR server publishes) and reports it under the
+# base address. In December 2026 (issue #205) https://api.bluebutton.cms.gov/v3/fhir answered 404
+# while its /metadata answered 200.
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,9 +42,13 @@ types=(--include='*.yaml' --include='*.yml' --include='*.json' --include='*.tsv'
 name() { case "$1" in "$root"/*) printf '%s\n' "${1#"$root"/}" ;; *) printf '%s\n' "$1" ;; esac; }
 files() { grep -rlF "${types[@]}" -- "$1" "${dirs[@]}" | while IFS= read -r f; do name "$f"; done; }
 
-# A link ends at white space, a quote, a backtick or one of , } < > |, and loses a trailing . or )
-# (the end of a sentence, or a Markdown link's closing parenthesis).
-urls=$(grep -rhoE "${types[@]}" "https://[^\"'\`[:space:],}<>|]+" "${dirs[@]}" | sed -E 's/[.)]+$//' | sort -u)
+# A link ends at white space, a quote, a backtick or one of , ] } < > |, and loses a trailing . or )
+# (the end of a sentence, or a Markdown link's closing parenthesis). The ] ends a YAML flow list.
+re="https://[^]\"'\`[:space:],}<>|]+"
+urls=$(grep -rhoE "${types[@]}" "$re" "${dirs[@]}" | sed -E 's/[.)]+$//' | sort -u)
+# The FHIR base addresses: the links on the `servers:` lines of every connectors/connectors.yaml.
+bases=$(find "${dirs[@]}" -path '*/connectors/connectors.yaml' -type f -exec grep -hE '^[[:space:]]*servers:' {} + |
+  grep -oE "$re" | sed -E 's/[.)]+$//' | sort -u)
 total=$(printf '%s\n' "$urls" | grep -c '^https://')
 where=$(for d in "${dirs[@]}"; do name "$d"; done | sed 's|$|/|' | paste -sd, - | sed 's/,/, /g')
 [ "$total" -gt 0 ] || { echo "cite-links: no https links found under $where" >&2; exit 2; }
@@ -47,8 +57,10 @@ command -v curl >/dev/null || { echo "cite-links: curl is not installed" >&2; ex
 
 dead='' unchecked=''
 while IFS= read -r url; do
+  fetch=$url
+  if [ -n "$bases" ] && grep -qxF -- "$url" <<<"$bases"; then fetch="${url%/}/metadata"; fi
   out=$(curl -sS -L -o /dev/null -w '%{http_code} %{url_effective}' --max-time 30 --retry 2 \
-    --retry-delay 5 -A "$ua" -- "$url" 2>/dev/null)
+    --retry-delay 5 -A "$ua" -- "$fetch" 2>/dev/null)
   rc=$?
   code=${out%% *} final=${out#* }
   if [ "$rc" -ne 0 ]; then
