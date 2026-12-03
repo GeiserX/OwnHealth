@@ -477,7 +477,31 @@ export interface SaveMemberAndLinkOps<M extends { id: string }> {
 	updateEdge: (edgeId: string, fromId: string, toId: string | null) => Promise<PedigreeEdge>;
 	deleteEdge: (edgeId: string) => Promise<unknown>;
 	onMemberSaved?: (member: M) => void;
+	/** The current edges, each time they were listed after a member save, for the member `memberId`. */
+	onEdgesListed?: (fresh: PedigreeEdge[], memberId: string) => void;
 	onConflict?: () => void;
+}
+
+/** The parent-link state the family drawer keeps for the relative it edits. */
+export interface ParentLinkDraft {
+	memberEdges: PedigreeEdge[];
+	selectedEdgeId: string;
+	initialMemberId: string | null;
+	addingLink: boolean;
+	linkSession: ParentLinkSession;
+}
+
+/**
+ * Point the drawer's link choices at the member as it now stands: its current parent_of edges, the
+ * tracked edge selected (none in new-link mode), and the member id those edges belong to. Every member
+ * save gives the member's edges new ids, so choices read when the drawer opened no longer resolve once
+ * a save went through and its link write failed. The pending target (`parent_of`) is left alone.
+ */
+export function reconcileParentLinks(d: ParentLinkDraft, fresh: readonly PedigreeEdge[], memberId: string): void {
+	d.memberEdges = parentLinksFor(fresh, memberId);
+	d.selectedEdgeId = d.linkSession.edgeId ?? '';
+	d.initialMemberId = memberId;
+	d.addingLink = d.selectedEdgeId === '' && d.memberEdges.length > 0;
 }
 
 /**
@@ -493,6 +517,7 @@ export async function saveMemberAndParentLink<M extends { id: string }>(
 	ops: SaveMemberAndLinkOps<M>
 ): Promise<M> {
 	let saved: M;
+	let memberUpdated = false;
 	if (!editing || session.committedMemberKey !== memberKey) {
 		// Resolve any pending edge successor before issuing another member PUT, so a second PUT
 		// never orphans the intermediate edge ID out of the current-only edge list.
@@ -505,9 +530,11 @@ export async function saveMemberAndParentLink<M extends { id: string }>(
 			}
 			session.edgeId = cur.id;
 			session.edgeNeedsSuccessor = false;
+			ops.onEdgesListed?.(fresh, editing.id);
 		}
 		const hadMember = !!editing;
 		saved = editing ? await ops.updateMember(editing.id) : await ops.createMember();
+		memberUpdated = hadMember;
 		session.committedMemberKey = memberKey;
 		if (hadMember && session.edgeId !== null) {
 			session.edgeNeedsSuccessor = true;
@@ -530,6 +557,7 @@ export async function saveMemberAndParentLink<M extends { id: string }>(
 		}
 		session.edgeId = cur.id;
 		session.edgeNeedsSuccessor = false;
+		ops.onEdgesListed?.(fresh, saved.id);
 		if (!wantParentOf) {
 			await ops.deleteEdge(cur.id);
 			session.edgeId = null;
@@ -541,6 +569,12 @@ export async function saveMemberAndParentLink<M extends { id: string }>(
 			session.confirmedParentOf = wantParentOf;
 		}
 	} else if (wantParentOf) {
+		// the member save just gave the existing links new ids: hand them back before the create can fail.
+		// Best effort: a failed read must not stop the create the caller asked for.
+		if (memberUpdated) {
+			const fresh = await ops.listEdges().catch(() => null);
+			if (fresh) ops.onEdgesListed?.(fresh, saved.id);
+		}
 		const toId = wantParentOf === '__self__' ? null : wantParentOf;
 		const created = await ops.createEdge(saved.id, toId);
 		session.edgeId = created.id;
