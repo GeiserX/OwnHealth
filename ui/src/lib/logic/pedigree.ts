@@ -569,8 +569,12 @@ export async function saveMemberAndParentLink<M extends { id: string }>(
 			session.confirmedParentOf = wantParentOf;
 		}
 	} else if (wantParentOf) {
-		// the member save just gave the existing links new ids: hand them back before the create can fail
-		if (memberUpdated) ops.onEdgesListed?.(await ops.listEdges(), saved.id);
+		// the member save just gave the existing links new ids: hand them back before the create can fail.
+		// Best effort: a failed read must not stop the create the caller asked for.
+		if (memberUpdated) {
+			const fresh = await ops.listEdges().catch(() => null);
+			if (fresh) ops.onEdgesListed?.(fresh, saved.id);
+		}
 		const toId = wantParentOf === '__self__' ? null : wantParentOf;
 		const created = await ops.createEdge(saved.id, toId);
 		session.edgeId = created.id;
