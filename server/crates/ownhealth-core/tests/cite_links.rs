@@ -28,14 +28,14 @@ fn run(args: &[&str], bin: Option<&Path>) -> Output {
 }
 
 /// The https links of one text, read as the script reads them (`grep -o`, left to right): a link ends
-/// at white space, a quote, a backtick or one of `, } < > |`, and loses a trailing `.` or `)`.
+/// at white space, a quote, a backtick or one of `, ] } < > |`, and loses a trailing `.` or `)`.
 fn links(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(i) = rest.find("https://") {
         let tail = &rest[i..];
         let end = tail
-            .find(|c: char| c.is_whitespace() || "\"'`,}<>|".contains(c))
+            .find(|c: char| c.is_whitespace() || "\"'`,]}<>|".contains(c))
             .unwrap_or(tail.len());
         out.push(tail[..end].trim_end_matches(['.', ')']).to_string());
         rest = &tail[end..];
@@ -60,14 +60,17 @@ fn page_links() -> Vec<String> {
 #[test]
 fn the_link_reader_stops_where_the_script_stops() {
     let text = "See <https://a.example/x>, [b](https://b.example/y). `https://c.example/z` \
-                https://web.archive.org/web/1/https://d.example/w.pdf\n";
+                https://web.archive.org/web/1/https://d.example/w.pdf\n\
+                servers: [https://x.example/fhir, https://y.example/fhir]\n";
     assert_eq!(
         links(text),
         [
             "https://a.example/x",
             "https://b.example/y",
             "https://c.example/z",
-            "https://web.archive.org/web/1/https://d.example/w.pdf"
+            "https://web.archive.org/web/1/https://d.example/w.pdf",
+            "https://x.example/fhir",
+            "https://y.example/fhir"
         ]
     );
 }
@@ -135,4 +138,97 @@ fn a_dead_link_in_a_connector_page_fails_the_run() {
         "{report}"
     );
     assert!(report.contains("acme.md |"), "{report}");
+}
+
+/// Write an executable fake `curl` into `bin`.
+fn fake_curl(bin: &Path, script: &str) {
+    std::fs::create_dir_all(bin).expect("mkdir bin");
+    std::fs::write(bin.join("curl"), script).expect("fake curl");
+    std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).expect("chmod fake curl");
+}
+
+#[test]
+fn a_link_in_a_yaml_flow_list_stops_before_the_closing_bracket() {
+    let tree = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tree.path().join("list.yaml"),
+        "a:\n  servers: [https://one.example/fhir/r4]\nb:\n  servers: [https://two.example/fhir, https://three.example/fhir]\n",
+    )
+    .expect("yaml");
+    let out = run(&["--list", tree.path().to_str().expect("utf-8 path")], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let listed = String::from_utf8_lossy(&out.stdout);
+    let listed: Vec<&str> = listed.lines().collect();
+    assert_eq!(
+        listed,
+        [
+            "https://one.example/fhir/r4",
+            "https://three.example/fhir",
+            "https://two.example/fhir"
+        ]
+    );
+    assert!(listed.iter().all(|u| !u.ends_with(']')), "{listed:?}");
+}
+
+#[test]
+fn a_fhir_base_is_checked_at_its_metadata() {
+    let tree = tempfile::tempdir().expect("tempdir");
+    let dir = tree.path().join("data");
+    std::fs::create_dir_all(dir.join("connectors")).expect("mkdir");
+    std::fs::write(
+        dir.join("connectors/connectors.yaml"),
+        "acme:\n  servers: [https://fhir.cite-links-test.invalid/v3/fhir]\n",
+    )
+    .expect("connectors");
+    // The fake curl answers 404 at the base and 200 at base/metadata, as a FHIR server can, and
+    // writes down every link it was asked for.
+    let bin = tree.path().join("bin");
+    let asked = tree.path().join("asked");
+    fake_curl(
+        &bin,
+        &format!(
+            "#!/bin/sh\nfor a; do last=$a; done\nprintf '%s\\n' \"$last\" >>'{}'\n\
+             case $last in */metadata) printf '200 %s' \"$last\" ;; *) printf '404 %s' \"$last\" ;; esac\n",
+            asked.display()
+        ),
+    );
+    let out = run(&[dir.to_str().expect("utf-8 path")], Some(&bin));
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap_or_default(),
+        "https://fhir.cite-links-test.invalid/v3/fhir/metadata\n",
+        "the base is fetched at its metadata"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{report}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        report.contains("1 links under") && report.contains("0 dead"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_dead_fhir_base_is_reported_under_its_base_address() {
+    let tree = tempfile::tempdir().expect("tempdir");
+    let dir = tree.path().join("data");
+    std::fs::create_dir_all(dir.join("connectors")).expect("mkdir");
+    std::fs::write(
+        dir.join("connectors/connectors.yaml"),
+        "acme:\n  servers: [https://fhir.cite-links-test.invalid/r4/]\n",
+    )
+    .expect("connectors");
+    let bin = tree.path().join("bin");
+    fake_curl(&bin, "#!/bin/sh\nfor a; do last=$a; done\nprintf '404 %s' \"$last\"\n");
+    let out = run(&[dir.to_str().expect("utf-8 path")], Some(&bin));
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert!(
+        report.contains("| https://fhir.cite-links-test.invalid/r4/ | 404 |"),
+        "{report}"
+    );
+    assert!(!report.contains("/metadata"), "{report}");
 }
