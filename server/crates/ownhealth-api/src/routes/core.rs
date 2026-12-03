@@ -367,6 +367,8 @@ async fn source(
         && let (Some(doc), Some(page)) = (document_id, page_no)
         && perm.has("read:documents_text")
         && super::documents::file_opens(&mut tx, &perm, doc).await?
+        && (super::documents::document_scope(&mut tx, doc).await? != Some("read:genome")
+            || super::documents::genome_step_up_is_fresh(&mut tx, principal).await?)
     {
         page_text = sqlx::query_scalar::<_, Option<String>>(
             "select text_content from document_page where document_id = $1 and page_no = $2",
