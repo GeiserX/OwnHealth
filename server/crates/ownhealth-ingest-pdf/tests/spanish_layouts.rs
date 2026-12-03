@@ -1348,19 +1348,34 @@ async fn uncertain_rows_or_editions_cannot_confirm_earlier_results_without_revie
                 .await?;
         let linked = sample_matches || labelled;
         assert_eq!(supersedes, linked.then_some(first));
-        let queued = items(&mut c, second, Some("candidate_row")).await?;
+        let is_amendment = labelled || sample_matches;
+        let kind = if is_amendment {
+            "amended_report"
+        } else {
+            "candidate_row"
+        };
+        let queued = items(&mut c, second, Some(kind)).await?;
         assert_eq!(queued.len(), 2);
-        if labelled {
+        if is_amendment {
+            let old_id = uuid(&queued[0]["observation_id"]);
             accept(&mut c, uuid(&queued[0]["id"]), e.fam.user("alex"), None).await?;
             let accepted = obs(&mut c, second).await?;
             assert_eq!(accepted.len(), 1);
             let status = if preliminary { "provisional" } else { "current" };
             assert_eq!(accepted[0]["status"], status);
-            assert!(
+            assert_eq!(uuid(&accepted[0]["supersedes"]), old_id);
+            let old_status: String = sqlx::query_scalar("select status from observation where id = $1")
+                .bind(old_id)
+                .fetch_one(&mut *c)
+                .await?;
+            assert_eq!(old_status, "superseded");
+            assert_eq!(
                 obs(&mut c, first)
                     .await?
                     .iter()
-                    .all(|row| row["status"] == "provisional")
+                    .filter(|row| row["status"] == "provisional")
+                    .count(),
+                1
             );
         }
     }
@@ -2083,6 +2098,7 @@ async fn overlapping_inferred_columns_send_the_page_to_review() -> anyhow::Resul
         cells(&ext),
         [
             ["Glucosa", "86", "", "70 - 100"],
+            ["Anti-VHC", "Negativo", "", ""],
             ["Creatinina", "0,9", "", "0,5 - 1,2"],
         ]
     );
@@ -2102,13 +2118,16 @@ async fn overlapping_inferred_columns_send_the_page_to_review() -> anyhow::Resul
     )
     .await?;
     assert_eq!(summary.reasons.get("pending_document"), Some(&1));
-    assert_eq!(items(&mut c, doc, Some("pending_document")).await?.len(), 1);
+    let pages = items(&mut c, doc, Some("pending_document")).await?;
+    assert_eq!(pages.len(), 1);
+    ownhealth_core::review::dismiss(&mut c, uuid(&pages[0]["id"]), e.fam.user("alex"), None).await?;
     assert_eq!(summary.accepted, 0);
     assert!(obs(&mut c, doc).await?.is_empty());
     let mut queued: Vec<_> = items(&mut c, doc, Some("candidate_row"))
         .await?
         .into_iter()
         .map(|item| {
+            assert_eq!(item["status"], "open");
             item["payload"]["observation"]["printed_name"]
                 .as_str()
                 .expect("the candidate has a printed analyte name")
@@ -2116,7 +2135,59 @@ async fn overlapping_inferred_columns_send_the_page_to_review() -> anyhow::Resul
         })
         .collect();
     queued.sort();
-    assert_eq!(queued, ["Creatinina", "Glucosa"]);
+    assert_eq!(queued, ["Anti-VHC", "Creatinina", "Glucosa"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_inferred_table_with_no_usable_rows_still_goes_to_review() -> anyhow::Result<()> {
+    let mut w = Writer::new();
+    for _ in 0..2 {
+        line(
+            &mut w,
+            750.0,
+            &[(56.0, "Administrative cover sheet. Reception issued this copy.")],
+        );
+        line(
+            &mut w,
+            732.0,
+            &[(
+                56.0,
+                "Please keep this copy with your own records. Filing details are inside.",
+            )],
+        );
+        line(
+            &mut w,
+            714.0,
+            &[(
+                56.0,
+                "Office hours are Monday through Friday. Send general enquiries to reception.",
+            )],
+        );
+        w.new_page();
+    }
+    spanish_lab_heading(&mut w);
+    // The numeric columns overlap across these two lines, but both are notes.
+    line(&mut w, 648.0, &[(56.0, "Nota: A"), (224.0, "86"), (246.0, "70 - 100")]);
+    line(
+        &mut w,
+        630.0,
+        &[(56.0, "Nota: B"), (242.0, "0,9"), (270.0, "0,5 - 1,2")],
+    );
+    let pdf = w.finish().pdf;
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &pdf, "cover-then-overlap.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert_eq!(summary.accepted, 0);
+    let queue = items(&mut c, doc, Some("pending_document")).await?;
+    assert_eq!(queue.len(), 1, "{summary:?}");
+    assert!(
+        queue[0]["payload"]["pages"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(3))
+    );
     Ok(())
 }
 
@@ -2402,5 +2473,106 @@ async fn recovered_spanish_rows_use_their_locale_after_english_lab_pages() -> an
         .expect("confirmed Spanish row");
     assert_eq!(spanish["value_num"].to_string(), "1.2");
     assert_eq!(spanish["ref_high"].to_string(), "1.3");
+    Ok(())
+}
+
+async fn assert_mixed_page_separator_review(footer: &str) -> anyhow::Result<()> {
+    let mut w = Writer::new();
+    line(&mut w, 750.0, &[(56.0, "Laboratorio de la Costa")]);
+    line(
+        &mut w,
+        732.0,
+        &[(56.0, "Patient: Alex Rivera  Date of birth: 1979-05-14")],
+    );
+    line(&mut w, 714.0, &[(56.0, "Collected: 2026-06-18")]);
+    line(
+        &mut w,
+        666.0,
+        &[
+            (56.0, "Analyte"),
+            (245.0, "Result"),
+            (340.0, "Unit"),
+            (430.0, "Ref. range"),
+        ],
+    );
+    line(
+        &mut w,
+        648.0,
+        &[
+            (56.0, "Ferritin"),
+            (245.0, "1,250"),
+            (340.0, "ng/mL"),
+            (430.0, "30 - 400"),
+        ],
+    );
+    line(&mut w, 100.0, &[(56.0, footer)]);
+    line(&mut w, 82.0, &[(56.0, "Consultas externas. Recepción central.")]);
+    let pdf = w.finish().pdf;
+    let ext = extract(&pdf)?;
+    assert!(ext.template.is_none());
+    assert_eq!(ext.locale(), "es");
+    assert_eq!(
+        ext.results().len(),
+        1,
+        "{:?}",
+        ext.pdf.pages[0]
+            .words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(ext.cls.collected_at.is_some());
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &pdf, "mixed-ferritin.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert_eq!(summary.accepted, 0, "{summary:?}");
+    assert_eq!(summary.reasons.get("ambiguous_separator"), Some(&1), "{summary:?}");
+    let review = items(&mut c, doc, Some("candidate_row")).await?;
+    assert_eq!(review.len(), 1);
+    assert_eq!(review[0]["payload"]["observation"]["printed_name"], "Ferritin");
+    assert!(obs(&mut c, doc).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn tied_page_language_does_not_resolve_a_grouped_number() -> anyhow::Result<()> {
+    assert_mixed_page_separator_review("Calle de la Paz y del Mar").await
+}
+
+#[tokio::test]
+async fn one_word_language_margin_does_not_resolve_a_grouped_number() -> anyhow::Result<()> {
+    assert_mixed_page_separator_review("Calle de la Paz y del Mar. Planta de acceso").await
+}
+
+#[tokio::test]
+async fn contradictory_ana_pattern_pairs_are_queued() -> anyhow::Result<()> {
+    let mut w = report("Informe de análisis clínicos");
+    result_header(&mut w, 666.0);
+    let cases = [
+        "Patrón homogéneo (AC-0)",
+        "Moteado (AC-0)",
+        "AC-0 (patrón moteado)",
+        "Patrón moteado (homogéneo)",
+    ];
+    for (i, value) in cases.iter().enumerate() {
+        line(
+            &mut w,
+            648.0 - i as f64 * 18.0,
+            &[
+                (56.0, "Ac. Anti-Nucleares (Hep-2) IFA"),
+                (245.0, value),
+                (430.0, "Negativo"),
+            ],
+        );
+    }
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &w.finish().pdf, "ana-patterns.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, doc, false).await?;
+    let queued = items(&mut c, doc, Some("candidate_row")).await?;
+    assert_eq!(summary.reasons.get("flag_mismatch"), Some(&4), "{summary:?}");
+    assert_eq!(queued.len(), 4);
+    assert!(obs(&mut c, doc).await?.is_empty());
     Ok(())
 }

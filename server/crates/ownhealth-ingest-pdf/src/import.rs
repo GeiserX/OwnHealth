@@ -515,7 +515,7 @@ async fn import_inner(
     if earlier.is_none() {
         flag_near(&mut *conn, &doc, near.as_ref(), &mut summary).await?;
     }
-    if let Some((e, _)) = earlier {
+    if let Some((e, EditionMatch::Sample | EditionMatch::Copy | EditionMatch::Overlap)) = earlier {
         sqlx::query("update document set supersedes_document = $1 where id = $2")
             .bind(e)
             .bind(document_id)
@@ -553,30 +553,35 @@ async fn import_inner(
             }
             continue;
         }
-        if let Some(old) = old_rows.get(&cand.observation.alias_group) {
-            // Analyte overlap can suggest an amendment. Only a matching sample
-            // identifier can establish the edition for automatic confirmation.
+        if let Some((_, edition)) = earlier
+            && let Some(old) = old_rows.get(&cand.observation.alias_group)
+        {
             let same_result = same_edition_result(old, &cand.observation);
-            if earlier.is_some_and(|(_, same_sample)| same_sample) && trusted_for_edition && same_result {
-                insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;
-                if old.status == "provisional" && !provisional {
-                    confirm_observation(&mut *conn, old.id).await?;
+            if matches!(edition, EditionMatch::Sample | EditionMatch::Copy) && trusted_for_edition && same_result {
+                if edition == EditionMatch::Copy {
+                    link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await?;
+                } else {
+                    insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;
+                    if old.status == "provisional" && !provisional {
+                        confirm_observation(&mut *conn, old.id).await?;
+                    }
                 }
                 summary.skipped += 1;
                 bump(&mut summary, "identical_in_earlier_edition");
                 continue;
             }
-            if same_result {
-                cand.checks.push(Check {
-                    detail: Some("the matching result needs review without replacing the earlier reading".into()),
-                    ..Check::fail("edition", "amended_value")
-                });
-            } else {
+            if edition != EditionMatch::DifferentSample && (!same_result || old.status == "provisional") {
                 amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
                 summary.queued += 1;
                 bump(&mut summary, "amended_value");
                 continue;
             }
+            // These readings can be accepted separately in review. Edition overlap
+            // alone cannot silently link them or designate one as a replacement.
+            cand.checks.push(Check::fail(
+                "edition",
+                if same_result { "duplicate" } else { "conflict" },
+            ));
         }
         // dedup level 3: the same fact (analyte, specimen time, value, lab) already stored is linked,
         // not stored twice; a maybe-same fact goes to a person. Only a row that passes every check on a
@@ -593,27 +598,7 @@ async fn import_inner(
                 reason: Some("duplicate".into()),
             }),
             ObservationMatch::Same { observation_id } => {
-                let row_id = insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(observation_id)).await?;
-                let src = SrcIn {
-                    profile_id: Some(cand.observation.profile_id),
-                    document_id: Some(document_id),
-                    page_no: Some(cand.page_no),
-                    bbox: Some(cand.bbox),
-                    label: Some(
-                        region_label(
-                            &mut *conn,
-                            document_id,
-                            cand.page_no,
-                            Some(&cand.observation.effective_at),
-                        )
-                        .await?,
-                    ),
-                    extraction_run_id: Some(run_id),
-                    candidate_row_id: Some(row_id),
-                    ..SrcIn::new("document_region")
-                };
-                let src_id = create_src(&mut *conn, &src).await?;
-                link_observation(&mut *conn, observation_id, &src_id, Some(document_id)).await?;
+                link_confirmed_row(&mut *conn, run_id, document_id, &cand, observation_id).await?;
                 summary.skipped += 1;
                 bump(&mut summary, "duplicate");
                 continue;
@@ -1066,6 +1051,28 @@ async fn insert_candidate(
     .await?)
 }
 
+async fn link_confirmed_row(
+    conn: &mut PgConnection,
+    run_id: Uuid,
+    document_id: Uuid,
+    cand: &CandidateIn,
+    observation_id: Uuid,
+) -> Result<()> {
+    let row_id = insert_candidate(conn, run_id, cand, "confirmed", Some(observation_id)).await?;
+    let src = SrcIn {
+        profile_id: Some(cand.observation.profile_id),
+        document_id: Some(document_id),
+        page_no: Some(cand.page_no),
+        bbox: Some(cand.bbox),
+        label: Some(region_label(conn, document_id, cand.page_no, Some(&cand.observation.effective_at)).await?),
+        extraction_run_id: Some(run_id),
+        candidate_row_id: Some(row_id),
+        ..SrcIn::new("document_region")
+    };
+    let src_id = create_src(conn, &src).await?;
+    link_observation(conn, observation_id, &src_id, Some(document_id)).await
+}
+
 async fn amended_item(
     conn: &mut PgConnection,
     run_id: Uuid,
@@ -1476,8 +1483,16 @@ async fn observations_of(conn: &mut PgConnection, document_id: Uuid) -> Result<H
     Ok(out)
 }
 
-/// The report this one amends or finalises: same profile and collection day, and the same sample
-/// id, or >= 50% of its analyte groups on that day (ingestion.md 11).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditionMatch {
+    Sample,
+    Copy,
+    Overlap,
+    DifferentSample,
+}
+
+/// Look within the matched profile and collection day. A sample ID or a complete,
+/// exact native word layer can prove an edition. Analyte overlap only suggests one.
 async fn earlier_edition(
     conn: &mut PgConnection,
     doc: &Doc,
@@ -1486,13 +1501,14 @@ async fn earlier_edition(
     sample_hash: Option<&str>,
     effective_at: &DateTime<FixedOffset>,
     groups: &BTreeSet<String>,
-) -> Result<Option<(Uuid, bool)>> {
+) -> Result<Option<(Uuid, EditionMatch)>> {
     if ext.cls.collected_at.is_none() {
         return Ok(None);
     }
     let cands = sqlx::query(
-        "select d.id, d.flags->>'sample_hash' as sh from document d where d.profile_id = $1 and d.id <> $2 \
-         and d.status = 'active' and d.collected_at::date = $3 and d.created_at <= $4 order by d.created_at desc, d.id",
+        "select d.id, d.flags->>'sample_hash' as sh, d.pages, d.identity_match from document d \
+         where d.profile_id = $1 and d.id <> $2 and d.status = 'active' and d.collected_at::date = $3 \
+         and d.created_at <= $4 order by d.created_at desc, d.id",
     )
     .bind(profile_id)
     .bind(doc.id)
@@ -1500,22 +1516,53 @@ async fn earlier_edition(
     .bind(doc.created_at)
     .fetch_all(&mut *conn)
     .await?;
+    let pages = ext.pdf.pages.len() as i64;
+    let can_be_copy = sample_hash.is_none() && pages > 0 && ext.pending_pages.is_empty();
+    let mut overlap = None;
     for c in cands {
         let id: Uuid = c.try_get("id")?;
         let sh: Option<String> = c.try_get("sh")?;
         if sample_hash.is_some() && sh.as_deref() == sample_hash {
-            return Ok(Some((id, true)));
+            return Ok(Some((id, EditionMatch::Sample)));
         }
         let theirs: BTreeSet<String> = observations_of(&mut *conn, id).await?.into_keys().collect();
-        if !theirs.is_empty() && !groups.is_empty() {
-            let inter = theirs.intersection(groups).count() as f64;
-            let uni = theirs.union(groups).count() as f64;
-            if inter / uni >= 0.5 {
-                return Ok(Some((id, false)));
+        if theirs.is_empty() {
+            continue;
+        }
+        if can_be_copy
+            && sh.is_none()
+            && c.try_get::<Option<i32>, _>("pages")?.map(i64::from) == Some(pages)
+            && c.try_get::<Option<&str>, _>("identity_match")? == Some("matched")
+        {
+            // words_blob is the SHA-256 of the ordered words, layout and geometry.
+            // Require the native layers and any rendered fingerprints to agree on
+            // every page. Near-duplicate fingerprints alone are weaker evidence.
+            let matching_pages: i64 = sqlx::query_scalar(
+                "select count(*) from document_page a join document_page b on a.page_no = b.page_no \
+                 where a.document_id = $1 and b.document_id = $2 and a.text_layer_ok and b.text_layer_ok \
+                 and a.words_blob = b.words_blob and a.phash is not distinct from b.phash",
+            )
+            .bind(doc.id)
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if matching_pages == pages {
+                return Ok(Some((id, EditionMatch::Copy)));
             }
         }
+        if overlap.is_none()
+            && !groups.is_empty()
+            && 2 * theirs.intersection(groups).count() >= theirs.union(groups).count()
+        {
+            let edition = if sample_hash.is_some() && sh.is_some() {
+                EditionMatch::DifferentSample
+            } else {
+                EditionMatch::Overlap
+            };
+            overlap = Some((id, edition));
+        }
     }
-    Ok(None)
+    Ok(overlap)
 }
 
 async fn duplicate(conn: &mut PgConnection, obs: &ObservationIn, document_id: Uuid) -> Result<Option<OldObs>> {

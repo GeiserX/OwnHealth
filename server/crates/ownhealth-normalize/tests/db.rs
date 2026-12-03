@@ -313,6 +313,21 @@ async fn test_flag_mismatch() -> R {
     Ok(())
 }
 
+#[test]
+fn leading_zero_fraction_is_decimal_in_either_locale() {
+    for locale in ["en", "es"] {
+        for value in ["0,125", "0.125"] {
+            for count_unit in [false, true] {
+                assert_eq!(
+                    ownhealth_normalize::text::parse_number(value, locale, count_unit),
+                    (Some(d("0.125")), None),
+                    "{value} in {locale} (count unit: {count_unit})"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_separator_and_factor_1000() -> R {
     let db = TestDb::new().await?;
@@ -993,6 +1008,13 @@ async fn contradictory_ana_patterns_require_review() -> R {
         "Positivo 1/320 (AC-0)",
         "<1/80 (AC-4)",
         "1/320 (AC-0)",
+        "Patrón homogéneo (AC-0)",
+        "Moteado (AC-0)",
+        "AC-0 (patrón moteado)",
+        "Patrón moteado (homogéneo)",
+        "Patrón homogéneo (AC-4)",
+        "AC-3 (moteado)",
+        "AC-4 (AC-5)",
     ] {
         let row = row_with(
             &mut tx,
@@ -1013,6 +1035,26 @@ async fn contradictory_ana_patterns_require_review() -> R {
         assert_eq!(row.observation.value_text.as_deref(), Some(value));
     }
     assert!(unsafe_rows.is_empty(), "{unsafe_rows:?}");
+    for value in [
+        "Patrón homogéneo (AC-1)",
+        "AC-4 (patrón moteado)",
+        "Patrón nucleolar (AC-8)",
+    ] {
+        let row = row_with(
+            &mut tx,
+            &f,
+            "Ac. Anti-Nucleares (Hep-2) IFA",
+            value,
+            None,
+            Some("Negativo"),
+            Opt {
+                pdf: true,
+                ..Opt::default()
+            },
+        )
+        .await?;
+        assert!(failed(&row).is_empty(), "{value}: {:?}", row.checks);
+    }
     Ok(())
 }
 

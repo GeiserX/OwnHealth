@@ -932,7 +932,16 @@ async fn the_same_pdf_by_email_folder_and_paperless_is_one_document() -> R {
 
     // levels 2 and 3: the same report in other bytes (a phone share) is processed and its rows are
     // recognised as the facts already held: no second observation
+    let sample_hash: Option<String> = sqlx::query_scalar("select flags->>'sample_hash' from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(
+        sample_hash.is_none(),
+        "this path deduplicates reports without a sample ID"
+    );
     let facts = a.count("select count(*) from observation").await?;
+    assert!(facts > 0, "the first report holds accepted facts");
     let mut copy = pdf.clone();
     copy.extend_from_slice(b"\n%reenviado desde el movil\n");
     let body = multipart(&[("profile", "alex")], &[("files", "copia.pdf", &copy)]);
@@ -947,8 +956,13 @@ async fn the_same_pdf_by_email_folder_and_paperless_is_one_document() -> R {
     assert_eq!(a.count("select count(*) from document").await?, 2);
     assert_eq!(a.count("select count(*) from observation").await?, facts);
     let confirmed = a
-        .count("select count(*) from candidate_row where state = 'confirmed' and observation_id is not null")
+        .count(
+            "select count(*) from candidate_row c join extraction_run r on r.id = c.extraction_run_id
+               join observation o on o.id = c.observation_id
+               where c.state = 'confirmed' and o.document_id <> r.document_id",
+        )
         .await?;
-    assert!(confirmed >= 1, "the copy's rows link to the facts already held");
+    assert_eq!(confirmed, facts, "the copy's rows link to the facts already held");
+    assert_eq!(a.count("select count(*) from observation_link").await?, facts);
     Ok(())
 }

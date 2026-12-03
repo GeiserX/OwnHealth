@@ -5,7 +5,7 @@
 - Read Spanish lab PDF tables with missing column labels or white headings on shaded bands, including immunology results. Uncertain values still go to review. Sanitas narrative reports still need hand entry.
 - Qualitative PDF results that 1.0.3 accepted as free text, such as “Positivo débil”, “Indeterminado”, and “Dudoso”, now wait in Import & review.
 - Titre ranges that name a result at a cutoff now wait in Import & review.
-- Clearly Spanish pages in an English report use Spanish decimal separators. Values with ambiguous separators wait for review.
+- Clearly Spanish pages in an English report use Spanish decimal separators. Explicit vendor locales still apply. Numbers and reference bounds with ambiguous separators wait for review when the page language is unclear, leads by only one word, or differs from the applied locale. Numbers with multiple separators also wait for review.
 - Pages with lab tables that could only be read in part wait in Import & review.
 
 ## 1.0.3 (2026-12-03)

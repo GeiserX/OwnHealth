@@ -1100,22 +1100,41 @@ pub(crate) fn infer_unlabelled_table(
         before_range && fits_unit_column
     });
     if !shared_range_fits || !shared_units_fit {
-        // The seeds look aligned but their cells overlap when projected onto common
-        // boundaries. Keep the seeded rows with their own bounds and skip extrapolation.
-        let rows = aligned
-            .into_iter()
-            .filter(|seed| !matches!((seed.unit_x, seed.range_x), (Some(unit), Some(range)) if unit >= range))
-            .flat_map(|seed| {
+        // Keep each numeric seed on its own boundaries. Between the seeds, a known
+        // qualitative test can still have a legible name and value without a range.
+        let mut rows = Vec::new();
+        let mut seeds = aligned.iter().peekable();
+        for (line_no, line) in lines.iter().enumerate().take(last.line + 1).skip(first.line) {
+            let cols = if let Some(seed) = seeds.next_if(|seed| seed.line == line_no) {
                 let mut cols = vec![("name".into(), seed.name_x), ("value".into(), seed.value_x)];
-                if let Some(x) = seed.unit_x {
-                    cols.push(("unit".into(), x));
+                if let (Some(unit), Some(range)) = (seed.unit_x, seed.range_x)
+                    && unit >= range
+                {
+                    // Keep the value separate from cells whose order is uncertain.
+                    cols.push(("annotation".into(), range));
+                } else {
+                    if let Some(x) = seed.unit_x {
+                        cols.push(("unit".into(), x));
+                    }
+                    if let Some(x) = seed.range_x {
+                        cols.push(("ref_range".into(), x));
+                    }
                 }
-                if let Some(x) = seed.range_x {
-                    cols.push(("ref_range".into(), x));
-                }
-                rows_in_region(&lines[seed.line..=seed.line], &cols, spec, page.page_no, true).0
-            })
-            .collect::<Vec<_>>();
+                cols
+            } else {
+                let Some(value) = (1..line.len()).find(|&start| {
+                    (line[0].x0 - anchor.name_x).abs() <= 36.0
+                        && (line[start].x0 - anchor.value_x).abs() <= 20.0
+                        && line[start].x0 - line[start - 1].x1 >= COL_MARGIN
+                        && known_analyte_name(&line[..start])
+                        && ownhealth_normalize::text::text_code(&fold(&text_of(&line[start..]))).is_some()
+                }) else {
+                    continue;
+                };
+                vec![("name".into(), line[0].x0), ("value".into(), line[value].x0)]
+            };
+            rows.extend(rows_in_region(std::slice::from_ref(line), &cols, spec, page.page_no, true).0);
+        }
         return Some(UnlabelledTable {
             rows,
             needs_review: true,
