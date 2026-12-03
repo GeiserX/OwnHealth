@@ -142,6 +142,23 @@ test('a page refusal after confirmation shows the reason', async ({ page }) => {
 	expect(attempts).toEqual([false, true]);
 });
 
+test('a failed page request after confirmation shows the error without prompting again', async ({ page }) => {
+	const fresh = await stepUp(page);
+	const { panel, attempts } = await openGenomeSource(page, fresh);
+	await page.unroute('**/api/documents/' + id + '/pages/1.png');
+	await page.route('**/api/documents/' + id + '/pages/1.png', (route) => {
+		attempts.push(fresh());
+		return route.fulfill(fresh()
+			? { status: 500, json: { detail: { code: 'synthetic_failure', message: 'Synthetic page error' } } }
+			: { status: 403, json: { detail: { code: 'step_up_required' } } });
+	});
+	await panel.getByRole('button', { name: 'Confirm it is you' }).click();
+	await confirm(page);
+	await expect(panel.getByRole('alert')).toHaveText('Synthetic page error');
+	await expect(panel.getByRole('button', { name: 'Confirm it is you' })).toHaveCount(0);
+	expect(attempts).toEqual([false, true]);
+});
+
 test('import review previews a JPEG missing from the document summaries', async ({ page }) => {
 	const item = 'f8249a0e-9c12-4f04-8ef2-6863dfa7c175';
 	const photo = 'synthetic-scan.jpg';

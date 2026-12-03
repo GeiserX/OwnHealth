@@ -36,7 +36,11 @@
 		const { id } = s.document;
 		const { page } = s.location;
 		const version = sourceVersion;
-		const request = () => requestPageImage(id, page);
+		let requestError: unknown;
+		const request = () => requestPageImage(id, page).catch((error: unknown) => {
+			requestError = error;
+			throw error;
+		});
 		let cancelled = false;
 		imageBusy = true;
 		confirmationCancelled = false;
@@ -54,7 +58,7 @@
 			} else if (e instanceof ApiError && e.code in messages) {
 				imageWithheld = e.code as SourceContentWithheld;
 			} else if (confirm) {
-				imageWithheld = 'step_up_required';
+				imageWithheld = e === requestError ? undefined : 'step_up_required';
 				imageError = errText(e);
 			} else {
 				imageWithheld = undefined;
@@ -160,9 +164,9 @@
 			{#if s.document && s.location}
 				{@const genome = isGenomeDocument(s.document.doc_type)}
 				{@const image = genome ? imageUrl : pageImageUrl(s.document.id, s.location.page)}
-				{#if genome && imageWithheld}
+				{#if genome && (imageWithheld || imageError)}
 					<div class="note">
-						{t(messages[imageWithheld])}
+						{#if imageWithheld}{t(messages[imageWithheld])}{/if}
 						{#if confirmationCancelled}<span role="status">{t('source_confirmation_cancelled')}</span>{/if}
 						{#if imageError}<span role="alert">{imageError}</span>{/if}
 						{#if imageWithheld === 'step_up_required'}
