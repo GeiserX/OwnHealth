@@ -974,3 +974,50 @@ async fn export_scrubs_moved_review_items_src_labels_and_medication_labels() -> 
     assert_eq!(labels[0]["document_id"], json!(docs[0].to_string()));
     Ok(())
 }
+
+#[tokio::test]
+async fn an_export_does_not_cite_the_link_for_a_correction_from_another_profile() -> R {
+    use ownhealth_core::family::{self, MemberIn};
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut conn = db.pool.acquire().await?;
+    let household = create_rivera_family(&mut conn, "Rivera (ancestor export)").await?;
+    let alex = household.profile("alex");
+    let sam = household.profile("sam");
+    let actor = household.user("alex");
+    let mut facts = MemberIn::new(alex, "GGRFTH");
+    facts.deceased = true;
+    let manual = |profile| {
+        SrcRef::New(SrcIn {
+            profile_id: Some(profile),
+            ..SrcIn::manual(Some(actor))
+        })
+    };
+    let link = family::ancestors::create(&mut conn, &facts, &manual(alex), "person", Some(actor)).await?;
+    let relative = family::get(&mut conn, link.id).await?.expect("Alex's link");
+    family::ancestors::link_descendant(&mut conn, &relative, sam, "GGRFTH", false, actor, &manual(sam)).await?;
+    let sam_link = family::list(&mut conn, sam, true).await?.pop().expect("Sam's link");
+
+    facts.display_name = Some("Corrected Rivera".into());
+    let (_, citation) = family::ancestors::correct_from(&mut conn, &relative, &facts, actor, &manual(alex)).await?;
+    for (profile, expected) in [
+        (alex, json!(format!("urn:ownhealth:src:{citation}"))),
+        (sam, Value::Null),
+    ] {
+        let mut out = Cursor::new(Vec::new());
+        export_profile(&mut conn, &blobs, profile, &mut out, "zip").await?;
+        let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+        let family = ndjson(&read(&mut zip, "fhir/FamilyMemberHistory.ndjson")?)?;
+        assert_eq!(family.len(), 1);
+        assert_eq!(family[0]["name"], "Corrected Rivera");
+        assert_eq!(family[0]["meta"]["source"], expected, "{family:?}");
+        if profile == sam {
+            let raw = read(&mut zip, "fhir/Provenance.ndjson").unwrap_or_default();
+            let false_citation = format!("urn:ownhealth:src:{}", sam_link.src_id);
+            assert!(!std::str::from_utf8(&raw)?.contains(&false_citation));
+        }
+    }
+    Ok(())
+}
