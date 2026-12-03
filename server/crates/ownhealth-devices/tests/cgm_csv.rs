@@ -1020,6 +1020,10 @@ async fn a_run_again_that_waited_for_a_moved_export_takes_its_new_owners_lock() 
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    let stale_key_released: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("ownhealth:exports:cgm_csv:{lucia}"))
+        .fetch_one(&mut *alexs)
+        .await?;
     let written: i64 = sqlx::query_scalar("select count(*) from wearable_sample where document_id = $1")
         .bind(doc)
         .fetch_one(&env.db.pool)
@@ -1029,6 +1033,10 @@ async fn a_run_again_that_waited_for_a_moved_export_takes_its_new_owners_lock() 
     anyhow::ensure!(
         waited,
         "the run wrote under Alex without her export lock ({written} readings committed while she held it)"
+    );
+    assert!(
+        stale_key_released,
+        "the CGM replay kept Lucía's key while waiting for Alex's"
     );
     assert_eq!(written, 0);
     let owners: Vec<(Uuid, i64)> =

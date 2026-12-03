@@ -76,6 +76,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         manage: false,
                         checks: Vec::new(),
                         previous_fields: before,
+                        required_documents: Vec::new(),
                     },
                 })
             })

@@ -714,6 +714,7 @@ async fn family_patterns() -> anyhow::Result<Vec<Value>> {
             code: None,
             onset_age: onset,
             onset_approx: false,
+            ..FamilyCondition::default()
         }],
         src: format!("src_{n}"),
     };

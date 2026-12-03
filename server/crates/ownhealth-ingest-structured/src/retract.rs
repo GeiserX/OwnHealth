@@ -206,28 +206,58 @@ pub async fn queue_after(conn: &mut PgConnection, job: &str, base: &str, payload
     Err(ownhealth_core::Error::Other(why.into()))
 }
 
-/// Take the export lock before locking its document row. If a move commits
-/// while this waits, take the new owner's lock and check the document again.
+type ExportDocument = Option<(Option<Uuid>, Option<String>)>;
+
+async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> Result<ExportDocument> {
+    let lock = if lock_row { " for update" } else { "" };
+    Ok(sqlx::query_as(AssertSqlSafe(format!(
+        "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
+         when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end \
+         from document where id = $1{lock}"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
+    .await?)
+}
+
+async fn lock_export_snapshot(conn: &mut PgConnection, hint: &ExportDocument) -> Result<()> {
+    if let Some((Some(owner), Some(flag))) = hint {
+        lock_exports(conn, *owner, flag).await?;
+    }
+    Ok(())
+}
+
+/// Take the hinted owner's export lock, then the document row. If the owner or export kind changed,
+/// the caller must roll back its savepoint before retrying with fresh profile and export locks.
+pub async fn try_lock_export_document(conn: &mut PgConnection, document_id: Uuid, owner: Option<Uuid>) -> Result<bool> {
+    let hint = export_document(&mut *conn, document_id, false).await?;
+    if hint.as_ref().and_then(|row| row.0) != owner {
+        return Ok(false);
+    }
+    lock_export_snapshot(&mut *conn, &hint).await?;
+    Ok(export_document(conn, document_id, true).await? == hint)
+}
+
+/// Lock a projected export's profile, advisory key, then document row. Release stale locks before
+/// retrying so concurrent moves in opposite directions cannot make us wait with different keys held.
 pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
-    let mut locked = Vec::new();
-    loop {
-        let export: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
-            "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' when flags ? 'strava' then 'strava' \
-             when flags ? 'fitbit_takeout' then 'fitbit_takeout' end \
-             from document where id = $1",
-        )
-        .bind(document_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let Some((Some(owner), Some(flag))) = export else {
-            return Ok(());
-        };
-        if locked.contains(&owner) {
+    for _ in 0..crate::jobs::MAX_REASSIGN_RETRIES {
+        let mut sp = conn.begin().await?;
+        let hint = export_document(&mut sp, document_id, false).await?;
+        if let Some((Some(owner), Some(_))) = hint.as_ref() {
+            // Import and retraction may write rows with a foreign key to the owner.
+            ownhealth_core::access::lock_profile_for_key_share(&mut sp, *owner).await?;
+        }
+        lock_export_snapshot(&mut sp, &hint).await?;
+        if export_document(&mut sp, document_id, true).await? == hint {
+            sp.commit().await?;
             return Ok(());
         }
-        lock_exports(&mut *conn, owner, &flag).await?;
-        locked.push(owner);
+        sp.rollback().await?;
     }
+    Err(ownhealth_core::Error::Lifecycle(format!(
+        "document {document_id} changed repeatedly while locking its export"
+    )))
 }
 
 pub use ownhealth_core::documents::lock_exports;

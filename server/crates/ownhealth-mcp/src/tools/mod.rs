@@ -1165,10 +1165,10 @@ async fn run(
                     .collect(),
             );
         } else {
-            let kind = if view == "pedigree" {
-                "family_edge"
-            } else {
-                "family_member"
+            let kind = match view {
+                "pedigree" => "family_edge",
+                "staged_evidence" => "family_ancestor_document",
+                _ => "family_member",
             };
             e.resource_type = Some(kind.into());
             e.resource_ids = Some(v2_contract::returned_ids(&data, "items", "id", &audit_record_handles));

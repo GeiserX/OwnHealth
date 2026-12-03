@@ -118,6 +118,7 @@ fn condition(kind: &str, onset_age: i32) -> FamilyCondition {
         code: None,
         onset_age: Some(onset_age),
         onset_approx: false,
+        ..FamilyCondition::default()
     }
 }
 

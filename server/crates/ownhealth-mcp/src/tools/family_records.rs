@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use ownhealth_core::access::{self, Permission};
+use ownhealth_core::family::ancestors;
 use ownhealth_core::family::{self, EdgeIn, FamilyCondition, FamilyEdge, LinkChange, Member, MemberIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange};
@@ -15,7 +16,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::change::{AppliedChange, ChangeContext, ChangeDomain, PreparedChange, ReviewContext};
-use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source};
+use super::{Answer, Call, Keyset, ToolResult, ToolSpec, observations::doc_handle, source};
 use crate::envelope::ToolError;
 use crate::gate::{self, Withheld};
 use crate::v2_contract as v2;
@@ -24,7 +25,8 @@ pub static SPEC: ToolSpec = ToolSpec {
     name: "get_family_history",
     title: "Family history",
     description: "Read a profile's family history: relatives, parent-link pedigree edges, or derived \
-clinical family patterns. Sensitive branches and edges touching them are visible only with read:sensitive.",
+clinical family patterns. Use staged_evidence to find files you uploaded for an ancestor. Sensitive branches and evidence \
+are visible only with read:sensitive.",
     input_schema,
     any_scope: &["read:records"],
     all_scopes: &[],
@@ -38,7 +40,7 @@ fn input_schema() -> Value {
         ("profile".into(), v2::id_schema()),
         (
             "view".into(),
-            json!({"enum": ["members", "pedigree", "patterns"], "default": "members"}),
+            json!({"enum": ["members", "pedigree", "patterns", "staged_evidence"], "default": "members"}),
         ),
         ("id".into(), v2::id_schema()),
         (
@@ -59,7 +61,7 @@ pub fn data_schema() -> Value {
         "type": "object",
         "required": ["view", "items"],
         "properties": {
-            "view": {"enum": ["members", "pedigree", "patterns"]},
+            "view": {"enum": ["members", "pedigree", "patterns", "staged_evidence"]},
             "items": {
                 "type": "array",
                 "items": {"type": "object"},
@@ -103,24 +105,33 @@ async fn load_member_candidates(
     cutoff: DateTime<Utc>,
     include_sensitive: bool,
 ) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
-    sqlx::query_as::<_, VisibleMemberRow>(
-        "select m.id, m.profile_id, m.relationship, m.display_name, m.sex_at_birth, m.born_year, \
-         m.deceased, m.death_age, m.conditions, m.sensitivity, m.src_id, m.status, m.status_reason, \
-         m.supersedes, m.recorded_at, l.linked_profile_id, s.kind as src_kind \
+    let candidates = sqlx::query_as::<_, VisibleMemberRow>(sqlx::AssertSqlSafe(format!(
+        "select {}, s.kind as src_kind
          from family_member m \
+         join family_member_access visible on visible.id = m.id
          join src s on s.id = m.src_id \
          left join family_member_link l on l.family_member_id = m.id \
          where m.profile_id = $1 and m.recorded_at <= $2 \
            and (m.status = 'current' or (m.status in ('superseded', 'retracted') and m.superseded_at > $2)) \
-           and ($3 or cardinality(m.sensitivity) = 0) \
+           and (m.ancestor_id is null or m.status = 'current')
+           and ($3 or not visible.sensitive) \
          order by m.recorded_at, m.id",
-    )
+        family::MEMBER_COLUMNS,
+    )))
     .bind(profile_id)
     .bind(cutoff)
     .bind(include_sensitive)
-    .fetch_all(conn)
-    .await
-    .map_err(Into::into)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut visible = Vec::with_capacity(candidates.len());
+    for mut candidate in candidates {
+        if ancestors::hydrate(conn, &mut candidate.member, Some(cutoff)).await?
+            && (include_sensitive || candidate.member.sensitivity.is_empty())
+        {
+            visible.push(candidate);
+        }
+    }
+    Ok(visible)
 }
 
 async fn load_edge_candidates(
@@ -170,12 +181,20 @@ async fn readable_linked_handles(
     Ok(map)
 }
 
+fn member_version(secret: &str, principal: &access::Principal, row: &Member) -> String {
+    match row.ancestor_revision {
+        Some(revision) => v2::record_version(secret, principal, &format!("family_member_{}", row.id), revision),
+        None => v2::record_version(secret, principal, "family_member", row.id),
+    }
+}
+
 fn member_view(
     row: &VisibleMemberRow,
     handle: &str,
     version: String,
     mode: &str,
     linked_handles: &HashMap<Uuid, String>,
+    documents: &[family::FamilyDocument],
 ) -> ToolResult<Value> {
     let m = &row.member;
     let origin = source::origin_for_kind(Some(&row.src_kind));
@@ -188,6 +207,9 @@ fn member_view(
         fields.insert("sex_at_birth".into(), json!(sex));
     }
     fields.insert("deceased".into(), json!(m.deceased));
+    if m.ancestor_id.is_some() {
+        fields.insert("shared".into(), json!(true));
+    }
     if !m.sensitivity.is_empty() {
         fields.insert("sensitivity".into(), json!(m.sensitivity));
     }
@@ -198,6 +220,24 @@ fn member_view(
             }
             if let Some(born) = m.born_year {
                 fields.insert("born_year".into(), json!(born));
+            }
+            for (key, date, precision) in [
+                ("born", &m.born_date, m.born_precision),
+                ("death", &m.death_date, m.death_precision),
+            ] {
+                if let Some(date) = date {
+                    fields.insert(format!("{key}_date"), json!(date));
+                    fields.insert(format!("{key}_precision"), json!(precision));
+                }
+            }
+            for (key, value) in [
+                ("born_place", &m.born_place),
+                ("death_place", &m.death_place),
+                ("notes", &m.notes),
+            ] {
+                if let Some(text) = value {
+                    fields.insert(key.into(), untrusted(Some(text), origin)?);
+                }
             }
         }
         if let Some(age) = m.death_age {
@@ -218,9 +258,36 @@ fn member_view(
             if c.onset_approx {
                 item.insert("onset_approx".into(), json!(true));
             }
+            if let Some(value) = c.contributed_to_death {
+                item.insert("contributed_to_death".into(), json!(value));
+            }
+            if mode == "full"
+                && let Some(note) = &c.source_note
+            {
+                item.insert("source_note".into(), untrusted(Some(note), origin)?);
+            }
             conds.push(Value::Object(item));
         }
         fields.insert("conditions".into(), Value::Array(conds));
+        if !documents.is_empty() {
+            let mut links = Vec::new();
+            for document in documents {
+                let label_date = (mode == "full").then_some(document.collected_at).flatten();
+                let id = if m.ancestor_id.is_some() {
+                    document.id.to_string()
+                } else {
+                    doc_handle(document.id, label_date)
+                };
+                let mut link = json!({"id": id});
+                if mode == "full"
+                    && let Some(name) = &document.filename
+                {
+                    link["filename"] = untrusted(Some(name), "pdf_text_layer")?;
+                }
+                links.push(link);
+            }
+            fields.insert("documents".into(), json!(links));
+        }
     }
 
     Ok(json!({
@@ -316,6 +383,36 @@ fn page<K: Ord + Serialize + DeserializeOwned>(
     Ok(answer)
 }
 
+async fn staged_evidence(call: &mut Call<'_>, cutoff: DateTime<Utc>) -> ToolResult<Answer> {
+    let perm = call.perm()?.own_only();
+    let user = call.principal.user_id.ok_or_else(v2::scope_missing)?;
+    if !perm.has("read:records") {
+        return Err(v2::scope_missing().into());
+    }
+    let docs = ancestors::staged_documents(
+        &mut *call.conn,
+        perm.profile.id,
+        user,
+        perm.may_read_sensitive("read:records"),
+        Some(cutoff),
+    )
+    .await?;
+    let mut backing = HashMap::new();
+    let mut items = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let id = doc.id.to_string();
+        let mut item = json!({"id": id});
+        if call.mode == "full"
+            && let Some(name) = doc.filename
+        {
+            item["filename"] = untrusted(Some(&name), "person_note")?;
+        }
+        backing.insert(id, doc.id);
+        items.push((doc.id, item));
+    }
+    page(call, "staged_evidence", items, Withheld::default(), &backing)
+}
+
 pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     let view = call.arg_str("view").unwrap_or("members").to_string();
     if call.args.contains_key("id") && view != "members" {
@@ -323,6 +420,10 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
     if call.args.contains_key("depth") && view != "pedigree" {
         return Err(v2::bad_input().into());
+    }
+    let cutoff = call.as_of.at_utc().unwrap_or_else(Utc::now);
+    if view == "staged_evidence" {
+        return staged_evidence(call, cutoff).await;
     }
     let depth = match call.args.get("depth") {
         Some(v) => {
@@ -337,7 +438,6 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     let perm = call.perm()?.clone();
     let profile_id = perm.profile.id;
     let include_sensitive = perm.may_read_sensitive("read:records");
-    let cutoff = call.as_of.at_utc().unwrap_or_else(Utc::now);
     let secret = call.rt.settings.secret_key.clone();
 
     let candidates = load_member_candidates(&mut *call.conn, profile_id, cutoff, include_sensitive).await?;
@@ -360,16 +460,30 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
 
     match view.as_str() {
         "members" => {
-            let wanted = call.arg_str("id");
+            let wanted = call.arg_str("id").map(str::to_owned);
             let mut items = Vec::with_capacity(rows.len());
             for row in &rows {
                 let id = row.member.id;
                 let handle = v2::record_handle(&secret, call.principal, "family_member", id);
-                if wanted.is_some_and(|wanted| wanted != handle) {
+                if wanted.as_ref().is_some_and(|wanted| wanted != &handle) {
                     continue;
                 }
-                let version = v2::record_version(&secret, call.principal, "family_member", id);
-                let item = member_view(row, &handle, version, &call.mode, &linked_handles)?;
+                let version = member_version(&secret, call.principal, &row.member);
+                let documents = if row
+                    .member
+                    .linked_profile_id
+                    .is_none_or(|id| linked_handles.contains_key(&id))
+                {
+                    match row.member.ancestor_id {
+                        Some(ancestor) => {
+                            ancestors::documents(&mut *call.conn, ancestor, include_sensitive, Some(cutoff)).await?
+                        }
+                        None => family::visible_documents(&mut *call.conn, &perm, id).await?,
+                    }
+                } else {
+                    Vec::new()
+                };
+                let item = member_view(row, &handle, version, &call.mode, &linked_handles, &documents)?;
                 backing.insert(handle.clone(), id);
                 items.push(((member_depth(id), handle), item));
             }
@@ -510,6 +624,7 @@ pub static MEMBER_DOMAIN: ChangeDomain = ChangeDomain {
                     manage: false,
                     checks: Vec::new(),
                     previous_fields: candidate.before,
+                    required_documents: candidate.attach.iter().chain(&candidate.detach).copied().collect(),
                 },
                 document: None,
                 sources: Vec::new(),
@@ -536,6 +651,7 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
                     manage: false,
                     checks: Vec::new(),
                     previous_fields: candidate.before,
+                    required_documents: Vec::new(),
                 },
                 document: None,
                 sources: Vec::new(),
@@ -546,18 +662,37 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
 };
 
 const MEMBER_FIELDS: &[&str] = &[
+    "ancestor_record",
     "relationship",
     "display_name",
     "sex_at_birth",
     "born_year",
+    "born_date",
+    "born_precision",
+    "born_place",
     "deceased",
     "death_age",
+    "death_date",
+    "death_precision",
+    "death_place",
+    "notes",
+    "attach_document_ids",
+    "detach_document_ids",
     "linked_profile",
     "conditions",
     "sensitivity",
 ];
 
 fn member_fields_schema() -> Value {
+    let date = json!({"type": ["string", "null"], "pattern": "^[0-9]{4}(-[0-9]{2}(-[0-9]{2})?)?$"});
+    let precision = json!({"enum": ["year", "month", "day", null]});
+    let place = json!({"type": ["string", "null"], "maxLength": family::MAX_PLACE_CHARS});
+    let notes = json!({"type": ["string", "null"], "maxLength": family::MAX_NOTES_CHARS});
+    let documents = json!({
+        "type": "array", "maxItems": family::MAX_DOCUMENT_CHANGES, "uniqueItems": true,
+        "items": {"type": "string", "minLength": 1, "maxLength": 64},
+        "description": "Document IDs or doc_id handles from the selected profile. The proposer and reviewer must be able to open each file."
+    });
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -565,8 +700,18 @@ fn member_fields_schema() -> Value {
             "relationship": {"type": "string", "minLength": 1, "maxLength": 64},
             "display_name": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
             "sex_at_birth": {"enum": ["female", "male", "unknown", null]},
-            "born_year": {"type": ["integer", "null"], "minimum": 1850, "maximum": 2100},
+            "born_year": {"type": ["integer", "null"], "minimum": 1, "maximum": 2200},
+            "born_date": date,
+            "born_precision": precision,
+            "born_place": place,
             "deceased": {"type": "boolean"},
+            "ancestor_record": {"type": "boolean", "description": "Create a deceased ancestor with one descendant link on this profile."},
+            "death_date": date,
+            "death_precision": precision,
+            "death_place": place,
+            "notes": notes,
+            "attach_document_ids": documents,
+            "detach_document_ids": documents,
             "death_age": {"type": ["integer", "null"], "minimum": 0, "maximum": 130},
             "linked_profile": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
             "conditions": {
@@ -581,6 +726,8 @@ fn member_fields_schema() -> Value {
                         "detail": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
                         "onset_age": {"type": ["integer", "null"], "minimum": 0, "maximum": 130},
                         "onset_approx": {"type": "boolean"},
+                        "contributed_to_death": {"type": ["boolean", "null"]},
+                        "source_note": notes,
                     },
                 },
             },
@@ -684,6 +831,81 @@ fn member_change_needs_sensitive(draft: &ChangeDraft) -> bool {
         )
 }
 
+async fn document_ids(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+    key: &str,
+    shared: bool,
+    ancestor: Option<Uuid>,
+) -> ToolResult<Vec<Uuid>> {
+    let Some(value) = draft.fields.as_ref().and_then(|fields| fields.get(key)) else {
+        return Ok(Vec::new());
+    };
+    let handles: Vec<String> = serde_json::from_value(value.clone()).map_err(|_| v2::bad_input())?;
+    if handles.len() > family::MAX_DOCUMENT_CHANGES {
+        return Err(v2::bad_input().into());
+    }
+    let mut ids = Vec::new();
+    let perm = ctx.permission;
+    for handle in handles {
+        if shared {
+            let id = Uuid::parse_str(&handle).map_err(|_| unknown_record())?;
+            let actor = ctx.principal.user_id.ok_or_else(unknown_record)?;
+            let detach_from = if key == "detach_document_ids" {
+                Some(ancestor.ok_or_else(unknown_record)?)
+            } else {
+                None
+            };
+            if !ancestors::evidence_for_proposer(&mut *conn, perm, id, actor, detach_from).await? {
+                return Err(unknown_record().into());
+            }
+            ids.push(id);
+            continue;
+        }
+        if let Ok(id) = Uuid::parse_str(&handle) {
+            if !ownhealth_core::documents::file_opens(&mut *conn, perm, id).await? {
+                return Err(unknown_record().into());
+            }
+            ids.push(id);
+            continue;
+        }
+        let prefix = handle
+            .rsplit('_')
+            .next()
+            .filter(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(prefix) = prefix.filter(|_| handle.starts_with("doc_")) else {
+            return Err(unknown_record().into());
+        };
+        let rows: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "select id, collected_at from document where profile_id = $1
+             and replace(id::text, '-', '') like $2",
+        )
+        .bind(perm.profile.id)
+        .bind(format!("{prefix}%"))
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut found = None;
+        for (id, collected_at) in rows {
+            if (doc_handle(id, collected_at) == handle || doc_handle(id, None) == handle)
+                && ownhealth_core::documents::file_opens(&mut *conn, perm, id).await?
+                && found.replace(id).is_some()
+            {
+                return Err(unknown_record().into());
+            }
+        }
+        ids.push(found.ok_or_else(unknown_record)?);
+    }
+    Ok(ids)
+}
+
+fn optional_field<T: DeserializeOwned>(patch: &Map<String, Value>, key: &str, old: Option<T>) -> ToolResult<Option<T>> {
+    match patch.get(key) {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| v2::bad_input().into()),
+        None => Ok(old),
+    }
+}
+
 async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draft: &ChangeDraft) -> ToolResult<()> {
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
         return Err(v2::scope_missing().into());
@@ -694,7 +916,15 @@ async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draf
     {
         return Err(v2::scope_missing().into());
     }
-    resolve_member_target(&mut *conn, ctx, draft).await?;
+    let row = resolve_member_target(&mut *conn, ctx, draft).await?;
+    if let Some(ancestor) = row.as_ref().and_then(|row| row.ancestor_id)
+        && draft.op == ChangeOp::Correct
+    {
+        let user = ctx.principal.user_id.ok_or_else(unknown_record)?;
+        if !ancestors::can_edit(&mut *conn, ancestor, user).await? {
+            return Err(unknown_record().into());
+        }
+    }
     if let Some(Value::String(raw_link)) = draft.fields.as_ref().and_then(|f| f.get("linked_profile")) {
         resolve_linked_profile(
             &mut *conn,
@@ -706,6 +936,16 @@ async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draf
         )
         .await?;
     }
+    let ancestor = row.as_ref().and_then(|row| row.ancestor_id);
+    let shared = ancestor.is_some()
+        || draft
+            .fields
+            .as_ref()
+            .and_then(|fields| fields.get("ancestor_record"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    document_ids(&mut *conn, ctx, draft, "attach_document_ids", shared, ancestor).await?;
+    document_ids(conn, ctx, draft, "detach_document_ids", shared, ancestor).await?;
     Ok(())
 }
 
@@ -716,6 +956,10 @@ struct MemberChange {
     linked_profile_id: Option<Uuid>,
     before: Map<String, Value>,
     sensitive: bool,
+    keep_documents: bool,
+    shared: bool,
+    attach: Vec<Uuid>,
+    detach: Vec<Uuid>,
 }
 
 fn parse_conditions(value: &Value) -> ToolResult<Vec<FamilyCondition>> {
@@ -753,6 +997,8 @@ fn parse_conditions(value: &Value) -> ToolResult<Vec<FamilyCondition>> {
             code: None,
             onset_age,
             onset_approx,
+            contributed_to_death: optional_field(obj, "contributed_to_death", None)?,
+            source_note: optional_field(obj, "source_note", None)?,
         });
     }
     Ok(out)
@@ -773,9 +1019,7 @@ async fn prepare_member(
     if let Some(row) = &old
         && let Some(target) = &draft.target
     {
-        if row.status != "current"
-            || target.version != v2::record_version(secret, ctx.principal, "family_member", row.id)
-        {
+        if row.status != "current" || target.version != member_version(secret, ctx.principal, row) {
             return Err(v2::stale_version().into());
         }
         let linked_readable = match row.linked_profile_id {
@@ -805,6 +1049,15 @@ async fn prepare_member(
                 before.insert("death_age".into(), json!(age));
             }
             before.insert("conditions".into(), json!(row.conditions.0));
+            before.extend([
+                ("born_date".into(), json!(row.born_date)),
+                ("born_precision".into(), json!(row.born_precision)),
+                ("born_place".into(), json!(row.born_place)),
+                ("death_date".into(), json!(row.death_date)),
+                ("death_precision".into(), json!(row.death_precision)),
+                ("death_place".into(), json!(row.death_place)),
+                ("notes".into(), json!(row.notes)),
+            ]);
         }
     }
 
@@ -817,6 +1070,10 @@ async fn prepare_member(
             linked_profile_id: None,
             before,
             sensitive: true,
+            keep_documents: false,
+            shared: false,
+            attach: Vec::new(),
+            detach: Vec::new(),
         });
     }
 
@@ -835,6 +1092,12 @@ async fn prepare_member(
         Some(_) => return Err(v2::bad_input().into()),
         None => old.as_ref().map(|r| r.relationship.clone()).ok_or_else(v2::bad_input)?,
     };
+    if old
+        .as_ref()
+        .is_some_and(|row| row.ancestor_id.is_some() && row.relationship != relationship)
+    {
+        return Err(v2::bad_input().into());
+    }
     let display_name = match patch.get("display_name") {
         Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -853,41 +1116,49 @@ async fn prepare_member(
         Some(_) => return Err(v2::bad_input().into()),
         None => old.as_ref().and_then(|r| r.sex_at_birth.clone()),
     };
-    let born_year = match patch.get("born_year") {
-        Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .ok_or_else(v2::bad_input)?,
-        ),
-        None => {
-            if masked_old {
-                None
-            } else {
-                old.as_ref().and_then(|r| r.born_year)
-            }
-        }
-    };
+    let visible_old = old.as_ref().filter(|_| !masked_old);
+    let old_year = visible_old.and_then(|row| row.born_year);
+    let born_year = optional_field(
+        patch,
+        "born_year",
+        old_year.filter(|_| !patch.contains_key("born_date")),
+    )?;
+    let legacy_birth_change =
+        !patch.contains_key("born_date") && patch.contains_key("born_year") && born_year != old_year;
+    let born_date = optional_field(
+        patch,
+        "born_date",
+        visible_old
+            .filter(|_| !legacy_birth_change)
+            .and_then(|row| row.born_date.clone()),
+    )?;
+    let born_precision = optional_field(
+        patch,
+        "born_precision",
+        visible_old
+            .filter(|row| row.born_date == born_date)
+            .and_then(|row| row.born_precision),
+    )?;
+    let death_date = optional_field(patch, "death_date", visible_old.and_then(|row| row.death_date.clone()))?;
+    let death_precision = optional_field(
+        patch,
+        "death_precision",
+        visible_old
+            .filter(|row| row.death_date == death_date)
+            .and_then(|row| row.death_precision),
+    )?;
     let deceased = match patch.get("deceased") {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(v2::bad_input().into()),
         None => old.as_ref().is_some_and(|r| r.deceased),
     };
-    let death_age = match patch.get("death_age") {
-        Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .ok_or_else(v2::bad_input)?,
-        ),
-        None => {
-            if masked_old {
-                None
-            } else {
-                old.as_ref().and_then(|r| r.death_age)
-            }
-        }
-    };
+    if patch.get("deceased") == Some(&Value::Bool(false)) && death_date.is_some() {
+        return Err(v2::bad_input().into());
+    }
+    let death_age = optional_field(patch, "death_age", None)?;
+    let recorded_death_age = visible_old
+        .filter(|_| deceased && !patch.contains_key("death_age"))
+        .and_then(|row| row.death_age);
     let conditions = match patch.get("conditions") {
         Some(v) => parse_conditions(v)?,
         None => {
@@ -928,17 +1199,39 @@ async fn prepare_member(
         display_name,
         sex_at_birth,
         born_year,
+        born_date,
+        born_precision,
+        born_place: optional_field(patch, "born_place", visible_old.and_then(|row| row.born_place.clone()))?,
         deceased,
         death_age,
+        death_date,
+        death_precision,
+        death_place: optional_field(
+            patch,
+            "death_place",
+            visible_old.and_then(|row| row.death_place.clone()),
+        )?,
+        notes: optional_field(patch, "notes", visible_old.and_then(|row| row.notes.clone()))?,
         conditions,
         sensitivity: sensitivity.clone(),
         fhir: None,
     }
-    .normalized()
+    .normalized_with_recorded_death_age(recorded_death_age)
     .map_err(|_| v2::bad_input())?;
 
+    let existing_shared = old.as_ref().is_some_and(|row| row.ancestor_id.is_some());
+    let shared = optional_field(patch, "ancestor_record", None)?.unwrap_or(existing_shared);
+    if (existing_shared && !shared)
+        || (shared
+            && (!member.deceased
+                || linked_profile_id.is_some()
+                || old.as_ref().is_some_and(|r| r.linked_profile_id.is_some())))
+    {
+        return Err(v2::bad_input().into());
+    }
     let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
     before.retain(|k, _| patch.contains_key(k) || matches!(k.as_str(), "relationship" | "display_name"));
+    let ancestor = old.as_ref().and_then(|row| row.ancestor_id);
     Ok(MemberChange {
         target: old.as_ref().map(|r| r.id),
         member: Some(member),
@@ -946,6 +1239,10 @@ async fn prepare_member(
         linked_profile_id,
         before,
         sensitive: is_sensitive,
+        keep_documents: !masked_old,
+        shared,
+        attach: document_ids(&mut *conn, ctx, draft, "attach_document_ids", shared, ancestor).await?,
+        detach: document_ids(conn, ctx, draft, "detach_document_ids", shared, ancestor).await?,
     })
 }
 
@@ -1003,6 +1300,16 @@ async fn apply_member(
             return Err(v2::scope_missing().into());
         }
     }
+    if !candidate
+        .attach
+        .iter()
+        .chain(&candidate.detach)
+        .copied()
+        .eq(change.required_documents.iter().copied())
+    {
+        return Err(unknown_record().into());
+    }
+    let keep_documents = candidate.keep_documents;
     let reason = change.draft.reason.as_deref().unwrap_or_default();
     let source = SrcIn {
         actor_kind: "token".into(),
@@ -1012,6 +1319,45 @@ async fn apply_member(
         ..SrcIn::new("agent_proposal")
     };
     let (id, src) = match (candidate.target, candidate.member) {
+        (None, Some(member)) if candidate.shared => {
+            // The reviewed draft becomes the proposer's ancestor; reviewers do not take ownership.
+            let result = ancestors::create(
+                conn,
+                &member,
+                &SrcRef::New(source),
+                "person",
+                ctx.proposer.principal.user_id,
+            )
+            .await?;
+            (result.id, result.src_id)
+        }
+        (Some(old_id), Some(member)) if candidate.shared => {
+            let row = family::get(conn, old_id).await?.ok_or_else(unknown_record)?;
+            if change.draft.target.as_ref().is_some_and(|target| {
+                target.version
+                    != member_version(&ctx.proposer.runtime.settings.secret_key, ctx.proposer.principal, &row)
+            }) {
+                return Err(v2::stale_version().into());
+            }
+            let proposer = ctx.proposer.principal.user_id.ok_or_else(unknown_record)?;
+            if let Some(ancestor) = row.ancestor_id {
+                ancestors::lock(conn, &[ancestor]).await?;
+                let reviewer = ctx.reviewer.user_id.ok_or_else(unknown_record)?;
+                if !ancestors::can_edit(conn, ancestor, reviewer).await? {
+                    return Err(unknown_record().into());
+                }
+                ancestors::correct(conn, &row, &member, proposer)
+                    .await
+                    .map_err(|error| match error {
+                        ownhealth_core::Error::Lifecycle(_) => super::Fail::from(v2::stale_version()),
+                        other => super::Fail::from(other),
+                    })?;
+                (old_id, create_src(conn, &source).await?)
+            } else {
+                let committed = ancestors::promote(conn, &row, &member, &SrcRef::New(source), proposer, reason).await?;
+                (committed.id, committed.src_id)
+            }
+        }
         (None, Some(member)) => {
             let link = match candidate.link {
                 LinkChange::To(lid) => Some(lid),
@@ -1053,6 +1399,30 @@ async fn apply_member(
         }
         (None, None) => return Err(v2::bad_input().into()),
     };
+    if change.draft.op != ChangeOp::Retract {
+        if candidate.shared {
+            let ancestor = family::get(conn, id)
+                .await?
+                .and_then(|row| row.ancestor_id)
+                .ok_or_else(unknown_record)?;
+            let actor = ctx.proposer.principal.user_id.ok_or_else(unknown_record)?;
+            ancestors::change_documents(
+                conn,
+                ctx.proposer.permission,
+                ancestor,
+                actor,
+                &candidate.attach,
+                &candidate.detach,
+            )
+            .await
+            .map_err(|e| match e {
+                ownhealth_core::Error::NotFound(_) => super::Fail::from(unknown_record()),
+                other => super::Fail::from(other),
+            })?;
+        } else {
+            family::change_documents(conn, id, &candidate.attach, &candidate.detach, keep_documents).await?;
+        }
+    }
     Ok(AppliedChange {
         ids: vec![id],
         src_ids: vec![src],

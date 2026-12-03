@@ -1090,6 +1090,16 @@ pub(crate) async fn accept_amended(
     Ok(vec![committed.id])
 }
 
+/// The destination of a document identity approval, shared with its authorization check.
+pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Option<Uuid> {
+    edits
+        .and_then(|e| e.get("profile_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| item.payload["suggested_profile_id"].as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
 /// Accepting the suggestion moves the document to the profile named on its pages and re-imports it.
 pub(crate) async fn accept_identity(
     conn: &mut PgConnection,
@@ -1098,13 +1108,7 @@ pub(crate) async fn accept_identity(
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    let edited = edits
-        .and_then(|e| e.get("profile_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let target = edited
-        .or_else(|| item.payload["suggested_profile_id"].as_str())
-        .and_then(|s| Uuid::parse_str(s).ok())
+    let target = identity_destination(item, edits)
         .ok_or_else(|| Error::Invalid("document_identity item without a profile".into()))?;
     let document_id = item
         .document_id

@@ -66,6 +66,9 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/due",
     "/profiles/{p}/family",
     "/profiles/{p}/family-shares",
+    "/profiles/{p}/family/documents",
+    "/profiles/{p}/family/evidence",
+    "/profiles/{p}/family/{id}/documents/{doc}",
     "/profiles/{p}/gaps",
     "/profiles/{p}/gaps/{key}/letter.pdf",
     "/profiles/{p}/genome",
@@ -299,6 +302,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
         let path = route
             .replace("{p}", "alex")
             .replace("{document_id}", &doc)
+            .replace("{doc}", &doc)
             .replace("{item_id}", &item)
             .replace("{proposal_id}", &unavailable)
             .replace("{src_id}", &plain.src_id)
