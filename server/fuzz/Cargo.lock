@@ -2083,6 +2083,7 @@ dependencies = [
  "quick-xml",
  "roxmltree",
  "rust_decimal",
+ "rustix",
  "rxing",
  "serde",
  "serde_json",
