@@ -332,7 +332,7 @@ async fn apple_health_job(conn: &mut sqlx::PgConnection, payload: Value) -> anyh
 }
 
 #[tokio::test]
-async fn blob_backed_apple_health_retry_returns_stored_summary_without_parsing() -> R {
+async fn blob_backed_apple_health_retry_returns_stored_summary_after_document_changes() -> R {
     let env = Env::new().await?;
     let mut tx = env.db.pool.begin().await?;
     let fam = common::family(&mut tx).await?;
@@ -383,18 +383,27 @@ async fn blob_backed_apple_health_retry_returns_stored_summary_without_parsing()
     let mut job = apple_health_job(&mut c, payload).await?;
     sqlx::query("update job set result = $2 where id = $1")
         .bind(job.id)
-        .bind(stored)
+        .bind(&stored)
         .execute(&mut *c)
         .await?;
     drop(c);
     job.attempts = 2;
-    let out = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job)
-        .await
-        .expect("retry with stored summary must return it without parsing the archive")
-        .expect("summary value");
-    assert_eq!(out["accepted"], 7);
-    assert_eq!(out["skipped"], 1);
-    assert_eq!(out["document_id"], doc.id.to_string());
+    for (status, profile) in [("active", alex), ("retracted", alex), ("active", fam.profile("sam"))] {
+        sqlx::query(
+            "update document set status = $1, profile_id = $2,
+             flags = case when $1 = 'active' and $2 = $4 then flags else flags - 'import' end where id = $3",
+        )
+        .bind(status)
+        .bind(profile)
+        .bind(doc.id)
+        .bind(alex)
+        .execute(&env.db.pool)
+        .await?;
+        let out = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx.clone(), job.clone())
+            .await
+            .unwrap_or_else(|err| panic!("retry must return the stored summary for {status} on {profile}: {err}"));
+        assert_eq!(out.as_ref(), Some(&stored));
+    }
     Ok(())
 }
 
@@ -451,17 +460,16 @@ async fn blob_backed_apple_health_retry_ignores_replacement_document_from_anothe
     let mut old_job = apple_health_job(&mut c, payload).await?;
     let mut old_result = stored;
     old_result["document_id"] = json!(uuid::Uuid::new_v4());
+    old_result["accepted"] = json!(3);
     sqlx::query("update job set result = $2 where id = $1")
         .bind(old_job.id)
-        .bind(old_result)
+        .bind(&old_result)
         .execute(&mut *c)
         .await?;
     drop(c);
     old_job.attempts = 2;
-    let err = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, old_job)
-        .await
-        .expect_err("old job retry must not return a replacement document's stored summary");
-    assert!(err.permanent, "expected permanent parse failure, got {err:?}");
+    let out = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, old_job).await?;
+    assert_eq!(out, Some(old_result));
     Ok(())
 }
 

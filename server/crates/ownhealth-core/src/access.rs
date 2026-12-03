@@ -677,7 +677,9 @@ pub async fn lock_profile_for_share(conn: &mut PgConnection, profile_id: Uuid) -
     Ok(found.is_some())
 }
 
-/// Keep a profile from being deleted while an export transaction writes its dependent rows.
+/// Protect the profile key for foreign-key maintenance. This is compatible with
+/// `FOR NO KEY UPDATE`; use `lock_profile_for_share` to wait for profile deletion
+/// before it starts locking dependent rows.
 pub async fn lock_profile_for_key_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
     let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for key share")
         .bind(profile_id)
