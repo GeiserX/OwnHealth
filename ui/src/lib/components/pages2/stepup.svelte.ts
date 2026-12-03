@@ -72,13 +72,19 @@ async function confirmItIsYou(): Promise<boolean> {
 
 let confirmation: Promise<boolean> | null = null;
 
-export async function withStepUp<T>(fn: () => Promise<T>): Promise<T> {
+export async function withStepUp<T>(fn: () => Promise<T>, onConfirmationFailure?: () => void): Promise<T> {
 	try {
 		return await fn();
 	} catch (e) {
 		if (!(e instanceof ApiError && e.code === 'step_up_required')) throw e;
 		confirmation ??= confirmItIsYou().finally(() => (confirmation = null));
-		if (!(await confirmation)) throw e;
+		let confirmed = false;
+		try {
+			confirmed = await confirmation;
+		} finally {
+			if (!confirmed) onConfirmationFailure?.();
+		}
+		if (!confirmed) throw e;
 		return fn();
 	}
 }
