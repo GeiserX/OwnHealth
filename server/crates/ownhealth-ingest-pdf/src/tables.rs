@@ -882,7 +882,7 @@ fn max_bottom(ws: &[PWord]) -> f64 {
 // ------------------------------------------------------------------ rows ----
 
 pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
-    let lines = group_lines(&page.visible(), 0.5);
+    let lines = group_lines(&page.table_words(), 0.5);
     let headers = find_headers(&lines, spec);
     let mut rows = Vec::new();
     let mut in_tables = 0;
@@ -1050,7 +1050,7 @@ pub(crate) fn infer_unlabelled_table(
     spec: &TableSpec,
     before: Option<f64>,
 ) -> Option<UnlabelledTable> {
-    let mut lines = group_lines(&page.visible(), 0.5);
+    let mut lines = group_lines(&page.table_words(), 0.5);
     if let Some(stop) = lines.iter().position(|line| is_stop(&fold(&text_of(line)), spec)) {
         lines.truncate(stop);
     }

@@ -667,6 +667,31 @@ async fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
     }
     pdf.draw_string(font, 10.0, 240.0, 595.0, "999", Some((1.0, 1.0, 1.0)));
     pdf.show_page();
+    for (y, text) in [
+        (790.0, "Informe de laboratorio. Resultados de la segunda página."),
+        (765.0, "Los valores de referencia proceden de los controles internos."),
+        (
+            741.0,
+            "Las determinaciones se calibraron antes del análisis de la muestra.",
+        ),
+    ] {
+        pdf.draw_string(font, 10.0, 56.0, y, text, None);
+    }
+    for (x, header) in [
+        (56.0, "Prueba"),
+        (244.0, "Resultado"),
+        (340.0, "Unidades"),
+        (433.0, "Valores de referencia"),
+    ] {
+        pdf.draw_string(font, 10.0, x, 647.0, header, None);
+    }
+    for (x, text) in [56.0, 244.0, 340.0, 433.0]
+        .into_iter()
+        .zip(["Creatinina", "0,9", "mg/dL", "0,5 - 1,2"])
+    {
+        pdf.draw_string(font, 10.0, x, 629.0, text, None);
+    }
+    pdf.show_page();
     let pdf = pdf.finish();
     let ext = extract(&pdf)?;
     assert_eq!(ext.cls.doc_type, "lab_report");
@@ -681,7 +706,8 @@ async fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
         cells(&ext),
         [
             ["Glucosa", "88", "mg/dL", "68 - 105"],
-            ["Cribado", "Negativo", "", "Negativo"]
+            ["Cribado", "Negativo", "", "Negativo"],
+            ["Creatinina", "0,9", "mg/dL", "0,5 - 1,2"],
         ]
     );
     let e = env().await?;
@@ -698,8 +724,30 @@ async fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
         },
     )
     .await?;
-    assert_eq!(summary.reasons.get("not_grounded"), Some(&2));
-    assert!(obs(&mut c, doc).await?.is_empty());
+    let state: (String, bool) =
+        sqlx::query_as("select identity_match, collected_at is null from document where id = $1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    let extraction = items(&mut c, doc, Some("candidate_row")).await?;
+    let untrusted_word = ownhealth_ingest_pdf::pages::page_words(&mut c, &e.blobs, doc, 1)
+        .await?
+        .into_iter()
+        .find(|word| word.text == "88")
+        .expect("the stored layer records the recovered word");
+    let ground = ownhealth_ingest_pdf::pages::ground_value(&mut c, &e.blobs, doc, 1, "Glucosa", "88").await?;
+    assert_eq!(
+        (
+            summary.accepted,
+            summary.reasons.get("not_grounded"),
+            obs(&mut c, doc).await?.len()
+        ),
+        (0, Some(&3), 0)
+    );
+    assert_eq!(state, ("missing".into(), true));
+    assert_eq!(extraction.len(), 3);
+    assert_eq!(untrusted_word.hidden.as_deref(), Some("uncertain_text_visibility"));
+    assert_eq!(ground, None);
     Ok(())
 }
 

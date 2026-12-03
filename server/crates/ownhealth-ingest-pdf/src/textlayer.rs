@@ -108,6 +108,12 @@ impl PWord {
         }
     }
 
+    fn is_table_word(&self) -> bool {
+        self.hidden
+            .as_deref()
+            .is_none_or(|visibility| visibility == UNCERTAIN_VISIBILITY)
+    }
+
     pub(crate) fn has_unmapped(&self) -> bool {
         self.text.contains("(cid:") || self.text.chars().any(in_private_use_area)
     }
@@ -148,18 +154,30 @@ impl PageModel {
         self.words.iter().filter(|w| w.hidden.is_none()).cloned().collect()
     }
 
+    pub(crate) fn table_words(&self) -> Vec<PWord> {
+        self.words.iter().filter(|w| w.is_table_word()).cloned().collect()
+    }
+
+    pub(crate) fn table_text(&self) -> String {
+        lines_text(&self.table_words())
+    }
+
     pub fn text(&self, visible_only: bool) -> String {
         let words = if visible_only {
             self.visible()
         } else {
             self.words.clone()
         };
-        group_lines(&words, 0.5)
-            .iter()
-            .map(|line| line.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "))
-            .collect::<Vec<_>>()
-            .join("\n")
+        lines_text(&words)
     }
+}
+
+fn lines_text(words: &[PWord]) -> String {
+    group_lines(words, 0.5)
+        .iter()
+        .map(|line| line.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +187,14 @@ pub struct PdfModel {
     pub metadata: Vec<(String, String)>,
     pub annotations: Vec<String>,
     pub flags: Map<String, Value>,
+}
+
+impl PdfModel {
+    pub(crate) fn has_uncertain_visibility(&self) -> bool {
+        self.pages
+            .iter()
+            .any(|page| page.flags.contains_key(UNCERTAIN_VISIBILITY))
+    }
 }
 
 /// Luminance of a fill colour.
@@ -645,13 +671,15 @@ pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
                 Some("outside_page".into())
             } else if light_background_ink == Some(false) || (w.color - bg).abs() < HIDDEN_LUMA_DELTA {
                 Some("white_on_white".into())
+            } else if restored_by_render {
+                uncertain_visibility = true;
+                Some(UNCERTAIN_VISIBILITY.into())
             } else {
                 None
             };
-            uncertain_visibility |= restored_by_render && w.hidden.is_none();
         }
-        let visible: Vec<PWord> = words.iter().filter(|w| w.hidden.is_none()).cloned().collect();
-        let (ok, stats) = usable(&visible);
+        let table_words: Vec<PWord> = words.iter().filter(|w| w.is_table_word()).cloned().collect();
+        let (ok, stats) = usable(&table_words);
         let mut flags = Map::new();
         flags.insert("usable".into(), stats);
         if uncertain_visibility {
