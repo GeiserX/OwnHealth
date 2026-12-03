@@ -1470,6 +1470,10 @@ async fn correct_directive_preserves_retired_status_unless_explicitly_changed() 
 }
 
 async fn quoted_note(a: &App, doc_type: &str, flags: Value) -> anyhow::Result<(Uuid, Uuid)> {
+    quoted_note_of_kind(a, doc_type, flags, "note").await
+}
+
+async fn quoted_note_of_kind(a: &App, doc_type: &str, flags: Value, kind: &str) -> anyhow::Result<(Uuid, Uuid)> {
     use ownhealth_core::provenance::{SrcIn, create_src};
 
     let profile_id = a.family.profile("alex");
@@ -1529,7 +1533,7 @@ async fn quoted_note(a: &App, doc_type: &str, flags: Value) -> anyhow::Result<(U
         Method::POST,
         "/profiles/alex/notes",
         Some(json!({
-            "kind": "note", "body": "Synthetic note",
+            "kind": kind, "body": "Synthetic note",
             "quotes": [{"src_id": src, "page_no": 1, "quoted_text": "Synthetic excerpt."}]
         })),
     )
@@ -1537,6 +1541,79 @@ async fn quoted_note(a: &App, doc_type: &str, flags: Value) -> anyhow::Result<(U
     assert_eq!(status, StatusCode::CREATED, "{note}");
     assert_eq!(note["quotes"][0]["quoted_text"], "Synthetic excerpt.");
     Ok((doc_id, note["id"].as_str().expect("note id").parse()?))
+}
+
+async fn retract_quoted_document(a: &App, doc_id: Uuid) -> R {
+    let (status, body) = req_as(
+        a,
+        "alex",
+        Method::POST,
+        &format!("/documents/{doc_id}/retract"),
+        Some(json!({"reason": "Withdraw synthetic report"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+async fn correct_note_without_quotes(a: &App, note_id: Uuid) -> R {
+    let (status, corrected) = req_as(
+        a,
+        "alex",
+        Method::POST,
+        &format!("/profiles/alex/notes/{note_id}/correct"),
+        Some(json!({"kind": "note", "body": "Updated synthetic note", "reason": "Update synthetic note"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{corrected}");
+    assert_eq!(corrected["supersedes"], json!(note_id));
+    assert_eq!(corrected["quotes"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_note_can_be_corrected_after_its_quoted_document_is_retracted() -> R {
+    let a = app().await?;
+    let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    retract_quoted_document(&a, doc_id).await?;
+    correct_note_without_quotes(&a, note_id).await
+}
+
+#[tokio::test]
+async fn cr287_current_state_can_be_replaced_after_its_quoted_document_is_retracted() -> R {
+    let a = app().await?;
+    let (doc_id, note_id) = quoted_note_of_kind(&a, "other", json!({}), "current_state").await?;
+    retract_quoted_document(&a, doc_id).await?;
+
+    let (status, replacement) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "current_state", "body": "Updated synthetic note", "supersedes": note_id})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{replacement}");
+    assert_eq!(replacement["supersedes"], json!(note_id));
+    assert_eq!(replacement["quotes"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_note_can_be_corrected_after_its_quoted_document_moves_to_another_profile() -> R {
+    let a = app().await?;
+    let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let (status, moved) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        &format!("/documents/{doc_id}/assign"),
+        Some(json!({"profile": "lucia"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["profile"], "lucia");
+    correct_note_without_quotes(&a, note_id).await
 }
 
 #[tokio::test]
