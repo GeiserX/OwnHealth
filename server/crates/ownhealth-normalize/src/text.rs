@@ -78,7 +78,10 @@ pub(crate) fn annotation_disagrees(printed: &str, code: &str) -> bool {
     };
     let pattern = fold(note);
     let pattern = pattern.strip_prefix("patron ").unwrap_or(&pattern);
-    (is_negative_code(code) && pattern != "ac-0") || (code == "positive" && pattern == "ac-0")
+    let Some(number) = pattern.strip_prefix("ac-") else {
+        return false;
+    };
+    (is_negative_code(code) && number != "0") || (code == "positive" && number == "0")
 }
 
 pub(crate) fn annotation_interpretation(printed: &str, code: &str) -> Option<&'static str> {
