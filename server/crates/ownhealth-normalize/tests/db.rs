@@ -1075,3 +1075,51 @@ async fn unrecognized_ordinal_pdf_values_require_review() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn rederive_preserves_the_interpretation_of_an_annotated_pdf_result() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let doc = document(&mut tx, &f, b'3').await?;
+    let value = "Positivo 1/320 (AC-4)";
+    let mut observation = row_with(
+        &mut tx,
+        &f,
+        "Ac. Anti-Nucleares (Hep-2) IFA",
+        value,
+        None,
+        None,
+        Opt {
+            document_id: Some(doc),
+            pdf: true,
+            ..Opt::default()
+        },
+    )
+    .await?
+    .observation;
+    assert_eq!(observation.interpretation.as_deref(), Some("A"));
+    observation.document_id = Some(doc);
+    // Simulate an older derivation with no method so rederive has a change to write.
+    observation.method = None;
+    let committed = commit_observation(
+        &mut tx,
+        &observation,
+        &SrcRef::New(SrcIn {
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([56.0, 100.0, 380.0, 110.0]),
+            ..SrcIn::new("document_region")
+        }),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    assert_eq!(rederive(&mut tx, Some(f.profile("alex")), None).await?, 1);
+    let current: (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as("select interpretation, value_code, value_text from observation where supersedes = $1")
+            .bind(committed.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(current, (Some("A".into()), Some("positive".into()), Some(value.into())));
+    Ok(())
+}
