@@ -398,7 +398,10 @@ async fn accept(
         && let Some(d) = item.document_id
     {
         let item_profile = item.profile_id;
-        let destination = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref());
+        // Use the valid destination for lock ordering. Return validation errors after access checks.
+        let destination = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref())
+            .ok()
+            .flatten();
         let mut doc_owner_hint = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
             .bind(d)
             .fetch_optional(&mut *tx)
@@ -565,7 +568,7 @@ async fn accept(
         if let Some(d) = source_document {
             changeable_document(&mut tx, principal, d, "import", "import on this profile").await?;
         }
-        if let Some(target) = ownhealth_ingest_pdf::identity_destination(&item, edits.as_ref()) {
+        if let Some(target) = ownhealth_ingest_pdf::identity_destination(&item, edits.as_ref())? {
             caller
                 .require(&mut tx, &target.to_string(), None, Some("import"))
                 .await?;

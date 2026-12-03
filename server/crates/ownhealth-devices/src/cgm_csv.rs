@@ -979,7 +979,7 @@ async fn import_in(
             .await?;
         let mut sp = conn.begin().await?;
         if let Some(owner) = owner.filter(|owner| queued_for.is_none_or(|p| p == *owner)) {
-            ownhealth_core::access::lock_profile_for_key_share(&mut sp, owner).await?;
+            ownhealth_core::access::lock_profile_for_share(&mut sp, owner).await?;
             ownhealth_ingest_structured::retract::lock_exports(&mut sp, owner, "cgm_csv").await?;
         }
         let row: (Option<Uuid>, String, Value, String, Option<String>) = sqlx::query_as(
@@ -1197,7 +1197,7 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         // the profile's export lock before the document row: the same file uploaded again links its
         // arrival to the stored row (a foreign key share lock on it), and a move or a retraction of that
         // row holds this lock while it waits for the row (retract::lock_export_of)
-        ownhealth_core::access::lock_profile_for_key_share(&mut tx, p).await?;
+        ownhealth_core::access::lock_profile_for_share(&mut tx, p).await?;
         ownhealth_ingest_structured::retract::lock_exports(&mut tx, p, "cgm_csv").await?;
     }
     let doc = document_of_type(&mut tx, &ctx.blobs, &job.payload, mime, &channel, WEARABLES_DOC_TYPE).await?;

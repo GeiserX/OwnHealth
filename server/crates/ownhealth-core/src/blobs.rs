@@ -418,8 +418,8 @@ fn link_file(path: &Path, link: &Path) -> io::Result<()> {
 }
 
 /// Create a private (0600) file at `path` that is already exclusively locked before its final name
-/// becomes visible to [`BlobStore::sweep_tmp`]: creates an unswept `.init-*` sibling, locks it, and
-/// atomically renames it into place.
+/// becomes visible to [`BlobStore::sweep_tmp`]. The file starts as a fresh `.init-*` sibling,
+/// then gets locked and atomically renamed into place.
 pub fn create_locked_private(path: &Path) -> io::Result<File> {
     let dir = path
         .parent()
@@ -1384,12 +1384,10 @@ impl BlobStore {
         }
     }
 
-    /// Remove upload spools a killed process left in `root/tmp`: regular files named `upload-*`
-    /// (the import route), `push-*` (the push inboxes), `copy-*` (a decrypted local copy), `brands-*`
-    /// (a provider directory vendor file) or 32 hex characters (`put_reader`) last modified more than
-    /// `older_than` ago. The age bound leaves
-    /// another process's live upload alone, and a local copy is left while a [`LocalCopy`] of any
-    /// process still holds it. Returns how many went.
+    /// Remove temporary files last modified more than `older_than` ago under `root/tmp`.
+    /// This covers uploads, inbox pushes, decrypted copies, brand downloads, blob spools, and
+    /// `.init-*` staging files. Locked copies and staging files stay until their owner closes them.
+    /// Returns how many files were removed.
     pub fn sweep_tmp(&self, older_than: std::time::Duration) -> io::Result<usize> {
         let dir = self.root.join("tmp");
         let entries = match fs::read_dir(&dir) {
@@ -1403,7 +1401,7 @@ impl BlobStore {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let spool = ["upload-", "push-", "copy-", "brands-"]
+            let spool = ["upload-", "push-", "copy-", "brands-", ".init-"]
                 .iter()
                 .any(|p| name.starts_with(p));
             let ours = spool || (name.len() == 32 && name.bytes().all(|c| c.is_ascii_hexdigit()));
@@ -1419,9 +1417,8 @@ impl BlobStore {
                 continue;
             }
             let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok());
-            // a decrypted copy a reader still holds stays, however old: its LocalCopy or importer locks it
             if age.is_some_and(|a| a > older_than) {
-                if name.starts_with("copy-") {
+                if name.starts_with("copy-") || name.starts_with(".init-") {
                     if remove_if_unused_copy(&entry.path(), older_than)? {
                         removed += 1;
                     }
@@ -2118,6 +2115,8 @@ mod tests {
             ("a".repeat(32), true),
             ("copy-0123abcd".to_string(), true),
             ("brands-0123abcd-epic.json".to_string(), true),
+            (".init-0123abcd".to_string(), true),
+            (".init-abcdef12".to_string(), false),
             ("upload-fresh".to_string(), false),
             ("brands-0123abcd-oracle.json".to_string(), false),
             ("notes.txt".to_string(), true),
@@ -2128,13 +2127,21 @@ mod tests {
             }
         }
         let one_hour = std::time::Duration::from_secs(3600);
-        assert_eq!(store.sweep_tmp(one_hour)?, 5);
+        assert_eq!(store.sweep_tmp(one_hour)?, 6);
         let mut left = Vec::new();
         for e in fs::read_dir(&tmp)? {
             left.push(e?.file_name().to_string_lossy().into_owned());
         }
         left.sort();
-        assert_eq!(left, ["brands-0123abcd-oracle.json", "notes.txt", "upload-fresh"]);
+        assert_eq!(
+            left,
+            [
+                ".init-abcdef12",
+                "brands-0123abcd-oracle.json",
+                "notes.txt",
+                "upload-fresh"
+            ]
+        );
         assert_eq!(store.sweep_tmp(one_hour)?, 0);
         Ok(())
     }
