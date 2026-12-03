@@ -448,8 +448,11 @@ fn test_every_alias_and_code_points_at_a_group() {
             .all(|a| groups.contains_key(&a.alias_group))
     );
     let mut by_group: Vec<_> = tables::codes_by_group().keys().collect();
-    // ANOES is a lab-reported composite result with a local group and no exact LOINC.
-    let mut all: Vec<_> = groups.keys().filter(|group| group.as_str() != "anoes").collect();
+    let mut all: Vec<_> = groups
+        .iter()
+        .filter(|(_, group)| !group.local)
+        .map(|(key, _)| key)
+        .collect();
     by_group.sort();
     all.sort();
     assert_eq!(by_group, all);

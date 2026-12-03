@@ -379,7 +379,14 @@ async fn quantitative_text_and_malformed_numbers_require_review_once() -> R {
             assert!(!auto_accept(1.0, &n.checks, "template_text", "matched", threshold).auto);
         }
     }
-    for value in ["Positivo 1/320", "Negativo (RS-7)", "Patrón moteado", "1/640"] {
+    for value in [
+        "Positivo 1/320",
+        "Negativo (RS-7)",
+        "Patrón moteado",
+        "Patrón homogéneo (AC-1)",
+        "AC-4",
+        "1/640",
+    ] {
         let n = row_with(
             &mut tx,
             &f,
@@ -938,7 +945,11 @@ async fn hospital_immunology_uses_the_printed_analyte_and_text_result() -> R {
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
     let f = family(&mut tx).await?;
-    for value in ["Negativo (AC-0)", "Positivo 1/320 (AC-4)"] {
+    for (value, code, interpretation) in [
+        ("Negativo (AC-0)", "negative", "N"),
+        ("Positivo 1/320 (AC-4)", "positive", "A"),
+        ("Positivo 1/320 (patrón moteado)", "positive", "A"),
+    ] {
         let row = row_with(
             &mut tx,
             &f,
@@ -955,8 +966,16 @@ async fn hospital_immunology_uses_the_printed_analyte_and_text_result() -> R {
         assert_eq!(row.observation.alias_group, "ana_hep2");
         assert_eq!(row.observation.loinc.as_deref(), Some("59069-5"));
         assert_eq!(row.observation.method.as_deref(), Some("hep2-ifa"));
+        assert_eq!(row.observation.printed_value, value);
         assert_eq!(row.observation.value_text.as_deref(), Some(value));
+        assert_eq!(row.observation.value_code.as_deref(), Some(code), "{value}");
+        assert_eq!(
+            row.observation.interpretation.as_deref(),
+            Some(interpretation),
+            "{value}"
+        );
         assert_eq!(row.observation.value_num, None);
+        assert!(failed(&row).is_empty(), "{value}: {:?}", row.checks);
     }
     let panel = row_with(
         &mut tx,
@@ -1011,5 +1030,48 @@ async fn a_malformed_glucose_value_cannot_auto_accept() -> R {
     let r = row(&mut tx, &f, "Glucosa", "12O", "mg/dL", Some("70 - 100")).await?;
     assert_eq!(r.observation.value_num, None);
     assert!(has(&r, "implausible"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrecognized_ordinal_pdf_values_require_review() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    for (name, loinc) in [
+        ("Anticuerpos anti-VHC", "16128-1"),
+        ("Ac. Anti-Nucleares (Hep-2) IFA", "59069-5"),
+    ] {
+        for value in [
+            "ver nota",
+            "ilegible",
+            "12/03/2025",
+            "Muestra insuficiente",
+            "Anulado",
+            "Negativo (1/0)",
+            "Negativo (muestra insuficiente)",
+            "Patrón desconocido",
+            "2",
+        ] {
+            let n = row_with(
+                &mut tx,
+                &f,
+                name,
+                value,
+                None,
+                None,
+                Opt {
+                    pdf: true,
+                    loinc: Some(loinc),
+                    ..Opt::default()
+                },
+            )
+            .await?;
+            assert_eq!(n.observation.printed_value, value);
+            assert_eq!(n.observation.value_code, None, "{name}: {value}");
+            assert_eq!(failed(&n), ["implausible"], "{name}: {value}");
+            assert!(!auto_accept(1.0, &n.checks, "rules_text", "matched", MIN_THRESHOLD).auto);
+        }
+    }
     Ok(())
 }

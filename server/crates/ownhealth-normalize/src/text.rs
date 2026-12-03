@@ -38,17 +38,47 @@ fn split_result_annotation(printed: &str) -> Option<(&str, &str)> {
     (!note.is_empty() && !note.contains(')') && !ratio).then_some((base.trim_end(), note))
 }
 
+re!(PATTERN_CODE, r"^(?:ac-[0-9]+|rs-7)$");
+
+fn is_pattern(printed: &str) -> bool {
+    let pattern = printed.strip_prefix("patron ").unwrap_or(printed);
+    matches!(
+        pattern,
+        "moteado" | "homogeneo" | "nucleolar" | "centromerico" | "citoplasmatico"
+    ) || PATTERN_CODE.is_match(pattern)
+}
+
+fn annotated_result(printed: &str) -> Option<(&str, &str)> {
+    let (base, note) = split_result_annotation(printed)?;
+    let folded_base = fold(base);
+    let valid = is_pattern(&fold(note))
+        && (text_code(&folded_base).is_some() || parse_titre(base).is_some() || is_pattern(&folded_base));
+    valid.then_some((base, note))
+}
+
+fn unannotated_result(printed: &str) -> &str {
+    annotated_result(printed).map_or(printed, |(base, _)| base)
+}
+
 /// Printed results that carry information beyond a bare qualitative code.
 pub(crate) fn is_literal_result(printed: &str) -> bool {
     let folded = fold(printed);
     let unflagged = FLAG_TAIL.replace_all(&folded, "");
-    parse_titre(printed).is_some() || result_annotation(&unflagged).is_some()
+    parse_titre(printed).is_some() || is_pattern(&unflagged) || annotated_result(&unflagged).is_some()
 }
 
-/// A parenthesized note following a qualitative result or a titre.
+/// A recognized parenthesized pattern following a qualitative result or a titre.
 pub fn result_annotation(printed: &str) -> Option<&str> {
-    let (base, note) = split_result_annotation(printed)?;
-    (text_code(&fold(base)).is_some() || parse_titre(base).is_some()).then_some(note)
+    annotated_result(printed).map(|(_, note)| note)
+}
+
+pub(crate) fn annotation_interpretation(printed: &str, code: &str) -> Option<&'static str> {
+    annotated_result(printed)?;
+    match code {
+        "negative" | "not_detected" => Some("N"),
+        "positive" => Some("A"),
+        _ => None,
+    }
 }
 
 const COMPARATOR_WORDS: [(&str, &str); 12] = [
@@ -80,7 +110,7 @@ pub(crate) fn interpret_titre_with_code(
     printed_range: &str,
     expected_code: Option<&str>,
 ) -> Option<&'static str> {
-    let v = parse_titre(printed_value)?;
+    let v = parse_titre(unannotated_result(printed_value))?;
     let (v_cmp, v_den) = (v.comparator, v.denominator);
     if let Some(expected) = expected_code.or_else(|| manual_text_code(printed_range)) {
         if let Some(label) = v.label {
@@ -332,13 +362,16 @@ pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
             reason: None,
         };
     }
-    let annotated_base = split_result_annotation(f).map(|(base, _)| base);
-    let titre = parse_titre(printed).or_else(|| annotated_base.and_then(parse_titre));
-    if titre.is_some() || annotated_base.and_then(text_code).is_some() {
+    let base = unannotated_result(f);
+    let titre = parse_titre(base);
+    if titre.is_some() || base != f {
         return Parsed {
             value: None,
-            comparator: titre.and_then(|t| t.comparator),
-            text_code: None,
+            comparator: titre.as_ref().and_then(|t| t.comparator),
+            // A labelled titre with a pattern still carries its printed positive/negative code.
+            text_code: (base != f)
+                .then(|| text_code(base).or_else(|| titre.and_then(|t| t.label)))
+                .flatten(),
             reason: None,
         };
     }
@@ -542,7 +575,8 @@ fn cut(t: &str, start: usize, end: usize) -> String {
 }
 
 pub(crate) fn range_titre(text: &str) -> Option<ParsedTitre> {
-    let t = text.trim();
+    let trimmed = text.trim();
+    let t = split_result_annotation(trimmed).map_or(trimmed, |(base, _)| base);
     parse_titre(t).or_else(|| parse_titre(t.strip_prefix('(')?.strip_suffix(')')?))
 }
 
@@ -572,7 +606,7 @@ fn one_range(text: &str, mut applies: Map<String, Value>, locale: &str, count: b
         return None;
     }
     let label = strip_chars(text, " ,:");
-    if range_titre(&t).is_some() || split_result_annotation(&t).is_some_and(|(base, _)| range_titre(base).is_some()) {
+    if range_titre(&t).is_some() {
         return Some(range(None, None, &t, applies));
     }
     // A numeric bound cannot end or start in the middle of a printed ratio.
@@ -785,6 +819,8 @@ mod tests {
             assert_eq!((range.low, range.high), (None, None), "{printed}");
             assert_eq!(range.text, printed);
         }
+        assert_eq!(interpret_titre("1/160", "<1/80 (IFI)"), Some("A"));
+        assert_eq!(interpret_titre("1/40", "<1/80 (IFI)"), Some("N"));
         for printed in ["inferior a 1/80", "1/40 - 1/80", "<1∶0", "<>1/80"] {
             assert!(parse_range(printed, "es", None).is_empty(), "{printed}");
         }
