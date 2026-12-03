@@ -188,7 +188,6 @@ Personal access tokens reach `/mcp` only: every `/api` route answers 403 `forbid
 
 HTTP serves original genome files only to browser sessions confirmed in the last five minutes. API tokens can read authorized genome pages through MCP with agent consent, the required scopes, and the MCP page limits.
 
-
 ### 6.2 Roles
 
 | Role | Can | Cannot |
