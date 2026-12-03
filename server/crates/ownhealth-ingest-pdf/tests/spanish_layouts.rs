@@ -616,8 +616,8 @@ fn immunology_without_a_name_column_label() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
+#[tokio::test]
+async fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
     let mut pdf = Pdf::new();
     pdf.transformed(0.0, 0.0, 0.8, |p| {
         p.rect_fill(0.0, 0.0, 750.0, 1050.0, (0.0, 0.0, 0.0));
@@ -634,7 +634,7 @@ fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
         10.0,
         56.0,
         767.0,
-        "Paciente: Alex Rivera   Muestra: RC-SYN-88",
+        "Paciente: Alex Rivera   Fecha de nacimiento: 14/05/1979",
         None,
     );
     pdf.draw_string(
@@ -645,6 +645,7 @@ fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
         "Análisis clínicos - determinaciones de bioquímica",
         None,
     );
+    pdf.draw_string(font, 10.0, 56.0, 731.0, "Fecha de toma: 18/06/2026", None);
     pdf.transformed(45.0, 638.0, 0.8, |p| {
         p.rect_fill(0.0, 0.0, 632.0, 26.0, (0.3, 0.3, 0.3))
     });
@@ -666,7 +667,8 @@ fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
     }
     pdf.draw_string(font, 10.0, 240.0, 595.0, "999", Some((1.0, 1.0, 1.0)));
     pdf.show_page();
-    let ext = extract(&pdf.finish())?;
+    let pdf = pdf.finish();
+    let ext = extract(&pdf)?;
     assert_eq!(ext.cls.doc_type, "lab_report");
     assert!(ext.pending_pages.is_empty() && ext.no_table_pages.is_empty());
     assert!(
@@ -682,6 +684,22 @@ fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
             ["Cribado", "Negativo", "", "Negativo"]
         ]
     );
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &pdf, "raster-visibility.pdf").await?;
+    let summary = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        doc,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: false,
+        },
+    )
+    .await?;
+    assert_eq!(summary.reasons.get("not_grounded"), Some(&2));
+    assert!(obs(&mut c, doc).await?.is_empty());
     Ok(())
 }
 
@@ -1192,6 +1210,92 @@ async fn inferred_duplicate_at_a_subminimum_threshold_requires_review() -> anyho
     Ok(())
 }
 
+#[tokio::test]
+async fn inferred_rows_cannot_link_or_confirm_an_earlier_edition_without_review() -> anyhow::Result<()> {
+    fn edition(labelled: bool, sample: &str) -> Vec<u8> {
+        let mut w = Writer::new();
+        let title = if labelled {
+            "LabNorte. Informe provisional de análisis clínicos"
+        } else {
+            "LabNorte. Informe final de análisis clínicos"
+        };
+        line(&mut w, 770.0, &[(56.0, title)]);
+        line(
+            &mut w,
+            750.0,
+            &[(56.0, "Paciente: Alex Rivera   Fecha de nacimiento: 14/05/1979")],
+        );
+        line(
+            &mut w,
+            730.0,
+            &[(56.0, "Fecha de toma: 18/06/2026 08:15"), (350.0, sample)],
+        );
+        line(
+            &mut w,
+            if labelled { 647.0 } else { 575.0 },
+            &[
+                (56.0, "Prueba"),
+                (245.0, "Resultado"),
+                (340.0, "Unidades"),
+                (415.0, "Valores de referencia"),
+            ],
+        );
+        line(
+            &mut w,
+            629.0,
+            &[(56.0, "Glucosa"), (245.0, "95"), (340.0, "mg/dL"), (415.0, "70 - 110")],
+        );
+        line(
+            &mut w,
+            611.0,
+            &[(56.0, "Sodio"), (245.0, "142"), (340.0, "mmol/L"), (415.0, "135 - 145")],
+        );
+        w.finish().pdf
+    }
+
+    for sample_matches in [false, true] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let previous_sample = "Muestra: LN-SYN-E1";
+        let first = e
+            .store_pdf(&mut c, &edition(true, previous_sample), "preliminary.pdf")
+            .await?;
+        let opts = ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: false,
+        };
+        let initial = import_pdf_opts(&mut c, &e.blobs, first, false, opts).await?;
+        assert_eq!(initial.accepted, 2, "{}", initial.to_value());
+        let final_sample = if sample_matches { previous_sample } else { "" };
+        let inferred = edition(false, final_sample);
+        let ext = extract(&inferred)?;
+        assert_eq!(ext.results().len(), 2);
+        assert!(
+            ext.results()
+                .iter()
+                .all(|(spec, row)| row.conf(spec.prior) < MIN_THRESHOLD)
+        );
+        let second = e.store_pdf(&mut c, &inferred, "final.pdf").await?;
+        let result = import_pdf_opts(&mut c, &e.blobs, second, false, opts).await?;
+        assert_eq!(result.accepted, 0);
+        let old = obs(&mut c, first).await?;
+        assert!(old.iter().all(|row| row["status"] == "provisional"));
+        let supersedes: Option<uuid::Uuid> =
+            sqlx::query_scalar("select supersedes_document from document where id = $1")
+                .bind(second)
+                .fetch_one(&mut *c)
+                .await?;
+        assert_eq!(supersedes, sample_matches.then_some(first));
+        let kind = if sample_matches {
+            "amended_report"
+        } else {
+            "candidate_row"
+        };
+        assert_eq!(items(&mut c, second, Some(kind)).await?.len(), 2);
+    }
+    Ok(())
+}
+
 #[test]
 fn hospital_immunology_with_touching_qualitative_result() -> anyhow::Result<()> {
     let ana = "Ac. Anti-Nucleares (Hep-2) IFA";
@@ -1403,8 +1507,13 @@ fn consecutive_qualitative_rows_extend_the_unlabelled_table() -> anyhow::Result<
     }
     line(&mut w, 486.0, &[(56.0, "Constancia de pie"), (244.0, "Negativo")]);
     let ext = checked(w)?;
-    assert_eq!(ext.results().len(), 6);
-    assert!(ext.results().iter().skip(2).all(|(_, r)| r.text("value") == "Negativo"));
+    let rows = ext.results();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(
+        rows[2..].iter().map(|(_, row)| row.text("name")).collect::<Vec<_>>(),
+        ["Pesquisa Alfa", "Pesquisa Beta", "Pesquisa Gamma", "Pesquisa Delta"]
+    );
+    assert!(rows[2..].iter().all(|(_, row)| row.text("value") == "Negativo"));
     Ok(())
 }
 
@@ -1770,12 +1879,26 @@ async fn overlapping_inferred_columns_send_the_page_to_review() -> anyhow::Resul
     .await?;
     assert_eq!(summary.reasons.get("pending_document"), Some(&1));
     assert_eq!(items(&mut c, doc, Some("pending_document")).await?.len(), 1);
+    assert_eq!(summary.accepted, 0);
+    assert!(obs(&mut c, doc).await?.is_empty());
+    let mut queued: Vec<_> = items(&mut c, doc, Some("candidate_row"))
+        .await?
+        .into_iter()
+        .map(|item| {
+            item["payload"]["observation"]["printed_name"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    queued.sort();
+    assert_eq!(queued, ["Creatinina", "Glucosa"]);
     Ok(())
 }
 
-fn english_lab_pages() -> Writer {
+fn english_lab_pages(count: usize) -> Writer {
     let mut w = Writer::new();
-    for (name, value) in [("Glucose", "86.5"), ("Uric acid", "4.2")] {
+    for (name, value) in [("Glucose", "86.5"), ("Uric acid", "4.2")].into_iter().take(count) {
         line(
             &mut w,
             752.0,
@@ -1830,7 +1953,7 @@ fn spanish_lab_heading(w: &mut Writer) {
 
 #[tokio::test]
 async fn labelled_spanish_page_uses_its_own_decimal_separator() -> anyhow::Result<()> {
-    let mut w = english_lab_pages();
+    let mut w = english_lab_pages(2);
     spanish_lab_heading(&mut w);
     result_header(&mut w, 666.0);
     line(
@@ -1843,10 +1966,30 @@ async fn labelled_spanish_page_uses_its_own_decimal_separator() -> anyhow::Resul
             (430.0, "< 1,4"),
         ],
     );
+    line(
+        &mut w,
+        630.0,
+        &[
+            (56.0, "Sodio"),
+            (245.0, "141"),
+            (340.0, "mmol/L"),
+            (430.0, "135 - 145,500"),
+        ],
+    );
+    line(
+        &mut w,
+        612.0,
+        &[
+            (56.0, "Potasio"),
+            (245.0, "4,25"),
+            (340.0, "mmol/L"),
+            (430.0, "3,5 - 5,1"),
+        ],
+    );
     let pdf = w.finish().pdf;
     let ext = extract(&pdf)?;
     assert_eq!(ext.locale(), "en");
-    assert_eq!(ext.results().len(), 3);
+    assert_eq!(ext.results().len(), 5);
     let e = env().await?;
     let mut c = e.conn().await?;
     let doc = e.store_pdf(&mut c, &pdf, "mixed-labelled.pdf").await?;
@@ -1861,20 +2004,105 @@ async fn labelled_spanish_page_uses_its_own_decimal_separator() -> anyhow::Resul
         },
     )
     .await?;
+    assert_eq!(summary.reasons.get("ambiguous_separator"), Some(&2));
+    let accepted = obs(&mut c, doc).await?;
+    let potassium = accepted.iter().find(|row| row["printed_name"] == "Potasio").unwrap();
+    assert_eq!(potassium["value_num"].to_string(), "4.25");
+    assert!(
+        obs(&mut c, doc)
+            .await?
+            .iter()
+            .all(|row| row["printed_name"] != "Creatinina")
+    );
+    let queued = items(&mut c, doc, Some("candidate_row")).await?;
+    let creatinine = queued
+        .iter()
+        .find(|item| item["payload"]["observation"]["printed_name"] == "Creatinina")
+        .expect("the mixed-locale result waits in review");
+    assert_eq!(creatinine["reasons"], serde_json::json!(["ambiguous_separator"]));
+    let sodium = queued
+        .iter()
+        .find(|item| item["payload"]["observation"]["printed_name"] == "Sodio")
+        .expect("the ambiguous reference bound waits in review");
+    assert_eq!(sodium["reasons"], serde_json::json!(["ambiguous_separator"]));
+    accept(&mut c, uuid(&creatinine["id"]), e.fam.user("alex"), None).await?;
     let rows = obs(&mut c, doc).await?;
-    let row = rows.iter().find(|row| row["printed_name"] == "Creatinina");
+    let row = rows.iter().find(|row| row["printed_name"] == "Creatinina").unwrap();
     assert_eq!(
-        row.and_then(|row| Decimal::from_str_exact(&row["value_num"].to_string()).ok()),
-        Some(Decimal::new(125, 2)),
-        "{:?}",
-        summary.reasons
+        Decimal::from_str_exact(&row["value_num"].to_string())?,
+        Decimal::new(125, 2)
     );
     Ok(())
 }
 
 #[tokio::test]
+async fn english_table_with_spanish_footer_uses_the_report_locale() -> anyhow::Result<()> {
+    let mut w = english_lab_pages(1);
+    // Enough text for a usable layer, without changing the header and footer's 2–2 language score.
+    line(
+        &mut w,
+        752.0,
+        &[(
+            56.0,
+            "Analytical measurements appear below. Numeric concentrations originate from calibrated instruments.",
+        )],
+    );
+    line(
+        &mut w,
+        734.0,
+        &[(56.0, "Instrument calibration passed internal quality checks.")],
+    );
+    line(
+        &mut w,
+        666.0,
+        &[
+            (56.0, "Analyte"),
+            (245.0, "Result"),
+            (340.0, "Unit"),
+            (430.0, "Ref. range"),
+        ],
+    );
+    line(
+        &mut w,
+        648.0,
+        &[
+            (56.0, "Ferritin"),
+            (245.0, "1,250"),
+            (340.0, "ng/mL"),
+            (430.0, "30 - 400"),
+        ],
+    );
+    line(&mut w, 100.0, &[(56.0, "Laboratorio de la Costa")]);
+    let pdf = w.finish().pdf;
+    let ext = extract(&pdf)?;
+    assert_eq!(ext.locale(), "en");
+    assert_eq!(ext.results().len(), 2);
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &pdf, "english-with-spanish-footer.pdf").await?;
+    let summary = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        doc,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: false,
+        },
+    )
+    .await?;
+    let rows = obs(&mut c, doc).await?;
+    let row = rows
+        .iter()
+        .find(|row| row["printed_name"] == "Ferritin")
+        .unwrap_or_else(|| panic!("the English result should be accepted: {:?}", summary.reasons));
+    assert_eq!(row["value_num"].to_string(), "1250");
+    Ok(())
+}
+
+#[tokio::test]
 async fn recovered_spanish_rows_use_their_locale_after_english_lab_pages() -> anyhow::Result<()> {
-    let mut w = english_lab_pages();
+    let mut w = english_lab_pages(2);
     spanish_lab_heading(&mut w);
     line(
         &mut w,

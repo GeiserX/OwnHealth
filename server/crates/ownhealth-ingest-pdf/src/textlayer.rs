@@ -583,6 +583,8 @@ fn ink_on_light_background(
     Some(ink >= 2)
 }
 
+pub(crate) const UNCERTAIN_VISIBILITY: &str = "uncertain_text_visibility";
+
 const INFO_KEYS: [(PdfDocumentMetadataTagType, &str); 8] = [
     (PdfDocumentMetadataTagType::Author, "Author"),
     (PdfDocumentMetadataTagType::CreationDate, "CreationDate"),
@@ -629,11 +631,13 @@ pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
             None
         };
         let mut words = chars_to_words(page_chars(&page, height)?);
+        let mut uncertain_visibility = false;
         for w in &mut words {
             let bg = background(&rects, w.xc(), w.yc());
             let light_background_ink = rendered.as_ref().filter(|_| bg < 0.2).and_then(|(rgba, w_px, h_px)| {
                 ink_on_light_background(rgba.as_chunks::<4>().0, *w_px, *h_px, (width, height), w)
             });
+            let restored_by_render = light_background_ink == Some(true) && (w.color - bg).abs() < HIDDEN_LUMA_DELTA;
             let bg = if light_background_ink.is_some() { 1.0 } else { bg };
             w.hidden = if w.size != 0.0 && w.size < TINY_PT {
                 Some("tiny".into())
@@ -644,11 +648,17 @@ pub fn read_pdf(data: &[u8]) -> Result<PdfModel> {
             } else {
                 None
             };
+            uncertain_visibility |= restored_by_render && w.hidden.is_none();
         }
         let visible: Vec<PWord> = words.iter().filter(|w| w.hidden.is_none()).cloned().collect();
         let (ok, stats) = usable(&visible);
         let mut flags = Map::new();
         flags.insert("usable".into(), stats);
+        if uncertain_visibility {
+            // Ink in the render may come from an overlapping object. Keep the text available
+            // for extraction, and require a person to confirm the readings from this page.
+            flags.insert(UNCERTAIN_VISIBILITY.into(), Value::Bool(true));
+        }
         let hidden: Vec<&PWord> = words.iter().filter(|w| w.hidden.is_some()).collect();
         if !hidden.is_empty() {
             let kinds: BTreeSet<&str> = hidden.iter().filter_map(|w| w.hidden.as_deref()).collect();
