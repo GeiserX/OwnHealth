@@ -74,7 +74,7 @@ test('a genome file shows why it is unavailable when consent is off', async ({ p
 	await expect(page.getByRole('button', { name: filename })).toHaveCount(0);
 });
 
-async function openGenomeSource(page: Page, fresh: () => boolean) {
+async function openGenomeSource(page: Page, fresh: () => boolean, refusal?: string) {
 	const attempts: boolean[] = [];
 	await page.route('**/api/profiles/alex/timeline?*', async (route) => {
 		const response = await route.fetch();
@@ -93,8 +93,9 @@ async function openGenomeSource(page: Page, fresh: () => boolean) {
 	await page.route('**/api/documents/' + id, (route) => route.fulfill({ json: { pages_info: [] } }));
 	await page.route('**/api/documents/' + id + '/pages/1.png', async (route) => {
 		attempts.push(fresh());
-		if (fresh()) await route.fulfill({ body: image, contentType: 'image/svg+xml' });
-		else await route.fulfill({ status: 403, json: { detail: { code: 'step_up_required' } } });
+		const code = fresh() ? refusal : 'step_up_required';
+		if (code) await route.fulfill({ status: 403, json: { detail: { code } } });
+		else await route.fulfill({ body: image, contentType: 'image/svg+xml' });
 	});
 
 	await page.goto('/timeline?lang=en');
@@ -128,6 +129,16 @@ test('a cancelled passkey keeps confirmation available on the genome source prev
 	await expect(button).toBeEnabled();
 	await expect(panel.getByRole('img')).toHaveCount(0);
 	expect(attempts).toEqual([false]);
+});
+
+test('a page refusal after confirmation shows the reason', async ({ page }) => {
+	const { panel, attempts } = await openGenomeSource(page, await stepUp(page), 'consent_required');
+	await panel.getByRole('button', { name: 'Confirm it is you' }).click();
+	await confirm(page);
+	await expect(panel.getByText('Turn on sensitive genome data for this profile to open this file.')).toBeVisible();
+	await expect(panel.getByText('Confirmation was cancelled.')).toHaveCount(0);
+	await expect(panel.getByRole('button', { name: 'Confirm it is you' })).toHaveCount(0);
+	expect(attempts).toEqual([false, true]);
 });
 
 test('import review previews a JPEG missing from the document summaries', async ({ page }) => {

@@ -36,16 +36,17 @@
 		const { page } = s.location;
 		const version = sourceVersion;
 		const request = () => requestPageImage(id, page);
+		let confirmationFailed = false;
 		imageBusy = true;
 		confirmationCancelled = false;
 		try {
-			const { blob } = confirm ? await withStepUp(request) : await request();
+			const { blob } = confirm ? await withStepUp(request, () => { confirmationFailed = true; }) : await request();
 			if (version !== sourceVersion) return;
 			imageUrl = URL.createObjectURL(blob);
 			imageWithheld = undefined;
 		} catch (e) {
 			if (version !== sourceVersion) return;
-			if (confirm) {
+			if (confirmationFailed) {
 				imageWithheld = 'step_up_required';
 				confirmationCancelled = true;
 			} else if (e instanceof ApiError && e.code in messages) {
