@@ -407,7 +407,16 @@ async fn import_inner(
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 
-    let mut normalized: Vec<(&str, bool, f64, &Row, ObservationIn, Vec<Check>)> = Vec::new();
+    struct NormalizedRow<'a> {
+        allowance: &'static str,
+        trusted_for_edition: bool,
+        row_conf: f64,
+        row: &'a Row,
+        observation: ObservationIn,
+        checks: Vec<Check>,
+    }
+
+    let mut normalized = Vec::new();
     for (table, row, locale) in &results {
         let spec = &table.spec;
         let row_in = RowIn {
@@ -458,17 +467,24 @@ async fn import_inner(
         };
         // Same-day duplicates and conflicts are expected between editions. All other evidence
         // must pass before an analyte can identify or silently confirm an earlier edition.
-        let trusted = auto_accept(row_conf, &[], allowance, identity, threshold).auto
+        let trusted_for_edition = auto_accept(row_conf, &[], allowance, identity, threshold).auto
             && checks
                 .iter()
                 .all(|check| check.ok || matches!(check.name.as_str(), "duplicate" | "conflict"));
-        normalized.push((allowance, trusted, row_conf, *row, obs, checks));
+        normalized.push(NormalizedRow {
+            allowance,
+            trusted_for_edition,
+            row_conf,
+            row,
+            observation: obs,
+            checks,
+        });
     }
 
     let groups: BTreeSet<String> = normalized
         .iter()
-        .filter(|(_, trusted, ..)| *trusted)
-        .map(|(_, _, _, _, obs, _)| obs.alias_group.clone())
+        .filter(|result| result.trusted_for_edition)
+        .map(|result| result.observation.alias_group.clone())
         .collect();
     // A reviewed intake describes the submitted file. Earlier editions and near matches can
     // otherwise expose a value, document or profile outside the permissions of that review.
@@ -504,13 +520,21 @@ async fn import_inner(
     };
     let provisional = cls.report_status == "preliminary";
 
-    for (allowance, trusted, row_conf, row, obs, checks) in normalized {
+    for NormalizedRow {
+        allowance,
+        trusted_for_edition,
+        row_conf,
+        row,
+        observation,
+        checks,
+    } in normalized
+    {
         let mut cand = CandidateIn {
             page_no: row.page_no,
             bbox: row.bbox(),
             cells: row.cells.as_dict(),
             row_conf,
-            observation: obs,
+            observation,
             checks,
         };
         if doc.reviewed_ingest {
@@ -522,7 +546,7 @@ async fn import_inner(
             continue;
         }
         if let Some(old) = old_rows.get(&cand.observation.alias_group) {
-            if trusted && same_edition_result(old, &cand.observation) {
+            if trusted_for_edition && same_edition_result(old, &cand.observation) {
                 insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;
                 if old.status == "provisional" && !provisional {
                     confirm_observation(&mut *conn, old.id).await?;
