@@ -254,11 +254,7 @@
 					// the member's edges get new ids with each member save: keep the link choices current,
 					// so a later pick resolves even when this save's link write fails
 					onEdgesListed: (fresh, memberId) => {
-						if (draft !== d) return;
-						const r = reconcileParentLinks(d.linkSession, fresh, memberId);
-						d.memberEdges = r.memberEdges;
-						d.selectedEdgeId = r.selectedEdgeId;
-						d.initialMemberId = memberId;
+						if (draft === d) reconcileParentLinks(d, fresh, memberId);
 					},
 					onConflict: () => load()
 				}),
