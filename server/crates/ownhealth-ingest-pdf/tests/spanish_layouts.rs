@@ -1348,18 +1348,14 @@ async fn uncertain_rows_or_editions_cannot_confirm_earlier_results_without_revie
                 .await?;
         let linked = sample_matches || labelled;
         assert_eq!(supersedes, linked.then_some(first));
-        let kind = if linked && !preliminary {
-            "amended_report"
-        } else {
-            "candidate_row"
-        };
-        let queued = items(&mut c, second, Some(kind)).await?;
+        let queued = items(&mut c, second, Some("candidate_row")).await?;
         assert_eq!(queued.len(), 2);
-        if preliminary {
+        if labelled {
             accept(&mut c, uuid(&queued[0]["id"]), e.fam.user("alex"), None).await?;
             let accepted = obs(&mut c, second).await?;
             assert_eq!(accepted.len(), 1);
-            assert_eq!(accepted[0]["status"], "provisional");
+            let status = if preliminary { "provisional" } else { "current" };
+            assert_eq!(accepted[0]["status"], status);
             assert!(
                 obs(&mut c, first)
                     .await?
