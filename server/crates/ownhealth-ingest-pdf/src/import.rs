@@ -566,11 +566,9 @@ async fn import_inner(
                 bump(&mut summary, "identical_in_earlier_edition");
                 continue;
             }
-            if provisional && same_result {
+            if same_result {
                 cand.checks.push(Check {
-                    detail: Some(
-                        "the matching preliminary result needs review without replacing the earlier reading".into(),
-                    ),
+                    detail: Some("the matching result needs review without replacing the earlier reading".into()),
                     ..Check::fail("edition", "amended_value")
                 });
             } else {
