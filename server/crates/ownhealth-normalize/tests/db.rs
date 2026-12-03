@@ -373,7 +373,12 @@ async fn quantitative_text_and_malformed_numbers_require_review_once() -> R {
         } else {
             "implausible"
         };
-        assert_eq!(failed(&n), [reason], "{value:?}: {:?}", n.checks);
+        let expected = if value == "Negativo (RS-7)" {
+            vec!["flag_mismatch", reason]
+        } else {
+            vec![reason]
+        };
+        assert_eq!(failed(&n), expected, "{value:?}: {:?}", n.checks);
         assert_eq!(n.observation.value_text, None, "{value:?}");
         for threshold in [MIN_THRESHOLD, DEFAULT_THRESHOLD] {
             assert!(!auto_accept(1.0, &n.checks, "template_text", "matched", threshold).auto);
@@ -381,7 +386,8 @@ async fn quantitative_text_and_malformed_numbers_require_review_once() -> R {
     }
     for value in [
         "Positivo 1/320",
-        "Negativo (RS-7)",
+        "Negativo (AC-0)",
+        "Positivo (RS-7)",
         "Patrón moteado",
         "Patrón homogéneo (AC-1)",
         "AC-4",
@@ -978,7 +984,16 @@ async fn contradictory_ana_patterns_require_review() -> R {
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
     let f = family(&mut tx).await?;
-    for value in ["Negativo (AC-4)", "Positivo 1/320 (AC-0)"] {
+    let mut unsafe_rows = Vec::new();
+    for value in [
+        "Negativo (AC-4)",
+        "Negativo (RS-7)",
+        "Negativo (moteado)",
+        "No detectable (patrón homogéneo)",
+        "Positivo 1/320 (AC-0)",
+        "<1/80 (AC-4)",
+        "1/320 (AC-0)",
+    ] {
         let row = row_with(
             &mut tx,
             &f,
@@ -992,10 +1007,12 @@ async fn contradictory_ana_patterns_require_review() -> R {
             },
         )
         .await?;
-        assert!(has(&row, "flag_mismatch"), "{value}: {:?}", row.checks);
-        assert_eq!(row.observation.interpretation, None, "{value}");
+        if !has(&row, "flag_mismatch") || row.observation.interpretation.is_some() {
+            unsafe_rows.push((value, row.observation.interpretation, row.checks));
+        }
         assert_eq!(row.observation.value_text.as_deref(), Some(value));
     }
+    assert!(unsafe_rows.is_empty(), "{unsafe_rows:?}");
     Ok(())
 }
 

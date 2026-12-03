@@ -582,8 +582,8 @@ async fn derive_measurement(
         ));
         interp = None;
     }
-    if let (Some(printed), Some(code)) = (x.printed_value, x.text_code)
-        && text::annotation_disagrees(printed, code)
+    if let Some(printed) = x.printed_value
+        && text::annotation_disagrees(printed, x.text_code)
     {
         checks.push(fail(
             "flag",
