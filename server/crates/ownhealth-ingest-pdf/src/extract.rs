@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-10";
+pub const CODE_VERSION: &str = "b-11";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -201,7 +201,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
             && matches!(ext.cls.doc_type.as_str(), "lab_report" | "other")
             && let Some(table) = infer_unlabelled_table(page, &GENERIC, result.first_header)
         {
-            needs_review = table.needs_review;
+            needs_review = table.needs_review || table.rows.iter().any(|r| r.kind == "pending");
             if !table.rows.is_empty() {
                 has_rows = true;
                 recovered_spanish_lab = true;

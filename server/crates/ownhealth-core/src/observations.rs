@@ -476,7 +476,8 @@ pub async fn supersede_observation_with_precision(
     .await
 }
 
-pub(crate) async fn supersede_observation_with_options(
+/// Replace an observation while preserving the new reading's review status and provenance.
+pub async fn supersede_observation_with_options(
     conn: &mut PgConnection,
     old_id: Uuid,
     new: &ObservationIn,

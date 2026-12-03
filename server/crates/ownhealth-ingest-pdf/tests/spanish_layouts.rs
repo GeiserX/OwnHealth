@@ -695,7 +695,12 @@ async fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
     let pdf = pdf.finish();
     let ext = extract(&pdf)?;
     assert_eq!(ext.cls.doc_type, "lab_report");
-    assert!(ext.pending_pages.is_empty() && ext.no_table_pages.is_empty());
+    assert!(
+        ext.pending_pages.is_empty() && ext.no_table_pages.is_empty(),
+        "pending pages {:?}, unread tables {:?}",
+        ext.pending_pages,
+        ext.no_table_pages
+    );
     assert!(
         ext.pdf.pages[0]
             .words
@@ -1304,7 +1309,12 @@ async fn uncertain_rows_or_editions_cannot_confirm_earlier_results_without_revie
         w.finish().pdf
     }
 
-    for (labelled, sample_matches) in [(false, false), (false, true), (true, false)] {
+    for (labelled, sample_matches, preliminary) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, false, true),
+    ] {
         let e = env().await?;
         let mut c = e.conn().await?;
         let previous_sample = "Muestra: LN-SYN-E1";
@@ -1318,7 +1328,7 @@ async fn uncertain_rows_or_editions_cannot_confirm_earlier_results_without_revie
         let initial = import_pdf_opts(&mut c, &e.blobs, first, false, opts).await?;
         assert_eq!(initial.accepted, 2, "{}", initial.to_value());
         let final_sample = if sample_matches { previous_sample } else { "" };
-        let final_pdf = edition(labelled, false, final_sample);
+        let final_pdf = edition(labelled, preliminary, final_sample);
         let ext = extract(&final_pdf)?;
         assert_eq!(ext.results().len(), 2);
         assert!(
@@ -1339,7 +1349,14 @@ async fn uncertain_rows_or_editions_cannot_confirm_earlier_results_without_revie
         let linked = sample_matches || labelled;
         assert_eq!(supersedes, linked.then_some(first));
         let kind = if linked { "amended_report" } else { "candidate_row" };
-        assert_eq!(items(&mut c, second, Some(kind)).await?.len(), 2);
+        let queued = items(&mut c, second, Some(kind)).await?;
+        assert_eq!(queued.len(), 2);
+        if preliminary {
+            accept(&mut c, uuid(&queued[0]["id"]), e.fam.user("alex"), None).await?;
+            let accepted = obs(&mut c, second).await?;
+            assert_eq!(accepted.len(), 1);
+            assert_eq!(accepted[0]["status"], "provisional");
+        }
     }
     Ok(())
 }
@@ -1944,6 +1961,83 @@ fn shifted_units_cannot_cross_the_shared_reference_boundary() -> anyhow::Result<
         ]
     );
     assert_eq!(ext.no_table_pages, [1]);
+    Ok(())
+}
+
+#[test]
+fn a_shared_unit_column_cannot_split_an_inline_unit() {
+    let words = [
+        (100.0, "Glucosa", 56.0, 103.0),
+        (100.0, "86", 210.0, 221.0),
+        (100.0, "mg", 223.0, 234.0),
+        (100.0, "/", 239.0, 244.0),
+        (100.0, "dL", 260.0, 270.0),
+        (100.0, "70 - 100", 310.0, 355.0),
+        (118.0, "Creatinina", 56.0, 103.0),
+        (118.0, "0,9", 210.0, 224.0),
+        (118.0, "mg/dL", 260.0, 285.0),
+        (118.0, "0,5 - 1,2", 310.0, 355.0),
+    ]
+    .into_iter()
+    .map(|(top, text, left, right)| PWord::new(text, left, top, right, top + 10.0))
+    .collect();
+    let page = PageModel {
+        page_no: 1,
+        width: 595.0,
+        height: 842.0,
+        text_layer_ok: true,
+        words,
+        flags: Default::default(),
+    };
+    let rows = extract_unlabelled(&page, &GENERIC, None).expect("the two seed rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].text("unit"), "mg / dL");
+    assert_eq!(rows[1].text("unit"), "mg/dL");
+}
+
+#[tokio::test]
+async fn an_inferred_pending_test_waits_for_page_review() -> anyhow::Result<()> {
+    let mut w = report("Informe de análisis clínicos");
+    line(
+        &mut w,
+        648.0,
+        &[(56.0, "Glucosa"), (210.0, "86"), (260.0, "mg/dL"), (310.0, "70 - 100")],
+    );
+    line(
+        &mut w,
+        630.0,
+        &[
+            (56.0, "Creatinina"),
+            (210.0, "0,9"),
+            (260.0, "mg/dL"),
+            (310.0, "0,5 - 1,2"),
+        ],
+    );
+    line(&mut w, 612.0, &[(56.0, "Ferritina"), (210.0, "Pendiente")]);
+    let pdf = w.finish().pdf;
+    let ext = extract(&pdf)?;
+    assert_eq!(ext.pending().len(), 1);
+    assert_eq!(ext.no_table_pages, [1]);
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &pdf, "inferred-pending.pdf").await?;
+    let summary = import_pdf_opts(
+        &mut c,
+        &e.blobs,
+        doc,
+        false,
+        ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: false,
+        },
+    )
+    .await?;
+    let expected: i64 = sqlx::query_scalar("select count(*) from expected_test where report_document_id = $1")
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(expected, 0);
+    assert_eq!(summary.reasons.get("pending_document"), Some(&1));
     Ok(())
 }
 

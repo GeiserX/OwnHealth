@@ -606,7 +606,10 @@ fn ink_on_light_background(
         .flat_map(|row| &pixels[row * width + left..=row * width + right])
         .filter(|p| {
             let pixel = luma([p[0], p[1], p[2]]);
-            pixel < 0.85 && (pixel - word.color).abs() <= 0.08
+            // Antialiasing blends the printed colour towards the light background.
+            // Accept at least half-coverage, with a small tolerance for darker pixels.
+            let half_coverage = (1.0 + word.color) / 2.0;
+            pixel < 0.85 && pixel <= half_coverage && pixel >= word.color - 0.08
         })
         .count();
     Some(ink >= 2)
@@ -658,10 +661,10 @@ fn read_pdf_pages(data: &[u8], requested: Option<i32>) -> Result<PdfModel> {
         let rects = filled_rects(&page, height);
         // A page-sized pattern can report black through PDFium while rendering white.
         // Check the render near each word so a real dark band keeps its white labels.
-        let rendered = if rects
+        let suspicious_background = rects
             .iter()
-            .any(|r| r.luma < 0.2 && (r.x1 - r.x0) * (r.bottom - r.top) > 0.75 * width * height)
-        {
+            .any(|r| r.luma < 0.2 && (r.x1 - r.x0) * (r.bottom - r.top) > 0.75 * width * height);
+        let rendered = if suspicious_background && requested.is_none() {
             let config = PdfRenderConfig::new().set_target_width(768).set_target_height(768);
             page.render_with_config(&config).ok().map(|bitmap| {
                 (
@@ -685,6 +688,11 @@ fn read_pdf_pages(data: &[u8], requested: Option<i32>) -> Result<PdfModel> {
                 Some("tiny".into())
             } else if w.x1 < 0.0 || w.x0 > width || w.bottom < 0.0 || w.top > height {
                 Some("outside_page".into())
+            } else if requested.is_some() && suspicious_background && bg < 0.2 {
+                // The on-demand word layer omits table recovery. Its caller can use the
+                // stored layer once import has assessed these words.
+                uncertain_visibility = true;
+                Some(UNCERTAIN_VISIBILITY.into())
             } else if light_background_ink == Some(false) {
                 uncertain_visibility |= (w.color - bg).abs() >= HIDDEN_LUMA_DELTA;
                 Some("white_on_white".into())
