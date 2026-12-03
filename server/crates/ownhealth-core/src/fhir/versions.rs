@@ -133,6 +133,28 @@ pub async fn reviewed_version(
     identity: &ResourceIdentity<'_>,
     edited: bool,
 ) -> Result<Version> {
+    review_version(conn, item, user_id, identity, edited, false).await
+}
+
+/// A move held for review also rechecks versions committed since the item was queued.
+pub async fn reviewed_move_version(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    identity: &ResourceIdentity<'_>,
+    edited: bool,
+) -> Result<Version> {
+    review_version(conn, item, user_id, identity, edited, true).await
+}
+
+async fn review_version(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    identity: &ResourceIdentity<'_>,
+    edited: bool,
+    is_move: bool,
+) -> Result<Version> {
     let (Some(document_id), Some(household_id), Some(profile_id)) =
         (item.document_id, item.household_id, item.profile_id)
     else {
@@ -140,9 +162,10 @@ pub async fn reviewed_version(
     };
     let issuer: Option<Option<String>> = sqlx::query_scalar(
         "select flags->>'fhir_issuer' from document
-         where id = $1 and flags->'reviewed_ingest' = 'true'::jsonb",
+         where id = $1 and ($2 or flags->'reviewed_ingest' = 'true'::jsonb)",
     )
     .bind(document_id)
+    .bind(is_move)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(issuer) = issuer else {

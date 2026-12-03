@@ -1741,6 +1741,7 @@ export const de: Table = {
 	fam_cond_which_cancer: "Welcher Krebs (zum Beispiel Lunge)",
 	fam_cond_which_gene: "Welches Gen oder welche Variante (zum Beispiel BRCA2)",
 	fam_cond_name_only: "Das Detail wiederholt den Namen der Erkrankung; es muss sagen, welcher Krebs, welches Gen oder welche Erkrankung.",
+	fam_shared_stale: "Diese geteilte verwandte Person wurde geändert. Öffne den Eintrag erneut, um vor dem Speichern die aktuelle Version zu prüfen.",
 	fam_cond_detail: "Detail (optional)",
 	fam_onset: "Alter bei Beginn",
 	fam_approx: "ungefähr",
