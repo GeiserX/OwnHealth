@@ -941,6 +941,65 @@ async fn test_rederive_job() -> R {
 }
 
 #[tokio::test]
+async fn result_qualified_titre_cutoffs_require_review() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let mut unsafe_rows = Vec::new();
+    for (value, range) in [
+        ("1/320", "≥1/160 (positivo)"),
+        ("1/40", ">1/80 (positivo)"),
+        ("1/320", "Positivo ≥ 1/160"),
+        ("1/40", "Positivo ≥ 1/160"),
+    ] {
+        let row = row_with(
+            &mut tx,
+            &f,
+            "Ac. Anti-Nucleares (Hep-2) IFA",
+            value,
+            None,
+            Some(range),
+            Opt {
+                pdf: true,
+                ..Opt::default()
+            },
+        )
+        .await?;
+        if !has(&row, "range_parse") || row.observation.interpretation.is_some() {
+            unsafe_rows.push((value, range, row.observation.interpretation, row.checks));
+        }
+    }
+    assert!(unsafe_rows.is_empty(), "{unsafe_rows:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn contradictory_ana_patterns_require_review() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    for value in ["Negativo (AC-4)", "Positivo 1/320 (AC-0)"] {
+        let row = row_with(
+            &mut tx,
+            &f,
+            "Ac. Anti-Nucleares (Hep-2) IFA",
+            value,
+            None,
+            Some("Negativo"),
+            Opt {
+                pdf: true,
+                ..Opt::default()
+            },
+        )
+        .await?;
+        assert!(has(&row, "flag_mismatch"), "{value}: {:?}", row.checks);
+        assert_eq!(row.observation.interpretation, None, "{value}");
+        assert_eq!(row.observation.value_text.as_deref(), Some(value));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn hospital_immunology_uses_the_printed_analyte_and_text_result() -> R {
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;

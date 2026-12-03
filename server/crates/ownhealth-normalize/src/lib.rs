@@ -571,6 +571,28 @@ async fn derive_measurement(
         // The printed qualitative result can supply the interpretation during import or rederive.
         interp = text::annotation_interpretation(printed, code);
     }
+    if pdf
+        && x.range
+            .and_then(|r| text::range_titre(&r.text))
+            .is_some_and(|r| r.label == Some("positive"))
+    {
+        checks.push(fail(
+            "range",
+            "range_parse",
+            "a positive titre cutoff needs review".into(),
+        ));
+        interp = None;
+    }
+    if let (Some(printed), Some(code)) = (x.printed_value, x.text_code)
+        && text::annotation_disagrees(printed, code)
+    {
+        checks.push(fail(
+            "flag",
+            "flag_mismatch",
+            format!("the printed pattern disagrees with the result in {}", py_repr(printed)),
+        ));
+        interp = None;
+    }
     let flag = text::printed_flag_code(x.printed_flag);
     if let Some(f @ ("HH" | "LL")) = flag
         && interp == Some(&f[..1])

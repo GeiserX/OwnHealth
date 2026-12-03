@@ -72,6 +72,15 @@ pub fn result_annotation(printed: &str) -> Option<&str> {
     annotated_result(printed).map(|(_, note)| note)
 }
 
+pub(crate) fn annotation_disagrees(printed: &str, code: &str) -> bool {
+    let Some(note) = result_annotation(printed) else {
+        return false;
+    };
+    let pattern = fold(note);
+    let pattern = pattern.strip_prefix("patron ").unwrap_or(&pattern);
+    (is_negative_code(code) && pattern != "ac-0") || (code == "positive" && pattern == "ac-0")
+}
+
 pub(crate) fn annotation_interpretation(printed: &str, code: &str) -> Option<&'static str> {
     annotated_result(printed)?;
     match code {
@@ -122,6 +131,10 @@ pub(crate) fn interpret_titre_with_code(
         };
     }
     if let Some(r) = range_titre(printed_range) {
+        // A positive cutoff may have an indeterminate band below it.
+        if r.label == Some("positive") {
+            return None;
+        }
         let (r_cmp, r_den) = (r.comparator, r.denominator);
         if matches!(r_cmp, Some("<" | "<=") | None) {
             let hi_inclusive = matches!(r_cmp, Some("<=") | None);
@@ -576,7 +589,28 @@ fn cut(t: &str, start: usize, end: usize) -> String {
 
 pub(crate) fn range_titre(text: &str) -> Option<ParsedTitre> {
     let trimmed = text.trim();
-    let t = split_result_annotation(trimmed).map_or(trimmed, |(base, _)| base);
+    let t = if let Some((base, note)) = split_result_annotation(trimmed) {
+        if !matches!(
+            fold(note).as_str(),
+            "ifi"
+                | "ifa"
+                | "iif"
+                | "elisa"
+                | "eia"
+                | "clia"
+                | "eclia"
+                | "cmia"
+                | "hep-2"
+                | "hep2"
+                | "inmunofluorescencia indirecta"
+                | "indirect immunofluorescence"
+        ) {
+            return None;
+        }
+        base
+    } else {
+        trimmed
+    };
     parse_titre(t).or_else(|| parse_titre(t.strip_prefix('(')?.strip_suffix(')')?))
 }
 
@@ -812,7 +846,7 @@ mod tests {
 
     #[test]
     fn qualified_titre_ranges_keep_the_literal_without_numeric_bounds() {
-        for printed in ["< 1/80 (IFI)", "1:40 (método X)", "1:40 (2)", "Negativo (<1/80)"] {
+        for printed in ["< 1/80 (IFI)", "1:40 (ELISA)", "1:40 (Hep-2)", "Negativo (<1/80)"] {
             let ranges = parse_range(printed, "es", None);
             assert_eq!(ranges.len(), 1, "{printed}");
             let range = &ranges[0];
@@ -821,7 +855,18 @@ mod tests {
         }
         assert_eq!(interpret_titre("1/160", "<1/80 (IFI)"), Some("A"));
         assert_eq!(interpret_titre("1/40", "<1/80 (IFI)"), Some("N"));
-        for printed in ["inferior a 1/80", "1/40 - 1/80", "<1∶0", "<>1/80"] {
+        for printed in [
+            "inferior a 1/80",
+            "1/40 - 1/80",
+            "<1∶0",
+            "<>1/80",
+            "<1/80 (negativo)",
+            "≥1/160 (reactivo)",
+            "≥1/160 (+)",
+            "≥1/160 (H)",
+            "1:40 (método X)",
+            "1:40 (2)",
+        ] {
             assert!(parse_range(printed, "es", None).is_empty(), "{printed}");
         }
     }
