@@ -392,6 +392,12 @@ async fn accept(
     };
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
+    // A proposal retry can refresh both the payload and its document. Authorize the locked version.
+    let found = if found.as_ref().is_some_and(|item| item.kind == "agent_proposal") {
+        review::get_item_for_update(&mut tx, item_id).await?
+    } else {
+        found
+    };
     // accepting a document_identity item moves its document: lock the row first, as the assign route
     // does, so a move running at the same time commits before this one reads the owner
     let mut source_document = None;

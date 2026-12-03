@@ -421,11 +421,16 @@ pub async fn get_item(conn: &mut PgConnection, item_id: Uuid) -> Result<Option<R
         .await?)
 }
 
-async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str) -> Result<ReviewItem> {
-    let item: Option<ReviewItem> = sqlx::query_as("select * from review_item where id = $1 for update")
+/// Read the review item under a row lock so authorization and a decision use the same version.
+pub async fn get_item_for_update(conn: &mut PgConnection, item_id: Uuid) -> Result<Option<ReviewItem>> {
+    Ok(sqlx::query_as("select * from review_item where id = $1 for update")
         .bind(item_id)
         .fetch_optional(conn)
-        .await?;
+        .await?)
+}
+
+async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str) -> Result<ReviewItem> {
+    let item = get_item_for_update(conn, item_id).await?;
     let item = item.ok_or_else(|| Error::Review(format!("review item {item_id} not found")))?;
     if item.status != want {
         return Err(Error::Review(format!(
