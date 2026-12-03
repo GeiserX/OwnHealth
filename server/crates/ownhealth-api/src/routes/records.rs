@@ -1361,11 +1361,13 @@ async fn manual_observation(
         Err(ownhealth_core::Error::Invalid(msg)) => return Err(bad_input(&msg).into()),
         Err(e) => return Err(e.into()),
     };
-    let src = SrcRef::New(SrcIn {
+    let src_in = SrcIn {
         profile_id: Some(perm.profile.id),
         label: Some("manual".into()),
         ..SrcIn::manual(Some(user_id))
-    });
+    };
+    let src = SrcRef::New(src_in.clone());
+    let mut linked = false;
     let committed = match previous {
         Some(previous) => {
             if !previous.sensitivity.is_empty() && !perm.may_read_sensitive(category_scope(&obs.category)) {
@@ -1377,17 +1379,33 @@ async fn manual_observation(
             correct_observation(&mut tx, &previous, obs, &src, reason, user_id, body.effective_precision).await?
         }
         None => {
-            commit_observation(
-                &mut tx,
-                &obs,
-                &src,
-                CommitOptions {
-                    reviewed_by: Some(user_id),
-                    effective_precision: body.effective_precision,
-                    ..CommitOptions::new("person")
-                },
-            )
-            .await?
+            // the same fact already stored (as level 3 finds it for an import): cite this entry as one
+            // more source of it, instead of storing a second copy
+            let time_known = body.effective_precision == EffectivePrecision::Exact;
+            match ownhealth_core::dedup::match_observation(&mut tx, &obs, None, time_known).await? {
+                ownhealth_core::dedup::ObservationMatch::Same { observation_id } => {
+                    let src_id = create_src(&mut tx, &src_in).await?;
+                    ownhealth_core::dedup::link_observation(&mut tx, observation_id, &src_id, None).await?;
+                    linked = true;
+                    ownhealth_core::observations::Committed {
+                        id: observation_id,
+                        src_id,
+                    }
+                }
+                _ => {
+                    commit_observation(
+                        &mut tx,
+                        &obs,
+                        &src,
+                        CommitOptions {
+                            reviewed_by: Some(user_id),
+                            effective_precision: body.effective_precision,
+                            ..CommitOptions::new("person")
+                        },
+                    )
+                    .await?
+                }
+            }
         }
     };
     let row = get_observation(&mut tx, committed.id)
@@ -1425,20 +1443,22 @@ async fn manual_observation(
     )
     .await?;
     tx.commit().await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "id": row.id,
-            "src": row.src_id,
-            "status": row.status,
-            "supersedes": row.supersedes,
-            "printed_name": row.printed_name,
-            "printed_value": row.printed_value,
-            "printed_unit": row.printed_unit,
-            "alias_group": row.alias_group,
-            "effective_at": pydantic_datetime_utc(&row.effective_at),
-        })),
-    ))
+    let mut out = json!({
+        "id": row.id,
+        "src": row.src_id,
+        "status": row.status,
+        "supersedes": row.supersedes,
+        "printed_name": row.printed_name,
+        "printed_value": row.printed_value,
+        "printed_unit": row.printed_unit,
+        "alias_group": row.alias_group,
+        "effective_at": pydantic_datetime_utc(&row.effective_at),
+    });
+    if linked {
+        // the stored observation, now with this entry as one more source
+        out["linked"] = json!(true);
+    }
+    Ok((StatusCode::CREATED, Json(out)))
 }
 
 #[cfg(test)]
