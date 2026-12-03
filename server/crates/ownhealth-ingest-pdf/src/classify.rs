@@ -911,6 +911,11 @@ fn page_name(surnames: &[Option<String>; 2], given: Option<String>) -> Option<St
 
 /// Guess type, language, patient block, dates and status from the first pages' text lines.
 pub fn classify(lines: &[String]) -> Classification {
+    classify_with_language_margin(lines).0
+}
+
+/// Also return the language that strictly outscores all the others, if one does.
+pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification, Option<&'static str>) {
     let mut c = Classification::default();
     let folded: Vec<String> = lines.iter().map(|x| fold(x)).collect();
     let blob = folded.join("\n");
@@ -919,6 +924,7 @@ pub fn classify(lines: &[String]) -> Classification {
         .iter()
         .map(|(lang, words)| (*lang, tokens.iter().filter(|t| words.contains(t)).count()))
         .collect();
+    let mut clear_language = None;
     if lang_scores.iter().any(|(_, n)| *n > 0) {
         // Python's max keeps the first of equal scores
         let mut best = lang_scores[0];
@@ -928,6 +934,9 @@ pub fn classify(lines: &[String]) -> Classification {
             }
         }
         c.language = Some(best.0.to_string());
+        if lang_scores.iter().filter(|(_, score)| *score == best.1).count() == 1 {
+            clear_language = Some(best.0);
+        }
     }
     let mut best: Option<(&str, usize)> = None;
     for (t, words) in TYPE_WORDS.iter() {
@@ -1005,7 +1014,7 @@ pub fn classify(lines: &[String]) -> Classification {
             break;
         }
     }
-    c
+    (c, clear_language)
 }
 
 // ------------------------------------------------------------------ identity ----

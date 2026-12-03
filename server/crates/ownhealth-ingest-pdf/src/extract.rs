@@ -6,16 +6,17 @@
 //! no OCR, it waits for agent-assisted extraction or manual entry.
 
 use ownhealth_core::Result;
+use ownhealth_core::acceptance::Check;
 use sha2::{Digest, Sha256};
 
-use crate::classify::{Classification, SPANISH_LOCALE, classify};
+use crate::classify::{Classification, SPANISH_LOCALE, classify, classify_with_language_margin};
 use crate::py::py_round3;
 use crate::tables::{GENERIC, Row, TableSpec, extract_page, infer_unlabelled_table};
 use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-7";
+pub const CODE_VERSION: &str = "b-8";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -23,8 +24,44 @@ pub struct PageRows {
     pub page_no: i32,
     pub spec: TableSpec,
     pub rows: Vec<Row>,
-    /// A recovered Spanish table can follow pages classified in another language.
+    /// Override the report locale for a clearly Spanish table if there is no template.
     pub locale: Option<&'static str>,
+    language: Option<&'static str>,
+}
+
+impl PageRows {
+    /// Flag a value or reference bound that can be read as a decimal or a grouped number.
+    pub fn separator_check(&self, row: &Row, report_locale: &str) -> Option<Check> {
+        let language = self.language.filter(|language| *language != report_locale)?;
+        let value: String = row
+            .text("value")
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '\'')
+            .collect();
+        let field = if has_three_digit_separator(&value) {
+            "value"
+        } else if has_three_digit_separator(row.text("ref_range")) {
+            "range"
+        } else {
+            return None;
+        };
+        Some(Check {
+            detail: Some(format!(
+                "the page language ({language}) and report locale ({report_locale}) disagree on the separator"
+            )),
+            ..Check::fail(field, "ambiguous_separator")
+        })
+    }
+}
+
+fn has_three_digit_separator(printed: &str) -> bool {
+    printed
+        .split(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+        .any(|token| {
+            token
+                .split_once(['.', ','])
+                .is_some_and(|(_, fraction)| fraction.len() == 3 && fraction.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +108,7 @@ impl Extraction {
 
     pub fn results(&self) -> Vec<(&TableSpec, &Row)> {
         self.rows_with_locale("result")
-            .map(|(spec, row, _)| (spec, row))
+            .map(|(page, row, _)| (&page.spec, row))
             .collect()
     }
 
@@ -79,13 +116,10 @@ impl Extraction {
         self.rows_with_locale("pending").map(|(_, row, _)| row).collect()
     }
 
-    pub(crate) fn rows_with_locale(&self, kind: &'static str) -> impl Iterator<Item = (&TableSpec, &Row, &str)> {
+    pub(crate) fn rows_with_locale(&self, kind: &'static str) -> impl Iterator<Item = (&PageRows, &Row, &str)> {
         self.pages.iter().flat_map(move |p| {
             let lang = p.locale.unwrap_or_else(|| self.locale());
-            p.rows
-                .iter()
-                .filter(move |r| r.kind == kind)
-                .map(move |r| (&p.spec, r, lang))
+            p.rows.iter().filter(move |r| r.kind == kind).map(move |r| (p, r, lang))
         })
     }
 }
@@ -96,6 +130,10 @@ pub fn extract(data: &[u8]) -> Result<Extraction> {
 
 /// `extract` on a page model already read: the text layer, or pages lane C read with OCR.
 pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
+    extract_with_templates(pdf, load_templates()?)
+}
+
+fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extraction> {
     let head_lines: Vec<String> = pdf
         .pages
         .iter()
@@ -103,7 +141,7 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
         .flat_map(|p| p.text(true).lines().map(String::from).collect::<Vec<_>>())
         .collect();
     let mut cls = classify(&head_lines);
-    let (template, score) = match_template(&head_lines.join("\n"), load_templates()?);
+    let (template, score) = match_template(&head_lines.join("\n"), templates);
     if let Some(t) = template
         && cls.language.is_none()
     {
@@ -131,14 +169,13 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
             spec = &GENERIC;
             result = extract_page(page, spec);
         }
-        let page_is_spanish_lab = spanish_lab || {
-            let lines: Vec<_> = page.text(true).lines().map(String::from).collect();
-            let cls = classify(&lines);
-            cls.doc_type == "lab_report" && cls.language.as_deref() == Some(SPANISH_LOCALE)
-        };
+        let lines: Vec<_> = page.text(true).lines().map(String::from).collect();
+        let (page_cls, language) = classify_with_language_margin(&lines);
+        let page_is_spanish_lab = page_cls.doc_type == "lab_report" && language == Some(SPANISH_LOCALE);
+        let locale = (ext.template.is_none() && page_is_spanish_lab).then_some(SPANISH_LOCALE);
         let mut has_rows = !result.rows.is_empty();
         let mut needs_review = false;
-        if page_is_spanish_lab
+        if (spanish_lab || page_is_spanish_lab)
             && matches!(ext.cls.doc_type.as_str(), "lab_report" | "other")
             && let Some(table) = infer_unlabelled_table(page, &GENERIC, result.first_header)
         {
@@ -150,7 +187,8 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
                     page_no: page.page_no,
                     spec: GENERIC.clone(),
                     rows: table.rows,
-                    locale: Some(SPANISH_LOCALE),
+                    locale,
+                    language,
                 });
             }
         }
@@ -161,14 +199,73 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
             page_no: page.page_no,
             spec: spec.clone(),
             rows: result.rows,
-            locale: page_is_spanish_lab.then_some(SPANISH_LOCALE),
+            locale,
+            language,
         });
     }
     if ext.pages.iter().any(|p| !p.rows.is_empty()) && ext.cls.doc_type == "other" {
         ext.cls.doc_type = "lab_report".into();
-        if recovered_spanish_lab && ext.template.is_none() {
+        if recovered_spanish_lab && ext.template.is_none() && ext.cls.language.is_none() {
             ext.cls.language = Some(SPANISH_LOCALE.into());
         }
     }
     Ok(ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ownhealth_core::pdfwrite::{Font, Writer};
+
+    #[test]
+    fn an_explicit_english_template_wins_on_a_spanish_page() -> Result<()> {
+        let mut template = load_templates()?[0].clone();
+        template.locale = "en".into();
+        template.spec.locale = Some("en".into());
+        let mut w = Writer::new();
+        w.text(
+            56.0,
+            750.0,
+            "LabNorte | Informe de laboratorio y análisis clínicos",
+            Font::Regular,
+            10.0,
+        );
+        w.text(
+            56.0,
+            732.0,
+            "Fecha de toma: 18/06/2026. Muestra analizada con controles internos.",
+            Font::Regular,
+            10.0,
+        );
+        w.text(
+            56.0,
+            714.0,
+            "Los valores se registran después de validar todas las determinaciones.",
+            Font::Regular,
+            10.0,
+        );
+        for (x, header) in [
+            (56.0, "Prueba"),
+            (245.0, "Resultado"),
+            (340.0, "Unidades"),
+            (430.0, "Valores de referencia"),
+        ] {
+            w.text(x, 666.0, header, Font::Regular, 10.0);
+        }
+        for (x, cell) in [
+            (56.0, "Ferritina"),
+            (245.0, "1,250"),
+            (340.0, "ng/mL"),
+            (430.0, "30 - 400"),
+        ] {
+            w.text(x, 648.0, cell, Font::Regular, 10.0);
+        }
+        let ext = extract_with_templates(read_pdf(&w.finish().pdf)?, &[template])?;
+        assert!(ext.template.is_some());
+        assert_eq!(ext.cls.language.as_deref(), Some("es"));
+        let rows: Vec<_> = ext.rows_with_locale("result").collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "en");
+        Ok(())
+    }
 }

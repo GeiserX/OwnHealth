@@ -6,7 +6,7 @@ use std::sync::RwLock;
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
-use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, failed_reasons};
+use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
 use ownhealth_core::arrive::{enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::dedup::{
@@ -32,7 +32,7 @@ use crate::classify::{HouseholdMember, fold, identity_match_in_household, name_t
 use crate::extract::{Extraction, extract, extract_model};
 use crate::pages::page_phashes;
 use crate::tables::Row;
-use crate::textlayer::{ENGINE, ENGINE_VERSION, PageModel, PdfModel, injection_hits, read_pdf};
+use crate::textlayer::{ENGINE, ENGINE_VERSION, PageModel, PdfModel, UNCERTAIN_VISIBILITY, injection_hits, read_pdf};
 
 const GROUND_PAD: f64 = 4.0;
 
@@ -407,8 +407,9 @@ async fn import_inner(
     let pages: HashMap<i32, &PageModel> = ext.pdf.pages.iter().map(|p| (p.page_no, p)).collect();
     let normalize = normalizer();
 
-    let mut normalized: Vec<(f64, f64, &Row, ObservationIn, Vec<Check>)> = Vec::new();
-    for (spec, row, locale) in &results {
+    let mut normalized: Vec<(&str, bool, f64, &Row, ObservationIn, Vec<Check>)> = Vec::new();
+    for (table, row, locale) in &results {
+        let spec = &table.spec;
         let row_in = RowIn {
             profile_id: profile.id,
             printed_name: row.text("name"),
@@ -431,6 +432,11 @@ async fn import_inner(
             ..n.observation
         };
         let mut checks = n.checks;
+        if let Some(check) = table.separator_check(row, ext.locale())
+            && !checks.iter().any(|existing| existing.reason == check.reason)
+        {
+            checks.push(check);
+        }
         if doc.reviewed_ingest {
             checks.retain(|check| !matches!(check.name.as_str(), "duplicate" | "conflict"));
         }
@@ -444,13 +450,29 @@ async fn import_inner(
             checks.extend(more);
             row_conf = row_conf.min(cap);
         }
-        normalized.push((spec.prior, row_conf, *row, obs, checks));
+        let allowance = match (ocr_in.is_some(), spec.prior >= 1.0) {
+            (false, true) => "template_text",
+            (false, false) => "rules_text",
+            (true, true) => "ocr_template",
+            (true, false) => "ocr_rules",
+        };
+        // Same-day duplicates and conflicts are expected between editions. All other evidence
+        // must pass before an analyte can identify or silently confirm an earlier edition.
+        let trusted = auto_accept(row_conf, &[], allowance, identity, threshold).auto
+            && checks
+                .iter()
+                .all(|check| check.ok || matches!(check.name.as_str(), "duplicate" | "conflict"));
+        normalized.push((allowance, trusted, row_conf, *row, obs, checks));
     }
 
-    let groups: BTreeSet<String> = normalized.iter().map(|(_, _, _, o, _)| o.alias_group.clone()).collect();
+    let groups: BTreeSet<String> = normalized
+        .iter()
+        .filter(|(_, trusted, ..)| *trusted)
+        .map(|(_, _, _, _, obs, _)| obs.alias_group.clone())
+        .collect();
     // A reviewed intake describes the submitted file. Earlier editions and near matches can
     // otherwise expose a value, document or profile outside the permissions of that review.
-    let earlier = if doc.reviewed_ingest {
+    let earlier = if doc.reviewed_ingest || identity != "matched" {
         None
     } else {
         earlier_edition(
@@ -482,7 +504,7 @@ async fn import_inner(
     };
     let provisional = cls.report_status == "preliminary";
 
-    for (prior, row_conf, row, obs, checks) in normalized {
+    for (allowance, trusted, row_conf, row, obs, checks) in normalized {
         let mut cand = CandidateIn {
             page_no: row.page_no,
             bbox: row.bbox(),
@@ -500,7 +522,7 @@ async fn import_inner(
             continue;
         }
         if let Some(old) = old_rows.get(&cand.observation.alias_group) {
-            if same_edition_result(old, &cand.observation) {
+            if trusted && same_edition_result(old, &cand.observation) {
                 insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;
                 if old.status == "provisional" && !provisional {
                     confirm_observation(&mut *conn, old.id).await?;
@@ -575,12 +597,6 @@ async fn import_inner(
                 )),
             });
         }
-        let allowance = match (ocr_in.is_some(), prior >= 1.0) {
-            (false, true) => "template_text",
-            (false, false) => "rules_text",
-            (true, true) => "ocr_template",
-            (true, false) => "ocr_rules",
-        };
         let result = submit_candidate(&mut *conn, run_id, &cand, allowance, identity, threshold, provisional).await?;
         if result.state == "auto_accepted" {
             summary.accepted += 1;
@@ -1243,11 +1259,18 @@ fn row_checks(row: &Row, page: &PageModel) -> Vec<Check> {
     let grounded = value
         .and_then(|v| v.bbox.filter(|_| !v.text.is_empty()))
         .is_some_and(|b| inside(&b, &rb, GROUND_PAD));
+    let grounding_failure = if !grounded {
+        Some("no value token inside the row")
+    } else if page.flags.get(UNCERTAIN_VISIBILITY).and_then(Value::as_bool) == Some(true) {
+        Some("the PDF render does not confirm which text produced the visible ink")
+    } else {
+        None
+    };
     checks.push(Check {
         name: "grounding".into(),
-        ok: grounded,
-        reason: (!grounded).then(|| "not_grounded".into()),
-        detail: (!grounded).then(|| "no value token inside the row".into()),
+        ok: grounding_failure.is_none(),
+        reason: grounding_failure.map(|_| "not_grounded".into()),
+        detail: grounding_failure.map(String::from),
     });
     let name = row.cells.get("name");
     let on_line = match (
