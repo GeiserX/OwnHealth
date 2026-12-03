@@ -94,6 +94,10 @@ jobs:
       - name: Wording lint
         run: cargo test -p ownhealth --test wording_all --locked
       - run: cargo test --workspace --locked
+      # A latency budget measures wall time, so it runs alone, after the parallel suite above
+      # (ignored by default: under load it fails with no code change)
+      - name: MCP latency budget (alone)
+        run: cargo test -p ownhealth-mcp --test audit_chain --locked -- --ignored
 
   # The OCR engine (v0.2): the `ocr` feature links ONNX Runtime, so it gets its own lints, and the
   # real engine runs on the pinned models (scripts/fetch-ocr-models.sh, cached by their sums): the
