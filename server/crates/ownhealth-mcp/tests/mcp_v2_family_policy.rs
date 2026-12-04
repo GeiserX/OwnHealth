@@ -1810,10 +1810,11 @@ async fn restricted_evidence_handles_are_token_bound_before_and_after_attachment
             .await?,
         )
         .await?;
+    // Same identity mode, different credentials: the handles must still differ.
     let second = w
         .connect(
             &w.token(Tok {
-                identity_mode: "minimal",
+                identity_mode: "pseudonymous",
                 ..Tok::default()
             })
             .await?,
@@ -2171,5 +2172,50 @@ async fn a_caregiver_cannot_see_detach_guidance_for_hidden_promotion_blockers() 
         "Only the profile owner can resolve this promotion request."
     );
     assert_eq!(refused["fix"], Value::Null, "{refused}");
+    Ok(())
+}
+
+/// A proposal that changes only the birth year clears the old birth date and its precision on
+/// approval, so the review snapshot keeps both prior values. A notes correction leaves them out.
+#[tokio::test]
+async fn a_birth_year_change_keeps_the_birth_date_it_clears_in_the_review_snapshot() -> R {
+    let w = world().await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let added = proposal(
+        &agent,
+        member_change("add", None, json!({"relationship": "FTH", "born_date": "1881-05-10"})),
+    )
+    .await?;
+    let id = review(&w, &owner, added).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let rows = family_view(&agent, json!({"profile": "alex", "id": id})).await?;
+    let target = &rows["data"]["items"][0];
+    let previous = |proposal: Uuid| {
+        let pool = w.db.pool.clone();
+        async move {
+            let fields: Value =
+                sqlx::query_scalar("select payload -> 'previous_fields' from review_item where id = $1")
+                    .bind(proposal)
+                    .fetch_one(&pool)
+                    .await?;
+            Ok::<_, anyhow::Error>(fields)
+        }
+    };
+    let year = proposal(
+        &agent,
+        member_change("correct", Some(target), json!({"born_year": 1880})),
+    )
+    .await?;
+    let before = previous(year).await?;
+    assert_eq!(before["born_date"], json!("1881-05-10"), "{before}");
+    assert_eq!(before["born_precision"], json!("day"), "{before}");
+    let notes = proposal(
+        &agent,
+        member_change("correct", Some(target), json!({"notes": "Synthetic note"})),
+    )
+    .await?;
+    let before = previous(notes).await?;
+    assert!(before.get("born_date").is_none(), "{before}");
+    assert!(before.get("born_precision").is_none(), "{before}");
     Ok(())
 }
