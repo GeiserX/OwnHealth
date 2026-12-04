@@ -373,3 +373,32 @@ async fn a_typed_value_is_stored_current_when_its_match_is_provisional() -> R {
     assert_eq!(status, "current");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_typed_value_at_midnight_with_no_time_is_kept_twice() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    // this writer states no precision, so a midnight UTC instant is a date with no time
+    let at = FixedOffset::east_opt(0)
+        .and_then(|z| z.with_ymd_and_hms(2026, 3, 2, 0, 0, 0).single())
+        .ok_or_else(|| anyhow::anyhow!("date"))?;
+    let entry = ManualObservation {
+        profile_id: fam.profile("alex"),
+        user_id: fam.user("alex"),
+        name: "Synthetic marker",
+        value: "4,2",
+        unit: Some("mg/dL"),
+        effective_at: at,
+        note: None,
+        category: None,
+        loinc: None,
+        value_code: None,
+        corrects: None,
+        reason: None,
+    };
+    let first = add_manual_observation(&mut tx, &entry).await?;
+    let second = add_manual_observation(&mut tx, &entry).await?;
+    assert_ne!(second.id, first.id);
+    Ok(())
+}
