@@ -14,7 +14,8 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source, visible_v2_rows};
+use super::{Answer, Call, Keyset, ToolResult, ToolSpec, source};
+use crate::gate::{self, Why, Withheld};
 use crate::v2_contract as v2;
 
 pub(super) use changes::DOMAINS;
@@ -328,9 +329,7 @@ fn field_date(value: Option<&Value>) -> Option<NaiveDate> {
     v2::date(text).or_else(|| v2::instant(text).map(|time| time.date_naive()))
 }
 
-/// The request's id, lifecycle, date and cursor filters. Each reads only the version itself, so
-/// running them before the source checks keeps the same rows and leaves those checks to the
-/// versions the request selects.
+/// The request's id, lifecycle, date and cursor filters for record versions.
 struct Filter {
     wanted: Option<String>,
     lifecycle: String,
@@ -351,11 +350,23 @@ impl Filter {
     }
 }
 
+// Compute the gate over every version at the snapshot so request filters cannot narrow
+// the withheld counts. Only selected rows and countable refusals need the document/provider check.
+async fn record_source_refusals(
+    call: &mut Call<'_>,
+    perm: &Permission,
+    ids: Vec<String>,
+) -> ToolResult<HashMap<String, Why>> {
+    let policy = call.gate()?;
+    Ok(gate::hidden_v2_reasons(call.conn, perm, policy, &ids, None).await?)
+}
+
 async fn clinical_views(
     call: &mut Call<'_>,
     kind: &str,
     perm: &Permission,
     filter: &Filter,
+    withheld: &mut Withheld,
 ) -> ToolResult<Vec<RecordView>> {
     let rows = list_record_versions(
         &mut *call.conn,
@@ -366,6 +377,11 @@ async fn clinical_views(
         VersionView::All,
     )
     .await?;
+    let ids = rows
+        .iter()
+        .filter_map(|row| row["src_id"].as_str().map(str::to_owned))
+        .collect();
+    let hidden = record_source_refusals(call, perm, ids).await?;
     let secret = &call.rt.settings.secret_key;
     let effective_field = match kind {
         "condition" => "onset",
@@ -377,17 +393,24 @@ async fn clinical_views(
     };
     let mut candidates = Vec::new();
     for row in rows {
+        let Some(src_id) = row["src_id"].as_str() else { continue };
+        let refusal = hidden.get(src_id);
+        if refusal == Some(&Why::Foreign) {
+            continue;
+        }
         let id = serde_json::from_value(row["id"].clone()).map_err(ownhealth_core::Error::from)?;
-        let recorded = row["recorded_at"]
-            .as_str()
-            .and_then(v2::instant)
-            .ok_or_else(|| ownhealth_core::Error::Invalid("Invalid stored record timestamp".into()))?;
+        let shown = handle(secret, call.principal, kind, id);
+        let recorded = row["recorded_at"].as_str().and_then(v2::instant);
         let date = field_date(row.get(effective_field))
             .or_else(|| field_date(row.get("effective_at")))
-            .or_else(|| (kind != "procedure").then(|| recorded.date_naive()));
-        let shown = handle(secret, call.principal, kind, id);
-        let recorded = recorded.to_rfc3339_opts(SecondsFormat::Micros, true);
-        if filter.keeps(&shown, &recorded, row["status"] == "current", date) {
+            .or_else(|| recorded.filter(|_| kind != "procedure").map(|time| time.date_naive()));
+        let recorded = recorded.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros, true));
+        // A malformed timestamp can fail the request only after its source passes visibility.
+        if refusal.is_some()
+            || recorded
+                .as_deref()
+                .is_none_or(|time| filter.keeps(&shown, time, row["status"] == "current", date))
+        {
             candidates.push((row, id, shown, recorded));
         }
     }
@@ -407,6 +430,12 @@ async fn clinical_views(
         {
             continue;
         }
+        if let Some(why) = hidden.get(&src.id) {
+            withheld.record(why);
+            continue;
+        }
+        let recorded =
+            recorded.ok_or_else(|| ownhealth_core::Error::Invalid("Invalid stored record timestamp".into()))?;
         let mut view = json!({
             "id": shown,
             "version": v2::record_version(secret, call.principal, kind, id),
@@ -444,17 +473,26 @@ async fn visible_source_doc(
     Ok(visible)
 }
 
-async fn observation_views(call: &mut Call<'_>, perm: &Permission, filter: &Filter) -> ToolResult<Vec<RecordView>> {
+async fn observation_views(
+    call: &mut Call<'_>,
+    perm: &Permission,
+    filter: &Filter,
+    withheld: &mut Withheld,
+) -> ToolResult<Vec<RecordView>> {
     let rows = list_observation_versions(call.conn, perm, call.as_of.at_utc(), VersionView::All).await?;
+    let hidden = record_source_refusals(call, perm, rows.iter().map(|row| row.src_id.clone()).collect()).await?;
     let secret = &call.rt.settings.secret_key;
     let rows: Vec<_> = rows
         .into_iter()
         .filter_map(|row| {
             let shown = handle(secret, call.principal, "observation", row.id);
             let recorded = row.recorded_at.to_rfc3339_opts(SecondsFormat::Micros, true);
-            filter
-                .keeps(&shown, &recorded, row.status == "current", Some(row.local_date()))
-                .then_some((row, shown, recorded))
+            let check_source = match hidden.get(&row.src_id) {
+                Some(Why::Foreign) => false,
+                Some(_) => true,
+                None => filter.keeps(&shown, &recorded, row.status == "current", Some(row.local_date())),
+            };
+            check_source.then_some((row, shown, recorded))
         })
         .collect();
     let ids: Vec<_> = rows.iter().map(|(row, ..)| row.src_id.clone()).collect();
@@ -464,6 +502,10 @@ async fn observation_views(call: &mut Call<'_>, perm: &Permission, filter: &Filt
     for (row, shown, recorded) in rows {
         let Some(src) = sources.get(&row.src_id) else { continue };
         if !visible.contains(&row.src_id) {
+            continue;
+        }
+        if let Some(why) = hidden.get(&row.src_id) {
+            withheld.record(why);
             continue;
         }
         let mut view = json!({
@@ -611,27 +653,27 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
         to,
         after,
     };
+    let mut withheld = Withheld::default();
     let views = if kind == "observation" {
         if !observation_access(&perm) {
             return Err(v2::scope_missing().into());
         }
-        observation_views(call, &perm, &filter).await?
+        observation_views(call, &perm, &filter, &mut withheld).await?
     } else {
         if !perm.has(CLINICAL_SCOPE) {
             return Err(v2::scope_missing().into());
         }
-        clinical_views(call, kind, &perm, &filter).await?
+        clinical_views(call, kind, &perm, &filter, &mut withheld).await?
     };
 
     let mut backing = HashMap::new();
-    let mut rows = Vec::with_capacity(views.len());
+    let mut records = Vec::with_capacity(views.len());
     for view in views {
         if let Some(handle) = view.row["id"].as_str() {
             backing.insert(handle.to_owned(), (view.id, view.src));
-            rows.push(view.row);
+            records.push(view.row);
         }
     }
-    let (mut records, withheld) = visible_v2_rows(call, rows).await?;
     if filter.wanted.is_some() && records.is_empty() {
         return Err(unknown().into());
     }
