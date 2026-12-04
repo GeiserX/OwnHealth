@@ -2289,7 +2289,7 @@ async fn a_text_result_does_not_assess_the_first_numeric_chart_point() -> R {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         group = body["alias_group"].as_str().expect("marker group").to_string();
     }
-    let (status, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
+    let (status, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}&window=all")).await?;
     assert_eq!(status, StatusCode::OK, "{trend}");
     assert_eq!(trend["points"][0].get("value"), Some(&Value::Null), "{trend}");
     assert_eq!(trend["points"][1]["value"], 5.0, "{trend}");
@@ -2311,7 +2311,7 @@ async fn a_censored_result_does_not_assess_the_first_exact_chart_point() -> R {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert_eq!(body["alias_group"], "ldl_c", "{body}");
     }
-    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c&window=all").await?;
     assert_eq!(status, StatusCode::OK, "{trend}");
     assert_eq!(trend["points"][0]["comparator"], "<", "{trend}");
     assert_eq!(trend["points"][1]["value"], 99.0, "{trend}");
