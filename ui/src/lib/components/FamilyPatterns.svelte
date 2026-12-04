@@ -37,6 +37,7 @@
 					<div class="meta">
 						<span>{cap(who(p))}</span>
 						<a class="chip" href={p.cite} target="_blank" rel="noopener" title="{t('fam_pat_cite')} · {tf('h1_src_rule', { rule: p.rule })}">{p.source}</a>
+						<span class="mono">{tf('h1_src_rule', { rule: p.rule })}</span>
 						{#if p.basis === 'pack_default'}<span class="chip" title={t('fam_pat_ours_d')}>{t('fam_pat_ours')}</span>{/if}
 					</div>
 				</li>

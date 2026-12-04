@@ -1376,7 +1376,7 @@ export const it: Table = {
 	src_rs_preliminary: "preliminare",
 	src_rs_final: "definitivo",
 	src_rs_amended: "corretto",
-	err_future_date: "La data è nel futuro. Usa il giorno in cui è stato misurato il valore.",
+	err_future_date: "La data è nel futuro. Un valore porta la data del giorno in cui è stato misurato.",
 	i2_inbox_tile: "Posta in arrivo",
 	fu_tile_sources: "{n} fonti",
 	fu_tile_sources_one: "1 fonte",
