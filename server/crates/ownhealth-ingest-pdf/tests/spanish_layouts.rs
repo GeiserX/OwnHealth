@@ -1,13 +1,15 @@
 mod support;
 
 use ownhealth_core::acceptance::{DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept};
+use ownhealth_core::observations::retract_observation;
 use ownhealth_core::pdfwrite::{Font, Writer, text_width};
-use ownhealth_core::review::accept;
+use ownhealth_core::review::{accept, create_extraction_run, finish_extraction_run, reject};
 use ownhealth_ingest_pdf::extract::{Extraction, extract};
 use ownhealth_ingest_pdf::tables::{GENERIC, extract_unlabelled, find_headers};
 use ownhealth_ingest_pdf::textlayer::{PWord, PageModel};
 use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
 use rust_decimal::Decimal;
+use serde_json::{Value, json};
 use support::env::{env, items, obs, uuid};
 use support::pdf::{Image, Pdf};
 
@@ -1329,8 +1331,6 @@ async fn copy_citations(c: &mut sqlx::PgConnection, doc: uuid::Uuid) -> anyhow::
 async fn a_copy_cites_the_value_edited_in_review_and_follows_later_corrections() -> anyhow::Result<()> {
     use ownhealth_core::observations::{EffectivePrecision, ObservationIn, correct_observation, get_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
-    use serde_json::json;
-
     let e = env().await?;
     let mut c = e.conn().await?;
     let user = e.fam.user("alex");
@@ -1455,6 +1455,116 @@ async fn a_copy_cites_accepted_rows_and_queues_rows_still_in_review() -> anyhow:
     let pending = items(&mut c, copy, Some("candidate_row")).await?;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["payload"]["observation"]["printed_value"], "92");
+    assert_unmatched_copy_item(&pending[0]);
+    Ok(())
+}
+
+fn assert_unmatched_copy_item(item: &Value) {
+    assert_eq!(item["status"], "open");
+    let reasons = item["reasons"].as_array().expect("review reasons");
+    assert!(reasons.contains(&json!("duplicate")), "{reasons:?}");
+    let checks = item["payload"]["checks"].as_array().expect("review checks");
+    assert!(
+        checks.contains(&json!({
+            "name": "edition",
+            "ok": false,
+            "reason": "duplicate",
+            "detail": "the original report has no stored result for this row"
+        })),
+        "{checks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_copy_queues_a_retracted_reading_without_restoring_it() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86"], true);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    let initial = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    assert_eq!(initial.accepted, 1, "{initial:?}");
+    let stored = obs(&mut c, original).await?;
+    assert_eq!(stored[0]["status"], "current");
+    retract_observation(&mut c, uuid(&stored[0]["id"]), "entered in error").await?;
+
+    let copy = e.store_pdf(&mut c, &reshared(&pdf, "retracted"), "copy.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.skipped),
+        (0, 1, 0),
+        "{summary:?}"
+    );
+    assert!(obs(&mut c, copy).await?.is_empty());
+    assert_eq!(obs(&mut c, original).await?[0]["status"], "retracted");
+    let pending = items(&mut c, copy, Some("candidate_row")).await?;
+    assert_eq!(pending.len(), 1);
+    assert_unmatched_copy_item(&pending[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_queues_a_rejected_reading() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86"], true);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    let strict = ImportOptions {
+        threshold: 1.0,
+        ocr: false,
+    };
+    let initial = import_pdf_opts(&mut c, &e.blobs, original, false, strict).await?;
+    assert_eq!((initial.accepted, initial.queued), (0, 1), "{initial:?}");
+    let review = items(&mut c, original, Some("candidate_row")).await?;
+    reject(&mut c, uuid(&review[0]["id"]), e.fam.user("alex"), "wrong reading").await?;
+    assert_eq!(
+        items(&mut c, original, Some("candidate_row")).await?[0]["status"],
+        "rejected"
+    );
+
+    let copy = e.store_pdf(&mut c, &reshared(&pdf, "rejected"), "copy.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.skipped),
+        (0, 1, 0),
+        "{summary:?}"
+    );
+    let pending = items(&mut c, copy, Some("candidate_row")).await?;
+    assert_eq!(pending.len(), 1);
+    assert_unmatched_copy_item(&pending[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_queues_a_reading_pending_amendment_review() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let sample = "Muestra: RC-SYN-87";
+    let first_pdf = glucose_report(sample, &["86"], true);
+    let first = e.store_pdf(&mut c, &first_pdf, "first.pdf").await?;
+    let initial = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, first, false).await?;
+    assert_eq!(initial.accepted, 1, "{initial:?}");
+
+    let amended_pdf = glucose_report(sample, &["92"], true);
+    let amended = e.store_pdf(&mut c, &amended_pdf, "amended.pdf").await?;
+    let amendment = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, amended, false).await?;
+    assert_eq!(amendment.reasons.get("amended_value"), Some(&1));
+    let amended_items = items(&mut c, amended, Some("amended_report")).await?;
+    assert_eq!(amended_items.len(), 1);
+    assert_eq!(amended_items[0]["status"], "open");
+
+    let copy = e
+        .store_pdf(&mut c, &reshared(&amended_pdf, "amendment"), "copy.pdf")
+        .await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.skipped),
+        (0, 1, 0),
+        "{summary:?}"
+    );
+    let pending = items(&mut c, copy, Some("candidate_row")).await?;
+    assert_eq!(pending.len(), 1);
+    assert_unmatched_copy_item(&pending[0]);
+    assert_eq!(obs(&mut c, first).await?[0]["status"], "current");
     Ok(())
 }
 
@@ -1469,7 +1579,7 @@ async fn resharing_a_report_without_a_successful_run_routes_its_rows() -> anyhow
         .bind(original)
         .fetch_one(&mut *c)
         .await?;
-    ownhealth_core::review::finish_extraction_run(&mut c, run, "failed", Some("simulated extraction failure")).await?;
+    finish_extraction_run(&mut c, run, "failed", Some("simulated extraction failure")).await?;
 
     let shared = e.store_pdf(&mut c, &reshared(&pdf, "retry"), "shared.pdf").await?;
     let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, shared, false).await?;
@@ -1481,8 +1591,6 @@ async fn resharing_a_report_without_a_successful_run_routes_its_rows() -> anyhow
 
 #[tokio::test]
 async fn resharing_a_report_requires_the_latest_successful_run_to_match_the_config() -> anyhow::Result<()> {
-    use ownhealth_core::review::{create_extraction_run, finish_extraction_run};
-
     let e = env().await?;
     let mut c = e.conn().await?;
     let pdf = glucose_report("", &["86", "92"], false);
@@ -1503,6 +1611,45 @@ async fn resharing_a_report_requires_the_latest_successful_run_to_match_the_conf
     assert!(!summary.reasons.contains_key("copy_row_unmatched"));
     assert!(copy_citations(&mut c, shared).await?.is_empty());
     assert_eq!(items(&mut c, shared, Some("candidate_row")).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_only_cites_positions_read_with_matching_extraction_settings() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86"], true);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    let initial = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    assert_eq!(initial.accepted, 1, "{initial:?}");
+
+    // Only the older run produced a result at this position. The latest run makes
+    // the document eligible as a copy, but cannot lend its settings to the older row.
+    let old_config = [0_u8; 32];
+    let current_config = extract(&pdf)?.config_hash();
+    assert_ne!(old_config.as_slice(), current_config);
+    sqlx::query("update extraction_run set config_hash = $2 where document_id = $1")
+        .bind(original)
+        .bind(old_config.as_slice())
+        .execute(&mut *c)
+        .await?;
+    let latest = create_extraction_run(&mut c, original, "rules", "current", &current_config, None, None).await?;
+    finish_extraction_run(&mut c, latest, "done", None).await?;
+
+    let copy = e
+        .store_pdf(&mut c, &reshared(&pdf, "configuration"), "copy.pdf")
+        .await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!(summary.reasons.get("copy_row_unmatched"), Some(&1), "{summary:?}");
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.skipped),
+        (0, 1, 0),
+        "{summary:?}"
+    );
+    assert!(copy_citations(&mut c, copy).await?.is_empty());
+    let pending = items(&mut c, copy, Some("candidate_row")).await?;
+    assert_eq!(pending.len(), 1);
+    assert_unmatched_copy_item(&pending[0]);
     Ok(())
 }
 
