@@ -1,0 +1,1 @@
+Each pull request adds its changelog notes here as its own file, named after its branch, using the same headings as CHANGELOG.md. A release moves every file's notes into CHANGELOG.md under the new version and deletes the files. This keeps open pull requests from conflicting with each other in CHANGELOG.md.
