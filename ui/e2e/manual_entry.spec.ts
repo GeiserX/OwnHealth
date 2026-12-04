@@ -716,7 +716,9 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	await form.getByLabel('Fecha').fill('2025-03-04');
 	done = page.waitForResponse(isManual);
 	await save.click();
-	expect((await done).ok()).toBe(true);
+	const leucoSaved = await done;
+	expect(leucoSaved.ok()).toBe(true);
+	const { id: leucoId } = (await leucoSaved.json()) as { id: string };
 
 	// Verify Biomarkers list asserts the status/flag cell itself (td.nth(2)), not whole-row substring
 	const rfRow = page.locator('table.bml tbody tr', { hasText: 'Factor reumatoide sintético' });
@@ -731,10 +733,11 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	await expect(anaTitreRow.locator('td').nth(1)).toHaveText('1/160');
 	await expect(anaTitreRow.locator('td').nth(2)).toHaveText('A');
 
-	// Verify qualitative observation stored printed_unit=null and unit_ucum=null, and Leucocitos stored 1.234 N
+	// Verify stored qualitative units and the printed and numeric forms of the decimal.
 	const obsApi = await page.request.get('/api/profiles/lucia/observations?limit=500');
 	expect(obsApi.ok()).toBe(true);
 	const obsItems = (await obsApi.json()).items as Array<{
+		id: string;
 		value: number | null;
 		unit: string | null;
 		interpretation: string | null;
@@ -744,10 +747,11 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	expect(qualItem).toBeDefined();
 	expect(qualItem!.printed.unit).toBeNull();
 	expect(qualItem!.unit).toBeNull();
-	const leucoItem = obsItems.find((i) => i.printed.name === 'Leucocitos' && i.printed.value === '1.234');
-	expect(leucoItem).toBeDefined();
-	expect(leucoItem!.value).toBe(1.234);
-	expect(leucoItem!.interpretation).toBe('N');
+	expect(obsItems.find((i) => i.id === leucoId)).toMatchObject({
+		printed: { name: 'Leucocitos', value: '1,234' },
+		value: 1.234,
+		interpretation: 'N'
+	});
 
 	// Add an earlier measurement so treating the current bound as a measurement would show a change.
 	await form.getByLabel('Nombre tal como aparece').fill('Factor reumatoide sintético');
