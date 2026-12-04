@@ -1567,7 +1567,8 @@ async fn import_card(
         .expect("Alex");
     let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(bundle)?, false)?;
     let (summary, _) =
-        ownhealth_ingest_structured::fhir::import_read(conn, &file, &profile, doc, card, "SMART Health Card").await?;
+        ownhealth_ingest_structured::fhir::import_read(conn, &file, &profile, doc, card, "SMART Health Card", None)
+            .await?;
     Ok(summary)
 }
 
@@ -2373,5 +2374,180 @@ async fn held_fhir_shared_ancestor_normalizes_deceased_before_shared_check_on_no
         ancestor_id.is_some(),
         "expected shared ancestor to be created when early normalization sets deceased=true"
     );
+    Ok(())
+}
+
+/// The database as migration 1391 left it (no bundle issuers, no received sources), then the upgrade.
+async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
+    sqlx::raw_sql(
+        "drop table fhir_bundle_issuer;
+         alter table family_ancestor_revision drop column received_src_id;
+         delete from schema_migrations where version = 1393",
+    )
+    .execute(pool)
+    .await?;
+    let applied = ownhealth_core::migrate::migrate(pool, &ownhealth_core::migrate::embedded()?).await?;
+    assert_eq!(applied, vec![1393]);
+    Ok(())
+}
+
+/// A file whose only stored reference is a resource held without a projection (its review item
+/// stores `src.import_ref` alone, with no `src.kind`) still gets its bundle's issuer on upgrade, so
+/// the same resource from the same issuer in another file is the item already open.
+#[tokio::test]
+async fn the_upgrade_records_the_issuer_of_a_bundle_cited_only_by_an_unprojected_item() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let bundle = issued_bundle(
+        &mut tx,
+        &fam,
+        "urn:synthetic-plan-issuer",
+        &[
+            &json!({"resourceType": "CarePlan", "id": "synthetic-plan", "status": "active", "intent": "plan",
+                  "subject": {"reference": "Patient/alex-rivera"}}),
+        ],
+    )
+    .await?;
+    let bytes = serde_json::to_vec(&bundle)?;
+    let first = store_doc(&mut tx, &env.blobs, &fam, "alex", &bytes, "plan.json", JSON).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, first).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    let held = items(&mut tx, first, Some("fhir_unmapped")).await?;
+    assert_eq!(held.len(), 1);
+    assert!(held[0].payload["src"].get("kind").is_none(), "{}", held[0].payload);
+    let issuer: Option<String> = sqlx::query_scalar("select issuer from fhir_bundle_issuer where document_id = $1")
+        .bind(first)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    upgrade_from_1391(&env.db.pool).await?;
+    let backfilled: Option<Option<String>> =
+        sqlx::query_scalar("select issuer from fhir_bundle_issuer where document_id = $1")
+            .bind(first)
+            .fetch_optional(&env.db.pool)
+            .await?;
+    assert_eq!(backfilled, Some(issuer), "the upgrade skipped the held item's bundle");
+
+    let mut tx = env.tx().await?;
+    let mut again = bundle.clone();
+    again["id"] = json!("synthetic-plan-reissued");
+    let second = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&again)?,
+        "plan-again.json",
+        JSON,
+    )
+    .await?;
+    let repeat = import_fhir(&mut tx, &env.blobs, second).await?;
+    assert_eq!(
+        (repeat.queued, repeat.skipped),
+        (0, 1),
+        "the same issuer's resource was queued twice: {repeat:?}"
+    );
+    Ok(())
+}
+
+/// A shared relative's revisions stored before migration 1393 do not say who sent their received
+/// resource. The upgrade keeps each resource with no source rather than guess or drop it, even when
+/// the link that imported it is gone, and a later file from another issuer with the same resource id
+/// waits for a person instead of adding a second relative.
+#[tokio::test]
+async fn the_upgrade_keeps_unattributed_received_resources_and_sends_their_matches_to_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let relative = |id: &str, died: &str| {
+        let mut r = shared_card_relative(died);
+        r["id"] = json!(id);
+        r
+    };
+    let (gone, kept) = (relative("synthetic-gone", "1940"), relative("synthetic-kept", "1951"));
+    let from_a = issued_bundle(&mut tx, &fam, "urn:synthetic-issuer-a", &[&gone, &kept]).await?;
+    let file = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&from_a)?,
+        "a.json",
+        JSON,
+    )
+    .await?;
+    assert_eq!(import_fhir(&mut tx, &env.blobs, file).await?.accepted, 2);
+    let ancestor_of = |rows: &[ownhealth_core::family::Member], died: &str| {
+        rows.iter()
+            .find(|row| row.death_date.as_deref() == Some(died))
+            .map(|row| (row.id, row.ancestor_id.expect("shared")))
+            .expect("relative")
+    };
+    let rows = ownhealth_core::family::list(&mut tx, alex, true).await?;
+    let ((gone_link, gone_ancestor), (_, kept_ancestor)) = (ancestor_of(&rows, "1940"), ancestor_of(&rows, "1951"));
+    // The link that imported one relative is gone, as when its profile was deleted.
+    sqlx::raw_sql("alter table family_member disable trigger family_member_lifecycle")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("delete from family_member where id = $1")
+        .bind(gone_link)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql("alter table family_member enable trigger family_member_lifecycle")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    upgrade_from_1391(&env.db.pool).await?;
+    for (ancestor, resource) in [(gone_ancestor, &gone), (kept_ancestor, &kept)] {
+        let (received, source): (Option<Value>, Option<String>) = sqlx::query_as(
+            "select r.received_fhir, r.received_src_id from family_ancestor a
+             join family_ancestor_revision r on r.id = a.revision_id where a.id = $1",
+        )
+        .bind(ancestor)
+        .fetch_one(&env.db.pool)
+        .await?;
+        assert_eq!(
+            received.as_ref(),
+            Some(resource),
+            "the upgrade dropped a received resource"
+        );
+        assert_eq!(source, None);
+    }
+
+    let mut tx = env.tx().await?;
+    let from_b = issued_bundle(
+        &mut tx,
+        &fam,
+        "urn:synthetic-issuer-b",
+        &[&relative("synthetic-kept", "1960")],
+    )
+    .await?;
+    let file = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&from_b)?,
+        "b.json",
+        JSON,
+    )
+    .await?;
+    let summary = import_fhir(&mut tx, &env.blobs, file).await?;
+    assert_eq!(
+        (summary.accepted, summary.queued),
+        (0, 1),
+        "a second relative was added beside one whose issuer is unknown: {summary:?}"
+    );
+    let held = items(&mut tx, file, Some("fhir_unmapped")).await?;
+    let checks = held[0].payload["checks"].as_array().cloned().unwrap_or_default();
+    assert!(
+        checks.iter().any(|c| c["name"] == "issuer_unknown" && c["ok"] == false),
+        "{checks:?}"
+    );
+    assert!(held[0].payload["supersedes"].is_null());
     Ok(())
 }

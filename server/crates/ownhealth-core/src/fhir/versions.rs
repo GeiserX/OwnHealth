@@ -29,6 +29,9 @@ pub struct ResourceVersion {
     pub same_json: bool,
     pub same_issuer: bool,
     pub ancestor_revision: Option<Uuid>,
+    /// Nothing records who sent this version: its bundle names no issuer, or (a shared relative)
+    /// it holds a received resource from before sources were recorded (migration 1393).
+    pub issuer_unknown: bool,
     ancestor_id: Option<Uuid>,
     document_id: Option<Uuid>,
     sensitive: bool,
@@ -67,7 +70,7 @@ pub async fn resource_versions(
     // A shared relative compares with the resource it last received from this version's issuer and
     // resource id (or from this version's bundle, when the bundle names no issuer). A correction
     // that received nothing, or another issuer's resource, never stands in for it.
-    let (received_revision, revision_id, ancestor_id, sensitive, family_joins, available) =
+    let (received_revision, revision_id, ancestor_id, sensitive, family_joins, available, unattributed) =
         if table == crate::family::TABLE {
             (
                 "received_revision.received_fhir, ",
@@ -90,9 +93,19 @@ pub async fn resource_versions(
                 order by rr.recorded_at desc, rr.id desc limit 1
              ) received_revision on true",
                 "and not family_access.unavailable",
+                " or exists (select 1 from family_ancestor_revision ur where ur.ancestor_id = ancestor.id
+                    and ur.received_fhir is not null and ur.received_src_id is null)",
             )
         } else {
-            ("", "null::uuid", "null::uuid", "cardinality(f.sensitivity) > 0", "", "")
+            (
+                "",
+                "null::uuid",
+                "null::uuid",
+                "cardinality(f.sensitivity) > 0",
+                "",
+                "",
+                "",
+            )
         };
     // An accepted review item already keeps the received version and links it to the
     // fact it created. Use that snapshot even if approval rewrote the projected FHIR.
@@ -103,6 +116,7 @@ pub async fn resource_versions(
          coalesce((s.document_id = $3 and left(s.import_ref, length(s.import_ref) - length($6) - 1) = $7)
                   or (cast($4 as text) is not null and bi.issuer = $4), false)
             as same_issuer,
+         (bi.issuer is null{unattributed}) as issuer_unknown,
          s.document_id, {sensitive} as sensitive, {category} as category, {revision_id} as ancestor_revision,
          {ancestor_id} as ancestor_id
          from {table} f join src s on s.id = f.src_id
