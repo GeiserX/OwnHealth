@@ -214,6 +214,7 @@ fn manual_entry_http_messages() -> anyhow::Result<Vec<String>> {
 /// This is a source scan for simple sentence literals, not a Rust lexer. Escaped quotes, raw
 /// strings containing quotes, and unpaired quotes in comments can hide text from this scan.
 /// Keep messages in ordinary literals without inner double quotes, or extend the scanner.
+/// A sentence without a final full stop is skipped, so such a message is not linted.
 fn rust_message_sentences(code: &str) -> Vec<String> {
     let mut out: Vec<String> = code
         .split('"')
