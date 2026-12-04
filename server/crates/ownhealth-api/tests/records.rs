@@ -2183,8 +2183,8 @@ async fn mixed_trend_and_undecidable_comparator_rules_agree() -> R {
     let last_pt = tr_tsh["points"].as_array().and_then(|p| p.last()).expect("last pt");
     assert!(last_pt["flag"].is_null(), "{last_pt}");
     assert_eq!(
-        last_pt["status"],
-        Value::Null,
+        last_pt.get("status"),
+        Some(&Value::Null),
         "the REST trend must leave this point unassessed: {last_pt}"
     );
     Ok(())
@@ -2317,6 +2317,33 @@ async fn a_censored_result_does_not_assess_the_first_exact_chart_point() -> R {
     assert_eq!(trend["points"][1]["value"], 99.0, "{trend}");
     // no range, no flag and nothing measured before it: there is nothing to judge it against
     assert_eq!(trend["points"][1].get("status"), Some(&Value::Null), "{trend}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_result_before_the_window_makes_the_first_drawn_point_judgeable() -> R {
+    let a = app().await?;
+    let today = chrono::Local::now().date_naive();
+    for (value, days_ago) in [("90", 60), ("140", 5)] {
+        let date = (today - chrono::Duration::days(days_ago))
+            .format("%Y-%m-%d")
+            .to_string();
+        let (status, body) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": value, "date": date}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["alias_group"], "ldl_c", "{body}");
+    }
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c&window=P1M").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    assert_eq!(trend["points"].as_array().map(Vec::len), Some(1), "{trend}");
+    assert_eq!(trend["points"][0]["value"], 140.0, "{trend}");
+    // the earlier 90 is outside the window but still measured, so this point is judged against it
+    assert!(trend["points"][0]["status"].is_string(), "{trend}");
     Ok(())
 }
 
