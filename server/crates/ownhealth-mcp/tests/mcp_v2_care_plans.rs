@@ -593,6 +593,21 @@ async fn care_plan_validation_rejects_bad_ranges_and_missing_scopes() -> R {
         .await?;
     assert_eq!(bad_plan.err()["code"], "bad_input");
 
+    // An add without its core fields -> bad_input
+    let incomplete_appt = mcp
+        .call_tool(
+            "propose_change",
+            json!({
+                "profile": "alex",
+                "request_id": Uuid::new_v4(),
+                "record_kind": "appointment",
+                "op": "add",
+                "fields": {"status": "planned"}
+            }),
+        )
+        .await?;
+    assert_eq!(incomplete_appt.err()["code"], "bad_input");
+
     Ok(())
 }
 
@@ -1478,6 +1493,52 @@ async fn links_retracted_or_recorded_after_as_of_are_omitted() -> R {
         assert!(found, "{kind} missing from next pages");
     }
     assert!(exposed.is_empty(), "{exposed:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn links_retracted_after_the_cursor_snapshot_stay_on_later_pages() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    let mut dropped = Vec::new();
+
+    for (kind, linked_kind, link, _) in CARE_LINKS {
+        let linked = seed_link(&w, "alex", linked_kind, false).await?;
+        let mut fields = care_fields(kind);
+        fields[link] = json!(linked);
+        let later = accept_candidate(&w, &owner, proposed_id(&mcp, care_add(kind, fields)).await?).await?;
+        let mut leader = care_fields(kind);
+        if kind == "appointment" {
+            leader["starts_at"] = json!("2027-02-10T09:00:00Z");
+        }
+        let first = accept_candidate(&w, &owner, proposed_id(&mcp, care_add(kind, leader)).await?).await?;
+        let page_args = json!({"profile": "alex", "kind": kind, "from": "2027-01-01", "limit": 1});
+        let page = mcp.call("list_records", page_args.clone()).await?.ok();
+        assert_eq!(page["data"]["records"][0]["id"], json!(first));
+        let mut cursor = page["next_cursor"].clone();
+        assert!(cursor.is_string());
+
+        // The link was current at the first page's snapshot, so the next pages still show it.
+        ownhealth_core::records::retract_record(&mut conn, linked_kind, linked, "Synthetic retraction").await?;
+        let mut found = false;
+        while cursor.is_string() {
+            let mut args = page_args.clone();
+            args["cursor"] = cursor;
+            let page = mcp.call("list_records", args).await?.ok();
+            let row = &page["data"]["records"][0];
+            if row["id"] == json!(later) {
+                found = true;
+                if row["fields"].get(link).is_none() {
+                    dropped.push(format!("{kind}: {link} retracted after cursor snapshot"));
+                }
+            }
+            cursor = page["next_cursor"].clone();
+        }
+        assert!(found, "{kind} missing from next pages");
+    }
+    assert!(dropped.is_empty(), "{dropped:?}");
     Ok(())
 }
 
