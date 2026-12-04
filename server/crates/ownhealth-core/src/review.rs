@@ -697,7 +697,8 @@ async fn accept_in(
     Ok(created)
 }
 
-/// A rejected row never becomes a fact; the item keeps what was read, so it can be reopened.
+/// Mark the item and its candidate row as rejected, keeping the received payload.
+/// When rejection discards a pending family move, reopening cannot restore the shared link.
 pub async fn reject(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reason: &str) -> Result<()> {
     let reason = reason.trim();
     if reason.is_empty() {

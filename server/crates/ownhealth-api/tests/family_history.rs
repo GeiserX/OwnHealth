@@ -1983,7 +1983,12 @@ async fn a_non_editor_cannot_correct_shared_facts_when_reusing_an_existing_link(
         Some(json!({"edits": {"notes": "Reviewed against a fictional register"}})),
     )
     .await?;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["detail"]["code"], "ancestor_editor_required");
+    assert_eq!(
+        body["detail"]["message"],
+        "Only an editor of this relative can change its shared facts. You can accept it without changes."
+    );
     assert_eq!(moved_family_review(&a, doc).await?, item);
 
     accept_moved_family_item(&a, "sam", doc, json!({})).await?;
@@ -2071,6 +2076,10 @@ async fn assign_family_bundle(a: &App, actor: &str, doc: Uuid, target: &str) -> 
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
+    drain_assigned_family_bundle(a).await
+}
+
+async fn drain_assigned_family_bundle(a: &App) -> R {
     assert_eq!(
         ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&["import.fhir_bundle".into()])).await?,
         1,
@@ -2266,6 +2275,187 @@ async fn a_matching_fhir_move_relinks_on_auto_accept() -> R {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].ancestor_id, Some(ancestor));
     Ok(())
+}
+
+async fn correct_imported_ancestor(a: &App) -> anyhow::Result<Uuid> {
+    let alex = a.family.profile("alex");
+    let mut conn = a.db.pool.acquire().await?;
+    let original = family::list(&mut conn, alex, true)
+        .await?
+        .pop()
+        .expect("imported relative");
+    let mut corrected = MemberIn::new(alex, &original.relationship);
+    corrected.deceased = true;
+    corrected.display_name = Some("Corrected synthetic relative".into());
+    corrected.conditions = vec![mi_at(39)];
+    Ok(family::ancestors::correct(&mut conn, &original, &corrected, a.family.user("alex")).await?)
+}
+
+async fn assert_independent_fhir_ancestor(a: &App, target: &str, doc: Uuid, original: Uuid) -> R {
+    let profile = a.family.profile(target);
+    let rows = family::list(&mut *a.db.pool.acquire().await?, profile, true).await?;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    let ancestor = row.ancestor_id.expect("independent ancestor");
+    assert_ne!(ancestor, original);
+    assert_eq!(row.relationship, "GGRFTH");
+
+    let received: Value =
+        sqlx::query_scalar("select facts from family_ancestor_revision where ancestor_id = $1 and previous_id is null")
+            .bind(original)
+            .fetch_one(&a.db.pool)
+            .await?;
+    let (facts, previous, source_doc, source_profile): (Value, Option<Uuid>, Uuid, Uuid) = sqlx::query_as(
+        "select r.facts, r.previous_id, s.document_id, s.profile_id
+         from family_ancestor_revision r
+         join family_member m on m.ancestor_id = r.ancestor_id
+         join src s on s.id = m.src_id
+         where r.id = $1 and m.id = $2",
+    )
+    .bind(row.ancestor_revision)
+    .bind(row.id)
+    .fetch_one(&a.db.pool)
+    .await?;
+    assert_eq!(facts, received);
+    assert_eq!(previous, None);
+    assert_eq!((source_doc, source_profile), (doc, profile));
+    assert_eq!(
+        count(
+            a,
+            "select count(*) from family_ancestor_document where ancestor_id = $1",
+            ancestor
+        )
+        .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejecting_and_reopening_a_fhir_move_imports_an_independent_ancestor() -> R {
+    let a = app().await?;
+    let (doc, original) = fhir_bundle_shared_with_lucia(&a).await?;
+    let ancestor = original.ancestor_id.expect("shared ancestor");
+    let revision = correct_imported_ancestor(&a).await?;
+    let_alex_import_for_sam(&a).await?;
+    assign_family_bundle(&a, "alex", doc, "sam").await?;
+
+    let item = moved_family_review(&a, doc).await?;
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/review/{item}/reject"),
+        Some(json!({"reason": "verify the fictional register"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "rejected");
+
+    let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/reopen"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "open");
+    assert_eq!(moved_family_review(&a, doc).await?, item);
+    assert!(family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, a.family.user("alex")).await?);
+    accept_moved_family_item(&a, "alex", doc, json!({})).await?;
+    assert_independent_fhir_ancestor(&a, "sam", doc, ancestor).await?;
+
+    let rows = family::list(&mut *a.db.pool.acquire().await?, a.family.profile("lucia"), true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].id, rows[0].ancestor_revision), (original.id, Some(revision)));
+    let evidence = "select count(*) from family_ancestor_document where ancestor_id = $1 and revoked_at is null";
+    assert_eq!(count(&a, evidence, ancestor).await?, 1);
+    Ok(())
+}
+
+async fn reassign_pending_fhir_move(first_actor: &str, second_actor: &str, target: &str) -> R {
+    let a = app().await?;
+    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let revision = correct_imported_ancestor(&a).await?;
+    let alex = a.family.user("alex");
+    let sam = a.family.user("sam");
+    let alex_profile = a.family.profile("alex");
+    let_alex_import_for_sam(&a).await?;
+    set_grant(
+        &mut *a.db.pool.acquire().await?,
+        sam,
+        alex_profile,
+        "caregiver",
+        None,
+        Some(alex),
+        None,
+    )
+    .await?;
+
+    assign_family_bundle(&a, first_actor, doc, "sam").await?;
+    let held = moved_family_review(&a, doc).await?;
+    let pending = "select count(*) from family_ancestor_document_move where document_id = $1 and pending";
+    let editors = "select count(*) from family_ancestor_editor where ancestor_id = $1";
+    assert_eq!(count(&a, pending, doc).await?, 1);
+    assert_eq!(count(&a, editors, ancestor).await?, 1);
+
+    let actor = a.family.user(second_actor);
+    let can_edit = family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, actor).await?;
+    assert_eq!(can_edit, second_actor == "alex");
+    let target_profile = a.family.profile(target);
+    if target_profile != alex_profile {
+        match_fhir_patient(&a, target_profile).await?;
+    }
+    let (status, body) = send(
+        &a,
+        second_actor,
+        "POST",
+        &format!("/documents/{doc}/assign"),
+        Some(json!({"profile": target})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pending_move: (Uuid, Uuid, Uuid) = sqlx::query_as(
+        "select d.profile_id, (d.flags->>'fhir_move_actor')::uuid, f.ancestor_id
+         from document d join family_ancestor_document_move f on f.document_id = d.id
+         where d.id = $1 and f.pending",
+    )
+    .bind(doc)
+    .fetch_one(&a.db.pool)
+    .await?;
+    assert_eq!(pending_move, (target_profile, actor, ancestor));
+    let status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(held)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(status, "dismissed");
+    drain_assigned_family_bundle(&a).await?;
+    assert_eq!(count(&a, pending, doc).await?, 0);
+    let sam_rows = family::list(&mut *a.db.pool.acquire().await?, a.family.profile("sam"), true).await?;
+    assert!(sam_rows.is_empty());
+
+    if can_edit {
+        let rows = family::list(&mut *a.db.pool.acquire().await?, target_profile, true).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].ancestor_id, rows[0].ancestor_revision),
+            (Some(ancestor), Some(revision))
+        );
+    } else {
+        assert_independent_fhir_ancestor(&a, target, doc, ancestor).await?;
+        assert_eq!(count(&a, editors, ancestor).await?, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_non_editor_reassigning_a_held_fhir_move_imports_an_independent_ancestor() -> R {
+    reassign_pending_fhir_move("alex", "sam", "lucia").await
+}
+
+#[tokio::test]
+async fn an_editor_reassigning_a_held_fhir_move_reuses_the_shared_ancestor() -> R {
+    reassign_pending_fhir_move("sam", "alex", "lucia").await
+}
+
+#[tokio::test]
+async fn a_held_fhir_move_back_to_the_original_profile_reuses_the_shared_ancestor() -> R {
+    reassign_pending_fhir_move("sam", "alex", "alex").await
 }
 
 async fn close_pending_fhir_move(action: &str, closed_status: &str) -> R {
