@@ -1,5 +1,5 @@
-//! `list_records` runs its source checks only on the versions a request selects, and pages the
-//! same rows as before. Its own test binary with one test: it counts the database queries through
+//! Narrow `list_records` requests avoid detailed source checks for unrelated visible versions
+//! while preserving the old pages and withheld counts. The one test counts database queries through
 //! a thread-local tracing subscriber, and tracing caches callsite interest and the maximum level
 //! globally, so two such tests running at once lose events.
 
@@ -146,7 +146,7 @@ async fn same_pages_as_before(mcp: &Client, kind: &str, prefix: &str, versions: 
 }
 
 #[tokio::test]
-async fn source_checks_run_only_on_the_versions_a_request_selects() -> R {
+async fn narrow_pages_avoid_unrelated_source_checks_and_preserve_results() -> R {
     clinical().await?;
     observations().await?;
     a_hidden_bad_timestamp_does_not_fail_the_call().await
@@ -394,9 +394,9 @@ async fn a_hidden_bad_timestamp_does_not_fail_the_call() -> R {
     .await?;
     // The stored year fits Postgres but its JSON representation falls outside RFC 3339.
     w.exec(&format!(
-        "alter table medication disable trigger user;
-         update medication set recorded_at = '0002-01-01 BC' where id = '{}';
-         alter table medication enable trigger user;",
+        "alter table medication_statement disable trigger user;
+         update medication_statement set recorded_at = '0002-01-01 BC' where id = '{}';
+         alter table medication_statement enable trigger user;",
         hidden.id
     ))
     .await?;
