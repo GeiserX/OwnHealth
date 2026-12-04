@@ -43,6 +43,20 @@ test('without prevention items (no read:records) the older lab rows stay', () =>
 	assert.equal(dueCard([hcvRow], undefined).length, 1, 'an older server without the key');
 });
 
+test('a lab gap the person snoozed stays off the card: its older row does not come back', () => {
+	// the only HCV analyte is snoozed, so the prevention list shows no item of that rule
+	const prevention = [item('es.cancer.breast', 'due')];
+	assert.deepEqual(
+		dueCard([hcvRow, thyroidRow], prevention, []).map((r) => r.key),
+		['es.cancer.breast']
+	);
+	assert.deepEqual(
+		dueCard([hcvRow], [], ['read:records']).map((r) => r.title),
+		['Hepatitis C antibody'],
+		'a token without read:records keeps the older rows'
+	);
+});
+
 test('the older rows of one rule that misses several analytes each get their own key', () => {
 	const rule = 'genelab.thiopurine.blood_count';
 	const never = (title: string): GlanceDue => ({ title, why: 'never', status: 'watch', kind: 'lab', phase: null, rule });
