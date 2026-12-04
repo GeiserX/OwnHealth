@@ -485,37 +485,44 @@ test('an edit to only the dose stays open as a new draft', async ({ page }) => {
 	await expect(dose).toHaveValue('2 mL');
 });
 
-test('scan review keeps a vaccine typed during a pending save', async ({ page }) => {
-	const db = process.env.OWNHEALTH_E2E_DB ?? '';
-	const sql = (statement: string) => execFileSync('docker', [
-		'exec', 'ownhealth-testpg', 'psql', '-U', 'postgres', '-d', db, '-qAtc', statement
-	], { encoding: 'utf8' }).trim();
-	const item = sql("insert into review_item (household_id, profile_id, kind, payload, reasons) select household_id, id, 'pending_document', '{}', array['synthetic'] from profile where slug = 'lucia' returning id");
-	expect(item).toMatch(/^[0-9a-f-]{36}$/);
-	try {
-		await page.goto('/import-review?lang=es');
-		await page.getByRole('button', { name: 'Introducir valores' }).click();
-		const form = page.getByRole('form', { name: 'Añadir a mano' });
-		await form.getByRole('group', { name: 'Qué añadir' }).getByRole('button', { name: 'Vacuna' }).click();
-		const vaccine = form.getByLabel('Vacuna', { exact: true });
-		const save = form.getByRole('button', { name: 'Guardar', exact: true });
-		await vaccine.fill('Synthetic Scan Vaccine One');
-		const hold = await holdPost(page, 'immunization');
+for (const [button, kind, label, field, word] of [
+	['Medicación', 'medication', 'Medicamento o suplemento', 'name', 'Medicine'],
+	['Vacuna', 'immunization', 'Vacuna', 'vaccine', 'Vaccine']
+] as const) {
+	test(`scan review keeps a ${kind} entry typed during a pending save`, async ({ page }) => {
+		const db = process.env.OWNHEALTH_E2E_DB ?? '';
+		const sql = (statement: string) => execFileSync('docker', [
+			'exec', 'ownhealth-testpg', 'psql', '-U', 'postgres', '-d', db, '-qAtc', statement
+		], { encoding: 'utf8' }).trim();
+		const item = sql("insert into review_item (household_id, profile_id, kind, payload, reasons) select household_id, id, 'pending_document', '{}', array['synthetic'] from profile where slug = 'lucia' returning id");
+		expect(item).toMatch(/^[0-9a-f-]{36}$/);
 		try {
-			await save.click();
-			await expect(save).toBeDisabled();
-			await vaccine.fill('Synthetic Scan Vaccine Two');
+			await page.goto('/import-review?lang=es');
+			await page.locator(`tr[data-row="${item}"]`).getByRole('button', { name: 'Introducir valores' }).click();
+			const form = page.getByRole('form', { name: 'Añadir a mano' });
+			await form.getByRole('group', { name: 'Qué añadir' }).getByRole('button', { name: button }).click();
+			const name = form.getByLabel(label, { exact: true });
+			const save = form.getByRole('button', { name: 'Guardar', exact: true });
+			await name.fill(`Synthetic Scan ${word} One`);
+			const hold = await holdPost(page, kind);
+			try {
+				await save.click();
+				await expect(save).toBeDisabled();
+				await name.fill(`Synthetic Scan ${word} Two`);
+			} finally {
+				hold.release();
+			}
+			expect((await hold.done).ok()).toBe(true);
+			await expect(save).toBeEnabled();
+			await expect(name).toHaveValue(`Synthetic Scan ${word} Two`);
+			const names = await storedNames(page, kind, field);
+			expect(names).toContain(`Synthetic Scan ${word} One`);
+			expect(names).not.toContain(`Synthetic Scan ${word} Two`);
 		} finally {
-			hold.release();
+			sql("delete from review_item where id = '" + item + "'");
 		}
-		expect((await hold.done).ok()).toBe(true);
-		await expect(save).toBeEnabled();
-		await expect(vaccine).toHaveValue('Synthetic Scan Vaccine Two');
-		expect(await storedNames(page, 'immunization', 'vaccine')).toContain('Synthetic Scan Vaccine One');
-	} finally {
-		sql("delete from review_item where id = '" + item + "'");
-	}
-});
+	});
+}
 
 test('on the medications screen a name typed while the save is on its way stays in the open form', async ({ page }) => {
 	await page.goto('/drug-check?lang=es');
