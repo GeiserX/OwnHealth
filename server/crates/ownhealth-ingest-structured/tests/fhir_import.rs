@@ -1486,6 +1486,56 @@ async fn edited_shared_family_review_matches_reimports_against_the_latest_receiv
     Ok(())
 }
 
+/// A shared relative's received resource only ever comes from the issuer whose file created it: a
+/// file from another issuer with the same resource and other facts adds its own relative, so a
+/// repeat from the first issuer still matches what that issuer sent.
+#[tokio::test]
+async fn another_issuers_resource_never_becomes_a_shared_relatives_received_version() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let actor = fam.user("alex");
+    let v1 = json!({
+        "resourceType":"FamilyMemberHistory", "id":"synthetic-fmh-issuers", "status":"completed",
+        "patient":{"reference":"Patient/alex-rivera"},
+        "relationship":{"coding":[{"system":ownhealth_core::family::ROLE_CODE,"code":"GGRFTH"}]},
+        "deceasedDate":"1951",
+        "meta":{"tag":[{"system":ownhealth_core::family::ancestors::FHIR_TAG,"code":"shared"}]}
+    });
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-a", "urn:synthetic-issuer-a", &v1).await?;
+    let link = review::accept(&mut tx, first.id, actor, None).await?[0];
+    let ancestor = ownhealth_core::family::get(&mut tx, link)
+        .await?
+        .and_then(|row| row.ancestor_id)
+        .expect("shared relative");
+
+    let mut other = v1.clone();
+    other["deceasedDate"] = json!("1960");
+    let second = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-b", "urn:synthetic-issuer-b", &other).await?;
+    let added = review::accept(&mut tx, second.id, actor, None).await?;
+    assert_eq!(added.len(), 1);
+    assert_ne!(
+        added[0], link,
+        "the other issuer's file corrected the first issuer's relative"
+    );
+    let received: Value = sqlx::query_scalar(
+        "select r.received_fhir from family_ancestor a join family_ancestor_revision r on r.id = a.revision_id
+         where a.id = $1",
+    )
+    .bind(ancestor)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(received, v1);
+
+    let repeat =
+        hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-a-repeat", "urn:synthetic-issuer-a", &v1).await?;
+    assert!(
+        review::accept(&mut tx, repeat.id, actor, None).await?.is_empty(),
+        "the first issuer's repeat is unchanged"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn manual_shared_corrections_keep_the_latest_received_fhir_version() -> R {
     let env = Env::new().await?;
