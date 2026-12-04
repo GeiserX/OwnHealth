@@ -35,11 +35,16 @@ pub struct ResourceVersion {
     category: Option<String>,
 }
 
+/// The stored versions of `identity` on the profile. `same_issuer` holds for a version from the same
+/// bundle of the same document, or from a bundle whose recorded issuer is `issuer` (each bundle of a
+/// file keeps its own issuer: a SMART Health Card file holds one bundle per card). `bundle` is the
+/// key of the bundle being imported or reviewed (`<bundle>/<type>/<id>` is its `import_ref`).
 pub async fn resource_versions(
     conn: &mut PgConnection,
     profile_id: Uuid,
     document_id: Uuid,
     issuer: Option<&str>,
+    bundle: Option<&str>,
     identity: &ResourceIdentity<'_>,
     lock: bool,
 ) -> Result<Vec<ResourceVersion>> {
@@ -52,23 +57,38 @@ pub async fn resource_versions(
         return Err(Error::Invalid(format!("unknown FHIR projection table {table}")));
     };
     let same_medicine = if identity.medicine.is_some() {
-        " and coalesce(received.data->>'name', f.name) = $6
+        " and coalesce(received.data->>'name', f.name) = $8
           and (case when received.data->>'name' is not null then received.data->>'code' else f.code end)
-              is not distinct from $7"
+              is not distinct from $9"
     } else {
         ""
     };
     let row_lock = if lock { " for update of f" } else { "" };
+    // A shared relative compares with the resource it last received from this version's issuer and
+    // resource id (or from this version's bundle, when the bundle names no issuer). A correction
+    // that received nothing, or another issuer's resource, never stands in for it.
     let (received_revision, revision_id, ancestor_id, sensitive, family_joins, available) =
         if table == crate::family::TABLE {
             (
-                "ancestor_revision.received_fhir, ",
+                "received_revision.received_fhir, ",
                 "ancestor_revision.id",
                 "ancestor.id",
                 "family_access.sensitive",
                 "join family_member_access family_access on family_access.id = f.id
              left join family_ancestor ancestor on ancestor.id = f.ancestor_id
-             left join family_ancestor_revision ancestor_revision on ancestor_revision.id = ancestor.revision_id",
+             left join family_ancestor_revision ancestor_revision on ancestor_revision.id = ancestor.revision_id
+             left join lateral (
+                select rr.received_fhir from family_ancestor_revision rr
+                join src rs on rs.id = rr.received_src_id
+                left join fhir_bundle_issuer rbi on rbi.document_id = rs.document_id
+                    and rbi.bundle_key = left(rs.import_ref, length(rs.import_ref) - length($6) - 1)
+                where rr.ancestor_id = ancestor.id and rr.received_fhir is not null and rs.import_ref like $2
+                  and ((rs.document_id = s.document_id
+                        and left(rs.import_ref, length(rs.import_ref) - length($6) - 1)
+                            = left(s.import_ref, length(s.import_ref) - length($6) - 1))
+                       or (bi.issuer is not null and rbi.issuer = bi.issuer))
+                order by rr.recorded_at desc, rr.id desc limit 1
+             ) received_revision on true",
                 "and not family_access.unavailable",
             )
         } else {
@@ -80,11 +100,14 @@ pub async fn resource_versions(
     let sql = format!(
         "select f.id, coalesce(coalesce({received_revision}nullif(received.data->'fhir', 'null'::jsonb), f.fhir) = $5
                   {same_medicine}, false) as same_json,
-         coalesce(s.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4), false)
+         coalesce((s.document_id = $3 and left(s.import_ref, length(s.import_ref) - length($6) - 1) = $7)
+                  or (cast($4 as text) is not null and bi.issuer = $4), false)
             as same_issuer,
          s.document_id, {sensitive} as sensitive, {category} as category, {revision_id} as ancestor_revision,
          {ancestor_id} as ancestor_id
-         from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id
+         from {table} f join src s on s.id = f.src_id
+         left join fhir_bundle_issuer bi on bi.document_id = s.document_id
+             and bi.bundle_key = left(s.import_ref, length(s.import_ref) - length($6) - 1)
          {family_joins}
          left join lateral (
             select coalesce(r.payload->'observation', r.payload->'record', r.payload->'member') as data
@@ -103,7 +126,9 @@ pub async fn resource_versions(
         .bind(reference_pattern(identity.tail))
         .bind(document_id)
         .bind(issuer)
-        .bind(identity.resource);
+        .bind(identity.resource)
+        .bind(identity.tail)
+        .bind(bundle);
     if let Some((name, code)) = identity.medicine {
         query = query.bind(name).bind(code);
     }
@@ -168,19 +193,27 @@ async fn review_version(
     else {
         return Ok(Version::New);
     };
+    // The issuer of the item's own bundle: another card of the same file may come from another one.
+    let bundle = item.payload["src"]["import_ref"]
+        .as_str()
+        .and_then(|reference| reference.strip_suffix(identity.tail))
+        .and_then(|reference| reference.strip_suffix('/'));
     let issuer: Option<Option<String>> = sqlx::query_scalar(
-        "select flags->>'fhir_issuer' from document
-         where id = $1 and ($2 or flags->'reviewed_ingest' = 'true'::jsonb)",
+        "select bi.issuer from document d
+         left join fhir_bundle_issuer bi on bi.document_id = d.id and bi.bundle_key = $3
+         where d.id = $1 and ($2 or d.flags->'reviewed_ingest' = 'true'::jsonb)",
     )
     .bind(document_id)
     .bind(is_move)
+    .bind(bundle)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(issuer) = issuer else {
         return Ok(Version::New);
     };
     let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
-    let candidates = resource_versions(conn, profile_id, document_id, issuer.as_deref(), identity, true).await?;
+    let candidates =
+        resource_versions(conn, profile_id, document_id, issuer.as_deref(), bundle, identity, true).await?;
     let mut seen = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let unchanged = candidate.same_json && !edited;

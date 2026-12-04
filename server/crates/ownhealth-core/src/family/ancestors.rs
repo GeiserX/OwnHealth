@@ -160,6 +160,9 @@ pub async fn can_edit(conn: &mut PgConnection, ancestor: Uuid, user: Uuid) -> Re
     .await?)
 }
 
+/// `received_from` is the source that sent `member.fhir`. A revision keeps a received resource only
+/// when it received one, so each stored resource names the issuer and resource it came from.
+#[allow(clippy::too_many_arguments)]
 async fn write_revision(
     conn: &mut PgConnection,
     ancestor: Uuid,
@@ -168,11 +171,14 @@ async fn write_revision(
     member: &MemberIn,
     citation: Option<(&str, Uuid)>,
     reason: Option<&str>,
+    received_from: Option<&str>,
 ) -> Result<Uuid> {
+    let received = member.fhir.as_ref().filter(|_| received_from.is_some());
     let revision: Uuid = sqlx::query_scalar(
         "insert into family_ancestor_revision
-            (ancestor_id, previous_id, facts, changed_by, received_fhir, recorded_at, src_id, source_member_id, reason)
-         select $1, $2, $3, $4, coalesce($5, previous.received_fhir),
+            (ancestor_id, previous_id, facts, changed_by, received_fhir, received_src_id, recorded_at, src_id,
+             source_member_id, reason)
+         select $1, $2, $3, $4, $5, $9,
                 greatest(clock_timestamp(), previous.recorded_at + interval '1 microsecond'), $6, $7, $8
          from (values ($2::uuid)) as parent(id)
          left join family_ancestor_revision previous on previous.id = parent.id
@@ -182,10 +188,11 @@ async fn write_revision(
     .bind(previous)
     .bind(facts(member)?)
     .bind(user)
-    .bind(&member.fhir)
+    .bind(received)
     .bind(citation.map(|(source, _)| source))
     .bind(citation.map(|(_, link)| link))
     .bind(reason)
+    .bind(received.and(received_from))
     .fetch_one(&mut *conn)
     .await?;
     sqlx::query("update family_ancestor set revision_id = $2 where id = $1")
@@ -297,7 +304,17 @@ async fn create_record(
             .bind(actor)
             .fetch_one(&mut *tx)
             .await?;
-    write_revision(&mut tx, id, actor, None, &member, None, None).await?;
+    // The link's source also names the resource this first revision received.
+    let src = match src {
+        SrcRef::New(new) if new.profile_id.is_none() => SrcRef::New(SrcIn {
+            profile_id: Some(member.profile_id),
+            ..new.clone()
+        }),
+        other => other.clone(),
+    };
+    let src_id = ensure_src(&mut tx, &src, Some(member.profile_id)).await?;
+    write_revision(&mut tx, id, actor, None, &member, None, None, Some(&src_id)).await?;
+    let src = SrcRef::Id(src_id);
     if let Some((old, reason, _)) = replaces {
         crate::lifecycle::lock_current(&mut tx, super::TABLE, old).await?;
         crate::lifecycle::mark_superseded(&mut tx, super::TABLE, old, Some(reason)).await?;
@@ -305,7 +322,7 @@ async fn create_record(
     let link = add_version(
         &mut tx,
         &member,
-        src,
+        &src,
         accepted_by,
         replaces.map(|v| v.0),
         None,
@@ -377,6 +394,7 @@ pub async fn correct_from(
         &input,
         Some((&source, current.id)),
         Some(reason),
+        Some(&source),
     )
     .await?;
     tx.commit().await?;
@@ -677,6 +695,7 @@ async fn correct_moved_facts(
         &merged,
         Some((&source, link)),
         Some("updated during document move review"),
+        Some(&source),
     )
     .await?;
     Ok(())

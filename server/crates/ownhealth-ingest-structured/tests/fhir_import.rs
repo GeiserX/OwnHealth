@@ -1536,6 +1536,193 @@ async fn another_issuers_resource_never_becomes_a_shared_relatives_received_vers
     Ok(())
 }
 
+/// A bundle of one card or file from `issuer`: Alex's patient record and `resources`.
+async fn issued_bundle(
+    conn: &mut PgConnection,
+    fam: &ownhealth_core::demo::Family,
+    issuer: &str,
+    resources: &[&Value],
+) -> anyhow::Result<Value> {
+    let alex = ownhealth_core::access::get_profile(conn, fam.profile("alex"))
+        .await?
+        .expect("Alex");
+    let mut entries = vec![json!({"resource": {
+        "resourceType": "Patient", "id": "alex-rivera", "name": [{"text": alex.display_name}],
+        "birthDate": alex.birth_date, "identifier": [{"system": issuer, "value": "synthetic-alex"}]
+    }})];
+    entries.extend(resources.iter().map(|resource| json!({"resource": resource})));
+    Ok(json!({"resourceType": "Bundle", "type": "collection", "entry": entries}))
+}
+
+/// Import one card of a SMART Health Card file: each card is a bundle of the same document.
+async fn import_card(
+    conn: &mut PgConnection,
+    fam: &ownhealth_core::demo::Family,
+    doc: Uuid,
+    card: &str,
+    bundle: &Value,
+) -> anyhow::Result<ownhealth_core::ingest::ImportSummary> {
+    let profile = ownhealth_core::access::get_profile(&mut *conn, fam.profile("alex"))
+        .await?
+        .expect("Alex");
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(bundle)?, false)?;
+    let (summary, _) =
+        ownhealth_ingest_structured::fhir::import_read(conn, &file, &profile, doc, card, "SMART Health Card").await?;
+    Ok(summary)
+}
+
+fn shared_card_relative(died: &str) -> Value {
+    json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-card-relative", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"}, "deceasedDate": died,
+        "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+        "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
+    })
+}
+
+/// A file of two cards: card A, from issuer A, shares a relative; card B, from issuer B, holds no
+/// family history. A later file from issuer B with the same resource id and other facts is B's own
+/// relative, never a change to the relative card A shared, and a repeat of card A stays a duplicate.
+#[tokio::test]
+async fn each_card_of_a_file_keeps_its_own_issuer_for_the_relatives_it_shares() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (issuer_a, issuer_b) = ("urn:synthetic-card-issuer-a", "urn:synthetic-card-issuer-b");
+    let relative = shared_card_relative("1951");
+    let card_a = issued_bundle(&mut tx, &fam, issuer_a, &[&relative]).await?;
+    let card_b = issued_bundle(&mut tx, &fam, issuer_b, &[]).await?;
+    let cards = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"synthetic cards",
+        "cards.json",
+        JSON,
+    )
+    .await?;
+    assert_eq!(import_card(&mut tx, &fam, cards, "shc-a", &card_a).await?.accepted, 1);
+    import_card(&mut tx, &fam, cards, "shc-b", &card_b).await?;
+    let alex = fam.profile("alex");
+    let link = ownhealth_core::family::list(&mut tx, alex, true)
+        .await?
+        .pop()
+        .expect("card A's relative");
+
+    let from_b = issued_bundle(&mut tx, &fam, issuer_b, &[&shared_card_relative("1960")]).await?;
+    let file = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&from_b)?,
+        "issuer-b.json",
+        JSON,
+    )
+    .await?;
+    let summary = import_fhir(&mut tx, &env.blobs, file).await?;
+    let supersedes: Vec<Value> = items(&mut tx, file, None)
+        .await?
+        .iter()
+        .map(|item| item.payload["supersedes"].clone())
+        .collect();
+    assert!(
+        !supersedes.contains(&json!(link.id)),
+        "issuer B's file would change the relative card A shared: {summary:?}"
+    );
+    let unchanged = ownhealth_core::family::get(&mut tx, link.id)
+        .await?
+        .expect("card A's relative");
+    assert_eq!(unchanged.ancestor_revision, link.ancestor_revision);
+    assert_eq!(unchanged.death_date.as_deref(), Some("1951"));
+
+    let repeat = import_card(&mut tx, &fam, cards, "shc-a", &card_a).await?;
+    assert_eq!(
+        (repeat.accepted, repeat.queued, repeat.reasons.get("duplicate")),
+        (0, 0, Some(&1)),
+        "{repeat:?}"
+    );
+    Ok(())
+}
+
+/// A shared relative's later revisions may hold another source's resource or none at all. A repeat
+/// of card A compares with what card A's issuer last sent for that resource, so it stays a duplicate.
+#[tokio::test]
+async fn a_repeat_compares_with_what_its_own_issuer_last_sent() -> R {
+    use ownhealth_core::family::{self, ancestors};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let actor = fam.user("alex");
+    let relative = shared_card_relative("1951");
+    let card_a = issued_bundle(&mut tx, &fam, "urn:synthetic-card-issuer-a", &[&relative]).await?;
+    let cards = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"synthetic cards",
+        "cards.json",
+        JSON,
+    )
+    .await?;
+    assert_eq!(import_card(&mut tx, &fam, cards, "shc-a", &card_a).await?.accepted, 1);
+    let alex = fam.profile("alex");
+    let row = family::list(&mut tx, alex, true)
+        .await?
+        .pop()
+        .expect("card A's relative");
+
+    // Another file's source sends a different resource with the same id, then a person corrects
+    // the relative without sending any.
+    let other = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"synthetic other",
+        "other.json",
+        JSON,
+    )
+    .await?;
+    let source = SrcIn {
+        profile_id: Some(alex),
+        document_id: Some(other),
+        import_ref: Some("synthetic-other/FamilyMemberHistory/synthetic-card-relative".into()),
+        actor_kind: "user".into(),
+        actor_id: Some(actor),
+        ..SrcIn::new("fhir_import")
+    };
+    let mut received = family::MemberIn::new(alex, &row.relationship);
+    received.deceased = true;
+    received.death_date = Some("1960".into());
+    received.fhir = Some(shared_card_relative("1960"));
+    ancestors::correct_from(
+        &mut tx,
+        &row,
+        &received,
+        actor,
+        &SrcRef::New(source),
+        "updated at the source",
+    )
+    .await?;
+    let row = family::get(&mut tx, row.id).await?.expect("corrected relative");
+    let mut noted = family::MemberIn::new(alex, &row.relationship);
+    noted.notes = Some("Checked against a fictional register".into());
+    ancestors::correct(&mut tx, &row, &noted, actor).await?;
+
+    let repeat = import_card(&mut tx, &fam, cards, "shc-a", &card_a).await?;
+    assert_eq!(
+        (repeat.accepted, repeat.queued, repeat.reasons.get("duplicate")),
+        (0, 0, Some(&1)),
+        "card A's repeat was compared with another source's resource: {repeat:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn manual_shared_corrections_keep_the_latest_received_fhir_version() -> R {
     let env = Env::new().await?;

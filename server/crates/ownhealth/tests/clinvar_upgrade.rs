@@ -22,8 +22,10 @@ const CLINVAR: i32 = 1120;
 /// share logs its consent change; 1250 also starts the audit chain, which links that event), and
 /// 1310 the `effective_precision`, `effective_date` and `effective_offset_minutes` that
 /// `observations::insert` writes for every seeded observation. The family seed needs the fields in 1381,
-/// and withdrawing seeded links queries the document-move table from 1383.
-const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1381, 1383];
+/// and withdrawing seeded links queries the document-move table from 1383 and its withdrawn link
+/// from 1392. A seeded FHIR import records each bundle's issuer and the received resource's source
+/// (1393).
+const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1381, 1383, 1392, 1393];
 
 async fn hashes(
     conn: &mut PgConnection,
