@@ -13,6 +13,8 @@ use crate::observations::Committed;
 use crate::provenance::{SrcIn, SrcRef, ensure_src};
 
 pub const FHIR_TAG: &str = "urn:ownhealth:shared-ancestor";
+pub const MOVE_EDITOR_REQUIRED_MESSAGE: &str =
+    "Only an editor of this relative can change its shared facts. You can accept it without changes.";
 
 pub fn tagged(resource: &Value) -> bool {
     resource
@@ -532,7 +534,10 @@ async fn correct_moved_facts(
         return Ok(());
     }
     if !can_edit(conn, ancestor, actor).await? {
-        return Err(unknown());
+        return Err(Error::access_denied(
+            "ancestor_editor_required",
+            MOVE_EDITOR_REQUIRED_MESSAGE,
+        ));
     }
     let (revision, mut latest, relationship): (Uuid, Value, String) = sqlx::query_as(
         "select r.id, r.facts, m.relationship
@@ -571,7 +576,7 @@ async fn correct_moved_facts(
     Ok(())
 }
 
-/// Permanently discard one pending resource. Rejected items remain eligible for reopening.
+/// Discard the pending move and prune grants and evidence. A reopened item imports independently.
 pub async fn discard_document_move(conn: &mut PgConnection, ancestor: Uuid, source: &SrcIn) -> Result<()> {
     lock(&mut *conn, &[ancestor]).await?;
     let household: Option<Uuid> = sqlx::query_scalar(
