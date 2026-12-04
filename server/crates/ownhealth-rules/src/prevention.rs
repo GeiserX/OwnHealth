@@ -1132,11 +1132,16 @@ fn pack_items(body: &Value, pack: &Pack) -> Vec<Value> {
     let mut out = Vec::new();
     for n in list("never_measured") {
         let rule = n.get("rule").map(text).unwrap_or_default();
-        let group = n.get("group").map(text).unwrap_or_default();
-        out.push(json!({
-            "key": format!("{NEVER_PREFIX}{rule}:{group}"), "rule": rule, "area": "lab", "kind": "never_measured",
-            "status": "due", "group": group, "cite": cite(&rule), "src": [], "labs": true,
-        }));
+        let group = n.get("group").and_then(Value::as_str).filter(|group| !group.is_empty());
+        let key = group.map_or_else(|| rule.clone(), |group| format!("{NEVER_PREFIX}{rule}:{group}"));
+        let mut item = json!({
+            "key": key, "rule": rule, "area": "lab", "kind": "never_measured",
+            "status": "due", "cite": cite(&rule), "src": [], "labs": true,
+        });
+        if let Some(group) = group {
+            item["group"] = json!(group);
+        }
+        out.push(item);
     }
     for s in list("stale") {
         let rule = s.get("rule").map(text).unwrap_or_default();
@@ -1571,6 +1576,17 @@ mod tests {
 
     fn keys(items: &[Value]) -> Vec<String> {
         items.iter().map(|i| text(&i["key"])).collect()
+    }
+
+    #[test]
+    fn a_never_measured_item_without_a_group_omits_it() -> anyhow::Result<()> {
+        let pack = crate::load_pack()?;
+        let rule = "genelab.thiopurine.blood_count";
+        let body = json!({"never_measured": [{"rule": rule}]});
+        let items = pack_items(&body, &pack);
+        assert_eq!(keys(&items), [rule]);
+        assert!(items[0].get("group").is_none(), "{items:?}");
+        Ok(())
     }
 
     /// One rule that misses several analytes gives one item per analyte, each with its own key, and
