@@ -922,6 +922,10 @@ pub async fn set_editor(
     edit: bool,
 ) -> Result<()> {
     lock(&mut *conn, &[ancestor]).await?;
+    // A creator who no longer edits the relative cannot hand out editing either.
+    if !can_edit(&mut *conn, ancestor, actor).await? {
+        return Err(unknown());
+    }
     let user: Option<Uuid> = sqlx::query_scalar(
         "select p.user_id from family_ancestor a join profile p on p.household_id = a.household_id
          join app_user creator on creator.id = a.created_by and creator.disabled_at is null
