@@ -317,3 +317,50 @@ fn a_fhir_base_is_found_under_a_relative_directory() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn fhir_bases_in_a_multiline_flow_list_are_checked_at_their_metadata() {
+    let tree = tempfile::tempdir().expect("tempdir");
+    let dir = tree.path();
+    std::fs::write(
+        dir.join("connectors.yaml"),
+        "acme:\n  servers: [\n    https://fhir.example/r4,\n    'https://sandbox.example/r4']\n  registration: https://reg.example/\n",
+    )
+    .expect("connectors");
+    let bin = dir.join("bin");
+    let asked = dir.join("asked");
+    fhir_curl(&bin, &asked);
+    let out = run(&[dir.to_str().expect("utf-8 path")], Some(&bin));
+    assert_eq!(
+        std::fs::read_to_string(asked).expect("curl calls"),
+        "https://fhir.example/r4/metadata\nhttps://reg.example/\nhttps://sandbox.example/r4/metadata\n"
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn a_fhir_base_list_ends_at_the_file_boundary() {
+    let tree = tempfile::tempdir().expect("tempdir");
+    let first = tree.path().join("first");
+    let second = tree.path().join("second");
+    for dir in [&first, &second] {
+        std::fs::create_dir(dir).expect("fixture directory");
+    }
+    std::fs::write(first.join("connectors.yaml"), "servers:\n  - https://fhir.example/r4\n").expect("first connectors");
+    std::fs::write(second.join("connectors.yaml"), "  - https://reg.example/\n").expect("second connectors");
+    let bin = tree.path().join("bin");
+    let asked = tree.path().join("asked");
+    fhir_curl(&bin, &asked);
+    let out = run(
+        &[
+            first.to_str().expect("utf-8 path"),
+            second.to_str().expect("utf-8 path"),
+        ],
+        Some(&bin),
+    );
+    assert_eq!(
+        std::fs::read_to_string(asked).expect("curl calls"),
+        "https://fhir.example/r4/metadata\nhttps://reg.example/\n"
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
