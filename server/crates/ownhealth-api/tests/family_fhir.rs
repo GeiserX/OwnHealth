@@ -628,6 +628,15 @@ async fn fhir_review_cannot_update_a_shared_ancestor_for_a_non_editor() -> anyho
     }
     let before = family::get(&mut conn, added.id).await?.expect("shared relative");
     assert_eq!(before.notes.as_deref(), Some("Fictional original note"));
+    let mut tx = db.pool.begin().await?;
+    let edits = json!({"deceased": false});
+    let result = accept(&mut tx, item, owner, Some(&edits)).await;
+    assert!(
+        matches!(result, Err(ownhealth_core::Error::Invalid(ref message))
+        if message == "A shared relative must be deceased."),
+        "{result:?}"
+    );
+    tx.rollback().await?;
     assert_eq!(accept(&mut conn, item, owner, None).await?, vec![added.id]);
     let after = family::get(&mut conn, added.id)
         .await?
@@ -647,7 +656,7 @@ fn ordinary_and_legacy_fhir_annotations_keep_their_meaning() -> anyhow::Result<(
     });
     let mut resource = family::fhir(&member)?;
     resource["deceasedBoolean"] = json!(false);
-    resource["note"] = json!([{"text":"Death place: no entry in the fictional register"}]);
+    resource["note"] = json!([{"text":"OwnHealth death place: no entry in the fictional register"}]);
     resource["condition"][0]["note"] = json!([{"text":"Source: fictional hospital register"}]);
     let Mapped::Family { member, .. } = family_member_history(&resource, Uuid::nil()) else {
         anyhow::bail!("legacy example must map");
@@ -656,7 +665,7 @@ fn ordinary_and_legacy_fhir_annotations_keep_their_meaning() -> anyhow::Result<(
     assert_eq!(member.death_place, None);
     assert_eq!(
         member.notes.as_deref(),
-        Some("Death place: no entry in the fictional register")
+        Some("OwnHealth death place: no entry in the fictional register")
     );
     assert_eq!(
         member.conditions[0].text.as_deref(),

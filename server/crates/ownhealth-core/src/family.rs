@@ -52,6 +52,7 @@ pub const MAX_NOTES_CHARS: usize = 2000;
 pub const MAX_DOCUMENT_CHANGES: usize = 40;
 const BIRTH_PLACE_NOTE: &str = "OwnHealth birth place: ";
 const DEATH_PLACE_NOTE: &str = "OwnHealth death place: ";
+const DEATH_PLACE_EXTENSION: &str = "urn:ownhealth:family-member-death-place";
 const DEATH_AGE_NOTE: &str = "OwnHealth age at death: ";
 const CONDITION_SOURCE_NOTE: &str = "OwnHealth source: ";
 const MEMBER_NOTE_ESCAPE: &str = "OwnHealth note: ";
@@ -815,13 +816,16 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
         notes.push(json!({"text": format!("{BIRTH_PLACE_NOTE}{place}")}));
     }
     if let Some(place) = &m.death_place {
-        notes.push(json!({"text": format!("{DEATH_PLACE_NOTE}{place}")}));
+        notes.push(json!({
+            "text": format!("{DEATH_PLACE_NOTE}{place}"),
+            "extension": [{"url": DEATH_PLACE_EXTENSION, "valueString": place}],
+        }));
     }
     if let (Some(_), Some(age)) = (&m.death_date, m.death_age) {
         notes.push(json!({"text": format!("{DEATH_AGE_NOTE}{age}")}));
     }
     if let Some(note) = &m.notes {
-        notes.push(json!({"text": escape_note(note, &[BIRTH_PLACE_NOTE, DEATH_PLACE_NOTE, DEATH_AGE_NOTE])}));
+        notes.push(json!({"text": escape_note(note, &[BIRTH_PLACE_NOTE, DEATH_AGE_NOTE])}));
     }
     if !notes.is_empty() {
         r.insert("note".into(), json!(notes));
@@ -870,15 +874,26 @@ fn joined_notes(parts: Vec<String>) -> Option<String> {
 /// Map FHIR annotations from this app and from external records to member notes and places.
 pub fn read_member_notes(member: &mut MemberIn, notes: &[Value]) {
     let mut plain = Vec::new();
-    for note in notes.iter().filter_map(annotation) {
+    for entry in notes {
+        if let Some(place) = entry["extension"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|extension| extension["url"] == DEATH_PLACE_EXTENSION)
+            .and_then(|extension| extension["valueString"].as_str())
+            .filter(|place| !place.trim().is_empty())
+            && member.death_place.is_none()
+        {
+            member.death_place = Some(place.to_owned());
+            continue;
+        }
+        let Some(note) = annotation(entry) else {
+            continue;
+        };
         if let Some(place) = note.strip_prefix(BIRTH_PLACE_NOTE)
             && member.born_place.is_none()
         {
             member.born_place = Some(place.to_owned());
-        } else if let Some(place) = note.strip_prefix(DEATH_PLACE_NOTE)
-            && member.death_place.is_none()
-        {
-            member.death_place = Some(place.to_owned());
         } else if let Some(age) = note.strip_prefix(DEATH_AGE_NOTE).and_then(|s| s.parse().ok())
             && member.death_date.is_some()
             && member.death_age.is_none()
@@ -1159,9 +1174,15 @@ pub async fn retract_document_members(
     .fetch_all(&mut *tx)
     .await?;
     ancestors.extend(members.iter().filter_map(|(_, _, ancestor)| *ancestor));
+    let sources = if moving {
+        ancestors::document_move_sources(&mut tx, document).await?
+    } else {
+        Vec::new()
+    };
+    ancestors.extend(sources.iter().map(|(_, ancestor)| *ancestor));
     ancestors::lock(&mut tx, &ancestors).await?;
     if !ancestors.is_empty() && moving {
-        ancestors::stage_document_move(&mut tx, document).await?;
+        ancestors::stage_document_move(&mut tx, document, sources).await?;
     } else if !moving {
         sqlx::query("delete from family_ancestor_document_move where document_id = $1")
             .bind(document)

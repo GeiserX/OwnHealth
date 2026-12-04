@@ -327,6 +327,9 @@ fn member_in(profile_id: Uuid, body: &Map<String, Value>, old: Option<&Member>) 
         .collect();
     data.insert("profile_id".into(), json!(profile_id));
     if let Some(old) = old {
+        if old.ancestor_id.is_some() {
+            data.entry("deceased").or_insert(Value::Bool(true));
+        }
         let legacy_birth_change =
             !data.contains_key("born_date") && data.get("born_year").is_some_and(|v| v != &json!(old.born_year));
         if !legacy_birth_change {
@@ -337,12 +340,14 @@ fn member_in(profile_id: Uuid, body: &Map<String, Value>, old: Option<&Member>) 
             }
         }
         data.entry("born_place").or_insert_with(|| json!(old.born_place));
-        data.entry("death_date").or_insert_with(|| json!(old.death_date));
-        if data.get("death_date") == Some(&json!(old.death_date)) {
-            data.entry("death_precision")
-                .or_insert_with(|| json!(old.death_precision));
+        if data.get("deceased") != Some(&Value::Bool(false)) {
+            data.entry("death_date").or_insert_with(|| json!(old.death_date));
+            if data.get("death_date") == Some(&json!(old.death_date)) {
+                data.entry("death_precision")
+                    .or_insert_with(|| json!(old.death_precision));
+            }
+            data.entry("death_place").or_insert_with(|| json!(old.death_place));
         }
-        data.entry("death_place").or_insert_with(|| json!(old.death_place));
         data.entry("notes").or_insert_with(|| json!(old.notes));
     }
     let m: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| bad_input(e.to_string()))?;
@@ -717,7 +722,7 @@ async fn update(
             ));
         }
         let user = caller.0.user_id.ok_or_else(unknown)?;
-        ancestors::correct_from(&mut tx, &old, &member, user, &src(&caller.0, old.profile_id)).await?;
+        ancestors::correct_from(&mut tx, &old, &member, user, &src(&caller.0, old.profile_id), &reason).await?;
         ancestors::change_documents(
             &mut tx,
             &own,
