@@ -17,7 +17,9 @@
 //! A decision is `snooze` (until a date, shown again the day after), `dismiss` (a reason is required)
 //! or `done` (evidence: a current record or an active document of the same profile, dated today or
 //! earlier; for a document gap `gap:<key>`, an undated document counts from its upload day). A lab gap needs read:labs to act on, as to see it. A new decision
-//! supersedes the current one; undo retracts it. Answers are "yes" or "no" to the closed list of
+//! supersedes the current one; undo retracts it. A never-measured analyte is `never:<rule>:<group>`;
+//! a decision stored before, on the bare rule id, still covers each analyte of that rule without its
+//! own decision, and undo on any of them retracts it. Answers are "yes" or "no" to the closed list of
 //! `data/prevention/pack.yaml`; null retracts one. The audit rows carry ids and codes only: never a
 //! reason or an answer value.
 
@@ -66,22 +68,28 @@ pub async fn due(
     e.resource_ids = Some(vec![doc["prevention_hash"].as_str().unwrap_or_default().to_string()]);
     write_audit(&mut tx, &e).await?;
     // the person's own words stay out of the hashed document; the screen shows them beside the item
-    let reasons: Vec<(String, String)> = sqlx::query_as(
-        "select item_key, reason from prevention_decision \
-         where profile_id = $1 and status = 'current' and reason is not null",
-    )
-    .bind(perm.profile.id)
-    .fetch_all(&mut *tx)
-    .await?;
+    let reasons: Vec<(String, Option<String>)> =
+        sqlx::query_as("select item_key, reason from prevention_decision where profile_id = $1 and status = 'current'")
+            .bind(perm.profile.id)
+            .fetch_all(&mut *tx)
+            .await?;
     tx.commit().await?;
     let pack = ownhealth_rules::load_pack().map_err(ownhealth_core::Error::from)?;
     let mut out =
         ownhealth_rules::prevention::render(&doc, &pack, lang.unwrap_or(&principal.lang), perm.read_scopes())?;
-    let reasons: HashMap<String, String> = reasons.into_iter().collect();
+    let reasons: HashMap<String, Option<String>> = reasons.into_iter().collect();
     for list in ["items", "hidden"] {
         for it in out.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
-            let key = it["key"].as_str().unwrap_or_default().to_string();
-            if let (Some(r), Some(d)) = (reasons.get(&key), it.get_mut("decision").and_then(Value::as_object_mut)) {
+            let key = it["key"].as_str().unwrap_or_default();
+            // the decision that counts: the item's own, else one on a never-measured analyte's bare rule id
+            let reason = match reasons.get(key) {
+                Some(r) => r.as_ref(),
+                None => prevention::never_rule(key)
+                    .and_then(|r| reasons.get(r))
+                    .and_then(Option::as_ref),
+            }
+            .cloned();
+            if let (Some(r), Some(d)) = (reason, it.get_mut("decision").and_then(Value::as_object_mut)) {
                 d.insert("reason".into(), json!(r));
             }
         }
@@ -210,11 +218,11 @@ async fn known_item(conn: &mut PgConnection, perm: &Permission, key: &str) -> Re
     }))
 }
 
-/// Whether the key names a lab gap (a pack rule never measured, or `stale:<rule>:<group>`), which a
-/// caller without read:labs may not see.
+/// Whether the key names a lab gap (`never:<rule>:<group>`, `stale:<rule>:<group>`, or the bare rule
+/// id a never-measured analyte had before), which a caller without read:labs may not see.
 fn lab_key(key: &str) -> Result<bool, ApiError> {
     let pack = ownhealth_rules::load_pack().map_err(ownhealth_core::Error::from)?;
-    Ok(key.starts_with("stale:") || pack.rule(key).is_some())
+    Ok(key.starts_with("stale:") || key.starts_with(prevention::NEVER_PREFIX) || pack.rule(key).is_some())
 }
 
 fn unknown_item() -> ApiError {
@@ -335,7 +343,15 @@ async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(S
     let id = if hidden {
         None
     } else {
-        current_decision(&mut tx, perm.profile.id, &key).await?
+        match current_decision(&mut tx, perm.profile.id, &key).await? {
+            // a decision taken while never-measured analytes were keyed by their bare rule id covers
+            // this item too: undo retracts it, for every analyte of the rule it covered
+            None => match prevention::never_rule(&key) {
+                Some(rule) => current_decision(&mut tx, perm.profile.id, rule).await?,
+                None => None,
+            },
+            found => found,
+        }
     }
     .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown", "No decision about this item."))?;
     sqlx::query(

@@ -2,7 +2,7 @@
 // with nothing shown twice.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dateParts, dueCard, dueCardView, dueColor, dueScreenOpen, gapShortKey, isOpen, lockedScopes, partialScopes, type DueItem, type GlanceDue } from '../src/lib/logic/due.ts';
+import { dateParts, dueCard, dueCardView, dueColor, dueScreenOpen, gapShortKey, glanceKey, isOpen, lockedScopes, partialScopes, type DueItem, type GlanceDue } from '../src/lib/logic/due.ts';
 
 const item = (key: string, status: DueItem['status'], extra: Partial<DueItem> = {}): DueItem => ({
 	key,
@@ -21,13 +21,13 @@ const thyroidRow: GlanceDue = { title: 'Retest TSH + FT4', why: 'stale', status:
 test('a lab gap the prevention list holds shows once, from the prevention list', () => {
 	const prevention = [
 		item('es.cancer.breast', 'due'),
-		item('infect.hcv.once_adult', 'due', { area: 'lab', kind: 'never_measured', title: 'Hepatitis C antibody' }),
+		item('never:infect.hcv.once_adult:hcv_ab', 'due', { rule: 'infect.hcv.once_adult', area: 'lab', kind: 'never_measured', title: 'Hepatitis C antibody' }),
 		item('stale:recency.thyroid:tsh', 'overdue', { rule: 'recency.thyroid', area: 'lab', kind: 'recency' })
 	];
 	const rows = dueCard([hcvRow, thyroidRow], prevention);
 	assert.deepEqual(
 		rows.map((r) => r.key),
-		['es.cancer.breast', 'infect.hcv.once_adult', 'stale:recency.thyroid:tsh']
+		['es.cancer.breast', 'never:infect.hcv.once_adult:hcv_ab', 'stale:recency.thyroid:tsh']
 	);
 	assert.equal(rows.filter((r) => r.title === 'Hepatitis C antibody').length, 1);
 });
@@ -41,6 +41,17 @@ test('without prevention items (no read:records) the older lab rows stay', () =>
 		]
 	);
 	assert.equal(dueCard([hcvRow], undefined).length, 1, 'an older server without the key');
+});
+
+test('the older rows of one rule that misses several analytes each get their own key', () => {
+	const rule = 'genelab.thiopurine.blood_count';
+	const never = (title: string): GlanceDue => ({ title, why: 'never', status: 'watch', kind: 'lab', phase: null, rule });
+	const stale: GlanceDue = { title: 'White blood cells retest', why: 'stale', status: 'stale', kind: 'lab', phase: null, rule };
+	const rows = dueCard([never('White blood cells'), never('Platelets'), never('Haemoglobin'), stale], []);
+	const keys = rows.map((r) => r.key);
+	assert.equal(new Set(keys).size, 4, keys.join(' '));
+	assert.equal(keys[0], 'glance:genelab.thiopurine.blood_count:White blood cells');
+	assert.equal(glanceKey({ ...stale, rule: undefined }), 'glance::White blood cells retest');
 });
 
 test('the card lists open items only, each with its colour and word', () => {

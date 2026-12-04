@@ -108,7 +108,10 @@ export function dueCardView<R>(rows: R[], max: number, linked: boolean, expanded
 	return expanded ? { rows, more: 0, action: 'collapse' } : { rows: rows.slice(0, max), more: rows.length - max, action: 'expand' };
 }
 
-/** A row of the dashboard's older `due` list (lab gaps of the rule pack, grouped by rule). */
+/**
+ * A row of the dashboard's older `due` list (lab gaps of the rule pack: a stale series grouped by
+ * rule, or one never-measured analyte, whose title names it).
+ */
 export interface GlanceDue {
 	title: string;
 	why: string;
@@ -117,6 +120,12 @@ export interface GlanceDue {
 	phase: string | null;
 	rule?: string;
 }
+
+/**
+ * The key of an older `due` row: its rule and the analyte its title names, since one rule may miss
+ * several analytes (the dashboard's byte-parity contract keeps the row without a group field).
+ */
+export const glanceKey = (g: GlanceDue): string => `glance:${g.rule ?? ''}:${g.title}`;
 
 const OPEN: DueStatus[] = ['overdue', 'due', 'upcoming'];
 export const isOpen = (i: { status: string }) => (OPEN as string[]).includes(i.status);
@@ -243,7 +252,7 @@ export function dueCard(glance: GlanceDue[], prevention: DueItem[] | undefined):
 	}));
 	for (const g of glance) {
 		if (g.rule && rules.has(g.rule)) continue;
-		rows.push({ key: `glance:${g.rule ?? g.title}`, title: g.title, why: g.why, color: g.status, word: g.status, area: g.kind, rule: g.rule ?? null });
+		rows.push({ key: glanceKey(g), title: g.title, why: g.why, color: g.status, word: g.status, area: g.kind, rule: g.rule ?? null });
 	}
 	return rows;
 }

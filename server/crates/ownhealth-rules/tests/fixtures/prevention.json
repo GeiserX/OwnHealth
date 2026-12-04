@@ -77,7 +77,7 @@
         ]
       },
       {
-        "key": "infect.hcv.once_adult",
+        "key": "never:infect.hcv.once_adult:hcv_ab",
         "rule": "infect.hcv.once_adult",
         "area": "lab",
         "kind": "never_measured",
@@ -123,7 +123,7 @@
       }
     ],
     "unmatched": [],
-    "prevention_hash": "sha256:c70577970ae8635b0542ab93456848858dbee1c077fd84a5f6b2bf01e26fd5dd"
+    "prevention_hash": "sha256:22f3ed0b8c609dc9ab217705b1de21f46e57b2f16c346ab7be3f35a7e227f3c8"
   },
   "sam": {
     "schema": "ownhealth.prevention/v1",
@@ -144,7 +144,7 @@
         "src": []
       },
       {
-        "key": "infect.hcv.once_adult",
+        "key": "never:infect.hcv.once_adult:hcv_ab",
         "rule": "infect.hcv.once_adult",
         "area": "lab",
         "kind": "never_measured",
@@ -155,7 +155,7 @@
         "labs": true
       },
       {
-        "key": "lipid.lpa.once_adult",
+        "key": "never:lipid.lpa.once_adult:lpa",
         "rule": "lipid.lpa.once_adult",
         "area": "lab",
         "kind": "never_measured",
@@ -167,7 +167,7 @@
       }
     ],
     "unmatched": [],
-    "prevention_hash": "sha256:89f95bdcf482024ff53c5ad68f2abd0da38a06ecb8dd5a1742c556ef3f7acb15"
+    "prevention_hash": "sha256:9775e98c973aafe038075befd32f7e01413f2c10e06fef0667926c4ff8a4e4c8"
   },
   "lucia": {
     "schema": "ownhealth.prevention/v1",
@@ -287,7 +287,7 @@
         "labs": true
       },
       {
-        "key": "infect.hcv.once_adult",
+        "key": "never:infect.hcv.once_adult:hcv_ab",
         "rule": "infect.hcv.once_adult",
         "area": "lab",
         "kind": "never_measured",
@@ -298,7 +298,7 @@
         "labs": true
       },
       {
-        "key": "lipid.lpa.once_adult",
+        "key": "never:lipid.lpa.once_adult:lpa",
         "rule": "lipid.lpa.once_adult",
         "area": "lab",
         "kind": "never_measured",
@@ -310,7 +310,7 @@
       }
     ],
     "unmatched": [],
-    "prevention_hash": "sha256:36e1a4063a99f27432737e9fdf8b9cc37dab44b9ca3d2f9ec13384795eded4ec"
+    "prevention_hash": "sha256:b4bd5dc6083dcf9c5cfc06cb5f100be3df27aabc3d0d9663a131690587676e52"
   },
   "jordan": {
     "schema": "ownhealth.prevention/v1",
@@ -413,7 +413,7 @@
         ]
       },
       {
-        "key": "infect.hcv.once_adult",
+        "key": "never:infect.hcv.once_adult:hcv_ab",
         "rule": "infect.hcv.once_adult",
         "area": "lab",
         "kind": "never_measured",
@@ -425,7 +425,7 @@
         "source": "USPSTF 2020 (B)"
       },
       {
-        "key": "lipid.lpa.once_adult",
+        "key": "never:lipid.lpa.once_adult:lpa",
         "rule": "lipid.lpa.once_adult",
         "area": "lab",
         "kind": "never_measured",

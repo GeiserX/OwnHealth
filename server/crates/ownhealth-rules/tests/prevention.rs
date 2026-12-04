@@ -156,7 +156,7 @@ async fn hcv_shows_exactly_once() -> R {
     let mut tx = s.pool().begin().await?;
     let doc = build_document(&mut tx, s.pid("alex"), as_of()).await?;
     let hcv: Vec<String> = keys(&doc).into_iter().filter(|k| k.contains("hcv")).collect();
-    assert_eq!(hcv, vec!["infect.hcv.once_adult".to_string()]);
+    assert_eq!(hcv, vec!["never:infect.hcv.once_adult:hcv_ab".to_string()]);
     let dash = ownhealth_rules::dashboard(&mut tx, s.pid("alex"), as_of(), "es", &all_scopes()).await?;
     let on_card: Vec<&Value> = dash["prevention_due"]
         .as_array()
@@ -858,7 +858,7 @@ async fn a_pack_rule_named_by_a_country_row_carries_its_cite() -> R {
     let mut tx = s.pool().begin().await?;
     let jordan = us_profile(&s, &mut tx).await?;
     let doc = build_document(&mut tx, jordan, as_of()).await?;
-    let hcv = item(&doc, "infect.hcv.once_adult");
+    let hcv = item(&doc, "never:infect.hcv.once_adult:hcv_ab");
     assert_eq!(hcv["source"], "USPSTF 2020 (B)", "{hcv}");
     assert_eq!(
         hcv["cite"],
@@ -866,7 +866,11 @@ async fn a_pack_rule_named_by_a_country_row_carries_its_cite() -> R {
     );
     // a Spanish profile keeps the pack's own cite
     let alex = build_document(&mut tx, s.pid("alex"), as_of()).await?;
-    assert!(item(&alex, "infect.hcv.once_adult").get("source").is_none());
+    assert!(
+        item(&alex, "never:infect.hcv.once_adult:hcv_ab")
+            .get("source")
+            .is_none()
+    );
     tx.rollback().await?;
     Ok(())
 }
@@ -1252,6 +1256,57 @@ async fn done_on_a_retest_lasts_one_window_from_its_evidence() -> R {
     let back = listed(&doc, "items").expect("due again once the window has run");
     assert!(back.get("decision").is_none(), "{back}");
     assert!(listed(&doc, "hidden").is_none(), "{doc}");
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// A US person of 60 whose only screening is a colonoscopy is due ten years after it, and the words
+/// say the interval that date used (`interval_for`), not the row's yearly FIT interval.
+#[tokio::test]
+async fn an_interval_for_row_explains_the_interval_its_date_used() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(s.pid("alex"))
+        .fetch_one(&mut *tx)
+        .await?;
+    let pid = create_profile(
+        &mut tx,
+        &ProfileIn {
+            household_id: household,
+            slug: "robin".into(),
+            display_name: "Robin Test".into(),
+            relationship: Some("other".into()),
+            birth_date: chrono::NaiveDate::from_ymd_opt(1966, 5, 1),
+            sex_at_birth: Some("male".into()),
+            country: Some("US".into()),
+            ..ProfileIn::default()
+        },
+    )
+    .await?;
+    record(
+        &mut tx,
+        "procedure",
+        json!({"profile_id": pid, "text": "Colonoscopy", "performed": "2020-06-15"}),
+    )
+    .await?;
+    let doc = build_document(&mut tx, pid, as_of()).await?;
+    let it = item(&doc, "us.cancer.colorectal");
+    assert_eq!(it["due"], "2030-06-15", "{it}");
+    assert_eq!(it["months"], 120, "{it}");
+    let pack = load_pack()?;
+    let shown = prevention::render(&doc, &pack, "en", &all_scopes())?;
+    let it = item(&shown, "us.cancer.colorectal");
+    assert_eq!(
+        it["why"], "The guideline lists it every 120 months between ages 45 and 75.",
+        "{it}"
+    );
+    // an item whose date uses its row's own interval carries no `months`
+    for it in doc["items"].as_array().into_iter().flatten() {
+        if it["key"] != "us.cancer.colorectal" {
+            assert!(it.get("months").is_none(), "{it}");
+        }
+    }
     tx.rollback().await?;
     Ok(())
 }
