@@ -707,10 +707,14 @@ fn merge_moved_facts(before: &Value, after: &Value, latest: &mut Value) -> Resul
         if name == "conditions" || FACT_UNITS.iter().any(|unit| unit.contains(&name.as_str())) {
             continue;
         }
-        let changed = field(after, name);
-        if field(before, name) != changed {
-            put(name, changed);
+        let (was, wanted, now) = (field(before, name), field(after, name), field(&current, name));
+        if was == wanted {
+            continue;
         }
+        if now != was && now != wanted {
+            return Err(move_review_conflict());
+        }
+        put(name, wanted);
     }
     for unit in FACT_UNITS {
         let of = |facts: &Value| unit.iter().map(|name| field(facts, name)).collect::<Vec<_>>();
@@ -759,6 +763,19 @@ fn merge_conditions(before: &Value, after: &Value, latest: &Value) -> Result<Val
         keyed_conditions(latest)?,
     );
     let find = |list: &[(Value, Value)], key: &Value| list.iter().find(|(k, _)| k == key).map(|(_, c)| c.clone());
+    let has = |list: &[(Value, Value)], key: &Value| list.iter().any(|(k, _)| k == key);
+    // Renaming an uncoded condition changes its key. When both sides dropped one condition and each
+    // added a different one of the same kind, they replaced it in two ways: keeping both would
+    // record one condition twice, and keeping one would lose the other's change.
+    for (key, _) in before.iter().filter(|(k, _)| !has(&after, k) && !has(&latest, k)) {
+        let added = |side: &[(Value, Value)], other: &[(Value, Value)]| {
+            side.iter()
+                .any(|(k, _)| k[0] == key[0] && !has(&before, k) && !has(other, k))
+        };
+        if added(&after, &latest) && added(&latest, &after) {
+            return Err(move_review_conflict());
+        }
+    }
     let mut merged = Vec::new();
     for (key, now) in &latest {
         let (was, wanted) = (find(&before, key), find(&after, key));
