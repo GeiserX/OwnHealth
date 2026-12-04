@@ -482,6 +482,7 @@ pub async fn queue(
         manage: false,
         checks: Vec::new(),
         previous_fields: Map::new(),
+        next_fields: Map::new(),
         required_documents: Vec::new(),
     };
     let proposal_id = create_item(

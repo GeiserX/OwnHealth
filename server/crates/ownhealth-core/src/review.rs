@@ -946,6 +946,11 @@ pub struct McpChange {
     pub manage: bool,
     pub checks: Vec<ChangeCheck>,
     pub previous_fields: Map<String, Value>,
+    /// The values approval stores for fields whose stored value differs from what the draft says or
+    /// that the draft changes without naming them (a family change's dates, precisions and death
+    /// age after normalization). The review card shows these instead of the draft's own values.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub next_fields: Map<String, Value>,
     /// References that the reviewer must still be allowed to open before seeing this change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_documents: Vec<Uuid>,
