@@ -105,6 +105,16 @@ fn unit(metric: &str) -> Option<String> {
     (!u.is_empty()).then(|| u.to_string())
 }
 
+/// Add a day citation from source IDs ordered oldest to newest.
+pub(super) fn add_day_sources(item: &mut Map<String, Value>, srcs: &[String]) {
+    if let Some((newest, others)) = srcs.split_last() {
+        item.insert("src".into(), json!(newest));
+        if !others.is_empty() {
+            item.insert("based_on".into(), json!(others));
+        }
+    }
+}
+
 /// Where an item's day came from. Apple Health days cite the newest contributing import in src
 /// and any other contributing imports in based_on. Days with no import keep the newest export as
 /// their citation. Other providers have no source row to cite.
@@ -150,15 +160,11 @@ impl Cite {
         pt: &w::Point,
     ) {
         if self.apple.contains(&pt.source_id) {
-            let srcs = days.get(&(pt.source_id, pt.t)).map_or(&[][..], Vec::as_slice);
-            if let Some((newest, others)) = srcs.split_last() {
-                item.insert("src".into(), json!(newest));
-                if !others.is_empty() {
-                    item.insert("based_on".into(), json!(others));
-                }
-            } else if let Some(src) = &self.src {
-                item.insert("src".into(), json!(src));
-            }
+            let srcs = days
+                .get(&(pt.source_id, pt.t))
+                .filter(|srcs| !srcs.is_empty())
+                .map_or(self.src.as_slice(), Vec::as_slice);
+            add_day_sources(item, srcs);
         }
     }
 }

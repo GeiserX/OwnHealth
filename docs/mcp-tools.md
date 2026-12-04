@@ -126,6 +126,8 @@ Input: `profile`, `as_of`, `cursor`. Scope: `read:summary`; domain scopes add th
 
 Lab results, vitals and wearable rollups by name in any language, or by LOINC code, in a date window. Summary mode returns the latest value per analyte. `resolved` says how the query was matched. An empty result means not measured in the requested window only if `withheld.vendor_terms` is absent. That field counts days omitted due to vendor terms.
 
+A wearable day cites its newest contributing export in `src` and lists any others in `based_on`.
+
 Input: `query` or `loinc`, `category`, `from`, `to`, `flagged_only`, `group_by`, `detail` (`summary` or `full`), `cursor`, `as_of`. Scope: `read:labs`, `read:vitals` or `read:wearables`, by category.
 
 ```json
@@ -143,6 +145,8 @@ Input: `query` or `loinc`, `category`, `from`, `to`, `flagged_only`, `group_by`,
 ### get_trend
 
 One analyte (a LOINC code or a name) or a wearable metric such as `hr_resting` over a window, downsampled to fit, with coverage and summary statistics. A series that mixes codes (calculated and direct LDL) says so in `limitations`, and each point names its code. A raw point whose method or lab differs from the point before it carries `"method_change": true`; the change between those two points is not judged against the reference change value (see [calculators/rcv.md](calculators/rcv.md)). A weekly or monthly answer has no per-point marker; its `limitations` say that the series changes method or lab.
+
+Day points use `src` for the main citation and `based_on` for any other contributing sources.
 
 Input: `code`, `window` (`P3Y`, `P90D`, `all`), `resolution`, `cursor`, `as_of`. Scope: as for `search_observations`.
 

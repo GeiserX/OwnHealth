@@ -1237,6 +1237,50 @@ async fn get_trend_keeps_same_day_readings_in_time_order() -> R {
 }
 
 #[tokio::test]
+async fn get_trend_keeps_the_latest_readings_when_a_page_cuts_through_the_newest_day() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    // Auto resolution returns raw points for this series and uses the smaller page budget.
+    for minute in 0..60 {
+        for hour in 8..10 {
+            let value = (hour - 8) * 60 + minute + 1;
+            let o = obs(
+                "Synthetic marker",
+                &value.to_string(),
+                Some("mg/dL"),
+                "synthetic_marker",
+                None,
+                "2026-10-20",
+            )
+            .printed("effective_at", json!(format!("2026-10-20T{hour:02}:{minute:02}:00+00:00")));
+            add_obs(&mut conn, pid, o, None).await?;
+        }
+    }
+    drop(conn);
+
+    let c = w.connect(&w.tok().await?).await?;
+    let mut args = json!({"profile": "alex", "code": "synthetic_marker", "window": "all"});
+    let env = c.call("get_trend", args.clone()).await?.ok();
+    assert_eq!(env["data"]["resolution"], "raw", "{env}");
+    assert_eq!(env["data"]["stats"]["n"], 120, "{env}");
+    assert!(env["next_cursor"].is_string(), "{env}");
+    let values = col(&env["data"]["points"], "value");
+    assert!(!values.is_empty() && values.len() < 120, "{env}");
+    assert_eq!(
+        values,
+        (121 - values.len()..=120).map(|value| json!(value)).collect::<Vec<_>>(),
+        "{env}"
+    );
+
+    args["cursor"] = env["next_cursor"].clone();
+    let next = c.call("get_trend", args).await?.ok();
+    let next_values = col(&next["data"]["points"], "value");
+    assert_eq!(next_values.last(), Some(&json!(120 - values.len())), "{next}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_trend_gives_no_change_when_the_latest_result_is_text() -> R {
     let w = world().await?;
     let o = obs(
