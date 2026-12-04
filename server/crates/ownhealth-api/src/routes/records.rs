@@ -1028,7 +1028,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
     let mut text = |field: &str, strip: bool, min: usize, max: usize, required: bool| -> Option<String> {
         match body.get(field) {
             None if required => {
-                err("missing", field, "Field required", Value::Object(body.clone()));
+                err("missing", field, "This field is missing.", Value::Object(body.clone()));
                 None
             }
             None => None,
@@ -1037,18 +1037,13 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                 let s = if strip { s.trim().to_string() } else { s.clone() };
                 let n = s.chars().count();
                 if n < min {
-                    err(
-                        "string_too_short",
-                        field,
-                        &format!("String should have at least {min} character"),
-                        json!(s),
-                    );
+                    err("string_too_short", field, "The text is too short.", json!(s));
                     None
                 } else if n > max {
                     err(
                         "string_too_long",
                         field,
-                        &format!("String should have at most {max} characters"),
+                        &format!("The text is longer than {max} characters."),
                         json!(s),
                     );
                     None
@@ -1057,7 +1052,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                 }
             }
             Some(other) => {
-                err("string_type", field, "Input should be a valid string", other.clone());
+                err("string_type", field, "The value is not text.", other.clone());
                 None
             }
         }
@@ -1082,7 +1077,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                 err(
                     "literal_error",
                     "value_cmp",
-                    "Comparator must be <, <=, >, or >=",
+                    "The comparator is not recognized. Valid comparators are <, <=, >, and >=.",
                     json!(raw),
                 );
                 None
@@ -1096,7 +1091,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
             Some(Value::String(s)) => match normalize::parse_manual_decimal(s) {
                 Some(d) => Some(d),
                 None => {
-                    err("decimal_parsing", field, "Input should be a valid number", json!(s));
+                    err("decimal_parsing", field, "The value is not a number.", json!(s));
                     None
                 }
             },
@@ -1115,7 +1110,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                         err(
                             "decimal_parsing",
                             field,
-                            "The reference bound must be an exactly representable decimal",
+                            "The reference bound is not an exactly representable decimal.",
                             Value::Number(n.clone()),
                         );
                         None
@@ -1123,7 +1118,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                 }
             }
             Some(other) => {
-                err("decimal_type", field, "Input should be a valid number", other.clone());
+                err("decimal_type", field, "The value is not a number.", other.clone());
                 None
             }
         }
@@ -1138,7 +1133,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
             err(
                 "literal_error",
                 "effective_precision",
-                "Input should be 'date' or 'exact'",
+                "The time precision is neither 'date' nor 'exact'.",
                 json!(other),
             );
             None
@@ -1152,14 +1147,14 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                 err(
                     "date_from_datetime_parsing",
                     "date",
-                    "Input should be a valid date",
+                    "The value is not a valid date.",
                     json!(s),
                 );
                 None
             }
         },
         Some(other) => {
-            err("date_type", "date", "Input should be a valid date", other.clone());
+            err("date_type", "date", "The value is not a valid date.", other.clone());
             None
         }
     };
@@ -1170,7 +1165,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         err(
             "value_error",
             "effective_at",
-            "Value error, send either effective_at or date, not both",
+            "Both date and effective_at are set. Only one is accepted.",
             Value::Object(body.clone()),
         );
         None
@@ -1179,7 +1174,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
             err(
                 "value_error",
                 "effective_precision",
-                "Value error, exact precision requires effective_at with a UTC offset",
+                "Exact precision needs a timestamp with a UTC offset.",
                 json!("exact"),
             );
             None
@@ -1190,7 +1185,12 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
     } else {
         match body.get("effective_at") {
             None | Some(Value::Null) => {
-                err("missing", "effective_at", "Field required", Value::Object(body.clone()));
+                err(
+                    "missing",
+                    "effective_at",
+                    "This field is missing.",
+                    Value::Object(body.clone()),
+                );
                 None
             }
             Some(Value::String(s)) => match parse_effective_field(s) {
@@ -1208,7 +1208,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                         err(
                             "value_error",
                             "effective_precision",
-                            "Value error, exact precision requires a time of day and UTC offset",
+                            "Exact precision needs a time of day and a UTC offset.",
                             json!("exact"),
                         );
                         None
@@ -1222,7 +1222,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                     err(
                         "datetime_from_date_parsing",
                         "effective_at",
-                        "Input should be a valid datetime or date, invalid character in year",
+                        "The value is not a valid date or timestamp.",
                         json!(s),
                     );
                     None
@@ -1232,7 +1232,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                 err(
                     "datetime_type",
                     "effective_at",
-                    "Input should be a valid datetime",
+                    "The value is not a valid timestamp.",
                     other.clone(),
                 );
                 None
@@ -1245,7 +1245,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         err(
             "literal_error",
             "category",
-            "Input should be 'laboratory', 'vital-signs', 'survey', 'exam' or 'activity'",
+            "The category is not one of 'laboratory', 'vital-signs', 'survey', 'exam', or 'activity'.",
             json!(c),
         );
     }
@@ -1255,7 +1255,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         err(
             "string_pattern_mismatch",
             "loinc",
-            "String should match pattern '^\\d{1,7}-\\d$'",
+            "The LOINC code needs 1 to 7 digits, a hyphen, and a final digit.",
             json!(l),
         );
     }
@@ -1266,7 +1266,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         err(
             "value_error",
             "value_code",
-            "Value error, a value_code is a SNOMED CT smoking status answer to loinc 72166-2",
+            "The code is not a SNOMED CT smoking status answer for LOINC 72166-2.",
             json!(c),
         );
     }
@@ -1277,7 +1277,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
             err(
                 "value_error",
                 "category",
-                "Value error, a value_code answer has category survey",
+                "A coded answer belongs to the survey category.",
                 json!(c),
             );
             None
@@ -1288,7 +1288,7 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
         Some(c) => match Uuid::parse_str(c) {
             Ok(u) => Some(u),
             Err(_) => {
-                err("uuid_parsing", "corrects", "Input should be a valid UUID", json!(c));
+                err("uuid_parsing", "corrects", "The value is not a valid UUID.", json!(c));
                 None
             }
         },

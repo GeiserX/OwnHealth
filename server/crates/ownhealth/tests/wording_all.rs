@@ -9,6 +9,7 @@ mod common;
 use std::future::Future;
 use std::pin::Pin;
 
+use anyhow::Context;
 use common::{Seeded, as_of, seeded};
 use ownhealth_core::access::all_scopes;
 // Every registry language: a language added there is linted by every source below.
@@ -177,7 +178,13 @@ fn manual_entry_results_words() -> anyhow::Result<Vec<Value>> {
         messages.len() >= 12 && messages.iter().any(|m| m.starts_with("Comparator does not match")),
         "manual.rs messages not collected: {messages:?}"
     );
+    let http_messages = manual_entry_http_messages()?;
+    anyhow::ensure!(
+        http_messages.len() >= 16 && http_messages.iter().any(|m| m.starts_with("The comparator")),
+        "manual_in messages not collected: {http_messages:?}"
+    );
     words.push(json!({ "en": messages }));
+    words.push(json!({ "en": http_messages }));
     Ok(words)
 }
 
@@ -189,7 +196,25 @@ fn manual_entry_server_messages() -> Vec<String> {
         env!("CARGO_MANIFEST_DIR"),
         "/../ownhealth-ingest-structured/src/manual.rs"
     ));
-    let code = SRC.split("#[cfg(test)]").next().unwrap_or(SRC);
+    rust_message_sentences(SRC.split("#[cfg(test)]").next().unwrap_or(SRC))
+}
+
+fn manual_entry_http_messages() -> anyhow::Result<Vec<String>> {
+    const SRC: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ownhealth-api/src/routes/records.rs"
+    ));
+    let (_, rest) = SRC.split_once("\nfn manual_in(").context("manual_in starts")?;
+    let (code, _) = rest
+        .split_once("\nasync fn manual_observation(")
+        .context("manual_in ends")?;
+    Ok(rust_message_sentences(code))
+}
+
+/// This is a source scan for simple sentence literals, not a Rust lexer. Escaped quotes, raw
+/// strings containing quotes, and unpaired quotes in comments can hide text from this scan.
+/// Keep messages in ordinary literals without inner double quotes, or extend the scanner.
+fn rust_message_sentences(code: &str) -> Vec<String> {
     let mut out: Vec<String> = code
         .split('"')
         .skip(1)
