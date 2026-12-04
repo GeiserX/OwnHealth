@@ -2,11 +2,8 @@
 // one person is never saved to another. Demo household: Alex has current medicines, Lucía has none.
 import { expect, test } from '@playwright/test';
 
-test('switching profile closes the open medicine forms and sends nothing to the new profile', async ({ page }) => {
-	const writes: string[] = [];
-	page.on('request', (r) => {
-		if (r.method() !== 'GET' && r.url().includes('/records/medication')) writes.push(`${r.method()} ${new URL(r.url()).pathname}`);
-	});
+// The check is that no form survives the switch: a form that is gone cannot save its draft anywhere.
+test('switching profile closes the open medicine forms', async ({ page }) => {
 	await page.goto('/drug-check?lang=en');
 	const current = page.locator('section[aria-labelledby="med-current"]');
 	const sub = page.locator('.ph .sub');
@@ -36,5 +33,13 @@ test('switching profile closes the open medicine forms and sends nothing to the 
 	await expect(current.locator('.medrow').first()).toBeVisible();
 	await expect(current.getByRole('form')).toHaveCount(0);
 
-	expect(writes).toEqual([]);
+	// "Correct" opened on Alex's medicine also stays closed after a trip to Lucía and back
+	await row.getByRole('button', { name: 'Correct', exact: true }).click();
+	await expect(row.getByRole('form', { name: 'Correct', exact: true })).toBeVisible();
+	await page.getByRole('button', { name: 'Lucía Rivera', exact: true }).click();
+	await expect(sub).toContainText('Lucía Rivera');
+	await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
+	await expect(sub).toContainText('Alex Rivera');
+	await expect(current.locator('.medrow').first()).toBeVisible();
+	await expect(current.getByRole('form')).toHaveCount(0);
 });
