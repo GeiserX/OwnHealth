@@ -2593,7 +2593,9 @@ async fn rejecting_and_reopening_a_fhir_move_imports_an_independent_ancestor() -
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "open");
     assert_eq!(moved_family_review(&a, doc).await?, item);
-    assert!(family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, a.family.user("alex")).await?);
+    // Alex's own link left with the file and the rejected move no longer waits, so creating the
+    // relative no longer lets Alex edit it through Lucía's link.
+    assert!(!family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, a.family.user("alex")).await?);
     accept_moved_family_item(&a, "alex", doc, json!({})).await?;
     assert_independent_fhir_ancestor(&a, "sam", doc, ancestor).await?;
 
@@ -4215,9 +4217,12 @@ async fn a_shared_revision_source_does_not_cite_a_later_relink() -> R {
         Some(json!({"relationship":"GGRFTH", "deceased":true, "notes":"Synthetic correction", "shared_revision":original.ancestor_revision})),
     ).await?;
     let revision_source = corrected["src"].as_str().expect("revision source");
+    // Sam edits the relative once Alex's own link is gone, so Sam relinks Alex.
+    family::ancestors::set_editor(&mut conn, original.ancestor_id.expect("shared"), actor, sam, true).await?;
     family::retract(&mut conn, original.id, "synthetic relink fixture").await?;
     let sam_link = family::get(&mut conn, sam_id).await?.expect("remaining descendant");
-    family::ancestors::link_descendant(&mut conn, &sam_link, alex, "GGRFTH", false, actor, &manual(alex)).await?;
+    let sam_user = a.family.user("sam");
+    family::ancestors::link_descendant(&mut conn, &sam_link, alex, "GGRFTH", false, sam_user, &manual(alex)).await?;
     let relink = family::list(&mut conn, alex, true).await?.pop().expect("relink").id;
     assert_ne!(original.id, relink);
     let resolved = ownhealth_core::provenance::resolve_src(&mut conn, revision_source)
