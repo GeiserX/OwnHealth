@@ -68,3 +68,44 @@ test('switching profile closes the open medicine forms', async ({ page }) => {
 	await expect(current.getByRole('form')).toHaveCount(0);
 	expect(otherProfileWrites).toEqual([]);
 });
+
+test('a save finishing after a profile switch keeps the new medicine draft', async ({ page }) => {
+	const endpoint = '**/api/profiles/alex/records/medication';
+	let release = () => {};
+	const held = new Promise<void>((resolve) => (release = resolve));
+	await page.route(endpoint, async (route) => {
+		if (route.request().method() === 'POST') await held;
+		await route.continue();
+	});
+	const isSave = (request: Request) => request.method() === 'POST'
+		&& new URL(request.url()).pathname === '/api/profiles/alex/records/medication';
+	await page.goto('/drug-check?lang=en');
+	const current = page.locator('section[aria-labelledby="med-current"]');
+	const add = current.getByRole('button', { name: 'Add by hand' });
+	const form = current.getByRole('form', { name: 'Add by hand' });
+	const medicine = form.getByLabel('Medicine or supplement');
+	const draft = 'Synthetic draft for Lucía';
+	await expect(current.locator('.medrow').first()).toBeVisible();
+	await add.click();
+	await medicine.fill('Synthetic pending medicine for Alex');
+	const sent = page.waitForRequest(isSave);
+	const done = page.waitForResponse((response) => isSave(response.request()));
+	try {
+		await form.getByRole('button', { name: 'Save', exact: true }).click();
+		await sent;
+		await page.getByRole('button', { name: 'Lucía Rivera', exact: true }).click();
+		await expect(page.locator('.ph .sub')).toContainText('Lucía Rivera');
+		await expect(form).toBeHidden();
+		await add.click();
+		await medicine.fill(draft);
+	} finally {
+		release();
+	}
+
+	const response = await done;
+	expect(response.ok()).toBe(true);
+	await response.finished();
+	// Give the page a paint after handling the completed response.
+	await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+	await expect(medicine).toHaveValue(draft);
+});

@@ -7,7 +7,7 @@
 	// procedure), or correct a record: a correction is stored as a new version with a reason, the old one stays.
 	// A form that offers several kinds keeps what was typed in each while the person switches between them.
 	import '#lib/components/pages2/pages2.css';
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { addManualObservation, correctRecord, createRecord } from '#lib/api';
 	import type { RecordOut } from '#lib/api/types';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
@@ -183,6 +183,9 @@
 		else if (p?.kind === 'number' && !fieldText(f.ref_text)) f.ref_mode = 'number';
 		el.setCustomValidity(raw.trim() && p == null ? t('err_obs_value') : '');
 	}
+	let destroyed = false;
+	onDestroy(() => (destroyed = true));
+
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		if (busy || observationTime === null) return;
@@ -246,6 +249,8 @@
 			} else {
 				id = (await createRecord(profile, kind, body())).id;
 			}
+			// The request can finish after the parent has opened another form.
+			if (destroyed) return;
 			saved++;
 			delete drafts[k];
 			let lateDraft: Fields | undefined;
