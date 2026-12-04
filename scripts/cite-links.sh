@@ -21,8 +21,9 @@
 #
 # A link in the `servers:` list of a connectors.yaml is a FHIR base address, not a page: a FHIR server
 # can answer 404 or 401 at its base and still serve its API. The list can use YAML flow or block style.
-# The check fetches the CapabilityStatement at <base>/metadata and reports the base address. In December 2026 (issue #205) https://api.bluebutton.cms.gov/v3/fhir answered 404
-# while its /metadata answered 200.
+# The check fetches the CapabilityStatement at <base>/metadata and reports the base address. In
+# December 2026 (issue #205) https://api.bluebutton.cms.gov/v3/fhir answered 404 while its
+# /metadata answered 200.
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
