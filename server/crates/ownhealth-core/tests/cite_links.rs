@@ -14,7 +14,15 @@ fn repo() -> PathBuf {
 /// Run the script. `bin`, when given, goes first on its PATH, so a fake `curl` there answers instead of
 /// the real one.
 fn run(args: &[&str], bin: Option<&Path>) -> Output {
+    run_in(None, args, bin)
+}
+
+/// Run the script from the directory `cwd`, when given, so a relative directory argument resolves there.
+fn run_in(cwd: Option<&Path>, args: &[&str], bin: Option<&Path>) -> Output {
     let mut cmd = Command::new("bash");
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
     if let Some(bin) = bin {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut dirs = vec![bin.to_path_buf()];
@@ -221,8 +229,14 @@ fn a_dead_fhir_base_is_reported_under_its_base_address() {
         "acme:\n  servers: [https://fhir.cite-links-test.invalid/r4/]\n",
     )
     .expect("connectors");
+    // The base answers 200 and its metadata 404: the server is gone even though the base address
+    // still answers, so the run must fail on the metadata answer.
     let bin = tree.path().join("bin");
-    fake_curl(&bin, "#!/bin/sh\nfor a; do last=$a; done\nprintf '404 %s' \"$last\"\n");
+    fake_curl(
+        &bin,
+        "#!/bin/sh\nfor a; do last=$a; done\n\
+         case $last in */metadata) printf '404 %s' \"$last\" ;; *) printf '200 %s' \"$last\" ;; esac\n",
+    );
     let out = run(&[dir.to_str().expect("utf-8 path")], Some(&bin));
     let report = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{report}");
@@ -231,4 +245,75 @@ fn a_dead_fhir_base_is_reported_under_its_base_address() {
         "{report}"
     );
     assert!(!report.contains("/metadata"), "{report}");
+}
+
+/// A fake `curl` that answers 200 at a FHIR base's metadata and at the registration page of the
+/// fixtures below, 404 anywhere else, and writes down every link it was asked for into `asked`.
+fn fhir_curl(bin: &Path, asked: &Path) {
+    fake_curl(
+        bin,
+        &format!(
+            "#!/bin/sh\nfor a; do last=$a; done\nprintf '%s\\n' \"$last\" >>'{}'\n\
+             case $last in */metadata | https://reg.*) printf '200 %s' \"$last\" ;; *) printf '404 %s' \"$last\" ;; esac\n",
+            asked.display()
+        ),
+    );
+}
+
+#[test]
+fn a_fhir_base_in_a_yaml_block_list_is_checked_at_its_metadata() {
+    let tree = tempfile::tempdir().expect("tempdir");
+    let dir = tree.path().join("data");
+    std::fs::create_dir_all(dir.join("connectors")).expect("mkdir");
+    std::fs::write(
+        dir.join("connectors/connectors.yaml"),
+        "connectors:\n  - id: acme\n    servers:\n      # production\n      - https://fhir.cite-links-test.invalid/v3/fhir\n\n      - https://sandbox.cite-links-test.invalid/v3/fhir\n    registration: https://reg.cite-links-test.invalid/\n",
+    )
+    .expect("connectors");
+    let bin = tree.path().join("bin");
+    let asked = tree.path().join("asked");
+    fhir_curl(&bin, &asked);
+    let out = run(&[dir.to_str().expect("utf-8 path")], Some(&bin));
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap_or_default(),
+        "https://fhir.cite-links-test.invalid/v3/fhir/metadata\n\
+         https://reg.cite-links-test.invalid/\n\
+         https://sandbox.cite-links-test.invalid/v3/fhir/metadata\n",
+        "the list items are fetched at their metadata, the line after the list at its address"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{report}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn a_fhir_base_is_found_under_a_relative_directory() {
+    let tree = tempfile::tempdir().expect("tempdir");
+    let dir = tree.path().join("data");
+    std::fs::create_dir_all(dir.join("connectors")).expect("mkdir");
+    std::fs::write(
+        dir.join("connectors/connectors.yaml"),
+        "acme:\n  servers: [https://fhir.cite-links-test.invalid/v3/fhir]\n",
+    )
+    .expect("connectors");
+    let bin = tree.path().join("bin");
+    let asked = tree.path().join("asked");
+    fhir_curl(&bin, &asked);
+    let out = run_in(Some(&dir), &["connectors"], Some(&bin));
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap_or_default(),
+        "https://fhir.cite-links-test.invalid/v3/fhir/metadata\n",
+        "the base is fetched at its metadata"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{report}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
