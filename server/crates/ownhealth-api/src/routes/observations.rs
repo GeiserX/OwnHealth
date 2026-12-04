@@ -783,6 +783,8 @@ async fn trend(
     let mut statuses: HashMap<NaiveDate, Value> = HashMap::new();
     // each drawn point's method and lab: a change is judged only between equal keys
     let mut previous_key: Option<MethodKey> = None;
+    // a censored point ("<180") is not a measured value, so it never makes the next exact one judgeable
+    let mut measured_before = false;
     let mut point_keys = Vec::new();
     // every result in the chart's unit with its key, the ones before the window first
     let mut series = Vec::new();
@@ -856,7 +858,7 @@ async fn trend(
         // a first value with no printed range and no lab flag, or an undecidable comparator with no flag,
         // has nothing to be judged as in-range
         let unassessed =
-            (previous_key.is_none() && r.ref_low.is_none() && r.ref_high.is_none() && r.interpretation.is_none())
+            (!measured_before && r.ref_low.is_none() && r.ref_high.is_none() && r.interpretation.is_none())
                 || (r.value_cmp.is_some() && r.interpretation.is_none());
         if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(day) {
             slot.insert(status(&mut tx, profile_id, &group, day).await?);
@@ -866,6 +868,7 @@ async fn trend(
         let method_change = previous_key.as_ref().is_some_and(|k| *k != key);
         if r.value_cmp.is_none() {
             series.push((key.clone(), value));
+            measured_before = true;
         }
         previous_key = Some(key.clone());
         let printed: Vec<&str> = [Some(r.printed_value.as_str()), r.printed_unit.as_deref()]
