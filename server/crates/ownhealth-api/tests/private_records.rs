@@ -97,6 +97,18 @@ async fn grant_caregiver_without_sensitive(a: &App) -> R {
     Ok(())
 }
 
+async fn grant_note_document_text(a: &App) -> R {
+    sqlx::query(
+        "update profile_grant set categories = array_append(categories, 'read:documents_text') \
+         where user_id = $1 and profile_id = $2",
+    )
+    .bind(a.family.user("sam"))
+    .bind(a.family.profile("alex"))
+    .execute(&a.rt.pool)
+    .await?;
+    Ok(())
+}
+
 async fn seed_quote_page(conn: &mut sqlx::PgConnection, doc: Uuid, text: &str) -> R {
     sqlx::query(
         "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content) \
@@ -530,6 +542,7 @@ async fn grant_guardian_without_sensitive(a: &App) -> R {
 async fn quote_visibility_uses_canonical_document_sensitivity() -> R {
     let a = app().await?;
     grant_caregiver_without_sensitive(&a).await?;
+    grant_note_document_text(&a).await?;
 
     let mut c = a.rt.pool.acquire().await?;
     let doc_id: Uuid = sqlx::query_scalar(
@@ -1576,6 +1589,16 @@ async fn cr287_note_can_be_corrected_after_its_quoted_document_is_retracted() ->
     let a = app().await?;
     let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
     retract_quoted_document(&a, doc_id).await?;
+    let (status, withdrawn) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        &format!("/profiles/alex/notes/{note_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{withdrawn}");
+    assert_eq!(withdrawn["quotes"], json!([]));
     correct_note_without_quotes(&a, note_id).await
 }
 
@@ -1620,6 +1643,7 @@ async fn cr287_note_can_be_corrected_after_its_quoted_document_moves_to_another_
 async fn cgm_flagged_note_quotes_require_wearables_scope() -> R {
     let a = app().await?;
     grant_caregiver_without_sensitive(&a).await?;
+    grant_note_document_text(&a).await?;
     let (_, note_id) = quoted_note(&a, "other", json!({"cgm_csv": true})).await?;
     let path = format!("/profiles/alex/notes/{note_id}");
     let unlinked_id = unlinked_note(&a).await?;
@@ -1717,7 +1741,7 @@ async fn deleting_a_profile_removes_quotes_from_moved_documents() -> R {
     assert_eq!(status, StatusCode::OK, "{note}");
     assert_eq!(note["body"], "Synthetic note");
     assert_eq!(note["quotes"], json!([]));
-    Ok(())
+    correct_note_without_quotes(&a, note_id).await
 }
 
 async fn wait_for_blocked_query(pool: &sqlx::PgPool, blocker: i32, prefix: &str) -> R {
@@ -2002,6 +2026,44 @@ async fn unlinked_note(a: &App) -> anyhow::Result<Uuid> {
 }
 
 #[tokio::test]
+async fn cr287_note_excerpts_require_document_text_scope_to_read_or_replace() -> R {
+    let a = app().await?;
+    grant_guardian_without_sensitive(&a).await?;
+    let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let (status, doc) = req_as(&a, "sam", Method::GET, &format!("/documents/{doc_id}"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+
+    let notes = "/profiles/alex/notes";
+    let path = format!("{notes}/{note_id}");
+    let correction = format!("{path}/correct");
+    let input = json!({"kind": "note", "body": "Updated synthetic note", "reason": "Update synthetic note"});
+    let (status, detail) = req_as(&a, "sam", Method::GET, &path, None).await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["body"], "Synthetic note");
+    assert_eq!(detail["quotes"], json!([]));
+
+    let (status, list) = req_as(&a, "sam", Method::GET, notes, None).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["items"][0]["id"], json!(note_id));
+    assert_eq!(list["items"][0]["quote_count"], 0);
+    let (status, denied) = req_as(&a, "sam", Method::POST, &correction, Some(input.clone())).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["detail"]["code"], "insufficient_scope");
+
+    grant_note_document_text(&a).await?;
+    let (status, detail) = req_as(&a, "sam", Method::GET, &path, None).await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["quotes"][0]["quoted_text"], "Synthetic excerpt.");
+    let (status, list) = req_as(&a, "sam", Method::GET, notes, None).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["items"][0]["quote_count"], 1);
+    let (status, replaced) = req_as(&a, "sam", Method::POST, &correction, Some(input)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{replaced}");
+    assert_eq!(replaced["supersedes"], json!(note_id));
+    Ok(())
+}
+
+#[tokio::test]
 async fn note_list_counts_only_quotes_that_the_reader_can_open() -> R {
     let a = app().await?;
     ownhealth_core::access::set_genome_switches(
@@ -2012,6 +2074,7 @@ async fn note_list_counts_only_quotes_that_the_reader_can_open() -> R {
     )
     .await?;
     grant_caregiver_without_sensitive(&a).await?;
+    grant_note_document_text(&a).await?;
     let unlinked_id = unlinked_note(&a).await?;
     let mut linked_ids = Vec::new();
     for (kind, flags) in [
@@ -2293,6 +2356,7 @@ async fn http_source_hides_moved_document_without_audit_row() -> R {
 async fn visible_quotes_are_renumbered_without_revealing_hidden_positions() -> R {
     let a = app().await?;
     grant_caregiver_without_sensitive(&a).await?;
+    grant_note_document_text(&a).await?;
 
     let (_, lab_note) = quoted_note(&a, "lab_report", json!({})).await?;
     let lab_src: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
@@ -2510,6 +2574,46 @@ async fn http_source_resolves_directive_and_cycle_as_current() -> R {
         assert_eq!(body["status"], "current", "{body}");
         assert_eq!(body["facts"][0]["table"], table, "{body}");
         assert_eq!(body["facts"][0]["status"], "current", "{body}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_page_quotes_match_whole_words_and_preserve_source_text() -> R {
+    let a = app().await?;
+    let (doc_id, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let src: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(note_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    sqlx::query("update document_page set text_content = $2 where document_id = $1 and page_no = 1")
+        .bind(doc_id)
+        .bind("Result: nonreactive\nRepeat:\tnegative.")
+        .execute(&a.rt.pool)
+        .await?;
+
+    let create = |text: &str| {
+        req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/notes",
+            Some(json!({
+                "kind": "note", "body": "Synthetic note",
+                "quotes": [{"src_id": src, "page_no": 1, "quoted_text": text}]
+            })),
+        )
+    };
+    let (status, denied) = create("reactive").await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{denied}");
+    for (requested, stored) in [
+        ("nonreactive", "nonreactive"),
+        ("Result: nonreactive", "Result: nonreactive"),
+        ("nonreactive  Repeat:\nnegative", "nonreactive Repeat: negative."),
+    ] {
+        let (status, note) = create(requested).await?;
+        assert_eq!(status, StatusCode::CREATED, "{note}");
+        assert_eq!(note["quotes"][0]["quoted_text"], stored);
     }
     Ok(())
 }

@@ -402,10 +402,6 @@ async fn validate_links(
     Ok(())
 }
 
-fn fold_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 struct ResolvedQuote {
     document_id: Uuid,
     text: String,
@@ -494,8 +490,6 @@ async fn resolve_quote_documents(
         .bind(q.page_no)
         .fetch_optional(&mut *conn)
         .await?;
-        let mut text = q.quoted_text.clone();
-        let mut clipped = q.clipped;
         let Some((text_layer_ok, word_layer, text_content, words_blob)) = page else {
             return Err(Error::Invalid(format!(
                 "quote page_no {} cannot be verified without a stored document page.",
@@ -504,7 +498,7 @@ async fn resolve_quote_documents(
         };
         let ocr_layer = matches!(word_layer.as_str(), "ocr" | "paperless_ocr");
         let has_layer = word_layer != "none" && (text_layer_ok || ocr_layer);
-        if let Some(bbox) = q.bbox {
+        let (text, clipped) = if let Some(bbox) = q.bbox {
             let Some(hash) = words_blob.filter(|_| has_layer) else {
                 return Err(Error::Invalid("quote bbox needs a stored word layer.".into()));
             };
@@ -526,18 +520,9 @@ async fn resolve_quote_documents(
                 .collect::<Vec<_>>()
                 .join(" ");
             let region_words: Vec<_> = region.split_whitespace().collect();
-            let requested: Vec<_> = q.quoted_text.split_whitespace().collect();
-            let selected =
-                region_words
-                    .windows(requested.len())
-                    .find(|window| {
-                        window.iter().zip(&requested).enumerate().all(|(i, (page, quote))| {
-                            quote_word_matches(page, quote, i == 0 || i + 1 == requested.len())
-                        })
-                    })
-                    .ok_or_else(|| Error::Invalid("quote quoted_text does not appear inside the cited bbox.".into()))?;
-            text = selected.join(" ");
-            clipped = selected.len() < region_words.len();
+            let selected = matching_quote_words(&region_words, &q.quoted_text)
+                .ok_or_else(|| Error::Invalid("quote quoted_text does not appear inside the cited bbox.".into()))?;
+            (selected.join(" "), selected.len() < region_words.len())
         } else {
             let Some(stored) = text_content.filter(|_| has_layer) else {
                 return Err(Error::Invalid(format!(
@@ -545,12 +530,11 @@ async fn resolve_quote_documents(
                     q.page_no
                 )));
             };
-            if !fold_whitespace(&stored).contains(&fold_whitespace(&q.quoted_text)) {
-                return Err(Error::Invalid(
-                    "quote quoted_text does not appear in the cited page text.".into(),
-                ));
-            }
-        }
+            let page_words: Vec<_> = stored.split_whitespace().collect();
+            let selected = matching_quote_words(&page_words, &q.quoted_text)
+                .ok_or_else(|| Error::Invalid("quote quoted_text does not appear in the cited page text.".into()))?;
+            (selected.join(" "), q.clipped)
+        };
         total_quote_chars += validate_quote_length(&text)?;
         resolved.push(ResolvedQuote {
             document_id: doc_id,
@@ -560,6 +544,17 @@ async fn resolve_quote_documents(
     }
     validate_total_quote_length(total_quote_chars)?;
     Ok(resolved)
+}
+
+fn matching_quote_words<'a>(words: &'a [&str], quote: &str) -> Option<&'a [&'a str]> {
+    let requested: Vec<_> = quote.split_whitespace().collect();
+    words.windows(requested.len()).find(|window| {
+        window
+            .iter()
+            .zip(&requested)
+            .enumerate()
+            .all(|(i, (page, quote))| quote_word_matches(page, quote, i == 0 || i + 1 == requested.len()))
+    })
 }
 
 fn quote_word_matches(page: &str, quote: &str, edge: bool) -> bool {
@@ -723,12 +718,15 @@ async fn quote_access(conn: &mut PgConnection, perm: &Permission, note_ids: &[Uu
         .bind(perm.profile.id)
         .fetch_all(&mut *conn)
         .await?;
-    let genome_allowed = perm.has("read:genome")
+    let can_read_text = perm.has("read:documents_text");
+    let genome_allowed = can_read_text
+        && perm.has("read:genome")
         && quotes.iter().any(|quote| quote.scope.as_deref() == Some("read:genome"))
         && crate::documents::may_read_genome_document(conn, perm).await?;
     for quote in &mut quotes {
         let readable = quote.scope.as_deref().is_some_and(|scope| {
-            perm.has(scope)
+            can_read_text
+                && perm.has(scope)
                 && (!quote.sensitive || perm.may_read_sensitive(scope))
                 && (scope != "read:genome" || genome_allowed)
         });
@@ -746,6 +744,9 @@ async fn visible_quote_ids(
     note_ids: &[Uuid],
     allow_genome_quotes: bool,
 ) -> Result<Vec<(Uuid, Uuid)>> {
+    if !perm.has("read:documents_text") {
+        return Ok(Vec::new());
+    }
     let mut visible = Vec::new();
     for quote in quote_access(conn, perm, note_ids).await? {
         let Some(scope) = quote.scope.as_deref() else { continue };
@@ -753,9 +754,9 @@ async fn visible_quote_ids(
             continue;
         }
         if quote.sensitive {
-            perm.record_read(&[scope, "read:sensitive"]);
+            perm.record_read(&[scope, "read:sensitive", "read:documents_text"]);
         } else {
-            perm.record_read(&[scope]);
+            perm.record_read(&[scope, "read:documents_text"]);
         }
         visible.push((quote.note_id, quote.quote_id));
     }
@@ -1043,14 +1044,14 @@ pub async fn note_history(conn: &mut PgConnection, perm: &Permission, note_id: U
     Ok(chain)
 }
 
-/// A replacement must not drop excerpts the caller could not see.
+/// A replacement must not drop active excerpts outside the caller's ordinary grant.
 async fn check_predecessor_quotes(
     conn: &mut PgConnection,
     perm: &Permission,
     note_id: Uuid,
     allow_genome_quotes: bool,
 ) -> Result<()> {
-    let quotes = quote_access(conn, perm, &[note_id]).await?;
+    let quotes = quote_access(conn, &perm.own_only(), &[note_id]).await?;
     if quotes.iter().any(|quote| quote.scope.is_none()) {
         return Err(Error::access_denied(
             "insufficient_scope",
