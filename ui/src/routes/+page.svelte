@@ -212,7 +212,7 @@
 					{/if}
 					<div class="ft">
 						<span>{t('newest')} {s.newest ?? '—'}</span>
-						<a style="font-size:10.5px;color:inherit" href="{RULES_URL}{s.rule_file ?? s.rule}" target="_blank" rel="noopener" title="{t('h1_rule_t')}: {s.rule}" aria-label="{t('h1_src')}: {s.name}">{t('h1_src')}</a>
+						<a style="font-size:10.5px;color:inherit" href="{RULES_URL}{s.rule_file ?? s.rule}" target="_blank" rel="noopener" title="{t('h1_rule_t')}" aria-label="{t('h1_src')}: {s.name} · {tf('h1_src_rule', { rule: s.rule })}">{t('h1_src')} · <span class="mono">{tf('h1_src_rule', { rule: s.rule })}</span></a>
 					</div>
 				</div>
 			{/each}

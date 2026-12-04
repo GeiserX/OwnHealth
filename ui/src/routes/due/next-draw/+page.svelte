@@ -167,13 +167,15 @@
 			<span>{t('due_asof')} <span class="num">{d.as_of}</span></span>
 		</div>
 		<!-- the rule behind each reason, readable by keyboard, touch and screen reader, not only on hover -->
-		<div class="tech-row">
-			{#each d.sections as sec (sec.prep.join('+') || 'none')}
-				{#each sec.items as it (it.group)}
-					{#each it.reasons as r (r.kind + r.rule)}<span>{it.name}: <span class="mono">{tf('h1_src_rule', { rule: r.rule })}</span></span>{/each}
+		{#if d.sections.some((sec) => sec.items.some((it) => it.reasons.length > 0))}
+			<div class="tech-row">
+				{#each d.sections as sec (sec.prep.join('+') || 'none')}
+					{#each sec.items as it (it.group)}
+						{#each it.reasons as r (r.kind + r.rule)}<span>{it.name}: <span class="mono">{tf('h1_src_rule', { rule: r.rule })}</span></span>{/each}
+					{/each}
 				{/each}
-			{/each}
-		</div>
+			</div>
+		{/if}
 	</details>
 {/if}
 

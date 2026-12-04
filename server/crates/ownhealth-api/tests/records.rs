@@ -364,6 +364,50 @@ async fn manual_observation_refuses_a_blank_name_or_value() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn manual_observation_validation_reports_plain_field_errors() -> R {
+    let a = app().await?;
+    let (status, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "value": "1".repeat(101),
+            "value_cmp": "==",
+            "unit": 10,
+            "ref_high": "abc",
+            "date": "2026-03-01",
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    let errors = out["detail"].as_array().expect("field errors");
+    let fields: Vec<_> = errors.iter().map(|e| (&e["loc"][1], &e["type"], &e["msg"])).collect();
+    assert_eq!(
+        fields,
+        [
+            (&json!("name"), &json!("missing"), &json!("This field is missing.")),
+            (
+                &json!("value"),
+                &json!("string_too_long"),
+                &json!("The text is longer than 100 characters.")
+            ),
+            (&json!("unit"), &json!("string_type"), &json!("The value is not text.")),
+            (
+                &json!("value_cmp"),
+                &json!("literal_error"),
+                &json!("The comparator is not recognized. Valid comparators are <, <=, >, and >=."),
+            ),
+            (
+                &json!("ref_high"),
+                &json!("decimal_parsing"),
+                &json!("The value is not a number.")
+            ),
+        ]
+    );
+    Ok(())
+}
+
 /// The smoking status block: a coded answer (SNOMED CT) to LOINC 72166-2, stored as the code with the
 /// words the person saw, and read by the risk calculators.
 #[tokio::test]

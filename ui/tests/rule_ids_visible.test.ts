@@ -59,3 +59,13 @@ test('the drug check names its phenoconversion rule as text, not as a heading to
 	assert.ok(!titles(src).some((x) => x.value.includes(RULE)), 'phenoconversion rule still in a title');
 	assert.match(src, />\{tf\('h1_src_rule', \{ rule: c\.phenoconversion\[0\]\.rule \}\)\}</);
 });
+
+test('the Systems Source link shows its rule id in the link text', () => {
+	const src = readFileSync(join(import.meta.dirname, '..', 'src', 'routes', '+page.svelte'), 'utf8');
+	assert.match(src, />\{t\('h1_src'\)\} · <span class="mono">\{tf\('h1_src_rule', \{ rule: s\.rule \}\)\}<\/span><\/a>/);
+});
+
+test('next draw only renders its rule row when there is a reason', () => {
+	const src = readFileSync(join(import.meta.dirname, '..', 'src', 'routes', 'due', 'next-draw', '+page.svelte'), 'utf8');
+	assert.match(src, /\{#if d\.sections\.some\(\(sec\) => sec\.items\.some\(\(it\) => it\.reasons\.length > 0\)\)\}\s*<div class="tech-row">\s*\{#each d\.sections/);
+});
