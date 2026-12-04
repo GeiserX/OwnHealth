@@ -784,7 +784,6 @@ async fn trend(
     // each drawn point's method and lab: a change is judged only between equal keys
     let mut previous_key: Option<MethodKey> = None;
     // a censored point ("<180") is not a measured value, so it never makes the next exact one judgeable
-    let mut measured_before = false;
     let mut point_keys = Vec::new();
     // every result in the chart's unit with its key, the ones before the window first
     let mut series = Vec::new();
@@ -803,6 +802,8 @@ async fn trend(
             series.push((method_key(r.method.as_deref(), r.loinc.as_deref(), lab), v));
         }
     }
+    // a measured result before the window counts: the state flag judges the first drawn point against it
+    let mut measured_before = !series.is_empty();
     for r in &rows {
         let Some(num) = r.value_num else {
             if r.value_text.is_some() || !r.printed_value.trim().is_empty() {
