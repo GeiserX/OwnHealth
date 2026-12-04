@@ -4854,6 +4854,41 @@ async fn a_move_review_reports_two_renames_of_one_condition_as_a_conflict() -> R
     Ok(())
 }
 
+/// Another editor recategorised an uncoded condition into the catalog's kind after the file arrived,
+/// and the reviewer renamed the same entry within `other`: both replaced one condition, so the review
+/// reports the conflict instead of keeping it twice.
+#[tokio::test]
+async fn a_move_review_reports_a_recategorised_condition_renamed_in_review_as_a_conflict() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let condition = |kind: &str, text: Option<&str>| FamilyCondition {
+        kind: kind.into(),
+        text: text.map(Into::into),
+        code_system: None,
+        code: None,
+        onset_age: None,
+        onset_approx: false,
+        ..FamilyCondition::default()
+    };
+    let with = |conditions| MemberIn {
+        profile_id: alex,
+        ..shared_grandfather(conditions)
+    };
+    let received = with(vec![condition("other", Some("Fictional high pressure"))]);
+    let recategorised = with(vec![condition("hypertension", None)]);
+    let (ancestor, perm) = corrected_ancestor(&a, &received, &recategorised).await?;
+    let renamed = with(vec![condition("other", Some("Fictional arterial pressure"))]);
+    let result = review_move(&a, ancestor, &perm, &received, &renamed).await;
+    assert!(
+        matches!(result, Err(ownhealth_core::Error::Review(_))),
+        "expected a review conflict, got {result:?}"
+    );
+    let facts = latest_facts(&a, ancestor).await?;
+    assert_eq!(facts["conditions"].as_array().map(Vec::len), Some(1), "{facts}");
+    assert_eq!(facts["conditions"][0]["kind"], "hypertension", "{facts}");
+    Ok(())
+}
+
 /// The destination already holds a different shared relative from the same issuer and resource,
 /// with other facts, so the moved file is queued to supersede it. Approving that must not correct
 /// the destination's relative and drop the moved relative's pending move.

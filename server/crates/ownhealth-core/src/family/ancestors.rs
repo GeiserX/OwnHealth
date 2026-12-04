@@ -775,17 +775,18 @@ fn merge_conditions(before: &Value, after: &Value, latest: &Value) -> Result<Val
     );
     let find = |list: &[(Value, Value)], key: &Value| list.iter().find(|(k, _)| k == key).map(|(_, c)| c.clone());
     let has = |list: &[(Value, Value)], key: &Value| list.iter().any(|(k, _)| k == key);
-    // Renaming an uncoded condition changes its key. When both sides dropped one condition and each
-    // added a different one of the same kind, they replaced it in two ways: keeping both would
-    // record one condition twice, and keeping one would lose the other's change.
-    for (key, _) in before.iter().filter(|(k, _)| !has(&after, k) && !has(&latest, k)) {
-        let added = |side: &[(Value, Value)], other: &[(Value, Value)]| {
-            side.iter()
-                .any(|(k, _)| k[0] == key[0] && !has(&before, k) && !has(other, k))
-        };
-        if added(&after, &latest) && added(&latest, &after) {
-            return Err(move_review_conflict());
-        }
+    // Renaming or recategorising a condition changes its key, within its kind or to another one
+    // (`other / high blood pressure` to `hypertension`). When both sides dropped one condition and
+    // each added a different one, they replaced it in two ways: keeping both would record one
+    // condition twice, and keeping one would lose the other's change.
+    let added = |side: &[(Value, Value)], other: &[(Value, Value)]| {
+        side.iter().any(|(k, _)| !has(&before, k) && !has(other, k))
+    };
+    if before.iter().any(|(k, _)| !has(&after, k) && !has(&latest, k))
+        && added(&after, &latest)
+        && added(&latest, &after)
+    {
+        return Err(move_review_conflict());
     }
     let mut merged = Vec::new();
     for (key, now) in &latest {
