@@ -1457,7 +1457,10 @@ impl Run<'_> {
                     self.skipped("duplicate");
                     return Ok(false);
                 }
-                checks.push(Check::fail("ancestor_move", "conflict"));
+                checks.push(Check {
+                    detail: Some("matches a different relative".into()),
+                    ..Check::fail("ancestor_move", "conflict")
+                });
             } else {
                 self.skipped("duplicate");
                 return Ok(false);

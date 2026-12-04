@@ -2299,6 +2299,8 @@ export const fr: Table = {
 	shl_who_bg: "L'accès d'urgence à {name} ne permet pas de partager ce profil.",
 	shl_summary_closed: "Chaque lien contient le résumé, et le résumé de {name} est verrouillé ou hors de votre accès : vous ne pouvez donc pas partager ce profil.",
 	err_ancestor_editor_required: "Seule une personne autorisée à modifier cette fiche peut changer les informations partagées sur ce proche. Vous pouvez l’accepter sans modification.",
+	err_family_promotion_owner_required: "Seule la personne titulaire du profil peut résoudre cette demande de partage.",
+	err_family_promotion_separate_detach: "Dissociez les documents dans une demande distincte, puis partagez la fiche de ce proche.",
 	err_not_sharer: "Seul le titulaire ou un tuteur de ce profil peut le partager.",
 	err_category_closed: "Une catégorie choisie a été fermée sur ce profil après le chargement de la page, par un verrou ou un changement de votre accès. Le formulaire montre maintenant ce que vous pouvez partager.",
 	err_summary_closed: "Chaque lien contient le résumé, et le résumé de ce profil est verrouillé ou hors de votre accès.",

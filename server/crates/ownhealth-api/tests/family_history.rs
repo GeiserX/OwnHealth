@@ -1375,11 +1375,30 @@ async fn family_documents_hide_existing_sensitive_attachments() -> R {
 
     let mut promotion = body.clone();
     promotion["shared"] = json!(true);
-    let (status, refused) = send(&a, "alex", "PUT", &update, Some(promotion)).await?;
+    let (status, refused) = send(&a, "alex", "PUT", &update, Some(promotion.clone())).await?;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["detail"]["code"], "invalid");
     assert_eq!(
         refused["detail"]["message"],
         "Detach this relative's profile documents before making them shared."
+    );
+    let (status, refused) = send(&a, "sam", "PUT", &update, Some(promotion.clone())).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(
+        refused["detail"],
+        json!({
+            "code": "invalid",
+            "message": "Only the profile owner can resolve this promotion request."
+        })
+    );
+
+    promotion["detach_document_ids"] = json!([doc]);
+    let (status, refused) = send(&a, "alex", "PUT", &update, Some(promotion)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["detail"]["code"], "bad_input");
+    assert_eq!(
+        refused["detail"]["message"],
+        "Detach the documents in a separate request, then make this relative shared."
     );
 
     // Correcting a readable relative must carry forward their invisible attachments.
@@ -1435,6 +1454,71 @@ async fn family_documents_hide_existing_sensitive_attachments() -> R {
             .fetch_all(&a.db.pool)
             .await?;
     assert!(!audit_ids.contains(&doc.to_string()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_moved_attachment_no_longer_blocks_promotion() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let_alex_import_for_sam(&a).await?;
+    let bytes = b"Synthetic family register fixture";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+    let doc = create_document(
+        &mut *a.db.pool.acquire().await?,
+        &NewDocument::upload(
+            a.family.household_id,
+            Some(alex),
+            &sha,
+            "application/pdf",
+            bytes.len() as i64,
+        ),
+    )
+    .await?
+    .id;
+    let uri = "/profiles/alex/family";
+    let (status, member) = send(
+        &a,
+        "alex",
+        "POST",
+        uri,
+        Some(json!({"relationship": "GGRFTH", "deceased": true, "attach_document_ids": [doc]})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{member}");
+    assert_eq!(member["documents"][0]["id"], json!(doc));
+    let original: Uuid = serde_json::from_value(member["id"].clone())?;
+    let update = format!("{uri}/{original}");
+    let promotion = json!({"relationship": "GGRFTH", "deceased": true, "shared": true});
+    let (status, refused) = send(&a, "alex", "PUT", &update, Some(promotion.clone())).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+
+    let (status, moved) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{doc}/assign"),
+        Some(json!({"profile": "sam"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let owner: Uuid = sqlx::query_scalar(
+        "select d.profile_id from family_member_document l join document d on d.id = l.document_id
+         where l.family_member_id = $1 and d.id = $2",
+    )
+    .bind(original)
+    .bind(doc)
+    .fetch_one(&a.db.pool)
+    .await?;
+    assert_eq!(owner, a.family.profile("sam"));
+
+    let (status, shared) = send(&a, "alex", "PUT", &update, Some(promotion)).await?;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    assert_eq!(shared["shared"], true, "{shared}");
+    assert_eq!(shared["documents"], json!([]));
     Ok(())
 }
 
@@ -2062,6 +2146,18 @@ async fn a_duplicate_fhir_move_to_a_different_ancestor_keeps_the_source_evidence
 
     assign_family_bundle(&a, "alex", doc, "lucia").await?;
     let item = moved_family_review(&a, doc).await?;
+    let checks: Value = sqlx::query_scalar("select payload->'checks' from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert!(
+        checks.as_array().is_some_and(|checks| checks.iter().any(|check| {
+            check["name"] == "ancestor_move"
+                && check["reason"] == "conflict"
+                && check["detail"] == "matches a different relative"
+        })),
+        "{checks}"
+    );
     let (status, body) = send(
         &a,
         "alex",
