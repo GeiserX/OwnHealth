@@ -1119,7 +1119,10 @@ fn years_f64(v: Option<&Value>) -> Option<f64> {
     let years = match unit {
         "a" | "yr" | "year" | "years" => n,
         "mo" | "month" | "months" => n / 12.0,
+        "wk" | "week" | "weeks" => n * 7.0 / 365.25,
         "d" | "day" | "days" => n / 365.25,
+        "h" | "hour" | "hours" => n / (24.0 * 365.25),
+        "min" | "minute" | "minutes" => n / (1440.0 * 365.25),
         _ => return None,
     };
     (0.0..=130.0).contains(&years).then_some(years)
@@ -1455,6 +1458,38 @@ mod tests {
         assert_eq!(map_age(json!({"value": -1, "unit": "a", "code": "a"})), (true, None));
         assert_eq!(map_age(json!({"value": -6, "unit": "mo", "code": "mo"})), (true, None));
         assert_eq!(map_age(json!({"value": -10, "unit": "d", "code": "d"})), (true, None));
+    }
+
+    /// FHIR R4's common age units include weeks, hours and minutes: the same age in any of them
+    /// maps to the same completed years, for a death age and for a condition's onset.
+    #[test]
+    fn an_age_in_weeks_hours_or_minutes_matches_the_same_age_in_days() {
+        let mapped = |age: Value| {
+            let r = json!({
+                "resourceType": "FamilyMemberHistory",
+                "status": "completed",
+                "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "BRO"}]},
+                "deceasedAge": age,
+                "condition": [{"code": {"coding": [{"system": "http://snomed.info/sct", "code": "22298006"}]}, "onsetAge": age}],
+            });
+            let Mapped::Family { member, .. } = family_member_history(&r, Uuid::nil()) else {
+                panic!("not mapped");
+            };
+            (member.death_age, member.conditions.first().and_then(|c| c.onset_age))
+        };
+        let days = mapped(json!({"value": 21, "unit": "d", "code": "d"}));
+        assert_eq!(days, (Some(0), Some(0)));
+        for age in [
+            json!({"value": 3, "unit": "wk", "code": "wk"}),
+            json!({"value": 504, "unit": "h", "code": "h"}),
+            json!({"value": 30240, "unit": "min", "code": "min"}),
+        ] {
+            assert_eq!(mapped(age.clone()), days, "{age}");
+        }
+        assert_eq!(
+            mapped(json!({"value": 60, "unit": "wk", "code": "wk"})),
+            mapped(json!({"value": 420, "unit": "d", "code": "d"}))
+        );
     }
 
     /// A coded condition's detail comes from its note when the text is the kind's own name (our

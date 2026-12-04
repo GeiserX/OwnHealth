@@ -1912,6 +1912,10 @@ async fn accept_family_item(
                     ..member
                 };
                 if let (Some(moved), Some(current)) = (moved, row.ancestor_id) {
+                    // A move held for one relative must not correct another one.
+                    if moved != current {
+                        return Err(ancestor_move_conflict());
+                    }
                     family::ancestors::lock(conn, &[moved, current]).await?;
                 }
                 family::ancestors::correct_from(conn, &row, &member, user_id, &src, "updated at the source").await?;

@@ -181,8 +181,7 @@ async fn review_version(
     };
     let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
     let candidates = resource_versions(conn, profile_id, document_id, issuer.as_deref(), identity, true).await?;
-    let mut version = Version::New;
-    let mut unchanged_elsewhere = None;
+    let mut seen = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let unchanged = candidate.same_json && !edited;
         if !(candidate.same_issuer || is_move && unchanged) {
@@ -198,10 +197,37 @@ async fn review_version(
                 Some(source) => crate::documents::file_opens(conn, &permission, source).await?,
                 None => true,
             };
-        if !readable {
-            if is_move && unchanged {
-                return Err(Error::Review("This document move still needs reconciliation.".into()));
-            }
+        seen.push(Seen {
+            id: candidate.id,
+            ancestor_id: candidate.ancestor_id,
+            same_issuer: candidate.same_issuer,
+            unchanged,
+            readable,
+        });
+    }
+    resolve(seen, is_move)
+}
+
+/// A candidate version after its readability check.
+#[derive(Clone, Copy)]
+struct Seen {
+    id: Uuid,
+    ancestor_id: Option<Uuid>,
+    same_issuer: bool,
+    unchanged: bool,
+    readable: bool,
+}
+
+fn resolve(seen: Vec<Seen>, is_move: bool) -> Result<Version> {
+    let mut version = Version::New;
+    let mut unchanged_elsewhere = None;
+    // An unchanged copy the reviewer cannot read blocks a move only when no readable same-issuer
+    // copy settles it, whatever order the rows come in.
+    let mut blocked = false;
+    for candidate in seen {
+        let unchanged = candidate.unchanged;
+        if !candidate.readable {
+            blocked |= is_move && unchanged;
             continue;
         }
         let duplicate = Version::Unchanged {
@@ -220,10 +246,55 @@ async fn review_version(
             unchanged_elsewhere.get_or_insert(duplicate);
         }
     }
+    if blocked {
+        return Err(Error::Review("This document move still needs reconciliation.".into()));
+    }
     if matches!(version, Version::New)
         && let Some(duplicate) = unchanged_elsewhere
     {
         version = duplicate;
     }
     Ok(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(id: u128, same_issuer: bool, readable: bool) -> Seen {
+        Seen {
+            id: Uuid::from_u128(id),
+            ancestor_id: None,
+            same_issuer,
+            unchanged: true,
+            readable,
+        }
+    }
+
+    /// A readable, unchanged copy from the same issuer settles the move whatever order the rows
+    /// come in, even when an unchanged copy elsewhere sits in a file the reviewer cannot open.
+    #[test]
+    fn a_readable_same_issuer_duplicate_wins_in_either_order() {
+        let same = seen(1, true, true);
+        let hidden = seen(2, false, false);
+        for order in [vec![same, hidden], vec![hidden, same]] {
+            let got = resolve(order, true);
+            assert!(
+                matches!(got, Ok(Version::Unchanged { id, same_issuer: true, .. }) if id == same.id),
+                "{:?}",
+                got.map(|_| ()).err()
+            );
+        }
+    }
+
+    /// With no such copy, an unchanged copy the reviewer cannot read still blocks the move, in
+    /// either order with a readable copy from another issuer.
+    #[test]
+    fn an_unreadable_unchanged_copy_blocks_the_move_in_either_order() {
+        let elsewhere = seen(1, false, true);
+        let hidden = seen(2, false, false);
+        for order in [vec![elsewhere, hidden], vec![hidden, elsewhere]] {
+            assert!(matches!(resolve(order, true), Err(Error::Review(_))));
+        }
+    }
 }
