@@ -995,16 +995,6 @@ async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draf
         )
         .await?;
     }
-    let ancestor = row.as_ref().and_then(|row| row.ancestor_id);
-    let shared = ancestor.is_some()
-        || draft
-            .fields
-            .as_ref()
-            .and_then(|fields| fields.get("ancestor_record"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-    document_ids(&mut *conn, ctx, draft, "attach_document_ids", shared, ancestor).await?;
-    document_ids(conn, ctx, draft, "detach_document_ids", shared, ancestor).await?;
     Ok(())
 }
 
@@ -1288,6 +1278,21 @@ async fn prepare_member(
     {
         return Err(v2::bad_input().into());
     }
+    if shared
+        && !existing_shared
+        && let Some(row) = &old
+    {
+        ancestors::ensure_promotion_preserves_documents(&mut *conn, row.id)
+            .await
+            .map_err(|error| match error {
+                ownhealth_core::Error::Invalid(message) => super::Fail::from(crate::envelope::ToolError::fix(
+                    "bad_input",
+                    message,
+                    "Detach the profile documents first.",
+                )),
+                other => super::Fail::from(other),
+            })?;
+    }
     let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
     before.retain(|k, _| patch.contains_key(k) || matches!(k.as_str(), "relationship" | "display_name"));
     let ancestor = old.as_ref().and_then(|row| row.ancestor_id);
@@ -1408,7 +1413,7 @@ async fn apply_member(
                 if !ancestors::can_edit(conn, ancestor, reviewer).await? {
                     return Err(unknown_record().into());
                 }
-                let (_, source) = ancestors::correct_from(conn, &row, &member, proposer, &SrcRef::New(source))
+                let (_, source) = ancestors::correct_from(conn, &row, &member, proposer, &SrcRef::New(source), reason)
                     .await
                     .map_err(|error| match error {
                         ownhealth_core::Error::Lifecycle(_) => super::Fail::from(v2::stale_version()),

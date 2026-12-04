@@ -549,3 +549,108 @@ async fn blob_backed_apple_health_fresh_upload_records_document_source_even_when
     );
     Ok(())
 }
+
+async fn apple_health_export_on_final_attempt(document_backed: bool) -> anyhow::Result<(Env, JobContext, Job)> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
+
+    let env = Env::new().await?;
+    let mut tx = env.db.pool.begin().await?;
+    let fam = common::family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let mut buf = std::io::Cursor::new(Vec::new());
+    write_export_to(
+        &mut buf,
+        &ExportSpec {
+            days: 1,
+            ..ExportSpec::default()
+        },
+    )?;
+    let bytes = buf.into_inner();
+    let sha = env.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+    let mut payload = json!({"household_id": fam.household_id, "profile_id": profile, "blob_sha256": sha});
+    if document_backed {
+        let doc = create_document(
+            &mut tx,
+            &NewDocument::upload(
+                fam.household_id,
+                Some(profile),
+                &sha,
+                "application/zip",
+                bytes.len() as i64,
+            ),
+        )
+        .await?;
+        payload["document_id"] = json!(doc.id);
+    }
+    let kind = "import.apple_health";
+    let id = enqueue(
+        &mut tx,
+        kind,
+        &payload,
+        EnqueueOptions {
+            max_attempts: 1,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("queued import");
+    tx.commit().await?;
+    let settings = Arc::new(env.db.settings(env.dir.path())?);
+    let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+    let job = ownhealth_core::jobs::claim(&env.db.pool, "core", &ctx.worker_id, Some(&[kind.into()]))
+        .await?
+        .expect("claimed import");
+    assert_eq!(job.id, id);
+    assert_eq!(job.attempts, job.max_attempts);
+    sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+        .bind(id)
+        .execute(&env.db.pool)
+        .await?;
+    Ok((env, ctx, job))
+}
+
+#[tokio::test]
+async fn document_backed_apple_health_import_leaves_a_receipt_for_the_reaper() -> R {
+    let (env, ctx, job) = apple_health_export_on_final_attempt(true).await?;
+    let id = job.id;
+    let receipt = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job)
+        .await?
+        .expect("import receipt");
+    assert!(
+        receipt["accepted"].as_i64().is_some_and(|accepted| accepted > 0),
+        "{receipt}"
+    );
+    assert_eq!(ownhealth_core::jobs::reap_expired(&env.db.pool).await?, 1);
+    let (state, saved): (String, Option<Value>) = sqlx::query_as("select state, result from job where id = $1")
+        .bind(id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(state, "done");
+    assert_eq!(saved, Some(receipt));
+    Ok(())
+}
+
+#[tokio::test]
+async fn apple_health_partition_wait_refunds_an_expired_final_attempt_before_reaping() -> R {
+    let (env, ctx, job) = apple_health_export_on_final_attempt(false).await?;
+    sqlx::query("alter table wearable_sample add constraint wearable_sample_hist_bound check (false) not valid")
+        .execute(&env.db.pool)
+        .await?;
+    let id = job.id;
+    let wait = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job)
+        .await
+        .expect_err("partition blocks wearable samples");
+    assert_eq!(wait.type_name, "PartitionPendingError");
+    assert!(wait.waits);
+    assert_eq!(ownhealth_core::jobs::reap_expired(&env.db.pool).await?, 0);
+    let (state, attempts, last_error): (String, i32, String) =
+        sqlx::query_as("select state, attempts, last_error from job where id = $1")
+            .bind(id)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!((state.as_str(), attempts), ("queued", 0));
+    assert!(last_error.starts_with("PartitionPendingError:"), "{last_error}");
+    Ok(())
+}

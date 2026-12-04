@@ -29,6 +29,7 @@ pub struct ResourceVersion {
     pub same_json: bool,
     pub same_issuer: bool,
     pub ancestor_revision: Option<Uuid>,
+    ancestor_id: Option<Uuid>,
     document_id: Option<Uuid>,
     sensitive: bool,
     category: Option<String>,
@@ -58,19 +59,21 @@ pub async fn resource_versions(
         ""
     };
     let row_lock = if lock { " for update of f" } else { "" };
-    let (received_revision, revision_id, sensitive, family_joins, available) = if table == crate::family::TABLE {
-        (
-            "ancestor_revision.received_fhir, ",
-            "ancestor_revision.id",
-            "family_access.sensitive",
-            "join family_member_access family_access on family_access.id = f.id
+    let (received_revision, revision_id, ancestor_id, sensitive, family_joins, available) =
+        if table == crate::family::TABLE {
+            (
+                "ancestor_revision.received_fhir, ",
+                "ancestor_revision.id",
+                "ancestor.id",
+                "family_access.sensitive",
+                "join family_member_access family_access on family_access.id = f.id
              left join family_ancestor ancestor on ancestor.id = f.ancestor_id
              left join family_ancestor_revision ancestor_revision on ancestor_revision.id = ancestor.revision_id",
-            "and not family_access.unavailable",
-        )
-    } else {
-        ("", "null::uuid", "cardinality(f.sensitivity) > 0", "", "")
-    };
+                "and not family_access.unavailable",
+            )
+        } else {
+            ("", "null::uuid", "null::uuid", "cardinality(f.sensitivity) > 0", "", "")
+        };
     // An accepted review item already keeps the received version and links it to the
     // fact it created. Use that snapshot even if approval rewrote the projected FHIR.
     // Imports without a review snapshot retain the stored-FHIR comparison.
@@ -79,7 +82,8 @@ pub async fn resource_versions(
                   {same_medicine}, false) as same_json,
          coalesce(s.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4), false)
             as same_issuer,
-         s.document_id, {sensitive} as sensitive, {category} as category, {revision_id} as ancestor_revision
+         s.document_id, {sensitive} as sensitive, {category} as category, {revision_id} as ancestor_revision,
+         {ancestor_id} as ancestor_id
          from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id
          {family_joins}
          left join lateral (
@@ -119,7 +123,11 @@ pub async fn lock_versions(conn: &mut PgConnection, profile_id: Uuid) -> Result<
 }
 
 pub enum Version {
-    Unchanged,
+    Unchanged {
+        id: Uuid,
+        ancestor_id: Option<Uuid>,
+        same_issuer: bool,
+    },
     Changed(Uuid),
     New,
 }
@@ -174,29 +182,48 @@ async fn review_version(
     let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
     let candidates = resource_versions(conn, profile_id, document_id, issuer.as_deref(), identity, true).await?;
     let mut version = Version::New;
+    let mut unchanged_elsewhere = None;
     for candidate in candidates {
-        if !candidate.same_issuer {
+        let unchanged = candidate.same_json && !edited;
+        if !(candidate.same_issuer || is_move && unchanged) {
             continue;
         }
-        let unchanged = candidate.same_json && !edited;
         let scope = candidate
             .category
             .as_deref()
             .map_or("read:records", crate::observations::category_scope);
-        if !permission.has(scope) || candidate.sensitive && !permission.may_read_sensitive(scope) {
+        let readable = permission.has(scope)
+            && (!candidate.sensitive || permission.may_read_sensitive(scope))
+            && match candidate.document_id {
+                Some(source) => crate::documents::file_opens(conn, &permission, source).await?,
+                None => true,
+            };
+        if !readable {
+            if is_move && unchanged {
+                return Err(Error::Review("This document move still needs reconciliation.".into()));
+            }
             continue;
         }
-        if let Some(source) = candidate.document_id
-            && !crate::documents::file_opens(conn, &permission, source).await?
-        {
-            continue;
+        let duplicate = Version::Unchanged {
+            id: candidate.id,
+            ancestor_id: candidate.ancestor_id,
+            same_issuer: candidate.same_issuer,
+        };
+        if candidate.same_issuer {
+            if unchanged {
+                return Ok(duplicate);
+            }
+            if matches!(version, Version::New) {
+                version = Version::Changed(candidate.id);
+            }
+        } else {
+            unchanged_elsewhere.get_or_insert(duplicate);
         }
-        if unchanged {
-            return Ok(Version::Unchanged);
-        }
-        if matches!(version, Version::New) {
-            version = Version::Changed(candidate.id);
-        }
+    }
+    if matches!(version, Version::New)
+        && let Some(duplicate) = unchanged_elsewhere
+    {
+        version = duplicate;
     }
     Ok(version)
 }
