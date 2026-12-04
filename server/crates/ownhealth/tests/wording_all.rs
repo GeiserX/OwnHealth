@@ -780,10 +780,13 @@ async fn family_patterns() -> anyhow::Result<Vec<Value>> {
         rel(5, "SIS", "hereditary_variant", None),
     ];
     let undated = [rel(1, "FTH", "mi", None)];
-    Ok(vec![
+    let mut words = dict_words("fam_pat_kind:")?;
+    anyhow::ensure!(words.len() == LANGS.len(), "family patterns note missing a translation");
+    words.extend([
         render(&document("alex", as_of(), &every)?)?,
         render(&document("alex", as_of(), &undated)?)?,
-    ])
+    ]);
+    Ok(words)
 }
 
 /// Every cross-profile hint in both languages: each rule, a named gene and a withheld one.

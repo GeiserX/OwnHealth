@@ -1952,7 +1952,7 @@ export const de: Table = {
 	fam_pat_cite: "Die Leitlinie, aus der dieses Muster stammt",
 	fam_pat_ours: "unsere Lesart",
 	fam_pat_ours_d: "Keine Leitlinienzeile: die eigene Lesart von OwnHealth zu Empfehlungen zur Familienanamnese.",
-	fam_pat_kind: "Muster lesen die aus der Liste gewählte Erkrankung und das Alter bei Beginn, nie das eingetragene Detail. Eine von Hand eingetragene Erkrankung (sonstige) zählt nie. Ein Krebs an anderer Lokalisation und eine Genvariante zählen nie als dieselbe Erkrankung auf einer Seite, weil nur ihr Detail sagt, welche es ist. Ein Krebs, den die Liste nennt, zählt nur, wenn er dort gewählt ist.",
+	fam_pat_kind: "Die Muster berücksichtigen die aus der Liste gewählte Erkrankung und bei Bedarf das Alter bei Beginn. Einträge unter Andere Erkrankung zählen nie. Das Muster für dieselbe Erkrankung schließt Krebs an anderer Lokalisation und Genvarianten aus, weil erst die eingetragene Angabe den genauen Krebs oder die Genvariante bezeichnet. Eine namentlich aufgeführte Krebsart zählt nur, wenn sie aus der Liste gewählt wurde. Das Muster für erbliche Genvarianten erkennt die Kategorie Bekannte erbliche Genvariante und zeigt die eingetragene Angabe an.",
 	fam_lg_pattern: "im gewählten Muster",
 	fam_pat_note: "Jede angehörige Person ist ein von Hand eingegebener oder importierter Eintrag. Familienmuster ändern kein Laborergebnis und keine Markierung; ein Agent mit Zugriff auf Einträge sieht sie auch.",
 	gen_cv_t: "ClinVar-Verlauf",
