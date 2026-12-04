@@ -446,8 +446,6 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
 }
 
 /// Commit one typed value. `corrects` names the observation this one replaces (with `reason`).
-/// A value already stored exactly as typed is linked instead of stored again; the caller must have
-/// checked that it may read the profile's observations, as this writer does not filter by scope.
 pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservation<'_>) -> Result<Committed> {
     let previous = if let Some(id) = m.corrects {
         Some(
@@ -478,44 +476,27 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
         },
     )
     .await?;
-    let src_in = SrcIn {
+    let src = SrcRef::New(SrcIn {
         profile_id: Some(m.profile_id),
         label: Some("manual".into()), // a code: the UI says "entered by hand" in its language
         ..SrcIn::manual(Some(m.user_id))
-    };
-    let src = SrcRef::New(src_in.clone());
-    // a note on a linked entry attaches to the stored row's source, where readers look for it
-    let mut attach_to = None;
+    });
     let committed = match m.corrects {
         Some(old) => {
             let reason = m.reason.filter(|r| !r.is_empty()).unwrap_or("corrected");
             supersede_observation(&mut *conn, old, &obs, &src, "person", reason, Some(m.user_id)).await?
         }
         None => {
-            // the same entry already stored exactly as typed: cite this entry as one more source of
-            // that row instead of storing a copy. This writer stores with no stated precision.
-            let unspecified = ownhealth_core::observations::EffectivePrecision::Unspecified.as_str();
-            let same = ownhealth_core::dedup::same_manual_observations(&mut *conn, &obs, unspecified).await?;
-            match same.into_iter().next() {
-                Some(row) => {
-                    let src_id = ownhealth_core::provenance::create_src(&mut *conn, &src_in).await?;
-                    ownhealth_core::dedup::link_observation(&mut *conn, row.id, &src_id, None).await?;
-                    attach_to = Some(row.src_id);
-                    Committed { id: row.id, src_id }
-                }
-                None => {
-                    commit_observation(
-                        &mut *conn,
-                        &obs,
-                        &src,
-                        CommitOptions {
-                            reviewed_by: Some(m.user_id),
-                            ..CommitOptions::new("person")
-                        },
-                    )
-                    .await?
-                }
-            }
+            commit_observation(
+                &mut *conn,
+                &obs,
+                &src,
+                CommitOptions {
+                    reviewed_by: Some(m.user_id),
+                    ..CommitOptions::new("person")
+                },
+            )
+            .await?
         }
     };
     if let Some(note) = m.note.map(str::trim).filter(|n| !n.is_empty()) {
@@ -533,7 +514,7 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
         .bind(m.profile_id)
         .bind(m.user_id)
         .bind(&lang)
-        .bind(attach_to.as_ref().unwrap_or(&committed.src_id))
+        .bind(&committed.src_id)
         .bind(body)
         .bind(m.effective_at)
         .bind(&committed.src_id)
