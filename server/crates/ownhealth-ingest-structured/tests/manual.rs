@@ -291,7 +291,7 @@ async fn a_hand_correction_keeps_the_report_lab_in_an_unmapped_group() -> R {
 }
 
 #[tokio::test]
-async fn the_same_typed_value_twice_is_linked_to_the_first() -> R {
+async fn a_repeat_inserts_a_new_reading_with_its_own_note() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -313,20 +313,33 @@ async fn the_same_typed_value_twice_is_linked_to_the_first() -> R {
         reason: None,
     };
     let first = add_manual_observation(&mut tx, &entry).await?;
-    let second = add_manual_observation(&mut tx, &entry).await?;
+    let second = add_manual_observation(
+        &mut tx,
+        &ManualObservation {
+            note: Some("Synthetic note on the second entry"),
+            ..entry
+        },
+    )
+    .await?;
     let current: i64 = sqlx::query_scalar(
         "select count(*) from observation where profile_id = $1 and printed_name = 'Synthetic marker' and status = 'current'",
     )
     .bind(fam.profile("alex"))
     .fetch_one(&mut *tx)
     .await?;
-    assert_eq!(current, 1);
+    assert_eq!(current, 2);
+    assert_ne!(second.id, first.id);
     let links: Vec<String> = sqlx::query_scalar("select src_id from observation_link where observation_id = $1")
         .bind(first.id)
         .fetch_all(&mut *tx)
         .await?;
-    assert_eq!(links, vec![second.src_id.clone()]);
-    assert_eq!(second.id, first.id);
+    assert!(links.is_empty());
+    let (attach_to, src_id): (String, String) =
+        sqlx::query_as("select attach_to, src_id from note where body = 'Synthetic note on the second entry'")
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(attach_to, second.src_id);
+    assert_eq!(src_id, second.src_id);
     Ok(())
 }
 
