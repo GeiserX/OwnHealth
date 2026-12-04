@@ -447,6 +447,12 @@ async fn resolve_quote_documents(
     allow_genome_quotes: bool,
 ) -> Result<Vec<ResolvedQuote>> {
     let own = perm.own_only();
+    if !quotes.is_empty() && !own.has("read:documents_text") {
+        return Err(Error::access_denied(
+            "insufficient_scope",
+            "read:documents_text scope is required to quote documents.",
+        ));
+    }
     let mut resolved = Vec::with_capacity(quotes.len());
     let mut total_quote_chars = 0;
     for q in quotes {
@@ -532,7 +538,7 @@ async fn resolve_quote_documents(
             };
             let page_words: Vec<_> = stored.split_whitespace().collect();
             let selected = matching_quote_words(&page_words, &q.quoted_text)
-                .ok_or_else(|| Error::Invalid("quote quoted_text does not appear in the cited page text.".into()))?;
+                .ok_or_else(|| Error::Invalid("quote quoted_text must match whole words on the cited page.".into()))?;
             (selected.join(" "), q.clipped)
         };
         total_quote_chars += validate_quote_length(&text)?;
