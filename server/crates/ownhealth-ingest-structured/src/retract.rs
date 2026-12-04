@@ -231,6 +231,7 @@ struct ExportDocument {
     profile_id: Option<Uuid>,
     export_kind: Option<String>,
     mime: String,
+    shc: bool,
 }
 
 async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> Result<Option<ExportDocument>> {
@@ -238,16 +239,17 @@ async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> R
     Ok(sqlx::query_as(AssertSqlSafe(format!(
         "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
          when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
-         mime from document where id = $1{lock}"
+         mime, flags ? 'shc' as shc from document where id = $1{lock}"
     )))
     .bind(id)
     .fetch_optional(conn)
     .await?)
 }
 
-/// Apple Health ZIP files can include FHIR clinical resources.
-pub fn imports_family_members(mime: &str) -> bool {
-    matches!(
+/// Apple Health ZIP files can include FHIR clinical resources, and a SMART Health Card's bundle can
+/// add relatives whatever its MIME type.
+pub fn imports_family_members(mime: &str, shc: bool) -> bool {
+    shc || matches!(
         mime,
         "application/fhir+json" | "application/fhir+ndjson" | "application/zip"
     )
@@ -272,7 +274,10 @@ pub async fn try_lock_export_document(
 ) -> Result<bool> {
     let hint = export_document(&mut *conn, document_id, false).await?;
     if hint.as_ref().and_then(|row| row.profile_id) != owner
-        || hint.as_ref().is_some_and(|row| imports_family_members(&row.mime)) != family_import
+        || hint
+            .as_ref()
+            .is_some_and(|row| imports_family_members(&row.mime, row.shc))
+            != family_import
     {
         return Ok(false);
     }
@@ -289,7 +294,7 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
         if let Some(hint) = &hint
             && let Some(owner) = hint.profile_id
         {
-            if imports_family_members(&hint.mime) {
+            if imports_family_members(&hint.mime, hint.shc) {
                 // Family-member retraction needs this mode before the document lock.
                 ownhealth_core::access::lock_profile_for_update(&mut sp, owner).await?;
             } else if hint.export_kind.is_some() {

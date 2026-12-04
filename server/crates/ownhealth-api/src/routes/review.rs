@@ -454,16 +454,18 @@ async fn accept(
             .flatten();
         use ownhealth_ingest_structured::retract::{imports_family_members, try_lock_export_document};
         let document_hint = async |conn: &mut PgConnection| {
-            sqlx::query_as::<_, (Option<Uuid>, String)>("select profile_id, mime from document where id = $1")
-                .bind(d)
-                .fetch_optional(conn)
-                .await
+            sqlx::query_as::<_, (Option<Uuid>, String, bool)>(
+                "select profile_id, mime, flags ? 'shc' from document where id = $1",
+            )
+            .bind(d)
+            .fetch_optional(conn)
+            .await
         };
         let mut hint = document_hint(&mut tx).await?;
         let mut attempts = 0usize;
         loop {
             let doc_owner_hint = hint.as_ref().and_then(|row| row.0);
-            let family_import = hint.as_ref().is_some_and(|row| imports_family_members(&row.1));
+            let family_import = hint.as_ref().is_some_and(|row| imports_family_members(&row.1, row.2));
             let mut profiles: Vec<Uuid> = [item_profile, doc_owner_hint, destination]
                 .into_iter()
                 .flatten()
