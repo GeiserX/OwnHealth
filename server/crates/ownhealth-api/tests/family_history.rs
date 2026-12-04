@@ -4609,6 +4609,56 @@ async fn a_creator_who_guards_the_destination_of_a_move_between_dependents_still
     Ok(())
 }
 
+/// A file moved from Alex to Lucía, who already links the relative, settles on Lucía's own link.
+/// Moving it on to Sam withdraws no link, so the link the first move withdrew from Alex gives nobody
+/// the relative back: once Alex can only view Lucía's profile, he neither edits the relative nor
+/// keeps his editor grant.
+#[tokio::test]
+async fn a_second_move_of_a_settled_file_holds_nothing_through_the_first_moves_link() -> R {
+    let a = app().await?;
+    let (doc, existing) = fhir_bundle_shared_with_lucia(&a).await?;
+    let ancestor = existing.ancestor_id.expect("shared relative");
+    let (alex, lucia) = (a.family.user("alex"), a.family.profile("lucia"));
+    match_fhir_patient(&a, lucia).await?;
+    assign_family_bundle(&a, "alex", doc, "lucia").await?;
+    let moves = "select count(*) from family_ancestor_document_move where document_id = $1 and not pending";
+    assert_eq!(
+        count(&a, moves, doc).await?,
+        1,
+        "the first move settled on Lucía's link"
+    );
+
+    let_alex_import_for_sam(&a).await?;
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{doc}/assign"),
+        Some(json!({"profile": "sam"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pending = "select count(*) from family_ancestor_document_move where document_id = $1 and pending";
+    assert_eq!(count(&a, pending, doc).await?, 1);
+    let editors = "select count(*) from family_ancestor_editor where ancestor_id = $1";
+    assert_eq!(
+        count(&a, editors, ancestor).await?,
+        0,
+        "Alex kept his grant through his old link"
+    );
+
+    sqlx::query("update profile_grant set role = 'viewer' where user_id = $1 and profile_id = $2")
+        .bind(alex)
+        .bind(lucia)
+        .execute(&a.db.pool)
+        .await?;
+    assert!(
+        !family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, alex).await?,
+        "the creator edits through the link the first, settled move withdrew"
+    );
+    Ok(())
+}
+
 async fn lucia_link(a: &App) -> anyhow::Result<Value> {
     let (status, family) = send(a, "alex", "GET", "/profiles/lucia/family", None).await?;
     anyhow::ensure!(status == StatusCode::OK, "{family}");

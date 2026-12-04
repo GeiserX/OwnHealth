@@ -111,7 +111,9 @@ pub(super) fn apply_revision(
 
 /// Whether user `h.user_id` holds shared relative `h.ancestor_id`, as its creator (`h.creator`) or
 /// as a listed editor. A user holds the relative through a profile that has a current link to it,
-/// or through the link a pending move of a file took from such a profile. The creator holds it
+/// or through the exact link a pending move of a file withdrew (`taken_member_id`). A move that
+/// withdrew no link, such as a second move of a file whose first move reused an independent link,
+/// keeps nobody's hold. The creator holds it
 /// through any profile they can write (owner, guardian or caregiver, never emergency access). An
 /// editor holds it only through a profile they own, because an editor grant goes to the account of
 /// a linked profile. `can_edit` and `prune_links` both apply this one rule.
@@ -126,12 +128,7 @@ macro_rules! holds_relative {
                 and (hg.expires_at is null or hg.expires_at > now()))))
           ) or exists (
             select 1 from family_ancestor_document_move hmv
-            cross join lateral (
-              select lm.profile_id from family_member lm join src ls on ls.id = lm.src_id
-              where lm.ancestor_id = hmv.ancestor_id and ls.document_id = hmv.document_id
-                and lm.status = 'retracted'
-              order by lm.superseded_at desc nulls last, lm.id desc limit 1
-            ) taken
+            join family_member taken on taken.id = hmv.taken_member_id and taken.ancestor_id = hmv.ancestor_id
             join profile hp on hp.id = taken.profile_id
             where hmv.ancestor_id = h.ancestor_id and hmv.pending
               and (hp.user_id = h.user_id or (h.creator and exists (
@@ -481,20 +478,33 @@ pub(super) async fn stage_document_move(
     .bind(document)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("update family_ancestor_document_move set pending = true where document_id = $1 and not pending")
-        .bind(document)
-        .execute(&mut *conn)
-        .await?;
     let (references, ancestors): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
+    // Record the link of this document that the move withdraws now. A move still pending keeps the
+    // link its first step withdrew; a settled move starts over from what this step withdraws.
     sqlx::query(
-        "insert into family_ancestor_document_move (document_id, import_ref, ancestor_id)
-         select $1, source.import_ref, source.ancestor_id
+        "insert into family_ancestor_document_move (document_id, import_ref, ancestor_id, taken_member_id)
+         select $1, source.import_ref, source.ancestor_id, (
+             select m.id from family_member m join src s on s.id = m.src_id join document d on d.id = $1
+             where m.profile_id = d.profile_id and m.ancestor_id = source.ancestor_id
+               and m.status = 'current' and s.document_id = d.id
+             order by m.id limit 1)
          from unnest($2::text[], $3::uuid[]) as source(import_ref, ancestor_id)
-         on conflict (document_id, import_ref) do update set ancestor_id = excluded.ancestor_id, pending = true",
+         on conflict (document_id, import_ref) do update set ancestor_id = excluded.ancestor_id, pending = true,
+             taken_member_id = case when family_ancestor_document_move.pending
+                 then coalesce(family_ancestor_document_move.taken_member_id, excluded.taken_member_id)
+                 else excluded.taken_member_id end",
     )
     .bind(document)
     .bind(references)
     .bind(ancestors)
+    .execute(&mut *conn)
+    .await?;
+    // A settled move this step does not withdraw again took no link this time.
+    sqlx::query(
+        "update family_ancestor_document_move set pending = true, taken_member_id = null
+         where document_id = $1 and not pending",
+    )
+    .bind(document)
     .execute(conn)
     .await?;
     Ok(())
@@ -590,7 +600,8 @@ pub async fn relink_document_move(
     let (link, settle_move) = if let Some(id) = current {
         (
             id,
-            "update family_ancestor_document_move set pending = false where document_id = $1 and import_ref = $2",
+            "update family_ancestor_document_move set pending = false, taken_member_id = null
+             where document_id = $1 and import_ref = $2",
         )
     } else {
         if !can_edit(conn, ancestor, actor).await? {
@@ -810,7 +821,7 @@ pub async fn settle_duplicate_document_move(
 ) -> Result<bool> {
     lock(&mut *conn, &[ancestor]).await?;
     let household: Option<Uuid> = sqlx::query_scalar(
-        "update family_ancestor_document_move f set pending = false
+        "update family_ancestor_document_move f set pending = false, taken_member_id = null
          from document d, family_member m
          where d.id = f.document_id and f.document_id = $1 and f.import_ref = $2
              and f.ancestor_id = $3 and f.pending
