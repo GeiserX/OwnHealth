@@ -41,7 +41,7 @@
 	import { shcCards, shcWaiting, shcWithheld } from '#lib/logic/shc';
 	import { cgmDoc, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocLines } from '#lib/logic/fit_import';
-	import { changeRows } from '#lib/logic/mcp_change';
+	import { changeRows, storedValuesUnknown } from '#lib/logic/mcp_change';
 	import { proposalTitle, type FamilyProposal } from '#lib/logic/gedcom';
 	import { focusOrder } from '#lib/logic/imaging';
 	import FitResult from '#lib/components/pages2/FitResult.svelte';
@@ -723,6 +723,7 @@
 											{#if change.previous_fields.performed} · {changeValue(change.previous_fields.performed)}{/if}
 										</div>
 									{/if}
+									{#if storedValuesUnknown(change)}<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_mc_stored_unknown')}</div>{/if}
 									<dl class="mcp-change-fields">
 										<!-- the fields the proposal names and the ones approval changes with them -->
 										{#each changeRows(change) as row (row.field)}

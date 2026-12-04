@@ -1016,7 +1016,7 @@ struct MemberChange {
     link: LinkChange,
     linked_profile_id: Option<Uuid>,
     before: Map<String, Value>,
-    /// What approval stores for the date fields and death age it changes (`McpChange::next_fields`).
+    /// What approval stores for each field the patch names or changes (`McpChange::next_fields`).
     next: Map<String, Value>,
     sensitive: bool,
     keep_documents: bool,
@@ -1309,30 +1309,54 @@ async fn prepare_member(
             })?;
     }
     let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
-    // The dates, their precisions and the death age as approval stores them, after normalization:
-    // a birth year sets a year-precision birth date, a new birth date sets the birth year, and new
-    // dates can set or drop the death age. The card shows each one the patch names or changes.
+    // Every field as approval stores it, after normalization: names, places, notes and condition
+    // details trimmed or emptied to null, a default sex for the relationship, a year-precision
+    // birth date for a birth year (and the year for a date), a death age the dates set or drop, and
+    // `deceased` set by a death date, place or contributing condition. The card shows each field
+    // the patch names and each one approval changes without naming it.
     let stored = [
+        ("relationship", json!(member.relationship)),
+        ("display_name", json!(member.display_name)),
+        ("sex_at_birth", json!(member.sex_at_birth)),
         ("born_year", json!(member.born_year)),
         ("born_date", json!(member.born_date)),
         ("born_precision", json!(member.born_precision)),
+        ("born_place", json!(member.born_place)),
+        ("deceased", json!(member.deceased)),
         ("death_age", json!(member.death_age)),
         ("death_date", json!(member.death_date)),
         ("death_precision", json!(member.death_precision)),
+        ("death_place", json!(member.death_place)),
+        ("notes", json!(member.notes)),
+        ("conditions", json!(member.conditions)),
+        ("sensitivity", json!(member.sensitivity)),
     ];
     let mut next = Map::new();
     for (field, value) in stored {
-        let was = visible_old.map(|row| match field {
-            "born_year" => json!(row.born_year),
-            "born_date" => json!(row.born_date),
-            "born_precision" => json!(row.born_precision),
-            "death_age" => json!(row.death_age),
-            "death_date" => json!(row.death_date),
-            _ => json!(row.death_precision),
-        });
+        // what the reviewer may already see of this field: a masked link hides all but these
+        let was = match field {
+            "relationship" => old.as_ref().map(|row| json!(row.relationship)),
+            "sex_at_birth" => old.as_ref().map(|row| json!(row.sex_at_birth)),
+            "deceased" => old.as_ref().map(|row| json!(row.deceased)),
+            "sensitivity" => old.as_ref().map(|row| json!(row.sensitivity)),
+            _ => visible_old.map(|row| match field {
+                "display_name" => json!(row.display_name),
+                "born_year" => json!(row.born_year),
+                "born_date" => json!(row.born_date),
+                "born_precision" => json!(row.born_precision),
+                "born_place" => json!(row.born_place),
+                "death_age" => json!(row.death_age),
+                "death_date" => json!(row.death_date),
+                "death_precision" => json!(row.death_precision),
+                "death_place" => json!(row.death_place),
+                "notes" => json!(row.notes),
+                _ => json!(row.conditions.0),
+            }),
+        };
         let changed = match &was {
             Some(was) => *was != value,
-            None => !value.is_null(),
+            // a new relative, or a field the reviewer cannot see: show what approval fills in
+            None => !(value.is_null() || value == json!([]) || value == json!(false)),
         };
         if patch.contains_key(field) || changed {
             if let Some(was) = was {
