@@ -947,10 +947,15 @@ impl Run<'_> {
             && existing
                 .iter()
                 .any(|version| !version.same_issuer && (self.issuer.is_none() || version.issuer_unknown));
+        // A copy of a relative is the same one only when someone says who sent both: with no issuer
+        // on either side, identical JSON from another file or bundle may be another person's
+        // relative, so only the same bundle of the same document is a repeat.
+        let attributed =
+            |version: &ResourceVersion| table != family::TABLE || (self.issuer.is_some() && !version.issuer_unknown);
         // the issuer's own versions decide first: another issuer's copy never hides its update
         let best = existing
             .into_iter()
-            .filter(|version| version.same_issuer || version.same_json)
+            .filter(|version| version.same_issuer || (version.same_json && attributed(version)))
             .min_by_key(|version| (!version.same_issuer, !version.same_json));
         if unattributed && best.is_none() {
             checks.push(Check {
