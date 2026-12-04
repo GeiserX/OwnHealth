@@ -301,6 +301,23 @@ pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// The documents a queued change names inside its payload: the ones the reviewer must open, and the
+/// attachment edits of its draft that hold a document id rather than a handle.
+fn proposal_evidence(payload: Option<&Value>) -> impl Iterator<Item = Uuid> + '_ {
+    let required = payload.and_then(|p| p.get("required_documents"));
+    let fields = payload.and_then(|p| p.pointer("/draft/fields"));
+    let drafted = ["attach_document_ids", "detach_document_ids"]
+        .into_iter()
+        .filter_map(move |key| fields.and_then(|f| f.get(key)));
+    required
+        .into_iter()
+        .chain(drafted)
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|s| Uuid::parse_str(s).ok())
+}
+
 fn bump(counts: &mut Map<String, Value>, key: &str, by: u64) {
     let n = counts.get(key).and_then(Value::as_u64).unwrap_or(0);
     counts.insert(key.to_string(), json!(n + by));
@@ -569,6 +586,11 @@ pub async fn export_profile<W: Write + Seek>(
     counts.insert("DocumentReference".into(), json!(docs.len() + shared_docs.len()));
     counts.insert("ownhealth/family_ancestor_document".into(), json!(shared_docs.len()));
     let exported_docs: HashSet<Uuid> = docs.iter().map(|d| d.0).collect();
+    // A family proposal can name shared evidence as well as the profile's own documents.
+    let mut exported_evidence = exported_docs.clone();
+    for row in &shared_docs {
+        exported_evidence.insert(row.try_get("id")?);
+    }
 
     // provenance: one per src id of the profile
     w.touch("fhir/Provenance.ndjson");
@@ -670,7 +692,9 @@ pub async fn export_profile<W: Write + Seek>(
                             .filter_map(|s| Uuid::parse_str(s).ok())
                             .any(|doc_id| !exported_docs.contains(&doc_id))
                     });
-                if doc_moved || ctx_moved {
+                let evidence_moved =
+                    proposal_evidence(obj.get("payload")).any(|doc_id| !exported_evidence.contains(&doc_id));
+                if doc_moved || ctx_moved || evidence_moved {
                     continue;
                 }
             }
