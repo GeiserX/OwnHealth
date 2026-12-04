@@ -118,20 +118,26 @@ fn cited(env: &Value, list: &str) -> Vec<(String, Value)> {
         .unwrap_or_default()
 }
 
-fn expected(multiple: bool) -> Vec<(String, Value)> {
+fn expected() -> Vec<(String, Value)> {
     vec![
         (day(2).to_string(), json!("src_cite_export_b")),
         (day(3).to_string(), json!("src_cite_export_b")),
-        (
-            day(4).to_string(),
-            if multiple {
-                json!(["src_cite_export_a", "src_cite_export_b"])
-            } else {
-                json!("src_cite_export_b")
-            },
-        ),
+        (day(4).to_string(), json!("src_cite_export_b")),
         (day(5).to_string(), json!("src_cite_export_a")),
     ]
+}
+
+fn assert_step_day_links(env: &Value, list: &str) {
+    let shared_day = day(4).to_string();
+    if let Some(points) = env["data"][list].as_array() {
+        for point in points {
+            if point["date"] == shared_day {
+                assert_eq!(point["based_on"], json!(["src_cite_export_a"]), "{env}");
+            } else {
+                assert!(point.get("based_on").is_none(), "{env}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -144,12 +150,8 @@ async fn get_wearables_cites_the_export_that_brought_each_day() -> R {
                "from": day(10).to_string(), "to": today().to_string()})
     };
     let steps = c.call("get_wearables", window("steps")).await?.ok();
-    assert_eq!(cited(&steps, "items"), expected(false), "{steps}");
-    assert_eq!(
-        steps["data"]["items"][2]["based_on"],
-        json!(["src_cite_export_a"]),
-        "{steps}"
-    );
+    assert_eq!(cited(&steps, "items"), expected(), "{steps}");
+    assert_step_day_links(&steps, "items");
     assert_eq!(steps["data"]["items"][2]["value"], 6000.0, "{steps}");
     // a night counts on its waking day, and cites the export that brought it
     let sleep = c.call("get_wearables", window("sleep_asleep")).await?.ok();
@@ -197,7 +199,8 @@ async fn search_observations_cites_the_export_that_brought_each_day() -> R {
                "from": day(10).to_string(), "to": today().to_string()})
     };
     let steps = c.call("search_observations", search("steps")).await?.ok();
-    assert_eq!(cited(&steps, "results"), expected(true), "{steps}");
+    assert_eq!(cited(&steps, "results"), expected(), "{steps}");
+    assert_step_day_links(&steps, "results");
     let sleep = c.call("search_observations", search("sleep_asleep")).await?.ok();
     assert_eq!(
         cited(&sleep, "results"),
@@ -216,9 +219,10 @@ async fn get_trend_cites_the_exports_inside_each_bucket() -> R {
         |resolution: &str| json!({"profile": "alex", "code": "steps", "window": "P30D", "resolution": resolution});
     // get_trend lists its points oldest first
     let days = c.call("get_trend", trend("day")).await?.ok();
-    let mut want = expected(true);
+    let mut want = expected();
     want.reverse();
     assert_eq!(cited(&days, "points"), want, "{days}");
+    assert_step_day_links(&days, "points");
     // a week cites each export inside it once, oldest first, and a week of one export cites it alone
     let monday = |d: NaiveDate| d - Duration::days(i64::from(d.weekday().num_days_from_monday()));
     let mut weeks: Vec<(NaiveDate, Vec<&str>)> = Vec::new();
@@ -277,7 +281,7 @@ async fn a_staged_sample_counts_toward_its_days_citation() -> R {
         )
         .await?
         .ok();
-    let mut want = expected(false);
+    let mut want = expected();
     want[3].1 = json!("src_cite_export_b");
     assert_eq!(cited(&steps, "items"), want, "{steps}");
     // the day's total counts the staged sample, so the citation matches what the day shows
