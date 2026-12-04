@@ -524,6 +524,44 @@ for (const [button, kind, label, field, word] of [
 	});
 }
 
+test('scan review counts a linked observation once', async ({ page }) => {
+	const db = process.env.OWNHEALTH_E2E_DB ?? '';
+	const sql = (statement: string) => execFileSync('docker', [
+		'exec', 'ownhealth-testpg', 'psql', '-U', 'postgres', '-d', db, '-qAtc', statement
+	], { encoding: 'utf8' }).trim();
+	const item = sql("insert into review_item (household_id, profile_id, kind, payload, reasons) select household_id, id, 'pending_document', '{}', array['synthetic'] from profile where slug = 'lucia' returning id");
+	expect(item).toMatch(/^[0-9a-f-]{36}$/);
+	try {
+		await page.goto('/import-review?lang=es');
+		await page.locator(`tr[data-row="${item}"]`).getByRole('button', { name: 'Introducir valores' }).click();
+		const form = page.getByRole('form', { name: 'Añadir a mano' });
+		const save = form.getByRole('button', { name: 'Guardar', exact: true });
+		const enterReading = async () => {
+			await form.getByLabel('Nombre tal como aparece').fill('Marcador sintético de revisión');
+			await form.getByLabel('Valor', { exact: true }).fill('96');
+			await form.getByLabel('Fecha').fill('2025-02-04');
+			await form.getByLabel('Hora').fill('08:30');
+			const done = page.waitForResponse((r) => r.url().includes('/manual-observations') && r.request().method() === 'POST');
+			await save.click();
+			const response = await done;
+			await expect(form.getByLabel('Hora')).toHaveValue('');
+			return response;
+		};
+
+		const first = await enterReading();
+		expect(first.ok()).toBe(true);
+		const { id } = await first.json();
+		await expect(page.getByText('1 valor guardado', { exact: true })).toBeVisible();
+
+		const repeat = await enterReading();
+		expect(repeat.status()).toBe(200);
+		expect(await repeat.json()).toMatchObject({ id, linked: true });
+		await expect(page.getByText('1 valor guardado', { exact: true })).toBeVisible();
+	} finally {
+		sql("delete from review_item where id = '" + item + "'");
+	}
+});
+
 test('on the medications screen a name typed while the save is on its way stays in the open form', async ({ page }) => {
 	await page.goto('/drug-check?lang=es');
 	const current = page.locator('section[aria-labelledby="med-current"]');
