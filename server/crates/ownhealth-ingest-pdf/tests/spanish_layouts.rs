@@ -1051,14 +1051,19 @@ fn recognized_metadata_is_never_a_result_row() -> anyhow::Result<()> {
             539.0,
             &[(56.0, "Sodio"), (245.0, "141"), (340.0, "mmol/L"), (415.0, "135 - 145")],
         );
+        let ext = extract(&w.finish().pdf)?;
+        assert_eq!(ext.cls.doc_type, "lab_report");
+        assert!(ext.pending_pages.is_empty());
         assert_eq!(
-            cells(&checked(w)?),
+            cells(&ext),
             [
                 ["Glucosa", "95", "mg/dL", "70 - 110"],
                 ["Sodio", "141", "mmol/L", "135 - 145"]
             ],
             "labelled: {labelled}"
         );
+        // Inferred rows bracket the skipped lines, so the page itself needs review.
+        assert_eq!(ext.no_table_pages, if labelled { vec![] } else { vec![1] });
     }
     Ok(())
 }
@@ -1420,6 +1425,84 @@ async fn a_copy_cites_inferred_rows_accepted_in_review() -> anyhow::Result<()> {
         "{summary:?}"
     );
     assert_eq!(copy_citations(&mut c, copy).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_cites_accepted_rows_and_queues_rows_still_in_review() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86", "92"], false);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    assert_eq!(summary.queued, 2, "{summary:?}");
+    let review = items(&mut c, original, Some("candidate_row")).await?;
+    let item = review
+        .iter()
+        .find(|item| item["payload"]["observation"]["printed_value"] == "86")
+        .expect("the first reading waits for review");
+    let accepted = accept(&mut c, uuid(&item["id"]), e.fam.user("alex"), None).await?;
+
+    let copy = e.store_pdf(&mut c, &reshared(&pdf, "review"), "copy.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.skipped),
+        (0, 1, 1),
+        "{summary:?}"
+    );
+    assert_eq!(summary.reasons.get("copy_row_unmatched"), Some(&1));
+    assert_eq!(copy_citations(&mut c, copy).await?, [("86".into(), accepted[0])]);
+    let pending = items(&mut c, copy, Some("candidate_row")).await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["payload"]["observation"]["printed_value"], "92");
+    Ok(())
+}
+
+#[tokio::test]
+async fn resharing_a_report_without_a_successful_run_routes_its_rows() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86", "92"], false);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    let run = sqlx::query_scalar("select id from extraction_run where document_id = $1")
+        .bind(original)
+        .fetch_one(&mut *c)
+        .await?;
+    ownhealth_core::review::finish_extraction_run(&mut c, run, "failed", Some("simulated extraction failure")).await?;
+
+    let shared = e.store_pdf(&mut c, &reshared(&pdf, "retry"), "shared.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, shared, false).await?;
+    assert_eq!((summary.accepted, summary.skipped), (0, 0), "{summary:?}");
+    assert!(!summary.reasons.contains_key("copy_row_unmatched"));
+    assert_eq!(items(&mut c, shared, Some("candidate_row")).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resharing_a_report_requires_the_latest_successful_run_to_match_the_config() -> anyhow::Result<()> {
+    use ownhealth_core::review::{create_extraction_run, finish_extraction_run};
+
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86", "92"], false);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    for item in items(&mut c, original, Some("candidate_row")).await? {
+        accept(&mut c, uuid(&item["id"]), e.fam.user("alex"), None).await?;
+    }
+    assert_eq!(obs(&mut c, original).await?.len(), 2);
+    let latest = create_extraction_run(&mut c, original, "rules", "other", &[0; 32], None, None).await?;
+    finish_extraction_run(&mut c, latest, "done", None).await?;
+
+    let shared = e
+        .store_pdf(&mut c, &reshared(&pdf, "different config"), "shared.pdf")
+        .await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, shared, false).await?;
+    assert_eq!((summary.accepted, summary.skipped), (0, 0), "{summary:?}");
+    assert!(!summary.reasons.contains_key("copy_row_unmatched"));
+    assert!(copy_citations(&mut c, shared).await?.is_empty());
+    assert_eq!(items(&mut c, shared, Some("candidate_row")).await?.len(), 2);
     Ok(())
 }
 
@@ -2437,6 +2520,33 @@ fn skipped_rows_between_aligned_seeds_send_the_page_to_review() -> anyhow::Resul
         assert_eq!(cells(&ext), [["TSH", "86", "mg/dL", "70 - 100"]; 2]);
         assert_eq!(ext.no_table_pages, [1], "name at {name_x}, value at {value_x}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_result_line_with_a_previous_result_date_sends_the_page_to_review() -> anyhow::Result<()> {
+    let mut w = report("Informe de análisis clínicos");
+    for y in [648.0, 612.0] {
+        line(
+            &mut w,
+            y,
+            &[(56.0, "TSH"), (244.0, "86"), (340.0, "mg/dL"), (430.0, "70 - 100")],
+        );
+    }
+    line(
+        &mut w,
+        630.0,
+        &[
+            (56.0, "Ferritina"),
+            (244.0, "45"),
+            (340.0, "ng/mL"),
+            (430.0, "30 - 400"),
+            (500.0, "12/01/2026"),
+        ],
+    );
+    let ext = extract(&w.finish().pdf)?;
+    assert_eq!(cells(&ext), [["TSH", "86", "mg/dL", "70 - 100"]; 2]);
+    assert_eq!(ext.no_table_pages, [1]);
     Ok(())
 }
 
