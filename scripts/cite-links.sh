@@ -20,10 +20,8 @@
 # and snomedbrowser.org, where every snomed.info concept link ends, did it for all of them.
 #
 # A link in the `servers:` list of a connectors.yaml is a FHIR base address, not a page: a FHIR server
-# can answer 404 or 401 at its base and still serve its API. The list is either a flow list on the
-# `servers:` line (`servers: [a, b]`) or a block list (`- a` lines under `servers:`). The run fetches such a base
-# at <base>/metadata (the CapabilityStatement every FHIR server publishes) and reports it under the
-# base address. In December 2026 (issue #205) https://api.bluebutton.cms.gov/v3/fhir answered 404
+# can answer 404 or 401 at its base and still serve its API. The list can use YAML flow or block style.
+# The check fetches the CapabilityStatement at <base>/metadata and reports the base address. In December 2026 (issue #205) https://api.bluebutton.cms.gov/v3/fhir answered 404
 # while its /metadata answered 200.
 set -uo pipefail
 
@@ -47,17 +45,32 @@ files() { grep -rlF "${types[@]}" -- "$1" "${dirs[@]}" | while IFS= read -r f; d
 # (the end of a sentence, or a Markdown link's closing parenthesis). The ] ends a YAML flow list.
 re="https://[^]\"'\`[:space:],}<>|]+"
 urls=$(grep -rhoE "${types[@]}" "$re" "${dirs[@]}" | sed -E 's/[.)]+$//' | sort -u)
-# The FHIR base addresses: the links in the `servers:` list of every connectors.yaml. awk prints the
-# `servers:` line, and when that line holds no flow list, the `- ` items under it (blank and comment
-# lines between them are skipped; a line that is neither ends the list).
+# A flow list ends at its closing bracket. A block list ends at the next non-item line
+# or when the indentation drops below that of its key.
 bases=$(find "${dirs[@]}" -type f -name connectors.yaml -exec awk '
-  /^[[:space:]]*servers:/ {
-    print; match($0, /^[[:space:]]*/); indent = RLENGTH
-    block = ($0 ~ /servers:[[:space:]]*(#.*)?$/); next
-  }
-  block && /^[[:space:]]*(#.*)?$/ { next }
-  block && /^[[:space:]]*-[[:space:]]/ { match($0, /^[[:space:]]*/); if (RLENGTH >= indent) { print; next } }
-  { block = 0 }' {} + |
+  FNR == 1 { block = 0; indent = 0; flow = 0 }
+  {
+    sub(/(^|[[:space:]])#.*/, "")
+    if ($0 ~ /^[[:space:]]*servers:/) {
+      match($0, /^[[:space:]]*/)
+      indent = RLENGTH
+      sub(/^[[:space:]]*servers:[[:space:]]*/, "")
+      block = ($0 == "")
+      flow = ($0 ~ /^\[/)
+    }
+    if (flow) {
+      close_at = index($0, "]")
+      print (close_at ? substr($0, 1, close_at - 1) : $0)
+      if (close_at) flow = 0
+      next
+    }
+    if (block && /^[[:space:]]*$/) next
+    if (block && /^[[:space:]]*-[[:space:]]/) {
+      match($0, /^[[:space:]]*/)
+      if (RLENGTH >= indent) { print; next }
+    }
+    block = 0
+  }' {} + |
   grep -oE "$re" | sed -E 's/[.)]+$//' | sort -u)
 total=$(printf '%s\n' "$urls" | grep -c '^https://')
 where=$(for d in "${dirs[@]}"; do name "$d"; done | sed 's|$|/|' | paste -sd, - | sed 's/,/, /g')
