@@ -340,13 +340,22 @@ struct Filter {
 
 impl Filter {
     fn keeps(&self, id: &str, recorded: &str, current: bool, date: Option<NaiveDate>) -> bool {
+        self.selects(id, current, date) && self.follows(id, recorded)
+    }
+
+    /// The id, lifecycle and date filters, which do not need the stored timestamp.
+    fn selects(&self, id: &str, current: bool, date: Option<NaiveDate>) -> bool {
         self.wanted.as_deref().is_none_or(|wanted| wanted == id)
             && (self.lifecycle == "all" || (self.lifecycle == "current") == current)
             && self.from.is_none_or(|from| date.is_some_and(|date| date >= from))
             && self.to.is_none_or(|to| date.is_some_and(|date| date <= to))
-            && self.after.as_ref().is_none_or(|(after_when, after_id)| {
-                recorded < after_when.as_str() || (recorded == after_when.as_str() && id > after_id.as_str())
-            })
+    }
+
+    /// The cursor filter: the row sorts after the previous page's last row.
+    fn follows(&self, id: &str, recorded: &str) -> bool {
+        self.after.as_ref().is_none_or(|(after_when, after_id)| {
+            recorded < after_when.as_str() || (recorded == after_when.as_str() && id > after_id.as_str())
+        })
     }
 }
 
@@ -405,11 +414,13 @@ async fn clinical_views(
             .or_else(|| field_date(row.get("effective_at")))
             .or_else(|| recorded.filter(|_| kind != "procedure").map(|time| time.date_naive()));
         let recorded = recorded.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros, true));
-        // A malformed timestamp can fail the request only after its source passes visibility.
+        // A malformed timestamp can fail the request only for a row the id, lifecycle and date
+        // filters select and whose source passes visibility. Such a row has no cursor position,
+        // so the cursor never skips it: every page that selects it fails rather than drop it.
+        let current = row["status"] == "current";
         if refusal.is_some()
-            || recorded
-                .as_deref()
-                .is_none_or(|time| filter.keeps(&shown, time, row["status"] == "current", date))
+            || (filter.selects(&shown, current, date)
+                && recorded.as_deref().is_none_or(|time| filter.follows(&shown, time)))
         {
             candidates.push((row, id, shown, recorded));
         }
