@@ -1703,20 +1703,28 @@ async fn get_trend_auto_keeps_bounds_separate_from_monthly_averages() -> R {
     let w = world().await?;
     let pid = w.pid("alex");
     let mut conn = w.conn().await?;
-    let start = today() - chrono::Days::new(121);
+    let start = today() - chrono::Days::new(122);
     for i in 0..121 {
         let day = (start + chrono::Days::new(i)).to_string();
         let reading = obs("Synthetic marker", "10", Some("mg/dL"), "synthetic_marker", None, &day);
         add_obs(&mut conn, pid, reading, None).await?;
     }
-    let day = today().to_string();
+    let day = (today() - chrono::Days::new(1)).to_string();
     let bound = obs("Synthetic marker", "5", Some("mg/dL"), "synthetic_marker", None, &day)
         .printed("value_cmp", json!("<"))
         .printed("printed_value", json!("<5"));
     add_obs(&mut conn, pid, bound, None).await?;
     drop(conn);
 
-    let c = w.connect(&w.tok().await?).await?;
+    let c = w
+        .connect(
+            &w.token(Tok {
+                units: "as_reported",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
     let env = c
         .call(
             "get_trend",
