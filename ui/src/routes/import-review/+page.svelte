@@ -41,6 +41,7 @@
 	import { shcCards, shcWaiting, shcWithheld } from '#lib/logic/shc';
 	import { cgmDoc, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocLines } from '#lib/logic/fit_import';
+	import { changeRows } from '#lib/logic/mcp_change';
 	import { proposalTitle, type FamilyProposal } from '#lib/logic/gedcom';
 	import { focusOrder } from '#lib/logic/imaging';
 	import FitResult from '#lib/components/pages2/FitResult.svelte';
@@ -723,14 +724,15 @@
 										</div>
 									{/if}
 									<dl class="mcp-change-fields">
-										{#each Object.entries(change.draft.fields ?? change.previous_fields) as [field, value] (field)}
-											{#if !procedureTarget || change.draft.fields || (field !== 'text' && field !== 'performed')}
-												<dt>{kindWord('i2_mc_', field)}</dt>
+										<!-- the fields the proposal names and the ones approval changes with them -->
+										{#each changeRows(change) as row (row.field)}
+											{#if !procedureTarget || change.draft.fields || (row.field !== 'text' && row.field !== 'performed')}
+												<dt>{kindWord('i2_mc_', row.field)}</dt>
 												<dd>
-													{#if field in change.previous_fields && change.draft.fields}
-														<span class="dim">{t('i2_mc_before')} · {changeValue(change.previous_fields[field])}</span>
+													{#if row.hasBefore}
+														<span class="dim">{t('i2_mc_before')} · {changeValue(row.before)}</span>
 													{/if}
-													<span>{changeValue(value)}</span>
+													<span>{changeValue(row.after)}</span>
 												</dd>
 											{/if}
 										{/each}

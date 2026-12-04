@@ -1304,9 +1304,10 @@ async fn prepare_member(
             })?;
     }
     let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
-    // Keep the fields this patch also clears: a birth year change drops the birth date, and a new
-    // date resets its precision.
+    // Keep the fields this patch also changes: a birth year change drops the birth date, a new
+    // birth date sets the birth year, and a new date resets its precision.
     let cleared = |k: &str| match k {
+        "born_year" => patch.contains_key("born_date"),
         "born_date" => legacy_birth_change,
         "born_precision" => legacy_birth_change || patch.contains_key("born_date"),
         "death_precision" => patch.contains_key("death_date"),

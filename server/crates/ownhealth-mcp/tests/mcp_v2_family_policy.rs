@@ -2176,7 +2176,8 @@ async fn a_caregiver_cannot_see_detach_guidance_for_hidden_promotion_blockers() 
 }
 
 /// A proposal that changes only the birth year clears the old birth date and its precision on
-/// approval, so the review snapshot keeps both prior values. A notes correction leaves them out.
+/// approval, and a new birth date sets the birth year, so the review snapshot keeps their prior
+/// values. A notes correction leaves them out.
 #[tokio::test]
 async fn a_birth_year_change_keeps_the_birth_date_it_clears_in_the_review_snapshot() -> R {
     let w = world().await?;
@@ -2208,6 +2209,15 @@ async fn a_birth_year_change_keeps_the_birth_date_it_clears_in_the_review_snapsh
     .await?;
     let before = previous(year).await?;
     assert_eq!(before["born_date"], json!("1881-05-10"), "{before}");
+    assert_eq!(before["born_precision"], json!("day"), "{before}");
+    // A new birth date sets the birth year from the date, so its current value is kept too.
+    let date = proposal(
+        &agent,
+        member_change("correct", Some(target), json!({"born_date": "1879-03"})),
+    )
+    .await?;
+    let before = previous(date).await?;
+    assert_eq!(before["born_year"], json!(1881), "{before}");
     assert_eq!(before["born_precision"], json!("day"), "{before}");
     let notes = proposal(
         &agent,
