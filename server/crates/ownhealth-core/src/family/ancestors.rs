@@ -127,12 +127,13 @@ async fn write_revision(
     previous: Option<Uuid>,
     member: &MemberIn,
     citation: Option<(&str, Uuid)>,
+    reason: Option<&str>,
 ) -> Result<Uuid> {
     let revision: Uuid = sqlx::query_scalar(
         "insert into family_ancestor_revision
-            (ancestor_id, previous_id, facts, changed_by, received_fhir, recorded_at, src_id, source_member_id)
+            (ancestor_id, previous_id, facts, changed_by, received_fhir, recorded_at, src_id, source_member_id, reason)
          select $1, $2, $3, $4, coalesce($5, previous.received_fhir),
-                greatest(clock_timestamp(), previous.recorded_at + interval '1 microsecond'), $6, $7
+                greatest(clock_timestamp(), previous.recorded_at + interval '1 microsecond'), $6, $7, $8
          from (values ($2::uuid)) as parent(id)
          left join family_ancestor_revision previous on previous.id = parent.id
          returning id",
@@ -144,6 +145,7 @@ async fn write_revision(
     .bind(&member.fhir)
     .bind(citation.map(|(source, _)| source))
     .bind(citation.map(|(_, link)| link))
+    .bind(reason)
     .fetch_one(&mut *conn)
     .await?;
     sqlx::query("update family_ancestor set revision_id = $2 where id = $1")
@@ -162,6 +164,20 @@ pub async fn create(
     actor: Option<Uuid>,
 ) -> Result<Committed> {
     create_record(conn, member, src, accepted_by, actor, None).await
+}
+
+pub async fn ensure_promotion_preserves_documents(conn: &mut PgConnection, member: Uuid) -> Result<()> {
+    let attached: bool =
+        sqlx::query_scalar("select exists (select 1 from family_member_document where family_member_id = $1)")
+            .bind(member)
+            .fetch_one(conn)
+            .await?;
+    if attached {
+        return Err(Error::Invalid(
+            "Detach this relative's profile documents before making them shared.".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn promote(
@@ -194,6 +210,9 @@ async fn create_record(
     }
     let mut tx = sqlx::Connection::begin(conn).await?;
     let household = lock_profile(&mut tx, member.profile_id).await?;
+    if let Some((old, _)) = replaces {
+        ensure_promotion_preserves_documents(&mut tx, old).await?;
+    }
     let actor = match actor {
         Some(user) => Some(user),
         None => {
@@ -216,7 +235,7 @@ async fn create_record(
             .bind(actor)
             .fetch_one(&mut *tx)
             .await?;
-    write_revision(&mut tx, id, actor, None, &member, None).await?;
+    write_revision(&mut tx, id, actor, None, &member, None, None).await?;
     if let Some((old, reason)) = replaces {
         crate::lifecycle::lock_current(&mut tx, super::TABLE, old).await?;
         crate::lifecycle::mark_superseded(&mut tx, super::TABLE, old, Some(reason)).await?;
@@ -243,7 +262,11 @@ pub async fn correct(conn: &mut PgConnection, current: &Member, input: &MemberIn
         profile_id: Some(current.profile_id),
         ..SrcIn::manual(Some(actor))
     });
-    Ok(correct_from(conn, current, input, actor, &source).await?.0)
+    let mut member = input.clone();
+    member.deceased = true;
+    Ok(correct_from(conn, current, &member, actor, &source, "corrected")
+        .await?
+        .0)
 }
 
 /// Record the correction and its source together, keeping the descendant's original link intact.
@@ -253,11 +276,13 @@ pub async fn correct_from(
     input: &MemberIn,
     actor: Uuid,
     source: &SrcRef,
+    reason: &str,
 ) -> Result<(Uuid, String)> {
     let ancestor = current.ancestor_id.ok_or_else(unknown)?;
-    let mut input = input.clone();
-    input.deceased = true;
-    let input = input.normalized()?;
+    if !input.deceased {
+        return Err(Error::Invalid("A shared relative must be deceased.".into()));
+    }
+    let input = input.clone().normalized()?;
     if current.profile_id != input.profile_id || current.relationship != input.relationship {
         return Err(Error::Invalid(
             "a shared correction keeps this profile's relationship".into(),
@@ -289,6 +314,7 @@ pub async fn correct_from(
         Some(previous),
         &input,
         Some((&source, current.id)),
+        Some(reason),
     )
     .await?;
     tx.commit().await?;
@@ -370,9 +396,30 @@ pub async fn prune_links(
     dispose_evidence(conn, household, revoked).await
 }
 
-/// The document and the affected ancestors are locked. Remember which imported resource owned
-/// each link before withdrawing it. A second move can carry an import still waiting for review.
-pub(super) async fn stage_document_move(conn: &mut PgConnection, document: Uuid) -> Result<()> {
+/// Find each resource's ancestor from the current link or an accepted correction on this profile.
+pub(super) async fn document_move_sources(conn: &mut PgConnection, document: Uuid) -> Result<Vec<(String, Uuid)>> {
+    Ok(sqlx::query_as(
+        "select distinct on (s.import_ref) s.import_ref, m.ancestor_id
+         from document d join src s on s.document_id = d.id and s.profile_id = d.profile_id
+         join family_member m on m.profile_id = d.profile_id and m.status = 'current'
+         join family_ancestor a on a.id = m.ancestor_id and a.household_id = d.household_id
+         left join family_ancestor_revision r on r.ancestor_id = a.id and r.src_id = s.id
+         where d.id = $1 and s.kind = 'fhir_import' and s.import_ref is not null
+             and (m.src_id = s.id or r.id is not null)
+         order by s.import_ref, coalesce(r.recorded_at, m.recorded_at) desc, m.id",
+    )
+    .bind(document)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// The document and the affected ancestors are locked. Remember the imported resource before
+/// withdrawing its link. A second move can carry an import still waiting for review.
+pub(super) async fn stage_document_move(
+    conn: &mut PgConnection,
+    document: Uuid,
+    sources: Vec<(String, Uuid)>,
+) -> Result<()> {
     // A settled move may have reused an independent link. Carry it forward only if it still exists.
     sqlx::query(
         "delete from family_ancestor_document_move f using document d
@@ -387,17 +434,16 @@ pub(super) async fn stage_document_move(conn: &mut PgConnection, document: Uuid)
         .bind(document)
         .execute(&mut *conn)
         .await?;
+    let (references, ancestors): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
     sqlx::query(
         "insert into family_ancestor_document_move (document_id, import_ref, ancestor_id)
-         select distinct on (s.import_ref) d.id, s.import_ref, m.ancestor_id
-         from document d join src s on s.document_id = d.id and s.profile_id = d.profile_id
-         join family_member m on m.src_id = s.id and m.profile_id = d.profile_id
-         join family_ancestor a on a.id = m.ancestor_id and a.household_id = d.household_id
-         where d.id = $1 and s.kind = 'fhir_import' and s.import_ref is not null and m.status = 'current'
-         order by s.import_ref, m.recorded_at desc, m.id
+         select $1, source.import_ref, source.ancestor_id
+         from unnest($2::text[], $3::uuid[]) as source(import_ref, ancestor_id)
          on conflict (document_id, import_ref) do update set ancestor_id = excluded.ancestor_id, pending = true",
     )
     .bind(document)
+    .bind(references)
+    .bind(ancestors)
     .execute(conn)
     .await?;
     Ok(())
@@ -571,9 +617,40 @@ async fn correct_moved_facts(
         Some(revision),
         &merged,
         Some((&source, link)),
+        Some("updated during document move review"),
     )
     .await?;
     Ok(())
+}
+
+/// A duplicate only settles a move when it already represents this ancestor on the destination.
+pub async fn settle_duplicate_document_move(
+    conn: &mut PgConnection,
+    ancestor: Uuid,
+    source: &SrcIn,
+    duplicate: Uuid,
+) -> Result<bool> {
+    lock(&mut *conn, &[ancestor]).await?;
+    let household: Option<Uuid> = sqlx::query_scalar(
+        "update family_ancestor_document_move f set pending = false
+         from document d, family_member m
+         where d.id = f.document_id and f.document_id = $1 and f.import_ref = $2
+             and f.ancestor_id = $3 and f.pending
+             and m.id = $4 and m.ancestor_id = f.ancestor_id and m.status = 'current'
+             and m.profile_id = d.profile_id and d.profile_id = $5 and d.status = 'active'
+         returning d.household_id",
+    )
+    .bind(source.document_id)
+    .bind(&source.import_ref)
+    .bind(ancestor)
+    .bind(duplicate)
+    .bind(source.profile_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(household) = household {
+        prune_links(conn, &[ancestor], household, &[]).await?;
+    }
+    Ok(household.is_some())
 }
 
 /// Discard the pending move and prune grants and evidence. A reopened item imports independently.

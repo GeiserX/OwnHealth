@@ -559,7 +559,7 @@ async fn accept_candidate(
         Version::New
     };
     let previous = match version {
-        Version::Unchanged => return Ok(Vec::new()),
+        Version::Unchanged { .. } => return Ok(Vec::new()),
         Version::New => None,
         Version::Changed(old) => Some(old),
     };

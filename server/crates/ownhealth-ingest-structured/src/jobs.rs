@@ -6,7 +6,7 @@ use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document, create_document_without_reactivation};
 use ownhealth_core::jobs::{Job, JobContext, JobError};
 use serde_json::Value;
-use sqlx::{Connection as _, PgConnection};
+use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 /// Maximum retries when a document is concurrently reassigned between the unlocked profile hint
@@ -229,6 +229,49 @@ async fn apple_health_result<'c>(executor: impl sqlx::PgExecutor<'c>, job_id: i6
     .await?)
 }
 
+/// Hold the job row through apply so the receipt or a partition wait settles before the reaper.
+async fn lock_apple_health_job(conn: &mut PgConnection, job: &Job) -> Result<Option<Value>, JobError> {
+    let stored: Option<(String, Option<Value>)> =
+        sqlx::query_as("select state, result from job where id = $1 and kind = 'import.apple_health' for update")
+            .bind(job.id)
+            .fetch_optional(conn)
+            .await?;
+    if let Some((state, receipt)) = stored {
+        if let Some(done) = receipt.filter(|value| value["document_id"].is_string()) {
+            return Ok(Some(done));
+        }
+        if state == "dead" {
+            return Err(JobError::retry("Apple Health job ended before staging finished"));
+        }
+    }
+    Ok(None)
+}
+
+async fn finish_apple_health_job(
+    ctx: &JobContext,
+    job: &Job,
+    mut tx: Transaction<'_, Postgres>,
+    result: Result<Value, JobError>,
+) -> Result<Option<Value>, JobError> {
+    match result {
+        Ok(summary) => {
+            sqlx::query("update job set result = $2 where id = $1")
+                .bind(job.id)
+                .bind(&summary)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(Some(summary))
+        }
+        Err(error) if error.waits => {
+            ctx.record_wait(&mut tx, job, &error).await?;
+            tx.commit().await?;
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option<Value>, JobError> {
     if job.attempts > 1
         && let Some(done) = apple_health_result(&ctx.pool, job.id).await?
@@ -243,11 +286,20 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
             .get("profile_id")
             .map(|_| uuid_field(&job.payload, "profile_id"))
             .transpose()?;
-        let summary = crate::apple_health::import_apple_health_for_profile(&mut tx, &ctx.blobs, doc, queued_profile)
+        if let Some(done) = lock_apple_health_job(&mut tx, &job).await? {
+            return Ok(Some(done));
+        }
+        let mut apply = tx.begin().await?;
+        let result = crate::apple_health::import_apple_health_for_profile(&mut apply, &ctx.blobs, doc, queued_profile)
             .await
-            .map_err(map_apple_health_err)?;
-        tx.commit().await?;
-        return Ok(Some(summary.to_value()));
+            .map(|summary| summary.to_value())
+            .map_err(map_apple_health_err);
+        if result.is_ok() {
+            apply.commit().await?;
+        } else {
+            apply.rollback().await?;
+        }
+        return finish_apple_health_job(&ctx, &job, tx, result).await;
     }
     let household = uuid_field(&job.payload, "household_id")?;
     let profile_id = uuid_field(&job.payload, "profile_id")?;
@@ -278,36 +330,31 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         let mut tx = ctx.pool.begin().await?;
         ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
         // A different lease may have committed while this worker was staging, even if staging failed.
-        // Hold the queue row through the writes and receipt so lease expiry cannot terminally fail
-        // the job between the clinical commit and acknowledgement.
-        let stored: Option<(String, Option<Value>)> =
-            sqlx::query_as("select state, result from job where id = $1 and kind = 'import.apple_health' for update")
-                .bind(job.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if let Some((state, receipt)) = stored {
-            if let Some(done) = receipt.filter(|value| value["document_id"].is_string()) {
-                tx.commit().await?;
-                return Ok(Some(done));
-            }
-            if state == "dead" {
-                return Err(JobError::retry("Apple Health job ended before staging finished"));
-            }
+        if let Some(done) = lock_apple_health_job(&mut tx, &job).await? {
+            return Ok(Some(done));
         }
         let saved = saved_apple_health_import(&mut *tx, household, profile_id, &hash).await?;
-        let summary = match (saved, parsed) {
+        let result = match (saved, parsed) {
             (Some(done), _) => {
                 // A fresh job records an arrival even when the document is already imported.
                 document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
-                done
+                Ok(done)
             }
             (None, Some(parsed)) => {
                 let parsed = parsed?;
-                let doc = document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
-                crate::apple_health::import_apple_health_parsed(&mut tx, &ctx.blobs, doc, profile_id, parsed)
-                    .await
-                    .map_err(map_apple_health_err)?
-                    .to_value()
+                let mut apply = tx.begin().await?;
+                let doc = document_for(&mut apply, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
+                let result =
+                    crate::apple_health::import_apple_health_parsed(&mut apply, &ctx.blobs, doc, profile_id, parsed)
+                        .await
+                        .map(|summary| summary.to_value())
+                        .map_err(map_apple_health_err);
+                if result.is_ok() {
+                    apply.commit().await?;
+                } else {
+                    apply.rollback().await?;
+                }
+                result
             }
             (None, None) => {
                 // The saved document disappeared before we got its profile lock. Stage outside the lock.
@@ -316,14 +363,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
                 continue;
             }
         };
-        // Commit the result with the import and its arrival, before the worker acknowledges the lease.
-        sqlx::query("update job set result = $2 where id = $1")
-            .bind(job.id)
-            .bind(&summary)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        return Ok(Some(summary));
+        return finish_apple_health_job(&ctx, &job, tx, result).await;
     }
 }
 

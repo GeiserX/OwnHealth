@@ -283,7 +283,12 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         fingerprint: &fingerprint,
     };
     match lock.receipt(&mut *call.conn, &key).await? {
-        Receipt::Replay(data) => return answer(data, false),
+        Receipt::Replay(data) => {
+            if draft.record_kind == ownhealth_core::family::TABLE {
+                authorize_family_receipt(&mut *call.conn, &context, &data).await?;
+            }
+            return answer(data, false);
+        }
         Receipt::Conflict => return Err(v2::idempotency_conflict().into()),
         Receipt::New => {}
     }
@@ -357,6 +362,25 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     ));
     write_audit(&mut *call.conn, &audit).await?;
     answer(data, true)
+}
+
+async fn authorize_family_receipt(conn: &mut PgConnection, ctx: &ChangeContext<'_>, receipt: &Value) -> ToolResult<()> {
+    let proposal = receipt["proposal_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(unknown)?;
+    let item = ownhealth_core::review::get_item(&mut *conn, proposal)
+        .await?
+        .filter(|item| {
+            item.proposed_by_token == ctx.principal.token_id
+                && ownhealth_core::review::shows_mcp_change(item, ctx.permission)
+        })
+        .ok_or_else(unknown)?;
+    let change: McpChange = serde_json::from_value(item.payload.clone()).map_err(ownhealth_core::Error::from)?;
+    if !review_documents_open(conn, ctx.permission, &item, &change, false).await? {
+        return Err(unknown().into());
+    }
+    Ok(())
 }
 
 fn answer(data: Value, queued: bool) -> ToolResult<super::Answer> {

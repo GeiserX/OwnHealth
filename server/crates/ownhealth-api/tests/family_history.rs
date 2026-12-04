@@ -1373,6 +1373,15 @@ async fn family_documents_hide_existing_sensitive_attachments() -> R {
         assert_eq!(audited, vec![ids]);
     }
 
+    let mut promotion = body.clone();
+    promotion["shared"] = json!(true);
+    let (status, refused) = send(&a, "alex", "PUT", &update, Some(promotion)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(
+        refused["detail"]["message"],
+        "Detach this relative's profile documents before making them shared."
+    );
+
     // Correcting a readable relative must carry forward their invisible attachments.
     let mut corrected = body;
     corrected["notes"] = json!("Receipt filed.");
@@ -2001,54 +2010,186 @@ async fn a_non_editor_cannot_correct_shared_facts_when_reusing_an_existing_link(
     Ok(())
 }
 
-#[tokio::test]
-async fn a_fhir_move_dedupes_an_identical_family_resource_from_the_same_issuer() -> R {
+async fn copy_family_bundle(
+    a: &App,
+    tx: &mut sqlx::PgConnection,
+    document: Uuid,
+    profile: Uuid,
+    update: impl FnOnce(&mut Value),
+) -> anyhow::Result<Uuid> {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};
-    use ownhealth_ingest_structured::fhir::import_fhir;
 
-    let a = app().await?;
-    let (doc, _, _, _, _) = imported_ancestor_with_evidence(&a).await?;
     let alex = a.family.profile("alex");
-    let target = a.family.profile("lucia");
-    match_fhir_patient(&a, target).await?;
-    let mut tx = a.db.pool.begin().await?;
     let hash: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
-        .bind(doc)
+        .bind(document)
         .fetch_one(&mut *tx)
         .await?;
     let mut bundle: Value = serde_json::from_slice(&a.rt.blobs.get_bytes(BlobOwner::Profile(alex), &hash)?)?;
     bundle["id"] = json!("second-synthetic-register-bundle");
+    update(&mut bundle);
     let bytes = serde_json::to_vec(&bundle)?;
-    let hash = a.rt.blobs.put_bytes(BlobOwner::Profile(target), &bytes)?;
-    let other = create_document(
-        &mut tx,
+    let hash = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+    Ok(create_document(
+        tx,
         &NewDocument::upload(
             a.family.household_id,
-            Some(target),
+            Some(profile),
             &hash,
             "application/fhir+json",
             bytes.len() as i64,
         ),
     )
     .await?
-    .id;
+    .id)
+}
+
+#[tokio::test]
+async fn a_duplicate_fhir_move_to_a_different_ancestor_keeps_the_source_evidence() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_ingest_structured::fhir::import_fhir;
+
+    let a = app().await?;
+    let (doc, ancestor, _, evidence, sha) = imported_ancestor_with_evidence(&a).await?;
+    let target = a.family.profile("lucia");
+    match_fhir_patient(&a, target).await?;
+    let mut tx = a.db.pool.begin().await?;
+    let other = copy_family_bundle(&a, &mut tx, doc, target, |_| {}).await?;
     assert_eq!(import_fhir(&mut tx, &a.rt.blobs, other).await?.accepted, 1);
     let existing = family::list(&mut tx, target, true).await?.pop().expect("first import");
+    assert_ne!(existing.ancestor_id, Some(ancestor));
     tx.commit().await?;
 
     assign_family_bundle(&a, "alex", doc, "lucia").await?;
-    let rows = family::list(&mut *a.db.pool.acquire().await?, target, true).await?;
+    let item = moved_family_review(&a, doc).await?;
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/review/{item}/accept"),
+        Some(json!({"edits": {}})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(moved_family_review(&a, doc).await?, item);
+
+    let mut conn = a.db.pool.acquire().await?;
+    let rows = family::list(&mut conn, target, true).await?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, existing.id);
+    assert_eq!((rows[0].id, rows[0].ancestor_id), (existing.id, existing.ancestor_id));
+    let held: bool = sqlx::query_scalar(
+        "select pending from family_ancestor_document_move where document_id = $1 and ancestor_id = $2",
+    )
+    .bind(doc)
+    .bind(ancestor)
+    .fetch_one(&mut *conn)
+    .await?;
+    assert!(held);
     assert_eq!(
-        count(
-            &a,
-            "select count(*) from family_ancestor_document_move where document_id = $1 and pending",
-            doc
-        )
-        .await?,
-        0
+        family::ancestors::documents(&mut conn, ancestor, true, None).await?[0].id,
+        evidence
+    );
+    assert!(a.rt.blobs.exists(BlobOwner::Pending(evidence), &sha));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_duplicate_fhir_move_to_the_same_ancestor_settles_the_move() -> R {
+    use ownhealth_ingest_structured::fhir::import_fhir;
+
+    let a = app().await?;
+    let (doc, ancestor, _, evidence, _) = imported_ancestor_with_evidence(&a).await?;
+    let alex = a.family.profile("alex");
+    let target = a.family.profile("lucia");
+    match_fhir_patient(&a, target).await?;
+    let mut tx = a.db.pool.begin().await?;
+    let other = copy_family_bundle(&a, &mut tx, doc, target, |_| {}).await?;
+    assert_eq!(import_fhir(&mut tx, &a.rt.blobs, other).await?.accepted, 1);
+    let uploaded = family::list(&mut tx, target, true)
+        .await?
+        .pop()
+        .expect("independent import");
+    family::retract(&mut tx, uploaded.id, "fixture: match the original ancestor").await?;
+    let original = family::list(&mut tx, alex, true)
+        .await?
+        .pop()
+        .expect("original ancestor");
+    family::ancestors::link_descendant(
+        &mut tx,
+        &original,
+        target,
+        "GGRFTH",
+        false,
+        a.family.user("alex"),
+        &SrcRef::Id(uploaded.src_id),
+    )
+    .await?;
+    let link = family::list(&mut tx, target, true)
+        .await?
+        .pop()
+        .expect("same ancestor link")
+        .id;
+    tx.commit().await?;
+
+    assign_family_bundle(&a, "alex", doc, "lucia").await?;
+    let mut conn = a.db.pool.acquire().await?;
+    let pending: bool = sqlx::query_scalar(
+        "select pending from family_ancestor_document_move where document_id = $1 and ancestor_id = $2",
+    )
+    .bind(doc)
+    .bind(ancestor)
+    .fetch_one(&mut *conn)
+    .await?;
+    assert!(!pending);
+    let rows = family::list(&mut conn, target, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, link);
+    assert_eq!(
+        family::ancestors::documents(&mut conn, ancestor, true, None).await?[0].id,
+        evidence
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn moving_the_bundle_that_supplied_a_shared_correction_keeps_the_ancestor() -> R {
+    use ownhealth_ingest_structured::fhir::import_fhir;
+
+    let a = app().await?;
+    let (doc, ancestor, _, evidence, _) = imported_ancestor_with_evidence(&a).await?;
+    let alex = a.family.profile("alex");
+    let sam = a.family.profile("sam");
+    let_alex_import_for_sam(&a).await?;
+    let mut tx = a.db.pool.begin().await?;
+    let correction = copy_family_bundle(&a, &mut tx, doc, alex, |bundle| {
+        bundle["entry"][1]["resource"]["note"] = json!([{"text":"Fictional register amendment"}]);
+    })
+    .await?;
+    assert_eq!(import_fhir(&mut tx, &a.rt.blobs, correction).await?.queued, 1);
+    tx.commit().await?;
+    accept_moved_family_item(&a, "alex", correction, json!({})).await?;
+    let mut conn = a.db.pool.acquire().await?;
+    let before = family::list(&mut conn, alex, true)
+        .await?
+        .pop()
+        .expect("corrected ancestor");
+    assert_eq!(before.notes.as_deref(), Some("Fictional register amendment"));
+
+    assign_family_bundle(&a, "alex", correction, "sam").await?;
+    accept_moved_family_item(&a, "alex", correction, json!({})).await?;
+    let rows = family::list(&mut conn, sam, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ancestor_id, Some(ancestor));
+    assert_eq!(rows[0].ancestor_revision, before.ancestor_revision);
+    assert_eq!(rows[0].notes.as_deref(), Some("Fictional register amendment"));
+    assert!(
+        family::get(&mut conn, before.id)
+            .await?
+            .is_some_and(|row| row.status == "current")
+    );
+    assert_eq!(
+        family::ancestors::documents(&mut conn, ancestor, true, None).await?[0].id,
+        evidence
     );
     Ok(())
 }
@@ -3852,7 +3993,7 @@ async fn a_shared_correction_cites_its_source_on_the_editing_profile() -> R {
         &path,
         Some(json!({
             "relationship":"GGRFTH", "deceased":true, "notes":"Manual correction to the fictional register",
-            "shared_revision": row.ancestor_revision,
+            "shared_revision": row.ancestor_revision, "reason": "  Matched synthetic certificate TR-9  ",
         })),
     )
     .await?;
@@ -3862,6 +4003,11 @@ async fn a_shared_correction_cites_its_source_on_the_editing_profile() -> R {
         json!(old_src),
         "the correction points to the original document"
     );
+    let reason: String = sqlx::query_scalar("select reason from family_ancestor_revision where id = $1")
+        .bind(serde_json::from_value::<Uuid>(corrected["shared_revision"].clone())?)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(reason, "Matched synthetic certificate TR-9");
     let new_src = corrected["src"].as_str().expect("new source");
     let source: (Uuid, String, Option<Uuid>) =
         sqlx::query_as("select profile_id, kind, document_id from src where id = $1")
@@ -4002,5 +4148,65 @@ async fn closing_a_shared_ancestors_creator_revokes_editor_grants_and_keeps_the_
     assert_eq!(family::list(&mut tx, sam, true).await?[0].ancestor_id, Some(ancestor));
     assert_eq!(family::list(&mut tx, alex, true).await?[0].ancestor_id, Some(ancestor));
     tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_living_pedigree_edit_clears_omitted_death_details() -> R {
+    let a = app().await?;
+    let collection = "/profiles/alex/family";
+    let (status, added) = send(
+        &a,
+        "alex",
+        "POST",
+        collection,
+        Some(json!({"relationship": "GGRFTH", "death_date": "1948-02", "death_place": "Fictional cemetery"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    let path = format!("{collection}/{}", added["id"].as_str().expect("relative id"));
+    let (status, corrected) = send(
+        &a,
+        "alex",
+        "PUT",
+        &path,
+        Some(json!({"relationship": "GGRFTH", "deceased": true, "notes": "Fictional register"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{corrected}");
+    assert_eq!(corrected["death_date"], "1948-02");
+    assert_eq!(corrected["death_precision"], "month");
+    assert_eq!(corrected["death_place"], "Fictional cemetery");
+
+    let path = format!("{collection}/{}", corrected["id"].as_str().expect("corrected id"));
+    let (status, living) = send(
+        &a,
+        "alex",
+        "PUT",
+        &path,
+        Some(json!({"relationship": "GGRFTH", "deceased": false, "death_age": null})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{living}");
+    assert_eq!(living["deceased"], false);
+    for field in ["death_age", "death_precision", "death_date", "death_place"] {
+        assert!(living[field].is_null(), "{living}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn marking_a_moved_fhir_relative_living_creates_a_local_entry() -> R {
+    let a = app().await?;
+    let (doc, _, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let_alex_import_for_sam(&a).await?;
+    assign_family_bundle(&a, "alex", doc, "sam").await?;
+    accept_moved_family_item(&a, "alex", doc, json!({"deceased": false})).await?;
+    let mut conn = a.db.pool.acquire().await?;
+    let members = family::list(&mut conn, a.family.profile("sam"), true).await?;
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].ancestor_id, None);
+    assert!(!members[0].deceased);
+    assert_eq!(members[0].death_date, None);
     Ok(())
 }

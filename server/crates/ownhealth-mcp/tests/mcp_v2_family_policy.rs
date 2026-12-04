@@ -1845,10 +1845,12 @@ async fn restricted_evidence_handles_are_token_bound_before_and_after_attachment
             .err();
         assert_eq!(result["code"], "unknown", "{result}");
     }
-    let add = proposal(&first, member_change("add", None, fields(handle))).await?;
+    let request = member_change("add", None, fields(handle));
+    let add = proposal(&first, request.clone()).await?;
     let ids = review(&w, &owner, add)
         .await?
         .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    assert_eq!(proposal(&first, request.clone()).await?, add);
     let view = family_view(&first, json!({"profile":"alex"})).await?;
     let row = &view["data"]["items"][0];
     assert_eq!(&row["fields"]["documents"][0]["id"], handle);
@@ -1867,6 +1869,8 @@ async fn restricted_evidence_handles_are_token_bound_before_and_after_attachment
             ids
         );
     }
+    let replay = first.call("propose_change", request).await?.err();
+    assert_eq!(replay["code"], "unknown", "{replay}");
     Ok(())
 }
 
@@ -2069,5 +2073,41 @@ async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() ->
     assert!(pattern["src"].is_null(), "{pattern}");
     assert_eq!(pattern["based_on"], json!([]), "{pattern}");
     assert!(!after.to_string().contains(&restricted_src));
+    Ok(())
+}
+
+#[tokio::test]
+async fn promotion_with_a_profile_document_is_refused_before_queueing() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let add = proposal(
+        &agent,
+        member_change(
+            "add",
+            None,
+            json!({
+                "relationship": "GGRFTH", "deceased": true, "attach_document_ids": [w.doc_id],
+            }),
+        ),
+    )
+    .await?;
+    let ids = review(&w, &owner, add)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let visible = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
+    let row = &visible["data"]["items"][0];
+    let promotion = member_change("correct", Some(row), json!({"ancestor_record": true}));
+    let refused = agent.call("propose_change", promotion).await?.err();
+    assert_eq!(refused["code"], "bad_input", "{refused}");
+    assert_eq!(
+        refused["message"],
+        "Detach this relative's profile documents before making them shared."
+    );
+    let current = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
+    assert_eq!(
+        current["data"]["items"][0]["fields"]["documents"],
+        row["fields"]["documents"]
+    );
     Ok(())
 }

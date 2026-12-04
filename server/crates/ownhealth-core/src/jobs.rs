@@ -94,6 +94,14 @@ impl JobContext {
         }
     }
 
+    /// Release the lease and refund the attempt in the transaction that held the job row
+    /// during apply. Once that transaction commits, the reaper cannot mistake the wait for a crash.
+    pub async fn record_wait(&self, conn: &mut PgConnection, job: &Job, err: &JobError) -> sqlx::Result<()> {
+        debug_assert!(err.waits);
+        record_failure(conn, job, err, Guard::Worker(&self.worker_id)).await?;
+        Ok(())
+    }
+
     /// Long handlers may call this to keep their lease; `run_one` already does it every minute.
     pub async fn heartbeat(&self, job: &Job) -> sqlx::Result<()> {
         sqlx::query("update job set locked_until = now() + make_interval(secs => $1) where id = $2 and locked_by = $3")
@@ -545,7 +553,7 @@ pub async fn run_one(ctx: &JobContext, queue: &str, kinds: Option<&[String]>) ->
         }
         Err(err) => {
             let state = fail(&ctx.pool, &job, &err, &ctx.worker_id).await?;
-            if state != "done" {
+            if state != "done" && !(err.waits && state == "lost") {
                 tracing::warn!(job = job.id, kind = %job.kind, state, error = %err.text(), "job failed");
             }
         }
