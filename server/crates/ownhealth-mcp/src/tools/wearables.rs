@@ -5,7 +5,7 @@
 //! only the providers the policy serves to agents. The buckets a withheld provider holds are
 //! counted in `withheld.vendor_terms` and said in `limitations`, never shown or named.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ownhealth_core::pyjson::py_date;
 use ownhealth_core::text::untrusted;
@@ -104,8 +104,9 @@ fn unit(metric: &str) -> Option<String> {
     (!u.is_empty()).then(|| u.to_string())
 }
 
-/// Where an item's day came from: the profile's Apple Health import when the day's source is one,
-/// as search_observations cites it; other providers have no source row to cite.
+/// Where an item's day came from: the Apple Health import that brought the day's samples when the
+/// day's source is Apple Health, as search_observations cites it, else the profile's newest Apple Health
+/// import; other providers have no source row to cite.
 struct Cite {
     apple: HashSet<i16>,
     src: Option<String>,
@@ -130,9 +131,22 @@ impl Cite {
         Ok(Cite { apple, src })
     }
 
-    fn of(&self, source_id: i16) -> Value {
-        if self.apple.contains(&source_id) {
-            self.src.clone().map_or(Value::Null, |s| json!(s))
+    /// The import each Apple Health point of `points` came from (`w::day_sources`).
+    async fn days(
+        &self,
+        call: &mut Call<'_>,
+        pid: Uuid,
+        metric: &str,
+        points: &[w::Point],
+    ) -> ToolResult<HashMap<(i16, chrono::DateTime<chrono::Utc>), String>> {
+        Ok(w::day_sources(&mut *call.conn, pid, metric, points, &self.apple).await?)
+    }
+
+    fn of(&self, days: &HashMap<(i16, chrono::DateTime<chrono::Utc>), String>, pt: &w::Point) -> Value {
+        if self.apple.contains(&pt.source_id) {
+            days.get(&(pt.source_id, pt.t))
+                .or(self.src.as_ref())
+                .map_or(Value::Null, |s| json!(s))
         } else {
             Value::Null
         }
@@ -218,6 +232,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
             let read = read_metric(call, pid, &m, since, until).await?;
             withheld_days += read.series.withheld;
             limitations.extend(read.limitations);
+            let produced = cite.days(call, pid, &m, &read.series.points).await?;
             for pt in read.series.points.iter().rev() {
                 let mut item = Map::from_iter([
                     ("metric".into(), json!(m.clone())),
@@ -228,7 +243,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                 if let Some(u) = unit(&m) {
                     item.insert("unit".into(), json!(u));
                 }
-                let src = cite.of(pt.source_id);
+                let src = cite.of(&produced, pt);
                 if !src.is_null() {
                     item.insert("src".into(), src);
                 }
@@ -249,6 +264,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                     continue;
                 };
                 let coverage: f64 = read.series.points.iter().map(|p| p.coverage).sum();
+                let produced = cite.days(call, pid, m, std::slice::from_ref(newest)).await?;
                 let mut item = Map::from_iter([
                     ("metric".into(), json!(m)),
                     ("date".into(), json!(py_date(&newest.t.date_naive()))),
@@ -258,7 +274,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                 if let Some(u) = unit(m) {
                     item.insert("unit".into(), json!(u));
                 }
-                let src = cite.of(newest.source_id);
+                let src = cite.of(&produced, newest);
                 if !src.is_null() {
                     item.insert("src".into(), src);
                 }

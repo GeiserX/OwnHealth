@@ -559,7 +559,7 @@ struct Day {
     v_min: Option<f64>,
     v_max: Option<f64>,
     v_day: Option<f64>,
-    /// The src the day came from: the profile's Apple Health import when the day's source is one.
+    /// The src the day came from: the Apple Health import that brought the day when its source is one.
     src: Option<String>,
 }
 
@@ -617,6 +617,9 @@ async fn rollups(
     } else {
         None
     };
+    // each Apple Health day cites the import that brought it; a day with no document, the newest import
+    let produced =
+        ownhealth_ingest_structured::wearables::day_sources(&mut *call.conn, pid, metric, &points, &apple).await?;
     let days = points
         .into_iter()
         .rev()
@@ -627,7 +630,7 @@ async fn rollups(
             v_max: p.max,
             v_day: p.value,
             src: if apple.contains(&p.source_id) {
-                apple_src.clone()
+                produced.get(&(p.source_id, p.t)).cloned().or_else(|| apple_src.clone())
             } else {
                 None
             },
