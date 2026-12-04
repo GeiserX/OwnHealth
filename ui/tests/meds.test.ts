@@ -149,7 +149,7 @@ test('a code under an OID names its system, and the same code under two systems 
 	assert.equal(new Set(chips.map((c) => c.key)).size, chips.length, 'one key per chip');
 	// an OID and the URL of one system are one code
 	assert.deepEqual(
-		codeChips({ code_system: 'http://www.nlm.nih.gov/research/umls/rxnorm', code: '860975', codes: [{ system: 'urn:oid:2.16.840.1.113883.6.88', code: '860975' }] }).map((c) => c.label),
+		codeChips({ code_system: 'HTTP://WWW.NLM.NIH.GOV/research/umls/rxnorm', code: '860975', codes: [{ system: 'urn:oid:2.16.840.1.113883.6.88', code: '860975' }] }).map((c) => c.label),
 		['RxNorm']
 	);
 });
