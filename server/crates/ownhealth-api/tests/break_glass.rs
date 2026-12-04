@@ -3683,6 +3683,15 @@ async fn check_hidden_genome_quote_replacement(kind: &str) -> R {
 
 #[tokio::test]
 async fn cr287_review_accept_authorizes_the_refreshed_proposal() -> R {
+    check_proposal_accept_after_refresh(true).await
+}
+
+#[tokio::test]
+async fn cr287_review_accept_uses_original_after_refresh_rollback() -> R {
+    check_proposal_accept_after_refresh(false).await
+}
+
+async fn check_proposal_accept_after_refresh(commit_refresh: bool) -> R {
     ownhealth_mcp::register();
     let b = setup().await?;
     seed_genome(&b).await?;
@@ -3752,23 +3761,42 @@ async fn cr287_review_accept_authorizes_the_refreshed_proposal() -> R {
         }
     })
     .await;
-    refresh.commit().await?;
+    if commit_refresh {
+        refresh.commit().await?;
+    } else {
+        refresh.rollback().await?;
+    }
     blocked??;
-    let refused = accepting.await??;
-    assert_eq!(
-        (refused.status.as_u16(), refused.code()),
-        (403, "insufficient_scope"),
-        "{:?}",
-        refused.json
-    );
-    assert_eq!(
-        b.text("select status from review_item where id = $1", item).await?,
-        "open"
-    );
-    assert_eq!(
-        b.count("select count(*) from observation where document_id = $1", doc)
-            .await?,
-        0
-    );
+    let result = accepting.await??;
+    if commit_refresh {
+        assert_eq!(
+            (result.status.as_u16(), result.code()),
+            (403, "insufficient_scope"),
+            "{:?}",
+            result.json
+        );
+        assert_eq!(
+            b.text("select status from review_item where id = $1", item).await?,
+            "open"
+        );
+        assert_eq!(
+            b.count("select count(*) from observation where document_id = $1", doc)
+                .await?,
+            0
+        );
+    } else {
+        assert_eq!(result.status, 200, "{:?}", result.json);
+        assert_eq!(result.json["status"], "accepted");
+        let ids = result.json["result_ids"].as_array().expect("result ids");
+        assert_eq!(ids.len(), 1);
+        let observation_id: Uuid = ids[0].as_str().expect("observation id").parse()?;
+        let observation: (Uuid, String, String, Option<Uuid>) = sqlx::query_as(
+            "select profile_id, printed_name, printed_value, document_id from observation where id = $1",
+        )
+        .bind(observation_id)
+        .fetch_one(b.env.pool())
+        .await?;
+        assert_eq!(observation, (b.alex_id(), "Ferritin".into(), "9".into(), None));
+    }
     Ok(())
 }

@@ -2151,6 +2151,39 @@ fn quote_payload(src_id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn cr287_quote_writes_require_document_text_scope() -> R {
+    let a = app().await?;
+    grant_guardian_without_sensitive(&a).await?;
+    let (_, note_id) = quoted_note(&a, "other", json!({})).await?;
+    let src: String = sqlx::query_scalar("select src_id from note_quote where note_id = $1")
+        .bind(note_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+
+    let uri = "/profiles/alex/notes";
+    let matching = quote_payload(&src);
+    let mut absent = matching.clone();
+    absent["quotes"][0]["quoted_text"] = json!("Not on this page");
+    let denied = req_as(&a, "sam", Method::POST, uri, Some(matching)).await?;
+    assert_eq!(denied.0, StatusCode::FORBIDDEN, "{}", denied.1);
+    assert_eq!(denied.1["detail"]["code"], "insufficient_scope");
+    let denied_absent = req_as(&a, "sam", Method::POST, uri, Some(absent)).await?;
+    assert_eq!(denied_absent, denied);
+
+    let (status, created) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        uri,
+        Some(json!({"kind": "note", "body": "Synthetic note"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["quotes"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn quote_writes_hide_unreadable_and_inactive_document_sources() -> R {
     let a = app().await?;
     ownhealth_core::access::set_genome_switches(
@@ -2161,6 +2194,7 @@ async fn quote_writes_hide_unreadable_and_inactive_document_sources() -> R {
     )
     .await?;
     grant_guardian_without_sensitive(&a).await?;
+    grant_note_document_text(&a).await?;
     let uri = "/profiles/alex/notes";
     let unlinked_id = unlinked_note(&a).await?;
     let unlinked_source: String = sqlx::query_scalar("select src_id from note where id = $1")
@@ -2606,6 +2640,10 @@ async fn cr287_page_quotes_match_whole_words_and_preserve_source_text() -> R {
     };
     let (status, denied) = create("reactive").await?;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{denied}");
+    assert_eq!(
+        denied["detail"]["message"],
+        "quote quoted_text must match whole words on the cited page."
+    );
     for (requested, stored) in [
         ("nonreactive", "nonreactive"),
         ("Result: nonreactive", "Result: nonreactive"),
@@ -2750,6 +2788,12 @@ async fn note_quotes_validate_page_number_and_page_text() -> R {
     )
     .await?;
     assert_eq!(st, StatusCode::CREATED, "{created}");
+    let quotes = created["quotes"].as_array().expect("quotes");
+    assert_eq!(quotes.len(), 2);
+    assert_eq!(quotes[0]["page_no"], 1);
+    assert_eq!(quotes[0]["quoted_text"], "LDL cholesterol was 142");
+    assert_eq!(quotes[1]["page_no"], 2);
+    assert_eq!(quotes[1]["quoted_text"], "Follow-up in 6 weeks");
     let note_id = created["id"].as_str().expect("note id");
 
     let (st, body) = req_as(
