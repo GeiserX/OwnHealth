@@ -1950,7 +1950,7 @@ export const it: Table = {
 	fam_pat_cite: "La linea guida da cui viene questo quadro",
 	fam_pat_ours: "la nostra lettura",
 	fam_pat_ours_d: "Non è una riga di linea guida: è la lettura di OwnHealth delle indicazioni sull'anamnesi familiare.",
-	fam_pat_kind: "I quadri leggono la malattia scelta dall'elenco e la sua età di esordio, mai il dettaglio scritto. Per questo una malattia scritta a mano (altro), un tumore di altra sede e una variante genetica non contano mai come la stessa malattia su un lato: solo il loro dettaglio dice quale sia. Un tumore che l'elenco nomina conta solo se è scelto lì.",
+	fam_pat_kind: "I quadri leggono la malattia scelta dall'elenco e la sua età di esordio, mai il dettaglio scritto. Una malattia scritta a mano (altro) non conta mai. Un tumore di altra sede e una variante genetica non contano mai come la stessa malattia su un lato, perché solo il loro dettaglio dice quale sia. Un tumore che l'elenco nomina conta solo se è scelto lì.",
 	fam_lg_pattern: "nel quadro scelto",
 	fam_pat_note: "Ogni familiare è un dato inserito a mano o importato. I quadri familiari non cambiano alcun risultato di laboratorio né alcun avviso; anche un agente con accesso ai dati clinici li vede.",
 	gen_cv_t: "Cronologia ClinVar",
