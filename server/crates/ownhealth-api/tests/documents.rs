@@ -1692,6 +1692,102 @@ async fn a_card_that_added_a_relative_cannot_move_and_keeps_the_relative() -> R 
     Ok(())
 }
 
+/// A card that only corrected a shared relative still gave the family history something a move
+/// would carry, and no job could replay it after the move.
+#[tokio::test]
+async fn a_card_that_corrected_a_shared_relative_cannot_move() -> R {
+    use ownhealth_core::family::{self, MemberIn};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let alex = a.fam.profile("alex");
+    let user = a.fam.user("alex");
+    let doc = smart_health_card(&a).await?;
+    let mut conn = a.rt.pool.acquire().await?;
+    let mut relative = MemberIn::new(alex, "GGRFTH");
+    relative.deceased = true;
+    let manual = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(user))
+    });
+    let link = family::ancestors::create(&mut conn, &relative, &manual, "person", Some(user))
+        .await?
+        .id;
+    let link = family::get(&mut conn, link).await?.expect("shared link");
+    let card = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        document_id: Some(doc),
+        import_ref: Some("shc-test/FamilyMemberHistory/grandfather".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    relative.notes = Some("Corrected from the card".into());
+    family::ancestors::correct_from(&mut conn, &link, &relative, user, &card, "updated at the source").await?;
+    drop(conn);
+
+    let resp = post(
+        &a,
+        "alex",
+        &format!("/documents/{doc}/assign"),
+        json!({"profile": "lucia"}),
+    )
+    .await?;
+    assert_eq!(resp.status, StatusCode::CONFLICT, "{}", resp.json());
+    let state: (Uuid, i64, i64) = sqlx::query_as(
+        "select d.profile_id,
+                (select count(*) from family_ancestor_document_move where document_id = d.id),
+                (select count(*) from job where kind = 'import.pdf' and payload->>'document_id' = d.id::text)
+         from document d where d.id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        state,
+        (alex, 0, 0),
+        "the card stays on Alex with no move and no import queued"
+    );
+    Ok(())
+}
+
+/// A card whose relative still waits for review keeps that candidate instead of moving and
+/// dismissing it: the PDF import that runs after a move never queues it again.
+#[tokio::test]
+async fn a_card_with_an_open_family_candidate_cannot_move() -> R {
+    let a = app().await?;
+    let alex = a.fam.profile("alex");
+    let doc = smart_health_card(&a).await?;
+    let item: Uuid = sqlx::query_scalar(
+        "insert into review_item (household_id, profile_id, kind, payload, document_id)
+         values ($1, $2, 'fhir_unmapped', $3, $4) returning id",
+    )
+    .bind(a.fam.household_id)
+    .bind(alex)
+    .bind(json!({"projection": "family_member", "member": {"profile_id": alex, "relationship": "MTH"}}))
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+
+    let resp = post(
+        &a,
+        "alex",
+        &format!("/documents/{doc}/assign"),
+        json!({"profile": "lucia"}),
+    )
+    .await?;
+    assert_eq!(resp.status, StatusCode::CONFLICT, "{}", resp.json());
+    let state: (Uuid, String) =
+        sqlx::query_as("select d.profile_id, r.status from document d, review_item r where d.id = $1 and r.id = $2")
+            .bind(doc)
+            .bind(item)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(
+        state,
+        (alex, "open".to_owned()),
+        "the card stays on Alex and the candidate stays open"
+    );
+    Ok(())
+}
+
 /// The lock plan and the export lock agree on what a card is, so a card without relatives moves.
 #[tokio::test]
 async fn a_card_without_relatives_still_moves() -> R {

@@ -448,7 +448,7 @@ pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household:
 }
 
 /// Find each resource's ancestor from the current link or an accepted correction on this profile.
-pub(super) async fn document_move_sources(conn: &mut PgConnection, document: Uuid) -> Result<Vec<(String, Uuid)>> {
+pub async fn document_move_sources(conn: &mut PgConnection, document: Uuid) -> Result<Vec<(String, Uuid)>> {
     Ok(sqlx::query_as(
         "select distinct on (s.import_ref) s.import_ref, m.ancestor_id
          from document d join src s on s.document_id = d.id and s.profile_id = d.profile_id

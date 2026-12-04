@@ -1185,6 +1185,37 @@ pub async fn assign_document(
     if clash.is_some() {
         return Err(Error::Review("that profile already holds this file".into()));
     }
+    let cgm: bool = sqlx::query_scalar("select flags ? 'cgm_csv' from document where id = $1")
+        .bind(document_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let kind = reimport_kind(&doc.mime, cgm);
+    // No job replays a card's bundle on the new profile (it re-runs as a PDF). Whatever the card
+    // gave the family history would be retracted or dismissed with nothing to bring it back: the
+    // relatives it added, the shared corrections a move would carry (the same sources move staging
+    // reads), a move already waiting, and a family candidate still open for review.
+    if kind == "import.pdf" {
+        let relatives: bool = sqlx::query_scalar(
+            "select exists (select 1 from family_member fm join src s on s.id = fm.src_id \
+             where s.document_id = $1 and fm.status in ('current', 'provisional')) \
+             or exists (select 1 from family_ancestor_document_move where document_id = $1 and pending) \
+             or exists (select 1 from review_item where document_id = $1 and status = 'open' \
+                        and payload->>'projection' = 'family_member' and id is distinct from $2)",
+        )
+        .bind(document_id)
+        .bind(skip_item)
+        .fetch_one(&mut *conn)
+        .await?;
+        if relatives
+            || !ownhealth_core::family::ancestors::document_move_sources(&mut *conn, document_id)
+                .await?
+                .is_empty()
+        {
+            return Err(Error::Review(
+                "this document added relatives to the family history, so it cannot move to another profile".into(),
+            ));
+        }
+    }
     let open: Vec<Uuid> = sqlx::query_scalar(
         "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2",
     )
@@ -1195,32 +1226,10 @@ pub async fn assign_document(
     for item_id in open {
         dismiss(&mut *conn, item_id, user_id, Some("document moved to another profile")).await?;
     }
-    let cgm: bool = sqlx::query_scalar("select flags ? 'cgm_csv' from document where id = $1")
-        .bind(document_id)
-        .fetch_one(&mut *conn)
-        .await?;
-    let kind = reimport_kind(&doc.mime, cgm);
     if doc.doc_type.as_deref() == Some("genomics") {
         return Err(Error::Review(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
-    }
-    // No job replays a card's bundle on the new profile (it re-runs as a PDF), so relatives it added
-    // would be retracted with nothing to bring them back.
-    if kind == "import.pdf" {
-        let relatives: bool = sqlx::query_scalar(
-            "select exists (select 1 from family_member fm join src s on s.id = fm.src_id \
-             where s.document_id = $1 and fm.status in ('current', 'provisional')) \
-             or exists (select 1 from family_ancestor_document_move where document_id = $1 and pending)",
-        )
-        .bind(document_id)
-        .fetch_one(&mut *conn)
-        .await?;
-        if relatives {
-            return Err(Error::Review(
-                "this document added relatives to the family history, so it cannot move to another profile".into(),
-            ));
-        }
     }
     ownhealth_ingest_structured::retract::retract_for_document_move(
         &mut *conn,
