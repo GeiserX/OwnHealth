@@ -1376,7 +1376,7 @@ export const de: Table = {
 	src_rs_preliminary: "vorläufig",
 	src_rs_final: "endgültig",
 	src_rs_amended: "korrigiert",
-	err_future_date: "Das Datum liegt in der Zukunft. Nimm den Tag, an dem der Wert gemessen wurde.",
+	err_future_date: "Das Datum liegt in der Zukunft. Ein Wert trägt das Datum des Tages, an dem er gemessen wurde.",
 	i2_inbox_tile: "Posteingang",
 	fu_tile_sources: "{n} Quellen",
 	fu_tile_sources_one: "1 Quelle",
