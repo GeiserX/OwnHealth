@@ -345,10 +345,14 @@ async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(S
     } else {
         match current_decision(&mut tx, perm.profile.id, &key).await? {
             // a decision taken while never-measured analytes were keyed by their bare rule id covers
-            // this item too: undo retracts it, for every analyte of the rule it covered
+            // this item too: undo retracts it, for every analyte of the rule it covered. Only a
+            // never-measured item the profile really has reaches it, so a made-up `never:` key
+            // cannot retract the decision of another row.
             None => match prevention::never_rule(&key) {
-                Some(rule) => current_decision(&mut tx, perm.profile.id, rule).await?,
-                None => None,
+                Some(rule) if known_item(&mut tx, &perm.own_only(), &key).await? => {
+                    current_decision(&mut tx, perm.profile.id, rule).await?
+                }
+                _ => None,
             },
             found => found,
         }

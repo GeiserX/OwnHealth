@@ -234,13 +234,17 @@ export const gapShortKey = (key: string): 'gap_short_visit' | 'gap_short_hole' =
 export type CardRow = { key: string; title: string; why: string; color: string; word: string; area: string; rule: string | null };
 
 /**
- * The Due card: the open prevention items, then each older `due` row whose rule no prevention item
- * has (a token without read:records gets no prevention items, so it keeps the older list). Nothing
- * shows twice: a lab gap the prevention list holds is shown from there only.
+ * The Due card: the open prevention items, then the older `due` rows the prevention list does not
+ * cover. Nothing shows twice: a lab gap the prevention list holds is shown from there only.
+ * `withheld` is the dashboard's `prevention_withheld`. When it lacks read:records the prevention
+ * document covers every lab gap, also one the person snoozed or dismissed (it is hidden, so not in
+ * `prevention`), and no older row is kept. A token without read:records gets no prevention items, so
+ * it keeps the older list. Without `withheld` (an older server) a row stays when no item has its rule.
  */
-export function dueCard(glance: GlanceDue[], prevention: DueItem[] | undefined): CardRow[] {
+export function dueCard(glance: GlanceDue[], prevention: DueItem[] | undefined, withheld?: string[]): CardRow[] {
 	const items = prevention ?? [];
 	const rules = new Set(items.map((i) => i.rule));
+	const covered = prevention !== undefined && withheld !== undefined && !withheld.includes('read:records');
 	const rows: CardRow[] = items.filter(isOpen).map((i) => ({
 		key: i.key,
 		title: i.title ?? i.key,
@@ -251,7 +255,7 @@ export function dueCard(glance: GlanceDue[], prevention: DueItem[] | undefined):
 		rule: i.rule || null
 	}));
 	for (const g of glance) {
-		if (g.rule && rules.has(g.rule)) continue;
+		if (covered || (g.rule && rules.has(g.rule))) continue;
 		rows.push({ key: glanceKey(g), title: g.title, why: g.why, color: g.status, word: g.status, area: g.kind, rule: g.rule ?? null });
 	}
 	return rows;
