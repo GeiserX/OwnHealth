@@ -274,7 +274,7 @@
 	{/if}
 	{#if kind === 'medication' && !stopping}
 		<div class="seg" role="group" aria-label={t('med_f_kind')}>
-			{#each ['medication', 'supplement'] as mk (mk)}<button type="button" class:on={(f.kind ?? 'medication') === mk} aria-pressed={(f.kind ?? 'medication') === mk} onclick={() => (f.kind = mk)}>{t('med_k_' + mk)}</button>{/each}
+			{#each ['medication', 'supplement'] as mk (mk)}<button type="button" class:on={(f.kind ?? 'medication') === mk} aria-pressed={(f.kind ?? 'medication') === mk} disabled={busy} onclick={() => (f.kind = mk)}>{t('med_k_' + mk)}</button>{/each}
 		</div>
 	{/if}
 	{#if kind === 'smoking'}
@@ -313,7 +313,7 @@
 	</div>
 	{#if kind === 'medication' && !stopping}
 		<label class="mecheck"
-			><input type="checkbox" checked={f.no_longer === '1'} onchange={(e) => (f.no_longer = e.currentTarget.checked ? '1' : '')} />{t('me_no_longer')}</label
+			><input type="checkbox" checked={f.no_longer === '1'} disabled={busy} onchange={(e) => (f.no_longer = e.currentTarget.checked ? '1' : '')} />{t('me_no_longer')}</label
 		>
 	{/if}
 	{#each CHOICES[kind] ?? [] as c (c.field)}
