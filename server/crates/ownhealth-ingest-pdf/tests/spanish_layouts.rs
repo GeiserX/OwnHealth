@@ -1281,8 +1281,15 @@ async fn inferred_duplicate_at_a_subminimum_threshold_requires_review() -> anyho
 }
 
 fn glucose_report(sample: &str, values: &[&str], labelled: bool) -> Vec<u8> {
+    glucose_report_with_status(sample, values, labelled, "")
+}
+
+fn glucose_report_with_status(sample: &str, values: &[&str], labelled: bool, status: &str) -> Vec<u8> {
     let mut w = Writer::new();
     spanish_lab_heading(&mut w);
+    if !status.is_empty() {
+        line(&mut w, 770.0, &[(56.0, status)]);
+    }
     line(
         &mut w,
         696.0,
@@ -1313,6 +1320,67 @@ fn glucose_report(sample: &str, values: &[&str], labelled: bool) -> Vec<u8> {
         );
     }
     w.finish().pdf
+}
+
+#[tokio::test]
+async fn a_final_report_confirms_a_provisional_reading_through_a_copy() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let sample = "Muestra: RC-SYN-87";
+    let pdf = glucose_report_with_status(sample, &["86"], true, "Informe provisional");
+    let first = e.store_pdf(&mut c, &pdf, "preliminary.pdf").await?;
+    let initial = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, first, false).await?;
+    assert_eq!(initial.accepted, 1, "{initial:?}");
+    let stored = obs(&mut c, first).await?;
+    assert_eq!(stored[0]["status"], "provisional");
+    let observation = uuid(&stored[0]["id"]);
+
+    let copy = e.store_pdf(&mut c, &reshared(&pdf, "copy"), "copy.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert!(obs(&mut c, copy).await?.is_empty());
+    assert_eq!(copy_citations(&mut c, copy).await?, [("86".into(), observation)]);
+
+    let pdf = glucose_report_with_status(sample, &["86"], true, "Informe final");
+    let final_doc = e.store_pdf(&mut c, &pdf, "final.pdf").await?;
+    let result = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, final_doc, false).await?;
+    assert_eq!(copy_citations(&mut c, final_doc).await?, [("86".into(), observation)]);
+    assert_eq!(obs(&mut c, first).await?[0]["status"], "current", "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sample_edition_matches_distinct_readings_and_leaves_an_ambiguous_amendment_open() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let sample = "Muestra: RC-SYN-87";
+    let pdf = glucose_report(sample, &["86", "92"], true);
+    let first = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    let initial = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, first, false).await?;
+    assert_eq!(initial.accepted, 2, "{initial:?}");
+    let mut stored = obs(&mut c, first).await?;
+    stored.sort_by_key(|row| row["printed_value"].as_str().unwrap_or_default().to_string());
+    assert_eq!(stored[0]["alias_group"], stored[1]["alias_group"]);
+
+    let pdf = glucose_report_with_status(sample, &["86", "92", "94"], true, "Informe final");
+    let doc = e.store_pdf(&mut c, &pdf, "final.pdf").await?;
+    let result = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(
+        items(&mut c, doc, Some("amended_report")).await?.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(
+        copy_citations(&mut c, doc).await?,
+        [
+            ("86".into(), uuid(&stored[0]["id"])),
+            ("92".into(), uuid(&stored[1]["id"]))
+        ]
+    );
+    let candidates = items(&mut c, doc, Some("candidate_row")).await?;
+    assert_eq!(candidates.len(), 1, "{result:?}");
+    assert_eq!(candidates[0]["payload"]["observation"]["printed_value"], "94");
+    assert_eq!(candidates[0]["status"], "open");
+    assert!(candidates[0]["observation_id"].is_null());
+    Ok(())
 }
 
 #[tokio::test]
@@ -1363,6 +1431,17 @@ async fn an_exact_result_from_a_different_sample_below_edition_overlap_is_review
     let review = items(&mut c, doc, Some("candidate_row")).await?;
     assert_eq!(review.len(), 1, "{summary:?}");
     assert_eq!(review[0]["payload"]["observation"]["printed_value"], "86");
+    assert!(
+        review[0]["payload"]["checks"]
+            .as_array()
+            .expect("candidate checks")
+            .contains(&json!({
+                "name": "duplicate",
+                "ok": false,
+                "detail": "the same reading is stored for a different printed sample ID",
+                "reason": "duplicate"
+            }))
+    );
     Ok(())
 }
 
@@ -2177,6 +2256,26 @@ fn touching_undecoded_cids_make_the_layer_unusable() {
 }
 
 #[test]
+fn adjacent_mixed_glyph_markers_in_one_word_make_the_layer_unusable() {
+    use ownhealth_ingest_pdf::textlayer::usable;
+
+    let mut words: Vec<_> = "Un informe sintético de laboratorio contiene muestras de control y resultados         del ensayo realizado con el método habitual. La página permite verificar todas las columnas de la tabla."
+        .split_whitespace()
+        .map(|text| PWord::new(text, 0.0, 30.0, 10.0, 40.0))
+        .collect();
+    let glyph_word = words.len();
+    words.push(PWord::new("", 0.0, 0.0, 10.0, 10.0));
+    for (text, expected) in [
+        ("a(cid:3)b\u{e001}c", true),
+        ("a(cid:3)\u{e001}c", false),
+        ("a\u{e001}(cid:3)c", false),
+    ] {
+        words[glyph_word].text = text.into();
+        assert_eq!(usable(&words).0, expected, "{text}");
+    }
+}
+
+#[test]
 fn consecutive_pua_glyphs_make_the_layer_unusable() {
     let words: Vec<_> = "Un informe sintético de laboratorio contiene muestras de control y resultados \
         del ensayo realizado con el método habitual. La página permite verificar todas las columnas de la tabla."
@@ -2817,6 +2916,56 @@ fn a_result_line_with_a_previous_result_date_sends_the_page_to_review() -> anyho
 }
 
 #[test]
+fn unlabelled_results_with_dates_just_outside_the_seed_span_send_pages_to_review() -> anyhow::Result<()> {
+    for date_row_y in [666.0, 612.0] {
+        let mut w = report("Informe de análisis clínicos");
+        numeric_seed(&mut w, 648.0, "Glucosa");
+        numeric_seed(&mut w, 630.0, "Sodio");
+        line(
+            &mut w,
+            date_row_y,
+            &[
+                (56.0, "Ferritina"),
+                (244.0, "45"),
+                (340.0, "ng/mL"),
+                (430.0, "30 - 400"),
+                (500.0, "12/01/2026"),
+            ],
+        );
+        let ext = extract(&w.finish().pdf)?;
+        assert_eq!(ext.results().len(), 2);
+        assert_eq!(ext.no_table_pages, [1], "skipped result at {date_row_y}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_result_and_date_in_the_same_value_cell_send_the_page_to_review() -> anyhow::Result<()> {
+    for stray_date in ["12/01/2026", "12 / 01 / 2026"] {
+        for (name, result) in [
+            ("Ferritina", Some("45")),
+            ("Ac. Anti-Nucleares (Hep-2) IFA", Some("Negativo")),
+            ("Impresión", None),
+        ] {
+            let mut w = report("Informe de análisis clínicos");
+            line(&mut w, 666.0, &[(56.0, "Prueba"), (245.0, "Resultado")]);
+            line(&mut w, 648.0, &[(56.0, "Sodio"), (245.0, "141")]);
+            let row = if let Some(result) = result {
+                vec![(56.0, name), (245.0, result), (415.0, stray_date)]
+            } else {
+                vec![(56.0, name), (245.0, stray_date)]
+            };
+            line(&mut w, 630.0, &row);
+            let ext = extract(&w.finish().pdf)?;
+            assert_eq!(cells(&ext), [["Sodio", "141", "", ""]]);
+            let expected: &[i32] = if result.is_some() { &[1] } else { &[] };
+            assert_eq!(ext.no_table_pages, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_headed_result_with_an_unassigned_historical_date_sends_the_page_to_review() -> anyhow::Result<()> {
     let mut w = report("Informe de análisis clínicos");
     result_header(&mut w, 666.0);
@@ -2902,6 +3051,53 @@ fn a_later_unreadable_spanish_table_preserves_earlier_english_results() -> anyho
     assert_eq!(ext.no_table_pages, [3]);
     assert_eq!(cells(&ext), [["Glucose", "1,250", "mg/dL", "70 - 100"]; 2]);
     assert_eq!(ext.locale(), "en");
+    Ok(())
+}
+
+#[test]
+fn a_weak_spanish_lab_page_establishes_the_locale_after_cover_pages_without_rows() -> anyhow::Result<()> {
+    let mut w = Writer::new();
+    for _ in 0..2 {
+        line(
+            &mut w,
+            750.0,
+            &[(56.0, "Administrative cover sheet. Keep the copy for your records.")],
+        );
+        w.new_page();
+    }
+    line(&mut w, 752.0, &[(56.0, "Laboratorio de control")]);
+    line(
+        &mut w,
+        734.0,
+        &[(
+            56.0,
+            "Mediciones rutinarias. Instrumentos calibrados. Procesamiento automatizado.",
+        )],
+    );
+    line(
+        &mut w,
+        716.0,
+        &[(
+            56.0,
+            "Concentraciones verificadas mediante controles internos adicionales.",
+        )],
+    );
+    for (y, name, value) in [(648.0, "Glucosa", "1,250"), (630.0, "Ferritina", "45")] {
+        line(
+            &mut w,
+            y,
+            &[(56.0, name), (244.0, value), (340.0, "mg/dL"), (430.0, "70 - 100")],
+        );
+    }
+    let ext = extract(&w.finish().pdf)?;
+    assert_eq!(ext.cls.doc_type, "lab_report");
+    assert_eq!(ext.results().len(), 2);
+    assert_eq!(ext.locale(), "es");
+    let page = ext.pages.iter().find(|p| !p.rows.is_empty()).expect("the lab table");
+    let check = page
+        .separator_check(&page.rows[0], ext.locale())
+        .expect("weak language leaves the separator in review");
+    assert_eq!(check.reason.as_deref(), Some("ambiguous_separator"));
     Ok(())
 }
 

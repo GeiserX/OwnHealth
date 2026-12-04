@@ -540,8 +540,8 @@ async fn import_inner(
     } else {
         Some(copy_observations(&mut *conn, &copies, &config_hash).await?)
     };
-    let old_rows = if let Some((e, _)) = earlier {
-        observations_of(&mut *conn, e).await?
+    let old_rows = if let Some((e, edition)) = earlier {
+        observations_of(&mut *conn, e, edition == EditionMatch::Sample).await?
     } else {
         HashMap::new()
     };
@@ -592,10 +592,15 @@ async fn import_inner(
             });
         }
         if let Some((_, edition)) = earlier
-            && let Some(old) = old_rows.get(&cand.observation.alias_group)
+            && let Some(prior) = old_rows.get(&cand.observation.alias_group)
         {
-            let same_result = same_edition_result(old, &cand.observation);
-            if edition == EditionMatch::Sample && trusted_for_edition && same_result {
+            let mut equivalent = prior.iter().filter(|old| same_edition_result(old, &cand.observation));
+            let exact = equivalent.next();
+            let unique_exact = exact.filter(|_| equivalent.next().is_none());
+            if edition == EditionMatch::Sample
+                && trusted_for_edition
+                && let Some(old) = unique_exact
+            {
                 link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await?;
                 if old.status == "provisional" && !provisional {
                     confirm_observation(&mut *conn, old.id).await?;
@@ -604,17 +609,24 @@ async fn import_inner(
                 bump(&mut summary, "identical_in_earlier_edition");
                 continue;
             }
-            if edition != EditionMatch::DifferentSample && (!same_result || old.status == "provisional") {
+            // Without an equivalent reading, only a single prior result can be
+            // designated as the target of an amendment.
+            let target = unique_exact.or(match prior.as_slice() {
+                [old] => Some(old),
+                _ => None,
+            });
+            if edition != EditionMatch::DifferentSample
+                && let Some(old) = target
+                && (exact.is_none() || old.status == "provisional")
+            {
                 amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
                 summary.queued += 1;
                 bump(&mut summary, "amended_value");
                 continue;
             }
-            // These readings can be accepted separately in review. Edition overlap
-            // alone cannot silently link them or designate one as a replacement.
             cand.checks.push(Check::fail(
                 "edition",
-                if same_result { "duplicate" } else { "conflict" },
+                if exact.is_some() { "duplicate" } else { "conflict" },
             ));
         }
         // dedup level 3: the same fact (analyte, specimen time, value, lab) already stored is linked,
@@ -1512,18 +1524,32 @@ fn old_obs(r: &sqlx::postgres::PgRow) -> Result<OldObs> {
     })
 }
 
-async fn observations_of(conn: &mut PgConnection, document_id: Uuid) -> Result<HashMap<String, OldObs>> {
+async fn observations_of(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    include_cited: bool,
+) -> Result<HashMap<String, Vec<OldObs>>> {
     let rows = sqlx::query(
         "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, printed_ref_range, \
          interpretation, printed_flag, document_id from observation \
-         where document_id = $1 and status in ('current', 'provisional')",
+         where status in ('current', 'provisional') and id in ( \
+             select id from observation where document_id = $1 \
+             union all \
+             select l.observation_id from observation_link l \
+                 join src s on s.id = l.src_id \
+                 join candidate_row c on c.id = s.candidate_row_id and c.observation_id = l.observation_id \
+                 join extraction_run r on r.id = c.extraction_run_id \
+                 where $2 and l.document_id = $1 and r.document_id = $1 \
+                   and c.state = 'confirmed' and r.status = 'done' and r.extractor <> 'agent' \
+         )",
     )
     .bind(document_id)
+    .bind(include_cited)
     .fetch_all(conn)
     .await?;
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, Vec<OldObs>> = HashMap::new();
     for r in &rows {
-        out.insert(r.try_get::<String, _>("alias_group")?, old_obs(r)?);
+        out.entry(r.try_get("alias_group")?).or_default().push(old_obs(r)?);
     }
     Ok(out)
 }
@@ -1627,7 +1653,7 @@ async fn earlier_edition(
         if sample_hash.is_some() && sh.as_deref() == sample_hash {
             return Ok(Some((id, EditionMatch::Sample)));
         }
-        let theirs: BTreeSet<String> = observations_of(&mut *conn, id).await?.into_keys().collect();
+        let theirs: BTreeSet<String> = observations_of(&mut *conn, id, false).await?.into_keys().collect();
         if theirs.is_empty() {
             continue;
         }

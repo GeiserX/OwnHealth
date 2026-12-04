@@ -287,6 +287,17 @@ fn starts_with_unmapped(text: &str) -> bool {
             .is_some_and(|(code, _)| is_cid_code(code))
 }
 
+fn has_mixed_unmapped_run(text: &str) -> bool {
+    text.match_indices("(cid:").any(|(start, marker)| {
+        text[start + marker.len()..]
+            .split_once(')')
+            .is_some_and(|(code, rest)| {
+                is_cid_code(code)
+                    && (text[..start].ends_with(in_private_use_area) || rest.starts_with(in_private_use_area))
+            })
+    })
+}
+
 /// A few unmapped glyphs (such as symbols in a table) can be reviewed row by row.
 /// An unreadable run or an unusable page still goes to the scan path.
 pub fn usable(words: &[PWord]) -> (bool, Value) {
@@ -301,6 +312,7 @@ pub fn usable(words: &[PWord]) -> (bool, Value) {
     let unreadable = cid_count * 100 > n
         || words.iter().any(|w| {
             w.text.matches("(cid:").count() > 1
+                || has_mixed_unmapped_run(&w.text)
                 || w.text
                     .chars()
                     .zip(w.text.chars().skip(1))
@@ -583,13 +595,20 @@ fn filled_rects(page: &PdfPage<'_>, height: f64) -> Vec<FilledRect> {
     out
 }
 
-fn ink_on_light_background(
+#[derive(Debug, PartialEq, Eq)]
+enum RasterEvidence {
+    Inconclusive,
+    DarkBackground,
+    LightBackground { ink: bool },
+}
+
+fn raster_evidence(
     pixels: &[[u8; 4]],
     width: usize,
     height: usize,
     page_size: (f64, f64),
     word: &PWord,
-) -> Option<bool> {
+) -> RasterEvidence {
     let x = |pt: f64| (pt * width as f64 / page_size.0) as usize;
     let y = |pt: f64| (pt * height as f64 / page_size.1) as usize;
     let (left, right) = (
@@ -601,21 +620,28 @@ fn ink_on_light_background(
         y(word.bottom).saturating_add(1).min(height - 1),
     );
     if left > right || top > bottom {
-        return None;
+        return RasterEvidence::Inconclusive;
     }
-    let light = (top..=bottom)
-        .flat_map(|row| &pixels[row * width + left..=row * width + right])
-        .filter(|p| luma([p[0], p[1], p[2]]) > 0.85)
-        .count();
-    if light * 2 <= (right - left + 1) * (bottom - top + 1) {
-        return None;
+    let mut light = 0;
+    let mut dark = 0;
+    for p in (top..=bottom).flat_map(|row| &pixels[row * width + left..=row * width + right]) {
+        let value = luma([p[0], p[1], p[2]]);
+        light += usize::from(value > 0.85);
+        dark += usize::from(value < 0.2);
+    }
+    let area = (right - left + 1) * (bottom - top + 1);
+    if dark * 2 > area {
+        return RasterEvidence::DarkBackground;
+    }
+    if light * 2 <= area {
+        return RasterEvidence::Inconclusive;
     }
     // Light pixels give evidence about the background only. A dark word also needs
     // contrasting pixels inside its own box before it can be treated as visible.
     let (left, right) = (x(word.x0), x(word.x1).min(width - 1));
     let (top, bottom) = (y(word.top), y(word.bottom).min(height - 1));
     if left > right || top > bottom {
-        return Some(false);
+        return RasterEvidence::LightBackground { ink: false };
     }
     let ink = (top..=bottom)
         .flat_map(|row| &pixels[row * width + left..=row * width + right])
@@ -627,7 +653,7 @@ fn ink_on_light_background(
             pixel < 0.85 && pixel <= half_coverage && pixel >= word.color - 0.08
         })
         .count();
-    Some(ink >= 2)
+    RasterEvidence::LightBackground { ink: ink >= 2 }
 }
 
 pub(crate) const UNCERTAIN_VISIBILITY: &str = "uncertain_text_visibility";
@@ -707,24 +733,31 @@ fn read_pdf_pages_with(
         let mut uncertain_visibility = false;
         for w in &mut words {
             let bg = background(&rects, w.xc(), w.yc());
-            let light_background_ink = rendered.as_ref().filter(|_| bg < 0.2).and_then(|(rgba, w_px, h_px)| {
-                ink_on_light_background(rgba.as_chunks::<4>().0, *w_px, *h_px, (width, height), w)
-            });
-            let bg = if light_background_ink.is_some() { 1.0 } else { bg };
+            let evidence = rendered
+                .as_ref()
+                .filter(|_| bg < 0.2)
+                .map_or(RasterEvidence::Inconclusive, |(rgba, w_px, h_px)| {
+                    raster_evidence(rgba.as_chunks::<4>().0, *w_px, *h_px, (width, height), w)
+                });
+            let bg = if matches!(evidence, RasterEvidence::LightBackground { .. }) {
+                1.0
+            } else {
+                bg
+            };
             w.hidden = if w.size != 0.0 && w.size < TINY_PT {
                 Some("tiny".into())
             } else if w.x1 < 0.0 || w.x0 > width || w.bottom < 0.0 || w.top > height {
                 Some("outside_page".into())
-            } else if rendered.is_none() && suspicious_background && bg < 0.2 {
-                // The fill alone is unreliable when rendering fails or an on-demand read skips it.
+            } else if evidence == RasterEvidence::Inconclusive && suspicious_background && bg < 0.2 {
+                // The fill estimate needs corroboration from the raster.
                 uncertain_visibility = true;
                 Some(UNCERTAIN_VISIBILITY.into())
-            } else if light_background_ink == Some(false) {
+            } else if matches!(evidence, RasterEvidence::LightBackground { ink: false }) {
                 uncertain_visibility |= (w.color - bg).abs() >= HIDDEN_LUMA_DELTA;
                 Some("white_on_white".into())
             } else if (w.color - bg).abs() < HIDDEN_LUMA_DELTA {
                 Some("white_on_white".into())
-            } else if light_background_ink == Some(true) {
+            } else if matches!(evidence, RasterEvidence::LightBackground { ink: true }) {
                 uncertain_visibility = true;
                 Some(UNCERTAIN_VISIBILITY.into())
             } else {
@@ -858,25 +891,25 @@ mod tests {
     fn a_light_background_needs_ink_to_confirm_a_dark_word() {
         let mut pixels = [[255; 4]; 64];
         let word = PWord::new("test", 2.0, 2.0, 5.0, 5.0);
-        let has_visible_ink = |pixels: &[[u8; 4]]| ink_on_light_background(pixels, 8, 8, (8.0, 8.0), &word);
-        assert_eq!(has_visible_ink(&pixels), Some(false));
+        let evidence = |pixels: &[[u8; 4]]| raster_evidence(pixels, 8, 8, (8.0, 8.0), &word);
+        assert_eq!(evidence(&pixels), RasterEvidence::LightBackground { ink: false });
         pixels[9] = [0, 0, 0, 255];
         pixels[10] = [0, 0, 0, 255];
-        assert_eq!(has_visible_ink(&pixels), Some(false));
+        assert_eq!(evidence(&pixels), RasterEvidence::LightBackground { ink: false });
         pixels[27] = [0, 0, 0, 255];
         pixels[35] = [0, 0, 0, 255];
-        assert_eq!(has_visible_ink(&pixels), Some(true));
+        assert_eq!(evidence(&pixels), RasterEvidence::LightBackground { ink: true });
         let mut gray_word = word.clone();
         gray_word.color = 0.4;
         assert_eq!(
-            ink_on_light_background(&pixels, 8, 8, (8.0, 8.0), &gray_word),
-            Some(false)
+            raster_evidence(&pixels, 8, 8, (8.0, 8.0), &gray_word),
+            RasterEvidence::LightBackground { ink: false }
         );
         pixels[27] = [102, 102, 102, 255];
         pixels[35] = [102, 102, 102, 255];
         assert_eq!(
-            ink_on_light_background(&pixels, 8, 8, (8.0, 8.0), &gray_word),
-            Some(true)
+            raster_evidence(&pixels, 8, 8, (8.0, 8.0), &gray_word),
+            RasterEvidence::LightBackground { ink: true }
         );
     }
 
@@ -904,6 +937,36 @@ mod tests {
                 .all(|word| word.hidden.as_deref() == Some(UNCERTAIN_VISIBILITY))
         );
         assert!(page.text(true).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_inconclusive_raster_keeps_dark_words_for_review() -> anyhow::Result<()> {
+        use ownhealth_core::pdfwrite::{Font, Writer};
+
+        let mut w = Writer::sized(200.0, 200.0, 0.0);
+        w.fill_rect(0.0, 0.0, 200.0, 200.0);
+        w.text(20.0, 170.0, "Glucosa", Font::Regular, 10.0);
+        w.text(95.0, 170.0, "88", Font::Regular, 10.0);
+        let pdf = w.finish().pdf;
+        let render = |gray| {
+            let mut pixels = [gray, gray, gray, 255].repeat(200 * 200);
+            // Black strokes on gray in the result box.
+            for x in 96..99 {
+                let start = (29 * 200 + x) * 4;
+                pixels[start..start + 3].fill(0);
+            }
+            Some((pixels, 200, 200))
+        };
+        let model = read_pdf_pages_with(&pdf, None, |_| render(204))?;
+        let page = &model.pages[0];
+        assert_eq!(page.table_words().len(), 2);
+        assert!(model.has_uncertain_visibility());
+        assert!(page.text(true).is_empty());
+
+        let model = read_pdf_pages_with(&pdf, None, |_| render(0))?;
+        assert!(model.pages[0].table_words().is_empty());
+        assert!(!model.has_uncertain_visibility());
         Ok(())
     }
 

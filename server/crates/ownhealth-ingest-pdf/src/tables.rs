@@ -979,6 +979,22 @@ fn is_metadata(text: &str) -> bool {
     REPORT_FOOTER.is_match(&fold(text)) || has_date(text) || !label_values(text).is_empty()
 }
 
+fn has_result_beside_date(name: &[PWord], value: &[PWord]) -> bool {
+    let name = text_of(name);
+    if !name.chars().any(char::is_alphabetic) || is_metadata(&name) {
+        return false;
+    }
+    let value = text_of(value);
+    if !has_date(&value) {
+        return is_value(&value);
+    }
+    // When the date shares the result column, look for a separate value before it.
+    value.match_indices(' ').any(|(i, _)| {
+        let (prefix, tail) = value.split_at(i);
+        is_value(prefix) && !has_date(prefix) && has_date(tail)
+    })
+}
+
 // An inferred result line should fit a few cells. Ignore oversized lines instead of
 // truncating them into candidates. A unit can span several words when PDF glyphs are split.
 const MAX_INFERRED_LINE_WORDS: usize = 128;
@@ -1191,8 +1207,20 @@ pub(crate) fn infer_unlabelled_table(
         }
         let row_value_x = row_seed.map_or(value_x, |seed| seed.value_x);
         let value_start = line.iter().position(|w| w.x0 >= row_value_x - COL_MARGIN);
-        if is_metadata(&text_of(line)) {
+        let line_text = text_of(line);
+        if is_metadata(&line_text) {
             needs_review |= (first.line..=last.line).contains(&i) && value_start.is_some();
+            if !needs_review && (left.x0 - anchor.name_x).abs() <= 36.0 && has_date(&line_text) {
+                let nearby = if i < first.line {
+                    min_top(&lines[first.line]) - max_bottom(line) <= 48.0
+                } else {
+                    min_top(line) - max_bottom(&lines[last_result]) <= 48.0
+                };
+                if nearby {
+                    let parts = assign(line, &cols);
+                    needs_review |= has_result_beside_date(part(&parts, "name"), part(&parts, "value"));
+                }
+            }
             continue;
         }
         match value_start {
@@ -1374,16 +1402,15 @@ fn rows_in_region<'a>(
             && NUMERIC_CELL.is_match(&text_of(value))
             && ownhealth_normalize::to_ucum(&text_of(part(&parts, "unit"))).as_deref() == Some("s")
             && RANGE_START.is_match(&fold(&text_of(part(&parts, "ref_range"))));
-        if is_metadata(&row_text) && !patient_time && (implicit_columns || !ordinal_date_cell(&parts)) {
-            // A date with no column heading can land in the range or unit and
-            // make a result look like metadata. Flag the page when dropping it.
-            skipped_result |= headed
-                && has_date(&row_text)
-                && !name.is_empty()
-                && !is_metadata(&text_of(name))
-                && is_value(&text_of(value))
-                && !has_date(&text_of(value));
-            continue;
+        if is_metadata(&row_text) && !patient_time {
+            // A date with no column heading can make a result look like metadata.
+            if headed && has_date(&row_text) && has_result_beside_date(name, value) {
+                skipped_result = true;
+                continue;
+            }
+            if implicit_columns || !ordinal_date_cell(&parts) {
+                continue;
+            }
         }
         if implicit_columns {
             if region_get(cols, "name").is_some_and(|x| x > 0.0 && seg[0].x0 > x + 36.0)
