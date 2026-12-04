@@ -27,7 +27,7 @@ fn encounter(end: &str) -> anyhow::Result<Value> {
     Ok(enc)
 }
 
-fn bundle(export: &str, enc: Value) -> anyhow::Result<Vec<u8>> {
+fn bundle(issuer: &str, export: &str, enc: Value) -> anyhow::Result<Vec<u8>> {
     let source: Value = serde_json::from_slice(&fhir_file("ips-alex.json"))?;
     let mut patient = source["entry"]
         .as_array()
@@ -36,7 +36,7 @@ fn bundle(export: &str, enc: Value) -> anyhow::Result<Vec<u8>> {
         .find(|e| e["resource"]["resourceType"] == "Patient")
         .expect("synthetic patient")["resource"]
         .clone();
-    patient["identifier"] = json!([{"system": ISSUER, "value": "synthetic-alex"}]);
+    patient["identifier"] = json!([{"system": issuer, "value": "synthetic-alex"}]);
     Ok(serde_json::to_vec(&json!({
         "resourceType": "Bundle", "id": export, "type": "collection",
         "entry": [{"resource": patient}, {"resource": enc}],
@@ -47,10 +47,20 @@ async fn import(
     conn: &mut PgConnection,
     env: &Env,
     fam: &ownhealth_core::demo::Family,
+    issuer: &str,
     export: &str,
     enc: Value,
 ) -> anyhow::Result<(Uuid, ImportSummary)> {
-    let doc = store_doc(conn, &env.blobs, fam, "alex", &bundle(export, enc)?, "visit.json", JSON).await?;
+    let doc = store_doc(
+        conn,
+        &env.blobs,
+        fam,
+        "alex",
+        &bundle(issuer, export, enc)?,
+        "visit.json",
+        JSON,
+    )
+    .await?;
     let summary = import_fhir(conn, &env.blobs, doc).await?;
     Ok((doc, summary))
 }
@@ -78,7 +88,7 @@ async fn a_corrected_visit_end_survives_an_unchanged_reexport() -> R {
     let p = fam.profile("alex");
 
     // the visit ends before it starts: held without its end, then corrected in review
-    let (d1, _) = import(&mut tx, &env, &fam, "export-1", encounter(BAD_END)?).await?;
+    let (d1, _) = import(&mut tx, &env, &fam, ISSUER, "export-1", encounter(BAD_END)?).await?;
     let held = held_visits(&mut tx, d1).await?;
     assert_eq!(held.len(), 1);
     let edits = json!({"period_end": "2026-05-12T09:15:00+02:00"});
@@ -86,7 +96,7 @@ async fn a_corrected_visit_end_survives_an_unchanged_reexport() -> R {
     let corrected = json!("2026-05-12T07:15:00+00:00");
 
     // the same issuer sends the identical Encounter again: a duplicate, nothing to review
-    let (d2, again) = import(&mut tx, &env, &fam, "export-2", encounter(BAD_END)?).await?;
+    let (d2, again) = import(&mut tx, &env, &fam, ISSUER, "export-2", encounter(BAD_END)?).await?;
     assert_eq!(again.reasons.get("duplicate"), Some(&1), "{again:?}");
     assert!(!again.reasons.contains_key("conflict"), "{again:?}");
     assert!(held_visits(&mut tx, d2).await?.is_empty());
@@ -95,7 +105,15 @@ async fn a_corrected_visit_end_survives_an_unchanged_reexport() -> R {
     assert_eq!(visits[0]["period_end"], corrected);
 
     // control: a changed end is a new upstream version and waits as a conflict
-    let (d3, changed) = import(&mut tx, &env, &fam, "export-3", encounter("2026-05-12T10:00:00+02:00")?).await?;
+    let (d3, changed) = import(
+        &mut tx,
+        &env,
+        &fam,
+        ISSUER,
+        "export-3",
+        encounter("2026-05-12T10:00:00+02:00")?,
+    )
+    .await?;
     assert!(!changed.reasons.contains_key("duplicate"), "{changed:?}");
     let held = held_visits(&mut tx, d3).await?;
     assert_eq!(held.len(), 1);
@@ -109,5 +127,55 @@ async fn a_corrected_visit_end_survives_an_unchanged_reexport() -> R {
         held[0].payload
     );
     assert_eq!(held[0].payload["supersedes"], json!(visits[0]["id"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_visit_accepted_without_edits_is_skipped_on_reexport() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "original", encounter(BAD_END)?).await?;
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+
+    for (export, end) in [
+        ("unchanged", BAD_END),
+        ("different-bad-end", "2026-05-10T09:00:00+02:00"),
+    ] {
+        let (doc, summary) = import(&mut tx, &env, &fam, ISSUER, export, encounter(end)?).await?;
+        assert_eq!(summary.reasons.get("duplicate"), Some(&1), "{summary:?}");
+        assert!(held_visits(&mut tx, doc).await?.is_empty());
+    }
+    let visits = list_records(&mut tx, "visit", fam.profile("alex"), None, true).await?;
+    assert_eq!(visits.len(), 1);
+    assert!(visits[0]["period_end"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_same_visit_from_another_issuer_is_skipped() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "original", encounter(BAD_END)?).await?;
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+
+    let (doc, summary) = import(
+        &mut tx,
+        &env,
+        &fam,
+        "urn:synthetic-issuer-y",
+        "reexport",
+        encounter(BAD_END)?,
+    )
+    .await?;
+    assert_eq!(summary.reasons.get("duplicate"), Some(&1), "{summary:?}");
+    assert!(held_visits(&mut tx, doc).await?.is_empty());
+    let visits = list_records(&mut tx, "visit", fam.profile("alex"), None, true).await?;
+    assert_eq!(visits.len(), 1);
     Ok(())
 }
