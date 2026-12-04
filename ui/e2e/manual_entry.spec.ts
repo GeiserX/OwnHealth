@@ -375,49 +375,103 @@ for (const lang of ['en', 'es'] as const) {
 	});
 }
 
-test('a medicine name typed while the save is on its way stays in the form', async ({ page }) => {
-	await page.goto('/timeline?lang=es');
-	const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
-	const open = card.getByRole('button', { name: 'Añadir a mano' });
-	const dialog = page.getByRole('dialog');
-	const name = dialog.getByLabel('Medicamento o suplemento');
-	const save = dialog.getByRole('button', { name: 'Guardar', exact: true });
-	const endpoint = '**/api/profiles/lucia/records/medication';
-	const posted = (r: import('@playwright/test').Response) => r.url().endsWith('/api/profiles/lucia/records/medication') && r.request().method() === 'POST';
+/** The names of Lucía's records of one kind, as stored. */
+async function storedNames(page: Page, kind: string, field: string): Promise<string[]> {
+	const res = await page.request.get(`/api/profiles/lucia/records/${kind}`);
+	expect(res.ok()).toBe(true);
+	return ((await res.json()) as { items: { detail: Record<string, unknown> }[] }).items.map((r) => String(r.detail[field]));
+}
 
-	// control: with nothing typed during the save, the form resets and the dialog closes
-	await open.click();
-	await name.fill('Synthetic Medicine Control');
-	let done = page.waitForResponse(posted);
-	await save.click();
-	expect((await done).ok()).toBe(true);
-	await expect(dialog).toBeHidden();
-
-	await open.click();
-	await name.fill('Synthetic Medicine One');
+/** Holds the next POST to `kind` until the returned release is called. */
+async function holdPost(page: Page, kind: string) {
 	let release = () => {};
 	const held = new Promise<void>((resolve) => (release = resolve));
-	await page.route(endpoint, async (route) => {
+	const url = `/api/profiles/lucia/records/${kind}`;
+	await page.route('**' + url, async (route) => {
 		if (route.request().method() === 'POST') await held;
 		await route.continue();
 	});
-	done = page.waitForResponse(posted);
+	const done = page.waitForResponse((r) => r.url().endsWith(url) && r.request().method() === 'POST');
+	return { release, done };
+}
+
+// Each new-record kind with its own fresh baseline: medication has none, a diagnosis and an allergy start
+// with choices already set. A late edit must survive the reset on top of that baseline.
+for (const [button, kind, label, field, word] of [
+	['Medicación', 'medication', 'Medicamento o suplemento', 'name', 'Medicine'],
+	['Diagnóstico', 'condition', 'Diagnóstico', 'text', 'Condition'],
+	['Alergia', 'allergy', 'Sustancia', 'substance', 'Allergen']
+] as const) {
+	test(`a new ${kind} typed while the save is on its way stays in the form`, async ({ page }) => {
+		await page.goto('/timeline?lang=es');
+		const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
+		const open = card.getByRole('button', { name: 'Añadir a mano' });
+		const dialog = page.getByRole('dialog');
+		const kinds = dialog.getByRole('group', { name: 'Qué añadir' });
+		const name = dialog.getByLabel(label, { exact: true });
+		const save = dialog.getByRole('button', { name: 'Guardar', exact: true });
+
+		// control: with nothing typed during the save, the form resets and the dialog closes
+		await open.click();
+		await kinds.getByRole('button', { name: button }).click();
+		await name.fill(`Synthetic ${word} Control`);
+		let done = page.waitForResponse((r) => r.url().endsWith(`/api/profiles/lucia/records/${kind}`) && r.request().method() === 'POST');
+		await save.click();
+		expect((await done).ok()).toBe(true);
+		await expect(dialog).toBeHidden();
+
+		await open.click();
+		await kinds.getByRole('button', { name: button }).click();
+		await name.fill(`Synthetic ${word} One`);
+		const hold = await holdPost(page, kind);
+		try {
+			await save.click();
+			await expect(save).toBeDisabled();
+			await name.fill(`Synthetic ${word} Two`);
+		} finally {
+			hold.release();
+		}
+		expect((await hold.done).ok()).toBe(true);
+		await expect(save).toBeEnabled();
+		// the late edit is kept as a new draft of the same kind, and the first record is stored as sent
+		await expect(dialog).toBeVisible();
+		await expect(kinds.getByRole('button', { name: button })).toHaveAttribute('aria-pressed', 'true');
+		await expect(name).toHaveValue(`Synthetic ${word} Two`);
+		const names = await storedNames(page, kind, field);
+		expect(names).toContain(`Synthetic ${word} One`);
+		expect(names).toContain(`Synthetic ${word} Control`);
+		expect(names).not.toContain(`Synthetic ${word} Two`);
+	});
+}
+
+test('on the medications screen a name typed while the save is on its way stays in the open form', async ({ page }) => {
+	await page.goto('/drug-check?lang=es');
+	const current = page.locator('section[aria-labelledby="med-current"]');
+	const form = current.getByRole('form', { name: 'Añadir a mano' });
+	const name = form.getByLabel('Medicamento o suplemento');
+	const save = form.getByRole('button', { name: 'Guardar', exact: true });
+
+	await current.getByRole('button', { name: 'Añadir a mano' }).click();
+	await name.fill('Synthetic Screen Medicine One');
+	const hold = await holdPost(page, 'medication');
 	try {
 		await save.click();
 		await expect(save).toBeDisabled();
-		await name.fill('Synthetic Medicine Two');
+		await name.fill('Synthetic Screen Medicine Two');
 	} finally {
-		release();
+		hold.release();
 	}
-	expect((await done).ok()).toBe(true);
+	expect((await hold.done).ok()).toBe(true);
 	await expect(save).toBeEnabled();
-	// the late edit is kept as a new draft, and the first medicine is stored as sent
-	await expect(dialog).toBeVisible();
-	await expect(name).toHaveValue('Synthetic Medicine Two');
-	const names = (await meds(page)).map((m) => m.detail.name);
-	expect(names).toContain('Synthetic Medicine One');
-	expect(names).toContain('Synthetic Medicine Control');
-	expect(names).not.toContain('Synthetic Medicine Two');
+	await expect(form).toBeVisible();
+	await expect(name).toHaveValue('Synthetic Screen Medicine Two');
+	await expect(current.locator('.medrow', { hasText: 'Synthetic Screen Medicine One' })).toHaveCount(1);
+	await page.unroute('**/api/profiles/lucia/records/medication');
+
+	// control: saving the kept draft with nothing typed after it closes the form as before
+	await save.click();
+	await expect(form).toBeHidden();
+	await expect(current.locator('.medrow', { hasText: 'Synthetic Screen Medicine Two' })).toHaveCount(1);
 });
 
 for (const [lang, width] of [['en', 390], ['es', 390], ['en', 1920]] as const) {
