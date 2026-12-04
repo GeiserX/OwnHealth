@@ -724,7 +724,7 @@ fn member_fields_schema() -> Value {
     let documents = json!({
         "type": "array", "maxItems": family::MAX_DOCUMENT_CHANGES, "uniqueItems": true,
         "items": {"type": "string", "minLength": 1, "maxLength": 64},
-        "description": "Document IDs or doc_id handles from the selected profile. The proposer and reviewer must be able to open each file. For a shared relative (ancestor_record), attach takes evidence IDs from get_family_history view staged_evidence, and detach takes the evidence IDs listed on that relative's member record."
+        "description": "Document IDs or doc_id handles from the selected profile. The proposer and reviewer must be able to open each file. For an ancestor_record relative, attach takes evidence IDs from get_family_history view staged_evidence, and detach takes the evidence IDs listed on that relative's member record."
     });
     json!({
         "type": "object",
