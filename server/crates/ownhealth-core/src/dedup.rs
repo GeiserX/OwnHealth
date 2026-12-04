@@ -575,18 +575,44 @@ pub async fn link_observation(
     Ok(())
 }
 
-/// Level 3 for a fact a person types by hand: the current rows of the profile that already hold this
-/// exact entry, oldest first. The same instant and precision, value, comparator, unit, method, range
-/// and flag. Nothing here is a "maybe": a date-only entry matches only a date-only row stored at the
-/// same instant, and an entry that adds a range, a flag or a note-worthy difference is a new fact. The
-/// caller keeps only the rows it may read.
+/// The transaction lock a hand entry takes before it looks for a stored copy of itself: two identical
+/// entries saved at once are then checked one after the other. Released at commit or rollback.
+pub async fn lock_manual_entry(conn: &mut PgConnection, profile_id: Uuid, alias_group: &str) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('manual-observation:' || $1::text || ':' || $2, 0))")
+        .bind(profile_id)
+        .bind(alias_group)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Level 3 for a fact a person types by hand: the current hand-entered rows of the profile that already
+/// hold this exact entry, oldest first. The same instant and precision, value, comparator, unit, method,
+/// range and flag. Nothing here is a "maybe", so:
+/// - an entry with no time (precision `date`, or a midnight UTC instant with no stated precision) is
+///   never matched: two results on one day can be two readings, which is the level-3 rule
+///   (`collection_time_unknown` in [`match_observation`]);
+/// - a row that carries a `document_id` (an imported fact, or a hand correction of one) is never
+///   matched, so retracting a document can never take a hand-typed entry with it.
+///
+/// Call it inside the transaction that will store the entry: it takes a transaction lock on the
+/// profile and alias group, so two identical entries sent at once are checked one after the other.
+/// The caller keeps only the rows it may read.
 pub async fn same_manual_observations(
     conn: &mut PgConnection,
     obs: &ObservationIn,
     precision: &str,
 ) -> Result<Vec<crate::observations::Observation>> {
+    let midnight = obs.effective_at.with_timezone(&Utc).time() == chrono::NaiveTime::MIN;
+    if precision == crate::observations::EffectivePrecision::Date.as_str()
+        || (precision == crate::observations::EffectivePrecision::Unspecified.as_str() && midnight)
+    {
+        return Ok(Vec::new());
+    }
+    lock_manual_entry(&mut *conn, obs.profile_id, &obs.alias_group).await?;
     Ok(sqlx::query_as(
         "select * from observation where profile_id = $1 and alias_group = $2 and status = 'current' \
+           and document_id is null \
            and category = $3 and effective_at = $4 and effective_precision = $5 \
            and value_num is not distinct from $6 \
            and (value_num is not null or lower(btrim(printed_value)) = lower(btrim($7))) \
