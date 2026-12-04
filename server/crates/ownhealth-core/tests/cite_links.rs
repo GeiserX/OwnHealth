@@ -35,16 +35,22 @@ fn run_in(cwd: Option<&Path>, args: &[&str], bin: Option<&Path>) -> Output {
         .expect("bash runs scripts/cite-links.sh")
 }
 
-/// The https links of one text, read as the script reads them (`grep -o`, left to right): a link ends
-/// at white space, a quote, a backtick or one of `, ] } < > |`, and loses a trailing `.` or `)`.
+/// The https links of one text, read left to right using the script's delimiters.
+/// A bracketed host keeps its closing bracket. A trailing period or parenthesis is removed.
 fn links(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(i) = rest.find("https://") {
         let tail = &rest[i..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || "\"'`,]}<>|".contains(c))
-            .unwrap_or(tail.len());
+        let delimiter = |c: char| c.is_whitespace() || "\"'`,]}<>|".contains(c);
+        let head = tail
+            .strip_prefix("https://[")
+            .and_then(|host| {
+                let end = host.find(|c| c == '[' || delimiter(c))?;
+                (end > 0 && host.as_bytes()[end] == b']').then_some("https://[".len() + end + 1)
+            })
+            .unwrap_or(0);
+        let end = tail[head..].find(delimiter).map_or(tail.len(), |i| head + i);
         out.push(tail[..end].trim_end_matches(['.', ')']).to_string());
         rest = &tail[end..];
     }
@@ -334,6 +340,55 @@ fn fhir_bases_in_a_multiline_flow_list_are_checked_at_their_metadata() {
     assert_eq!(
         std::fs::read_to_string(asked).expect("curl calls"),
         "https://fhir.example/r4/metadata\nhttps://reg.example/\nhttps://sandbox.example/r4/metadata\n"
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn ipv6_hosts_keep_their_bracket_in_citations_and_fhir_flow_lists() {
+    let tree = tempfile::tempdir().expect("tempdir");
+    let dir = tree.path();
+    std::fs::write(
+        dir.join("connectors.yaml"),
+        "acme:\n  servers: [\n    'https://[2001:db8::1]:8443/r4',\n    'https://[2001:db8::2]']\n  registration: https://reg.example/\n",
+    )
+    .expect("connectors");
+    std::fs::write(dir.join("sources.md"), "Source: <https://[2001:db8::3]/source>\n").expect("sources");
+    let dir_arg = dir.to_str().expect("utf-8 path");
+    let listed = run(&["--list", dir_arg], None);
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let bin = dir.join("bin");
+    let asked = dir.join("asked");
+    fhir_curl(&bin, &asked);
+    run(&[dir_arg], Some(&bin));
+    assert_eq!(
+        (
+            std::str::from_utf8(&listed.stdout).expect("listed links"),
+            std::fs::read_to_string(asked).expect("curl calls").as_str(),
+        ),
+        (
+            "https://[2001:db8::1]:8443/r4\nhttps://[2001:db8::2]\nhttps://[2001:db8::3]/source\nhttps://reg.example/\n",
+            "https://[2001:db8::1]:8443/r4/metadata\nhttps://[2001:db8::2]/metadata\nhttps://[2001:db8::3]/source\nhttps://reg.example/\n",
+        ),
+    );
+}
+
+#[test]
+fn a_flow_list_on_the_line_after_servers_is_checked_at_its_metadata() {
+    let tree = tempfile::tempdir().expect("tempdir");
+    let dir = tree.path();
+    std::fs::write(
+        dir.join("connectors.yaml"),
+        "acme:\n  servers:\n    # production\n    [https://fhir.example/r4]\n  registration: https://reg.example/\n",
+    )
+    .expect("connectors");
+    let bin = dir.join("bin");
+    let asked = dir.join("asked");
+    fhir_curl(&bin, &asked);
+    let out = run(&[dir.to_str().expect("utf-8 path")], Some(&bin));
+    assert_eq!(
+        std::fs::read_to_string(asked).expect("curl calls"),
+        "https://fhir.example/r4/metadata\nhttps://reg.example/\n"
     );
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
 }
