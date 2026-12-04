@@ -10,6 +10,7 @@
 - **Exact reference bounds.** Manual observation requests preserve the decimal digits of numeric bounds sent as JSON numbers or strings.
 - **Bound results in assistant trends.** Histories of bounds or text stay visible as raw points. Longer mixed trends list bound results alongside the averages.
 - **Printed values and ranges.** Manual entry keeps the value text as typed and carries a range changed during a save into the next draft.
+- **Exact JSON numbers.** The server now parses JSON numbers at full precision (serde_json `arbitrary_precision`), so stored numbers keep the digits they were saved with.
 
 ## 1.0.3 (2026-12-03)
 
