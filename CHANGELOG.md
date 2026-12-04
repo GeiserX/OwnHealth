@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Assistant trends follow reading time within a day.** When a day has several readings, the MCP trend change and direction now follow the order they were taken, as the web chart does.
+- **Apple Health citations.** Assistants see the exports that supplied each day’s wearable readings. A day that combines readings from several exports cites each contributing export.
+- **Record status labels.** The timeline and Records show a diagnosis in relapse or recurrence. Records and Medications show inactive and resolved allergies in the reader’s language.
+- **Keep typing while a record saves.** New typing stays in the next draft on the timeline, Medications, and Import & review. The medication type and stopped controls wait for the save to finish.
+- **Repeated timed entries.** Saving the same timed observation again adds a source to the existing reading. A different LOINC code, test name, or range keeps its own row.
+- **Exact reference bounds.** Manual observation requests preserve the decimal digits of numeric bounds sent as JSON numbers or strings.
+- **Bound results in assistant trends.** Histories of bounds or text stay visible as raw points. Longer mixed trends list bound results alongside the averages.
+- **Printed values and ranges.** Manual entry keeps the value text as typed and carries a range changed during a save into the next draft.
+
 ## 1.0.3 (2026-12-03)
 
 This release adds care plans, expands lab entry and family history, and lets assistants read more records and propose changes for review. Upgrade in place. From 1.0.0, 1.0.1 or 1.0.2, take a backup, then set `admin` and `app` to `drumsergio/ownhealth:1.0.3` and `ocr` to `drumsergio/ownhealth:1.0.3-ocr` ([UPGRADING.md](UPGRADING.md#every-upgrade)). From 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) first, with these tags. 1.0 needs the secrets key and the keyring folder before it starts. Eight migrations (`1300_…` to `1380_…`) run automatically on start in the `admin` service. They add tables and columns, and one widens the allowed review kinds. The migrations preserve existing data. Passwords, passkeys, access tokens and OAuth connections keep working.
