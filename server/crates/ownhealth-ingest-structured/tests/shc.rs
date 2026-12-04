@@ -1194,3 +1194,210 @@ async fn two_forms_of_one_card_stored_at_once_share_a_document() -> R {
     assert_eq!(n, 1, "two forms of one card stored at once made {n} documents");
     Ok(())
 }
+
+const ISS_B: &str = "https://issuer.labsur.example";
+const HOST_B: &str = "issuer.labsur.example";
+
+/// Issuer `ISS` on loopback `port` and `ISS_B` on `port_b`.
+fn two_issuers(port: u16, port_b: u16) -> impl Fn(&str) -> (String, Egress) + Send + Sync {
+    move |url: &str| {
+        let local = |rest: &str, port: u16| {
+            (
+                format!("http://127.0.0.1:{port}{rest}"),
+                Egress {
+                    allow_private: true,
+                    https_only: false,
+                    ..Egress::connector()
+                },
+            )
+        };
+        match (url.strip_prefix(ISS), url.strip_prefix(ISS_B)) {
+            (Some(rest), _) => local(rest, port),
+            (_, Some(rest)) => local(rest, port_b),
+            _ => shc::public(url),
+        }
+    }
+}
+
+/// Alex's card with a shared grandfather who died in `died`. Both signers below write the same
+/// Patient identifier and the same FamilyMemberHistory id.
+fn family_card(died: &str) -> Value {
+    json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"fullUrl": "resource:0", "resource": {"resourceType": "Patient",
+            "identifier": [{"system": "urn:synthetic-shared-mrn", "value": "synthetic-alex"}],
+            "name": [{"family": "Rivera", "given": ["Alex"]}], "birthDate": "1979-05-14"}},
+        {"fullUrl": "resource:1", "resource": {"resourceType": "FamilyMemberHistory",
+            "id": "synthetic-shared-relative", "status": "completed",
+            "patient": {"reference": "resource:0"}, "deceasedDate": died,
+            "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}}}
+    ]})
+}
+
+/// Two verified cards from two signers that reuse one Patient identifier and one resource id are
+/// two issuers: the second card never corrects the relative the first card shared. An unsigned FHIR
+/// file with the same identifier and id proves no signer, so it never matches the card either. A
+/// repeat of the first card stays a duplicate.
+#[tokio::test]
+async fn two_signers_reusing_a_patient_identifier_and_resource_id_never_change_each_others_relative() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let (k, k_b) = (test_key(7), test_key(9));
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let (port_b, _) = site(json!({"keys": [k_b.jwk]}), None).await?;
+    let route = two_issuers(port, port_b);
+    let approved = [HOST.to_string(), HOST_B.to_string()];
+    let receive = async |tx: &mut sqlx::PgConnection, text: &str| -> anyhow::Result<shc::Imported> {
+        let input = shc::read(text.as_bytes())?;
+        let received = Received {
+            bytes: text.as_bytes(),
+            filename: None,
+            input: &input,
+            approved: &approved,
+        };
+        match shc::receive(tx, &env.blobs, &profile, &received, &route, now()).await? {
+            Outcome::Imported(got) => Ok(got),
+            other => anyhow::bail!("not imported: {other:?}"),
+        }
+    };
+    let card_a = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, family_card("1951"))))
+    );
+    let first = receive(&mut tx, &card_a).await?;
+    assert_eq!(first.cards[0].iss, ISS);
+    assert_eq!(
+        (first.summary.accepted, first.summary.queued),
+        (1, 0),
+        "{:?}",
+        first.summary
+    );
+    let link = ownhealth_core::family::list(&mut tx, profile.id, true)
+        .await?
+        .pop()
+        .expect("the first card's relative");
+    assert!(link.ancestor_id.is_some(), "the card shares its relative");
+
+    let card_b = format!(
+        "shc:/{}",
+        digits(&card(&k_b, &payload_of(ISS_B, day(-20), None, family_card("1960"))))
+    );
+    let second = receive(&mut tx, &card_b).await?;
+    assert_eq!(second.cards[0].iss, ISS_B);
+    let supersedes: Vec<Value> =
+        sqlx::query_scalar("select payload->'supersedes' from review_item where document_id = $1 and status = 'open'")
+            .bind(second.document_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    assert!(
+        !supersedes.contains(&json!(link.id)),
+        "the second signer's card would correct the first signer's relative: {:?}",
+        second.summary
+    );
+
+    let unsigned = serde_json::to_vec(&family_card("1970"))?;
+    let file = common::store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &unsigned,
+        "unsigned.json",
+        "application/fhir+json",
+    )
+    .await?;
+    let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &env.blobs, file).await?;
+    let supersedes: Vec<Value> =
+        sqlx::query_scalar("select payload->'supersedes' from review_item where document_id = $1 and status = 'open'")
+            .bind(file)
+            .fetch_all(&mut *tx)
+            .await?;
+    assert!(
+        !supersedes.contains(&json!(link.id)),
+        "an unsigned file would correct the signed card's relative: {summary:?}"
+    );
+
+    let unchanged = ownhealth_core::family::get(&mut tx, link.id)
+        .await?
+        .expect("the first card's relative");
+    assert_eq!(unchanged.ancestor_revision, link.ancestor_revision);
+    assert_eq!(unchanged.death_date.as_deref(), Some("1951"));
+
+    let repeat = receive(&mut tx, &card_a).await?;
+    assert_eq!(repeat.document_id, first.document_id);
+    assert_eq!(
+        (repeat.summary.accepted, repeat.summary.queued),
+        (0, 0),
+        "{:?}",
+        repeat.summary
+    );
+    Ok(())
+}
+
+/// A card stored before migration 1393 has the document's `fhir_issuer` flag as the unsigned key of
+/// its bundle. The upgrade gives its bundle the same signer-scoped issuer the importer now records,
+/// so a repeat of the card from its signer still matches it and another signer's card never does.
+#[tokio::test]
+async fn the_upgrade_scopes_a_stored_cards_issuer_by_its_signer_as_the_importer_does() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let bundle = family_card("1951");
+    let text = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, bundle.clone())))
+    );
+    let input = shc::read(text.as_bytes())?;
+    let approved = [HOST.to_string()];
+    let received = Received {
+        bytes: text.as_bytes(),
+        filename: None,
+        input: &input,
+        approved: &approved,
+    };
+    let Outcome::Imported(got) = shc::receive(&mut tx, &env.blobs, &profile, &received, &local(port), now()).await?
+    else {
+        panic!("not imported");
+    };
+    let imported: Option<String> = sqlx::query_scalar("select issuer from fhir_bundle_issuer where document_id = $1")
+        .bind(got.document_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(imported.is_some(), "the importer recorded no issuer for the card");
+    // What a release before 1393 stored: the bundle's own key, with no signer.
+    let entries = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?.entries;
+    sqlx::query(
+        "update document set flags = flags || jsonb_build_object('fhir_issuer', cast($1 as text)) where id = $2",
+    )
+    .bind(ownhealth_ingest_structured::fhir::issuer_key(&entries))
+    .bind(got.document_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    sqlx::raw_sql(
+        "drop table fhir_bundle_issuer;
+         alter table family_ancestor_revision drop column received_src_id;
+         delete from schema_migrations where version = 1393",
+    )
+    .execute(&env.db.pool)
+    .await?;
+    let applied = ownhealth_core::migrate::migrate(&env.db.pool, &ownhealth_core::migrate::embedded()?).await?;
+    assert_eq!(applied, vec![1393]);
+    let upgraded: Option<Option<String>> =
+        sqlx::query_scalar("select issuer from fhir_bundle_issuer where document_id = $1")
+            .bind(got.document_id)
+            .fetch_optional(&env.db.pool)
+            .await?;
+    assert_eq!(
+        upgraded,
+        Some(imported),
+        "the upgrade's issuer is not the signer-scoped one"
+    );
+    Ok(())
+}

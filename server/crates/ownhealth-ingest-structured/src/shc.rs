@@ -1153,7 +1153,8 @@ pub async fn store(
         let file = fhir::read(&bundle, false)?;
         let key = format!("shc-{}", &hex::encode(Sha256::digest(jws.as_bytes()))[..16]);
         let label = format!("SMART Health Card · {}", card.host);
-        let (one, who) = fhir::import_read(&mut *conn, &file, profile, document_id, &key, &label).await?;
+        let (one, who) =
+            fhir::import_read(&mut *conn, &file, profile, document_id, &key, &label, Some(&card.iss)).await?;
         summary.accepted += one.accepted;
         summary.queued += one.queued;
         summary.skipped += one.skipped;

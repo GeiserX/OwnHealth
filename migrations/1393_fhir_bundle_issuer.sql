@@ -9,40 +9,37 @@ create table fhir_bundle_issuer (
   primary key (document_id, bundle_key)
 );
 
--- Single-bundle files keep the issuer their document recorded. A multi-card file's issuer per card
--- is unknown, so its bundles only match themselves until a card is imported again.
+-- Each bundle a stored FHIR document cites, from its facts and from its review items. An item held
+-- without a projection stores `src.import_ref` alone, with no `src.kind`.
+-- A file keeps the issuer its document recorded. A SMART Health Card's issuer is its verified signer
+-- with that key, as `fhir::signed_issuer_key` computes it: first 16 hex digits of the SHA-256 of
+-- `signed:<iss>|<key>`. A file of several cards does not say which card the recorded key came from,
+-- so its bundles name no issuer and match only themselves until a card is imported again.
 insert into fhir_bundle_issuer (document_id, bundle_key, issuer)
 select distinct d.id, regexp_replace(refs.import_ref, '/[^/]+/[^/]+$', ''),
-       case when jsonb_typeof(d.flags->'shc') = 'array' and jsonb_array_length(d.flags->'shc') > 1
-            then null else d.flags->>'fhir_issuer' end
+       case when jsonb_typeof(d.flags->'shc') <> 'array' or d.flags->'shc' is null
+              then d.flags->>'fhir_issuer'
+            when jsonb_array_length(d.flags->'shc') = 1 and d.flags->'shc'->0->>'iss' is not null
+              then left(encode(sha256(convert_to(
+                     'signed:' || (d.flags->'shc'->0->>'iss') || '|' || coalesce(d.flags->>'fhir_issuer', ''),
+                     'UTF8')), 'hex'), 16)
+       end
 from document d
 join (
   select s.document_id, s.import_ref from src s
   where s.kind = 'fhir_import' and s.document_id is not null and s.import_ref like '%/%/%'
   union
   select r.document_id, r.payload->'src'->>'import_ref' from review_item r
-  where r.document_id is not null and r.payload->'src'->>'kind' = 'fhir_import'
+  where r.document_id is not null and r.kind in ('candidate_row', 'fhir_unmapped')
+    and coalesce(r.payload->'src'->>'kind', 'fhir_import') = 'fhir_import'
     and r.payload->'src'->>'import_ref' like '%/%/%'
 ) refs on refs.document_id = d.id
 where d.flags ? 'fhir_issuer'
 on conflict do nothing;
 
--- The resource a shared relative's revision received, and the source that sent it. A revision that
--- received nothing (a person's correction) no longer repeats an earlier revision's resource, so a
--- repeat is compared with what the same issuer last sent for the same resource.
+-- The source that sent the resource a shared relative's revision received. A revision that received
+-- nothing (a person's correction) names none, so a repeat is compared with what the same issuer last
+-- sent. A revision stored before this column keeps its resource with no source: nothing here can say
+-- who sent it, so a later file that matches that relative goes to review.
 alter table family_ancestor_revision add column received_src_id text references src on delete set null;
 create index on family_ancestor_revision (received_src_id);
--- A correction that cites a FHIR source and holds another resource than its parent received it.
-update family_ancestor_revision r set received_src_id = r.src_id
-from src s, family_ancestor_revision p
-where s.id = r.src_id and s.kind = 'fhir_import' and p.id = r.previous_id
-  and r.received_fhir is not null and r.received_fhir is distinct from p.received_fhir;
--- A relative's first revision received its resource with the link the import created.
-update family_ancestor_revision r set received_src_id = (
-  select m.src_id from family_member m join src s on s.id = m.src_id
-  where m.ancestor_id = r.ancestor_id and s.kind = 'fhir_import'
-  order by m.recorded_at, m.id limit 1)
-where r.previous_id is null and r.received_fhir is not null;
--- What is left was carried forward from an earlier revision.
-update family_ancestor_revision set received_fhir = null
-where received_fhir is not null and received_src_id is null;

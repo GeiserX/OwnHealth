@@ -264,7 +264,7 @@ pub(crate) async fn import_fhir_for_profile(
     let ndjson = mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson");
     let file = read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?;
     let key = file.bundle_id.clone().unwrap_or_else(|| format!("doc-{}", &sha[..12]));
-    let (summary, identity) = import_read(conn, &file, &profile, document_id, &key, "FHIR").await?;
+    let (summary, identity) = import_read(conn, &file, &profile, document_id, &key, "FHIR", None).await?;
     mark_imported(conn, document_id, &summary, Some(&identity)).await?;
     Ok(summary)
 }
@@ -512,6 +512,7 @@ pub(crate) async fn import_pull_with_identity(
         &label,
         file.labelled_bundles,
         Some(pull),
+        None,
     )
     .await?;
     if tally.unprojected > 0 {
@@ -562,13 +563,15 @@ pub async fn import_resources(
         label,
         0,
         None,
+        None,
     )
     .await?;
     Ok((summary, identity))
 }
 
 /// [`import_resources`] for a file [`read`] as FHIR: a Bundle labelled sensitive makes the document
-/// sensitive, though it holds no entry.
+/// sensitive, though it holds no entry. `signer` is the verified `iss` of a SMART Health Card: its
+/// resources' issuer is that signer ([`signed_issuer_key`]), never what the bundle says alone.
 pub async fn import_read(
     conn: &mut PgConnection,
     file: &Read,
@@ -576,6 +579,7 @@ pub async fn import_read(
     document_id: Uuid,
     bundle_key: &str,
     label: &str,
+    signer: Option<&str>,
 ) -> Result<(ImportSummary, String)> {
     let (summary, identity, _) = import_with(
         conn,
@@ -587,6 +591,7 @@ pub async fn import_read(
         label,
         file.labelled_bundles,
         None,
+        signer,
     )
     .await?;
     Ok((summary, identity))
@@ -605,6 +610,7 @@ async fn import_with(
     label: &str,
     labelled_bundles: i64,
     pull: Option<Pull<'_>>,
+    signer: Option<&str>,
 ) -> Result<(ImportSummary, String, Tally)> {
     if let Some(e) = entries
         .iter()
@@ -664,7 +670,10 @@ async fn import_with(
     }
 
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
-    let issuer = issuer_key(entries);
+    let issuer = match signer {
+        Some(iss) => Some(signed_issuer_key(iss, entries)),
+        None => issuer_key(entries),
+    };
     sqlx::query(
         "update document set flags = flags || jsonb_build_object('fhir_issuer', cast($1 as text)) where id = $2",
     )
@@ -751,6 +760,22 @@ impl<'a> Index<'a> {
 
 /// Who issued these resource ids, as a short hash, or None when the file does not say.
 pub fn issuer_key(entries: &[Entry]) -> Option<String> {
+    unsigned_issuer(entries).map(|k| short_hash(&k))
+}
+
+/// The issuer of a verified SMART Health Card's resources: its signer `iss`, then what the bundle
+/// says ([`issuer_key`]). Two signers that reuse a Patient identifier and a resource id stay two
+/// issuers, and a signed card never matches an unsigned file, which proves no signer. Migration
+/// 1393 computes the same key for the cards stored before it: keep the two in step.
+pub fn signed_issuer_key(iss: &str, entries: &[Entry]) -> String {
+    short_hash(&format!("signed:{iss}|{}", issuer_key(entries).unwrap_or_default()))
+}
+
+fn short_hash(key: &str) -> String {
+    hex::encode(Sha256::digest(key.as_bytes()))[..16].to_string()
+}
+
+fn unsigned_issuer(entries: &[Entry]) -> Option<String> {
     let patient = entries
         .iter()
         .find(|e| e.resource.get("resourceType").and_then(Value::as_str) == Some("Patient"))
@@ -786,7 +811,7 @@ pub fn issuer_key(entries: &[Entry]) -> Option<String> {
     {
         key = Some(format!("patient:{}", py::py_str(Some(id))));
     }
-    key.map(|k| hex::encode(Sha256::digest(k.as_bytes()))[..16].to_string())
+    key
 }
 
 struct Run<'a> {
@@ -913,11 +938,23 @@ impl Run<'_> {
             false,
         )
         .await?;
+        // A relative from a source that names no issuer, on either side, may be this issuer's own:
+        // a person decides instead of a second relative being added.
+        let unattributed = table == family::TABLE
+            && existing
+                .iter()
+                .any(|version| !version.same_issuer && (self.issuer.is_none() || version.issuer_unknown));
         // the issuer's own versions decide first: another issuer's copy never hides its update
         let best = existing
             .into_iter()
             .filter(|version| version.same_issuer || version.same_json)
             .min_by_key(|version| (!version.same_issuer, !version.same_json));
+        if unattributed && best.is_none() {
+            checks.push(Check {
+                detail: Some("an earlier file that names no issuer holds this relative".into()),
+                ..Check::fail("issuer_unknown", "conflict")
+            });
+        }
         if let Some(version) = &best
             && !version.same_json
         {
