@@ -2604,3 +2604,151 @@ async fn the_upgrade_finds_the_bundle_of_a_resource_id_with_a_slash() -> R {
     assert_eq!(rows(env.db.pool.clone()).await?, imported);
     Ok(())
 }
+
+/// The bundle keys of `doc`, with their issuers.
+async fn bundle_issuers(pool: &sqlx::PgPool, doc: Uuid) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    Ok(
+        sqlx::query_as("select bundle_key, issuer from fhir_bundle_issuer where document_id = $1 order by bundle_key")
+            .bind(doc)
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
+/// A release before 1.1 kept a `/` in a Bundle.id and in a resource id at once:
+/// `legacy/FamilyMemberHistory/section/FamilyMemberHistory/original` is resource `original` of
+/// bundle `legacy/FamilyMemberHistory/section`. The upgrade keeps that whole bundle key, so a later
+/// relative from the same issuer whose id is `section/FamilyMemberHistory/original` is not taken
+/// for a new version of the stored relative: a person decides, and nothing is replaced.
+#[tokio::test]
+async fn the_upgrade_keeps_the_whole_bundle_key_when_bundle_and_resource_ids_hold_slashes() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-legacy-issuer";
+    // A database 1393 upgrades holds no shared relative (1381 ships with it): the profile's own.
+    let unshared = |died: &str| {
+        let mut r = shared_card_relative(died);
+        r.as_object_mut().expect("the relative").shift_remove("meta");
+        r
+    };
+    let mut original = unshared("1951");
+    original["id"] = json!("original");
+    let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[&original]).await?;
+    bundle["id"] = json!("legacy/FamilyMemberHistory/section");
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&bundle)?,
+        "legacy.json",
+        JSON,
+    )
+    .await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!(summary.accepted, 1, "{summary:?}");
+    let alex = fam.profile("alex");
+    let link = ownhealth_core::family::list(&mut tx, alex, true)
+        .await?
+        .pop()
+        .expect("the relative");
+    tx.commit().await?;
+    let imported = bundle_issuers(&env.db.pool, doc).await?;
+    assert_eq!(imported.len(), 1, "{imported:?}");
+    assert_eq!(imported[0].0, "legacy/FamilyMemberHistory/section");
+    assert!(imported[0].1.is_some(), "{imported:?}");
+
+    upgrade_from_1391(&env.db.pool).await?;
+    assert_eq!(
+        bundle_issuers(&env.db.pool, doc).await?,
+        imported,
+        "the upgrade cut the bundle key short"
+    );
+
+    let mut tx = env.tx().await?;
+    let mut other = unshared("1960");
+    other["id"] = json!("section/FamilyMemberHistory/original");
+    let later = issued_bundle(&mut tx, &fam, issuer, &[&other]).await?;
+    let file = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&later)?,
+        "later.json",
+        JSON,
+    )
+    .await?;
+    let summary = import_fhir(&mut tx, &env.blobs, file).await?;
+    let held = items(&mut tx, file, Some("fhir_unmapped")).await?;
+    assert!(
+        held.iter().all(|item| item.payload["supersedes"] != json!(link.id)),
+        "a later relative would replace the legacy one: {summary:?}"
+    );
+    let unchanged = ownhealth_core::family::get(&mut tx, link.id)
+        .await?
+        .expect("the legacy relative");
+    assert_eq!(unchanged.death_date.as_deref(), Some("1951"));
+    assert_eq!(unchanged.status, "current");
+    Ok(())
+}
+
+/// Released importers held a resource of any string type, `careplan` too, and one with no id (its
+/// reference ends in a hash of its JSON). The upgrade gives each bundle its whole key from the stored
+/// resource. A reference whose end the upgrade cannot match exactly to its resource (here an id that
+/// is a JSON object) gets no row, so its issuer is unknown, and the upgrade never stops on it.
+#[tokio::test]
+async fn the_upgrade_never_stops_on_a_held_resource_of_an_unusual_shape() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut docs = Vec::new();
+    for (n, resource) in [
+        json!({"resourceType": "careplan", "id": "synthetic-lower", "status": "active"}),
+        json!({"resourceType": "CarePlan", "status": "active", "intent": "plan",
+               "subject": {"reference": "Patient/alex-rivera"}}),
+        json!({"resourceType": "CarePlan", "id": {"value": "synthetic-object"}, "status": "active"}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut bundle = issued_bundle(&mut tx, &fam, "urn:synthetic-shape-issuer", &[resource]).await?;
+        bundle["id"] = json!(format!("legacy/shape/{n}"));
+        let doc = store_doc(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            &serde_json::to_vec(&bundle)?,
+            &format!("shape-{n}.json"),
+            JSON,
+        )
+        .await?;
+        let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+        assert_eq!((summary.accepted, summary.queued), (0, 1), "{n}: {summary:?}");
+        docs.push(doc);
+    }
+    tx.commit().await?;
+    let mut imported = Vec::new();
+    for doc in &docs {
+        let rows = bundle_issuers(&env.db.pool, *doc).await?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].1.is_some(), "{rows:?}");
+        imported.push(rows);
+    }
+
+    upgrade_from_1391(&env.db.pool).await?;
+    assert_eq!(
+        bundle_issuers(&env.db.pool, docs[0]).await?,
+        imported[0],
+        "lowercase type"
+    );
+    assert_eq!(bundle_issuers(&env.db.pool, docs[1]).await?, imported[1], "no id");
+    assert_eq!(
+        bundle_issuers(&env.db.pool, docs[2]).await?,
+        vec![],
+        "an id the upgrade cannot match must leave the issuer unknown"
+    );
+    Ok(())
+}

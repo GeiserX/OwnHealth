@@ -1347,7 +1347,7 @@ async fn the_upgrade_scopes_a_stored_cards_issuer_by_its_signer_as_the_importer_
     let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
     let k = test_key(7);
     let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
-    let bundle = family_card("1951");
+    let bundle = unshared(family_card("1951"));
     let text = format!(
         "shc:/{}",
         digits(&card(&k, &payload_of(ISS, day(-30), None, bundle.clone())))
@@ -1410,6 +1410,17 @@ fn keyless_family_card(died: &str) -> Value {
         .as_object_mut()
         .expect("the Patient")
         .shift_remove("identifier");
+    bundle
+}
+
+/// `bundle` with its relative kept on the profile instead of shared. Shared relatives (migration
+/// 1381) ship in the same release as 1393, so a database 1393 upgrades holds none: an upgrade
+/// fixture holds a profile's own relative, which keeps the resource it received with its source.
+fn unshared(mut bundle: Value) -> Value {
+    bundle["entry"][1]["resource"]
+        .as_object_mut()
+        .expect("the relative")
+        .shift_remove("meta");
     bundle
 }
 
@@ -1489,6 +1500,82 @@ async fn one_signers_cards_without_a_patient_key_never_change_each_others_relati
     Ok(())
 }
 
+/// Two of one signer's cards whose bundles say nothing about whose resources they are can hold the
+/// same relative JSON about two people. The second card's relative is never dropped as a copy of the
+/// first card's: a person decides. A repeat of the first card is still a duplicate.
+#[tokio::test]
+async fn one_signers_keyless_cards_with_identical_relatives_send_the_second_to_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let route = local(port);
+    let approved = [HOST.to_string()];
+    let receive = async |tx: &mut sqlx::PgConnection, text: &str| -> anyhow::Result<shc::Imported> {
+        let input = shc::read(text.as_bytes())?;
+        let received = Received {
+            bytes: text.as_bytes(),
+            filename: None,
+            input: &input,
+            approved: &approved,
+        };
+        match shc::receive(tx, &env.blobs, &profile, &received, &route, now()).await? {
+            Outcome::Imported(got) => Ok(got),
+            other => anyhow::bail!("not imported: {other:?}"),
+        }
+    };
+    let card_a = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, keyless_family_card("1951"))))
+    );
+    let first = receive(&mut tx, &card_a).await?;
+    assert_eq!(
+        (first.summary.accepted, first.summary.queued),
+        (1, 0),
+        "{:?}",
+        first.summary
+    );
+
+    // Another envelope from the same signer, with the very same resources.
+    let card_b = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-20), None, keyless_family_card("1951"))))
+    );
+    let second = receive(&mut tx, &card_b).await?;
+    assert_ne!(second.document_id, first.document_id);
+    assert_eq!(
+        (second.summary.accepted, second.summary.queued),
+        (0, 1),
+        "the second card's relative was dropped as a copy: {:?}",
+        second.summary
+    );
+    let held: Vec<Value> =
+        sqlx::query_scalar("select payload from review_item where document_id = $1 and status = 'open'")
+            .bind(second.document_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0]["supersedes"].is_null(), "{}", held[0]);
+    let checks = held[0]["checks"].as_array().cloned().unwrap_or_default();
+    assert!(
+        checks.iter().any(|c| c["name"] == "issuer_unknown" && c["ok"] == false),
+        "{checks:?}"
+    );
+    assert_eq!(ownhealth_core::family::list(&mut tx, profile.id, true).await?.len(), 1);
+
+    let repeat = receive(&mut tx, &card_a).await?;
+    assert_eq!(repeat.document_id, first.document_id);
+    assert_eq!(
+        (repeat.summary.accepted, repeat.summary.queued),
+        (0, 0),
+        "{:?}",
+        repeat.summary
+    );
+    Ok(())
+}
+
 /// A card stored before migration 1393 whose bundle had no key (its `fhir_issuer` flag is null)
 /// names no issuer after the upgrade, as the importer records it now: its signer alone does not say
 /// whose resources it holds.
@@ -1502,7 +1589,10 @@ async fn the_upgrade_gives_a_stored_card_without_a_patient_key_no_issuer() -> R 
     let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
     let text = format!(
         "shc:/{}",
-        digits(&card(&k, &payload_of(ISS, day(-30), None, keyless_family_card("1951"))))
+        digits(&card(
+            &k,
+            &payload_of(ISS, day(-30), None, unshared(keyless_family_card("1951")))
+        ))
     );
     let input = shc::read(text.as_bytes())?;
     let approved = [HOST.to_string()];
