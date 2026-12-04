@@ -217,3 +217,7 @@ the run summary and does not count as dead. A few hosts answer 404 to a runner f
 browser opens, so a 404 from a host in the script's `fake404` list (today `www.fda.gov` and
 `snomedbrowser.org`, where every `snomed.info` concept link ends) is listed apart too. The check is
 not a pull request gate.
+
+A closing bracket ends a link in a YAML flow list. For a FHIR base in the `servers:` list of
+`connectors.yaml`, the script checks `<base>/metadata` and reports the base address. Both YAML flow
+lists and block lists work.
