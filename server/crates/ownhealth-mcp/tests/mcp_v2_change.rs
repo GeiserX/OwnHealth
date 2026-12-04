@@ -237,6 +237,43 @@ fn advertised_change_schema_matches_operation_validation() -> R {
     Ok(())
 }
 
+#[test]
+fn care_plan_adds_require_their_core_fields_but_corrections_stay_partial() -> R {
+    let validator = jsonschema::validator_for(&(change::SPEC.input_schema)())?;
+    let target = json!({"id": "record_appointment_synthetic", "version": "version_appointment_synthetic"});
+    for (kind, op, fields, valid) in [
+        ("appointment", "add", json!({"status": "planned"}), false),
+        ("appointment", "add", json!({"title": "Synthetic check-up"}), false),
+        (
+            "appointment",
+            "add",
+            json!({"title": "Synthetic check-up", "starts_at": "2027-01-10T09:00:00Z"}),
+            true,
+        ),
+        ("appointment", "correct", json!({"status": "completed"}), true),
+        ("supplement_plan", "add", json!({"dose_text": "200 mg"}), false),
+        ("supplement_plan", "add", json!({"name": "Synthetic magnesium"}), false),
+        (
+            "supplement_plan",
+            "add",
+            json!({"name": "Synthetic magnesium", "decision": "planned"}),
+            true,
+        ),
+        ("supplement_plan", "correct", json!({"dose_text": "400 mg"}), true),
+    ] {
+        let mut input = json!({
+            "profile": "alex", "request_id": Uuid::new_v4(),
+            "record_kind": kind, "op": op, "fields": fields
+        });
+        if op == "correct" {
+            input["target"] = target.clone();
+            input["reason"] = json!("Synthetic reason");
+        }
+        assert_eq!(validator.is_valid(&input), valid, "{input}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn proposal_drafts_with_nul_return_bad_input_before_storage() -> R {
     let w = world().await?;

@@ -2254,6 +2254,50 @@
               ]
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "appointment"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "title",
+                  "starts_at"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "record_kind": {
+                "const": "supplement_plan"
+              },
+              "op": {
+                "const": "add"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fields": {
+                "required": [
+                  "name",
+                  "decision"
+                ]
+              }
+            }
+          }
         }
       ],
       "additionalProperties": false
