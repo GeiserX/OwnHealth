@@ -450,3 +450,38 @@ async fn an_apple_health_receipt_survives_a_failed_worker_or_final_lease_expiry(
     }
     Ok(())
 }
+
+/// A wait recorded late in a long import transaction starts its hour when it is recorded, not when
+/// the transaction began (PostgreSQL's `now()`).
+#[tokio::test]
+async fn a_partition_wait_starts_its_delay_when_it_is_recorded() -> R {
+    let (db, ctx, _dir) = setup().await?;
+    let id = add(&db.pool, "test.wait", json!({}), EnqueueOptions::default())
+        .await?
+        .expect("queued");
+    let job = claim(&db.pool, "core", &ctx.worker_id, Some(&only("test.wait")))
+        .await?
+        .expect("claimed");
+    assert_eq!(job.id, id);
+    let mut tx = db.pool.begin().await?;
+    let began: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
+    sqlx::query("select pg_sleep(1.5)").execute(&mut *tx).await?;
+    let wait = JobError {
+        waits: true,
+        ..JobError::typed("PartitionPendingError", "the import runs again in an hour")
+    };
+    ctx.record_wait(&mut tx, &job, &wait).await?;
+    tx.commit().await?;
+    let (state, run_after): (String, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("select state, run_after from job where id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(state, "queued");
+    let delay = (run_after - began).num_milliseconds();
+    assert!(
+        delay >= (jobs::WAIT_SECONDS * 1000.0) as i64 + 1_000,
+        "the wait started at the transaction's start: {delay} ms"
+    );
+    Ok(())
+}

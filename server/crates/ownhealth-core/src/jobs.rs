@@ -405,7 +405,7 @@ async fn record_failure(
         };
         let n = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update job set state = 'queued', locked_by = null, locked_until = null, last_error = $2, \
-             run_after = now() + make_interval(secs => $4), attempts = attempts - $5 \
+             run_after = clock_timestamp() + make_interval(secs => $4), attempts = attempts - $5 \
              where id = $1 and state = 'running' and {guard_sql}"
         )))
         .bind(job.id)
