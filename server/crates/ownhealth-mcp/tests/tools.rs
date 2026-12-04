@@ -1689,7 +1689,7 @@ async fn get_trend_auto_keeps_a_history_of_bounds_as_raw_points() -> R {
     let w = world().await?;
     let pid = w.pid("alex");
     let mut conn = w.conn().await?;
-    let start = chrono::NaiveDate::from_ymd_opt(2026, 5, 1).ok_or_else(|| anyhow::anyhow!("date"))?;
+    let start = today() - chrono::Days::new(121);
     // one more than MAX_POINTS, every one a bound
     for i in 0..121 {
         let day = (start + chrono::Days::new(i)).to_string();
@@ -1723,7 +1723,7 @@ async fn get_trend_auto_keeps_a_history_of_text_results_as_raw_points() -> R {
     let w = world().await?;
     let pid = w.pid("alex");
     let mut conn = w.conn().await?;
-    let start = chrono::NaiveDate::from_ymd_opt(2026, 5, 1).ok_or_else(|| anyhow::anyhow!("date"))?;
+    let start = today() - chrono::Days::new(121);
     // one more than MAX_POINTS, every one a text result with no number to average
     for i in 0..121 {
         let day = (start + chrono::Days::new(i)).to_string();
