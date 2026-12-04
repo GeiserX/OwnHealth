@@ -42,13 +42,23 @@ types=(--include='*.yaml' --include='*.yml' --include='*.json' --include='*.tsv'
 name() { case "$1" in "$root"/*) printf '%s\n' "${1#"$root"/}" ;; *) printf '%s\n' "$1" ;; esac; }
 files() { grep -rlF "${types[@]}" -- "$1" "${dirs[@]}" | while IFS= read -r f; do name "$f"; done; }
 
-# A link ends at white space, a quote, a backtick or one of , ] } < > |, and loses a trailing . or )
-# (the end of a sentence, or a Markdown link's closing parenthesis). The ] ends a YAML flow list.
-re="https://[^]\"'\`[:space:],}<>|]+"
+# A link ends at white space, a quote, a backtick or one of , ] } < > |, except for the closing
+# bracket of a bracketed host. A trailing . or ) belongs to the surrounding text.
+url_chars="[^]\"'\`[:space:],}<>|]"
+bracketed_host="https://[[][^][\"'\`[:space:],}<>|]+[]]"
+re="($bracketed_host$url_chars*|https://$url_chars+)"
 urls=$(grep -rhoE "${types[@]}" "$re" "${dirs[@]}" | sed -E 's/[.)]+$//' | sort -u)
 # A flow list ends at its closing bracket. A block list ends at the next non-item line
 # or when the indentation drops below that of its key.
-bases=$(find "${dirs[@]}" -type f -name connectors.yaml -exec awk '
+bases=$(find "${dirs[@]}" -type f -name connectors.yaml -exec awk -v host="$bracketed_host" '
+  function flow_end(line, offset) {
+    while (match(line, host "|[]]")) {
+      if (substr(line, RSTART, 1) == "]") return offset + RSTART
+      offset += RSTART + RLENGTH - 1
+      line = substr(line, RSTART + RLENGTH)
+    }
+    return 0
+  }
   FNR == 1 { block = 0; indent = 0; flow = 0 }
   {
     sub(/(^|[[:space:]])#.*/, "")
@@ -59,8 +69,12 @@ bases=$(find "${dirs[@]}" -type f -name connectors.yaml -exec awk '
       block = ($0 == "")
       flow = ($0 ~ /^\[/)
     }
+    if (block && /^[[:space:]]*\[/) {
+      match($0, /^[[:space:]]*/)
+      if (RLENGTH > indent) { block = 0; flow = 1 }
+    }
     if (flow) {
-      close_at = index($0, "]")
+      close_at = flow_end($0, 0)
       print (close_at ? substr($0, 1, close_at - 1) : $0)
       if (close_at) flow = 0
       next
