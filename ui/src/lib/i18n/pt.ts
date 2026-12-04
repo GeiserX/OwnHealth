@@ -1952,7 +1952,7 @@ export const pt: Table = {
 	fam_pat_cite: "A norma de onde vem este padrão",
 	fam_pat_ours: "a nossa leitura",
 	fam_pat_ours_d: "Não é uma linha de uma norma: é a leitura própria do OwnHealth das orientações sobre antecedentes familiares.",
-	fam_pat_kind: "Os padrões leem a doença escolhida da lista e a sua idade de início, nunca o detalhe escrito. Uma doença escrita à mão (outra) nunca conta. Um cancro de outra localização e uma variante genética nunca contam como a mesma doença num lado, porque só o seu detalhe diz qual é. Um cancro que a lista nomeia só conta se for escolhido nela.",
+	fam_pat_kind: "Os padrões usam a doença escolhida da lista e, quando necessário, a idade de início. As entradas da categoria Outra doença nunca contam. O padrão da mesma doença exclui os cancros de outra localização e as variantes genéticas porque o detalhe escrito identifica o cancro ou a variante em concreto. Um cancro indicado pelo nome só conta se for escolhido da lista. O padrão de variante hereditária reconhece a categoria Variante genética hereditária conhecida e mostra o detalhe escrito.",
 	fam_lg_pattern: "no padrão escolhido",
 	fam_pat_note: "Cada familiar é um registo introduzido à mão ou importado. Os padrões familiares não alteram nenhum resultado nem alerta de análises; um agente com acesso aos registos também os vê.",
 	gen_cv_t: "Histórico do ClinVar",
