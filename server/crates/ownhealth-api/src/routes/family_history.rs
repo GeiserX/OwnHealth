@@ -94,6 +94,8 @@ type Answer = Result<(StatusCode, Json<Value>), ApiError>;
 
 /// Room for the multipart framing and the `self` field around a tree file of the largest size.
 const FORM_SLACK: usize = 64 * 1024;
+pub const PROMOTION_SEPARATE_DETACH_MESSAGE: &str =
+    "Detach the documents in a separate request, then make this relative shared.";
 
 fn bad_input(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad_input", message)
@@ -738,14 +740,23 @@ async fn update(
         return Ok((StatusCode::OK, Json(out)));
     }
     if body.get("shared") == Some(&Value::Bool(true)) {
-        if !own.has("read:records")
-            || body.get("linked_profile").is_some_and(|value| !value.is_null())
-            || !document_ids(&body, "detach_document_ids")?.is_empty()
-        {
+        if !own.has("read:records") || body.get("linked_profile").is_some_and(|value| !value.is_null()) {
             return Err(bad_input("Shared ancestors use their own evidence."));
         }
+        if !document_ids(&body, "detach_document_ids")?.is_empty() {
+            return Err(bad_input(PROMOTION_SEPARATE_DETACH_MESSAGE));
+        }
         let user = caller.0.user_id.ok_or_else(unknown)?;
-        let done = ancestors::promote(&mut tx, &old, &member, &src(&caller.0, perm.profile.id), user, &reason).await?;
+        let done = ancestors::promote(
+            &mut tx,
+            &old,
+            &member,
+            &src(&caller.0, perm.profile.id),
+            user,
+            &reason,
+            &own,
+        )
+        .await?;
         let ancestor = family::get(&mut tx, done.id)
             .await?
             .and_then(|row| row.ancestor_id)

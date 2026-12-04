@@ -1282,14 +1282,14 @@ async fn prepare_member(
         && !existing_shared
         && let Some(row) = &old
     {
-        ancestors::ensure_promotion_preserves_documents(&mut *conn, row.id)
+        ancestors::ensure_promotion_preserves_documents(&mut *conn, row.id, ctx.permission)
             .await
             .map_err(|error| match error {
-                ownhealth_core::Error::Invalid(message) => super::Fail::from(crate::envelope::ToolError::fix(
-                    "bad_input",
-                    message,
-                    "Detach the profile documents first.",
-                )),
+                ownhealth_core::Error::Invalid(message) => {
+                    let fix = (message != ancestors::PROMOTION_OWNER_REQUIRED_MESSAGE)
+                        .then_some("Detach the profile documents first.");
+                    super::Fail::from(crate::envelope::ToolError::new("bad_input", message, fix))
+                }
                 other => super::Fail::from(other),
             })?;
     }
@@ -1421,7 +1421,16 @@ async fn apply_member(
                     })?;
                 (old_id, source)
             } else {
-                let committed = ancestors::promote(conn, &row, &member, &SrcRef::New(source), proposer, reason).await?;
+                let committed = ancestors::promote(
+                    conn,
+                    &row,
+                    &member,
+                    &SrcRef::New(source),
+                    proposer,
+                    reason,
+                    ctx.proposer.permission,
+                )
+                .await?;
                 (committed.id, committed.src_id)
             }
         }

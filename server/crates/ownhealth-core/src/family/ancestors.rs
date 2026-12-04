@@ -15,6 +15,7 @@ use crate::provenance::{SrcIn, SrcRef, ensure_src};
 pub const FHIR_TAG: &str = "urn:ownhealth:shared-ancestor";
 pub const MOVE_EDITOR_REQUIRED_MESSAGE: &str =
     "Only an editor of this relative can change its shared facts. You can accept it without changes.";
+pub const PROMOTION_OWNER_REQUIRED_MESSAGE: &str = "Only the profile owner can resolve this promotion request.";
 
 pub fn tagged(resource: &Value) -> bool {
     resource
@@ -166,18 +167,31 @@ pub async fn create(
     create_record(conn, member, src, accepted_by, actor, None).await
 }
 
-pub async fn ensure_promotion_preserves_documents(conn: &mut PgConnection, member: Uuid) -> Result<()> {
-    let attached: bool =
-        sqlx::query_scalar("select exists (select 1 from family_member_document where family_member_id = $1)")
-            .bind(member)
-            .fetch_one(conn)
-            .await?;
-    if attached {
-        return Err(Error::Invalid(
-            "Detach this relative's profile documents before making them shared.".into(),
-        ));
+pub async fn ensure_promotion_preserves_documents(
+    conn: &mut PgConnection,
+    member: Uuid,
+    permission: &Permission,
+) -> Result<()> {
+    // Moving a document to another profile leaves the old link behind.
+    let attached: Vec<Uuid> = sqlx::query_scalar(
+        "select d.id from family_member_document l
+         join family_member m on m.id = l.family_member_id
+         join document d on d.id = l.document_id and d.profile_id = m.profile_id
+         where l.family_member_id = $1",
+    )
+    .bind(member)
+    .fetch_all(&mut *conn)
+    .await?;
+    if attached.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let opened = crate::documents::files_open(conn, permission, &attached).await?;
+    let message = if opened.len() == attached.len() {
+        "Detach this relative's profile documents before making them shared."
+    } else {
+        PROMOTION_OWNER_REQUIRED_MESSAGE
+    };
+    Err(Error::Invalid(message.into()))
 }
 
 pub async fn promote(
@@ -187,13 +201,22 @@ pub async fn promote(
     src: &SrcRef,
     actor: Uuid,
     reason: &str,
+    permission: &Permission,
 ) -> Result<Committed> {
     if old.profile_id != member.profile_id || old.ancestor_id.is_some() || old.linked_profile_id.is_some() {
         return Err(Error::Invalid(
             "only a local family entry can become a shared ancestor".into(),
         ));
     }
-    create_record(conn, member, src, "person", Some(actor), Some((old.id, reason))).await
+    create_record(
+        conn,
+        member,
+        src,
+        "person",
+        Some(actor),
+        Some((old.id, reason, permission)),
+    )
+    .await
 }
 
 async fn create_record(
@@ -202,7 +225,7 @@ async fn create_record(
     src: &SrcRef,
     accepted_by: &str,
     actor: Option<Uuid>,
-    replaces: Option<(Uuid, &str)>,
+    replaces: Option<(Uuid, &str, &Permission)>,
 ) -> Result<Committed> {
     let member = input.clone().normalized()?;
     if !member.deceased {
@@ -210,8 +233,8 @@ async fn create_record(
     }
     let mut tx = sqlx::Connection::begin(conn).await?;
     let household = lock_profile(&mut tx, member.profile_id).await?;
-    if let Some((old, _)) = replaces {
-        ensure_promotion_preserves_documents(&mut tx, old).await?;
+    if let Some((old, _, permission)) = replaces {
+        ensure_promotion_preserves_documents(&mut tx, old, permission).await?;
     }
     let actor = match actor {
         Some(user) => Some(user),
@@ -236,7 +259,7 @@ async fn create_record(
             .fetch_one(&mut *tx)
             .await?;
     write_revision(&mut tx, id, actor, None, &member, None, None).await?;
-    if let Some((old, reason)) = replaces {
+    if let Some((old, reason, _)) = replaces {
         crate::lifecycle::lock_current(&mut tx, super::TABLE, old).await?;
         crate::lifecycle::mark_superseded(&mut tx, super::TABLE, old, Some(reason)).await?;
     }
@@ -250,7 +273,7 @@ async fn create_record(
         Some(id),
     )
     .await?;
-    if let Some((old, reason)) = replaces {
+    if let Some((old, reason, _)) = replaces {
         super::repoint_edges_for_member(&mut tx, member.profile_id, old, link.id, reason).await?;
     }
     tx.commit().await?;

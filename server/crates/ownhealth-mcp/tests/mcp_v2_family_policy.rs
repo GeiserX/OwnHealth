@@ -1667,17 +1667,15 @@ async fn a_detach_approval_replays_only_when_its_other_evidence_is_visible() -> 
     .await?;
     let agent = w.connect(&w.tok().await?).await?;
     let rows = family_view(&agent, json!({"profile":"alex", "id":member.id})).await?;
-    let proposed = proposal(
-        &agent,
-        member_change(
-            "correct",
-            Some(&rows["data"]["items"][0]),
-            json!({
-                "attach_document_ids":[to_attach], "detach_document_ids":[to_detach],
-            }),
-        ),
-    )
-    .await?;
+    let request = member_change(
+        "correct",
+        Some(&rows["data"]["items"][0]),
+        json!({
+            "attach_document_ids":[to_attach], "detach_document_ids":[to_detach],
+        }),
+    );
+    let receipt = agent.call("propose_change", request.clone()).await?.ok();
+    let proposed: Uuid = serde_json::from_value(receipt["data"]["proposal_id"].clone())?;
     let owner = Principal::session(w.user("alex"), w.family.household_id);
     let accepted = review(&w, &owner, proposed)
         .await?
@@ -1687,6 +1685,8 @@ async fn a_detach_approval_replays_only_when_its_other_evidence_is_visible() -> 
         matches!(&replayed, Ok(ids) if *ids == accepted),
         "the detached file blocked its receipt: {replayed:?}"
     );
+    let retry = agent.call("propose_change", request.clone()).await?.ok();
+    assert_eq!(retry["data"], receipt["data"]);
 
     sqlx::query("update family_ancestor_document set revoked_at = now() where id = $1")
         .bind(to_attach)
@@ -1697,6 +1697,8 @@ async fn a_detach_approval_replays_only_when_its_other_evidence_is_visible() -> 
         matches!(&denied, Err(Fail::Tool(e)) if e.code == "unknown"),
         "{denied:?}"
     );
+    let retry = agent.call("propose_change", request).await?.err();
+    assert_eq!(retry["code"], "unknown", "{retry}");
     Ok(())
 }
 
@@ -2109,5 +2111,65 @@ async fn promotion_with_a_profile_document_is_refused_before_queueing() -> R {
         current["data"]["items"][0]["fields"]["documents"],
         row["fields"]["documents"]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_caregiver_cannot_see_detach_guidance_for_hidden_promotion_blockers() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let add = proposal(
+        &agent,
+        member_change(
+            "add",
+            None,
+            json!({
+                "relationship": "GGRFTH", "deceased": true, "attach_document_ids": [w.doc_id],
+            }),
+        ),
+    )
+    .await?;
+    let ids = review(&w, &owner, add)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let scopes = scopes(&["read:records", "read:labs", "write:propose"]);
+    ownhealth_core::access::set_grant(
+        &mut *w.conn().await?,
+        w.user("sam"),
+        w.pid("alex"),
+        "caregiver",
+        Some(&scopes),
+        None,
+        None,
+    )
+    .await?;
+    let token = w
+        .token(Tok {
+            user: "sam",
+            scopes,
+            ..Tok::default()
+        })
+        .await?;
+    let sam = w.connect(&token).await?;
+    let view = json!({"profile": "alex", "id": ids[0]});
+    let visible = family_view(&sam, view.clone()).await?;
+    assert!(visible["data"]["items"][0]["fields"]["documents"][0]["id"].is_string());
+
+    sqlx::query("update document set flags = flags || jsonb_build_object('sensitive', true) where id = $1")
+        .bind(w.doc_id)
+        .execute(&w.db.pool)
+        .await?;
+    let hidden = family_view(&sam, view).await?;
+    let row = &hidden["data"]["items"][0];
+    assert!(row["fields"].get("documents").is_none(), "{row}");
+    let promotion = member_change("correct", Some(row), json!({"ancestor_record": true}));
+    let refused = sam.call("propose_change", promotion).await?.err();
+    assert_eq!(refused["code"], "bad_input", "{refused}");
+    assert_eq!(
+        refused["message"],
+        "Only the profile owner can resolve this promotion request."
+    );
+    assert_eq!(refused["fix"], Value::Null, "{refused}");
     Ok(())
 }

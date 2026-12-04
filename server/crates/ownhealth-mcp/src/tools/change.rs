@@ -377,7 +377,7 @@ async fn authorize_family_receipt(conn: &mut PgConnection, ctx: &ChangeContext<'
         })
         .ok_or_else(unknown)?;
     let change: McpChange = serde_json::from_value(item.payload.clone()).map_err(ownhealth_core::Error::from)?;
-    if !review_documents_open(conn, ctx.permission, &item, &change, false).await? {
+    if !review_documents_open(conn, ctx.permission, &item, &change, true).await? {
         return Err(unknown().into());
     }
     Ok(())
