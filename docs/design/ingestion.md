@@ -136,10 +136,14 @@ Rule-based in v0.1, user-overridable in the UI. No model.
 
 Most lab PDFs from hospital groups and large labs are born digital. Their text layer is exact and costs nothing to read. We test every page, because scanned annex pages inside digital reports are common.
 
-A page's text layer is usable when all hold:
-- at least 150 characters on the page;
-- at least 50% of tokens of 3+ letters are found in the es/en/de/fr word lists;
-- no runs of undecoded glyphs, and fewer than 5% of characters in the Private Use Area (fonts without a ToUnicode map). A few isolated undecoded glyphs can coexist with a readable table. Rows containing them go to review.
+A usable text layer meets all of these conditions.
+
+- The page has at least 150 characters.
+- The es/en/de/fr word lists cover at least 50% of tokens with three or more letters.
+- There are no runs of undecoded glyphs. Fewer than 5% of characters are in the Private Use Area (fonts without a ToUnicode map).
+- There is at most one CID marker per 100 characters, even when the markers are isolated.
+
+A page above the CID density limit goes to OCR or waits for OCR. On a usable page, rows with isolated undecoded glyphs go to review.
 
 | Library | Licence | Use |
 |---|---|---|

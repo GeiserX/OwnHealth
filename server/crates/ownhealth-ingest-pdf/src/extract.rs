@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-14";
+pub const CODE_VERSION: &str = "b-15";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -196,9 +196,11 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
         }
         let mut spec = ext.template.as_ref().map_or(&*GENERIC, |t| &t.spec);
         let mut result = extract_page(page, spec);
+        let mut needs_review = result.needs_review;
         if ext.template.is_some() && result.rows.is_empty() {
             spec = &GENERIC;
             result = extract_page(page, spec);
+            needs_review |= result.needs_review;
         }
         let lines: Vec<_> = page.table_text().lines().map(String::from).collect();
         let (page_cls, language) = classify_with_language_margin(&lines);
@@ -208,12 +210,11 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
         let locale = (ext.template.is_none() && page_is_spanish_lab && language == Some(SPANISH_LOCALE))
             .then_some(SPANISH_LOCALE);
         let mut has_rows = !result.rows.is_empty();
-        let mut needs_review = false;
         if (spanish_lab || page_is_spanish_lab)
             && matches!(ext.cls.doc_type.as_str(), "lab_report" | "other")
             && let Some(table) = infer_unlabelled_table(page, &GENERIC, result.first_header)
         {
-            needs_review = table.needs_review || table.rows.iter().any(|r| r.kind == "pending");
+            needs_review |= table.needs_review || table.rows.iter().any(|r| r.kind == "pending");
             recovered_spanish_lab |= needs_review || !table.rows.is_empty();
             if !table.rows.is_empty() {
                 has_rows = true;
@@ -238,9 +239,20 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
             language,
         });
     }
-    if (recovered_spanish_lab || ext.pages.iter().any(|p| !p.rows.is_empty())) && ext.cls.doc_type == "other" {
+    let has_rows = ext.pages.iter().any(|p| !p.rows.is_empty());
+    if (recovered_spanish_lab || has_rows) && ext.cls.doc_type == "other" {
         ext.cls.doc_type = "lab_report".into();
-        if recovered_spanish_lab && ext.template.is_none() {
+        // A Spanish table can establish the locale after cover pages. Keep an
+        // established locale while any result or pending row still relies on it.
+        if recovered_spanish_lab
+            && ext.template.is_none()
+            && (ext.cls.language.is_none()
+                || (has_rows
+                    && ext
+                        .pages
+                        .iter()
+                        .all(|p| p.rows.is_empty() || p.locale == Some(SPANISH_LOCALE))))
+        {
             ext.cls.language = Some(SPANISH_LOCALE.into());
         }
     }

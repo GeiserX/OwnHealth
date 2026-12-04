@@ -740,6 +740,12 @@ async fn hospital_panel_with_normality_header() -> anyhow::Result<()> {
             .fetch_one(&mut *c)
             .await?;
     let extraction = items(&mut c, doc, Some("candidate_row")).await?;
+    let words_stored: bool =
+        sqlx::query_scalar("select words_blob is not null from document_page where document_id = $1 and page_no = 1")
+            .bind(doc)
+            .fetch_one(&mut *c)
+            .await?;
+    assert!(words_stored, "import must store the page 1 word layer");
     let untrusted_word = ownhealth_ingest_pdf::pages::page_words(&mut c, &e.blobs, doc, 1)
         .await?
         .into_iter()
@@ -821,6 +827,7 @@ fn serology_with_an_unlabelled_result_column() -> anyhow::Result<()> {
             (530.0, "Disponible"),
         ],
     );
+    line(&mut w, 618.0, &[(56.0, "Página 1 de 2")]);
     let ext = checked(w)?;
     assert_eq!(
         cells(&ext),
@@ -1308,6 +1315,57 @@ fn glucose_report(sample: &str, values: &[&str], labelled: bool) -> Vec<u8> {
     w.finish().pdf
 }
 
+#[tokio::test]
+async fn an_exact_result_from_a_different_sample_below_edition_overlap_is_reviewed() -> anyhow::Result<()> {
+    let mut w = Writer::new();
+    spanish_lab_heading(&mut w);
+    line(
+        &mut w,
+        696.0,
+        &[(56.0, "Paciente: Alex Rivera   Fecha de nacimiento: 14/05/1979")],
+    );
+    line(
+        &mut w,
+        678.0,
+        &[(56.0, "Fecha de toma: 18/06/2026 08:15"), (350.0, "Muestra: RC-SYN-87")],
+    );
+    result_header(&mut w, 666.0);
+    for (y, name, value, unit, range) in [
+        (648.0, "Glucosa", "86", "mg/dL", "70 - 100"),
+        (630.0, "Ferritina", "45", "ng/mL", "30 - 400"),
+        (612.0, "Sodio", "141", "mmol/L", "135 - 145"),
+    ] {
+        line(
+            &mut w,
+            y,
+            &[(56.0, name), (245.0, value), (340.0, unit), (415.0, range)],
+        );
+    }
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let original = e.store_pdf(&mut c, &w.finish().pdf, "panel.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    assert_eq!(summary.accepted, 3, "{summary:?}");
+    let incoming = glucose_report("Muestra: RC-SYN-88", &["86"], true);
+    let doc = e.store_pdf(&mut c, &incoming, "different-sample.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert!(copy_citations(&mut c, doc).await?.is_empty(), "{summary:?}");
+    let (same_time, distinct_samples): (bool, bool) = sqlx::query_as(
+        "select a.collected_at = b.collected_at, a.flags->>'sample_hash' <> b.flags->>'sample_hash'
+         from document a, document b
+         where a.id = $1 and b.id = $2",
+    )
+    .bind(original)
+    .bind(doc)
+    .fetch_one(&mut *c)
+    .await?;
+    assert!(same_time && distinct_samples);
+    let review = items(&mut c, doc, Some("candidate_row")).await?;
+    assert_eq!(review.len(), 1, "{summary:?}");
+    assert_eq!(review[0]["payload"]["observation"]["printed_value"], "86");
+    Ok(())
+}
+
 fn reshared(pdf: &[u8], marker: &str) -> Vec<u8> {
     [pdf, b"\n%", marker.as_bytes(), b"\n"].concat()
 }
@@ -1455,6 +1513,42 @@ async fn a_copy_cites_accepted_rows_and_queues_rows_still_in_review() -> anyhow:
     let pending = items(&mut c, copy, Some("candidate_row")).await?;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["payload"]["observation"]["printed_value"], "92");
+    assert_unmatched_copy_item(&pending[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_reuses_approved_positions_from_multiple_equivalent_copies() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86", "92", "94"], false);
+
+    let mut approved = Vec::new();
+    for (name, value) in [("original", "86"), ("second", "92")] {
+        let doc = e
+            .store_pdf(&mut c, &reshared(&pdf, name), &format!("{name}.pdf"))
+            .await?;
+        ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, doc, false).await?;
+        let pending = items(&mut c, doc, Some("candidate_row")).await?;
+        let item = pending
+            .iter()
+            .find(|item| item["payload"]["observation"]["printed_value"] == value)
+            .expect("the result is still open for review on this copy");
+        let accepted = accept(&mut c, uuid(&item["id"]), e.fam.user("alex"), None).await?;
+        approved.push((value.to_string(), accepted[0]));
+    }
+
+    let copy = e.store_pdf(&mut c, &reshared(&pdf, "third"), "third.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!(copy_citations(&mut c, copy).await?, approved, "{summary:?}");
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.skipped),
+        (0, 1, 2),
+        "{summary:?}"
+    );
+    let pending = items(&mut c, copy, Some("candidate_row")).await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["payload"]["observation"]["printed_value"], "94");
     assert_unmatched_copy_item(&pending[0]);
     Ok(())
 }
@@ -1850,13 +1944,17 @@ fn inferred_header_with_no_rows_leaves_manual_entry_available() -> anyhow::Resul
         648.0,
         &[(56.0, "Serología"), (340.0, "Unidades"), (430.0, "Val. referencia")],
     );
-    line(&mut w, 630.0, &[(56.0, "Página 1 de 2")]);
+    line(&mut w, 630.0, &[(56.0, "Validado por")]);
     line(
         &mut w,
         612.0,
         &[(56.0, "Glucosa"), (244.0, "86"), (340.0, "mg/dL"), (430.0, "70 - 100")],
     );
     let ext = extract(&w.finish().pdf)?;
+    assert_eq!(
+        ownhealth_ingest_pdf::tables::extract_page(&ext.pdf.pages[0], &GENERIC).headers,
+        1
+    );
     assert!(ext.results().is_empty());
     assert_eq!(ext.no_table_pages, [1]);
     Ok(())
@@ -2055,6 +2153,27 @@ fn a_light_page_keeps_white_labels_on_its_exposed_dark_band() -> anyhow::Result<
             .any(|word| word.text == "Resultado" && word.hidden.is_none())
     );
     Ok(())
+}
+
+#[test]
+fn touching_undecoded_cids_make_the_layer_unusable() {
+    use ownhealth_ingest_pdf::textlayer::usable;
+
+    let mut words: Vec<_> = "Un informe sintético de laboratorio contiene muestras de control y resultados         del ensayo realizado con el método habitual. La página permite verificar todas las columnas de la tabla."
+        .split_whitespace()
+        .cycle()
+        .take(60)
+        .map(|text| PWord::new(text, 0.0, 30.0, 10.0, 40.0))
+        .collect();
+    words.push(PWord::new("a(cid:3)", 0.0, 0.0, 10.0, 10.0));
+    let right = words.len();
+    words.push(PWord::new("(cid:4)b", 18.0, 0.0, 28.0, 10.0));
+    assert!(usable(&words).0, "isolated CID glyphs");
+    words[right].x0 = 10.0;
+    assert!(!usable(&words).0, "adjacent CID glyphs on the same line");
+    words[right].top = 12.0;
+    words[right].bottom = 22.0;
+    assert!(usable(&words).0, "CID glyphs on separate lines");
 }
 
 #[test]
@@ -2695,6 +2814,144 @@ fn a_result_line_with_a_previous_result_date_sends_the_page_to_review() -> anyho
     assert_eq!(cells(&ext), [["TSH", "86", "mg/dL", "70 - 100"]; 2]);
     assert_eq!(ext.no_table_pages, [1]);
     Ok(())
+}
+
+#[test]
+fn a_headed_result_with_an_unassigned_historical_date_sends_the_page_to_review() -> anyhow::Result<()> {
+    let mut w = report("Informe de análisis clínicos");
+    result_header(&mut w, 666.0);
+    line(
+        &mut w,
+        648.0,
+        &[(56.0, "Glucosa"), (245.0, "86"), (340.0, "mg/dL"), (415.0, "70 - 100")],
+    );
+    line(&mut w, 630.0, &[(245.0, "12/01/2026")]);
+    line(
+        &mut w,
+        612.0,
+        &[
+            (56.0, "Ferritina"),
+            (245.0, "45"),
+            (340.0, "ng/mL"),
+            (415.0, "30 - 400"),
+            (500.0, "12/01/2026"),
+        ],
+    );
+    let ext = extract(&w.finish().pdf)?;
+    assert_eq!(cells(&ext), [["Glucosa", "86", "mg/dL", "70 - 100"]]);
+    assert!(ext.pending_pages.is_empty());
+    assert_eq!(ext.no_table_pages, [1], "page with a skipped result must go to review");
+    Ok(())
+}
+
+#[test]
+fn an_unlabelled_table_keeps_a_name_suffix_out_of_the_result() -> anyhow::Result<()> {
+    let mut w = report("Informe de análisis clínicos");
+    let name = "Anticuerpo de control";
+    let name_x = 231.0 - text_width(name, Font::Regular, 10.0);
+    line(
+        &mut w,
+        648.0,
+        &[
+            (name_x, "Glucosa"),
+            (244.0, "86"),
+            (340.0, "mg/dL"),
+            (430.0, "70 - 100"),
+        ],
+    );
+    line(
+        &mut w,
+        630.0,
+        &[
+            (name_x, name),
+            (239.0, "12"),
+            (264.0, "4,1"),
+            (340.0, "mg/dL"),
+            (430.0, "3 - 8"),
+        ],
+    );
+    line(
+        &mut w,
+        612.0,
+        &[
+            (name_x, "Ácido úrico"),
+            (264.0, "4,2"),
+            (340.0, "mg/dL"),
+            (430.0, "3 - 8"),
+        ],
+    );
+    let ext = extract(&w.finish().pdf)?;
+    assert_eq!(
+        cells(&ext),
+        [
+            ["Glucosa", "86", "mg/dL", "70 - 100"],
+            ["Anticuerpo de control 12", "4,1", "mg/dL", "3 - 8"],
+            ["Ácido úrico", "4,2", "mg/dL", "3 - 8"],
+        ]
+    );
+    assert!(ext.no_table_pages.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_later_unreadable_spanish_table_preserves_earlier_english_results() -> anyhow::Result<()> {
+    let mut w = two_cover_pages_with_english_results();
+    spanish_lab_heading(&mut w);
+    let ext = extract(&w.finish().pdf)?;
+    assert_eq!(ext.cls.doc_type, "lab_report");
+    assert_eq!(ext.no_table_pages, [3]);
+    assert_eq!(cells(&ext), [["Glucose", "1,250", "mg/dL", "70 - 100"]; 2]);
+    assert_eq!(ext.locale(), "en");
+    Ok(())
+}
+
+fn two_cover_pages_with_english_results() -> Writer {
+    let mut w = Writer::new();
+    for _ in 0..2 {
+        line(
+            &mut w,
+            750.0,
+            &[(56.0, "Administrative cover sheet. Reception issued this copy.")],
+        );
+        line(
+            &mut w,
+            732.0,
+            &[(
+                56.0,
+                "Please keep this copy with your own records. Filing details are inside.",
+            )],
+        );
+        line(
+            &mut w,
+            714.0,
+            &[(
+                56.0,
+                "Office hours are Monday through Friday. Send general enquiries to reception.",
+            )],
+        );
+        line(
+            &mut w,
+            666.0,
+            &[
+                (56.0, "Test"),
+                (245.0, "Result"),
+                (340.0, "Units"),
+                (430.0, "Ref. range"),
+            ],
+        );
+        line(
+            &mut w,
+            648.0,
+            &[
+                (56.0, "Glucose"),
+                (245.0, "1,250"),
+                (340.0, "mg/dL"),
+                (430.0, "70 - 100"),
+            ],
+        );
+        w.new_page();
+    }
+    w
 }
 
 fn english_lab_pages(count: usize) -> Writer {

@@ -735,8 +735,9 @@ async fn the_same_fact_again_is_linked_and_a_date_only_one_goes_to_review() -> R
     fake_normalizer();
     let e = env().await?;
     let mut c = e.conn().await?;
+    // The first report leaves the sample ID unknown, so matching can use the result itself.
     let a = e
-        .store_pdf(&mut c, &labnorte("LN-D3", "14/09/2026 08:15", &[GLUCOSE]), "a.pdf")
+        .store_pdf(&mut c, &labnorte("", "14/09/2026 08:15", &[GLUCOSE]), "a.pdf")
         .await?;
     import_pdf(&mut c, &e.blobs, a, false).await?;
     let mut rows = vec![GLUCOSE];
