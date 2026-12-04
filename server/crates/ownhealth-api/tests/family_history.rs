@@ -4659,6 +4659,45 @@ async fn a_second_move_of_a_settled_file_holds_nothing_through_the_first_moves_l
     Ok(())
 }
 
+/// A move already pending when migration 1392 adds `taken_member_id` does not record which link it
+/// withdrew. The migration does not guess one, so the move gives nobody a hold until an editor
+/// reconciles it: the creator, whose own link left with the file, no longer edits through it.
+#[tokio::test]
+async fn a_move_pending_before_1392_holds_the_relative_for_nobody() -> R {
+    let a = app().await?;
+    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let alex = a.family.user("alex");
+    let_alex_import_for_sam(&a).await?;
+    assign_family_bundle(&a, "alex", doc, "sam").await?;
+    let pending = "select count(*) from family_ancestor_document_move where document_id = $1 and pending";
+    assert_eq!(count(&a, pending, doc).await?, 1);
+    assert!(
+        family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, alex).await?,
+        "the move holds the relative through the link it withdrew"
+    );
+
+    // The database as 1391 left it, then the upgrade.
+    sqlx::raw_sql(
+        "alter table family_ancestor_document_move drop column taken_member_id;
+         delete from schema_migrations where version = 1392",
+    )
+    .execute(&a.db.pool)
+    .await?;
+    let applied = ownhealth_core::migrate::migrate(&a.db.pool, &ownhealth_core::migrate::embedded()?).await?;
+    assert_eq!(applied, vec![1392]);
+    let taken: Option<Uuid> =
+        sqlx::query_scalar("select taken_member_id from family_ancestor_document_move where document_id = $1")
+            .bind(doc)
+            .fetch_one(&a.db.pool)
+            .await?;
+    assert_eq!(taken, None, "the upgrade guessed the withdrawn link");
+    assert!(
+        !family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, alex).await?,
+        "an upgraded pending move still holds the relative"
+    );
+    Ok(())
+}
+
 async fn lucia_link(a: &App) -> anyhow::Result<Value> {
     let (status, family) = send(a, "alex", "GET", "/profiles/lucia/family", None).await?;
     anyhow::ensure!(status == StatusCode::OK, "{family}");
