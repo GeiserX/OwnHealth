@@ -76,6 +76,45 @@ async fn test_accept_edits_cannot_move_a_fact_to_another_profile() -> R {
 }
 
 #[tokio::test]
+async fn cr287_ungranted_proposal_accept_returns_404_without_waiting_for_the_row() -> R {
+    let a = app().await?;
+    sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    let proposal = item(
+        &a,
+        "alex",
+        "agent_proposal",
+        Some(json!({"kind": "observations"})),
+        json!({}),
+    )
+    .await?;
+    let unknown = a
+        .post("sam", &format!("/review/{}/accept", Uuid::new_v4()), Some(json!({})))
+        .await?;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{unknown:?}");
+
+    let mut refresh = a.rt.pool.begin().await?;
+    sqlx::query("update review_item set payload = $2 where id = $1")
+        .bind(proposal)
+        .bind(json!({"kind": "observations", "rows": []}))
+        .execute(&mut *refresh)
+        .await?;
+    let path = format!("/review/{proposal}/accept");
+    let denied = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        a.post("sam", &path, Some(json!({}))),
+    )
+    .await;
+    refresh.rollback().await?;
+
+    assert_eq!(denied.expect("ungranted caller waited for the proposal lock")?, unknown);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_document_identity_target_needs_import() -> R {
     let a = app().await?;
     let payload = json!({"suggested_profile_id": a.family.profile("sam").to_string()});

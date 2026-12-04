@@ -2909,7 +2909,7 @@ async fn note_quotes_audit_emergency_document_scope() -> R {
     );
 
     let mut sam = b.sam().await?;
-    b.grant_sam("viewer", &["read:records"]).await?;
+    b.grant_sam("viewer", &["read:records", "read:documents_text"]).await?;
     let ordinary = sam.get(&path).await?;
     assert_eq!(ordinary.status, 200, "{:?}", ordinary.json);
     assert_eq!(ordinary.json["quotes"], json!([]));
@@ -2950,7 +2950,8 @@ async fn note_quote_writes_ignore_break_glass_document_grants() -> R {
     let existing_id = existing.json["id"].as_str().expect("note id");
 
     let mut sam = b.sam().await?;
-    b.grant_sam("caregiver", &["read:records"]).await?;
+    b.grant_sam("caregiver", &["read:records", "read:documents_text"])
+        .await?;
     let _bg = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
 
     let missing_payload = json!({
@@ -2979,10 +2980,71 @@ async fn note_quote_writes_ignore_break_glass_document_grants() -> R {
     assert_eq!(bg_corr.status, missing_corr.status, "{:?}", bg_corr.json);
     assert_eq!(bg_corr.json, missing_corr.json);
 
-    b.grant_sam("caregiver", &["read:records", "read:labs"]).await?;
+    b.grant_sam("caregiver", &["read:records", "read:labs", "read:documents_text"])
+        .await?;
     let ordinary = sam.post(&corr_path, &corr_bg).await?;
     assert_eq!(ordinary.status, 201, "{:?}", ordinary.json);
     assert_eq!(ordinary.json["quotes"][0]["quoted_text"], "Excerpt");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr287_emergency_lab_access_cannot_authorize_correcting_a_quoted_note() -> R {
+    use ownhealth_core::provenance::create_src;
+
+    let mut b = setup().await?;
+    let doc = lab_document(&b).await?;
+    document_page_with_text(&b, doc, "Synthetic lab excerpt").await?;
+    let src = create_src(
+        &mut *b.env.pool().acquire().await?,
+        &SrcIn {
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    let note = b
+        .alex
+        .post(
+            "/api/profiles/alex/notes",
+            &json!({
+                "kind": "note", "body": "Synthetic note",
+                "quotes": [{"src_id": src, "page_no": 1, "quoted_text": "Synthetic lab excerpt"}]
+            }),
+        )
+        .await?;
+    assert_eq!(note.status, 201, "{:?}", note.json);
+    let path = format!(
+        "/api/profiles/alex/notes/{}",
+        note.json["id"].as_str().expect("note id")
+    );
+
+    let mut sam = b.sam().await?;
+    b.grant_sam("caregiver", &["read:records", "read:documents_text"])
+        .await?;
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let emergency_read = sam.get(&path).await?;
+    assert_eq!(emergency_read.status, 200, "{:?}", emergency_read.json);
+    assert_eq!(emergency_read.json["quotes"][0]["quoted_text"], "Synthetic lab excerpt");
+
+    let correction = format!("{path}/correct");
+    let input = json!({"kind": "note", "body": "Updated synthetic note", "reason": "Update synthetic note"});
+    let denied = sam.post(&correction, &input).await?;
+    assert_eq!(
+        (denied.status.as_u16(), denied.code()),
+        (403, "insufficient_scope"),
+        "{:?}",
+        denied.json
+    );
+
+    b.grant_sam("caregiver", &["read:records", "read:labs", "read:documents_text"])
+        .await?;
+    let accepted = sam.post(&correction, &input).await?;
+    assert_eq!(accepted.status, 201, "{:?}", accepted.json);
+    assert_eq!(accepted.json["quotes"], json!([]));
     Ok(())
 }
 
@@ -3600,7 +3662,8 @@ async fn check_hidden_genome_quote_replacement(kind: &str) -> R {
         .bind(b.alex_id())
         .execute(b.env.pool())
         .await?;
-    b.grant_sam("guardian", &["read:records", "read:genome"]).await?;
+    b.grant_sam("guardian", &["read:records", "read:genome", "read:documents_text"])
+        .await?;
     let mut sam = b.sam().await?;
     let denied = sam.post(&write_path, &input).await?;
     assert_eq!(

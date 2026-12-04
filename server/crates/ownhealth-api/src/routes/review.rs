@@ -167,6 +167,18 @@ fn cannot_review(perm: &Permission) -> Fail {
     .into()
 }
 
+async fn review_permission(conn: &mut PgConnection, principal: &Principal, profile_id: Uuid) -> R<Permission> {
+    let perm = match effective_permission(conn, principal, profile_id).await {
+        Ok(p) => p,
+        Err(Error::AccessDenied { .. }) => return Err(no_item()),
+        Err(e) => return Err(e.into()),
+    };
+    if !perm.can("review") {
+        return Err(cannot_review(&perm));
+    }
+    Ok(perm)
+}
+
 /// The item when the caller may see it and review its profile; with `change` (accept, reject, reopen,
 /// dismiss) it must also show on the caller's own grant, since emergency access only reads.
 async fn check(
@@ -185,14 +197,7 @@ async fn check(
         }
         return Ok(item);
     };
-    let perm = match effective_permission(conn, principal, profile_id).await {
-        Ok(p) => p,
-        Err(Error::AccessDenied { .. }) => return Err(no_item()),
-        Err(e) => return Err(e.into()),
-    };
-    if !perm.can("review") {
-        return Err(cannot_review(&perm));
-    }
+    let perm = review_permission(conn, principal, profile_id).await?;
     if !visible(&item, &perm) || !opens_document(conn, &item, &perm).await? {
         return Err(no_item());
     }
@@ -392,8 +397,14 @@ async fn accept(
     };
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    // A proposal retry can refresh both the payload and its document. Authorize the locked version.
-    let found = if found.as_ref().is_some_and(|item| item.kind == "agent_proposal") {
+    let found = if let Some(item) = &found
+        && item.kind == "agent_proposal"
+    {
+        // Reject callers without profile access before they wait for a retry's row lock.
+        if let Some(profile_id) = item.profile_id {
+            review_permission(&mut tx, principal, profile_id).await?;
+        }
+        // A retry can refresh the payload and document. Check both against the locked version.
         review::get_item_for_update(&mut tx, item_id).await?
     } else {
         found
