@@ -1025,3 +1025,116 @@ async fn an_export_does_not_cite_the_link_for_a_correction_from_another_profile(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
+    use ownhealth_core::family::{self, MemberIn};
+    use ownhealth_core::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
+    use serde_json::Map;
+
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut conn = db.pool.acquire().await?;
+    let household = create_rivera_family(&mut conn, "Rivera (family proposal export)").await?;
+    let alex = household.profile("alex");
+    let sam = household.profile("sam");
+    let actor = household.user("alex");
+    let mut docs = Vec::new();
+    for idx in 0..2u8 {
+        let bytes = format!("%PDF-1.4\n%synthetic family evidence {idx}\n");
+        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), bytes.as_bytes())?;
+        let new_doc = NewDocument::upload(
+            household.household_id,
+            Some(alex),
+            &sha,
+            "application/pdf",
+            bytes.len() as i64,
+        );
+        docs.push(create_document(&mut conn, &new_doc).await?.id);
+    }
+    let (staying, moving) = (docs[0], docs[1]);
+    let mut facts = MemberIn::new(alex, "GGRFTH");
+    facts.deceased = true;
+    let link = family::ancestors::create(
+        &mut conn,
+        &facts,
+        &SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(actor))
+        }),
+        "person",
+        Some(actor),
+    )
+    .await?;
+    let ancestor = family::get(&mut conn, link.id)
+        .await?
+        .and_then(|member| member.ancestor_id)
+        .expect("shared relative");
+    let shared: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_document (ancestor_id, blob_sha256, mime, size_bytes)
+         select $1, blob_sha256, mime, size_bytes from document where id = $2 returning id",
+    )
+    .bind(ancestor)
+    .bind(staying)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    // Family proposals keep their evidence in the payload, not in document_id or context_documents.
+    let mut proposals = Vec::new();
+    for (field, doc) in [
+        ("attach_document_ids", staying),
+        ("attach_document_ids", moving),
+        ("detach_document_ids", shared),
+    ] {
+        let mut fields = Map::new();
+        fields.insert("relationship".into(), json!("MTH"));
+        fields.insert(field.into(), json!([doc]));
+        let change = McpChange {
+            draft: ChangeDraft {
+                record_kind: family::TABLE.into(),
+                op: ChangeOp::Add,
+                target: None,
+                reason: None,
+                fields: Some(fields),
+                based_on: Vec::new(),
+            },
+            category: "read:records".into(),
+            sensitive: false,
+            manage: false,
+            checks: Vec::new(),
+            previous_fields: Map::new(),
+            required_documents: vec![doc],
+        };
+        let item = ReviewItemIn {
+            kind: MCP_CHANGE_KIND.into(),
+            household_id: Some(household.household_id),
+            profile_id: Some(alex),
+            payload: serde_json::to_value(&change)?,
+            ..ReviewItemIn::default()
+        };
+        proposals.push(create_item(&mut conn, &item).await?);
+    }
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(sam)
+        .bind(moving)
+        .execute(&mut *conn)
+        .await?;
+
+    let mut out = Cursor::new(Vec::new());
+    let manifest = export_profile(&mut conn, &blobs, alex, &mut out, "zip").await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let reviews = ndjson(&read(&mut zip, "ownhealth/review_item.ndjson")?)?;
+    let exported: BTreeSet<String> = reviews.iter().map(|row| row["id"].to_string()).collect();
+    let kept: BTreeSet<String> = [proposals[0], proposals[2]]
+        .iter()
+        .map(|id| json!(id).to_string())
+        .collect();
+    assert_eq!(exported, kept, "{reviews:?}");
+    assert_eq!(manifest["counts"]["ownhealth/review_item"], json!(2));
+    assert!(
+        !reviews.iter().any(|row| row.to_string().contains(&moving.to_string())),
+        "a proposal leaked the moved document: {reviews:?}"
+    );
+    Ok(())
+}
