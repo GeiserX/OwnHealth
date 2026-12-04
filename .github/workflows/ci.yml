@@ -93,6 +93,18 @@ jobs:
       # write (crates/ownhealth/tests/wording_all.rs), as its own step so a wording failure is named.
       - name: Wording lint
         run: cargo test -p ownhealth --test wording_all --locked
+      - name: Build the app image for the deploy tests
+        working-directory: .
+        shell: bash
+        run: |
+          # Both Compose files pin the same app image, even before the release tag is published.
+          image=$(awk '$1 == "image:" && $2 ~ /^drumsergio\/ownhealth:/ && $2 !~ /-ocr$/ { print $2 }' \
+            compose.yaml deploy/compose.homelab.yaml | sort -u)
+          if [[ -z "$image" || "$image" == *$'\n'* ]]; then
+            echo "::error::Expected one shared OwnHealth app image tag in the Compose files"
+            exit 1
+          fi
+          docker build --target app --tag "$image" .
       - run: cargo test --workspace --locked
 
   # The OCR engine (v0.2): the `ocr` feature links ONNX Runtime, so it gets its own lints, and the
