@@ -1260,10 +1260,7 @@ async fn done_on_a_retest_lasts_one_window_from_its_evidence() -> R {
     Ok(())
 }
 
-/// A US person of 60 whose only screening is a colonoscopy is due ten years after it, and the words
-/// say the interval that date used (`interval_for`), not the row's yearly FIT interval.
-#[tokio::test]
-async fn an_interval_for_row_explains_the_interval_its_date_used() -> R {
+async fn us_colonoscopy_document(birth: &str, performed: &str, on: chrono::NaiveDate) -> anyhow::Result<Value> {
     let s = seeded().await?;
     let mut tx = s.pool().begin().await?;
     let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
@@ -1277,7 +1274,7 @@ async fn an_interval_for_row_explains_the_interval_its_date_used() -> R {
             slug: "robin".into(),
             display_name: "Robin Test".into(),
             relationship: Some("other".into()),
-            birth_date: chrono::NaiveDate::from_ymd_opt(1966, 5, 1),
+            birth_date: Some(day(birth)),
             sex_at_birth: Some("male".into()),
             country: Some("US".into()),
             ..ProfileIn::default()
@@ -1287,10 +1284,19 @@ async fn an_interval_for_row_explains_the_interval_its_date_used() -> R {
     record(
         &mut tx,
         "procedure",
-        json!({"profile_id": pid, "text": "Colonoscopy", "performed": "2020-06-15"}),
+        json!({"profile_id": pid, "text": "Colonoscopy", "performed": performed}),
     )
     .await?;
-    let doc = build_document(&mut tx, pid, as_of()).await?;
+    let doc = build_document(&mut tx, pid, on).await?;
+    tx.rollback().await?;
+    Ok(doc)
+}
+
+/// A US person of 60 whose only screening is a colonoscopy is due ten years after it, and the words
+/// say the interval that date used (`interval_for`), not the row's yearly FIT interval.
+#[tokio::test]
+async fn an_interval_for_row_explains_the_interval_its_date_used() -> R {
+    let doc = us_colonoscopy_document("1966-05-01", "2020-06-15", as_of()).await?;
     let it = item(&doc, "us.cancer.colorectal");
     assert_eq!(it["due"], "2030-06-15", "{it}");
     assert_eq!(it["months"], 120, "{it}");
@@ -1307,6 +1313,32 @@ async fn an_interval_for_row_explains_the_interval_its_date_used() -> R {
             assert!(it.get("months").is_none(), "{it}");
         }
     }
-    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn colonoscopy_interval_is_omitted_when_the_age_window_sets_the_due_date() -> R {
+    let doc = us_colonoscopy_document("1980-01-01", "2010-01-01", day("2024-12-01")).await?;
+    let it = item(&doc, "us.cancer.colorectal");
+    assert_eq!(it["due"], "2025-01-01", "{it}");
+    assert!(it.get("months").is_none(), "{it}");
+
+    let pack = load_pack()?;
+    let shown = prevention::render(&doc, &pack, "en", &all_scopes())?;
+    let it = item(&shown, "us.cancer.colorectal");
+    assert_eq!(
+        it["why"], "The guideline lists it every 12 months between ages 45 and 75.",
+        "{it}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn colonoscopy_interval_is_omitted_when_the_due_date_falls_after_the_age_window() -> R {
+    let doc = us_colonoscopy_document("1956-01-01", "2026-01-01", day("2026-01-02")).await?;
+    let it = item(&doc, "us.cancer.colorectal");
+    assert_eq!(it["status"], "up_to_date", "{it}");
+    assert!(it.get("due").is_none(), "{it}");
+    assert!(it.get("months").is_none(), "{it}");
     Ok(())
 }

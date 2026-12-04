@@ -735,8 +735,7 @@ fn item(row: &Row, prev: &Prevention, birth: NaiveDate, as_of: NaiveDate, facts:
     if mine.is_empty() && as_of < start && (start - as_of).num_days() > prev.upcoming_days {
         return None;
     }
-    // the interval the next date came from, when it is not the row's own (`interval_for`)
-    let mut months = None;
+    let mut interval_override = None;
     let (next, can_overdue) = match row.kind.as_str() {
         "once" => (if counted.is_empty() { Some(start) } else { None }, false),
         "every_n_months" => {
@@ -748,7 +747,7 @@ fn item(row: &Row, prev: &Prevention, birth: NaiveDate, as_of: NaiveDate, facts:
                     (add_months(f.date, m), m)
                 })
                 .max();
-            months = latest.map(|(_, m)| m).filter(|m| *m != base);
+            interval_override = latest.filter(|(_, months)| *months != base);
             (Some(latest.map_or(start, |(n, _)| n.max(start))), !counted.is_empty())
         }
         "series" => {
@@ -795,6 +794,10 @@ fn item(row: &Row, prev: &Prevention, birth: NaiveDate, as_of: NaiveDate, facts:
     };
     // past the age window the guideline lists nothing, so there is no next date
     let next = next.filter(|n| end.is_none_or(|e| *n < e));
+    // An evidence-specific interval applies only if its candidate survived the age window.
+    let months = interval_override
+        .filter(|(candidate, _)| Some(*candidate) == next)
+        .map(|(_, months)| months);
     let status = match next {
         None => "up_to_date",
         Some(n) if (n - as_of).num_days() > prev.upcoming_days => "up_to_date",
