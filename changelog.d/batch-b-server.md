@@ -6,5 +6,5 @@
 - **Screening intervals.** Due explains the interval used to set the next date, such as 120 months after a colonoscopy.
 - **MCP care-plan proposals.** The schema lists the required fields for new appointments and supplement plans. Corrections still accept partial fields.
 - **MCP care-plan pages.** A linked visit or course retracted after the first page stays visible at that page's snapshot.
-- **MCP record paging.** Narrow requests skip document and provider checks for unrelated versions when those checks are unnecessary to preserve the withheld counts.
+- **MCP record paging.** Narrow requests skip document and provider checks for unrelated versions when those checks are unnecessary to preserve the withheld counts. A record with an unreadable stored timestamp fails only the requests whose filters select it.
 

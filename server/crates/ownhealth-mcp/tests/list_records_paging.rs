@@ -149,7 +149,102 @@ async fn same_pages_as_before(mcp: &Client, kind: &str, prefix: &str, versions: 
 async fn narrow_pages_avoid_unrelated_source_checks_and_preserve_results() -> R {
     clinical().await?;
     observations().await?;
-    a_hidden_bad_timestamp_does_not_fail_the_call().await
+    a_hidden_bad_timestamp_does_not_fail_the_call().await?;
+    a_refused_bad_timestamp_does_not_fail_the_call().await?;
+    a_filtered_out_bad_timestamp_does_not_fail_the_call().await
+}
+
+/// Store a recorded_at whose year fits Postgres but whose JSON form falls outside RFC 3339.
+async fn break_recorded_at(w: &World, id: Uuid) -> R {
+    w.exec(&format!(
+        "alter table medication_statement disable trigger user;
+         update medication_statement set recorded_at = '0002-01-01 BC' where id = '{id}';
+         alter table medication_statement enable trigger user;"
+    ))
+    .await?;
+    Ok(())
+}
+
+/// The source passes the provider and document checks; only the citation gate refuses it.
+async fn a_refused_bad_timestamp_does_not_fail_the_call() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok_scopes(without(&["read:sensitive"])).await?).await?;
+    let mut conn = w.conn().await?;
+    let refused = add_record(
+        &mut conn,
+        &medication(&w, 16, "Synthetic refused medication")?,
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let survey = ObservationIn::from_json(json!({
+        "profile_id": w.pid("alex"), "category": "survey", "source_kind": "self_reported",
+        "printed_name": "Synthetic survey", "printed_value": "3", "alias_group": "synthetic_survey",
+        "derivation_version": "test", "effective_at": "2024-01-16T12:00:00Z",
+        "sensitivity": ["mental_health"]
+    }))?;
+    commit_observation(
+        &mut conn,
+        &survey,
+        &SrcRef::Id(refused.src_id.clone()),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    break_recorded_at(&w, refused.id).await?;
+    let page = mcp
+        .call("list_records", json!({"profile": "alex", "kind": "medication"}))
+        .await?
+        .ok();
+    assert!(!ids(page["data"]["records"].as_array().map_or(&[][..], Vec::as_slice)).contains(&json!(refused.id)));
+    assert_eq!(page["withheld"]["sensitive"], 1, "{page}");
+    Ok(())
+}
+
+/// A readable row with a bad timestamp fails only the requests whose filters select it.
+async fn a_filtered_out_bad_timestamp_does_not_fail_the_call() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    let source = || SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
+    let broken = add_record(
+        &mut conn,
+        &medication(&w, 17, "Synthetic broken medication")?,
+        &source(),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    let other = add_record(
+        &mut conn,
+        &medication(&w, 18, "Synthetic other medication")?,
+        &source(),
+        RecordOptions::new("person"),
+    )
+    .await?;
+    break_recorded_at(&w, broken.id).await?;
+    for (args, kept) in [
+        (json!({"id": other.id}), Some(&other.id)),
+        (json!({"lifecycle": "history"}), None),
+        (json!({"from": "2024-01-18"}), Some(&other.id)),
+        (json!({"to": "2024-01-16"}), None),
+    ] {
+        let mut args = args;
+        args["profile"] = json!("alex");
+        args["kind"] = json!("medication");
+        let page = mcp.call("list_records", args.clone()).await?.ok();
+        let shown = ids(page["data"]["records"].as_array().map_or(&[][..], Vec::as_slice));
+        assert!(!shown.contains(&json!(broken.id)), "{args} {page}");
+        if let Some(kept) = kept {
+            assert!(shown.contains(&json!(kept)), "{args} {page}");
+        }
+    }
+    // A request that selects the row still fails rather than drop it silently.
+    for args in [
+        json!({"profile": "alex", "kind": "medication"}),
+        json!({"profile": "alex", "kind": "medication", "id": broken.id}),
+    ] {
+        mcp.call("list_records", args).await?.err();
+    }
+    Ok(())
 }
 
 async fn clinical() -> R {
@@ -392,14 +487,7 @@ async fn a_hidden_bad_timestamp_does_not_fail_the_call() -> R {
         RecordOptions::new("person"),
     )
     .await?;
-    // The stored year fits Postgres but its JSON representation falls outside RFC 3339.
-    w.exec(&format!(
-        "alter table medication_statement disable trigger user;
-         update medication_statement set recorded_at = '0002-01-01 BC' where id = '{}';
-         alter table medication_statement enable trigger user;",
-        hidden.id
-    ))
-    .await?;
+    break_recorded_at(&w, hidden.id).await?;
     let page = mcp
         .call("list_records", json!({"profile": "alex", "kind": "medication"}))
         .await?
