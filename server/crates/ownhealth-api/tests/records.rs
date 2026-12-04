@@ -2264,8 +2264,31 @@ async fn a_text_result_does_not_assess_the_first_numeric_chart_point() -> R {
     }
     let (status, trend) = get(&a, "alex", &format!("/profiles/alex/trend?code={group}")).await?;
     assert_eq!(status, StatusCode::OK, "{trend}");
-    assert_eq!(trend["points"][0]["value"], Value::Null, "{trend}");
+    assert_eq!(trend["points"][0].get("value"), Some(&Value::Null), "{trend}");
     assert_eq!(trend["points"][1]["value"], 5.0, "{trend}");
-    assert_eq!(trend["points"][1]["status"], Value::Null, "{trend}");
+    assert_eq!(trend["points"][1].get("status"), Some(&Value::Null), "{trend}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_censored_result_does_not_assess_the_first_exact_chart_point() -> R {
+    let a = app().await?;
+    for (value, date) in [("<180", "2026-03-01"), ("99", "2026-03-02")] {
+        let (status, body) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": value, "date": date}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["alias_group"], "ldl_c", "{body}");
+    }
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    assert_eq!(trend["points"][0]["comparator"], "<", "{trend}");
+    assert_eq!(trend["points"][1]["value"], 99.0, "{trend}");
+    // no range, no flag and nothing measured before it: there is nothing to judge it against
+    assert_eq!(trend["points"][1].get("status"), Some(&Value::Null), "{trend}");
     Ok(())
 }
