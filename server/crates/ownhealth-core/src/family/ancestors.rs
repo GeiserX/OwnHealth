@@ -109,32 +109,54 @@ pub(super) fn apply_revision(
     Ok(())
 }
 
-/// An explicit editor may edit. The creator may edit only while they still hold the relative: a
-/// current link on a profile they own or on the profile it was created on, or a document move that
-/// waits for review. A creator who withdrew every such link no longer edits through other profiles.
+/// Whether user `h.user_id` holds shared relative `h.ancestor_id`, as its creator (`h.creator`) or
+/// as a listed editor. A user holds the relative through a profile that has a current link to it,
+/// or through the link a pending move of a file took from such a profile. The creator holds it
+/// through any profile they can write (owner, guardian or caregiver, never emergency access). An
+/// editor holds it only through a profile they own, because an editor grant goes to the account of
+/// a linked profile. `can_edit` and `prune_links` both apply this one rule.
+macro_rules! holds_relative {
+    () => {
+        "(exists (
+            select 1 from family_member hm join profile hp on hp.id = hm.profile_id
+            where hm.ancestor_id = h.ancestor_id and hm.status = 'current'
+              and (hp.user_id = h.user_id or (h.creator and exists (
+                select 1 from profile_grant hg where hg.profile_id = hp.id and hg.user_id = h.user_id
+                and hg.role in ('owner', 'guardian', 'caregiver') and not hg.break_glass
+                and (hg.expires_at is null or hg.expires_at > now()))))
+          ) or exists (
+            select 1 from family_ancestor_document_move hmv
+            cross join lateral (
+              select lm.profile_id from family_member lm join src ls on ls.id = lm.src_id
+              where lm.ancestor_id = hmv.ancestor_id and ls.document_id = hmv.document_id
+                and lm.status = 'retracted'
+              order by lm.superseded_at desc nulls last, lm.id desc limit 1
+            ) taken
+            join profile hp on hp.id = taken.profile_id
+            where hmv.ancestor_id = h.ancestor_id and hmv.pending
+              and (hp.user_id = h.user_id or (h.creator and exists (
+                select 1 from profile_grant hg where hg.profile_id = hp.id and hg.user_id = h.user_id
+                and hg.role in ('owner', 'guardian', 'caregiver') and not hg.break_glass
+                and (hg.expires_at is null or hg.expires_at > now()))))
+          ))"
+    };
+}
+
+/// The creator or a listed editor may edit while they hold the relative (`holds_relative`). Nobody
+/// edits a relative whose creator's account is closed.
 pub async fn can_edit(conn: &mut PgConnection, ancestor: Uuid, user: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar(
+    Ok(sqlx::query_scalar(concat!(
         "select exists (
            select 1 from family_ancestor a join app_user creator on creator.id = a.created_by
-           where a.id = $1 and creator.disabled_at is null and
-             (exists (
+           cross join lateral (select a.id as ancestor_id, $2::uuid as user_id, a.created_by = $2 as creator) h
+           where a.id = $1 and creator.disabled_at is null
+             and (h.creator or exists (
                select 1 from family_ancestor_editor e where e.ancestor_id = a.id and e.user_id = $2
-             ) or (a.created_by = $2 and (
-               exists (
-                 select 1 from family_member m join profile p on p.id = m.profile_id
-                 where m.ancestor_id = a.id and m.status = 'current' and p.user_id = $2
-               ) or exists (
-                 select 1 from family_member m
-                 where m.ancestor_id = a.id and m.status = 'current' and m.profile_id = (
-                   select first.profile_id from family_member first where first.ancestor_id = a.id
-                   order by first.recorded_at, first.id limit 1
-                 )
-               ) or exists (
-                 select 1 from family_ancestor_document_move mv where mv.ancestor_id = a.id and mv.pending
-               )
-             )))
-         )",
-    )
+             ))
+             and ",
+        holds_relative!(),
+        ")"
+    ))
     .bind(ancestor)
     .bind(user)
     .fetch_one(conn)
@@ -396,34 +418,20 @@ pub async fn lock_profile_links_for_delete(conn: &mut PgConnection, profile: Uui
     Ok(ancestors)
 }
 
-/// Remove editor grants whose owner lost a current descendant link. A pending move keeps its
-/// editors and evidence, but an explicit withdrawal still revokes that descendant's grant.
-pub async fn prune_links(
-    conn: &mut PgConnection,
-    ancestors: &[Uuid],
-    household: Uuid,
-    withdrawn_editors: &[(Uuid, Uuid)],
-) -> Result<()> {
+/// Remove editor grants whose user no longer holds the relative (`holds_relative`). A pending move
+/// keeps the grant of the user whose link it took and evidence stays until the move settles.
+pub async fn prune_links(conn: &mut PgConnection, ancestors: &[Uuid], household: Uuid) -> Result<()> {
     if ancestors.is_empty() {
         return Ok(());
     }
-    let (withdrawn_ancestors, withdrawn_users): (Vec<_>, Vec<_>) = withdrawn_editors.iter().copied().unzip();
-    sqlx::query(
+    sqlx::query(concat!(
         "delete from family_ancestor_editor e where e.ancestor_id = any($1)
-         and (
-             (e.ancestor_id, e.user_id) in (select * from unnest($2::uuid[], $3::uuid[]))
-             or not exists (
-                 select 1 from family_ancestor_document_move f where f.ancestor_id = e.ancestor_id and f.pending
-             )
-         )
          and not exists (
-             select 1 from family_member m join profile p on p.id = m.profile_id
-             where m.ancestor_id = e.ancestor_id and m.status = 'current' and p.user_id = e.user_id
-         )",
-    )
+             select 1 from (select e.ancestor_id, e.user_id, false as creator) h where ",
+        holds_relative!(),
+        ")"
+    ))
     .bind(ancestors)
-    .bind(withdrawn_ancestors)
-    .bind(withdrawn_users)
     .execute(&mut *conn)
     .await?;
     let revoked = sqlx::query_as(
@@ -603,7 +611,7 @@ pub async fn relink_document_move(
         .bind(&source.import_ref)
         .execute(&mut *conn)
         .await?;
-    prune_links(conn, &[ancestor], household, &[]).await?;
+    prune_links(conn, &[ancestor], household).await?;
     Ok(Some(link))
 }
 
@@ -801,7 +809,7 @@ pub async fn settle_duplicate_document_move(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(household) = household {
-        prune_links(conn, &[ancestor], household, &[]).await?;
+        prune_links(conn, &[ancestor], household).await?;
     }
     Ok(household.is_some())
 }
@@ -820,7 +828,7 @@ pub async fn discard_document_move(conn: &mut PgConnection, ancestor: Uuid, sour
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(household) = household {
-        prune_links(conn, &[ancestor], household, &[]).await?;
+        prune_links(conn, &[ancestor], household).await?;
     }
     Ok(())
 }
