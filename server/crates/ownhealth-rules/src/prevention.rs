@@ -4,8 +4,8 @@
 //!
 //! ```text
 //! {schema, profile, as_of, rules: "<file> <version>", country, items, hidden, unmatched, prevention_hash}
-//! item = {key, rule, area, kind, status, due, last: {date, src}, source, cite, src: [..], labs, reason_code,
-//!         answer, decision: {kind, until | evidence: {table, id}}}
+//! item = {key, rule, area, kind, status, due, last: {date, src}, months, source, cite, src: [..], labs,
+//!         reason_code, answer, decision: {kind, until | evidence: {table, id}}}
 //! ```
 //!
 //! The person's inputs (migration 1130) are inputs of the evaluation like the records: answers
@@ -15,9 +15,10 @@
 //!
 //! Items come from three places, each with one stable key:
 //! - a row of the country file (`es.yaml`, `us.yaml`): key = the row id;
-//! - the rule pack's lab gaps already in the state body: a never-measured analyte keeps its rule id,
-//!   a stale series is `stale:<rule>:<group>`. The pack stays their only home: the loader refuses a
-//!   country row whose evidence the pack already checks;
+//! - the rule pack's lab gaps already in the state body: a never-measured analyte is
+//!   `never:<rule>:<group>` (one rule may miss several analytes), a stale series is
+//!   `stale:<rule>:<group>`. The pack stays their only home: the loader refuses a country row whose
+//!   evidence the pack already checks;
 //! - the record's document gaps (`crate::gaps`): key = `gap:<gap key>`, kind `document_request`.
 //!
 //! The document holds codes, dates and ids only: language and the caller are not inputs, so the
@@ -734,16 +735,21 @@ fn item(row: &Row, prev: &Prevention, birth: NaiveDate, as_of: NaiveDate, facts:
     if mine.is_empty() && as_of < start && (start - as_of).num_days() > prev.upcoming_days {
         return None;
     }
+    // the interval the next date came from, when it is not the row's own (`interval_for`)
+    let mut months = None;
     let (next, can_overdue) = match row.kind.as_str() {
         "once" => (if counted.is_empty() { Some(start) } else { None }, false),
         "every_n_months" => {
             let base = row.months.unwrap_or(12);
-            let next = counted
+            let latest = counted
                 .iter()
-                .map(|f| add_months(f.date, row.interval_for.get(&f.group).copied().unwrap_or(base)))
-                .max()
-                .map_or(start, |n| n.max(start));
-            (Some(next), !counted.is_empty())
+                .map(|f| {
+                    let m = row.interval_for.get(&f.group).copied().unwrap_or(base);
+                    (add_months(f.date, m), m)
+                })
+                .max();
+            months = latest.map(|(_, m)| m).filter(|m| *m != base);
+            (Some(latest.map_or(start, |(n, _)| n.max(start))), !counted.is_empty())
         }
         "series" => {
             // a dose counts only when it comes at least gap_days after the previous counted one
@@ -820,6 +826,7 @@ fn item(row: &Row, prev: &Prevention, birth: NaiveDate, as_of: NaiveDate, facts:
         "status": status,
         "due": next.map(iso),
         "last": last.map(|f| json!({"date": iso(f.date), "src": (!f.src.is_empty()).then_some(&f.src)})),
+        "months": months,
         "source": row.source,
         "cite": row.cite,
         "src": src,
@@ -1016,7 +1023,10 @@ fn apply_decisions(
     let mut hidden = Vec::new();
     for mut it in items {
         let key = text(&it["key"]);
-        let Some(d) = decisions.get(&key) else {
+        // a decision taken while a never-measured analyte was keyed by its bare rule id still covers
+        // every analyte of that rule, as it did then, until a decision on the item's own key
+        let legacy = (it["kind"] == "never_measured").then(|| text(&it["rule"]));
+        let Some(d) = decisions.get(&key).or_else(|| legacy.and_then(|r| decisions.get(&r))) else {
             shown.push(it);
             continue;
         };
@@ -1102,6 +1112,14 @@ pub fn question(prev: &Prevention, key: &str, lang: &str) -> Option<String> {
     )
 }
 
+/// The key prefix of a never-measured analyte: `never:<rule>:<group>`.
+pub const NEVER_PREFIX: &str = "never:";
+
+/// The rule id of a never-measured analyte's key (`never:<rule>:<group>`).
+pub fn never_rule(key: &str) -> Option<&str> {
+    key.strip_prefix(NEVER_PREFIX)?.rsplit_once(':').map(|(rule, _)| rule)
+}
+
 /// The rule pack's lab gaps of the state body, as items.
 fn pack_items(body: &Value, pack: &Pack) -> Vec<Value> {
     let cite = |rule: &str| {
@@ -1114,9 +1132,10 @@ fn pack_items(body: &Value, pack: &Pack) -> Vec<Value> {
     let mut out = Vec::new();
     for n in list("never_measured") {
         let rule = n.get("rule").map(text).unwrap_or_default();
+        let group = n.get("group").map(text).unwrap_or_default();
         out.push(json!({
-            "key": rule, "rule": rule, "area": "lab", "kind": "never_measured", "status": "due",
-            "group": n.get("group"), "cite": cite(&rule), "src": [], "labs": true,
+            "key": format!("{NEVER_PREFIX}{rule}:{group}"), "rule": rule, "area": "lab", "kind": "never_measured",
+            "status": "due", "group": group, "cite": cite(&rule), "src": [], "labs": true,
         }));
     }
     for s in list("stale") {
@@ -1384,7 +1403,12 @@ pub fn render(doc: &Value, pack: &Pack, lang: &str, scopes: &Scopes) -> Result<V
                     "every_n_months" | "once" if open => format!("{}_open", row.kind),
                     k => k.to_string(),
                 };
-                let months = row.months.unwrap_or(0).to_string();
+                // the interval the item's next date uses (`interval_for` of its evidence), else the row's
+                let months = it
+                    .get("months")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::from(row.months.unwrap_or(0)))
+                    .to_string();
                 let why = t(&["why", &key]).map(|w| {
                     fill(
                         &w,
@@ -1531,4 +1555,60 @@ pub async fn status_section(
         section.insert("items".into(), json!(items));
     }
     Ok(Some(Value::Object(section)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snooze(until: NaiveDate) -> Decision {
+        Decision {
+            kind: "snooze".into(),
+            until: Some(until),
+            evidence: None,
+        }
+    }
+
+    fn keys(items: &[Value]) -> Vec<String> {
+        items.iter().map(|i| text(&i["key"])).collect()
+    }
+
+    /// One rule that misses several analytes gives one item per analyte, each with its own key, and
+    /// a decision on one of them leaves the others shown. A decision on the bare rule id (the key
+    /// these items had before) still covers each analyte without a decision of its own.
+    #[test]
+    fn each_never_measured_analyte_of_one_rule_has_its_own_key() -> anyhow::Result<()> {
+        let pack = crate::load_pack()?;
+        let rule = "genelab.thiopurine.blood_count";
+        let body = json!({"never_measured": [
+            {"rule": rule, "group": "wbc"}, {"rule": rule, "group": "platelets"}, {"rule": rule, "group": "hemoglobin"},
+        ]});
+        let items = pack_items(&body, &pack);
+        let want = [
+            "never:genelab.thiopurine.blood_count:wbc",
+            "never:genelab.thiopurine.blood_count:platelets",
+            "never:genelab.thiopurine.blood_count:hemoglobin",
+        ];
+        assert_eq!(keys(&items), want);
+        assert_eq!(never_rule(want[1]), Some(rule));
+        let day = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap_or_default();
+        let later = day + chrono::Duration::days(30);
+
+        let own = BTreeMap::from([(want[1].to_string(), snooze(later))]);
+        let (shown, hidden) = apply_decisions(items.clone(), &own, &HashSet::new(), day);
+        assert_eq!(keys(&hidden), [want[1]]);
+        assert_eq!(keys(&shown), [want[0], want[2]]);
+
+        let mut legacy = BTreeMap::from([(rule.to_string(), snooze(later))]);
+        let (shown, hidden) = apply_decisions(items.clone(), &legacy, &HashSet::new(), day);
+        assert!(shown.is_empty(), "{shown:?}");
+        assert_eq!(keys(&hidden), want);
+
+        // the item's own decision wins: its snooze has run out, so it shows; the others stay hidden
+        legacy.insert(want[0].to_string(), snooze(day - chrono::Duration::days(1)));
+        let (shown, hidden) = apply_decisions(items, &legacy, &HashSet::new(), day);
+        assert_eq!(keys(&shown), [want[0]]);
+        assert_eq!(keys(&hidden), [want[1], want[2]]);
+        Ok(())
+    }
 }
