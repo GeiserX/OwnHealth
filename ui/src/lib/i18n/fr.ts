@@ -1369,7 +1369,7 @@ export const fr: Table = {
 	src_rs_preliminary: "préliminaire",
 	src_rs_final: "final",
 	src_rs_amended: "corrigé",
-	err_future_date: "La date est dans le futur. Indiquez le jour où la valeur a été mesurée.",
+	err_future_date: "La date est dans le futur. Une valeur porte la date du jour où elle a été mesurée.",
 	i2_inbox_tile: "Boîte de réception",
 	fu_tile_sources: "{n} sources",
 	fu_tile_sources_one: "{n} source",

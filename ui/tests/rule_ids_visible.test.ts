@@ -1,6 +1,6 @@
-// The rule behind a Due row or a drug-check card is for whoever checks. A title tooltip on a plain
-// div or heading is one hover away: keyboard, touch and screen reader users never reach it. So a screen
-// that puts the rule in such a tooltip also shows it as text (the Technical details fold).
+// The rule behind a Due row, a drug-check card or a family chip is for whoever checks. A title tooltip
+// is one hover away on any element, a link or button included: browsers do not show it on keyboard
+// focus or on touch. So every rule a screen puts in a tooltip is also shown there as text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
@@ -29,24 +29,29 @@ function titles(src: string): { start: number; end: number; tag: string; value: 
 }
 
 const RULE = "tf('h1_src_rule'";
-const FOCUSABLE = new Set(['a', 'button']);
+// The rule argument of a tooltip, e.g. `{ rule: x.rule` in `tf('h1_src_rule', { rule: x.rule })`.
+const ARG = /tf\('h1_src_rule',\s*(\{\s*rule:\s*[\w.]+)/;
 
-test('a rule id in a hover-only tooltip is also shown as text on the same screen', () => {
+test('every rule id in a tooltip is also shown as text on the same screen', () => {
 	const root = join(import.meta.dirname, '..', 'src');
 	let checked = 0;
 	for (const file of svelteFiles(root)) {
 		const src = readFileSync(file, 'utf8');
 		const all = titles(src);
-		const hoverOnly = all.filter((x) => x.value.includes(RULE) && !FOCUSABLE.has(x.tag));
-		if (!hoverOnly.length) continue;
+		const ruled = all.filter((x) => x.value.includes(RULE));
+		if (!ruled.length) continue;
 		checked++;
-		// the file with every title attribute cut out must still render the rule
+		// the file with every title attribute cut out must still render each tooltip's own rule
 		let rest = src;
 		for (const x of [...all].reverse()) rest = rest.slice(0, x.start) + rest.slice(x.end);
-		assert.ok(rest.includes(RULE), `${relative(root, file)}: rule only in a title on <${hoverOnly.map((x) => x.tag).join('>, <')}>`);
+		for (const x of ruled) {
+			const arg = ARG.exec(x.value)?.[1];
+			assert.ok(arg, `${relative(root, file)}: cannot read the rule in ${x.value}`);
+			assert.ok(rest.includes(`${RULE}, ${arg}`), `${relative(root, file)}: rule ${arg} only in a title on <${x.tag}>`);
+		}
 	}
 	// the screens this guards still use the tooltip: if none do, this test checks nothing
-	assert.ok(checked >= 3, `only ${checked} screens checked`);
+	assert.ok(checked >= 5, `only ${checked} screens checked`);
 });
 
 test('the drug check names its phenoconversion rule as text, not as a heading tooltip', () => {
