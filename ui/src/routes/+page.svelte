@@ -212,7 +212,7 @@
 					{/if}
 					<div class="ft">
 						<span>{t('newest')} {s.newest ?? '—'}</span>
-						<a style="font-size:10.5px;color:inherit" href="{RULES_URL}{s.rule_file ?? s.rule}" target="_blank" rel="noopener" title="{t('h1_rule_t')}" aria-label="{t('h1_src')}: {s.name} · {tf('h1_src_rule', { rule: s.rule })}">{t('h1_src')} · <span class="mono">{tf('h1_src_rule', { rule: s.rule })}</span></a>
+						<a style="font-size:10.5px;color:inherit" href="{RULES_URL}{s.rule_file ?? s.rule}" target="_blank" rel="noopener" title="{t('h1_rule_t')}: {s.rule}" aria-label="{t('h1_src')}: {s.name}">{t('h1_src')}</a>
 					</div>
 				</div>
 			{/each}
@@ -293,7 +293,13 @@
 			<span>{fmtTime(d.generated_at)}</span>
 			<span>{t('h1_snapshot')} <span class="mono">get_health_status(profile="{d.profile}")</span></span>
 		</div>
-		<!-- the rule behind each Due row, readable by keyboard, touch and screen reader, not only on hover -->
+		<!-- the rule behind each card and Due row, readable by keyboard, touch and screen reader, not only on
+		     hover; folded away like the hashes, because the dashboard words themselves carry no rule ids -->
+		{#if d.systems.some((s) => s.rule)}
+			<div class="tech-row">
+				{#each d.systems as s (s.key)}{#if s.rule}<span>{s.name}: <span class="mono">{tf('h1_src_rule', { rule: s.rule })}</span></span>{/if}{/each}
+			</div>
+		{/if}
 		{#if ruled.length}
 			<div class="tech-row">
 				{#each ruled as x (x.key)}<span>{x.title}: <span class="mono">{tf('h1_src_rule', { rule: x.rule ?? '' })}</span></span>{/each}
