@@ -671,7 +671,7 @@ async fn import_with(
 
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
     let issuer = match signer {
-        Some(iss) => Some(signed_issuer_key(iss, entries)),
+        Some(iss) => signed_issuer_key(iss, entries),
         None => issuer_key(entries),
     };
     sqlx::query(
@@ -765,10 +765,13 @@ pub fn issuer_key(entries: &[Entry]) -> Option<String> {
 
 /// The issuer of a verified SMART Health Card's resources: its signer `iss`, then what the bundle
 /// says ([`issuer_key`]). Two signers that reuse a Patient identifier and a resource id stay two
-/// issuers, and a signed card never matches an unsigned file, which proves no signer. Migration
-/// 1393 computes the same key for the cards stored before it: keep the two in step.
-pub fn signed_issuer_key(iss: &str, entries: &[Entry]) -> String {
-    short_hash(&format!("signed:{iss}|{}", issuer_key(entries).unwrap_or_default()))
+/// issuers, and a signed card never matches an unsigned file, which proves no signer. A card whose
+/// bundle names no Patient identifier, Patient id or server address has no issuer key: one signer's
+/// cards about different people can reuse a resource id, so only the same bundle of the same
+/// document is the same resource. Migration 1393 computes the same key for the cards stored before
+/// it: keep the two in step.
+pub fn signed_issuer_key(iss: &str, entries: &[Entry]) -> Option<String> {
+    issuer_key(entries).map(|key| short_hash(&format!("signed:{iss}|{key}")))
 }
 
 fn short_hash(key: &str) -> String {
@@ -1996,6 +1999,12 @@ async fn accept_family_item(
             .await?
         }
         Version::New if shared_import => {
+            // The first revision keeps the resource the file sent, edited or not, so a later copy
+            // of the same file is a duplicate wherever the relative is linked.
+            let member = MemberIn {
+                fhir: received_fhir.cloned(),
+                ..member
+            };
             family::ancestors::create(conn, &member, &src, "person", Some(user_id)).await?
         }
         Version::New => family::add(conn, &member, &src, "person", None, None).await?,

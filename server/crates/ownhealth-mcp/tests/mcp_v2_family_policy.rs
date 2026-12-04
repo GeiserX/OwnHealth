@@ -2332,6 +2332,21 @@ async fn the_review_card_shows_what_approval_stores() -> R {
         shows_what_is_stored(&card, &before, &stored(id).await?)?;
     }
 
+    // A change that only attaches a file stores no field: the card says that, so the review page
+    // can tell it from a proposal made before the server sent stored values (no `next_fields`).
+    let rows = family_view(&agent, json!({"profile": "alex", "id": id})).await?;
+    let change = proposal(
+        &agent,
+        member_change(
+            "correct",
+            Some(&rows["data"]["items"][0]),
+            json!({"attach_document_ids": [w.doc_id]}),
+        ),
+    )
+    .await?;
+    let card = payload(change).await?;
+    assert_eq!(card.get("next_fields"), Some(&json!({})), "{card}");
+
     // A relative with no birth details gets the birth year a new birth date implies.
     let added = proposal(&agent, add(json!({"relationship": "MTH"}))).await?;
     let id = review(&w, &owner, added).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
