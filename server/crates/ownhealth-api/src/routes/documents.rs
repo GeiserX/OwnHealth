@@ -817,24 +817,26 @@ pub async fn reassign_document(
         // UUID order before taking the export and document locks (profile-before-document order).
         let row = document_row(&mut *conn, document_id).await?;
         let source_id = document_profile(&row)?;
-        let source = check_document_row(&mut *conn, principal, row, source_id, None, false)
-            .await
-            .and_then(|doc| {
-                doc.may_change("import", "import on this profile")?;
-                Ok(doc)
-            });
-        let source = match source {
-            Ok(doc) => doc,
-            Err(error) => {
-                if matches!(error.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN)
-                    && document_owner_changed(&mut *conn, document_id, source_id).await?
-                {
-                    continue;
-                }
-                return Err(error.into());
-            }
+        // Only the role is checked on this unlocked read: an import may still be classifying the
+        // document, so its scope is checked on the locked row below.
+        let early = match effective_permission(&mut *conn, principal, source_id).await {
+            Ok(perm) if perm.can("import") => Ok(()),
+            Ok(perm) => Err(ApiError::from(Error::access_denied(
+                "forbidden",
+                format!("The role {} cannot import on this profile.", perm.role),
+            ))),
+            Err(Error::AccessDenied { .. }) => Err(unknown_document()),
+            Err(error) => return Err(error.into()),
         };
-        let family_import = source.str("mime").is_some_and(imports_family_members);
+        if let Err(error) = early {
+            if document_owner_changed(&mut *conn, document_id, source_id).await? {
+                continue;
+            }
+            return Err(error.into());
+        }
+        let mime: String = row.try_get("mime")?;
+        let flags: Value = row.try_get("flags")?;
+        let family_import = imports_family_members(&mime, flags.get("shc").is_some());
         let lock_source = async |conn: &mut PgConnection| {
             if family_import {
                 ownhealth_core::access::lock_own_permission_for_update(conn, principal, source_id).await

@@ -1205,6 +1205,23 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
+    // No job replays a card's bundle on the new profile (it re-runs as a PDF), so relatives it added
+    // would be retracted with nothing to bring them back.
+    if kind == "import.pdf" {
+        let relatives: bool = sqlx::query_scalar(
+            "select exists (select 1 from family_member fm join src s on s.id = fm.src_id \
+             where s.document_id = $1 and fm.status in ('current', 'provisional')) \
+             or exists (select 1 from family_ancestor_document_move where document_id = $1 and pending)",
+        )
+        .bind(document_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if relatives {
+            return Err(Error::Review(
+                "this document added relatives to the family history, so it cannot move to another profile".into(),
+            ));
+        }
+    }
     ownhealth_ingest_structured::retract::retract_for_document_move(
         &mut *conn,
         document_id,
