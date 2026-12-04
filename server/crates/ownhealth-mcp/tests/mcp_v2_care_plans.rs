@@ -1530,7 +1530,7 @@ async fn links_retracted_after_the_cursor_snapshot_stay_on_later_pages() -> R {
             let row = &page["data"]["records"][0];
             if row["id"] == json!(later) {
                 found = true;
-                if row["fields"].get(link).is_none() {
+                if row["fields"][link] != json!(linked) {
                     dropped.push(format!("{kind}: {link} retracted after cursor snapshot"));
                 }
             }
