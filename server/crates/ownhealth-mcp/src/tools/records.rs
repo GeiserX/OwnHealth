@@ -330,7 +330,7 @@ fn field_date(value: Option<&Value>) -> Option<NaiveDate> {
 
 /// The request's id, lifecycle, date and cursor filters. Each reads only the version itself, so
 /// running them before the source checks keeps the same rows and leaves those checks to the
-/// versions the page can show.
+/// versions the request selects.
 struct Filter {
     wanted: Option<String>,
     lifecycle: String,
@@ -351,15 +351,6 @@ impl Filter {
     }
 }
 
-fn log_source_checks(kind: &str, loaded: usize, checked: usize) {
-    tracing::debug!(
-        kind,
-        loaded,
-        checked,
-        "list_records: source checks on the selected versions"
-    );
-}
-
 async fn clinical_views(
     call: &mut Call<'_>,
     kind: &str,
@@ -375,7 +366,6 @@ async fn clinical_views(
         VersionView::All,
     )
     .await?;
-    let loaded = rows.len();
     let secret = &call.rt.settings.secret_key;
     let effective_field = match kind {
         "condition" => "onset",
@@ -401,7 +391,6 @@ async fn clinical_views(
             candidates.push((row, id, shown, recorded));
         }
     }
-    log_source_checks(kind, loaded, candidates.len());
     let src_ids: Vec<_> = candidates
         .iter()
         .filter_map(|(row, ..)| row["src_id"].as_str().map(str::to_owned))
@@ -457,7 +446,6 @@ async fn visible_source_doc(
 
 async fn observation_views(call: &mut Call<'_>, perm: &Permission, filter: &Filter) -> ToolResult<Vec<RecordView>> {
     let rows = list_observation_versions(call.conn, perm, call.as_of.at_utc(), VersionView::All).await?;
-    let loaded = rows.len();
     let secret = &call.rt.settings.secret_key;
     let rows: Vec<_> = rows
         .into_iter()
@@ -469,7 +457,6 @@ async fn observation_views(call: &mut Call<'_>, perm: &Permission, filter: &Filt
                 .then_some((row, shown, recorded))
         })
         .collect();
-    log_source_checks("observation", loaded, rows.len());
     let ids: Vec<_> = rows.iter().map(|(row, ..)| row.src_id.clone()).collect();
     let sources = sources(call.conn, &ids).await?;
     let mut views = Vec::with_capacity(rows.len());
