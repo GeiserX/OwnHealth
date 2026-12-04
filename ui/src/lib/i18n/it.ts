@@ -2300,6 +2300,7 @@ export const it: Table = {
 	shl_created: "creato il",
 	shl_who_bg: "L'accesso di emergenza a {name} non include la condivisione di questo profilo.",
 	shl_summary_closed: "Ogni link contiene il riepilogo, e il riepilogo di {name} è bloccato o fuori dal tuo accesso, quindi non puoi condividere questo profilo.",
+	err_ancestor_editor_required: "Solo chi può modificare la scheda di questo familiare può cambiare i dati condivisi. Puoi accettarla senza modifiche.",
 	err_not_sharer: "Solo il titolare o un tutore di questo profilo può condividerlo.",
 	err_category_closed: "Una categoria che hai scelto è stata chiusa su questo profilo dopo il caricamento della pagina, da un blocco o da una modifica al tuo accesso. Il modulo ora mostra cosa puoi condividere.",
 	err_summary_closed: "Ogni link contiene il riepilogo, e il riepilogo di questo profilo è bloccato o fuori dal tuo accesso.",

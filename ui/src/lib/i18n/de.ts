@@ -2300,6 +2300,7 @@ export const de: Table = {
 	shl_created: "erstellt am",
 	shl_who_bg: "Der Notfallzugriff auf {name} umfasst nicht das Teilen dieses Profils.",
 	shl_summary_closed: "Jeder Link enthält die Zusammenfassung, und die Zusammenfassung von {name} ist gesperrt oder außerhalb deines Zugriffs, daher kannst du dieses Profil nicht teilen.",
+	err_ancestor_editor_required: "Nur wer diesen Angehörigen bearbeiten darf, kann seine geteilten Angaben ändern. Du kannst ihn ohne Änderungen übernehmen.",
 	err_not_sharer: "Nur der Inhaber oder ein Vormund dieses Profils kann es teilen.",
 	err_category_closed: "Eine gewählte Kategorie wurde in diesem Profil nach dem Laden der Seite geschlossen, durch eine Sperre oder eine Änderung deines Zugriffs. Das Formular zeigt jetzt, was du teilen kannst.",
 	err_summary_closed: "Jeder Link enthält die Zusammenfassung, und die Zusammenfassung dieses Profils ist gesperrt oder außerhalb deines Zugriffs.",

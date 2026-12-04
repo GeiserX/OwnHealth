@@ -66,6 +66,13 @@ const SOURCES: &[(&str, Source)] = &[
     ("imaging_viewer", |_| {
         Box::pin(async { Ok(vec![ownhealth_api::routes::imaging_proxy::phrases()]) })
     }),
+    ("ancestor_editor_required", |_| {
+        Box::pin(async {
+            let mut words = dict_words("err_ancestor_editor_required")?;
+            words.push(json!(ownhealth_core::family::ancestors::MOVE_EDITOR_REQUIRED_MESSAGE));
+            Ok(words)
+        })
+    }),
     ("gedcom_refusals", |_| {
         Box::pin(async { Ok(vec![ownhealth_core::gedcom::phrases()]) })
     }),

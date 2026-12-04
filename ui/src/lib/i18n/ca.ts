@@ -2300,6 +2300,7 @@ export const ca: Table = {
 	shl_created: "creat el",
 	shl_who_bg: "L'accés d'emergència a {name} no permet compartir aquest perfil.",
 	shl_summary_closed: "Tot enllaç inclou el resum, i el resum de {name} està bloquejat o fora del teu accés, així que no pots compartir aquest perfil.",
+	err_ancestor_editor_required: "Només un editor d'aquest familiar pot canviar-ne les dades compartides. Pots acceptar-lo sense canvis.",
 	err_not_sharer: "Només el titular o un tutor d'aquest perfil el pot compartir.",
 	err_category_closed: "Una categoria que vas triar es va tancar en aquest perfil després d'obrir la pàgina, per un bloqueig o un canvi en el teu accés. El formulari ja mostra el que pots compartir.",
 	err_summary_closed: "Tot enllaç inclou el resum, i el resum d'aquest perfil està bloquejat o fora del teu accés.",
