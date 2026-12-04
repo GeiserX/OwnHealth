@@ -19,7 +19,7 @@
 //! left out; only the Wearables page and its REST routes read as [`Reader::WearablesPage`].
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::Result;
@@ -492,7 +492,18 @@ const LOCAL_DAY: &str =
 const HOUR: &str = "(date_trunc('hour', s.at at time zone 'UTC') at time zone 'UTC')";
 
 fn cols(a: &str) -> String {
-    format!("{a}.profile_id, {a}.metric, {a}.t, {a}.t_end, {a}.v, {a}.tz_offset_min, {a}.source_id")
+    format!("{a}.profile_id, {a}.metric, {a}.t, {a}.t_end, {a}.v, {a}.tz_offset_min, {a}.source_id, {a}.document_id")
+}
+
+/// Live samples plus the active staged ones, as one table for [`samples`]: what the rollups count
+/// while partition preparation holds samples aside. Use it only when staging is usable.
+fn with_staged() -> String {
+    let live = cols("w");
+    let staged = cols("h");
+    format!(
+        "(select {live} from wearable_sample w union all \
+         select {staged} from {STAGED_SAMPLES} h where {STAGED_SAMPLE_IS_ACTIVE})"
+    )
 }
 
 /// wearable_sample rows matching `sel` (on alias w), with `at` and `off` added. `plain` narrows the
@@ -566,15 +577,7 @@ pub async fn recompute_rollups_between(
         .await?;
     let from = match staging_access(&mut tx, false).await? {
         StagingAccess::Absent => samples("wearable_sample", sel, plain),
-        StagingAccess::Usable => {
-            let live = cols("w");
-            let staged = cols("h");
-            let table = format!(
-                "(select {live} from wearable_sample w union all \
-                 select {staged} from {STAGED_SAMPLES} h where {STAGED_SAMPLE_IS_ACTIVE})"
-            );
-            samples(&table, sel, plain)
-        }
+        StagingAccess::Usable => samples(&with_staged(), sel, plain),
         StagingAccess::Denied => {
             return Err(ownhealth_core::Error::PartitionState(format!(
                 "cannot rebuild wearable rollups without SELECT on {STAGED_SAMPLES}"
@@ -629,6 +632,72 @@ pub async fn recompute_rollups_between(
     }
     tx.commit().await?;
     Ok(written)
+}
+
+/// The import each day point of `points` came from, for the points of `sources` only, keyed by
+/// (`source_id`, day bucket `t`): the `apple_health` citation of the newest export that owns a sample
+/// counted in that day. Days are bucketed from the same samples as `recompute_rollups` buckets them
+/// (staged ones included while partition preparation holds them), so a sleep session counts on its
+/// waking day. A day whose samples carry no document, or whose export has no citation, is absent; the
+/// caller keeps the citation it gave before.
+///
+/// A sample belongs to the first export that brought it: an import skips a sample already stored. So
+/// a day that every later export repeats cites the export that first brought it, which is the document
+/// whose retraction removes those samples. A later export owns only the samples it added.
+pub async fn day_sources(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    metric_key: &str,
+    points: &[Point],
+    sources: &HashSet<i16>,
+) -> Result<HashMap<(i16, DateTime<Utc>), String>> {
+    let shown: Vec<i16> = points
+        .iter()
+        .map(|p| p.source_id)
+        .filter(|s| sources.contains(s))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (Some(lo), Some(hi)) = (points.iter().map(|p| p.t).min(), points.iter().map(|p| p.t).max()) else {
+        return Ok(HashMap::new());
+    };
+    if shown.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sel = "w.profile_id = $1 and w.metric = $2 and w.source_id = any($3)";
+    let plain =
+        "w.t >= cast($5 as timestamptz) - interval '2 days' and w.t < cast($6 as timestamptz) + interval '2 days'";
+    // Hold the parent's lock across the catalog check and the read, as the rollup rebuild does, so
+    // staging cannot be switched away between them. A role that cannot read staging cites from the
+    // live samples only.
+    let mut tx = conn.begin().await?;
+    sqlx::query("lock table only wearable_sample in access share mode")
+        .execute(&mut *tx)
+        .await?;
+    let table = match staging_access(&mut tx, false).await? {
+        StagingAccess::Usable => with_staged(),
+        StagingAccess::Absent | StagingAccess::Denied => "wearable_sample".to_string(),
+    };
+    let sql = format!(
+        "select distinct on (d.source_id, d.t) d.source_id, d.t, c.id \
+         from (select s.source_id, {LOCAL_DAY} as t, s.document_id from {from} \
+         where s.document_id is not null group by 1, 2, 3) d \
+         join src c on c.profile_id = $1 and c.kind = 'apple_health' and c.document_id = d.document_id \
+         where d.t >= $5 and d.t <= $6 order by d.source_id, d.t, c.created_at desc, c.id desc",
+        from = samples(&table, sel, plain),
+    );
+    let sleep: Vec<String> = SLEEP_METRICS.iter().map(|s| s.to_string()).collect();
+    let rows: Vec<(i16, DateTime<Utc>, String)> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+        .bind(profile_id)
+        .bind(metric_key)
+        .bind(&shown)
+        .bind(&sleep)
+        .bind(lo)
+        .bind(hi)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|(s, t, id)| ((s, t), id)).collect())
 }
 
 // ------------------------------------------------------------------- queries ----
