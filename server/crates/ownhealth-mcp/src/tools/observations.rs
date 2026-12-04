@@ -559,8 +559,8 @@ struct Day {
     v_min: Option<f64>,
     v_max: Option<f64>,
     v_day: Option<f64>,
-    /// The src the day came from: the Apple Health import that brought the day when its source is one.
-    src: Option<String>,
+    /// The Apple Health imports that supplied this day.
+    srcs: Vec<String>,
 }
 
 /// Daily rollups of one metric, newest first, one source per day: the best source that has the day
@@ -573,6 +573,7 @@ async fn rollups(
     metric: &str,
     since: Option<NaiveDate>,
     until: NaiveDate,
+    latest_only: bool,
     limitations: &mut Vec<Value>,
 ) -> ToolResult<(Vec<Day>, usize)> {
     let pid = call.profile_id()?;
@@ -603,7 +604,12 @@ async fn rollups(
         }));
     }
     let withheld = series.withheld;
-    let points = series.points;
+    let points = if latest_only {
+        // Resolve citations only for the day the brief observation search returns.
+        &series.points[series.points.len().saturating_sub(1)..]
+    } else {
+        &series.points
+    };
     let apple: HashSet<i16> = sqlx::query_scalar::<_, i16>(
         "select id from wearable_source where profile_id = $1 and provider = 'apple_health'",
     )
@@ -617,11 +623,11 @@ async fn rollups(
     } else {
         None
     };
-    // each Apple Health day cites the import that brought it; a day with no document, the newest import
-    let produced =
-        ownhealth_ingest_structured::wearables::day_sources(&mut *call.conn, pid, metric, &points, &apple).await?;
+    // Each Apple Health day cites the imports that brought it, falling back to the newest import.
+    let mut produced =
+        ownhealth_ingest_structured::wearables::day_sources(&mut *call.conn, pid, metric, points, &apple).await?;
     let days = points
-        .into_iter()
+        .iter()
         .rev()
         .map(|p| Day {
             t: p.t,
@@ -629,10 +635,12 @@ async fn rollups(
             v_min: p.min,
             v_max: p.max,
             v_day: p.value,
-            src: if apple.contains(&p.source_id) {
-                produced.get(&(p.source_id, p.t)).cloned().or_else(|| apple_src.clone())
+            srcs: if apple.contains(&p.source_id) {
+                produced
+                    .remove(&(p.source_id, p.t))
+                    .unwrap_or_else(|| apple_src.iter().cloned().collect())
             } else {
-                None
+                Vec::new()
             },
         })
         .collect();
@@ -733,12 +741,12 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
                 &metric,
                 since.map(|s| s.date_naive()),
                 until_day,
+                !full,
                 &mut limitations,
             )
             .await?;
             add_vendor_terms(&mut withheld, vendor_terms);
-            let take = if full { days.len() } else { 1 };
-            for d in days.iter().take(take) {
+            for d in days {
                 results.push(json!({
                     "name": metric,
                     "metric": metric,
@@ -748,7 +756,7 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
                     "unit": metric_unit(&metric),
                     "n": d.n,
                     "date": py_date(&d.t.date_naive()),
-                    "src": d.src,
+                    "src": sources_value(&d.srcs),
                 }));
             }
             resolved.insert("metric".into(), json!(metric));
@@ -926,7 +934,15 @@ pub struct Pt {
     pub lo: Option<f64>,
     pub hi: Option<f64>,
     pub n: Option<i64>,
-    pub src: Option<String>,
+    pub srcs: Vec<String>,
+}
+
+fn sources_value(srcs: &[String]) -> Value {
+    match srcs {
+        [] => Value::Null,
+        [src] => json!(src),
+        _ => json!(srcs),
+    }
 }
 
 /// Mean per bucket, with the lowest and highest reading, n and the src ids of the points inside.
@@ -953,12 +969,13 @@ pub fn aggregate(points: &[Pt], resolution: &str) -> Vec<Value> {
             continue;
         }
         let mut srcs: Vec<String> = Vec::new();
-        for p in ps {
-            if let Some(s) = &p.src
-                && !srcs.contains(s)
-            {
-                srcs.push(s.clone());
+        for src in ps.iter().flat_map(|p| &p.srcs) {
+            if !srcs.contains(src) {
+                srcs.push(src.clone());
             }
+        }
+        if matches!(resolution, "week" | "month") {
+            srcs.truncate(5);
         }
         let mean = fsum(&vals) / vals.len() as f64;
         // the extremes of the readings themselves, not of the day means: a spike inside one day shows
@@ -967,18 +984,13 @@ pub fn aggregate(points: &[Pt], resolution: &str) -> Vec<Value> {
         let min = lows.fold(f64::INFINITY, f64::min);
         let max = highs.fold(f64::NEG_INFINITY, f64::max);
         let n: i64 = ps.iter().map(|p| p.n.filter(|n| *n != 0).unwrap_or(1)).sum();
-        let src = if srcs.len() > 1 {
-            json!(srcs.iter().take(5).collect::<Vec<_>>())
-        } else {
-            srcs.first().map_or(Value::Null, |s| json!(s))
-        };
         out.push(json!({
             "date": py_date(&start),
             "value": py_round(mean, 2),
             "min": py_round(min, 2),
             "max": py_round(max, 2),
             "n": n,
-            "src": src,
+            "src": sources_value(&srcs),
         }));
     }
     out
@@ -1090,7 +1102,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             )
             .into());
         }
-        let (days, vendor_terms) = rollups(call, &metric, since, until, &mut limitations).await?;
+        let (days, vendor_terms) = rollups(call, &metric, since, until, false, &mut limitations).await?;
         // a summed metric's point is the day total; its readings' extremes are not on that scale
         let summed = ownhealth_ingest_structured::wearables::metric(&metric).agg == "sum";
         let raw: Vec<Pt> = days
@@ -1101,7 +1113,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
                 lo: if summed { None } else { d.v_min },
                 hi: if summed { None } else { d.v_max },
                 n: Some(i64::from(d.n)),
-                src: d.src.clone(),
+                srcs: d.srcs.clone(),
             })
             .collect();
         let span = match since {
@@ -1145,7 +1157,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         data.insert("points".into(), Value::Array(newest_first(points)));
         data.insert("stats".into(), stats);
         data.insert("annotations".into(), Value::Array(annotations));
-        if days.iter().any(|d| d.src.is_none()) {
+        if days.iter().any(|d| d.srcs.is_empty()) {
             limitations.push(json!(
                 "Some days come from a device or push source with no import record, so they carry no src id."
             ));
@@ -1326,10 +1338,16 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
                     lo: None,
                     hi: None,
                     n: None,
-                    src: Some(r.src_id.clone()),
+                    srcs: vec![r.src_id.clone()],
                 })
                 .collect();
-            aggregate(&pts, &resolution)
+            let mut points = aggregate(&pts, &resolution);
+            let bounds = raw_points.iter().filter(|p| p.contains_key("cmp"));
+            if bounds.clone().next().is_some() {
+                limitations.push(json!("Bound results are listed separately from averages."));
+                points.extend(bounds.cloned().map(Value::Object));
+            }
+            points
         };
         // stats only over values in canonical_unit: a raw point without one is printed in another unit
         let stat_key = if resolution == "raw" { "canonical" } else { "value" };
@@ -1460,7 +1478,7 @@ mod tests {
             lo: Some(lo),
             hi: Some(hi),
             n: Some(1),
-            src: None,
+            srcs: Vec::new(),
         };
         // Mon 2 to Wed 4 Nov 2026: the day means stay near 60, one reading on 3 Nov reaches 142
         let week = aggregate(
@@ -1484,7 +1502,7 @@ mod tests {
                     lo: None,
                     hi: None,
                     n: None,
-                    src: None,
+                    srcs: Vec::new(),
                 },
                 day(d(3), 4.0, 3.5, 4.4),
             ],
@@ -1503,7 +1521,7 @@ mod tests {
             lo: None,
             hi: None,
             n: None,
-            src: None,
+            srcs: Vec::new(),
         };
         // two lab values in March (3.0 and 5.0) and one in May: the March mean is 4.0
         let points = aggregate(&[lab(d(3, 2), 3.0), lab(d(3, 20), 5.0), lab(d(5, 4), 4.2)], "month");

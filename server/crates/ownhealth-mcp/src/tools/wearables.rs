@@ -75,6 +75,7 @@ pub fn data_schema() -> Value {
                         "unit": {"type": "string"},
                         "coverage": {"type": "number"},
                         "src": v2::src_schema(),
+                        "based_on": {"type": "array", "items": v2::src_schema()},
                     },
                     "additionalProperties": false,
                 },
@@ -104,9 +105,9 @@ fn unit(metric: &str) -> Option<String> {
     (!u.is_empty()).then(|| u.to_string())
 }
 
-/// Where an item's day came from: the Apple Health import that brought the day's samples when the
-/// day's source is Apple Health, as search_observations cites it, else the profile's newest Apple Health
-/// import; other providers have no source row to cite.
+/// Where an item's day came from. Apple Health days cite the newest contributing import in src
+/// and any other contributing imports in based_on. Days with no import keep the newest export as
+/// their citation. Other providers have no source row to cite.
 struct Cite {
     apple: HashSet<i16>,
     src: Option<String>,
@@ -131,24 +132,33 @@ impl Cite {
         Ok(Cite { apple, src })
     }
 
-    /// The import each Apple Health point of `points` came from (`w::day_sources`).
+    /// The imports each Apple Health point of `points` came from (`w::day_sources`).
     async fn days(
         &self,
         call: &mut Call<'_>,
         pid: Uuid,
         metric: &str,
         points: &[w::Point],
-    ) -> ToolResult<HashMap<(i16, chrono::DateTime<chrono::Utc>), String>> {
+    ) -> ToolResult<HashMap<(i16, chrono::DateTime<chrono::Utc>), Vec<String>>> {
         Ok(w::day_sources(&mut *call.conn, pid, metric, points, &self.apple).await?)
     }
 
-    fn of(&self, days: &HashMap<(i16, chrono::DateTime<chrono::Utc>), String>, pt: &w::Point) -> Value {
+    fn add_to(
+        &self,
+        item: &mut Map<String, Value>,
+        days: &HashMap<(i16, chrono::DateTime<chrono::Utc>), Vec<String>>,
+        pt: &w::Point,
+    ) {
         if self.apple.contains(&pt.source_id) {
-            days.get(&(pt.source_id, pt.t))
-                .or(self.src.as_ref())
-                .map_or(Value::Null, |s| json!(s))
-        } else {
-            Value::Null
+            let srcs = days.get(&(pt.source_id, pt.t)).map_or(&[][..], Vec::as_slice);
+            if let Some((newest, others)) = srcs.split_last() {
+                item.insert("src".into(), json!(newest));
+                if !others.is_empty() {
+                    item.insert("based_on".into(), json!(others));
+                }
+            } else if let Some(src) = &self.src {
+                item.insert("src".into(), json!(src));
+            }
         }
     }
 }
@@ -243,10 +253,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                 if let Some(u) = unit(&m) {
                     item.insert("unit".into(), json!(u));
                 }
-                let src = cite.of(&produced, pt);
-                if !src.is_null() {
-                    item.insert("src".into(), src);
-                }
+                cite.add_to(&mut item, &produced, pt);
                 items.push(Value::Object(item));
             }
         }
@@ -274,10 +281,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                 if let Some(u) = unit(m) {
                     item.insert("unit".into(), json!(u));
                 }
-                let src = cite.of(&produced, newest);
-                if !src.is_null() {
-                    item.insert("src".into(), src);
-                }
+                cite.add_to(&mut item, &produced, newest);
                 items.push(Value::Object(item));
             }
         }

@@ -1697,3 +1697,46 @@ async fn get_trend_auto_keeps_a_history_of_text_results_as_raw_points() -> R {
     assert_eq!(points.len(), 121);
     Ok(())
 }
+
+#[tokio::test]
+async fn get_trend_auto_keeps_bounds_separate_from_monthly_averages() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let start = today() - chrono::Days::new(121);
+    for i in 0..121 {
+        let day = (start + chrono::Days::new(i)).to_string();
+        let reading = obs("Synthetic marker", "10", Some("mg/dL"), "synthetic_marker", None, &day);
+        add_obs(&mut conn, pid, reading, None).await?;
+    }
+    let day = today().to_string();
+    let bound = obs("Synthetic marker", "5", Some("mg/dL"), "synthetic_marker", None, &day)
+        .printed("value_cmp", json!("<"))
+        .printed("printed_value", json!("<5"));
+    add_obs(&mut conn, pid, bound, None).await?;
+    drop(conn);
+
+    let c = w.connect(&w.tok().await?).await?;
+    let env = c
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "synthetic_marker", "window": "all"}),
+        )
+        .await?
+        .ok();
+    let data = &env["data"];
+    assert_eq!(data["resolution"], "month", "{env}");
+    let points = arr(&data["points"]);
+    assert_eq!(points.last().map(|p| &p["cmp"]), Some(&json!("<")), "{env}");
+    assert_eq!(points.last().map(|p| &p["date"]), Some(&json!(day)), "{env}");
+    let buckets = points.iter().filter(|p| p.get("cmp").is_none());
+    assert_eq!(
+        buckets.clone().filter_map(|p| p["n"].as_i64()).sum::<i64>(),
+        121,
+        "{env}"
+    );
+    assert!(buckets.clone().all(|p| p["value"] == 10.0), "{env}");
+    assert_eq!(data["stats"]["n"], buckets.count(), "{env}");
+    assert!(arr(&env["limitations"]).contains(&json!("Bound results are listed separately from averages.")));
+    Ok(())
+}
