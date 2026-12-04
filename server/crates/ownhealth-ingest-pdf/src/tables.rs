@@ -1161,10 +1161,11 @@ pub(crate) fn infer_unlabelled_table(
         if left.top > page.height - 36.0 {
             break;
         }
+        let value_start = line.iter().position(|w| w.x0 >= value_x - COL_MARGIN);
         if is_metadata(&text_of(line)) {
+            needs_review |= (first.line..=last.line).contains(&i) && value_start.is_some();
             continue;
         }
-        let value_start = line.iter().position(|w| w.x0 >= value_x - COL_MARGIN);
         match value_start {
             None if section_like(line) && left.x0 <= anchor.name_x + 40.0 => body.push(line.clone()),
             Some(0)

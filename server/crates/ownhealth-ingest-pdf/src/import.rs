@@ -523,7 +523,10 @@ async fn import_inner(
             .await?;
     }
     let (copy_rows, old_rows) = match earlier {
-        Some((e, EditionMatch::Copy)) => (Some(copy_observations(&mut *conn, e).await?), HashMap::new()),
+        Some((e, EditionMatch::Copy)) => (
+            Some(copy_observations(&mut *conn, e, &config_hash).await?),
+            HashMap::new(),
+        ),
         Some((e, _)) => (None, observations_of(&mut *conn, e).await?),
         None => (None, HashMap::new()),
     };
@@ -561,11 +564,11 @@ async fn import_inner(
                 .find(|(page_no, bounds, _)| *page_no == cand.page_no && bounds.as_slice() == bbox)
             {
                 link_confirmed_row(&mut *conn, run_id, document_id, &cand, *observation_id).await?;
+                summary.skipped += 1;
                 bump(&mut summary, "identical_in_earlier_edition");
+                continue;
             }
-            // Review of rows without a current observation stays with the original.
-            summary.skipped += 1;
-            continue;
+            bump(&mut summary, "copy_row_unmatched");
         }
         if let Some((_, edition)) = earlier
             && let Some(old) = old_rows.get(&cand.observation.alias_group)
@@ -1495,13 +1498,17 @@ async fn observations_of(conn: &mut PgConnection, document_id: Uuid) -> Result<H
 
 /// Locate the earlier candidate by its printed position and follow its stored result through
 /// any corrections. The successor can have a different value, analyte or source document.
-async fn copy_observations(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<(i32, Vec<f32>, Uuid)>> {
+async fn copy_observations(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    config_hash: &[u8],
+) -> Result<Vec<(i32, Vec<f32>, Uuid)>> {
     Ok(sqlx::query_as(
         "with recursive versions as ( \
              select c.page_no, c.bbox, r.started_at, o.id, o.status, o.recorded_at \
              from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
              join observation o on o.id = c.observation_id \
-             where r.document_id = $1 and r.status = 'done' and r.extractor <> 'agent' \
+             where r.document_id = $1 and r.status = 'done' and r.extractor <> 'agent' and r.config_hash = $2 \
              union all \
              select v.page_no, v.bbox, v.started_at, o.id, o.status, o.recorded_at \
              from versions v join observation o on o.supersedes = v.id \
@@ -1511,6 +1518,7 @@ async fn copy_observations(conn: &mut PgConnection, document_id: Uuid) -> Result
          order by page_no, bbox, started_at desc, recorded_at desc, id",
     )
     .bind(document_id)
+    .bind(config_hash)
     .fetch_all(conn)
     .await?)
 }
@@ -1541,12 +1549,15 @@ async fn earlier_edition(
     let pages = ext.pdf.pages.len() as i32;
     if pages > 0 && ext.pending_pages.is_empty() {
         // words_blob hashes the stored layer JSON, including the engine version.
-        // Use the earliest matching document so review stays with the original.
+        // Match positions only against an original processed with the same extraction config.
         let copy = sqlx::query_scalar(
             "select d.id from document d \
              where d.profile_id = $1 and d.id <> $2 and d.status = 'active' and d.collected_at::date = $3 \
                and d.created_at <= $4 and d.identity_match = 'matched' and d.pages = $5 \
                and (d.flags->>'sample_hash') is not distinct from $6 \
+               and (select r.config_hash from extraction_run r \
+                    where r.document_id = d.id and r.status = 'done' and r.extractor <> 'agent' \
+                    order by r.finished_at desc nulls last, r.started_at desc, r.id desc limit 1) = $7 \
                and (select count(*) from document_page a join document_page b on a.page_no = b.page_no \
                     where a.document_id = $2 and b.document_id = d.id and a.text_layer_ok and b.text_layer_ok \
                       and a.words_blob = b.words_blob and a.phash is not distinct from b.phash) = $5 \
@@ -1558,6 +1569,7 @@ async fn earlier_edition(
         .bind(doc.created_at)
         .bind(pages)
         .bind(sample_hash)
+        .bind(ext.config_hash())
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(id) = copy {

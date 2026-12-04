@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-13";
+pub const CODE_VERSION: &str = "b-14";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
