@@ -657,6 +657,7 @@ pub static MEMBER_DOMAIN: ChangeDomain = ChangeDomain {
                     manage: false,
                     checks: Vec::new(),
                     previous_fields: candidate.before,
+                    next_fields: candidate.next,
                     required_documents: candidate.attach.iter().chain(&candidate.detach).copied().collect(),
                 },
                 document: None,
@@ -684,6 +685,7 @@ pub static EDGE_DOMAIN: ChangeDomain = ChangeDomain {
                     manage: false,
                     checks: Vec::new(),
                     previous_fields: candidate.before,
+                    next_fields: Map::new(),
                     required_documents: Vec::new(),
                 },
                 document: None,
@@ -1014,6 +1016,8 @@ struct MemberChange {
     link: LinkChange,
     linked_profile_id: Option<Uuid>,
     before: Map<String, Value>,
+    /// What approval stores for the date fields and death age it changes (`McpChange::next_fields`).
+    next: Map<String, Value>,
     sensitive: bool,
     keep_documents: bool,
     shared: bool,
@@ -1128,6 +1132,7 @@ async fn prepare_member(
             link: LinkChange::Keep,
             linked_profile_id: None,
             before,
+            next: Map::new(),
             sensitive: true,
             keep_documents: false,
             shared: false,
@@ -1304,16 +1309,41 @@ async fn prepare_member(
             })?;
     }
     let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
-    // Keep the fields this patch also changes: a birth year change drops the birth date, a new
-    // birth date sets the birth year, and a new date resets its precision.
-    let cleared = |k: &str| match k {
-        "born_year" => patch.contains_key("born_date"),
-        "born_date" => legacy_birth_change,
-        "born_precision" => legacy_birth_change || patch.contains_key("born_date"),
-        "death_precision" => patch.contains_key("death_date"),
-        _ => false,
-    };
-    before.retain(|k, _| patch.contains_key(k) || matches!(k.as_str(), "relationship" | "display_name") || cleared(k));
+    // The dates, their precisions and the death age as approval stores them, after normalization:
+    // a birth year sets a year-precision birth date, a new birth date sets the birth year, and new
+    // dates can set or drop the death age. The card shows each one the patch names or changes.
+    let stored = [
+        ("born_year", json!(member.born_year)),
+        ("born_date", json!(member.born_date)),
+        ("born_precision", json!(member.born_precision)),
+        ("death_age", json!(member.death_age)),
+        ("death_date", json!(member.death_date)),
+        ("death_precision", json!(member.death_precision)),
+    ];
+    let mut next = Map::new();
+    for (field, value) in stored {
+        let was = visible_old.map(|row| match field {
+            "born_year" => json!(row.born_year),
+            "born_date" => json!(row.born_date),
+            "born_precision" => json!(row.born_precision),
+            "death_age" => json!(row.death_age),
+            "death_date" => json!(row.death_date),
+            _ => json!(row.death_precision),
+        });
+        let changed = match &was {
+            Some(was) => *was != value,
+            None => !value.is_null(),
+        };
+        if patch.contains_key(field) || changed {
+            if let Some(was) = was {
+                before.entry(field).or_insert(was);
+            }
+            next.insert(field.into(), value);
+        }
+    }
+    before.retain(|k, _| {
+        patch.contains_key(k) || matches!(k.as_str(), "relationship" | "display_name") || next.contains_key(k)
+    });
     let ancestor = old.as_ref().and_then(|row| row.ancestor_id);
     Ok(MemberChange {
         target: old.as_ref().map(|r| r.id),
@@ -1321,6 +1351,7 @@ async fn prepare_member(
         link,
         linked_profile_id,
         before,
+        next,
         sensitive: is_sensitive,
         keep_documents: !masked_old,
         shared,

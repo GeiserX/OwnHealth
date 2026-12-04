@@ -2229,3 +2229,87 @@ async fn a_birth_year_change_keeps_the_birth_date_it_clears_in_the_review_snapsh
     assert!(before.get("born_precision").is_none(), "{before}");
     Ok(())
 }
+
+/// The values the review card shows for a change are the ones approval stores: a birth year over a
+/// day-precision date stores a year-precision date, a new birth date sets the birth year (also when
+/// the relative had none) and moves the death age the dates imply.
+#[tokio::test]
+async fn the_review_card_shows_what_approval_stores() -> R {
+    let w = world().await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let payload = |proposal: Uuid| {
+        let pool = w.db.pool.clone();
+        async move {
+            let payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+                .bind(proposal)
+                .fetch_one(&pool)
+                .await?;
+            Ok::<_, anyhow::Error>(payload)
+        }
+    };
+    let stored = |id: Uuid| {
+        let pool = w.db.pool.clone();
+        async move {
+            let row = ownhealth_core::family::get(&mut *pool.acquire().await?, id)
+                .await?
+                .context("stored relative")?;
+            Ok::<_, anyhow::Error>(json!({
+                "born_year": row.born_year, "born_date": row.born_date, "born_precision": row.born_precision,
+                "death_age": row.death_age, "death_date": row.death_date, "death_precision": row.death_precision,
+            }))
+        }
+    };
+    let add = |fields: Value| member_change("add", None, fields);
+    let added = proposal(
+        &agent,
+        add(json!({"relationship": "FTH", "born_date": "1881-05-10", "death_date": "1950-06-02"})),
+    )
+    .await?;
+    let mut id = review(&w, &owner, added).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let steps = [
+        (
+            json!({"born_year": 1880}),
+            json!({"born_year": 1880, "born_date": "1880", "born_precision": "year"}),
+        ),
+        (
+            json!({"born_date": "1879-03"}),
+            json!({"born_year": 1879, "born_date": "1879-03", "born_precision": "month", "death_age": 71}),
+        ),
+    ];
+    for (patch, shown) in steps {
+        let rows = family_view(&agent, json!({"profile": "alex", "id": id})).await?;
+        let change = proposal(&agent, member_change("correct", Some(&rows["data"]["items"][0]), patch)).await?;
+        let card = payload(change).await?;
+        assert_eq!(card["next_fields"], shown, "{card}");
+        id = review(&w, &owner, change)
+            .await?
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+        let after = stored(id).await?;
+        for (field, value) in shown.as_object().context("next fields")? {
+            assert_eq!(&after[field], value, "{field} as stored: {after}");
+        }
+    }
+
+    // A relative with no birth details gets the birth year a new birth date implies.
+    let added = proposal(&agent, add(json!({"relationship": "MTH"}))).await?;
+    let id = review(&w, &owner, added).await?.map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    let rows = family_view(&agent, json!({"profile": "alex", "id": id})).await?;
+    let change = proposal(
+        &agent,
+        member_change(
+            "correct",
+            Some(&rows["data"]["items"][0]),
+            json!({"born_date": "1879-03"}),
+        ),
+    )
+    .await?;
+    let card = payload(change).await?;
+    assert_eq!(card["previous_fields"].get("born_year"), Some(&Value::Null), "{card}");
+    assert_eq!(card["next_fields"]["born_year"], json!(1879), "{card}");
+    let id = review(&w, &owner, change)
+        .await?
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?[0];
+    assert_eq!(stored(id).await?["born_year"], json!(1879));
+    Ok(())
+}
