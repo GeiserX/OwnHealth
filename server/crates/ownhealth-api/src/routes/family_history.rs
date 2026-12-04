@@ -415,17 +415,31 @@ async fn editable(
     Ok(m)
 }
 
-async fn fill_documents(conn: &mut PgConnection, perm: &Permission, row: &mut Shown) -> Result<(), ApiError> {
-    if !row.masked()
+fn documents_shown(perm: &Permission, row: &Shown) -> bool {
+    !row.masked()
         && perm.has("read:records")
         && (row.member.sensitivity.is_empty() || perm.may_read_sensitive("read:records"))
-    {
+}
+
+async fn fill_documents(conn: &mut PgConnection, perm: &Permission, row: &mut Shown) -> Result<(), ApiError> {
+    fill_all_documents(conn, perm, std::slice::from_mut(row)).await
+}
+
+/// Local members' files load in one batch; a shared ancestor's come from its own store.
+async fn fill_all_documents(conn: &mut PgConnection, perm: &Permission, rows: &mut [Shown]) -> Result<(), ApiError> {
+    let local: Vec<Uuid> = rows
+        .iter()
+        .filter(|row| row.member.ancestor_id.is_none() && documents_shown(perm, row))
+        .map(|row| row.member.id)
+        .collect();
+    let mut local = family::visible_documents_for(&mut *conn, perm, &local).await?;
+    for row in rows.iter_mut().filter(|row| documents_shown(perm, row)) {
         row.documents = match row.member.ancestor_id {
             Some(id) if perm.own_scopes.contains("read:records") => {
-                ancestors::documents(conn, id, perm.own_only().may_read_sensitive("read:records"), None).await?
+                ancestors::documents(&mut *conn, id, perm.own_only().may_read_sensitive("read:records"), None).await?
             }
             Some(_) => Vec::new(),
-            None => family::visible_documents(conn, perm, row.member.id).await?,
+            None => local.remove(&row.member.id).unwrap_or_default(),
         };
     }
     Ok(())
@@ -596,9 +610,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>) 
     let read_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *tx).await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), None).await?;
     let mut rows = shown(&mut tx, &caller.0, &perm).await?;
-    for row in &mut rows {
-        fill_documents(&mut tx, &perm, row).await?;
-    }
+    fill_all_documents(&mut tx, &perm, &mut rows).await?;
     let all_edges = family::list_edges(&mut tx, perm.profile.id).await?;
     let edges = visible_edges(&rows, &all_edges);
     let ids: Vec<String> = rows.iter().map(|r| r.member.id.to_string()).collect();
@@ -683,6 +695,14 @@ async fn add(
     Ok((StatusCode::CREATED, Json(out)))
 }
 
+fn shared_relative_changed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "stale_version",
+        "The shared relative has changed.",
+    )
+}
+
 /// Body: the full new version. `linked_profile` absent keeps the link, null removes it.
 async fn update(
     State(rt): State<Runtime>,
@@ -700,6 +720,15 @@ async fn update(
         Some(l) if unlink => readable(&mut tx, &caller.0, l, false).await?.is_some(),
         _ => true,
     };
+    // A stale draft of a shared relative is refused before its dates merge with the current record.
+    if old.ancestor_id.is_some() {
+        if body.get("linked_profile").is_some_and(|value| !value.is_null()) {
+            return Err(bad_input("A shared ancestor has their own record."));
+        }
+        if body.get("shared_revision") != Some(&json!(old.ancestor_revision)) {
+            return Err(shared_relative_changed());
+        }
+    }
     let member = member_in(perm.profile.id, &body, keep.then_some(&old))?;
     let own = perm.own_only();
     if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
@@ -713,18 +742,15 @@ async fn update(
         .unwrap_or("corrected")
         .to_string();
     if let Some(ancestor) = old.ancestor_id {
-        if body.get("linked_profile").is_some_and(|value| !value.is_null()) {
-            return Err(bad_input("A shared ancestor has their own record."));
-        }
-        if body.get("shared_revision") != Some(&json!(old.ancestor_revision)) {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "stale_version",
-                "The shared relative has changed.",
-            ));
-        }
         let user = caller.0.user_id.ok_or_else(unknown)?;
-        ancestors::correct_from(&mut tx, &old, &member, user, &src(&caller.0, old.profile_id), &reason).await?;
+        ancestors::correct_from(&mut tx, &old, &member, user, &src(&caller.0, old.profile_id), &reason)
+            .await
+            .map_err(|error| match error {
+                ownhealth_core::Error::Lifecycle(message) if message == ancestors::SHARED_RELATIVE_CHANGED => {
+                    shared_relative_changed()
+                }
+                error => error.into(),
+            })?;
         ancestors::change_documents(
             &mut tx,
             &own,

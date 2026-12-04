@@ -52,6 +52,7 @@ pub const MAX_NOTES_CHARS: usize = 2000;
 pub const MAX_DOCUMENT_CHANGES: usize = 40;
 const BIRTH_PLACE_NOTE: &str = "OwnHealth birth place: ";
 const DEATH_PLACE_NOTE: &str = "OwnHealth death place: ";
+const BIRTH_PLACE_EXTENSION: &str = "urn:ownhealth:family-member-birth-place";
 const DEATH_PLACE_EXTENSION: &str = "urn:ownhealth:family-member-death-place";
 const DEATH_AGE_NOTE: &str = "OwnHealth age at death: ";
 const CONDITION_SOURCE_NOTE: &str = "OwnHealth source: ";
@@ -813,7 +814,10 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
     }
     let mut notes = Vec::new();
     if let Some(place) = &m.born_place {
-        notes.push(json!({"text": format!("{BIRTH_PLACE_NOTE}{place}")}));
+        notes.push(json!({
+            "text": format!("{BIRTH_PLACE_NOTE}{place}"),
+            "extension": [{"url": BIRTH_PLACE_EXTENSION, "valueString": place}],
+        }));
     }
     if let Some(place) = &m.death_place {
         notes.push(json!({
@@ -874,27 +878,34 @@ fn joined_notes(parts: Vec<String>) -> Option<String> {
 /// Map FHIR annotations from this app and from external records to member notes and places.
 pub fn read_member_notes(member: &mut MemberIn, notes: &[Value]) {
     let mut plain = Vec::new();
-    for entry in notes {
-        if let Some(place) = entry["extension"]
+    // Places come back only from our extensions: a note that merely starts like ours stays a note.
+    let place_in = |entry: &Value, url: &str| {
+        entry["extension"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|extension| extension["url"] == DEATH_PLACE_EXTENSION)
+            .find(|extension| extension["url"] == url)
             .and_then(|extension| extension["valueString"].as_str())
             .filter(|place| !place.trim().is_empty())
-            && member.death_place.is_none()
+            .map(str::to_owned)
+    };
+    for entry in notes {
+        if member.born_place.is_none()
+            && let Some(place) = place_in(entry, BIRTH_PLACE_EXTENSION)
         {
-            member.death_place = Some(place.to_owned());
+            member.born_place = Some(place);
+            continue;
+        }
+        if member.death_place.is_none()
+            && let Some(place) = place_in(entry, DEATH_PLACE_EXTENSION)
+        {
+            member.death_place = Some(place);
             continue;
         }
         let Some(note) = annotation(entry) else {
             continue;
         };
-        if let Some(place) = note.strip_prefix(BIRTH_PLACE_NOTE)
-            && member.born_place.is_none()
-        {
-            member.born_place = Some(place.to_owned());
-        } else if let Some(age) = note.strip_prefix(DEATH_AGE_NOTE).and_then(|s| s.parse().ok())
+        if let Some(age) = note.strip_prefix(DEATH_AGE_NOTE).and_then(|s| s.parse().ok())
             && member.death_date.is_some()
             && member.death_age.is_none()
         {
@@ -1318,22 +1329,46 @@ pub async fn visible_documents(
     perm: &crate::access::Permission,
     member_id: Uuid,
 ) -> Result<Vec<FamilyDocument>> {
-    let docs = sqlx::query_as::<_, FamilyDocument>(
-        "select d.id, d.filename, d.collected_at from family_member_document l
+    Ok(visible_documents_for(conn, perm, &[member_id])
+        .await?
+        .remove(&member_id)
+        .unwrap_or_default())
+}
+
+/// [`visible_documents`] for many members in two queries, keyed by member; a member with no
+/// visible document has no entry.
+pub async fn visible_documents_for(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    member_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Vec<FamilyDocument>>> {
+    #[derive(sqlx::FromRow)]
+    struct Linked {
+        member_id: Uuid,
+        #[sqlx(flatten)]
+        document: FamilyDocument,
+    }
+    let mut out = std::collections::HashMap::new();
+    if member_ids.is_empty() {
+        return Ok(out);
+    }
+    let linked = sqlx::query_as::<_, Linked>(
+        "select l.family_member_id as member_id, d.id, d.filename, d.collected_at from family_member_document l
          join document d on d.id = l.document_id
-         where l.family_member_id = $1 and d.profile_id = $2 order by d.created_at, d.id",
+         where l.family_member_id = any($1) and d.profile_id = $2 order by d.created_at, d.id",
     )
-    .bind(member_id)
+    .bind(member_ids)
     .bind(perm.profile.id)
     .fetch_all(&mut *conn)
     .await?;
-    let mut shown = Vec::new();
-    for doc in docs {
-        if crate::documents::file_opens(&mut *conn, perm, doc.id).await? {
-            shown.push(doc);
+    let ids: Vec<Uuid> = linked.iter().map(|row| row.document.id).collect();
+    let open = crate::documents::files_open(&mut *conn, perm, &ids).await?;
+    for row in linked {
+        if open.contains(&row.document.id) {
+            out.entry(row.member_id).or_insert_with(Vec::new).push(row.document);
         }
     }
-    Ok(shown)
+    Ok(out)
 }
 
 /// Apply an explicit delta after checking it against the caller's file permissions. The caller
@@ -1850,6 +1885,30 @@ pub fn derive_placements(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another system's note that starts like ours stays a note: only our extension sets a place.
+    #[test]
+    fn a_note_that_only_looks_like_our_birth_place_stays_a_note() {
+        let mut m = MemberIn::new(Uuid::nil(), "MTH");
+        read_member_notes(&mut m, &[json!({"text": "OwnHealth birth place: unknown"})]);
+        assert_eq!(m.born_place, None);
+        assert_eq!(m.notes.as_deref(), Some("OwnHealth birth place: unknown"));
+    }
+
+    #[test]
+    fn our_birth_and_death_places_come_back_from_their_extensions() {
+        let mut m = MemberIn::new(Uuid::nil(), "MTH");
+        m.deceased = true;
+        m.born_place = Some("Valdeluz".into());
+        m.death_place = Some("Puerto Claro".into());
+        m.notes = Some("A fictional note".into());
+        let r = fhir(&m).expect("fhir");
+        let mut back = MemberIn::new(Uuid::nil(), "MTH");
+        read_member_notes(&mut back, r["note"].as_array().expect("notes"));
+        assert_eq!(back.born_place.as_deref(), Some("Valdeluz"));
+        assert_eq!(back.death_place.as_deref(), Some("Puerto Claro"));
+        assert_eq!(back.notes.as_deref(), Some("A fictional note"));
+    }
 
     #[test]
     fn the_shipped_catalog_loads() {

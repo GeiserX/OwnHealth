@@ -15,6 +15,10 @@ use crate::provenance::{SrcIn, SrcRef, ensure_src};
 pub const FHIR_TAG: &str = "urn:ownhealth:shared-ancestor";
 pub const MOVE_EDITOR_REQUIRED_MESSAGE: &str =
     "Only an editor of this relative can change its shared facts. You can accept it without changes.";
+/// The shared record moved on after the caller read it (`Error::Lifecycle`).
+pub const SHARED_RELATIVE_CHANGED: &str = "the shared relative has changed";
+pub const MOVE_REVIEW_CONFLICT_MESSAGE: &str =
+    "The shared relative changed the same facts after this file arrived, so these edits conflict with it.";
 pub const PROMOTION_OWNER_REQUIRED_MESSAGE: &str = "Only the profile owner can resolve this promotion request.";
 
 pub fn tagged(resource: &Value) -> bool {
@@ -105,14 +109,30 @@ pub(super) fn apply_revision(
     Ok(())
 }
 
+/// An explicit editor may edit. The creator may edit only while they still hold the relative: a
+/// current link on a profile they own or on the profile it was created on, or a document move that
+/// waits for review. A creator who withdrew every such link no longer edits through other profiles.
 pub async fn can_edit(conn: &mut PgConnection, ancestor: Uuid, user: Uuid) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "select exists (
            select 1 from family_ancestor a join app_user creator on creator.id = a.created_by
            where a.id = $1 and creator.disabled_at is null and
-             (a.created_by = $2 or exists (
+             (exists (
                select 1 from family_ancestor_editor e where e.ancestor_id = a.id and e.user_id = $2
-             ))
+             ) or (a.created_by = $2 and (
+               exists (
+                 select 1 from family_member m join profile p on p.id = m.profile_id
+                 where m.ancestor_id = a.id and m.status = 'current' and p.user_id = $2
+               ) or exists (
+                 select 1 from family_member m
+                 where m.ancestor_id = a.id and m.status = 'current' and m.profile_id = (
+                   select first.profile_id from family_member first where first.ancestor_id = a.id
+                   order by first.recorded_at, first.id limit 1
+                 )
+               ) or exists (
+                 select 1 from family_ancestor_document_move mv where mv.ancestor_id = a.id and mv.pending
+               )
+             )))
          )",
     )
     .bind(ancestor)
@@ -327,7 +347,7 @@ pub async fn correct_from(
         return Err(unknown());
     }
     if current.ancestor_revision != Some(previous) {
-        return Err(Error::Lifecycle("the shared relative has changed".into()));
+        return Err(Error::Lifecycle(SHARED_RELATIVE_CHANGED.into()));
     }
     let source = ensure_src(&mut tx, source, Some(current.profile_id)).await?;
     let revision = write_revision(
@@ -618,20 +638,17 @@ async fn correct_moved_facts(
     .bind(link)
     .fetch_one(&mut *conn)
     .await?;
-    // Optional fields disappear from the projection when a reviewer clears them.
-    latest
-        .as_object_mut()
-        .ok_or_else(unknown)?
-        .retain(|field, _| before.get(field).is_none() || after.get(field).is_some());
-    for (field, value) in after.as_object().ok_or_else(unknown)? {
-        if before[field] != *value {
-            latest[field] = value.clone();
-        }
-    }
+    merge_moved_facts(&before, &after, &mut latest)?;
     latest["relationship"] = Value::String(relationship);
     latest["profile_id"] = serde_json::json!(member.profile_id);
     latest["deceased"] = Value::Bool(true);
-    let merged = serde_json::from_value::<MemberIn>(latest)?.normalized()?;
+    // Each side was valid alone; facts that only clash once merged are a conflict too.
+    let merged = serde_json::from_value::<MemberIn>(latest)?
+        .normalized()
+        .map_err(|error| match error {
+            Error::Invalid(_) => move_review_conflict(),
+            other => other,
+        })?;
     let source = ensure_src(&mut *conn, src, Some(member.profile_id)).await?;
     write_revision(
         conn,
@@ -644,6 +661,119 @@ async fn correct_moved_facts(
     )
     .await?;
     Ok(())
+}
+
+fn move_review_conflict() -> Error {
+    Error::Review(MOVE_REVIEW_CONFLICT_MESSAGE.into())
+}
+
+/// Facts that only hold together: a date and its precision (and the birth year it implies).
+const FACT_UNITS: [&[&str]; 2] = [
+    &["born_year", "born_date", "born_precision"],
+    &["death_date", "death_precision"],
+];
+
+/// Three-way merge of a move review (`before` the file's facts, `after` the reviewer's) onto the
+/// `latest` shared facts. A field, date unit or condition the reviewer left alone keeps the latest
+/// value. One the reviewer changed takes the reviewer's value when the latest still holds the file's
+/// value or already holds the reviewer's; otherwise both changed it and the review conflicts.
+fn merge_moved_facts(before: &Value, after: &Value, latest: &mut Value) -> Result<()> {
+    let field = |facts: &Value, name: &str| facts.get(name).cloned().unwrap_or(Value::Null);
+    let current = latest.clone();
+    let map = latest.as_object_mut().ok_or_else(unknown)?;
+    // Optional fields disappear from the projection when a reviewer clears them.
+    let mut put = |name: &str, value: Value| {
+        if value.is_null() {
+            map.shift_remove(name);
+        } else {
+            map.insert(name.to_owned(), value);
+        }
+    };
+    let names: Vec<&String> = before
+        .as_object()
+        .into_iter()
+        .chain(after.as_object())
+        .flat_map(|facts| facts.keys())
+        .collect();
+    for name in names {
+        if name == "conditions" || FACT_UNITS.iter().any(|unit| unit.contains(&name.as_str())) {
+            continue;
+        }
+        let changed = field(after, name);
+        if field(before, name) != changed {
+            put(name, changed);
+        }
+    }
+    for unit in FACT_UNITS {
+        let of = |facts: &Value| unit.iter().map(|name| field(facts, name)).collect::<Vec<_>>();
+        let (was, wanted, now) = (of(before), of(after), of(&current));
+        if was == wanted {
+            continue;
+        }
+        if now != was && now != wanted {
+            return Err(move_review_conflict());
+        }
+        for (name, value) in unit.iter().zip(wanted) {
+            put(name, value);
+        }
+    }
+    let (was, wanted) = (field(before, "conditions"), field(after, "conditions"));
+    if was != wanted {
+        put(
+            "conditions",
+            merge_conditions(&was, &wanted, &field(&current, "conditions"))?,
+        );
+    }
+    Ok(())
+}
+
+/// Conditions match by kind and code, or by kind and text when they carry no code.
+fn keyed_conditions(conditions: &Value) -> Result<Vec<(Value, Value)>> {
+    let mut keyed: Vec<(Value, Value)> = Vec::new();
+    for condition in conditions.as_array().into_iter().flatten() {
+        let key = match condition.get("code").filter(|code| !code.is_null()) {
+            Some(code) => serde_json::json!([condition["kind"], condition["code_system"], code]),
+            None => serde_json::json!([condition["kind"], null, null, condition["text"]]),
+        };
+        if keyed.iter().any(|(seen, _)| *seen == key) {
+            // Two entries for one condition cannot be told apart.
+            return Err(move_review_conflict());
+        }
+        keyed.push((key, condition.clone()));
+    }
+    Ok(keyed)
+}
+
+fn merge_conditions(before: &Value, after: &Value, latest: &Value) -> Result<Value> {
+    let (before, after, latest) = (
+        keyed_conditions(before)?,
+        keyed_conditions(after)?,
+        keyed_conditions(latest)?,
+    );
+    let find = |list: &[(Value, Value)], key: &Value| list.iter().find(|(k, _)| k == key).map(|(_, c)| c.clone());
+    let mut merged = Vec::new();
+    for (key, now) in &latest {
+        let (was, wanted) = (find(&before, key), find(&after, key));
+        match (was, wanted) {
+            (Some(was), Some(wanted)) if was == wanted => merged.push(now.clone()),
+            (Some(was), wanted) if *now == was || wanted.as_ref() == Some(now) => merged.extend(wanted),
+            (None, None) => merged.push(now.clone()),
+            (None, Some(wanted)) if wanted == *now => merged.push(now.clone()),
+            _ => return Err(move_review_conflict()),
+        }
+    }
+    for (key, wanted) in &after {
+        if find(&latest, key).is_some() {
+            continue;
+        }
+        match find(&before, key) {
+            None => merged.push(wanted.clone()),
+            // The shared record removed it since the file arrived.
+            Some(was) if was == *wanted => {}
+            Some(_) => return Err(move_review_conflict()),
+        }
+    }
+    Ok(Value::Array(merged))
 }
 
 /// A duplicate only settles a move when it already represents this ancestor on the destination.

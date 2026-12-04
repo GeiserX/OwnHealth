@@ -4364,3 +4364,379 @@ async fn marking_a_moved_fhir_relative_living_creates_a_local_entry() -> R {
     assert_eq!(members[0].death_date, None);
     Ok(())
 }
+
+/// A draft made against an older shared revision gets `stale_version`, even when its fields no
+/// longer fit the dates the newer revision holds: the revision is checked before the merge.
+#[tokio::test]
+async fn a_stale_shared_draft_gets_stale_version_before_its_dates_are_merged() -> R {
+    let a = app().await?;
+    let (status, created) = send(
+        &a,
+        "alex",
+        "POST",
+        "/profiles/alex/family",
+        Some(json!({"relationship":"GGRFTH", "shared":true, "deceased":true,
+            "born_date":"1900-03-01", "death_date":"1970-06-01"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["death_age"], 70, "{created}");
+    let first = created["shared_revision"].clone();
+    let path = format!("/profiles/alex/family/{}", created["id"].as_str().expect("member ID"));
+    let (status, moved) = send(
+        &a,
+        "alex",
+        "PUT",
+        &path,
+        Some(json!({"relationship":"GGRFTH", "deceased":true, "death_date":"1971-06-01", "shared_revision": first})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let (status, stale) = send(
+        &a,
+        "alex",
+        "PUT",
+        &path,
+        Some(json!({"relationship":"GGRFTH", "deceased":true, "death_age":70, "shared_revision": first})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["detail"]["code"], "stale_version", "{stale}");
+    Ok(())
+}
+
+/// Two descendants' profiles correct one shared relative at once. The one that loses the race
+/// under the ancestor lock gets `stale_version`, the answer the editor reopens on.
+#[tokio::test]
+async fn a_shared_correction_that_loses_the_race_gets_stale_version() -> R {
+    let a = app().await?;
+    let (created, _, _) = shared_with_evidence(&a).await?;
+    share_with_sam_as_editor(&a, &created).await?;
+    let sam = a.family.profile("sam");
+    let mut conn = a.db.pool.acquire().await?;
+    let sam_link = family::list(&mut conn, sam, true).await?.pop().expect("Sam's link");
+    drop(conn);
+    let ancestor = sam_link.ancestor_id.expect("shared");
+
+    let mut winner = a.db.pool.begin().await?;
+    sqlx::query("select 1 from family_ancestor where id = $1 for no key update")
+        .bind(ancestor)
+        .execute(&mut *winner)
+        .await?;
+    let path = format!("/profiles/alex/family/{}", created["id"].as_str().expect("member ID"));
+    let loser = send(
+        &a,
+        "alex",
+        "PUT",
+        &path,
+        Some(
+            json!({"relationship":"GGRFTH", "deceased":true, "notes":"Alex's fictional correction",
+            "shared_revision": created["shared_revision"]}),
+        ),
+    );
+    let race = async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_locks l join pg_stat_activity act on act.pid = l.pid \
+                 where not l.granted and act.datname = current_database()",
+            )
+            .fetch_one(&a.db.pool)
+            .await?;
+            if waiting > 0 {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "Alex's correction never waited on the ancestor"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let mut correction = family::MemberIn::new(sam, "GGRFTH");
+        correction.deceased = true;
+        correction.notes = Some("Sam's fictional correction".into());
+        family::ancestors::correct_from(
+            &mut winner,
+            &sam_link,
+            &correction,
+            a.family.user("sam"),
+            &manual(sam),
+            "corrected",
+        )
+        .await?;
+        winner.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (lost, won) = tokio::join!(loser, race);
+    won?;
+    let (status, body) = lost?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["code"], "stale_version", "{body}");
+    let notes: Option<String> = sqlx::query_scalar(
+        "select r.facts->>'notes' from family_ancestor a join family_ancestor_revision r on r.id = a.revision_id \
+         where a.id = $1",
+    )
+    .bind(ancestor)
+    .fetch_one(&a.db.pool)
+    .await?;
+    assert_eq!(notes.as_deref(), Some("Sam's fictional correction"));
+    Ok(())
+}
+
+/// The creator's edit right follows the same rule as a listed editor's: once the creator's own
+/// link is gone, a correction through another descendant's profile is refused.
+#[tokio::test]
+async fn a_creator_who_withdrew_their_last_link_can_no_longer_correct_through_another_profile() -> R {
+    let a = app().await?;
+    let (created, _, _) = shared_with_evidence(&a).await?;
+    let member = created["id"].as_str().expect("member ID");
+    // Lucía has no account, so the route cannot link her; Alex holds her profile as caregiver.
+    let lucia = a.family.profile("lucia");
+    let mut conn = a.db.pool.acquire().await?;
+    let alex_link = family::get(&mut conn, Uuid::parse_str(member)?)
+        .await?
+        .expect("Alex's link");
+    family::ancestors::link_descendant(
+        &mut conn,
+        &alex_link,
+        lucia,
+        "GGRFTH",
+        false,
+        a.family.user("alex"),
+        &manual(lucia),
+    )
+    .await?;
+    drop(conn);
+    let link = lucia_link(&a).await?;
+    let path = format!("/profiles/lucia/family/{}", link["id"].as_str().expect("Lucía's link"));
+    let (status, corrected) = send(
+        &a,
+        "alex",
+        "PUT",
+        &path,
+        Some(
+            json!({"relationship":"GGRFTH", "deceased":true, "notes":"While Alex is linked",
+            "shared_revision": link["shared_revision"]}),
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "the creator corrects while linked: {corrected}");
+
+    let (status, gone) = send(&a, "alex", "DELETE", &format!("/profiles/alex/family/{member}"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    let link = lucia_link(&a).await?;
+    let (status, refused) = send(
+        &a,
+        "alex",
+        "PUT",
+        &path,
+        Some(
+            json!({"relationship":"GGRFTH", "deceased":true, "notes":"After Alex left",
+            "shared_revision": link["shared_revision"]}),
+        ),
+    )
+    .await?;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the creator still corrected after leaving: {refused}"
+    );
+    assert_eq!(link["can_edit_shared"], false, "{link}");
+    Ok(())
+}
+
+async fn lucia_link(a: &App) -> anyhow::Result<Value> {
+    let (status, family) = send(a, "alex", "GET", "/profiles/lucia/family", None).await?;
+    anyhow::ensure!(status == StatusCode::OK, "{family}");
+    Ok(family["items"][0].clone())
+}
+
+/// A shared relative created on Alex's profile, with one correction already made to it.
+async fn corrected_ancestor(
+    a: &App,
+    received: &MemberIn,
+    corrected: &MemberIn,
+) -> anyhow::Result<(Uuid, ownhealth_core::access::Permission)> {
+    let alex = a.family.profile("alex");
+    let user = a.family.user("alex");
+    let mut conn = a.db.pool.acquire().await?;
+    let created = family::ancestors::create(&mut conn, received, &manual(alex), "person", Some(user)).await?;
+    let row = family::list(&mut conn, alex, true)
+        .await?
+        .into_iter()
+        .find(|row| row.id == created.id)
+        .expect("shared link");
+    family::ancestors::correct(&mut conn, &row, corrected, user).await?;
+    let principal = ownhealth_core::access::Principal::session(user, a.family.household_id);
+    let perm = ownhealth_core::access::effective_permission(&mut conn, &principal, alex).await?;
+    Ok((row.ancestor_id.expect("shared"), perm))
+}
+
+async fn review_move(
+    a: &App,
+    ancestor: Uuid,
+    perm: &ownhealth_core::access::Permission,
+    received: &MemberIn,
+    reviewed: &MemberIn,
+) -> ownhealth_core::Result<Option<Uuid>> {
+    let alex = a.family.profile("alex");
+    let user = a.family.user("alex");
+    let mut conn = a.db.pool.acquire().await.map_err(ownhealth_core::Error::from)?;
+    let source = SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(user))
+    };
+    // The import hands both versions over normalized.
+    let (received, reviewed) = (received.clone().normalized()?, reviewed.clone().normalized()?);
+    family::ancestors::relink_document_move(
+        &mut conn,
+        ancestor,
+        &reviewed,
+        &source,
+        "person",
+        Some((perm, user)),
+        Some(&received),
+    )
+    .await
+}
+
+async fn latest_facts(a: &App, ancestor: Uuid) -> anyhow::Result<Value> {
+    Ok(sqlx::query_scalar(
+        "select r.facts from family_ancestor a join family_ancestor_revision r on r.id = a.revision_id where a.id = $1",
+    )
+    .bind(ancestor)
+    .fetch_one(&a.db.pool)
+    .await?)
+}
+
+fn shared_grandfather(conditions: Vec<FamilyCondition>) -> MemberIn {
+    let mut m = MemberIn::new(Uuid::nil(), "GGRFTH");
+    m.deceased = true;
+    m.conditions = conditions;
+    m
+}
+
+/// A move review that changes one condition keeps an earlier shared correction to another one.
+#[tokio::test]
+async fn a_move_review_keeps_an_earlier_correction_to_another_condition() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let t2d_at = |age| FamilyCondition {
+        kind: "t2d".into(),
+        ..mi_at(age)
+    };
+    let with = |conditions| MemberIn {
+        profile_id: alex,
+        ..shared_grandfather(conditions)
+    };
+    let received = with(vec![mi_at(50), t2d_at(10)]);
+    let (ancestor, perm) = corrected_ancestor(&a, &received, &with(vec![mi_at(50), t2d_at(12)])).await?;
+    review_move(&a, ancestor, &perm, &received, &with(vec![mi_at(51), t2d_at(10)])).await?;
+    let facts = latest_facts(&a, ancestor).await?;
+    let onsets: Vec<(String, i64)> = facts["conditions"]
+        .as_array()
+        .expect("conditions")
+        .iter()
+        .map(|c| {
+            (
+                c["kind"].as_str().unwrap_or_default().to_owned(),
+                c["onset_age"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect();
+    assert_eq!(onsets, vec![("mi".into(), 51), ("t2d".into(), 12)], "{facts}");
+    Ok(())
+}
+
+/// The reviewer changes a birth date the shared record refined since the file arrived: the two
+/// cannot both hold, so the review says so instead of failing on a date and precision that clash.
+#[tokio::test]
+async fn a_move_review_reports_a_birth_date_conflict_instead_of_an_invalid_date() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let born = |date: &str| MemberIn {
+        profile_id: alex,
+        born_date: Some(date.into()),
+        ..shared_grandfather(Vec::new())
+    };
+    let (ancestor, perm) = corrected_ancestor(&a, &born("1900"), &born("1900-05")).await?;
+    let result = review_move(&a, ancestor, &perm, &born("1900"), &born("1901")).await;
+    assert!(
+        matches!(result, Err(ownhealth_core::Error::Review(_))),
+        "expected a review conflict, got {result:?}"
+    );
+    let facts = latest_facts(&a, ancestor).await?;
+    assert_eq!(facts["born_date"], "1900-05", "{facts}");
+
+    // Without a refinement in between, the reviewer's date and its precision apply together.
+    let (ancestor, perm) = corrected_ancestor(&a, &born("1900"), &born("1900")).await?;
+    review_move(&a, ancestor, &perm, &born("1900"), &born("1901-05")).await?;
+    let facts = latest_facts(&a, ancestor).await?;
+    assert_eq!(
+        (&facts["born_date"], &facts["born_precision"]),
+        (&json!("1901-05"), &json!("month")),
+        "{facts}"
+    );
+    Ok(())
+}
+
+/// The destination already holds a different shared relative from the same issuer and resource,
+/// with other facts, so the moved file is queued to supersede it. Approving that must not correct
+/// the destination's relative and drop the moved relative's pending move.
+#[tokio::test]
+async fn a_changed_fhir_move_onto_a_different_ancestor_changes_neither() -> R {
+    use ownhealth_ingest_structured::fhir::import_fhir;
+
+    let a = app().await?;
+    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let target = a.family.profile("lucia");
+    match_fhir_patient(&a, target).await?;
+    let mut tx = a.db.pool.begin().await?;
+    let other = copy_family_bundle(&a, &mut tx, doc, target, |bundle| {
+        bundle["entry"][1]["resource"]["note"] = json!([{"text": "A different fictional register"}]);
+    })
+    .await?;
+    assert_eq!(import_fhir(&mut tx, &a.rt.blobs, other).await?.accepted, 1);
+    let existing = family::list(&mut tx, target, true).await?.pop().expect("first import");
+    assert_ne!(existing.ancestor_id, Some(ancestor));
+    tx.commit().await?;
+
+    assign_family_bundle(&a, "alex", doc, "lucia").await?;
+    let item = moved_family_review(&a, doc).await?;
+    let supersedes: Value = sqlx::query_scalar("select payload->'supersedes' from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(
+        supersedes,
+        json!(existing.id),
+        "the move is queued to supersede Lucía's relative"
+    );
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/review/{item}/accept"),
+        Some(json!({"edits": {}})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let mut conn = a.db.pool.acquire().await?;
+    let rows = family::list(&mut conn, target, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].id, rows[0].ancestor_id, rows[0].ancestor_revision),
+        (existing.id, existing.ancestor_id, existing.ancestor_revision),
+        "Lucía's relative is unchanged"
+    );
+    let held: bool = sqlx::query_scalar(
+        "select pending from family_ancestor_document_move where document_id = $1 and ancestor_id = $2",
+    )
+    .bind(doc)
+    .bind(ancestor)
+    .fetch_one(&mut *conn)
+    .await?;
+    assert!(held, "the moved relative's move still waits");
+    Ok(())
+}
