@@ -11,7 +11,7 @@ use ownhealth_core::family::{self, EdgeIn, FamilyCondition, FamilyEdge, LinkChan
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange};
 use ownhealth_core::text::untrusted;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -485,13 +485,26 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     match view.as_str() {
         "members" => {
             let wanted = call.arg_str("id").map(str::to_owned);
-            let mut items = Vec::with_capacity(rows.len());
+            let mut keyed = Vec::with_capacity(rows.len());
             for row in &rows {
-                let id = row.member.id;
-                let handle = v2::record_handle(&secret, call.principal, "family_member", id);
-                if wanted.as_ref().is_some_and(|wanted| wanted != &handle) {
-                    continue;
+                let handle = v2::record_handle(&secret, call.principal, "family_member", row.member.id);
+                if wanted.as_ref().is_none_or(|wanted| wanted == &handle) {
+                    keyed.push(((member_depth(row.member.id), handle), row));
                 }
+            }
+            if wanted.is_some() && keyed.is_empty() {
+                return Err(unknown_relative().into());
+            }
+            // Cut to the page (plus one row that tells `page` there is more) before loading files.
+            if let Some(cursor) = &call.inner_cursor {
+                let after = <(i32, String)>::deserialize(cursor).map_err(|_| v2::bad_cursor())?;
+                keyed.retain(|(key, _)| *key > after);
+            }
+            keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            keyed.truncate(v2::collection_limit(&call.args).saturating_add(1));
+            let mut items = Vec::with_capacity(keyed.len());
+            for (key, row) in keyed {
+                let id = row.member.id;
                 let version = member_version(&secret, call.principal, &row.member);
                 let documents = if row
                     .member
@@ -507,12 +520,9 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 } else {
                     Vec::new()
                 };
-                let item = member_view(row, &handle, version, call, &linked_handles, &documents)?;
-                backing.insert(handle.clone(), id);
-                items.push(((member_depth(id), handle), item));
-            }
-            if wanted.is_some() && items.is_empty() {
-                return Err(unknown_relative().into());
+                let item = member_view(row, &key.1, version, call, &linked_handles, &documents)?;
+                backing.insert(key.1.clone(), id);
+                items.push((key, item));
             }
             page(call, &view, items, member_withheld, &backing)
         }
@@ -714,7 +724,7 @@ fn member_fields_schema() -> Value {
     let documents = json!({
         "type": "array", "maxItems": family::MAX_DOCUMENT_CHANGES, "uniqueItems": true,
         "items": {"type": "string", "minLength": 1, "maxLength": 64},
-        "description": "Document IDs or doc_id handles from the selected profile. The proposer and reviewer must be able to open each file."
+        "description": "Document IDs or doc_id handles from the selected profile. The proposer and reviewer must be able to open each file. For a shared relative (ancestor_record), attach takes evidence IDs from get_family_history view staged_evidence, and detach takes the evidence IDs listed on that relative's member record."
     });
     json!({
         "type": "object",
@@ -1294,7 +1304,15 @@ async fn prepare_member(
             })?;
     }
     let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
-    before.retain(|k, _| patch.contains_key(k) || matches!(k.as_str(), "relationship" | "display_name"));
+    // Keep the fields this patch also clears: a birth year change drops the birth date, and a new
+    // date resets its precision.
+    let cleared = |k: &str| match k {
+        "born_date" => legacy_birth_change,
+        "born_precision" => legacy_birth_change || patch.contains_key("born_date"),
+        "death_precision" => patch.contains_key("death_date"),
+        _ => false,
+    };
+    before.retain(|k, _| patch.contains_key(k) || matches!(k.as_str(), "relationship" | "display_name") || cleared(k));
     let ancestor = old.as_ref().and_then(|row| row.ancestor_id);
     Ok(MemberChange {
         target: old.as_ref().map(|r| r.id),
