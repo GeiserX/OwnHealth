@@ -569,6 +569,12 @@ async fn import_inner(
                 continue;
             }
             bump(&mut summary, "copy_row_unmatched");
+            cand.checks.push(Check {
+                name: "edition".into(),
+                ok: false,
+                detail: Some("the original report has no stored result for this row".into()),
+                reason: Some("duplicate".into()),
+            });
         }
         if let Some((_, edition)) = earlier
             && let Some(old) = old_rows.get(&cand.observation.alias_group)
