@@ -109,8 +109,9 @@ export interface McpChangeReview extends Record<string, unknown> {
 		based_on: string[];
 	};
 	previous_fields: Record<string, unknown>;
-	/** What approval stores for the fields it normalizes or changes without the draft naming them. */
-	next_fields?: Record<string, unknown>;
+	/** What approval stores for the fields it normalizes or changes without the draft naming them.
+	 * Empty when a relative's change stores no field; absent on one proposed before the server sent it. */
+	next_fields?: Record<string, unknown> | null;
 	checks: { code: string; severity: string }[];
 }
 

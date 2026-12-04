@@ -10,18 +10,22 @@ create table fhir_bundle_issuer (
 );
 
 -- Each bundle a stored FHIR document cites, from its facts and from its review items. An item held
--- without a projection stores `src.import_ref` alone, with no `src.kind`.
+-- without a projection stores `src.import_ref` alone, with no `src.kind`. The bundle key is what
+-- comes before the resource type, so a resource id with a `/` in it (released importers kept
+-- them) still gives its bundle.
 -- A file keeps the issuer its document recorded. A SMART Health Card's issuer is its verified signer
 -- with that key, as `fhir::signed_issuer_key` computes it: first 16 hex digits of the SHA-256 of
--- `signed:<iss>|<key>`. A file of several cards does not say which card the recorded key came from,
+-- `signed:<iss>|<key>`. A card whose bundle had no key (the flag is null) names no issuer, as the
+-- importer records it. A file of several cards does not say which card the recorded key came from,
 -- so its bundles name no issuer and match only themselves until a card is imported again.
 insert into fhir_bundle_issuer (document_id, bundle_key, issuer)
-select distinct d.id, regexp_replace(refs.import_ref, '/[^/]+/[^/]+$', ''),
+select distinct d.id, substring(refs.import_ref from '^(.*?)/[A-Z][A-Za-z]*/'),
        case when jsonb_typeof(d.flags->'shc') <> 'array' or d.flags->'shc' is null
               then d.flags->>'fhir_issuer'
             when jsonb_array_length(d.flags->'shc') = 1 and d.flags->'shc'->0->>'iss' is not null
+                 and d.flags->>'fhir_issuer' is not null
               then left(encode(sha256(convert_to(
-                     'signed:' || (d.flags->'shc'->0->>'iss') || '|' || coalesce(d.flags->>'fhir_issuer', ''),
+                     'signed:' || (d.flags->'shc'->0->>'iss') || '|' || (d.flags->>'fhir_issuer'),
                      'UTF8')), 'hex'), 16)
        end
 from document d

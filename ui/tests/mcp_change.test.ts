@@ -71,7 +71,16 @@ test('a relative proposed before the server sent stored values says it cannot sh
 		previous_fields: { relationship: 'FTH', deceased: false },
 	};
 	assert.equal(storedValuesUnknown(old), true);
-	assert.equal(storedValuesUnknown({ ...old, next_fields: {} }), true);
+	assert.equal(storedValuesUnknown({ ...old, next_fields: null }), true);
+	// a change that only attaches a file stores no field, and the server says so with an empty map
+	assert.equal(
+		storedValuesUnknown({
+			...old,
+			draft: { record_kind: 'family_member', fields: { attach_document_ids: ['synthetic-doc'] } },
+			next_fields: {},
+		}),
+		false,
+	);
 	assert.equal(
 		storedValuesUnknown({ ...old, next_fields: { deceased: true, death_date: '1950', death_precision: 'year' } }),
 		false,

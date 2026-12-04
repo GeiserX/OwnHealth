@@ -949,8 +949,10 @@ pub struct McpChange {
     /// The values approval stores for fields whose stored value differs from what the draft says or
     /// that the draft changes without naming them (a family change's dates, precisions and death
     /// age after normalization). The review card shows these instead of the draft's own values.
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub next_fields: Map<String, Value>,
+    /// A family change always has it, empty when approval stores no field (a change that only
+    /// attaches files); a family change without it was proposed before the server computed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_fields: Option<Map<String, Value>>,
     /// References that the reviewer must still be allowed to open before seeing this change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_documents: Vec<Uuid>,

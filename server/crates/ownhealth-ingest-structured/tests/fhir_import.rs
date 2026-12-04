@@ -2420,6 +2420,8 @@ async fn the_upgrade_records_the_issuer_of_a_bundle_cited_only_by_an_unprojected
         .bind(first)
         .fetch_one(&mut *tx)
         .await?;
+    // The fixture names its issuer, so a backfill that stores no issuer cannot pass as a match.
+    let issuer = issuer.ok_or_else(|| anyhow::anyhow!("the import stored no issuer for a bundle that names one"))?;
     tx.commit().await?;
 
     upgrade_from_1391(&env.db.pool).await?;
@@ -2428,7 +2430,11 @@ async fn the_upgrade_records_the_issuer_of_a_bundle_cited_only_by_an_unprojected
             .bind(first)
             .fetch_optional(&env.db.pool)
             .await?;
-    assert_eq!(backfilled, Some(issuer), "the upgrade skipped the held item's bundle");
+    assert_eq!(
+        backfilled,
+        Some(Some(issuer)),
+        "the upgrade lost the issuer of the held item's bundle"
+    );
 
     let mut tx = env.tx().await?;
     let mut again = bundle.clone();
@@ -2549,5 +2555,52 @@ async fn the_upgrade_keeps_unattributed_received_resources_and_sends_their_match
         "{checks:?}"
     );
     assert!(held[0].payload["supersedes"].is_null());
+    Ok(())
+}
+
+/// A release before 1.1 kept resource ids with a `/` in them. The upgrade still finds the bundle
+/// such a resource came from (`<bundle>/<type>/<id>`), so its bundle keeps its issuer.
+#[tokio::test]
+async fn the_upgrade_finds_the_bundle_of_a_resource_id_with_a_slash() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let bundle = issued_bundle(
+        &mut tx,
+        &fam,
+        "urn:synthetic-slash-issuer",
+        &[
+            &json!({"resourceType": "CarePlan", "id": "synthetic/plan/2", "status": "active", "intent": "plan",
+                  "subject": {"reference": "Patient/alex-rivera"}}),
+        ],
+    )
+    .await?;
+    let bytes = serde_json::to_vec(&bundle)?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &bytes, "slash.json", JSON).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!(summary.queued, 1, "{summary:?}");
+    let held = items(&mut tx, doc, Some("fhir_unmapped")).await?;
+    assert!(
+        held[0].payload["src"]["import_ref"]
+            .as_str()
+            .is_some_and(|r| r.ends_with("/CarePlan/synthetic/plan/2")),
+        "{}",
+        held[0].payload
+    );
+    let rows = |pool: sqlx::PgPool| async move {
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "select bundle_key, issuer from fhir_bundle_issuer where document_id = $1 order by bundle_key",
+        )
+        .bind(doc)
+        .fetch_all(&pool)
+        .await
+    };
+    tx.commit().await?;
+    let imported = rows(env.db.pool.clone()).await?;
+    assert_eq!(imported.len(), 1);
+    assert!(imported[0].1.is_some(), "{imported:?}");
+
+    upgrade_from_1391(&env.db.pool).await?;
+    assert_eq!(rows(env.db.pool.clone()).await?, imported);
     Ok(())
 }

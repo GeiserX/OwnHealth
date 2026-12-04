@@ -1104,7 +1104,7 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
             manage: false,
             checks: Vec::new(),
             previous_fields: Map::new(),
-            next_fields: Map::new(),
+            next_fields: None,
             required_documents: vec![doc],
         };
         let item = ReviewItemIn {

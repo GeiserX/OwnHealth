@@ -5051,3 +5051,103 @@ async fn a_changed_fhir_move_onto_a_local_relative_changes_neither() -> R {
     assert!(held, "the moved relative's move still waits");
     Ok(())
 }
+
+/// A relative first approved with edits keeps the resource its file sent. After the file moves to
+/// another profile and the relative relinks there on its own, importing the unchanged file again is
+/// a duplicate: it never queues a change that would replace the reviewer's saved facts.
+#[tokio::test]
+async fn an_unchanged_reimport_after_an_edited_approval_and_a_relinked_move_queues_nothing() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_ingest_structured::fhir::import_fhir;
+
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let_alex_import_for_sam(&a).await?;
+    let (alex, sam) = (a.family.profile("alex"), a.family.profile("sam"));
+    // The bundle names someone the importer cannot match to Alex, so the relative waits in review.
+    let bundle = serde_json::to_vec(&json!({
+        "resourceType": "Bundle", "type": "collection", "id": "synthetic-edited-register",
+        "entry": [
+            {"resource": {"resourceType": "Patient", "id": "synthetic-holder",
+                "name": [{"text": "Synthetic Holder"}], "birthDate": "1990-02-03"}},
+            {"resource": {
+                "resourceType": "FamilyMemberHistory", "id": "synthetic-edited-ancestor", "status": "completed",
+                "patient": {"reference": "Patient/synthetic-holder"}, "deceasedDate": "1948",
+                "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+                "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "shared"}]}
+            }}
+        ]
+    }))?;
+    let mut tx = a.db.pool.begin().await?;
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), &bundle)?;
+    let doc = create_document(
+        &mut tx,
+        &NewDocument::upload(
+            a.family.household_id,
+            Some(alex),
+            &sha,
+            "application/fhir+json",
+            bundle.len() as i64,
+        ),
+    )
+    .await?
+    .id;
+    let summary = import_fhir(&mut tx, &a.rt.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    tx.commit().await?;
+    let held = moved_family_review(&a, doc).await?;
+    let notes = "Checked against a fictional parish register";
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/review/{held}/accept"),
+        Some(json!({"edits": {"notes": notes}})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first = family::list(&mut *a.db.pool.acquire().await?, alex, true)
+        .await?
+        .pop()
+        .expect("Alex's relative");
+    let ancestor = first.ancestor_id.expect("a shared relative");
+
+    // Sam's profile now matches the bundle's patient, so the move relinks without review.
+    sqlx::query("update profile set display_name = 'Synthetic Holder', birth_date = '1990-02-03' where id = $1")
+        .bind(sam)
+        .execute(&a.db.pool)
+        .await?;
+    assign_family_bundle(&a, "alex", doc, "sam").await?;
+    let moved = family::list(&mut *a.db.pool.acquire().await?, sam, true).await?;
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        moved[0].ancestor_id,
+        Some(ancestor),
+        "the move did not relink the relative"
+    );
+    // The relative keeps the resource the file sent, with the file as its source.
+    let receipts: i64 = sqlx::query_scalar(
+        "select count(*) from family_ancestor_revision r join src s on s.id = r.received_src_id
+         where r.ancestor_id = $1 and r.received_fhir is not null and s.document_id = $2",
+    )
+    .bind(ancestor)
+    .bind(doc)
+    .fetch_one(&a.db.pool)
+    .await?;
+    assert_eq!(receipts, 1, "the edited approval or the move lost the file's resource");
+
+    sqlx::query("update document set flags = flags - 'import' where id = $1")
+        .bind(doc)
+        .execute(&a.db.pool)
+        .await?;
+    let mut tx = a.db.pool.begin().await?;
+    let again = import_fhir(&mut tx, &a.rt.blobs, doc).await?;
+    tx.commit().await?;
+    assert_eq!(again.queued, 0, "an unchanged file queued a change: {again:?}");
+    assert_eq!(again.reasons.get("duplicate"), Some(&1), "{again:?}");
+    let rows = family::list(&mut *a.db.pool.acquire().await?, sam, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].notes.as_deref(), Some(notes));
+    Ok(())
+}
