@@ -1883,7 +1883,15 @@ async fn accept_family_item(
             return Ok(Vec::new());
         }
         Version::Changed(old) => {
-            if let Some(mut row) = family::get(conn, old).await?
+            let row = family::get(conn, old).await?;
+            // A move held for one relative corrects only that relative's link, never a local row
+            // or another shared relative that came from the same issuer and resource.
+            if let Some(moved) = moved
+                && row.as_ref().and_then(|row| row.ancestor_id) != Some(moved)
+            {
+                return Err(ancestor_move_conflict());
+            }
+            if let Some(mut row) = row
                 && row.ancestor_id.is_some()
             {
                 let household = item.household_id.ok_or_else(family::ancestors::unknown)?;
@@ -1909,12 +1917,8 @@ async fn accept_family_item(
                     fhir: received.get("fhir").filter(|value| !value.is_null()).cloned(),
                     ..member
                 };
-                if let (Some(moved), Some(current)) = (moved, row.ancestor_id) {
-                    // A move held for one relative must not correct another one.
-                    if moved != current {
-                        return Err(ancestor_move_conflict());
-                    }
-                    family::ancestors::lock(conn, &[moved, current]).await?;
+                if let Some(moved) = moved {
+                    family::ancestors::lock(conn, &[moved]).await?;
                 }
                 family::ancestors::correct_from(conn, &row, &member, user_id, &src, "updated at the source").await?;
                 if let Some(ancestor) = moved {

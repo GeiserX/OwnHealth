@@ -4864,3 +4864,66 @@ async fn a_changed_fhir_move_onto_a_different_ancestor_changes_neither() -> R {
     assert!(held, "the moved relative's move still waits");
     Ok(())
 }
+
+/// The destination holds a local relative (no shared record) from the same issuer and resource,
+/// with other facts, so the moved file is queued to supersede it. Approving that must not replace
+/// the local relative and drop the moved relative's pending move.
+#[tokio::test]
+async fn a_changed_fhir_move_onto_a_local_relative_changes_neither() -> R {
+    use ownhealth_ingest_structured::fhir::import_fhir;
+
+    let a = app().await?;
+    let (doc, ancestor, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+    let target = a.family.profile("lucia");
+    match_fhir_patient(&a, target).await?;
+    let mut tx = a.db.pool.begin().await?;
+    let local = copy_family_bundle(&a, &mut tx, doc, target, |bundle| {
+        let relative = &mut bundle["entry"][1]["resource"];
+        relative["meta"] = json!({});
+        relative["note"] = json!([{"text": "A local fictional register"}]);
+    })
+    .await?;
+    assert_eq!(import_fhir(&mut tx, &a.rt.blobs, local).await?.accepted, 1);
+    let existing = family::list(&mut tx, target, true).await?.pop().expect("local import");
+    assert_eq!(existing.ancestor_id, None, "the first import is a local relative");
+    tx.commit().await?;
+
+    assign_family_bundle(&a, "alex", doc, "lucia").await?;
+    let item = moved_family_review(&a, doc).await?;
+    let supersedes: Value = sqlx::query_scalar("select payload->'supersedes' from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(
+        supersedes,
+        json!(existing.id),
+        "the move is queued to supersede the local relative"
+    );
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/review/{item}/accept"),
+        Some(json!({"edits": {}})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let mut conn = a.db.pool.acquire().await?;
+    let rows = family::list(&mut conn, target, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].id, rows[0].ancestor_id),
+        (existing.id, None),
+        "the local relative is unchanged"
+    );
+    let held: bool = sqlx::query_scalar(
+        "select pending from family_ancestor_document_move where document_id = $1 and ancestor_id = $2",
+    )
+    .bind(doc)
+    .bind(ancestor)
+    .fetch_one(&mut *conn)
+    .await?;
+    assert!(held, "the moved relative's move still waits");
+    Ok(())
+}
