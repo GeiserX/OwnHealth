@@ -84,7 +84,7 @@
 	const statusColor = (s: Status) => (s === 'ok' ? 'inherit' : C[s]);
 	// Screenings, vaccines and lab gaps, each once (the prevention list, then older lab rows it lacks).
 	const DUE_MAX = 6;
-	const dueRows = $derived(dash.data ? dueCard(dash.data.due, dash.data.prevention_due) : []);
+	const dueRows = $derived(dash.data ? dueCard(dash.data.due, dash.data.prevention_due, dash.data.prevention_withheld) : []);
 	const dueLocked = $derived(dash.data ? lockedScopes(dueRows, dash.data.prevention_withheld) : null);
 	const dueLinked = $derived(dueScreenOpen(dash.data?.prevention_withheld));
 	// without the Due screen the card itself reveals the rows past the first six
