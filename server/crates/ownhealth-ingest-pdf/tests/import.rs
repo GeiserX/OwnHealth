@@ -231,6 +231,15 @@ async fn amended_edition_links_confirms_and_queues_changed_values() -> R {
         ])
     );
     assert_eq!(sb.accepted, 1); // AST is new in the amended edition
+    let cited: i64 = sqlx::query_scalar(
+        "select count(*) from observation_link l join src s on s.id = l.src_id
+         join candidate_row c on c.id = s.candidate_row_id
+         where l.document_id = $1 and s.document_id = $1 and c.observation_id = l.observation_id",
+    )
+    .bind(b)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(cited, 7, "each confirmed same-sample row adds a citation");
     let old: BTreeMap<String, Value> = obs(&mut c, a)
         .await?
         .into_iter()

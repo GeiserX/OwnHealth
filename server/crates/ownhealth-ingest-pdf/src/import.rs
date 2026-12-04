@@ -515,16 +515,17 @@ async fn import_inner(
     if earlier.is_none() {
         flag_near(&mut *conn, &doc, near.as_ref(), &mut summary).await?;
     }
-    if let Some((e, EditionMatch::Sample | EditionMatch::Copy | EditionMatch::Overlap)) = earlier {
+    if let Some((e, EditionMatch::Sample | EditionMatch::Overlap)) = earlier {
         sqlx::query("update document set supersedes_document = $1 where id = $2")
             .bind(e)
             .bind(document_id)
             .execute(&mut *conn)
             .await?;
     }
-    let old_rows = match earlier {
-        Some((e, _)) => observations_of(&mut *conn, e).await?,
-        None => HashMap::new(),
+    let (copy_rows, old_rows) = match earlier {
+        Some((e, EditionMatch::Copy)) => (Some(copy_observations(&mut *conn, e).await?), HashMap::new()),
+        Some((e, _)) => (None, observations_of(&mut *conn, e).await?),
+        None => (None, HashMap::new()),
     };
     let provisional = cls.report_status == "preliminary";
 
@@ -553,18 +554,27 @@ async fn import_inner(
             }
             continue;
         }
+        if let Some(copy_rows) = &copy_rows {
+            let bbox = cand.bbox.map(|coordinate| coordinate as f32);
+            if let Some((_, _, observation_id)) = copy_rows
+                .iter()
+                .find(|(page_no, bounds, _)| *page_no == cand.page_no && bounds.as_slice() == bbox)
+            {
+                link_confirmed_row(&mut *conn, run_id, document_id, &cand, *observation_id).await?;
+                bump(&mut summary, "identical_in_earlier_edition");
+            }
+            // Review of rows without a current observation stays with the original.
+            summary.skipped += 1;
+            continue;
+        }
         if let Some((_, edition)) = earlier
             && let Some(old) = old_rows.get(&cand.observation.alias_group)
         {
             let same_result = same_edition_result(old, &cand.observation);
-            if matches!(edition, EditionMatch::Sample | EditionMatch::Copy) && trusted_for_edition && same_result {
-                if edition == EditionMatch::Copy {
-                    link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await?;
-                } else {
-                    insert_candidate(&mut *conn, run_id, &cand, "confirmed", Some(old.id)).await?;
-                    if old.status == "provisional" && !provisional {
-                        confirm_observation(&mut *conn, old.id).await?;
-                    }
+            if edition == EditionMatch::Sample && trusted_for_edition && same_result {
+                link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await?;
+                if old.status == "provisional" && !provisional {
+                    confirm_observation(&mut *conn, old.id).await?;
                 }
                 summary.skipped += 1;
                 bump(&mut summary, "identical_in_earlier_edition");
@@ -1483,6 +1493,28 @@ async fn observations_of(conn: &mut PgConnection, document_id: Uuid) -> Result<H
     Ok(out)
 }
 
+/// Locate the earlier candidate by its printed position and follow its stored result through
+/// any corrections. The successor can have a different value, analyte or source document.
+async fn copy_observations(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<(i32, Vec<f32>, Uuid)>> {
+    Ok(sqlx::query_as(
+        "with recursive versions as ( \
+             select c.page_no, c.bbox, r.started_at, o.id, o.status, o.recorded_at \
+             from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
+             join observation o on o.id = c.observation_id \
+             where r.document_id = $1 and r.status = 'done' and r.extractor <> 'agent' \
+             union all \
+             select v.page_no, v.bbox, v.started_at, o.id, o.status, o.recorded_at \
+             from versions v join observation o on o.supersedes = v.id \
+         ) \
+         select distinct on (page_no, bbox) page_no, bbox, id from versions \
+         where status in ('current', 'provisional') \
+         order by page_no, bbox, started_at desc, recorded_at desc, id",
+    )
+    .bind(document_id)
+    .fetch_all(conn)
+    .await?)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditionMatch {
     Sample,
@@ -1491,8 +1523,9 @@ enum EditionMatch {
     DifferentSample,
 }
 
-/// Look within the matched profile and collection day. A sample ID or a complete,
-/// exact native word layer can prove an edition. Analyte overlap only suggests one.
+/// Look within the matched profile and collection day. A shared sample ID identifies an
+/// edition, and identical stored native page layers identify a copy. Analyte overlap suggests
+/// a possible edition for review.
 async fn earlier_edition(
     conn: &mut PgConnection,
     doc: &Doc,
@@ -1505,8 +1538,34 @@ async fn earlier_edition(
     if ext.cls.collected_at.is_none() {
         return Ok(None);
     }
+    let pages = ext.pdf.pages.len() as i32;
+    if pages > 0 && ext.pending_pages.is_empty() {
+        // words_blob hashes the stored layer JSON, including the engine version.
+        // Use the earliest matching document so review stays with the original.
+        let copy = sqlx::query_scalar(
+            "select d.id from document d \
+             where d.profile_id = $1 and d.id <> $2 and d.status = 'active' and d.collected_at::date = $3 \
+               and d.created_at <= $4 and d.identity_match = 'matched' and d.pages = $5 \
+               and (d.flags->>'sample_hash') is not distinct from $6 \
+               and (select count(*) from document_page a join document_page b on a.page_no = b.page_no \
+                    where a.document_id = $2 and b.document_id = d.id and a.text_layer_ok and b.text_layer_ok \
+                      and a.words_blob = b.words_blob and a.phash is not distinct from b.phash) = $5 \
+             order by d.created_at, d.id limit 1",
+        )
+        .bind(profile_id)
+        .bind(doc.id)
+        .bind(effective_at.date_naive())
+        .bind(doc.created_at)
+        .bind(pages)
+        .bind(sample_hash)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = copy {
+            return Ok(Some((id, EditionMatch::Copy)));
+        }
+    }
     let cands = sqlx::query(
-        "select d.id, d.flags->>'sample_hash' as sh, d.pages, d.identity_match from document d \
+        "select d.id, d.flags->>'sample_hash' as sh from document d \
          where d.profile_id = $1 and d.id <> $2 and d.status = 'active' and d.collected_at::date = $3 \
          and d.created_at <= $4 order by d.created_at desc, d.id",
     )
@@ -1516,8 +1575,6 @@ async fn earlier_edition(
     .bind(doc.created_at)
     .fetch_all(&mut *conn)
     .await?;
-    let pages = ext.pdf.pages.len() as i64;
-    let can_be_copy = sample_hash.is_none() && pages > 0 && ext.pending_pages.is_empty();
     let mut overlap = None;
     for c in cands {
         let id: Uuid = c.try_get("id")?;
@@ -1528,27 +1585,6 @@ async fn earlier_edition(
         let theirs: BTreeSet<String> = observations_of(&mut *conn, id).await?.into_keys().collect();
         if theirs.is_empty() {
             continue;
-        }
-        if can_be_copy
-            && sh.is_none()
-            && c.try_get::<Option<i32>, _>("pages")?.map(i64::from) == Some(pages)
-            && c.try_get::<Option<&str>, _>("identity_match")? == Some("matched")
-        {
-            // words_blob is the SHA-256 of the ordered words, layout and geometry.
-            // Require the native layers and any rendered fingerprints to agree on
-            // every page. Near-duplicate fingerprints alone are weaker evidence.
-            let matching_pages: i64 = sqlx::query_scalar(
-                "select count(*) from document_page a join document_page b on a.page_no = b.page_no \
-                 where a.document_id = $1 and b.document_id = $2 and a.text_layer_ok and b.text_layer_ok \
-                 and a.words_blob = b.words_blob and a.phash is not distinct from b.phash",
-            )
-            .bind(doc.id)
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await?;
-            if matching_pages == pages {
-                return Ok(Some((id, EditionMatch::Copy)));
-            }
         }
         if overlap.is_none()
             && !groups.is_empty()
