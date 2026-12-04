@@ -553,6 +553,14 @@
                     "type": "string",
                     "pattern": "^src_[a-z0-9_]+$",
                     "maxLength": 128
+                  },
+                  "based_on": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^src_[a-z0-9_]+$",
+                      "maxLength": 128
+                    }
                   }
                 },
                 "additionalProperties": false
