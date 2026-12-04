@@ -2,7 +2,8 @@
 // with their current values and the values approval stores, as the server sends them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { changeRows } from '../src/lib/logic/mcp_change.ts';
+import { changeRows, storedValuesUnknown } from '../src/lib/logic/mcp_change.ts';
+import { dict } from '../src/lib/i18n/dict.ts';
 
 const shown = (rows: ReturnType<typeof changeRows>) =>
 	rows.map((r) => [r.field, r.hasBefore ? r.before : '—', r.after]);
@@ -62,4 +63,45 @@ test('a retraction lists the snapshot without before values', () => {
 		['relationship', '—', 'FTH'],
 		['notes', '—', 'Synthetic'],
 	]);
+});
+
+test('a relative proposed before the server sent stored values says it cannot show them', () => {
+	const old = {
+		draft: { record_kind: 'family_member', fields: { death_date: '1950' } },
+		previous_fields: { relationship: 'FTH', deceased: false },
+	};
+	assert.equal(storedValuesUnknown(old), true);
+	assert.equal(storedValuesUnknown({ ...old, next_fields: {} }), true);
+	assert.equal(
+		storedValuesUnknown({ ...old, next_fields: { deceased: true, death_date: '1950', death_precision: 'year' } }),
+		false,
+	);
+	// a retraction stores nothing, and other kinds never send stored values
+	assert.equal(storedValuesUnknown({ ...old, draft: { record_kind: 'family_member', fields: null } }), false);
+	assert.equal(storedValuesUnknown({ ...old, draft: { record_kind: 'procedure', fields: { text: 'x' } } }), false);
+});
+
+test('a death date on a living relative shows the deceased flag approval sets', () => {
+	const rows = changeRows({
+		draft: { record_kind: 'family_member', fields: { death_date: '1950' } },
+		previous_fields: { relationship: 'FTH', deceased: false, death_date: null, death_precision: null },
+		next_fields: { deceased: true, death_date: '1950', death_precision: 'year' },
+	});
+	assert.deepEqual(shown(rows), [
+		['death_date', null, '1950'],
+		['deceased', false, true],
+		['death_precision', null, 'year'],
+	]);
+});
+
+test('every field of a relative change has a heading of its own', () => {
+	// the fields `get_family_history` changes accept (family_records.rs MEMBER_FIELDS); every
+	// other language must carry the same keys (langs.test.ts)
+	const fields = [
+		'ancestor_record', 'relationship', 'display_name', 'sex_at_birth', 'born_year', 'born_date', 'born_precision',
+		'born_place', 'deceased', 'death_age', 'death_date', 'death_precision', 'death_place', 'notes',
+		'attach_document_ids', 'detach_document_ids', 'linked_profile', 'conditions', 'sensitivity',
+	];
+	const missing = fields.filter((f) => !(`i2_mc_${f}` in dict.en) || !(`i2_mc_${f}` in dict.es));
+	assert.deepEqual(missing, []);
 });

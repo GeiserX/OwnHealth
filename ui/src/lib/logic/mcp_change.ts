@@ -1,8 +1,11 @@
-// The rows of an agent's change on the review card. A correction lists the fields it sets, and
-// also the fields it changes without naming them: a birth year sets a year-precision birth date,
-// a new birth date sets the birth year, and new dates can move the death age. The server sends
-// what approval stores for those fields (`next_fields`) and their current values in its snapshot
-// (`previous_fields`), so the card never works the values out itself.
+// The rows of an agent's change on the review card. A relative's change lists the fields it sets,
+// and also the fields approval changes without naming them: a default sex for the relationship,
+// trimmed text, a year-precision birth date for a birth year, the birth year a new date sets, the
+// death age the dates imply, `deceased` set by a death date. The server sends what approval stores
+// for each of those fields (`next_fields`) and their current values in its snapshot
+// (`previous_fields`), so the card never works the values out itself. A relative's change proposed
+// before the server sent them has no `next_fields`: the card shows the proposal and says that it
+// cannot show what approval will store (`storedValuesUnknown`).
 
 export interface ChangeRow {
 	field: string;
@@ -15,7 +18,7 @@ export interface ChangeRow {
 }
 
 interface Change {
-	draft: { fields?: Record<string, unknown> | null };
+	draft: { record_kind?: string; fields?: Record<string, unknown> | null };
 	previous_fields: Record<string, unknown>;
 	next_fields?: Record<string, unknown> | null;
 }
@@ -39,4 +42,10 @@ export function changeRows(change: Change): ChangeRow[] {
 		if (!(field in fields)) rows.push(row(field, value, true));
 	}
 	return rows;
+}
+
+/** A relative's change stored without the values approval stores: older proposals. */
+export function storedValuesUnknown(change: Change): boolean {
+	const next = change.next_fields;
+	return change.draft.record_kind === 'family_member' && !!change.draft.fields && (!next || Object.keys(next).length === 0);
 }
