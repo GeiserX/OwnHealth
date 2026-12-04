@@ -1253,13 +1253,24 @@ async fn get_trend_keeps_the_latest_readings_when_a_page_cuts_through_the_newest
                 None,
                 "2026-10-20",
             )
-            .printed("effective_at", json!(format!("2026-10-20T{hour:02}:{minute:02}:00+00:00")));
+            .printed(
+                "effective_at",
+                json!(format!("2026-10-20T{hour:02}:{minute:02}:00+00:00")),
+            );
             add_obs(&mut conn, pid, o, None).await?;
         }
     }
     drop(conn);
 
-    let c = w.connect(&w.tok().await?).await?;
+    let c = w
+        .connect(
+            &w.token(Tok {
+                units: "as_reported",
+                ..Tok::default()
+            })
+            .await?,
+        )
+        .await?;
     let mut args = json!({"profile": "alex", "code": "synthetic_marker", "window": "all"});
     let env = c.call("get_trend", args.clone()).await?.ok();
     assert_eq!(env["data"]["resolution"], "raw", "{env}");
