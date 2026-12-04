@@ -2358,6 +2358,7 @@ async fn a_censored_result_does_not_assess_the_first_exact_chart_point() -> R {
     let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c&window=all").await?;
     assert_eq!(status, StatusCode::OK, "{trend}");
     assert_eq!(trend["points"][0]["comparator"], "<", "{trend}");
+    assert_eq!(trend["points"][0].get("value"), Some(&json!(180.0)), "{trend}");
     assert_eq!(trend["points"][1]["value"], 99.0, "{trend}");
     // no range, no flag and nothing measured before it: there is nothing to judge it against
     assert_eq!(trend["points"][1].get("status"), Some(&Value::Null), "{trend}");
