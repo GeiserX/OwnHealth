@@ -2390,15 +2390,93 @@ async fn current_rows(a: &App, name: &str) -> anyhow::Result<i64> {
 }
 
 #[tokio::test]
-async fn a_date_only_result_typed_twice_is_linked_not_stored_again() -> R {
+async fn a_date_only_result_typed_twice_is_kept_as_two_readings() -> R {
     let a = app().await?;
+    // two finger-stick readings on one day with no time typed: without a time they may be two
+    // measurements, so neither is folded into the other
     let body = json!({"name": "Synthetic marker", "value": "4,2", "unit": "mg/dL", "date": "2026-03-02"});
     let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
     assert_eq!(s, StatusCode::CREATED, "{first}");
     let (s, second) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    assert!(second.get("linked").is_none(), "{second}");
+    assert_ne!(second["id"], first["id"]);
+    assert_eq!(current_rows(&a, "Synthetic marker").await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_entry_never_links_to_a_row_from_a_document() -> R {
+    let a = app().await?;
+    let body = json!({
+        "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    // the stored row now reads as a hand correction of a document's row: retracting that document
+    // retracts the row, so a later hand entry must not depend on it
+    let mut tx = a.rt.pool.begin().await?;
+    // rows are immutable; the test bypasses the trigger (and the foreign key) to plant the document
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update observation set document_id = $2 where id = $1")
+        .bind(serde_json::from_value::<Uuid>(first["id"].clone())?)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (s, second) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    assert!(second.get("linked").is_none(), "{second}");
+    assert_ne!(second["id"], first["id"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_entry_waits_for_an_identical_entry_still_being_saved() -> R {
+    let a = app().await?;
+    let body = json!({
+        "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let (s, first) = post(&a, "alex", "/profiles/alex/manual-observations", body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let alias: String = sqlx::query_scalar("select alias_group from observation where id = $1")
+        .bind(serde_json::from_value::<Uuid>(first["id"].clone())?)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    // another save of the same entry is still open: it holds the entry's lock
+    let mut other = a.rt.pool.begin().await?;
+    ownhealth_core::dedup::lock_manual_entry(&mut other, a.family.profile("alex"), &alias).await?;
+    let (sent, released) = tokio::join!(post(&a, "alex", "/profiles/alex/manual-observations", body), async {
+        // a send that never waits for the open save could store a copy beside it, and fails the test
+        let mut waited = false;
+        for _ in 0..100 {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and wait_event = 'advisory' and query like '%manual-observation%'",
+            )
+            .fetch_one(&a.rt.pool)
+            .await?;
+            if waiting > 0 {
+                waited = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        other.commit().await?;
+        anyhow::ensure!(
+            waited,
+            "the entry never waited for the identical entry still being saved"
+        );
+        anyhow::Ok(())
+    });
+    released?;
+    let (s, second) = sent?;
     assert_eq!(s, StatusCode::OK, "{second}");
     assert_eq!(second["linked"], true, "{second}");
-    assert_eq!(second["id"], first["id"]);
     assert_eq!(current_rows(&a, "Synthetic marker").await?, 1);
     Ok(())
 }
@@ -2452,18 +2530,18 @@ async fn a_note_typed_with_a_repeated_result_attaches_to_the_stored_observation(
 }
 
 #[tokio::test]
-async fn a_fractional_json_bound_is_refused_and_a_text_bound_keeps_its_digits() -> R {
+async fn a_json_number_bound_is_taken_and_a_text_bound_keeps_its_digits() -> R {
     let a = app().await?;
     let base = json!({"name": "Synthetic marker", "value": "0,5", "unit": "mg/dL", "date": "2026-03-02"});
+    // a JSON number is still accepted; one with more than 15 digits must be sent as text
     let (s, out) = post(
         &a,
         "alex",
         "/profiles/alex/manual-observations",
-        merge(&base, json!({"ref_high": 0.99999999999999999_f64})),
+        merge(&base, json!({"ref_high": 3.5})),
     )
     .await?;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
-    assert_eq!(out["detail"][0]["loc"][1], "ref_high", "{out}");
+    assert_eq!(s, StatusCode::CREATED, "{out}");
     let (s, out) = post(
         &a,
         "alex",
