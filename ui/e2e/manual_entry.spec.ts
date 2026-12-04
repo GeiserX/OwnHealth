@@ -3,6 +3,7 @@
 // timeline that is wide enough to read and keeps what was typed when the person switches kind or saves
 // another kind. Lucía Rivera's records (the demo has no medicine for her, and no other check reads them).
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
 
 type Med = { id: string; status: string; supersedes: string | null; detail: { name: string; started: string | null; stopped: string | null; med_status: string } };
 
@@ -400,7 +401,10 @@ async function holdPost(page: Page, kind: string) {
 for (const [button, kind, label, field, word] of [
 	['Medicación', 'medication', 'Medicamento o suplemento', 'name', 'Medicine'],
 	['Diagnóstico', 'condition', 'Diagnóstico', 'text', 'Condition'],
-	['Alergia', 'allergy', 'Sustancia', 'substance', 'Allergen']
+	['Alergia', 'allergy', 'Sustancia', 'substance', 'Allergen'],
+	['Vacuna', 'immunization', 'Vacuna', 'vaccine', 'Vaccine'],
+	['Visita médica', 'visit', 'Motivo', 'reason_text', 'Visit'],
+	['Procedimiento', 'procedure', 'Qué se hizo', 'text', 'Procedure']
 ] as const) {
 	test(`a new ${kind} typed while the save is on its way stays in the form`, async ({ page }) => {
 		await page.goto('/timeline?lang=es');
@@ -410,10 +414,14 @@ for (const [button, kind, label, field, word] of [
 		const kinds = dialog.getByRole('group', { name: 'Qué añadir' });
 		const name = dialog.getByLabel(label, { exact: true });
 		const save = dialog.getByRole('button', { name: 'Guardar', exact: true });
+		const pick = async () => {
+			await kinds.getByRole('button', { name: button }).click();
+			if (kind === 'visit') await dialog.getByLabel('Día', { exact: true }).fill('2025-02-04');
+		};
 
 		// control: with nothing typed during the save, the form resets and the dialog closes
 		await open.click();
-		await kinds.getByRole('button', { name: button }).click();
+		await pick();
 		await name.fill(`Synthetic ${word} Control`);
 		let done = page.waitForResponse((r) => r.url().endsWith(`/api/profiles/lucia/records/${kind}`) && r.request().method() === 'POST');
 		await save.click();
@@ -421,12 +429,18 @@ for (const [button, kind, label, field, word] of [
 		await expect(dialog).toBeHidden();
 
 		await open.click();
-		await kinds.getByRole('button', { name: button }).click();
+		await pick();
 		await name.fill(`Synthetic ${word} One`);
 		const hold = await holdPost(page, kind);
 		try {
 			await save.click();
 			await expect(save).toBeDisabled();
+			if (kind === 'medication') {
+				const type = dialog.getByRole('group', { name: 'Tipo' });
+				await expect(type.getByRole('button', { name: 'Medicamento', exact: true })).toBeDisabled();
+				await expect(type.getByRole('button', { name: 'Suplemento', exact: true })).toBeDisabled();
+				await expect(dialog.getByRole('checkbox', { name: 'Ya no se toma' })).toBeDisabled();
+			}
 			await name.fill(`Synthetic ${word} Two`);
 		} finally {
 			hold.release();
@@ -443,6 +457,65 @@ for (const [button, kind, label, field, word] of [
 		expect(names).not.toContain(`Synthetic ${word} Two`);
 	});
 }
+
+test('an edit to only the dose stays open as a new draft', async ({ page }) => {
+	await page.goto('/timeline?lang=es');
+	const card = page.locator('.card', { has: page.getByRole('heading', { name: 'Registros' }) });
+	await card.getByRole('button', { name: 'Añadir a mano' }).click();
+	const dialog = page.getByRole('dialog');
+	await dialog.getByRole('group', { name: 'Qué añadir' }).getByRole('button', { name: 'Medicación' }).click();
+	const name = dialog.getByLabel('Medicamento o suplemento', { exact: true });
+	const dose = dialog.getByLabel('Dosis', { exact: true });
+	const save = dialog.getByRole('button', { name: 'Guardar', exact: true });
+	await name.fill('Synthetic Dose Entry');
+	await dose.fill('1 mL');
+	const hold = await holdPost(page, 'medication');
+	try {
+		await save.click();
+		await expect(save).toBeDisabled();
+		await dose.fill('2 mL');
+	} finally {
+		hold.release();
+	}
+	const saved = await hold.done;
+	expect(saved.ok()).toBe(true);
+	expect((await saved.json()).detail.dose_text).toBe('1 mL');
+	await expect(save).toBeEnabled();
+	await expect(name).toHaveValue('');
+	await expect(dose).toHaveValue('2 mL');
+});
+
+test('scan review keeps a vaccine typed during a pending save', async ({ page }) => {
+	const db = process.env.OWNHEALTH_E2E_DB ?? '';
+	const sql = (statement: string) => execFileSync('docker', [
+		'exec', 'ownhealth-testpg', 'psql', '-U', 'postgres', '-d', db, '-qAtc', statement
+	], { encoding: 'utf8' }).trim();
+	const item = sql("insert into review_item (household_id, profile_id, kind, payload, reasons) select household_id, id, 'pending_document', '{}', array['synthetic'] from profile where slug = 'lucia' returning id");
+	expect(item).toMatch(/^[0-9a-f-]{36}$/);
+	try {
+		await page.goto('/import-review?lang=es');
+		await page.getByRole('button', { name: 'Introducir valores' }).click();
+		const form = page.getByRole('form', { name: 'Añadir a mano' });
+		await form.getByRole('group', { name: 'Qué añadir' }).getByRole('button', { name: 'Vacuna' }).click();
+		const vaccine = form.getByLabel('Vacuna', { exact: true });
+		const save = form.getByRole('button', { name: 'Guardar', exact: true });
+		await vaccine.fill('Synthetic Scan Vaccine One');
+		const hold = await holdPost(page, 'immunization');
+		try {
+			await save.click();
+			await expect(save).toBeDisabled();
+			await vaccine.fill('Synthetic Scan Vaccine Two');
+		} finally {
+			hold.release();
+		}
+		expect((await hold.done).ok()).toBe(true);
+		await expect(save).toBeEnabled();
+		await expect(vaccine).toHaveValue('Synthetic Scan Vaccine Two');
+		expect(await storedNames(page, 'immunization', 'vaccine')).toContain('Synthetic Scan Vaccine One');
+	} finally {
+		sql("delete from review_item where id = '" + item + "'");
+	}
+});
 
 test('on the medications screen a name typed while the save is on its way stays in the open form', async ({ page }) => {
 	await page.goto('/drug-check?lang=es');
