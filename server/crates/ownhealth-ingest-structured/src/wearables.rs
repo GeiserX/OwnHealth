@@ -634,9 +634,9 @@ pub async fn recompute_rollups_between(
     Ok(written)
 }
 
-/// The import each day point of `points` came from, for the points of `sources` only, keyed by
-/// (`source_id`, day bucket `t`): the `apple_health` citation of the newest export that owns a sample
-/// counted in that day. Days are bucketed from the same samples as `recompute_rollups` buckets them
+/// The imports each day point of `points` came from, for the points of `sources` only, keyed by
+/// (`source_id`, day bucket `t`): the `apple_health` citations of the exports that own samples
+/// counted in that day, oldest first. Days are bucketed from the same samples as `recompute_rollups` buckets them
 /// (staged ones included while partition preparation holds them), so a sleep session counts on its
 /// waking day. A day whose samples carry no document, or whose export has no citation, is absent; the
 /// caller keeps the citation it gave before.
@@ -650,20 +650,17 @@ pub async fn day_sources(
     metric_key: &str,
     points: &[Point],
     sources: &HashSet<i16>,
-) -> Result<HashMap<(i16, DateTime<Utc>), String>> {
+) -> Result<HashMap<(i16, DateTime<Utc>), Vec<String>>> {
+    let points: Vec<_> = points.iter().filter(|p| sources.contains(&p.source_id)).collect();
     let shown: Vec<i16> = points
         .iter()
         .map(|p| p.source_id)
-        .filter(|s| sources.contains(s))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     let (Some(lo), Some(hi)) = (points.iter().map(|p| p.t).min(), points.iter().map(|p| p.t).max()) else {
         return Ok(HashMap::new());
     };
-    if shown.is_empty() {
-        return Ok(HashMap::new());
-    }
     let sel = "w.profile_id = $1 and w.metric = $2 and w.source_id = any($3)";
     let plain =
         "w.t >= cast($5 as timestamptz) - interval '2 days' and w.t < cast($6 as timestamptz) + interval '2 days'";
@@ -679,15 +676,17 @@ pub async fn day_sources(
         StagingAccess::Absent | StagingAccess::Denied => "wearable_sample".to_string(),
     };
     let sql = format!(
-        "select distinct on (d.source_id, d.t) d.source_id, d.t, c.id \
+        "select d.source_id, d.t, array_agg(c.id order by c.created_at, c.id) \
          from (select s.source_id, {LOCAL_DAY} as t, s.document_id from {from} \
          where s.document_id is not null group by 1, 2, 3) d \
-         join src c on c.profile_id = $1 and c.kind = 'apple_health' and c.document_id = d.document_id \
-         where d.t >= $5 and d.t <= $6 order by d.source_id, d.t, c.created_at desc, c.id desc",
+         join lateral (select c.id, c.created_at from src c \
+           where c.profile_id = $1 and c.kind = 'apple_health' and c.document_id = d.document_id \
+           order by c.created_at desc, c.id desc limit 1) c on true \
+         where d.t >= $5 and d.t <= $6 group by d.source_id, d.t",
         from = samples(&table, sel, plain),
     );
     let sleep: Vec<String> = SLEEP_METRICS.iter().map(|s| s.to_string()).collect();
-    let rows: Vec<(i16, DateTime<Utc>, String)> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+    let rows: Vec<(i16, DateTime<Utc>, Vec<String>)> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
         .bind(profile_id)
         .bind(metric_key)
         .bind(&shown)
@@ -697,7 +696,7 @@ pub async fn day_sources(
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(rows.into_iter().map(|(s, t, id)| ((s, t), id)).collect())
+    Ok(rows.into_iter().map(|(s, t, ids)| ((s, t), ids)).collect())
 }
 
 // ------------------------------------------------------------------- queries ----

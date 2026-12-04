@@ -1,9 +1,6 @@
-//! Each Apple Health day cites the export that brought its samples, not the profile's newest export
-//! (issue #222). A sample belongs to the first export that brought it (an import skips a sample
-//! already stored), so a day cites the newest export that owns one of its samples. A day only an older
-//! export holds (deleted on the phone before the next export) stays cited to that older export, and so
-//! does a day every later export repeats unchanged. A day whose samples carry no document keeps
-//! today's citation: the newest export.
+//! Apple Health days cite the exports that supplied their samples (issue #222). An import skips
+//! samples it already has, so unchanged samples keep their first export. A day without an import
+//! citation falls back to the newest export.
 
 mod common;
 
@@ -121,11 +118,18 @@ fn cited(env: &Value, list: &str) -> Vec<(String, Value)> {
         .unwrap_or_default()
 }
 
-fn expected() -> Vec<(String, Value)> {
+fn expected(multiple: bool) -> Vec<(String, Value)> {
     vec![
         (day(2).to_string(), json!("src_cite_export_b")),
         (day(3).to_string(), json!("src_cite_export_b")),
-        (day(4).to_string(), json!("src_cite_export_b")),
+        (
+            day(4).to_string(),
+            if multiple {
+                json!(["src_cite_export_a", "src_cite_export_b"])
+            } else {
+                json!("src_cite_export_b")
+            },
+        ),
         (day(5).to_string(), json!("src_cite_export_a")),
     ]
 }
@@ -140,7 +144,13 @@ async fn get_wearables_cites_the_export_that_brought_each_day() -> R {
                "from": day(10).to_string(), "to": today().to_string()})
     };
     let steps = c.call("get_wearables", window("steps")).await?.ok();
-    assert_eq!(cited(&steps, "items"), expected(), "{steps}");
+    assert_eq!(cited(&steps, "items"), expected(false), "{steps}");
+    assert_eq!(
+        steps["data"]["items"][2]["based_on"],
+        json!(["src_cite_export_a"]),
+        "{steps}"
+    );
+    assert_eq!(steps["data"]["items"][2]["value"], 6000.0, "{steps}");
     // a night counts on its waking day, and cites the export that brought it
     let sleep = c.call("get_wearables", window("sleep_asleep")).await?.ok();
     assert_eq!(
@@ -187,7 +197,7 @@ async fn search_observations_cites_the_export_that_brought_each_day() -> R {
                "from": day(10).to_string(), "to": today().to_string()})
     };
     let steps = c.call("search_observations", search("steps")).await?.ok();
-    assert_eq!(cited(&steps, "results"), expected(), "{steps}");
+    assert_eq!(cited(&steps, "results"), expected(true), "{steps}");
     let sleep = c.call("search_observations", search("sleep_asleep")).await?.ok();
     assert_eq!(
         cited(&sleep, "results"),
@@ -206,7 +216,7 @@ async fn get_trend_cites_the_exports_inside_each_bucket() -> R {
         |resolution: &str| json!({"profile": "alex", "code": "steps", "window": "P30D", "resolution": resolution});
     // get_trend lists its points oldest first
     let days = c.call("get_trend", trend("day")).await?.ok();
-    let mut want = expected();
+    let mut want = expected(true);
     want.reverse();
     assert_eq!(cited(&days, "points"), want, "{days}");
     // a week cites each export inside it once, oldest first, and a week of one export cites it alone
@@ -214,6 +224,7 @@ async fn get_trend_cites_the_exports_inside_each_bucket() -> R {
     let mut weeks: Vec<(NaiveDate, Vec<&str>)> = Vec::new();
     for (ago, src) in [
         (5, "src_cite_export_a"),
+        (4, "src_cite_export_a"),
         (4, "src_cite_export_b"),
         (3, "src_cite_export_b"),
         (2, "src_cite_export_b"),
@@ -266,7 +277,7 @@ async fn a_staged_sample_counts_toward_its_days_citation() -> R {
         )
         .await?
         .ok();
-    let mut want = expected();
+    let mut want = expected(false);
     want[3].1 = json!("src_cite_export_b");
     assert_eq!(cited(&steps, "items"), want, "{steps}");
     // the day's total counts the staged sample, so the citation matches what the day shows
@@ -276,5 +287,45 @@ async fn a_staged_sample_counts_toward_its_days_citation() -> R {
         .cloned()
         .unwrap_or_default();
     assert_eq!(five["value"].as_f64(), Some(4500.0), "{steps}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn brief_search_only_reads_citations_near_the_latest_wearable_day() -> R {
+    let w = world().await?;
+    let (sid, a, _) = seed(&w).await?;
+    sample(&w, sid, "steps", at(day(400), 12)?, None, 1000.0, Some(a)).await?;
+    let mut conn = w.conn().await?;
+    ownhealth_ingest_structured::wearables::recompute_rollups(&mut conn, w.pid("alex"), None, None).await?;
+    drop(conn);
+
+    // An old staged row fails if its document is read. A brief search should never reach it.
+    w.exec(
+        "create view wearable_sample_ahead as \
+         select profile_id, metric, t, t_end, v, tz_offset_min, source_id, \
+         (metric || '-invalid')::uuid as document_id from wearable_sample \
+         where t < now() - interval '300 days'",
+    )
+    .await?;
+    let c = w.connect_real(&w.tok().await?).await?;
+    let brief = c
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "steps", "category": "wearable"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(
+        cited(&brief, "results"),
+        vec![(day(2).to_string(), json!("src_cite_export_b"))],
+        "{brief}"
+    );
+    let _ = c
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "steps", "category": "wearable", "detail": "full"}),
+        )
+        .await?
+        .err();
     Ok(())
 }
