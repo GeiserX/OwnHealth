@@ -55,6 +55,7 @@ const DEATH_PLACE_NOTE: &str = "OwnHealth death place: ";
 const BIRTH_PLACE_EXTENSION: &str = "urn:ownhealth:family-member-birth-place";
 const DEATH_PLACE_EXTENSION: &str = "urn:ownhealth:family-member-death-place";
 const DEATH_AGE_NOTE: &str = "OwnHealth age at death: ";
+const DEATH_AGE_EXTENSION: &str = "urn:ownhealth:family-member-death-age";
 const CONDITION_SOURCE_NOTE: &str = "OwnHealth source: ";
 const MEMBER_NOTE_ESCAPE: &str = "OwnHealth note: ";
 const SEXES: [&str; 3] = ["female", "male", "unknown"];
@@ -826,7 +827,10 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
         }));
     }
     if let (Some(_), Some(age)) = (&m.death_date, m.death_age) {
-        notes.push(json!({"text": format!("{DEATH_AGE_NOTE}{age}")}));
+        notes.push(json!({
+            "text": format!("{DEATH_AGE_NOTE}{age}"),
+            "extension": [{"url": DEATH_AGE_EXTENSION, "valueInteger": age}],
+        }));
     }
     if let Some(note) = &m.notes {
         notes.push(json!({"text": escape_note(note, &[BIRTH_PLACE_NOTE, DEATH_AGE_NOTE])}));
@@ -890,29 +894,39 @@ pub fn read_member_notes(member: &mut MemberIn, notes: &[Value]) {
             .map(str::to_owned)
     };
     for entry in notes {
-        if member.born_place.is_none()
-            && let Some(place) = place_in(entry, BIRTH_PLACE_EXTENSION)
-        {
-            member.born_place = Some(place);
-            continue;
+        // One annotation may carry several of our extensions and its own text: read each extension,
+        // and keep the text unless it is the label we write beside them.
+        let mut labels = Vec::new();
+        if let Some(place) = place_in(entry, BIRTH_PLACE_EXTENSION) {
+            labels.push(format!("{BIRTH_PLACE_NOTE}{place}"));
+            member.born_place.get_or_insert(place);
         }
-        if member.death_place.is_none()
-            && let Some(place) = place_in(entry, DEATH_PLACE_EXTENSION)
-        {
-            member.death_place = Some(place);
+        if let Some(place) = place_in(entry, DEATH_PLACE_EXTENSION) {
+            labels.push(format!("{DEATH_PLACE_NOTE}{place}"));
+            member.death_place.get_or_insert(place);
+        }
+        // An age at death comes only from our extension: a note that reads like one stays a note.
+        let age = entry["extension"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|extension| extension["url"] == DEATH_AGE_EXTENSION)
+            .and_then(|extension| extension["valueInteger"].as_i64())
+            .and_then(|age| i32::try_from(age).ok());
+        if let Some(age) = age {
+            labels.push(format!("{DEATH_AGE_NOTE}{age}"));
+            if member.death_date.is_some() && member.death_age.is_none() {
+                member.death_age = Some(age);
+            }
+        }
+        let text = entry["text"].as_str().map(str::trim).unwrap_or_default();
+        if !labels.is_empty() && (text.is_empty() || labels.iter().any(|label| label == text)) {
             continue;
         }
         let Some(note) = annotation(entry) else {
             continue;
         };
-        if let Some(age) = note.strip_prefix(DEATH_AGE_NOTE).and_then(|s| s.parse().ok())
-            && member.death_date.is_some()
-            && member.death_age.is_none()
-        {
-            member.death_age = Some(age);
-        } else {
-            plain.push(note.strip_prefix(MEMBER_NOTE_ESCAPE).unwrap_or(&note).to_owned());
-        }
+        plain.push(note.strip_prefix(MEMBER_NOTE_ESCAPE).unwrap_or(&note).to_owned());
     }
     member.notes = joined_notes(plain);
 }
@@ -1892,6 +1906,48 @@ mod tests {
         assert_eq!(back.born_place.as_deref(), Some("Valdeluz"));
         assert_eq!(back.death_place.as_deref(), Some("Puerto Claro"));
         assert_eq!(back.notes.as_deref(), Some("A fictional note"));
+    }
+
+    /// One annotation with both place extensions and text of its own gives both places and keeps
+    /// the text.
+    #[test]
+    fn an_annotation_with_both_places_and_its_own_text_keeps_all_three() {
+        let mut m = MemberIn::new(Uuid::nil(), "MTH");
+        read_member_notes(
+            &mut m,
+            &[json!({"text": "Fictional parish register", "extension": [
+                {"url": BIRTH_PLACE_EXTENSION, "valueString": "Valdeluz"},
+                {"url": DEATH_PLACE_EXTENSION, "valueString": "Puerto Claro"},
+            ]})],
+        );
+        assert_eq!(m.born_place.as_deref(), Some("Valdeluz"));
+        assert_eq!(m.death_place.as_deref(), Some("Puerto Claro"));
+        assert_eq!(m.notes.as_deref(), Some("Fictional parish register"));
+    }
+
+    /// A note that reads like our age at death stays a note: only our extension sets the age.
+    #[test]
+    fn a_note_that_only_looks_like_our_age_at_death_stays_a_note() {
+        let mut m = MemberIn::new(Uuid::nil(), "MTH");
+        m.death_date = Some("2020".into());
+        read_member_notes(&mut m, &[json!({"text": "OwnHealth age at death: 60"})]);
+        assert_eq!(m.death_age, None);
+        assert_eq!(m.notes.as_deref(), Some("OwnHealth age at death: 60"));
+    }
+
+    #[test]
+    fn our_age_at_death_comes_back_from_its_extension() {
+        let mut m = MemberIn::new(Uuid::nil(), "MTH");
+        m.deceased = true;
+        m.born_date = Some("1950".into());
+        m.death_date = Some("2020".into());
+        m.death_age = Some(69);
+        let r = fhir(&m).expect("fhir");
+        let mut back = MemberIn::new(Uuid::nil(), "MTH");
+        back.death_date = Some("2020".into());
+        read_member_notes(&mut back, r["note"].as_array().expect("notes"));
+        assert_eq!(back.death_age, Some(69));
+        assert_eq!(back.notes, None);
     }
 
     #[test]
