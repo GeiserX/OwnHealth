@@ -2593,9 +2593,9 @@ async fn rejecting_and_reopening_a_fhir_move_imports_an_independent_ancestor() -
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "open");
     assert_eq!(moved_family_review(&a, doc).await?, item);
-    // Alex's own link left with the file and the rejected move no longer waits, so creating the
-    // relative no longer lets Alex edit it through Lucía's link.
-    assert!(!family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, a.family.user("alex")).await?);
+    // Alex's own link left with the file and the rejected move no longer waits. Alex still edits
+    // the relative he created through Lucía's link, because he is her guardian.
+    assert!(family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, a.family.user("alex")).await?);
     accept_moved_family_item(&a, "alex", doc, json!({})).await?;
     assert_independent_fhir_ancestor(&a, "sam", doc, ancestor).await?;
 
@@ -4488,14 +4488,14 @@ async fn a_shared_correction_that_loses_the_race_gets_stale_version() -> R {
     Ok(())
 }
 
-/// The creator's edit right follows the same rule as a listed editor's: once the creator's own
-/// link is gone, a correction through another descendant's profile is refused.
+/// The creator edits while they can write a profile that links the relative. Withdrawing their own
+/// link keeps the right through Lucía, whom Alex guards; losing write access to her ends it.
 #[tokio::test]
-async fn a_creator_who_withdrew_their_last_link_can_no_longer_correct_through_another_profile() -> R {
+async fn a_creator_edits_through_any_linked_profile_they_can_write_and_no_other() -> R {
     let a = app().await?;
     let (created, _, _) = shared_with_evidence(&a).await?;
     let member = created["id"].as_str().expect("member ID");
-    // Lucía has no account, so the route cannot link her; Alex holds her profile as caregiver.
+    // Lucía has no account, so the route cannot link her; Alex holds her profile as guardian.
     let lucia = a.family.profile("lucia");
     let mut conn = a.db.pool.acquire().await?;
     let alex_link = family::get(&mut conn, Uuid::parse_str(member)?)
@@ -4512,6 +4512,8 @@ async fn a_creator_who_withdrew_their_last_link_can_no_longer_correct_through_an
     )
     .await?;
     drop(conn);
+    let (status, gone) = send(&a, "alex", "DELETE", &format!("/profiles/alex/family/{member}"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{gone}");
     let link = lucia_link(&a).await?;
     let path = format!("/profiles/lucia/family/{}", link["id"].as_str().expect("Lucía's link"));
     let (status, corrected) = send(
@@ -4520,33 +4522,90 @@ async fn a_creator_who_withdrew_their_last_link_can_no_longer_correct_through_an
         "PUT",
         &path,
         Some(
-            json!({"relationship":"GGRFTH", "deceased":true, "notes":"While Alex is linked",
+            json!({"relationship":"GGRFTH", "deceased":true, "notes":"Through Lucía's link",
             "shared_revision": link["shared_revision"]}),
         ),
     )
     .await?;
-    assert_eq!(status, StatusCode::OK, "the creator corrects while linked: {corrected}");
-
-    let (status, gone) = send(&a, "alex", "DELETE", &format!("/profiles/alex/family/{member}"), None).await?;
-    assert_eq!(status, StatusCode::OK, "{gone}");
-    let link = lucia_link(&a).await?;
-    let (status, refused) = send(
-        &a,
-        "alex",
-        "PUT",
-        &path,
-        Some(
-            json!({"relationship":"GGRFTH", "deceased":true, "notes":"After Alex left",
-            "shared_revision": link["shared_revision"]}),
-        ),
-    )
-    .await?;
-    assert_ne!(
+    assert_eq!(
         status,
         StatusCode::OK,
-        "the creator still corrected after leaving: {refused}"
+        "the creator corrects through a profile he guards: {corrected}"
     );
-    assert_eq!(link["can_edit_shared"], false, "{link}");
+
+    // Alex keeps reading Lucía's records but can no longer write them.
+    sqlx::query("update profile_grant set role = 'viewer' where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(lucia)
+        .execute(&a.db.pool)
+        .await?;
+    let ancestor: Uuid = sqlx::query_scalar("select ancestor_id from family_member where id = $1")
+        .bind(Uuid::parse_str(member)?)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert!(
+        !family::ancestors::can_edit(&mut *a.db.pool.acquire().await?, ancestor, a.family.user("alex")).await?,
+        "the creator still edits with no writable linked profile"
+    );
+    Ok(())
+}
+
+/// A shared relative Alex created on Lucía's profile and shared with Sam. Alex can read Sam's
+/// records but not write them.
+async fn created_on_lucia_and_shared_with_sam(a: &App) -> anyhow::Result<Uuid> {
+    let lucia = a.family.profile("lucia");
+    let sam = a.family.profile("sam");
+    let alex = a.family.user("alex");
+    let mut conn = a.db.pool.acquire().await?;
+    let mut relative = MemberIn::new(lucia, "GGRFTH");
+    relative.deceased = true;
+    relative.notes = Some("Fictional register".into());
+    let created = family::ancestors::create(&mut conn, &relative, &manual(lucia), "person", Some(alex)).await?;
+    let link = family::get(&mut conn, created.id).await?.expect("Lucía's link");
+    family::ancestors::link_descendant(&mut conn, &link, sam, "GGRFTH", false, alex, &manual(sam)).await?;
+    Ok(link.ancestor_id.expect("shared"))
+}
+
+/// Deleting the profile the relative was created on does not hand its creator the relative through
+/// the recipient's link, which is now the oldest one left.
+#[tokio::test]
+async fn deleting_the_creation_profile_leaves_its_creator_no_edit_or_grant_rights() -> R {
+    let a = app().await?;
+    let ancestor = created_on_lucia_and_shared_with_sam(&a).await?;
+    let alex = a.family.user("alex");
+    let mut tx = a.db.pool.begin().await?;
+    assert!(family::ancestors::can_edit(&mut tx, ancestor, alex).await?);
+    ownhealth_auth::household::delete_profile(&mut tx, a.family.profile("lucia")).await?;
+    assert!(
+        !family::ancestors::can_edit(&mut tx, ancestor, alex).await?,
+        "the creator edits through Sam's link, which he cannot write"
+    );
+    let granted = family::ancestors::set_editor(&mut tx, ancestor, alex, a.family.profile("sam"), true).await;
+    assert!(granted.is_err(), "the creator handed out editing through Sam's link");
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// The state a move of the relative from one dependent's profile to another leaves: the link on
+/// Lucía withdrawn, a link on Carmen, nothing pending. Alex guards both, so he still edits it.
+#[tokio::test]
+async fn a_creator_who_guards_the_destination_of_a_move_between_dependents_still_edits() -> R {
+    let a = app().await?;
+    let ancestor = created_on_lucia_and_shared_with_sam(&a).await?;
+    let alex = a.family.user("alex");
+    let carmen = a.family.profile("carmen");
+    let mut conn = a.db.pool.acquire().await?;
+    set_grant(&mut conn, alex, carmen, "guardian", None, None, None).await?;
+    let lucia_link = family::list(&mut conn, a.family.profile("lucia"), true)
+        .await?
+        .pop()
+        .expect("Lucía's link");
+    family::ancestors::link_descendant(&mut conn, &lucia_link, carmen, "GGRFTH", false, alex, &manual(carmen)).await?;
+    family::retract(&mut conn, lucia_link.id, "moved to Carmen").await?;
+    assert!(
+        family::ancestors::can_edit(&mut conn, ancestor, alex).await?,
+        "the creator lost the relative although he guards Carmen, who links it"
+    );
     Ok(())
 }
 
