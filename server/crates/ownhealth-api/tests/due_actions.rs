@@ -343,7 +343,7 @@ async fn done_survives_a_correction_and_hides_a_lab_gap() -> R {
     );
 
     // a lab gap is not a guideline row: done hides it while its evidence holds
-    let gap = "lipid.lpa.once_adult";
+    let gap = "never:lipid.lpa.once_adult:lpa";
     assert!(find(&due(&a, "alex", "carmen", today).await?, "items", gap).is_some());
     let (s, v) = decide(
         &a,
@@ -777,7 +777,7 @@ async fn the_document_list_puts_a_new_report_first_however_many_older_files_ther
 #[tokio::test]
 async fn a_lab_gap_needs_read_labs_to_act_on() -> R {
     let a = app().await?;
-    let gap = "lipid.lpa.once_adult";
+    let gap = "never:lipid.lpa.once_adult:lpa";
     let body = json!({"kind": "dismiss", "reason": "measured abroad"});
     let (s, v) = decide(&a, "alex", "carmen", gap, body.clone()).await?;
     assert_eq!(s, StatusCode::CREATED, "{v}");
@@ -812,5 +812,66 @@ async fn a_lab_gap_needs_read_labs_to_act_on() -> R {
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{v}");
+    Ok(())
+}
+
+/// A decision stored while a never-measured analyte was keyed by its bare rule id still covers the
+/// analyte under its own key, a decision on the own key wins over it, and undo on the item retracts it.
+#[tokio::test]
+async fn a_decision_on_the_bare_rule_id_still_covers_its_analyte() -> R {
+    let a = app().await?;
+    let today = today_utc();
+    let (rule, gap) = ("lipid.lpa.once_adult", "never:lipid.lpa.once_adult:lpa");
+    let pid = a.family.profile("carmen");
+    assert!(find(&due(&a, "alex", "carmen", today).await?, "items", gap).is_some());
+    {
+        let mut c = a.db.pool.acquire().await?;
+        sqlx::query(
+            "insert into prevention_decision (profile_id, item_key, kind, reason) \
+             values ($1, $2, 'dismiss', 'synthetic: measured abroad')",
+        )
+        .bind(pid)
+        .bind(rule)
+        .execute(&mut *c)
+        .await?;
+    }
+    let d = due(&a, "alex", "carmen", today).await?;
+    assert!(find(&d, "items", gap).is_none(), "{d}");
+    let h = find(&d, "hidden", gap).cloned().unwrap_or_default();
+    assert_eq!(h["decision"]["kind"], "dismiss", "{h}");
+    assert_eq!(h["decision"]["reason"], "synthetic: measured abroad", "{h}");
+
+    // a snooze on the item's own key wins, and its undo brings the old decision back
+    let until = today + Duration::days(7);
+    let (s, v) = decide(
+        &a,
+        "alex",
+        "carmen",
+        gap,
+        json!({"kind": "snooze", "until": iso(until)}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let h = find(&due(&a, "alex", "carmen", today).await?, "hidden", gap)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(h["decision"], json!({"kind": "snooze", "until": iso(until)}), "{h}");
+    let undo = format!("/profiles/carmen/due/{gap}/decision");
+    let (s, v) = send(&a, "alex", "DELETE", &undo, None).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let d = due(&a, "alex", "carmen", today).await?;
+    assert_eq!(
+        find(&d, "hidden", gap).map(|h| &h["decision"]["kind"]),
+        Some(&json!("dismiss"))
+    );
+
+    // undo on the item's own key retracts the bare-rule decision: the analyte shows again
+    let (s, v) = send(&a, "alex", "DELETE", &undo, None).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let d = due(&a, "alex", "carmen", today).await?;
+    let it = find(&d, "items", gap).cloned().unwrap_or_default();
+    assert!(it.get("decision").is_none(), "{it}");
+    let (s, v) = send(&a, "alex", "DELETE", &undo, None).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
     Ok(())
 }
