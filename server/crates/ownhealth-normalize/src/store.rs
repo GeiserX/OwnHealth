@@ -1,12 +1,14 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::fhir::received_ucum;
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
-use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation_with_precision};
+use ownhealth_core::observations::{
+    EffectivePrecision, Observation, ObservationIn, supersede_observation_with_precision,
+};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -567,6 +569,26 @@ fn reparse(
     Ok(pick_range(&ranges, sex, age).cloned())
 }
 
+/// The instant a stored row was entered with, in its entered offset. Exact rows keep the offset in
+/// their columns; other rows (imports store none) keep it in their FHIR resource, which is used
+/// only when it names the same instant.
+fn entered_at(r: &Observation) -> Option<DateTime<FixedOffset>> {
+    r.effective_at_with_offset().or_else(|| {
+        let f = &r.fhir;
+        [
+            f.get("effectiveDateTime"),
+            f.get("effectiveInstant"),
+            f.get("effectivePeriod").and_then(|p| p.get("start")),
+            f.get("issued"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|s| DateTime::parse_from_rfc3339(s).ok())
+        .find(|t| *t == r.effective_at)
+    })
+}
+
 /// Recompute the derived layer (loinc, alias group, canonical, interpretation) after a table change.
 ///
 /// Observation rows are immutable, so a changed row is superseded by a copy with the new derived
@@ -603,7 +625,12 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         };
         let sex = row.sex_at_birth.as_deref();
         // the local date the result was printed with, as import and corrections judge it
-        let age_then = age_at(row.birth_date, r.effective_date.unwrap_or(row.session_date));
+        let entered = entered_at(r);
+        let local_date = r
+            .effective_date
+            .or_else(|| entered.map(|t| t.date_naive()))
+            .unwrap_or(row.session_date);
+        let age_then = age_at(row.birth_date, local_date);
         let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
         let parsed = printed_range
             .map(|pr| reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then))
@@ -679,10 +706,14 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             unit_canonical: derived.unit_canonical,
             interpretation: derived.interpretation,
             derivation_version: version.clone(),
-            // keep the entered offset, so the copy stores the same local date and time
-            effective_at: r
-                .effective_at_with_offset()
-                .unwrap_or_else(|| r.effective_at.fixed_offset()),
+            // keep the entered timing, so the copy stores the same local date and time
+            effective_at: match (r.precision(), r.effective_date) {
+                // a date row's truth is its date: the instant every writer stores for it
+                (EffectivePrecision::Date, Some(d)) => Utc
+                    .from_utc_datetime(&d.and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap_or(NaiveTime::MIN)))
+                    .fixed_offset(),
+                _ => entered.unwrap_or_else(|| r.effective_at.fixed_offset()),
+            },
             document_id: r.document_id,
             candidate_row_id: r.candidate_row_id,
             report_key: r.report_key.clone(),

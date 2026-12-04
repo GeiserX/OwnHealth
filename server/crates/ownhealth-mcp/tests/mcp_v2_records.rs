@@ -1160,6 +1160,16 @@ async fn a_date_only_correction_judges_the_result_at_the_new_age() -> R {
 /// joins the trend series the import and rederive use.
 #[tokio::test]
 async fn a_date_only_correction_moves_a_report_row_to_its_lab_group() -> R {
+    moves_a_report_row_to_its_lab_group(json!({"date": "2024-03-03"}), (2024, 3, 3)).await
+}
+
+/// The same when the correction keeps the date and changes only the time.
+#[tokio::test]
+async fn a_time_only_correction_moves_a_report_row_to_its_lab_group() -> R {
+    moves_a_report_row_to_its_lab_group(json!({"effective_at": "2024-03-02T13:00:00Z"}), (2024, 3, 2)).await
+}
+
+async fn moves_a_report_row_to_its_lab_group(timing: Value, date: (i32, u32, u32)) -> R {
     use ownhealth_core::observations::get_observation;
     let w = world().await?;
     let mcp = w.connect(&w.tok().await?).await?;
@@ -1205,7 +1215,7 @@ async fn a_date_only_correction_moves_a_report_row_to_its_lab_group() -> R {
     .await?;
     drop(conn);
 
-    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2024-03-03"}}))
+    let queued = propose_correction(&mcp, row.id, json!({ "timing": timing }))
         .await?
         .ok();
     let id = accept_correction(&w, queued).await?;
@@ -1213,12 +1223,43 @@ async fn a_date_only_correction_moves_a_report_row_to_its_lab_group() -> R {
         .await?
         .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
     assert_eq!(saved.alias_group, "synthetic_rare_factor@labnorte");
-    assert_eq!(Some(saved.local_date()), chrono::NaiveDate::from_ymd_opt(2024, 3, 3));
+    assert_eq!(
+        Some(saved.local_date()),
+        chrono::NaiveDate::from_ymd_opt(date.0, date.1, date.2)
+    );
     let mut tx = w.db.pool.begin().await?;
     assert_eq!(
         ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
         0
     );
+    Ok(())
+}
+
+/// A lab row with no printed range keeps its stored interpretation (it may be the source's own
+/// flag) when a correction changes only its date.
+#[tokio::test]
+async fn a_date_only_correction_keeps_an_interpretation_without_a_printed_range() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let flagged = observation(
+        &w,
+        json!({
+            "category": "laboratory", "source_kind": "clinical", "printed_name": "Synthetic flagged count",
+            "value_num": "7", "interpretation": "H"
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, flagged.id, json!({"timing": {"date": "2024-03-03"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected count"))?;
+    assert_eq!(Some(saved.local_date()), chrono::NaiveDate::from_ymd_opt(2024, 3, 3));
+    assert_eq!(saved.interpretation.as_deref(), Some("H"));
     Ok(())
 }
 

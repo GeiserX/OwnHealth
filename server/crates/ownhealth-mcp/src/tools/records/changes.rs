@@ -637,12 +637,16 @@ async fn observation_input(
             let mut observation = old.correction_input(at);
             // A different local date can select a different age-specific reference range. A lab
             // row also takes the group derived with its report's lab, as the import and rederive
-            // store it, so it stays in one trend series.
+            // store it, so it stays in one trend series whatever the timing change. Without a
+            // printed range the stored interpretation is kept: it may be the source's own flag.
             let lab = old.category == "laboratory";
-            if at.date_naive() != old.local_date() && (lab || old.printed_ref_range.is_some()) {
+            let rejudge = at.date_naive() != old.local_date() && old.printed_ref_range.is_some();
+            if lab || rejudge {
                 let judged = normalize_correction(conn, &inputs, old, None).await?.observation;
-                observation.ref_applies = judged.ref_applies;
-                observation.interpretation = judged.interpretation;
+                if rejudge {
+                    observation.ref_applies = judged.ref_applies;
+                    observation.interpretation = judged.interpretation;
+                }
                 if lab {
                     observation.alias_group = judged.alias_group;
                 }

@@ -46,8 +46,20 @@ async fn replacement(conn: &mut PgConnection, old: Uuid) -> anyhow::Result<Obser
 /// row was judged by the adult range; rederive must judge it the same way and change nothing.
 #[tokio::test]
 async fn rederive_judges_an_age_range_on_the_local_date() -> R {
+    judges_on_the_local_date(EffectivePrecision::Exact, "person").await
+}
+
+/// The same for an imported row, which stores no local date: its FHIR resource keeps the offset.
+#[tokio::test]
+async fn rederive_judges_an_imported_row_on_its_source_date() -> R {
+    judges_on_the_local_date(EffectivePrecision::Unspecified, "import").await
+}
+
+async fn judges_on_the_local_date(precision: EffectivePrecision, accepted_by: &str) -> R {
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
+    // the session date of the instant is the day before the local date
+    sqlx::query("set local timezone = 'UTC'").execute(&mut *tx).await?;
     let f = family(&mut tx).await?;
     let sam = f.profile("sam");
     sqlx::query("update profile set birth_date = date '2008-03-01' where id = $1")
@@ -76,7 +88,11 @@ async fn rederive_judges_an_age_range_on_the_local_date() -> R {
     .await?;
     assert_eq!(n.observation.interpretation.as_deref(), Some("N"));
     assert_eq!(n.observation.ref_applies, Some(json!({"age_min": 18})));
-    let row = commit(&mut tx, &n.observation, EffectivePrecision::Exact).await?;
+    let opts = CommitOptions {
+        effective_precision: precision,
+        ..CommitOptions::new(accepted_by)
+    };
+    let row = commit_observation(&mut tx, &n.observation, &SrcRef::New(SrcIn::manual(None)), opts).await?;
 
     assert_eq!(rederive(&mut tx, Some(sam), None).await?, 0);
     let kept = get_observation(&mut tx, row.id)
@@ -110,7 +126,13 @@ async fn rederive_keeps_the_entered_timing() -> R {
     };
     let exact = commit(&mut tx, &stale("2026-09-14T00:30:00+02:00")?, EffectivePrecision::Exact).await?;
     let dated = commit(&mut tx, &stale("2026-09-20T12:00:00+00:00")?, EffectivePrecision::Date).await?;
-    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 2);
+    let unspecified = commit(
+        &mut tx,
+        &stale("2026-09-15T00:30:00+02:00")?,
+        EffectivePrecision::Unspecified,
+    )
+    .await?;
+    assert_eq!(rederive(&mut tx, Some(alex), None).await?, 3);
 
     let new = replacement(&mut tx, exact.id).await?;
     assert!(new.value_canonical.is_some());
@@ -126,5 +148,16 @@ async fn rederive_keeps_the_entered_timing() -> R {
     assert_eq!(new.precision(), EffectivePrecision::Date);
     assert_eq!(new.effective_offset_minutes, None);
     assert_eq!(new.effective_date, NaiveDate::from_ymd_opt(2026, 9, 20));
+
+    // no offset column: the resource keeps the entered offset, so the next rederive reads it too
+    let new = replacement(&mut tx, unspecified.id).await?;
+    assert_eq!(new.precision(), EffectivePrecision::Unspecified);
+    let written = new.fhir["effectiveDateTime"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("effectiveDateTime"))?;
+    assert_eq!(
+        DateTime::parse_from_rfc3339(written)?.offset().local_minus_utc(),
+        2 * 3600
+    );
     Ok(())
 }
