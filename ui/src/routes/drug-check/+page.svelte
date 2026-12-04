@@ -91,7 +91,8 @@
 			{#if canWrite}<span class="r"><button class="btn sm" onclick={() => ((adding = !adding), (correcting = null), (stopping = null))} aria-expanded={adding}>{t('me_add')}</button></span>{/if}
 		</h3>
 		{#if adding && prof}
-			<ManualEntry profile={prof.slug} kinds={['medication']} onsaved={saved} oncancel={() => (adding = false)} />
+			<!-- `more`: a name typed while the save was on its way stays in the open form -->
+			<ManualEntry profile={prof.slug} kinds={['medication']} onsaved={(_k, _id, more) => (more ? load() : saved())} oncancel={() => (adding = false)} />
 		{/if}
 		{#if meds.error}
 			<NotReady error={meds.error} onretry={load} />
