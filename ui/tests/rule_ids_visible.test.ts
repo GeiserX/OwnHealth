@@ -1,6 +1,7 @@
 // The rule behind a Due row, a drug-check card or a family chip is for whoever checks. A title tooltip
 // is one hover away on any element, a link or button included: browsers do not show it on keyboard
-// focus or on touch. So every rule a screen puts in a tooltip is also shown there as text.
+// focus or on touch. So every rule a screen puts in a tooltip is also shown there as text: in the
+// row on the detail screens, and in the folded Technical details on the plain dashboard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
@@ -60,9 +61,13 @@ test('the drug check names its phenoconversion rule as text, not as a heading to
 	assert.match(src, />\{tf\('h1_src_rule', \{ rule: c\.phenoconversion\[0\]\.rule \}\)\}</);
 });
 
-test('the Systems Source link shows its rule id in the link text', () => {
+test('the dashboard keeps rule ids out of its words and lists each card rule as text under Technical details', () => {
 	const src = readFileSync(join(import.meta.dirname, '..', 'src', 'routes', '+page.svelte'), 'utf8');
-	assert.match(src, />\{t\('h1_src'\)\} · <span class="mono">\{tf\('h1_src_rule', \{ rule: s\.rule \}\)\}<\/span><\/a>/);
+	// the Systems Source link reads "Source"; its rule stays in the folded Technical details
+	assert.match(src, /aria-label="\{t\('h1_src'\)\}: \{s\.name\}">\{t\('h1_src'\)\}<\/a>/);
+	const tech = src.slice(src.indexOf('<details class="foot-hash tech">'), src.indexOf('</details>', src.indexOf('<details class="foot-hash tech">')));
+	assert.ok(tech.includes("tf('h1_src_rule', { rule: s.rule })"), 'card rules missing from Technical details');
+	assert.ok(tech.includes("tf('h1_src_rule', { rule: x.rule"), 'Due row rules missing from Technical details');
 });
 
 test('next draw only renders its rule row when there is a reason', () => {
