@@ -247,12 +247,19 @@ fn care_plan_adds_require_their_core_fields_but_corrections_stay_partial() -> R 
         (
             "appointment",
             "add",
+            json!({"starts_at": "2027-01-10T09:00:00Z"}),
+            false,
+        ),
+        (
+            "appointment",
+            "add",
             json!({"title": "Synthetic check-up", "starts_at": "2027-01-10T09:00:00Z"}),
             true,
         ),
         ("appointment", "correct", json!({"status": "completed"}), true),
         ("supplement_plan", "add", json!({"dose_text": "200 mg"}), false),
         ("supplement_plan", "add", json!({"name": "Synthetic magnesium"}), false),
+        ("supplement_plan", "add", json!({"decision": "planned"}), false),
         (
             "supplement_plan",
             "add",
@@ -268,6 +275,18 @@ fn care_plan_adds_require_their_core_fields_but_corrections_stay_partial() -> R 
         if op == "correct" {
             input["target"] = target.clone();
             input["reason"] = json!("Synthetic reason");
+        }
+        if op == "add" {
+            use ownhealth_core::care_plans::{AppointmentIn, SupplementPlanIn};
+
+            let mut model = input["fields"].clone();
+            model["profile_id"] = json!(Uuid::nil());
+            let core_valid = if kind == "appointment" {
+                serde_json::from_value::<AppointmentIn>(model).is_ok()
+            } else {
+                serde_json::from_value::<SupplementPlanIn>(model).is_ok()
+            };
+            assert_eq!(validator.is_valid(&input), core_valid, "{input}");
         }
         assert_eq!(validator.is_valid(&input), valid, "{input}");
     }
