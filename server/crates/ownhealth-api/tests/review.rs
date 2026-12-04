@@ -453,6 +453,19 @@ async fn bulk_approval_retries_when_the_document_moves_to_another_profile() -> R
     moved?;
     let (status, answer) = result?;
     assert_eq!((status, answer), (StatusCode::OK, json!({"accepted": []})));
+    // The answer looks the same for either owner; the audit row tells which one the retry used.
+    let audited: Option<Uuid> = sqlx::query_scalar(
+        "select profile_id from audit_event where action = 'review_bulk_accept' and resource_ids = array[$1] \
+         order by id desc limit 1",
+    )
+    .bind(doc.to_string())
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        audited,
+        Some(lucia),
+        "bulk approval ran against the owner before the move"
+    );
     Ok(())
 }
 

@@ -440,3 +440,50 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     );
     Ok(())
 }
+
+/// The sweep above reaches the shared-evidence download with an unknown relative, so it only sees
+/// 404. A real shared attachment downloads with ordinary access and stays closed to emergency-only
+/// access, which never reads shared evidence.
+#[tokio::test]
+async fn a_shared_attachment_downloads_with_ordinary_access_and_not_with_emergency_access() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    let mut b = setup().await?;
+    let mut sam = b.sam().await?;
+    let id = Uuid::new_v4();
+    let bytes = b"Fictional family register page";
+    let sha = b.env.rt.blobs.put_bytes(BlobOwner::Pending(id), bytes)?;
+    sqlx::query(
+        "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+         values ($1, $2, $3, decode($4, 'hex'), 'application/octet-stream', $5)",
+    )
+    .bind(id)
+    .bind(b.alex_id())
+    .bind(b.env.user("alex"))
+    .bind(&sha)
+    .bind(bytes.len() as i64)
+    .execute(b.env.pool())
+    .await?;
+    let created = b
+        .alex
+        .post(
+            "/api/profiles/alex/family",
+            &json!({"relationship":"GGRFTH", "shared":true, "deceased":true, "attach_document_ids":[id]}),
+        )
+        .await?;
+    assert_eq!(created.status, 201, "{:?}", created.json);
+    let member = created.json["id"].as_str().expect("shared member ID");
+    let path = format!("/api/profiles/alex/family/{member}/documents/{id}");
+
+    let ordinary: Vec<&str> = SCOPES.iter().copied().filter(|s| !s.starts_with("write:")).collect();
+    b.grant_sam("guardian", &ordinary).await?;
+    let granted = sam.get(&path).await?;
+    assert_eq!(granted.status, 200, "{:?}", granted.json);
+    assert_eq!(granted.bytes.as_slice(), bytes.as_slice());
+
+    let without_records: Vec<&str> = ordinary.iter().copied().filter(|s| *s != "read:records").collect();
+    b.grant_sam("guardian", &without_records).await?;
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let emergency = sam.get(&path).await?;
+    assert_eq!(emergency.status, 404, "{:?}", emergency.json);
+    Ok(())
+}

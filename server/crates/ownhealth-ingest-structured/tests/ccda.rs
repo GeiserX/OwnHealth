@@ -921,6 +921,23 @@ async fn the_import_locks_its_profile_before_its_document_and_holds_both() -> R 
             .fetch_one(&env.db.pool)
             .await?;
     assert_eq!(waiting, 1, "the import never reached lock_versions");
+    // The profile is held too, taken before the document.
+    let mut mover = env.tx().await?;
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *mover)
+        .await?;
+    let profile_locked = sqlx::query("select 1 from profile where id = $1 for no key update")
+        .bind(profile)
+        .execute(&mut *mover)
+        .await;
+    mover.rollback().await?;
+    anyhow::ensure!(
+        profile_locked
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_string().contains("lock timeout")),
+        "the profile row was free while the import ran: {profile_locked:?}"
+    );
     let mut mover = env.tx().await?;
     sqlx::query("set local lock_timeout = '500ms'")
         .execute(&mut *mover)
