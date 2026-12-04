@@ -4744,6 +4744,66 @@ async fn a_move_review_reports_a_birth_date_conflict_instead_of_an_invalid_date(
     Ok(())
 }
 
+/// Another editor changed the notes after the file arrived and the reviewer changed them too: the
+/// review reports the conflict instead of writing over the other editor's notes.
+#[tokio::test]
+async fn a_move_review_reports_a_notes_conflict_instead_of_overwriting_a_correction() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let noted = |notes: &str| MemberIn {
+        profile_id: alex,
+        notes: Some(notes.into()),
+        ..shared_grandfather(Vec::new())
+    };
+    let received = noted("Fictional register");
+    let (ancestor, perm) = corrected_ancestor(&a, &received, &noted("Corrected by another editor")).await?;
+    let result = review_move(&a, ancestor, &perm, &received, &noted("Corrected in review")).await;
+    assert!(
+        matches!(result, Err(ownhealth_core::Error::Review(_))),
+        "expected a review conflict, got {result:?}"
+    );
+    let facts = latest_facts(&a, ancestor).await?;
+    assert_eq!(facts["notes"], "Corrected by another editor", "{facts}");
+
+    // When the shared notes still hold the file's text, the reviewer's notes apply.
+    let (ancestor, perm) = corrected_ancestor(&a, &received, &received).await?;
+    review_move(&a, ancestor, &perm, &received, &noted("Corrected in review")).await?;
+    assert_eq!(latest_facts(&a, ancestor).await?["notes"], "Corrected in review");
+    Ok(())
+}
+
+/// Another editor renamed an uncoded condition after the file arrived and the reviewer renamed it
+/// differently: the review reports the conflict instead of keeping one condition twice.
+#[tokio::test]
+async fn a_move_review_reports_two_renames_of_one_condition_as_a_conflict() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let named = |text: &str| FamilyCondition {
+        kind: "other".into(),
+        text: Some(text.into()),
+        code_system: None,
+        code: None,
+        onset_age: None,
+        onset_approx: false,
+        ..FamilyCondition::default()
+    };
+    let with = |conditions| MemberIn {
+        profile_id: alex,
+        ..shared_grandfather(conditions)
+    };
+    let received = with(vec![named("Fictional fever")]);
+    let (ancestor, perm) = corrected_ancestor(&a, &received, &with(vec![named("Fictional ague")])).await?;
+    let result = review_move(&a, ancestor, &perm, &received, &with(vec![named("Fictional chill")])).await;
+    assert!(
+        matches!(result, Err(ownhealth_core::Error::Review(_))),
+        "expected a review conflict, got {result:?}"
+    );
+    let facts = latest_facts(&a, ancestor).await?;
+    assert_eq!(facts["conditions"].as_array().map(Vec::len), Some(1), "{facts}");
+    assert_eq!(facts["conditions"][0]["text"], "Fictional ague", "{facts}");
+    Ok(())
+}
+
 /// The destination already holds a different shared relative from the same issuer and resource,
 /// with other facts, so the moved file is queued to supersede it. Approving that must not correct
 /// the destination's relative and drop the moved relative's pending move.
