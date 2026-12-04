@@ -51,6 +51,9 @@ OWNHEALTH_OCR_MODELS_DIR=$PWD/vendor/ocr-models \
   cargo test -p ownhealth-ocr --features engine --release --locked -- --include-ignored   # the OCR exit criteria
 ```
 
+The MCP latency budget (p95 under 300 ms for `get_health_status`) is ignored in the parallel suite because it
+measures wall time. Run it alone: `cargo test -p ownhealth-mcp --test audit_chain --locked -- --ignored`.
+
 External services in tests are fakes started by the test itself, never the internet: an in-process IMAP
 server (`ownhealth-inbox/tests/email_support/fake_imap.rs`, also used by the API tests), and axum fakes
 of the Paperless-ngx API (`ownhealth-api/tests/ingest_inboxes.rs`) and of Nightscout
