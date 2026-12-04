@@ -139,7 +139,7 @@ Most lab PDFs from hospital groups and large labs are born digital. Their text l
 A usable text layer meets all of these conditions.
 
 - The page has at least 150 characters.
-- The es/en/de/fr word lists cover at least 50% of tokens with three or more letters.
+- At least 50% of alphabetic tokens with three or more characters pass the word-shape check. To pass, a token must contain a vowel and have no run of five consecutive consonants.
 - There are no runs of undecoded glyphs. Fewer than 5% of characters are in the Private Use Area (fonts without a ToUnicode map).
 - There is at most one CID marker per 100 characters, even when the markers are isolated.
 

@@ -189,6 +189,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
     };
     let spanish_lab = ext.cls.doc_type == "lab_report" && ext.locale() == SPANISH_LOCALE;
     let mut recovered_spanish_lab = false;
+    let mut all_rows_on_spanish_tables = true;
     for page in &ext.pdf.pages {
         if !page.text_layer_ok {
             ext.pending_pages.push(page.page_no);
@@ -217,6 +218,9 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
             needs_review |= table.needs_review || table.rows.iter().any(|r| r.kind == "pending");
             recovered_spanish_lab |= needs_review || !table.rows.is_empty();
             if !table.rows.is_empty() {
+                // A recovered Spanish layout can establish the report fallback
+                // after cover pages even when its language score is close.
+                all_rows_on_spanish_tables &= page_is_spanish_lab;
                 has_rows = true;
                 ext.pages.push(PageRows {
                     page_no: page.page_no,
@@ -231,6 +235,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
             ext.no_table_pages.push(page.page_no);
             recovered_spanish_lab |= page_is_spanish_lab;
         }
+        all_rows_on_spanish_tables &= result.rows.is_empty() || locale == Some(SPANISH_LOCALE);
         ext.pages.push(PageRows {
             page_no: page.page_no,
             spec: spec.clone(),
@@ -246,12 +251,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
         // established locale while any result or pending row still relies on it.
         if recovered_spanish_lab
             && ext.template.is_none()
-            && (ext.cls.language.is_none()
-                || (has_rows
-                    && ext
-                        .pages
-                        .iter()
-                        .all(|p| p.rows.is_empty() || p.locale == Some(SPANISH_LOCALE))))
+            && (ext.cls.language.is_none() || (has_rows && all_rows_on_spanish_tables))
         {
             ext.cls.language = Some(SPANISH_LOCALE.into());
         }
