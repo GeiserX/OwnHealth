@@ -2,14 +2,16 @@
 
 ## Unreleased
 
-- Read Spanish lab PDF tables with missing column labels or white headings on shaded bands, including immunology results. Uncertain values still go to review. Narrative reports from some providers still need hand entry.
-- Qualitative PDF results that 1.0.3 accepted as free text, such as “Positivo débil”, “Indeterminado”, and “Dudoso”, now wait in Import & review.
-- Titre ranges that name a result at a cutoff now wait in Import & review.
-- Clearly Spanish pages in an English report use Spanish decimal separators. Explicit vendor locales still apply. Numbers and reference bounds with ambiguous separators wait for review when the page language is unclear, leads by only one word, or differs from the applied locale. Three-digit groups on a page that overrides the report locale wait for review, except a leading-zero fraction such as 0,125, which stays decimal. Numbers with multiple separators also wait for review.
-- Pages with lab tables that could only be read in part wait in Import & review.
-- A re-shared copy adds citations to stored results, including results corrected after import. Rows without a matching stored result wait for review. A re-shared copy of a report imported by an earlier version is checked as a possible edition.
-- Contradictory ANA pattern names and AC codes wait for review.
-- When analyte overlap is the only evidence of an earlier edition, matching rows wait for review. A provisional result goes to amendment review.
+## 1.0.4 (2026-12-04)
+
+OwnHealth imports more Spanish hospital lab PDFs and sends uncertain rows to Import & review. The release also adds tighter access controls for source documents and API support for private health records.
+
+- **Import more Spanish lab layouts.** OwnHealth reads lab tables with missing column labels or white headings on shaded bands, including immunology results. Clearly Spanish pages use Spanish decimal separators even in an English report, unless a vendor template sets the locale. Some narrative reports still need hand entry.
+- **Review uncertain readings.** Ambiguous numbers and reference ranges, borderline text results such as “Positivo débil”, unclear titre cutoffs, and conflicting ANA pattern names and codes wait in Import & review. Pages with partially readable lab tables also wait for review.
+- **Handle re-shared and updated reports.** A re-shared copy adds source links to existing readings, including corrected ones. Rows without a match and readings whose link to an earlier edition is uncertain wait in Import & review. A change to a preliminary reading waits for amendment review.
+- **Keep more records private.** The API supports private notes, care directives, and cycle history. Opening sensitive genome document content requires a fresh sign-in check, and note excerpts follow the access rules for their source documents.
+
+Take a fresh backup before changing the image tags. Set `admin` and `app` to `drumsergio/ownhealth:1.0.4` and `ocr` to `drumsergio/ownhealth:1.0.4-ocr`. The admin service applies the migrations at startup. See [Every upgrade](UPGRADING.md#every-upgrade) and [Private records migrations](UPGRADING.md#private-records-migrations). If you upgrade from 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) with the 1.0.4 tags.
 
 ## 1.0.3 (2026-12-03)
 
