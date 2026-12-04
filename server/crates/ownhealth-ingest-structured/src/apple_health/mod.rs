@@ -212,7 +212,10 @@ pub(crate) struct ParsedExport {
     metrics: BTreeSet<String>,
     info: ReadInfo,
     entries: Vec<Entry>,
-    ecgs: Vec<(String, Vec<u8>)>,
+    /// ECG members spooled to `ecg_file` as (name, offset, length), read back one at a time after the
+    /// clinical entries are dropped, so both never sit in memory together.
+    ecgs: Vec<SpooledEcg>,
+    ecg_file: TempFile,
     clinical_count: usize,
     ecg_count: usize,
 }
@@ -260,7 +263,44 @@ fn spool_io(error: std::io::Error) -> Error {
     }
 }
 
-fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<ParsedExport> {
+/// An ECG member's name, offset and length in the spool.
+type SpooledEcg = (String, u64, usize);
+
+/// Copy the ECG members into a locked private spool, one member in memory at a time, under the same
+/// size caps as [`read_members`].
+fn spool_ecgs(path: &Path, names: &[String], spool: &TempFile) -> Result<(Vec<SpooledEcg>, File)> {
+    let mut out = ownhealth_core::blobs::create_locked_private(spool.path())?;
+    let dir = File::open(
+        spool
+            .path()
+            .parent()
+            .ok_or_else(|| unreadable("missing staging directory"))?,
+    )?;
+    let mut z = open_zip(path)?;
+    let mut spooled = Vec::with_capacity(names.len());
+    let (mut offset, mut left) = (0u64, MAX_ECG_TOTAL_BYTES);
+    for name in names {
+        let f = z.by_name(name).map_err(unreadable)?;
+        let limit = MAX_ECG_BYTES.min(left);
+        let mut data = Vec::new();
+        f.take(limit + 1).read_to_end(&mut data).map_err(unreadable)?;
+        let n = data.len() as u64;
+        if n > limit {
+            return Err(if n > MAX_ECG_BYTES {
+                too_big(name, MAX_ECG_BYTES)
+            } else {
+                too_big_total(MAX_ECG_TOTAL_BYTES)
+            });
+        }
+        left -= n;
+        write_sample_batch(&mut out, &dir, &data)?;
+        spooled.push((name.clone(), offset, data.len()));
+        offset += n;
+    }
+    Ok((spooled, out))
+}
+
+fn parse_export_sync(path: &Path, temp_path: PathBuf, ecg_path: PathBuf, max_bytes: u64) -> Result<ParsedExport> {
     let m = members(path)?;
     let mut samples_file = TempFile {
         path: temp_path,
@@ -333,7 +373,12 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<
             full_url: None,
         });
     }
-    let ecgs = read_members(path, &m.ecg, MAX_ECG_BYTES, MAX_ECG_TOTAL_BYTES)?;
+    let mut ecg_file = TempFile {
+        path: ecg_path,
+        _held: None,
+    };
+    let (ecgs, held) = spool_ecgs(path, &m.ecg, &ecg_file)?;
+    ecg_file._held = Some(held);
     Ok(ParsedExport {
         samples_file,
         staged,
@@ -342,6 +387,7 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<
         info,
         entries,
         ecgs,
+        ecg_file,
         clinical_count: m.clinical.len(),
         ecg_count: m.ecg.len(),
     })
@@ -350,7 +396,8 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, max_bytes: u64) -> Result<
 pub(crate) async fn parse_export(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<ParsedExport> {
     let copy = blobs.with_local_copy(owner, sha)?;
     let temp_path = blobs.staging_path(&format!("copy-ah-{}.tsv", Uuid::new_v4()))?;
-    tokio::task::spawn_blocking(move || parse_export_sync(copy.path(), temp_path, MAX_SAMPLE_SPOOL_BYTES))
+    let ecg_path = blobs.staging_path(&format!("copy-ah-ecg-{}.csv", Uuid::new_v4()))?;
+    tokio::task::spawn_blocking(move || parse_export_sync(copy.path(), temp_path, ecg_path, MAX_SAMPLE_SPOOL_BYTES))
         .await
         .map_err(unreadable)?
 }
@@ -434,7 +481,7 @@ pub(crate) async fn import_apple_health_parsed(
     blobs: &BlobStore,
     document_id: Uuid,
     locked_profile_id: Uuid,
-    parsed: ParsedExport,
+    mut parsed: ParsedExport,
 ) -> Result<ImportSummary> {
     let locked: Option<(Option<Uuid>, Uuid, String, String, Value)> = sqlx::query_as(
         "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags          from document where id = $1 for update",
@@ -515,8 +562,16 @@ pub(crate) async fn import_apple_health_parsed(
         }
     }
 
-    for (name, data) in &parsed.ecgs {
-        store_ecg(&mut *conn, blobs, household_id, profile.id, name, data, document_id).await?;
+    drop(std::mem::take(&mut parsed.entries));
+    if !parsed.ecgs.is_empty() {
+        use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+        let mut spool = tokio::fs::File::open(parsed.ecg_file.path()).await?;
+        for (name, offset, len) in &parsed.ecgs {
+            let mut data = vec![0; *len];
+            spool.seek(std::io::SeekFrom::Start(*offset)).await?;
+            spool.read_exact(&mut data).await?;
+            store_ecg(&mut *conn, blobs, household_id, profile.id, name, &data, document_id).await?;
+        }
     }
 
     let not_imported: Map<String, Value> = parsed
@@ -896,7 +951,9 @@ mod spool_tests {
         let writer = File::open(dir.path())?;
         writer.lock()?;
         let spool = staged.clone();
-        let mut parse = tokio::task::spawn_blocking(move || parse_export_sync(&zip, spool, MAX_SAMPLE_SPOOL_BYTES));
+        let ecgs = dir.path().join("copy-synthetic-ecg.csv");
+        let mut parse =
+            tokio::task::spawn_blocking(move || parse_export_sync(&zip, spool, ecgs, MAX_SAMPLE_SPOOL_BYTES));
         // The spool exists before its writer performs the shared check. Its first batch cannot
         // land until the other writer releases the volume check.
         let result = tokio::time::timeout(Duration::from_secs(5), async {
@@ -925,10 +982,11 @@ mod spool_tests {
                 ..Default::default()
             },
         )?;
-        let result = parse_export_sync(&zip, staged.clone(), 64);
+        let ecgs = dir.path().join("copy-synthetic-ecg.csv");
+        let result = parse_export_sync(&zip, staged.clone(), ecgs.clone(), 64);
         assert!(matches!(result, Err(Error::Upload(ref message)) if message.contains("sample spool")));
         assert!(!staged.exists(), "a rejected spool should be removed");
-        let parsed = parse_export_sync(&zip, staged, MAX_SAMPLE_SPOOL_BYTES)?;
+        let parsed = parse_export_sync(&zip, staged, ecgs, MAX_SAMPLE_SPOOL_BYTES)?;
         assert!(parsed.staged > 0, "the same export fits the normal budget");
         Ok(())
     }
