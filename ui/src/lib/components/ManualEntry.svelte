@@ -211,7 +211,8 @@
 		busy = true;
 		const k = kind;
 		const dated = k === 'observation' || k === 'smoking';
-		// what was sent, so an edit typed while the save is on its way survives the reset
+		// what was sent, so an edit typed while the save is on its way survives the reset; a correction
+		// never resets the form, so it needs no snapshot
 		const submitted = correcting ? undefined : { ...f };
 		const submittedDate = val('date') ?? today;
 		let id: string | undefined;
