@@ -1045,17 +1045,6 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                     None
                 }
             },
-            // a JSON fraction has already passed through f64 and may have lost digits
-            // (0.99999999999999999 reads as 1), so only whole numbers are taken as numbers
-            Some(Value::Number(n)) if !(n.is_i64() || n.is_u64()) => {
-                err(
-                    "decimal_type",
-                    field,
-                    "Input should be a string or a whole number: send a decimal bound as text",
-                    Value::Number(n.clone()),
-                );
-                None
-            }
             Some(Value::Number(n)) => match n.to_string().parse::<Decimal>() {
                 Ok(d) => Some(d),
                 Err(_) => {
@@ -1348,6 +1337,12 @@ async fn manual_observation(
                     });
             match same {
                 Some(row) => {
+                    // the answer shows the stored row, which is a read of it
+                    let scope = category_scope(&row.category);
+                    perm.record_read(&[scope]);
+                    if !row.sensitivity.is_empty() {
+                        perm.record_read(&["read:sensitive"]);
+                    }
                     let src_id = create_src(&mut tx, &src_in).await?;
                     ownhealth_core::dedup::link_observation(&mut tx, row.id, &src_id, None).await?;
                     linked = true;
