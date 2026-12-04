@@ -952,6 +952,8 @@ export const ca: Table = {
 	me_l_recurrence: "recurrència",
 	me_l_relapse: "recaiguda",
 	me_l_inactive: "inactiu",
+	me_l_allergy_inactive: "inactiva",
+	me_l_allergy_resolved: "resolta",
 	me_l_remission: "en remissió",
 	me_l_suspected: "sospita, sense confirmar",
 	me_l_allergy_confirmed: "confirmada",

@@ -46,7 +46,7 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 
 # data
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 serde_yaml = "0.9"
 # the LibreView and Dexcom Clarity CSV exports (slice 28)
 csv = "1.4"
