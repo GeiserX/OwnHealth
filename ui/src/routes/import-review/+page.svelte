@@ -796,7 +796,7 @@
 										note={tf('me_from_doc', { doc: docName(it.document_id) || '—' })}
 										date={(it.payload as { collected_at?: string | null }).collected_at?.slice(0, 10) ?? docOf(it.document_id)?.collected_at?.slice(0, 10) ?? ''}
 										onsaved={(_k, id) => {
-											if (id) enteredIds = [...enteredIds, id];
+											if (id && !enteredIds.includes(id)) enteredIds = [...enteredIds, id];
 										}}
 										oncancel={() => enter(null)}
 									/>
