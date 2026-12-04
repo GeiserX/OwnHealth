@@ -86,10 +86,8 @@ export function statusParts(kind: string, d: Record<string, unknown>): { k: stri
 	}
 	if (kind === 'allergy') {
 		const status = s('clinical_status');
-		// An allergy has no end-date field, so it borrows the plain 'resolved' word (no 'date unknown').
-		// That key is shared with dated conditions: a change to its wording changes this label too.
-		if (status === 'inactive') out.push({ k: 'me_l_inactive' });
-		else if (status === 'resolved') out.push({ k: 'me_l_resolved_dated' });
+		if (status === 'inactive') out.push({ k: 'me_l_allergy_inactive' });
+		else if (status === 'resolved') out.push({ k: 'me_l_allergy_resolved' });
 		const crit = s('criticality');
 		if (crit && ['low', 'high', 'unable-to-assess'].includes(crit)) out.push({ k: crit === 'unable-to-assess' ? 'me_l_crit_unknown' : `me_l_crit_${crit}` });
 		if (verification === 'confirmed') out.push({ k: d.doctor_confirmed === true ? 'me_vs_allergy_confirmed' : 'me_l_allergy_confirmed' });

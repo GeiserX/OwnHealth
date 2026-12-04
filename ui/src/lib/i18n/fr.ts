@@ -952,6 +952,8 @@ export const fr: Table = {
 	me_l_recurrence: "récidive",
 	me_l_relapse: "rechute",
 	me_l_inactive: "inactif",
+	me_l_allergy_inactive: "inactive",
+	me_l_allergy_resolved: "résolue",
 	me_l_remission: "en rémission",
 	me_l_suspected: "soupçon, non confirmé",
 	me_l_allergy_confirmed: "confirmée",

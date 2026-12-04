@@ -952,6 +952,8 @@ export const pt: Table = {
 	me_l_recurrence: "recorrência",
 	me_l_relapse: "recidiva",
 	me_l_inactive: "inativo",
+	me_l_allergy_inactive: "inativa",
+	me_l_allergy_resolved: "resolvida",
 	me_l_remission: "em remissão",
 	me_l_suspected: "suspeita, sem confirmação",
 	me_l_allergy_confirmed: "confirmada",

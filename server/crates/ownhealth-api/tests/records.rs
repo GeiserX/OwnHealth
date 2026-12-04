@@ -511,6 +511,12 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{back}");
+    let (s, recurring) = add(
+        "condition",
+        json!({"text": "Dermatitis sintética", "onset": "2020-02-01", "clinical_status": "recurrence"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{recurring}");
     let (s, allergy) = add(
         "allergy",
         json!({"substance": "Amoxicilina sintética", "reaction_text": null, "verification_status": "unconfirmed",
@@ -549,13 +555,14 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
     let (s, out) = add("allergy", json!({"substance": "X", "criticality": "severe"})).await?;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
 
-    for (lang, resolved, suspected, recorded, relapse) in [
+    for (lang, resolved, suspected, recorded, relapse, recurrence) in [
         (
             "en",
             "confirmed · resolved, date unknown",
             "suspected, not confirmed · inactive",
             "suspected, not confirmed · resolved, date unknown · recorded on ",
             "relapse",
+            "recurrence",
         ),
         (
             "es",
@@ -563,6 +570,7 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
             "sospecha, sin confirmar · inactivo",
             "sospecha, sin confirmar · resuelto, fecha desconocida · registrado el ",
             "recaída",
+            "recurrente",
         ),
     ] {
         let (s, tl) = get(a, "alex", &format!("/profiles/lucia/timeline?lang={lang}")).await?;
@@ -581,6 +589,11 @@ async fn a_hand_typed_diagnosis_or_allergy_keeps_its_status_and_the_timeline_say
         assert!(
             relapsed.as_str().unwrap_or_default().contains(relapse),
             "{lang}: {relapsed}"
+        );
+        let recurrent = detail("Dermatitis sintética").unwrap_or_default();
+        assert!(
+            recurrent.as_str().unwrap_or_default().contains(recurrence),
+            "{lang}: {recurrent}"
         );
         let undated = detail("Sinusitis sintética").expect("a diagnosis with no onset or end date still appears");
         assert!(
@@ -2530,10 +2543,10 @@ async fn a_note_typed_with_a_repeated_result_attaches_to_the_stored_observation(
 }
 
 #[tokio::test]
-async fn a_json_number_bound_is_taken_and_a_text_bound_keeps_its_digits() -> R {
+async fn json_number_and_text_bounds_keep_the_same_decimal_digits() -> R {
     let a = app().await?;
     let base = json!({"name": "Synthetic marker", "value": "0,5", "unit": "mg/dL", "date": "2026-03-02"});
-    // a JSON number is still accepted; one with more than 15 digits must be sent as text
+    // Short numeric bounds still work.
     let (s, out) = post(
         &a,
         "alex",
@@ -2542,18 +2555,81 @@ async fn a_json_number_bound_is_taken_and_a_text_bound_keeps_its_digits() -> R {
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{out}");
-    let (s, out) = post(
-        &a,
-        "alex",
-        "/profiles/alex/manual-observations",
-        merge(&base, json!({"ref_high": "0.99999999999999999"})),
-    )
-    .await?;
-    assert_eq!(s, StatusCode::CREATED, "{out}");
-    let high: Option<String> = sqlx::query_scalar("select ref_high::text from observation where id = $1")
-        .bind(serde_json::from_value::<Uuid>(out["id"].clone())?)
-        .fetch_one(&a.rt.pool)
+    // Send literal JSON so the test client cannot round before the API sees the number.
+    for bound in [
+        "0.99999999999999999",
+        r#""0.99999999999999999""#,
+        "9.9999999999999999e-1",
+    ] {
+        let body = format!(
+            r#"{{"name":"Synthetic marker","value":"0,5","unit":"mg/dL","date":"2026-03-02","ref_high":{bound}}}"#
+        );
+        let req = Request::post("/profiles/alex/manual-observations")
+            .header(header::COOKIE, cookie(&a, "alex").await?)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))?;
+        let (s, out) = send(&a, req).await?;
+        assert_eq!(s, StatusCode::CREATED, "{bound}: {out}");
+        let high: Option<String> = sqlx::query_scalar("select ref_high::text from observation where id = $1")
+            .bind(serde_json::from_value::<Uuid>(out["id"].clone())?)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        assert_eq!(high.as_deref(), Some("0.99999999999999999"), "{bound}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hand_entry_does_not_link_to_a_documentless_agent_entry() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/manual-observations";
+    let body = json!({
+        "name": "Synthetic marker", "value": "4,2", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00"
+    });
+    let (s, first) = post(&a, "alex", uri, body.clone()).await?;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let mut tx = a.rt.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
         .await?;
-    assert_eq!(high.as_deref(), Some("0.99999999999999999"));
+    sqlx::query("update observation set source_kind = 'agent_written' where id = $1")
+        .bind(serde_json::from_value::<Uuid>(first["id"].clone())?)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let (s, second) = post(&a, "alex", uri, body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    assert_ne!(second["id"], first["id"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() -> R {
+    let a = app().await?;
+    let uri = "/profiles/alex/manual-observations";
+    let base = json!({
+        "name": "Synthetic HDL", "value": "55", "unit": "mg/dL",
+        "effective_at": "2026-03-02T08:30:00+01:00", "loinc": "2085-9"
+    });
+    for (entry, name, code) in [
+        (base.clone(), "Synthetic HDL", "2085-9"),
+        (merge(&base, json!({"loinc": "14646-4"})), "Synthetic HDL", "14646-4"),
+        (
+            merge(&base, json!({"name": "Synthetic HDL cholesterol"})),
+            "Synthetic HDL cholesterol",
+            "2085-9",
+        ),
+    ] {
+        let (s, out) = post(&a, "alex", uri, entry).await?;
+        assert_eq!(s, StatusCode::CREATED, "{out}");
+        let row: (String, String, String) =
+            sqlx::query_as("select alias_group, printed_name, loinc from observation where id = $1")
+                .bind(serde_json::from_value::<Uuid>(out["id"].clone())?)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        assert_eq!((&*row.0, &*row.1, &*row.2), ("hdl_c", name, code));
+    }
     Ok(())
 }
