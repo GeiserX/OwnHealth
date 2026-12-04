@@ -1266,6 +1266,191 @@ async fn inferred_duplicate_at_a_subminimum_threshold_requires_review() -> anyho
     Ok(())
 }
 
+fn glucose_report(sample: &str, values: &[&str], labelled: bool) -> Vec<u8> {
+    let mut w = Writer::new();
+    spanish_lab_heading(&mut w);
+    line(
+        &mut w,
+        696.0,
+        &[(56.0, "Paciente: Alex Rivera   Fecha de nacimiento: 14/05/1979")],
+    );
+    line(
+        &mut w,
+        678.0,
+        &[(56.0, "Fecha de toma: 18/06/2026 08:15"), (350.0, sample)],
+    );
+    if labelled {
+        line(
+            &mut w,
+            660.0,
+            &[
+                (56.0, "Prueba"),
+                (244.0, "Resultado"),
+                (340.0, "Unidad"),
+                (430.0, "Referencia"),
+            ],
+        );
+    }
+    for (i, value) in values.iter().enumerate() {
+        line(
+            &mut w,
+            642.0 - 18.0 * i as f64,
+            &[(56.0, "Glucosa"), (244.0, value), (340.0, "mg/dL"), (430.0, "70 - 100")],
+        );
+    }
+    w.finish().pdf
+}
+
+fn reshared(pdf: &[u8], marker: &str) -> Vec<u8> {
+    [pdf, b"\n%", marker.as_bytes(), b"\n"].concat()
+}
+
+/// The candidate, citation and observation link must all name the same row's source.
+async fn copy_citations(c: &mut sqlx::PgConnection, doc: uuid::Uuid) -> anyhow::Result<Vec<(String, uuid::Uuid)>> {
+    Ok(sqlx::query_as(
+        "select c.cells->'value'->>'text', l.observation_id
+         from observation_link l join src s on s.id = l.src_id
+         join candidate_row c on c.id = s.candidate_row_id
+         where l.document_id = $1 and s.document_id = $1 and c.state = 'confirmed'
+           and c.observation_id = l.observation_id and s.page_no = c.page_no and s.bbox = c.bbox
+         order by c.page_no, c.bbox[2]",
+    )
+    .bind(doc)
+    .fetch_all(c)
+    .await?)
+}
+
+#[tokio::test]
+async fn a_copy_cites_the_value_edited_in_review_and_follows_later_corrections() -> anyhow::Result<()> {
+    use ownhealth_core::observations::{EffectivePrecision, ObservationIn, correct_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use serde_json::json;
+
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let user = e.fam.user("alex");
+    let pdf = glucose_report("", &["8600"], true);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    let review = items(&mut c, original, Some("candidate_row")).await?;
+    assert_eq!(review.len(), 1);
+    let edit = json!({"printed_value": "86", "value_num": "86", "value_canonical": "86"});
+    let accepted = accept(&mut c, uuid(&review[0]["id"]), user, Some(&edit)).await?;
+    assert_eq!(accepted.len(), 1);
+
+    let first = e.store_pdf(&mut c, &reshared(&pdf, "first"), "first-copy.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, first, false).await?;
+    assert!(items(&mut c, first, Some("amended_report")).await?.is_empty());
+    assert_eq!(copy_citations(&mut c, first).await?, [("8600".into(), accepted[0])]);
+
+    let previous = get_observation(&mut c, accepted[0]).await?.expect("accepted result");
+    let mut new = ObservationIn::from_json(review[0]["payload"]["observation"].clone())?;
+    new.printed_value = "88".into();
+    new.value_num = Some(Decimal::from(88));
+    new.value_canonical = new.value_num;
+    let current = correct_observation(
+        &mut c,
+        &previous,
+        new,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        "Corrected after checking the synthetic report",
+        user,
+        EffectivePrecision::Unspecified,
+    )
+    .await?;
+
+    let second = e
+        .store_pdf(&mut c, &reshared(&pdf, "second"), "second-copy.pdf")
+        .await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, second, false).await?;
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.skipped),
+        (0, 0, 1),
+        "{summary:?}"
+    );
+    assert_eq!(copy_citations(&mut c, second).await?, [("8600".into(), current.id)]);
+    assert_eq!(items(&mut c, second, Some("amended_report")).await?.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_keeps_distinct_result_positions_in_the_same_analyte_group() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86", "92"], true);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    let mut stored = obs(&mut c, original).await?;
+    stored.sort_by_key(|row| row["printed_value"].as_str().unwrap_or_default().to_string());
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0]["alias_group"], stored[1]["alias_group"]);
+
+    let copy = e.store_pdf(&mut c, &reshared(&pdf, "curve"), "curve-copy.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!(
+        copy_citations(&mut c, copy).await?,
+        [
+            ("86".into(), uuid(&stored[0]["id"])),
+            ("92".into(), uuid(&stored[1]["id"]))
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_cites_inferred_rows_accepted_in_review() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("", &["86", "92"], false);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    let review = items(&mut c, original, Some("candidate_row")).await?;
+    assert_eq!(review.len(), 2);
+    for item in review {
+        accept(&mut c, uuid(&item["id"]), e.fam.user("alex"), None).await?;
+    }
+
+    let copy = e
+        .store_pdf(&mut c, &reshared(&pdf, "inferred"), "inferred-copy.pdf")
+        .await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.skipped),
+        (0, 0, 2),
+        "{summary:?}"
+    );
+    assert_eq!(copy_citations(&mut c, copy).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_with_a_sample_id_adds_a_citation_without_superseding_the_original() -> anyhow::Result<()> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let pdf = glucose_report("Muestra: ROUND8-SYN-COPY", &["86"], true);
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    let stored = obs(&mut c, original).await?;
+    assert_eq!(stored.len(), 1);
+
+    let copy = e
+        .store_pdf(&mut c, &reshared(&pdf, "sample"), "sample-copy.pdf")
+        .await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, copy, false).await?;
+    assert_eq!(
+        copy_citations(&mut c, copy).await?,
+        [("86".into(), uuid(&stored[0]["id"]))]
+    );
+    let (sample, supersedes): (Option<String>, Option<uuid::Uuid>) =
+        sqlx::query_as("select flags->>'sample_hash', supersedes_document from document where id = $1")
+            .bind(copy)
+            .fetch_one(&mut *c)
+            .await?;
+    assert!(sample.is_some());
+    assert_eq!(supersedes, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn uncertain_rows_or_editions_cannot_confirm_earlier_results_without_review() -> anyhow::Result<()> {
     fn edition(labelled: bool, preliminary: bool, sample: &str) -> Vec<u8> {
@@ -2148,8 +2333,7 @@ async fn overlapping_inferred_columns_send_the_page_to_review() -> anyhow::Resul
     Ok(())
 }
 
-#[tokio::test]
-async fn a_later_inferred_table_with_no_usable_rows_still_goes_to_review() -> anyhow::Result<()> {
+fn two_cover_pages() -> Writer {
     let mut w = Writer::new();
     for _ in 0..2 {
         line(
@@ -2175,6 +2359,12 @@ async fn a_later_inferred_table_with_no_usable_rows_still_goes_to_review() -> an
         );
         w.new_page();
     }
+    w
+}
+
+#[tokio::test]
+async fn a_later_inferred_table_with_no_usable_rows_still_goes_to_review() -> anyhow::Result<()> {
+    let mut w = two_cover_pages();
     spanish_lab_heading(&mut w);
     // The numeric columns overlap across these two lines, but both are notes.
     line(&mut w, 648.0, &[(56.0, "Nota: A"), (224.0, "86"), (246.0, "70 - 100")]);
@@ -2197,6 +2387,56 @@ async fn a_later_inferred_table_with_no_usable_rows_still_goes_to_review() -> an
             .expect("pending document review should list page numbers")
             .contains(&serde_json::json!(3))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_strip_only_page_goes_to_review() -> anyhow::Result<()> {
+    let mut w = two_cover_pages();
+    spanish_lab_heading(&mut w);
+    line(&mut w, 674.0, &[(56.0, "Análisis de orina")]);
+    line(
+        &mut w,
+        648.0,
+        &[(56.0, "Glucosa"), (245.0, "Negativo"), (430.0, "0 - 15")],
+    );
+    let pdf = w.finish().pdf;
+
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &pdf, "cover-then-strip.pdf").await?;
+    let summary = ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, doc, false).await?;
+    assert_eq!(summary.accepted, 0);
+    let queue = items(&mut c, doc, Some("pending_document")).await?;
+    assert_eq!(queue.len(), 1, "{summary:?}");
+    assert!(
+        queue[0]["payload"]["pages"]
+            .as_array()
+            .expect("pending document review should list page numbers")
+            .contains(&serde_json::json!(3))
+    );
+    assert_eq!(extract(&pdf)?.cls.doc_type, "lab_report");
+    Ok(())
+}
+
+#[test]
+fn skipped_rows_between_aligned_seeds_send_the_page_to_review() -> anyhow::Result<()> {
+    let name = "Anti-VHC";
+    let close_value = 56.0 + text_width(name, Font::Regular, 10.0) + 3.0;
+    for (name_x, value_x) in [(56.0, close_value), (110.0, 244.0)] {
+        let mut w = report("Informe de análisis clínicos");
+        for (y, seed) in [(648.0, "TSH"), (612.0, "TSH")] {
+            line(
+                &mut w,
+                y,
+                &[(56.0, seed), (value_x, "86"), (340.0, "mg/dL"), (430.0, "70 - 100")],
+            );
+        }
+        line(&mut w, 630.0, &[(name_x, name), (value_x, "Negativo")]);
+        let ext = extract(&w.finish().pdf)?;
+        assert_eq!(cells(&ext), [["TSH", "86", "mg/dL", "70 - 100"]; 2]);
+        assert_eq!(ext.no_table_pages, [1], "name at {name_x}, value at {value_x}");
+    }
     Ok(())
 }
 

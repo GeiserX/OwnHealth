@@ -1155,6 +1155,7 @@ pub(crate) fn infer_unlabelled_table(
     // recognised rows. End matter and prose in the right-hand columns are not test rows.
     let mut body: Vec<Vec<PWord>> = Vec::new();
     let mut last_result = last.line;
+    let mut needs_review = false;
     for (i, line) in lines.iter().enumerate().skip(first.line.saturating_sub(4)) {
         let left = line.first()?;
         if left.top > page.height - 36.0 {
@@ -1182,6 +1183,7 @@ pub(crate) fn infer_unlabelled_table(
                 let detached_flag = start > 1 && spec.is_flag(&line[start - 1].text);
                 let clear_gap = value[0].x0 - line[start - 1].x1 >= COL_MARGIN || detached_flag;
                 if !clear_gap {
+                    needs_review |= (first.line..=last.line).contains(&i);
                     continue;
                 }
                 let known_name = || {
@@ -1222,14 +1224,12 @@ pub(crate) fn infer_unlabelled_table(
                     body.push(line.clone());
                 }
             }
+            Some(_) if (first.line..=last.line).contains(&i) => needs_review = true,
             _ => {}
         }
     }
     let (rows, _) = rows_in_region(&body, &cols, spec, page.page_no, true);
-    (!rows.is_empty()).then_some(UnlabelledTable {
-        rows,
-        needs_review: false,
-    })
+    (needs_review || !rows.is_empty()).then_some(UnlabelledTable { rows, needs_review })
 }
 
 // A date in the value column of a known qualitative test still needs review.

@@ -52,6 +52,9 @@ fn is_pattern(printed: &str) -> bool {
 fn pattern_name_matches_code(name: &str, code: &str) -> bool {
     match name {
         "homogeneo" => code == "ac-1",
+        // ICAP lists AC-30 as fine speckled with mitotic plate and AC-31 as myriad discrete speckled.
+        // https://anapatterns.org/view_pattern.php?pattern=30
+        // https://www.anapatterns.org/view_pattern.php?pattern=31
         "moteado" => matches!(code, "ac-2" | "ac-4" | "ac-5" | "ac-30" | "ac-31"),
         "centromerico" => code == "ac-3",
         "nucleolar" => matches!(code, "ac-8" | "ac-9" | "ac-10"),

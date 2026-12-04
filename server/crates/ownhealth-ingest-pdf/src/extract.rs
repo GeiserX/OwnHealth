@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-12";
+pub const CODE_VERSION: &str = "b-13";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -228,6 +228,7 @@ fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extra
         }
         if !has_rows || needs_review {
             ext.no_table_pages.push(page.page_no);
+            recovered_spanish_lab |= page_is_spanish_lab;
         }
         ext.pages.push(PageRows {
             page_no: page.page_no,
