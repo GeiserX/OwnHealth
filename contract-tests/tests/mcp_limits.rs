@@ -15,20 +15,18 @@ fn set_limit(plain: &str, column: &str, value: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-// The bucket writes back its timestamp on each call. Put it back in the future before the next
-// call, keeping the balance left by the server, so elapsed time clamps to zero each time.
+// The bucket writes back its timestamp on each call. Move it into the future before the next call,
+// keeping the balance the server left, so elapsed time clamps to zero (limits.rs). Before the first
+// call there is no row yet, so the test sees the server's own first grant.
 async fn rate_call(
     token: &Value,
-    burst: i64,
     mcp: &Mcp,
     tool: &str,
     args: Value,
 ) -> anyhow::Result<ToolResult> {
     let id = token["id"].as_str().context("token id")?;
     psql(&format!(
-        "insert into mcp_rate (token_id, tokens, updated_at)
-         values ('{id}', {burst}, now() + interval '1 day')
-         on conflict (token_id) do update set updated_at = excluded.updated_at"
+        "update mcp_rate set updated_at = now() + interval '1 day' where token_id = '{id}'"
     ))?;
     mcp.call(tool, args).await
 }
@@ -44,7 +42,6 @@ async fn the_rate_bucket_is_per_token() -> anyhow::Result<()> {
     for _ in 0..2 {
         let r = rate_call(
             &slow_token,
-            2,
             &m,
             "get_health_status",
             json!({"profile": "alex"}),
@@ -54,7 +51,6 @@ async fn the_rate_bucket_is_per_token() -> anyhow::Result<()> {
     }
     let r = rate_call(
         &slow_token,
-        2,
         &m,
         "get_health_status",
         json!({"profile": "alex"}),
@@ -76,7 +72,7 @@ async fn the_rate_bucket_is_per_token() -> anyhow::Result<()> {
     let mut codes = Vec::new();
     for _ in 0..21 {
         codes.push(
-            rate_call(&fast_token, 20, &m, "no_such_tool", json!({}))
+            rate_call(&fast_token, &m, "no_such_tool", json!({}))
                 .await?
                 .code()
                 .map(str::to_string),
