@@ -421,9 +421,19 @@ async fn accept(
         // Reject callers without profile access before they wait for a retry's row lock.
         if let Some(profile_id) = item.profile_id {
             review_permission(&mut tx, principal, profile_id).await?;
+            // Profile deletion locks the profile before it deletes the profile's review items. Take
+            // the shared profile lock acceptance needs before the proposal row, in the same order.
+            if ownhealth_core::access::lock_profile_for_share(&mut tx, profile_id).await? {
+                // A retry can refresh the payload and document. Check both against the locked version.
+                review::get_item_for_update(&mut tx, item_id)
+                    .await?
+                    .filter(|locked| locked.profile_id == Some(profile_id))
+            } else {
+                None
+            }
+        } else {
+            review::get_item_for_update(&mut tx, item_id).await?
         }
-        // A retry can refresh the payload and document. Check both against the locked version.
-        review::get_item_for_update(&mut tx, item_id).await?
     } else {
         found
     };

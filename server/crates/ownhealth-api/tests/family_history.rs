@@ -3818,6 +3818,64 @@ async fn approving_gedcom_proposal_while_deleting_profile_does_not_deadlock() ->
 }
 
 #[tokio::test]
+async fn approving_agent_proposal_while_deleting_profile_does_not_deadlock() -> R {
+    use ownhealth_core::review::{self, ReviewItemIn};
+    use std::time::Duration;
+
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut conn = a.db.pool.acquire().await?;
+    let item_id = review::create_item(
+        &mut conn,
+        &ReviewItemIn {
+            kind: "agent_proposal".into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(profile),
+            payload: json!({
+                "kind": "observations",
+                "payload": {},
+                "rows": [{
+                    "input": {"page": 1},
+                    "observation": {
+                        "profile_id": profile, "printed_name": "Ferritin", "printed_value": "9",
+                        "alias_group": "ferritin", "derivation_version": "synthetic",
+                        "effective_at": "2026-11-03T00:00:00Z"
+                    }
+                }]
+            }),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    let secret = create_session(&mut conn, a.family.user("alex"), None, None, "passkey").await?;
+    drop(conn);
+
+    // Hold the first lock delete_profile takes and wait for the approval to queue behind it. An
+    // approval that already holds the proposal row would make delete_profile fail with 40P01.
+    let mut tx = a.db.pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
+        .bind(profile)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let rt = a.rt.clone();
+    let uri = format!("/review/{item_id}/accept");
+    let mut approve = tokio::spawn(async move { send_with_secret(rt, secret, "POST", &uri, Some(json!({}))).await });
+    tokio::select! {
+        result = &mut approve => anyhow::bail!("approval completed ahead of profile deletion: {:?}", result?),
+        waiting = wait_for_any_lock_wait(&a.db.pool, blocker) => waiting?,
+    }
+
+    ownhealth_auth::household::delete_profile(&mut tx, profile).await?;
+    tx.commit().await?;
+
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), approve).await???;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn approving_family_item_and_held_fhir_condition_on_same_profile_does_not_deadlock() -> R {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document, mark_reviewed_ingest};
