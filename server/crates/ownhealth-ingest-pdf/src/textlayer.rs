@@ -267,6 +267,26 @@ fn in_private_use_area(c: char) -> bool {
     ('\u{E000}'..='\u{F8FF}').contains(&c)
 }
 
+fn is_cid_code(code: &str) -> bool {
+    !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn ends_with_unmapped(text: &str) -> bool {
+    text.ends_with(in_private_use_area)
+        || text
+            .rsplit_once("(cid:")
+            .and_then(|(_, tail)| tail.strip_suffix(')'))
+            .is_some_and(is_cid_code)
+}
+
+fn starts_with_unmapped(text: &str) -> bool {
+    text.starts_with(in_private_use_area)
+        || text
+            .strip_prefix("(cid:")
+            .and_then(|tail| tail.split_once(')'))
+            .is_some_and(|(code, _)| is_cid_code(code))
+}
+
 /// A few unmapped glyphs (such as symbols in a table) can be reviewed row by row.
 /// An unreadable run or an unusable page still goes to the scan path.
 pub fn usable(words: &[PWord]) -> (bool, Value) {
@@ -286,17 +306,12 @@ pub fn usable(words: &[PWord]) -> (bool, Value) {
                     .zip(w.text.chars().skip(1))
                     .any(|(a, b)| in_private_use_area(a) && in_private_use_area(b))
         })
-        || (words
-            .iter()
-            .filter(|w| w.text.chars().any(in_private_use_area))
-            .take(2)
-            .count()
-            == 2
+        || (words.iter().filter(|w| w.has_unmapped()).take(2).count() == 2
             && group_lines(words, 0.5).iter().any(|line| {
                 line.windows(2).any(|pair| {
                     pair[1].x0 - pair[0].x1 <= X_TOLERANCE
-                        && pair[0].text.ends_with(in_private_use_area)
-                        && pair[1].text.starts_with(in_private_use_area)
+                        && ends_with_unmapped(&pair[0].text)
+                        && starts_with_unmapped(&pair[1].text)
                 })
             }));
     let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
@@ -641,6 +656,25 @@ pub(crate) fn read_pdf_page(data: &[u8], page_no: i32) -> Result<Option<PageMode
 }
 
 fn read_pdf_pages(data: &[u8], requested: Option<i32>) -> Result<PdfModel> {
+    read_pdf_pages_with(data, requested, |page| {
+        let config = PdfRenderConfig::new().set_target_width(768).set_target_height(768);
+        page.render_with_config(&config).ok().map(|bitmap| {
+            (
+                bitmap.as_rgba_bytes(),
+                bitmap.width() as usize,
+                bitmap.height() as usize,
+            )
+        })
+    })
+}
+
+type PageRaster = (Vec<u8>, usize, usize);
+
+fn read_pdf_pages_with(
+    data: &[u8],
+    requested: Option<i32>,
+    render: impl Fn(&PdfPage<'_>) -> Option<PageRaster>,
+) -> Result<PdfModel> {
     let pdfium = pdfium()?;
     let doc = pdfium.load_pdf_from_byte_slice(data, None).map_err(pdf_error)?;
     let meta = doc.metadata();
@@ -665,14 +699,7 @@ fn read_pdf_pages(data: &[u8], requested: Option<i32>) -> Result<PdfModel> {
             .iter()
             .any(|r| r.luma < 0.2 && (r.x1 - r.x0) * (r.bottom - r.top) > 0.75 * width * height);
         let rendered = if suspicious_background && requested.is_none() {
-            let config = PdfRenderConfig::new().set_target_width(768).set_target_height(768);
-            page.render_with_config(&config).ok().map(|bitmap| {
-                (
-                    bitmap.as_rgba_bytes(),
-                    bitmap.width() as usize,
-                    bitmap.height() as usize,
-                )
-            })
+            render(&page)
         } else {
             None
         };
@@ -688,9 +715,8 @@ fn read_pdf_pages(data: &[u8], requested: Option<i32>) -> Result<PdfModel> {
                 Some("tiny".into())
             } else if w.x1 < 0.0 || w.x0 > width || w.bottom < 0.0 || w.top > height {
                 Some("outside_page".into())
-            } else if requested.is_some() && suspicious_background && bg < 0.2 {
-                // The on-demand word layer omits table recovery. Its caller can use the
-                // stored layer once import has assessed these words.
+            } else if rendered.is_none() && suspicious_background && bg < 0.2 {
+                // The fill alone is unreliable when rendering fails or an on-demand read skips it.
                 uncertain_visibility = true;
                 Some(UNCERTAIN_VISIBILITY.into())
             } else if light_background_ink == Some(false) {
@@ -852,6 +878,33 @@ mod tests {
             ink_on_light_background(&pixels, 8, 8, (8.0, 8.0), &gray_word),
             Some(true)
         );
+    }
+
+    #[test]
+    fn a_failed_required_render_leaves_visibility_uncertain() -> anyhow::Result<()> {
+        use ownhealth_core::pdfwrite::{Font, Writer};
+        use std::cell::Cell;
+
+        let mut w = Writer::sized(200.0, 200.0, 0.0);
+        w.fill_rect(0.0, 0.0, 200.0, 200.0);
+        w.text(20.0, 170.0, "Glucosa", Font::Regular, 10.0);
+        w.text(95.0, 170.0, "88", Font::Regular, 10.0);
+        let tried_render = Cell::new(false);
+        let model = read_pdf_pages_with(&w.finish().pdf, None, |_| {
+            tried_render.set(true);
+            None
+        })?;
+        assert!(tried_render.get(), "the full import needed a raster");
+        assert!(model.has_uncertain_visibility());
+        let page = &model.pages[0];
+        assert_eq!(page.table_words().len(), 2);
+        assert!(
+            page.words
+                .iter()
+                .all(|word| word.hidden.as_deref() == Some(UNCERTAIN_VISIBILITY))
+        );
+        assert!(page.text(true).is_empty());
+        Ok(())
     }
 
     #[test]

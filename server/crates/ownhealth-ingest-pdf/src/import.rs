@@ -496,23 +496,36 @@ async fn import_inner(
         .collect();
     // A reviewed intake describes the submitted file. Earlier editions and near matches can
     // otherwise expose a value, document or profile outside the permissions of that review.
-    let earlier = if doc.reviewed_ingest || identity != "matched" {
-        None
-    } else {
-        earlier_edition(
+    let can_match_editions = !doc.reviewed_ingest && identity == "matched" && cls.collected_at.is_some();
+    let copies = if can_match_editions {
+        matching_copies(
             &mut *conn,
             &doc,
             profile_id,
             &ext,
             sample_hash.as_deref(),
             &effective_at,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let earlier = if can_match_editions && copies.is_empty() {
+        earlier_edition(
+            &mut *conn,
+            &doc,
+            profile_id,
+            sample_hash.as_deref(),
+            &effective_at,
             &groups,
         )
         .await?
+    } else {
+        None
     };
     // an edition of an earlier report is linked row by row below; only a document nothing else
     // recognised gets the "probably the same as" review
-    if earlier.is_none() {
+    if earlier.is_none() && copies.is_empty() {
         flag_near(&mut *conn, &doc, near.as_ref(), &mut summary).await?;
     }
     if let Some((e, EditionMatch::Sample | EditionMatch::Overlap)) = earlier {
@@ -522,13 +535,15 @@ async fn import_inner(
             .execute(&mut *conn)
             .await?;
     }
-    let (copy_rows, old_rows) = match earlier {
-        Some((e, EditionMatch::Copy)) => (
-            Some(copy_observations(&mut *conn, e, &config_hash).await?),
-            HashMap::new(),
-        ),
-        Some((e, _)) => (None, observations_of(&mut *conn, e).await?),
-        None => (None, HashMap::new()),
+    let copy_rows = if copies.is_empty() {
+        None
+    } else {
+        Some(copy_observations(&mut *conn, &copies, &config_hash).await?)
+    };
+    let old_rows = if let Some((e, _)) = earlier {
+        observations_of(&mut *conn, e).await?
+    } else {
+        HashMap::new()
     };
     let provisional = cls.report_status == "preliminary";
 
@@ -617,10 +632,21 @@ async fn import_inner(
                 reason: Some("duplicate".into()),
             }),
             ObservationMatch::Same { observation_id } => {
-                link_confirmed_row(&mut *conn, run_id, document_id, &cand, observation_id).await?;
-                summary.skipped += 1;
-                bump(&mut summary, "duplicate");
-                continue;
+                if let Some(sample_hash) = sample_hash.as_deref()
+                    && has_different_sample(&mut *conn, observation_id, sample_hash).await?
+                {
+                    cand.checks.push(Check {
+                        name: "duplicate".into(),
+                        ok: false,
+                        detail: Some("the same reading is stored for a different printed sample ID".into()),
+                        reason: Some("duplicate".into()),
+                    });
+                } else {
+                    link_confirmed_row(&mut *conn, run_id, document_id, &cand, observation_id).await?;
+                    summary.skipped += 1;
+                    bump(&mut summary, "duplicate");
+                    continue;
+                }
             }
             ObservationMatch::Review { reason, .. } => cand.checks.push(Check {
                 name: "duplicate".into(),
@@ -1502,29 +1528,67 @@ async fn observations_of(conn: &mut PgConnection, document_id: Uuid) -> Result<H
     Ok(out)
 }
 
-/// Locate the earlier candidate by its printed position and follow its stored result through
-/// any corrections. The successor can have a different value, analyte or source document.
+/// Locate earlier candidates by their printed positions and follow their stored results through
+/// any corrections. Prefer the earliest copy with a stored result at each position.
 async fn copy_observations(
     conn: &mut PgConnection,
-    document_id: Uuid,
+    document_ids: &[Uuid],
     config_hash: &[u8],
 ) -> Result<Vec<(i32, Vec<f32>, Uuid)>> {
     Ok(sqlx::query_as(
         "with recursive versions as ( \
-             select c.page_no, c.bbox, r.started_at, o.id, o.status, o.recorded_at \
+             select c.page_no, c.bbox, r.document_id, r.started_at, o.id, o.status, o.recorded_at \
              from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
              join observation o on o.id = c.observation_id \
-             where r.document_id = $1 and r.status = 'done' and r.extractor <> 'agent' and r.config_hash = $2 \
+             where r.document_id = any($1) and r.status = 'done' and r.extractor <> 'agent' and r.config_hash = $2 \
              union all \
-             select v.page_no, v.bbox, v.started_at, o.id, o.status, o.recorded_at \
+             select v.page_no, v.bbox, v.document_id, v.started_at, o.id, o.status, o.recorded_at \
              from versions v join observation o on o.supersedes = v.id \
          ) \
          select distinct on (page_no, bbox) page_no, bbox, id from versions \
          where status in ('current', 'provisional') \
-         order by page_no, bbox, started_at desc, recorded_at desc, id",
+         order by page_no, bbox, array_position($1, document_id), started_at desc, recorded_at desc, id",
     )
-    .bind(document_id)
+    .bind(document_ids)
     .bind(config_hash)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Find every preceding report with matching native page layers and extraction settings.
+async fn matching_copies(
+    conn: &mut PgConnection,
+    doc: &Doc,
+    profile_id: Uuid,
+    ext: &Extraction,
+    sample_hash: Option<&str>,
+    effective_at: &DateTime<FixedOffset>,
+) -> Result<Vec<Uuid>> {
+    let pages = ext.pdf.pages.len() as i32;
+    if pages == 0 || !ext.pending_pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    // words_blob hashes the stored layer JSON, including the engine version.
+    Ok(sqlx::query_scalar(
+        "select d.id from document d \
+         where d.profile_id = $1 and d.id <> $2 and d.status = 'active' and d.collected_at::date = $3 \
+           and d.created_at <= $4 and d.identity_match = 'matched' and d.pages = $5 \
+           and (d.flags->>'sample_hash') is not distinct from $6 \
+           and (select r.config_hash from extraction_run r \
+                where r.document_id = d.id and r.status = 'done' and r.extractor <> 'agent' \
+                order by r.finished_at desc nulls last, r.started_at desc, r.id desc limit 1) = $7 \
+           and (select count(*) from document_page a join document_page b on a.page_no = b.page_no \
+                where a.document_id = $2 and b.document_id = d.id and a.text_layer_ok and b.text_layer_ok \
+                  and a.words_blob = b.words_blob and a.phash is not distinct from b.phash) = $5 \
+         order by d.created_at, d.id",
+    )
+    .bind(profile_id)
+    .bind(doc.id)
+    .bind(effective_at.date_naive())
+    .bind(doc.created_at)
+    .bind(pages)
+    .bind(sample_hash)
+    .bind(ext.config_hash())
     .fetch_all(conn)
     .await?)
 }
@@ -1532,56 +1596,19 @@ async fn copy_observations(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditionMatch {
     Sample,
-    Copy,
     Overlap,
     DifferentSample,
 }
 
-/// Look within the matched profile and collection day. A shared sample ID identifies an
-/// edition, and identical stored native page layers identify a copy. Analyte overlap suggests
-/// a possible edition for review.
+/// A shared sample identifies an edition. Analyte overlap suggests an edition for review.
 async fn earlier_edition(
     conn: &mut PgConnection,
     doc: &Doc,
     profile_id: Uuid,
-    ext: &Extraction,
     sample_hash: Option<&str>,
     effective_at: &DateTime<FixedOffset>,
     groups: &BTreeSet<String>,
 ) -> Result<Option<(Uuid, EditionMatch)>> {
-    if ext.cls.collected_at.is_none() {
-        return Ok(None);
-    }
-    let pages = ext.pdf.pages.len() as i32;
-    if pages > 0 && ext.pending_pages.is_empty() {
-        // words_blob hashes the stored layer JSON, including the engine version.
-        // Match positions only against an original processed with the same extraction config.
-        let copy = sqlx::query_scalar(
-            "select d.id from document d \
-             where d.profile_id = $1 and d.id <> $2 and d.status = 'active' and d.collected_at::date = $3 \
-               and d.created_at <= $4 and d.identity_match = 'matched' and d.pages = $5 \
-               and (d.flags->>'sample_hash') is not distinct from $6 \
-               and (select r.config_hash from extraction_run r \
-                    where r.document_id = d.id and r.status = 'done' and r.extractor <> 'agent' \
-                    order by r.finished_at desc nulls last, r.started_at desc, r.id desc limit 1) = $7 \
-               and (select count(*) from document_page a join document_page b on a.page_no = b.page_no \
-                    where a.document_id = $2 and b.document_id = d.id and a.text_layer_ok and b.text_layer_ok \
-                      and a.words_blob = b.words_blob and a.phash is not distinct from b.phash) = $5 \
-             order by d.created_at, d.id limit 1",
-        )
-        .bind(profile_id)
-        .bind(doc.id)
-        .bind(effective_at.date_naive())
-        .bind(doc.created_at)
-        .bind(pages)
-        .bind(sample_hash)
-        .bind(ext.config_hash())
-        .fetch_optional(&mut *conn)
-        .await?;
-        if let Some(id) = copy {
-            return Ok(Some((id, EditionMatch::Copy)));
-        }
-    }
     let cands = sqlx::query(
         "select d.id, d.flags->>'sample_hash' as sh from document d \
          where d.profile_id = $1 and d.id <> $2 and d.status = 'active' and d.collected_at::date = $3 \
@@ -1617,6 +1644,24 @@ async fn earlier_edition(
         }
     }
     Ok(overlap)
+}
+
+/// The producing document or a later citation can identify the observation's sample.
+async fn has_different_sample(conn: &mut PgConnection, observation_id: Uuid, sample_hash: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists ( \
+             select 1 from document d join ( \
+                 select document_id from observation where id = $1 \
+                 union \
+                 select document_id from observation_link where observation_id = $1 \
+             ) sources on sources.document_id = d.id \
+             where d.flags->>'sample_hash' <> $2 \
+         )",
+    )
+    .bind(observation_id)
+    .bind(sample_hash)
+    .fetch_one(conn)
+    .await?)
 }
 
 async fn duplicate(conn: &mut PgConnection, obs: &ObservationIn, document_id: Uuid) -> Result<Option<OldObs>> {

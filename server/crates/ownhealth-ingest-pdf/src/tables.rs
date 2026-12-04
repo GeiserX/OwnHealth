@@ -414,6 +414,7 @@ pub struct PageResult {
     pub headers: usize,
     pub lines_in_tables: usize,
     pub first_header: Option<f64>,
+    pub(crate) needs_review: bool,
 }
 
 fn region_get(r: &Region, kind: &str) -> Option<f64> {
@@ -886,6 +887,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
     let headers = find_headers(&lines, spec);
     let mut rows = Vec::new();
     let mut in_tables = 0;
+    let mut needs_review = false;
     for (hi, (li, header)) in headers.iter().enumerate() {
         let end = headers.get(hi + 1).map_or(lines.len(), |(l, _)| *l);
         let body = &lines[li + 1..end];
@@ -907,9 +909,17 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
                 })
                 .filter(|s| !s.is_empty())
                 .collect();
-            let (region_rows, n) = rows_in_region(&segs, cols, spec, page.page_no, header.implicit_columns);
+            let (region_rows, n, skipped_result) = rows_in_region(
+                segs.iter().map(|seg| (seg.as_slice(), cols)),
+                spec,
+                page.page_no,
+                TableLayout::Headed {
+                    implicit_columns: header.implicit_columns,
+                },
+            );
             rows.extend(region_rows);
             in_tables += n;
+            needs_review |= skipped_result;
         }
     }
     PageResult {
@@ -917,6 +927,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
         headers: headers.len(),
         lines_in_tables: in_tables,
         first_header: headers.first().map(|(_, h)| h.top),
+        needs_review,
     }
 }
 
@@ -958,12 +969,14 @@ static REPORT_FOOTER: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+fn has_date(text: &str) -> bool {
+    parse_date(text).is_some()
+        || (text.contains('/') && parse_date(&text.replace(" /", "/").replace("/ ", "/")).is_some())
+}
+
 fn is_metadata(text: &str) -> bool {
     // A protocol URL alone can be an in-table row flagged for injection review.
-    REPORT_FOOTER.is_match(&fold(text))
-        || parse_date(text).is_some()
-        || (text.contains('/') && parse_date(&text.replace(" /", "/").replace("/ ", "/")).is_some())
-        || !label_values(text).is_empty()
+    REPORT_FOOTER.is_match(&fold(text)) || has_date(text) || !label_values(text).is_empty()
 }
 
 // An inferred result line should fit a few cells. Ignore oversized lines instead of
@@ -1140,7 +1153,15 @@ pub(crate) fn infer_unlabelled_table(
                 };
                 vec![("name".into(), line[0].x0), ("value".into(), line[value].x0)]
             };
-            rows.extend(rows_in_region(std::slice::from_ref(line), &cols, spec, page.page_no, true).0);
+            rows.extend(
+                rows_in_region(
+                    std::iter::once((line.as_slice(), &cols)),
+                    spec,
+                    page.page_no,
+                    TableLayout::Unlabelled,
+                )
+                .0,
+            );
         }
         return Some(UnlabelledTable {
             rows,
@@ -1153,31 +1174,39 @@ pub(crate) fn infer_unlabelled_table(
 
     // Read rows with the same name alignment, including ambiguous results bracketed by
     // recognised rows. End matter and prose in the right-hand columns are not test rows.
-    let mut body: Vec<Vec<PWord>> = Vec::new();
+    let mut body: Vec<(&[PWord], Option<Region>)> = Vec::new();
     let mut last_result = last.line;
     let mut needs_review = false;
-    for (i, line) in lines.iter().enumerate().skip(first.line.saturating_sub(4)) {
+    let body_start = first.line.saturating_sub(4);
+    let mut aligned = aligned
+        .iter()
+        .copied()
+        .skip_while(|seed| seed.line < body_start)
+        .peekable();
+    for (i, line) in lines.iter().enumerate().skip(body_start) {
+        let row_seed = aligned.next_if(|seed| seed.line == i);
         let left = line.first()?;
         if left.top > page.height - 36.0 {
             break;
         }
-        let value_start = line.iter().position(|w| w.x0 >= value_x - COL_MARGIN);
+        let row_value_x = row_seed.map_or(value_x, |seed| seed.value_x);
+        let value_start = line.iter().position(|w| w.x0 >= row_value_x - COL_MARGIN);
         if is_metadata(&text_of(line)) {
             needs_review |= (first.line..=last.line).contains(&i) && value_start.is_some();
             continue;
         }
         match value_start {
-            None if section_like(line) && left.x0 <= anchor.name_x + 40.0 => body.push(line.clone()),
+            None if section_like(line) && left.x0 <= anchor.name_x + 40.0 => body.push((line, None)),
             Some(0)
                 if i > first.line
                     && i <= last.line + 2
                     && left.x0 >= range_x - COL_MARGIN
-                    && body.last().is_some_and(|prev| {
+                    && body.last().is_some_and(|(prev, _)| {
                         let top = min_top(line);
                         top - max_bottom(prev) < TIGHT * (max_bottom(line) - top).max(1.0)
                     }) =>
             {
-                body.push(line.clone());
+                body.push((line, None));
             }
             Some(start) if start > 0 && (left.x0 - anchor.name_x).abs() <= 36.0 => {
                 let value = &line[start..];
@@ -1222,14 +1251,26 @@ pub(crate) fn infer_unlabelled_table(
                     if is_value(&text_of(value)) {
                         last_result = last_result.max(i);
                     }
-                    body.push(line.clone());
+                    // A shifted seed can put part of its name past the shared value boundary.
+                    let row_cols = (row_value_x != value_x).then(|| {
+                        let mut row_cols = cols.clone();
+                        row_cols[1].1 = row_value_x;
+                        row_cols
+                    });
+                    body.push((line, row_cols));
                 }
             }
             Some(_) if (first.line..=last.line).contains(&i) => needs_review = true,
             _ => {}
         }
     }
-    let (rows, _) = rows_in_region(&body, &cols, spec, page.page_no, true);
+    let (rows, _, _) = rows_in_region(
+        body.iter()
+            .map(|(line, own_cols)| (*line, own_cols.as_ref().unwrap_or(&cols))),
+        spec,
+        page.page_no,
+        TableLayout::Unlabelled,
+    );
     (needs_review || !rows.is_empty()).then_some(UnlabelledTable { rows, needs_review })
 }
 
@@ -1257,23 +1298,35 @@ fn ordinal_date_cell(parts: &Parts) -> bool {
         ))
 }
 
-fn rows_in_region(
-    segs: &[Vec<PWord>],
-    cols: &Region,
+enum TableLayout {
+    Headed { implicit_columns: bool },
+    Unlabelled,
+}
+
+fn rows_in_region<'a>(
+    segs: impl IntoIterator<Item = (&'a [PWord], &'a Region)>,
     spec: &TableSpec,
     page_no: i32,
-    implicit_columns: bool,
-) -> (Vec<Row>, usize) {
-    let mut items: Vec<(&str, Vec<PWord>, Parts)> = Vec::new();
+    layout: TableLayout,
+) -> (Vec<Row>, usize, bool) {
+    let headed = matches!(layout, TableLayout::Headed { .. });
+    let implicit_columns = !matches!(
+        layout,
+        TableLayout::Headed {
+            implicit_columns: false
+        }
+    );
+    let mut items: Vec<(&str, &[PWord], Parts, &Region)> = Vec::new();
+    let mut skipped_result = false;
     let mut last_bottom: Option<f64> = None;
     let mut pitch: Option<f64> = None;
     let mut after_gap = false;
-    for seg in segs {
+    for (seg, cols) in segs {
         let line_text = text_of(seg);
         let folded = fold(&line_text);
         let txt = strip(&folded);
         // Page numbering can sit between two results in a headed table.
-        if !implicit_columns && txt.starts_with("pagina ") {
+        if headed && txt.starts_with("pagina ") {
             continue;
         }
         if is_stop(txt, spec) {
@@ -1289,7 +1342,7 @@ fn rows_in_region(
             after_gap = true;
         }
         if spec.skip.iter().any(|s| txt.starts_with(s.as_str())) {
-            items.push(("note", seg.clone(), Vec::new()));
+            items.push(("note", seg, Vec::new(), cols));
             last_bottom = Some(max_bottom(seg));
             continue;
         }
@@ -1322,6 +1375,14 @@ fn rows_in_region(
             && ownhealth_normalize::to_ucum(&text_of(part(&parts, "unit"))).as_deref() == Some("s")
             && RANGE_START.is_match(&fold(&text_of(part(&parts, "ref_range"))));
         if is_metadata(&row_text) && !patient_time && (implicit_columns || !ordinal_date_cell(&parts)) {
+            // A date with no column heading can land in the range or unit and
+            // make a result look like metadata. Flag the page when dropping it.
+            skipped_result |= headed
+                && has_date(&row_text)
+                && !name.is_empty()
+                && !is_metadata(&text_of(name))
+                && is_value(&text_of(value))
+                && !has_date(&text_of(value));
             continue;
         }
         if implicit_columns {
@@ -1334,7 +1395,7 @@ fn rows_in_region(
                 && v.x0 - n.x1 < COL_MARGIN
                 && !is_value(&text_of(value))
             {
-                items.push(("note", seg.clone(), Vec::new()));
+                items.push(("note", seg, Vec::new(), cols));
                 continue;
             }
         }
@@ -1362,7 +1423,7 @@ fn rows_in_region(
                 && (has_range_or_unit || (implicit_columns && region_get(cols, "unit").is_none())));
         let h = (max_bottom(seg) - top).max(1.0);
         let tight_range = kind == "range_only"
-            && items.last().is_some_and(|(previous, words, _)| {
+            && items.last().is_some_and(|(previous, words, _, _)| {
                 matches!(*previous, "result" | "value_only" | "range_only") && top - max_bottom(words) < TIGHT * h
             });
         if after_gap && !clean && !tight_range {
@@ -1374,7 +1435,7 @@ fn rows_in_region(
             let gap = top - lb;
             pitch = Some(pitch.map_or(gap + h, |p| p.min(gap + h)));
         }
-        items.push((kind, seg.clone(), parts));
+        items.push((kind, seg, parts, cols));
         last_bottom = Some(max_bottom(seg));
     }
 
@@ -1383,14 +1444,14 @@ fn rows_in_region(
     let mut section_start = 0;
     let mut pending_prefix: Vec<PWord> = Vec::new();
     for i in 0..items.len() {
-        let (kind, seg, parts) = (&items[i].0, &items[i].1, &items[i].2);
-        let mut kind: &str = kind;
+        let (kind, seg, ref parts, cols) = items[i];
+        let mut kind = kind;
         let (top, bottom) = (min_top(seg), max_bottom(seg));
         let h = if bottom - top == 0.0 { 1.0 } else { bottom - top };
         let prev = if i > 0 { items.get(i - 1) } else { None };
         let nxt = items.get(i + 1);
-        let tight_above = prev.is_some_and(|p| top - max_bottom(&p.1) < TIGHT * h);
-        let tight_below = nxt.is_some_and(|n| min_top(&n.1) - bottom < TIGHT * h);
+        let tight_above = prev.is_some_and(|p| top - max_bottom(p.1) < TIGHT * h);
+        let tight_below = nxt.is_some_and(|n| min_top(n.1) - bottom < TIGHT * h);
         let prev_kind = prev.map(|p| p.0);
         if kind == "note" {
             if let Some(r) = rows.last_mut() {
@@ -1403,7 +1464,7 @@ fn rows_in_region(
                 section = Some(text_of(seg));
                 section_start = rows.len();
             } else if tight_below && nxt.is_some_and(|n| n.0 == "value_only") {
-                pending_prefix = seg.clone();
+                pending_prefix = seg.to_vec();
             } else if tight_above && !rows.is_empty() && matches!(prev_kind, Some("result" | "pending" | "value_only"))
             {
                 if let Some(r) = rows.last_mut() {
@@ -1485,7 +1546,7 @@ fn rows_in_region(
             row.cells.set("value", cell);
         }
     }
-    (rows, items.len())
+    (rows, items.len(), skipped_result)
 }
 
 fn make_row(

@@ -26,7 +26,8 @@ async fn the_same_fact_again_is_linked_with_the_real_normalizer() -> anyhow::Res
     let e = env().await?;
     let mut c = e.conn().await?;
     let glucose = ("Glucosa", "102", "mg/dL", "70 - 110");
-    let a = e.store_pdf(&mut c, &labnorte("LN-R1", &[glucose]), "a.pdf").await?;
+    // With no sample ID on the first report, exercise the exact result match.
+    let a = e.store_pdf(&mut c, &labnorte("", &[glucose]), "a.pdf").await?;
     import_pdf(&mut c, &e.blobs, a, false).await?;
     let rows = [
         glucose,
