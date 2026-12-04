@@ -15,6 +15,7 @@ use ownhealth_core::records::{
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::layer::SubscriberExt;
+use uuid::Uuid;
 
 /// The source lookup of `list_records`: one row per source it checks.
 const SOURCE_LOOKUP: &str = "select id, kind, document_id, import_ref from src where id = any($1)";
@@ -110,35 +111,35 @@ const WINDOWS: [(Option<&str>, Option<&str>); 3] = [
     (Some("2024-01-09"), None),
 ];
 
-fn keeps_lifecycle(lifecycle: &str, row: &Value) -> bool {
-    lifecycle == "all" || (lifecycle == "current") == (row["lifecycle"] == "current")
-}
-
-/// Every lifecycle and date filter, paged two rows at a time, returns exactly the matching rows of
-/// the unfiltered list in the same order. With no filter every version reaches the source checks,
-/// as it did before, so the unfiltered list is the reference.
-async fn same_pages_as_unfiltered(mcp: &Client, all: &[Value]) -> R {
+/// Expected results from the fixtures under the original visibility-before-filter contract.
+/// The fixture versions are inserted oldest first.
+async fn same_pages_as_before(mcp: &Client, kind: &str, prefix: &str, versions: &[(Uuid, u32, &str)]) -> R {
     for lifecycle in ["current", "history", "all"] {
         for (from, to) in WINDOWS {
-            let mut args = json!({"profile": "alex", "kind": "medication", "lifecycle": lifecycle, "limit": 2});
+            let mut args = json!({"profile": "alex", "kind": kind, "lifecycle": lifecycle, "limit": 2});
             if let Some(from) = from {
                 args["from"] = json!(from);
             }
             if let Some(to) = to {
                 args["to"] = json!(to);
             }
-            let paged = every_page(mcp, args).await?;
-            let expected: Vec<Value> = all
+            let expected: Vec<Value> = versions
                 .iter()
-                .filter(|row| keeps_lifecycle(lifecycle, row))
-                .filter(|row| {
-                    let started = row["fields"]["started"].as_str().unwrap_or_default();
-                    from.is_none_or(|from| started >= from) && to.is_none_or(|to| started <= to)
+                .rev()
+                .filter(|(_, _, status)| lifecycle == "all" || (lifecycle == "current") == (*status == "current"))
+                .filter(|(_, day, _)| {
+                    let date = format!("2024-01-{day:02}");
+                    from.is_none_or(|from| date.as_str() >= from) && to.is_none_or(|to| date.as_str() <= to)
                 })
-                .cloned()
+                .map(|(id, _, status)| json!([id, status]))
                 .collect();
-            assert!(!expected.is_empty(), "{lifecycle} {from:?} {to:?}");
-            assert_eq!(paged, expected, "{lifecycle} {from:?} {to:?}");
+            let paged: Vec<_> = every_page(mcp, args)
+                .await?
+                .into_iter()
+                .filter(|row| name(row).starts_with(prefix))
+                .map(|row| json!([row["id"], row["lifecycle"]]))
+                .collect();
+            assert_eq!(paged, expected, "{kind} {lifecycle} {from:?} {to:?}");
         }
     }
     Ok(())
@@ -147,7 +148,8 @@ async fn same_pages_as_unfiltered(mcp: &Client, all: &[Value]) -> R {
 #[tokio::test]
 async fn source_checks_run_only_on_the_versions_a_request_selects() -> R {
     clinical().await?;
-    observations().await
+    observations().await?;
+    a_hidden_bad_timestamp_does_not_fail_the_call().await
 }
 
 async fn clinical() -> R {
@@ -161,6 +163,7 @@ async fn clinical() -> R {
     let narrow = w.connect(&limited).await?;
     let mut conn = w.conn().await?;
     let source = || SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
+    let mut versions = Vec::new();
     // 12 synthetic medications: days 1-8 corrected twice, days 11-12 retracted. 28 versions.
     for day in 1..=12 {
         let first = medication(&w, day, &format!("Synthetic medication {day}"))?;
@@ -169,6 +172,7 @@ async fn clinical() -> R {
             .id;
         if day <= 8 {
             for revision in 1..=2 {
+                versions.push((id, day, "superseded"));
                 let next = medication(&w, day, &format!("Synthetic medication {day} revision {revision}"))?;
                 id = supersede_record(&mut conn, id, &next, &source(), "person", "Synthetic correction")
                     .await?
@@ -177,6 +181,9 @@ async fn clinical() -> R {
         }
         if day >= 11 {
             retract_record(&mut conn, "medication", id, "Synthetic retraction").await?;
+            versions.push((id, day, "retracted"));
+        } else {
+            versions.push((id, day, "current"));
         }
     }
     // Two versions whose source also carries a sensitive survey, which the gate withholds from a
@@ -201,8 +208,10 @@ async fn clinical() -> R {
     let (row, src) = shared(day13.src_id.clone())?;
     commit_observation(&mut conn, &row, &src, CommitOptions::new("person")).await?;
     hidden.push(json!(day13.id));
+    versions.push((day13.id, 13, "superseded"));
     let next = medication(&w, 13, "Synthetic medication 13 revision 1")?;
     let day13 = supersede_record(&mut conn, day13.id, &next, &source(), "person", "Synthetic correction").await?;
+    versions.push((day13.id, 13, "current"));
     let day14 = add_record(
         &mut conn,
         &medication(&w, 14, "Synthetic medication 14")?,
@@ -214,41 +223,14 @@ async fn clinical() -> R {
     commit_observation(&mut conn, &row, &src, CommitOptions::new("person")).await?;
     hidden.push(json!(day14.id));
 
-    let all = every_page(
-        &mcp,
-        json!({"profile": "alex", "kind": "medication", "lifecycle": "all", "limit": 5}),
-    )
-    .await?;
-    let ours: Vec<&Value> = all
-        .iter()
-        .filter(|row| name(row).starts_with("Synthetic medication"))
-        .collect();
-    assert_eq!(ours.len(), 31);
-    let lifecycles = |wanted: &str| ours.iter().filter(|row| row["lifecycle"] == wanted).count();
-    assert_eq!(
-        (lifecycles("current"), lifecycles("superseded"), lifecycles("retracted")),
-        (12, 17, 2)
-    );
-    same_pages_as_unfiltered(&mcp, &all).await?;
+    versions.push((day14.id, 14, "current"));
+
+    assert_eq!(versions.len(), 31);
+    same_pages_as_before(&mcp, "medication", "Synthetic medication", &versions).await?;
 
     // The limited token: hidden versions are skipped and the cursors step over them.
-    let limited_all = every_page(
-        &narrow,
-        json!({"profile": "alex", "kind": "medication", "lifecycle": "all", "limit": 5}),
-    )
-    .await?;
-    let visible_ours: Vec<Value> = ours
-        .iter()
-        .filter(|row| !hidden.contains(&row["id"]))
-        .map(|row| row["id"].clone())
-        .collect();
-    let limited_ours: Vec<Value> = limited_all
-        .iter()
-        .filter(|row| name(row).starts_with("Synthetic medication"))
-        .map(|row| row["id"].clone())
-        .collect();
-    assert_eq!(limited_ours, visible_ours);
-    same_pages_as_unfiltered(&narrow, &limited_all).await?;
+    versions.retain(|(id, _, _)| !hidden.contains(&json!(id)));
+    same_pages_as_before(&narrow, "medication", "Synthetic medication", &versions).await?;
     for id in &hidden {
         let reply = narrow
             .call(
@@ -281,16 +263,22 @@ async fn clinical() -> R {
     let (_, checked) = counted(&narrow, window("all")).await?;
     assert_eq!(checked, 3);
 
-    // `withheld` counts the hidden versions among those the request selects, not the whole
-    // history: none for one visible record, one per lifecycle in the day 13-14 window.
-    for (args, expected) in [
-        (json!({"profile": "alex", "kind": "medication", "id": day13.id}), 0),
-        (window("current"), 1),
-        (window("history"), 1),
-        (window("all"), 2),
+    // The old aggregate stays stable across id, date, lifecycle, and cursor filters.
+    for mut args in [
+        json!({"profile": "alex", "kind": "medication", "id": day13.id}),
+        window("current"),
+        window("history"),
+        window("all"),
+        json!({"profile": "alex", "kind": "medication", "lifecycle": "all", "limit": 2}),
     ] {
-        let page = narrow.call("list_records", args.clone()).await?.ok();
-        assert_eq!(page["withheld"]["sensitive"], expected, "{args} {page}");
+        loop {
+            let page = narrow.call("list_records", args.clone()).await?.ok();
+            assert_eq!(page["withheld"]["sensitive"], 2, "{args} {page}");
+            let Some(cursor) = page["next_cursor"].as_str() else {
+                break;
+            };
+            args["cursor"] = json!(cursor);
+        }
     }
     Ok(())
 }
@@ -311,6 +299,7 @@ async fn observations() -> R {
     };
     let manual = || SrcRef::New(SrcIn::manual(Some(w.user("alex"))));
     let mut hidden = Vec::new();
+    let mut versions = Vec::new();
     // Polar is served to agents, Oura is not. A correction of an Oura row keeps Oura's verdict
     // through its own manual source (the device-correction walk), so it stays hidden too.
     for (provider, days) in [("polar", 1..=10), ("oura", 1..=3)] {
@@ -328,6 +317,9 @@ async fn observations() -> R {
             .await?
             .id;
             if day <= 2 {
+                if provider == "polar" {
+                    versions.push((id, day, "superseded"));
+                }
                 id = supersede_observation(
                     &mut conn,
                     id,
@@ -340,66 +332,20 @@ async fn observations() -> R {
                 .await?
                 .id;
             }
-            if day == 3 || day == 10 {
+            let retracted = day == 3 || day == 10;
+            if retracted {
                 retract_observation(&mut conn, id, "Synthetic retraction").await?;
             }
             if provider == "oura" {
                 hidden.push(json!(id));
+            } else {
+                versions.push((id, day, if retracted { "retracted" } else { "current" }));
             }
         }
     }
 
-    let all = every_page(
-        &mcp,
-        json!({"profile": "alex", "kind": "observation", "lifecycle": "all", "limit": 5}),
-    )
-    .await?;
-    assert!(!all.iter().any(|row| name(row).starts_with("Synthetic oura")));
-    let ours: Vec<&Value> = all
-        .iter()
-        .filter(|row| name(row).starts_with("Synthetic polar"))
-        .collect();
-    let lifecycles = |wanted: &str| ours.iter().filter(|row| row["lifecycle"] == wanted).count();
-    assert_eq!(
-        (lifecycles("current"), lifecycles("superseded"), lifecycles("retracted")),
-        (8, 2, 2)
-    );
-    let day = |row: &Value| -> String {
-        let n: u32 = name(row)
-            .trim_start_matches("Synthetic polar ")
-            .split(' ')
-            .next()
-            .and_then(|day| day.parse().ok())
-            .unwrap_or_default();
-        format!("2024-01-{n:02}")
-    };
-    for lifecycle in ["current", "history", "all"] {
-        for (from, to) in WINDOWS {
-            let mut args = json!({"profile": "alex", "kind": "observation", "lifecycle": lifecycle, "limit": 2});
-            if let Some(from) = from {
-                args["from"] = json!(from);
-            }
-            if let Some(to) = to {
-                args["to"] = json!(to);
-            }
-            let paged: Vec<Value> = every_page(&mcp, args)
-                .await?
-                .into_iter()
-                .filter(|row| name(row).starts_with("Synthetic polar"))
-                .collect();
-            let expected: Vec<Value> = ours
-                .iter()
-                .filter(|row| keeps_lifecycle(lifecycle, row))
-                .filter(|row| {
-                    let day = day(row);
-                    from.is_none_or(|from| day.as_str() >= from) && to.is_none_or(|to| day.as_str() <= to)
-                })
-                .map(|row| (*row).clone())
-                .collect();
-            assert!(!expected.is_empty(), "{lifecycle} {from:?} {to:?}");
-            assert_eq!(paged, expected, "{lifecycle} {from:?} {to:?}");
-        }
-    }
+    assert_eq!(versions.len(), 12);
+    same_pages_as_before(&mcp, "observation", "Synthetic ", &versions).await?;
     for id in &hidden {
         let reply = mcp
             .call(
@@ -428,5 +374,37 @@ async fn observations() -> R {
         page["data"]["records"].as_array().map_or(0, Vec::len) as u64,
         "{page}"
     );
+    Ok(())
+}
+
+async fn a_hidden_bad_timestamp_does_not_fail_the_call() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut conn = w.conn().await?;
+    let source = SrcRef::New(SrcIn {
+        import_ref: Some("oura:synthetic".into()),
+        ..SrcIn::new("device")
+    });
+    let hidden = add_record(
+        &mut conn,
+        &medication(&w, 15, "Synthetic hidden medication")?,
+        &source,
+        RecordOptions::new("person"),
+    )
+    .await?;
+    // The stored year fits Postgres but its JSON representation falls outside RFC 3339.
+    w.exec(&format!(
+        "alter table medication disable trigger user;
+         update medication set recorded_at = '0002-01-01 BC' where id = '{}';
+         alter table medication enable trigger user;",
+        hidden.id
+    ))
+    .await?;
+    let page = mcp
+        .call("list_records", json!({"profile": "alex", "kind": "medication"}))
+        .await?
+        .ok();
+    assert!(page["data"]["records"].is_array(), "{page}");
+    assert!(!ids(page["data"]["records"].as_array().map_or(&[][..], Vec::as_slice)).contains(&json!(hidden.id)));
     Ok(())
 }
