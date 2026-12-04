@@ -587,8 +587,8 @@ pub async fn lock_manual_entry(conn: &mut PgConnection, profile_id: Uuid, alias_
 }
 
 /// Level 3 for a fact a person types by hand: the current hand-entered rows of the profile that already
-/// hold this exact entry, oldest first. The same instant and precision, value, comparator, unit, method,
-/// range and flag. Nothing here is a "maybe", so:
+/// hold this entry, oldest first. The instant, precision, value, comparator, unit, method, range,
+/// flag, LOINC code, and printed name must match. The query only considers self-reported rows:
 /// - an entry with no time (precision `date`, or a midnight UTC instant with no stated precision) is
 ///   never matched: two results on one day can be two readings, which is the level-3 rule
 ///   (`collection_time_unknown` in [`match_observation`]);
@@ -612,7 +612,7 @@ pub async fn same_manual_observations(
     lock_manual_entry(&mut *conn, obs.profile_id, &obs.alias_group).await?;
     Ok(sqlx::query_as(
         "select * from observation where profile_id = $1 and alias_group = $2 and status = 'current' \
-           and document_id is null \
+           and document_id is null and source_kind = 'self_reported' \
            and category = $3 and effective_at = $4 and effective_precision = $5 \
            and value_num is not distinct from $6 \
            and (value_num is not null or lower(btrim(printed_value)) = lower(btrim($7))) \
@@ -622,6 +622,7 @@ pub async fn same_manual_observations(
            and lower(btrim(coalesce(method, ''))) = lower(btrim(coalesce($12, ''))) \
            and ref_low is not distinct from $13 and ref_high is not distinct from $14 \
            and printed_ref_range is not distinct from $15 and interpretation is not distinct from $16 \
+           and loinc is not distinct from $17 and printed_name = $18 \
          order by recorded_at, id",
     )
     .bind(obs.profile_id)
@@ -640,6 +641,8 @@ pub async fn same_manual_observations(
     .bind(obs.ref_high)
     .bind(&obs.printed_ref_range)
     .bind(&obs.interpretation)
+    .bind(&obs.loinc)
+    .bind(&obs.printed_name)
     .fetch_all(conn)
     .await?)
 }

@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, conditionEndMax, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
+import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
+
 const today = '2026-11-10';
 const required = (k: EntryKind) => FIELDS[k].filter(([, , , req]) => req).map(([f]) => f);
 
@@ -223,8 +225,8 @@ test('the list says a resolved diagnosis with no date is resolved, date unknown,
 	for (const status of ['recurrence', 'relapse']) {
 		assert.deepEqual(statusParts('condition', { clinical_status: status, abatement: null }), [{ k: `me_l_${status}` }]);
 	}
-	assert.deepEqual(statusParts('allergy', { clinical_status: 'inactive', criticality: 'low' }), [{ k: 'me_l_inactive' }, { k: 'me_l_crit_low' }]);
-	assert.deepEqual(statusParts('allergy', { clinical_status: 'resolved' }), [{ k: 'me_l_resolved_dated' }]);
+	assert.deepEqual(statusParts('allergy', { clinical_status: 'inactive', criticality: 'low' }), [{ k: 'me_l_allergy_inactive' }, { k: 'me_l_crit_low' }]);
+	assert.deepEqual(statusParts('allergy', { clinical_status: 'resolved' }), [{ k: 'me_l_allergy_resolved' }]);
 	assert.deepEqual(statusParts('allergy', { clinical_status: 'active' }), []);
 	assert.deepEqual(statusParts('allergy', { criticality: 'high', verification_status: 'confirmed' }), [{ k: 'me_l_crit_high' }, { k: 'me_l_allergy_confirmed' }]);
 	assert.deepEqual(statusParts('allergy', { criticality: 'unable-to-assess', verification_status: 'unconfirmed' }), [{ k: 'me_l_crit_unknown' }, { k: 'me_l_suspected', mark: true }]);
@@ -408,4 +410,19 @@ test('a range cleared during a save leaves no draft behind', () => {
 	const submitted: Fields = { ...baseline, ref_mode: 'text', ref_text: '<5' };
 	const typed: Fields = { ...submitted, ref_text: '' };
 	assert.equal(draftAfterSave(submitted, typed, baseline), undefined);
+});
+
+test('allergy status agrees with the feminine noun in each applicable language', () => {
+	const expected: readonly [Lang, string, string][] = [
+		['es', 'inactiva', 'resuelta'],
+		['it', 'inattiva', 'risolta'],
+		['pt', 'inativa', 'resolvida'],
+		['fr', 'inactive', 'résolue'],
+		['ca', 'inactiva', 'resolta']
+	];
+	for (const [lang, inactive, resolved] of expected) {
+		const table = tableOf(lang) as Readonly<Record<string, string>>;
+		const label = (status: string) => table[statusParts('allergy', { clinical_status: status })[0].k];
+		assert.deepEqual([label('inactive'), label('resolved')], [inactive, resolved], lang);
+	}
 });

@@ -1100,18 +1100,28 @@ fn manual_in(body: &Map<String, Value>) -> Result<ManualIn, Failure> {
                     None
                 }
             },
-            Some(Value::Number(n)) => match n.to_string().parse::<Decimal>() {
-                Ok(d) => Some(d),
-                Err(_) => {
-                    err(
-                        "decimal_parsing",
-                        field,
-                        "Input should be a valid number",
-                        Value::Number(n.clone()),
-                    );
-                    None
+            Some(Value::Number(n)) => {
+                // serde_json retains the literal, including digits an f64 would round away.
+                let literal = n.to_string();
+                let exact = match literal.split_once(['e', 'E']) {
+                    Some((mantissa, _)) => {
+                        Decimal::from_str_exact(mantissa).and_then(|_| Decimal::from_scientific(&literal))
+                    }
+                    None => Decimal::from_str_exact(&literal),
+                };
+                match exact {
+                    Ok(d) => Some(d),
+                    Err(_) => {
+                        err(
+                            "decimal_parsing",
+                            field,
+                            "The reference bound must be an exactly representable decimal",
+                            Value::Number(n.clone()),
+                        );
+                        None
+                    }
                 }
-            },
+            }
             Some(other) => {
                 err("decimal_type", field, "Input should be a valid number", other.clone());
                 None
