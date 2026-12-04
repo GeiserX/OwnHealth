@@ -14,7 +14,9 @@
 //!   `fhir_unmapped`, "stored, not projected". Nothing is dropped.
 //! - A resource already imported with the same JSON is skipped; one that changed upstream goes to
 //!   review with reason `conflict`, and accepting it supersedes the old version. "The same resource"
-//!   means the same type/id from the same issuer (`issuer_key`).
+//!   means the same type/id from the same issuer (`issuer_key`), which each bundle of a document
+//!   records for itself (`fhir_bundle_issuer`): one SMART Health Card file can hold cards from
+//!   several issuers.
 //! - A connector pull ([`import_pull`]) first asks the source's `source_item` ledger, keyed
 //!   `<type>/<id>@<versionId or sha>` (and the Medication's sha for a medicine named only by
 //!   reference), and skips what the source sent before; its unmapped resources become one
@@ -670,6 +672,17 @@ async fn import_with(
     .bind(document_id)
     .execute(&mut *conn)
     .await?;
+    // The document flag holds the last bundle's issuer; each bundle keeps its own, because the
+    // cards of one SMART Health Card file can come from different issuers.
+    sqlx::query(
+        "insert into fhir_bundle_issuer (document_id, bundle_key, issuer) values ($1, $2, $3)
+         on conflict (document_id, bundle_key) do update set issuer = excluded.issuer",
+    )
+    .bind(document_id)
+    .bind(bundle_key)
+    .bind(&issuer)
+    .execute(&mut *conn)
+    .await?;
     lock_versions(&mut *conn, profile.id).await?;
     let move_actor: Option<String> = sqlx::query_scalar(
         "select flags->>'fhir_move_actor' from document d where d.id = $1
@@ -822,13 +835,18 @@ impl Run<'_> {
         }
     }
 
-    /// An open review item of the same issuer already holds this type/id.
+    /// An open review item of the same bundle, or of a bundle from the same issuer, already holds this
+    /// type/id.
     async fn pending(&self, conn: &mut PgConnection, tail: &str) -> Result<bool> {
         let hit: Option<i32> = sqlx::query_scalar(
-            "select 1 from review_item ri left join document d on d.id = ri.document_id \
+            "select 1 from review_item ri \
+             cross join lateral (select left(ri.payload->'src'->>'import_ref', \
+                 length(ri.payload->'src'->>'import_ref') - length($5) - 1) as bundle) item \
+             left join fhir_bundle_issuer bi on bi.document_id = ri.document_id and bi.bundle_key = item.bundle \
              where ri.profile_id = $1 and ri.status = 'open' \
              and ri.kind in ('candidate_row', 'fhir_unmapped') and ri.payload->'src'->>'import_ref' like $2 \
-             and (ri.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4)) limit 1",
+             and ((ri.document_id = $3 and item.bundle = $6) \
+                  or (cast($4 as text) is not null and bi.issuer = $4)) limit 1",
         )
         .bind(self.profile.id)
         .bind(reference_pattern(tail))
@@ -838,6 +856,8 @@ impl Run<'_> {
         } else {
             self.issuer.as_deref()
         })
+        .bind(tail)
+        .bind(self.bundle_key)
         .fetch_optional(conn)
         .await?;
         Ok(hit.is_some())
@@ -883,6 +903,7 @@ impl Run<'_> {
             self.profile.id,
             self.document_id,
             self.issuer.as_deref(),
+            Some(self.bundle_key),
             &ResourceIdentity {
                 table,
                 tail,
