@@ -127,6 +127,7 @@ invalid_links = true
 invalid_link_anchors = true
 
 [project.theme]
+custom_dir = "overrides"
 language = "en"  # "es" for a Spanish repo: it changes the UI strings, not the content.
 # Zensical's own look (Lucide icons, no coloured header band). `classic` is
 # the old Material look; it stays available but new sites do not use it.
