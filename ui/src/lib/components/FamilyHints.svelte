@@ -22,6 +22,7 @@
 					<div class="meta">
 						<span>{tf('fam_hint_from', { rel: cap(relLabel(h.rel)) })}</span>
 						<a class="chip" href={h.cite} target="_blank" rel="noopener" title="{t('fam_hint_cite')} · {tf('h1_src_rule', { rule: h.rule })}">{h.source}</a>
+						<span class="mono">{tf('h1_src_rule', { rule: h.rule })}</span>
 						{#if h.basis === 'pack_default'}<span class="chip" title={t('fam_pat_ours_d')}>{t('fam_pat_ours')}</span>{/if}
 					</div>
 				</div>
@@ -74,6 +75,9 @@
 	.meta a.chip {
 		text-decoration: none;
 		white-space: normal;
+	}
+	.meta .mono {
+		font-size: 10px;
 	}
 	.note {
 		font-size: 11.5px;

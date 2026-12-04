@@ -140,7 +140,7 @@ fn fitbit_takeout_words() -> anyhow::Result<Vec<Value>> {
 }
 
 fn manual_entry_results_words() -> anyhow::Result<Vec<Value>> {
-    const KEYS: [&str; 13] = [
+    const KEYS: [&str; 14] = [
         "me_f_cmp",
         "me_cmp_eq",
         "me_val_hint",
@@ -154,6 +154,7 @@ fn manual_entry_results_words() -> anyhow::Result<Vec<Value>> {
         "err_obs_value",
         "err_ref_order",
         "err_ref_text",
+        "err_future_date",
     ];
     let mut words = Vec::new();
     for line in UI_TABLES.iter().flat_map(|t| t.lines()) {

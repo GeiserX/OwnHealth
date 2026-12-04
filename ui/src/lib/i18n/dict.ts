@@ -1391,7 +1391,7 @@ export const dict = {
 		src_rs_preliminary: "preliminary",
 		src_rs_final: "final",
 		src_rs_amended: "amended",
-		err_future_date: "The date is in the future. Use the day the value was measured.",
+		err_future_date: "The date is in the future. A value is dated on the day it was measured.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Inbox",
 		fu_tile_sources: "{n} sources",
@@ -4127,7 +4127,7 @@ export const dict = {
 		src_rs_preliminary: "preliminar",
 		src_rs_final: "final",
 		src_rs_amended: "corregido",
-		err_future_date: "La fecha está en el futuro. Usa el día en que se midió el valor.",
+		err_future_date: "La fecha está en el futuro. Un valor lleva la fecha del día en que se midió.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Bandeja de entrada",
 		fu_tile_sources: "{n} orígenes",

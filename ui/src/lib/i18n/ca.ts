@@ -1378,7 +1378,7 @@ export const ca: Table = {
 	src_rs_preliminary: "preliminar",
 	src_rs_final: "final",
 	src_rs_amended: "corregit",
-	err_future_date: "La data és en el futur. Fes servir el dia en què es va mesurar el valor.",
+	err_future_date: "La data és en el futur. Un valor porta la data del dia en què es va mesurar.",
 	i2_inbox_tile: "Safata d'entrada",
 	fu_tile_sources: "{n} orígens",
 	fu_tile_sources_one: "1 origen",
