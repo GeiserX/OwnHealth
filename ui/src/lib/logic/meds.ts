@@ -134,7 +134,8 @@ export function codeChips(detail: Record<string, unknown>): CodeChip[] {
 	const seen = new Set<string>();
 	const add = (system: string | null, code: string | null, display: string | null) => {
 		if (!code) return;
-		const full = system ? (FULL[system.toLowerCase()] ?? system) : '';
+		const lower = system?.toLowerCase() ?? '';
+		const full = FULL[lower] ?? (Object.hasOwn(SYSTEMS, lower) ? lower : system ?? '');
 		const k = `${full}|${code}`;
 		if (seen.has(k)) return;
 		seen.add(k);
