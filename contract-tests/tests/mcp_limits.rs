@@ -4,7 +4,7 @@
 //! Python: tests/mcp/test_mcp_limits.py, test_mcp_tools.py::test_lookup_daily_cap.
 
 use anyhow::Context;
-use ownhealth_contract_tests::{ALL_SCOPES, Client, Mcp, psql, uniq};
+use ownhealth_contract_tests::{ALL_SCOPES, Client, Mcp, ToolResult, psql, uniq};
 use serde_json::{Value, json};
 
 fn set_limit(plain: &str, column: &str, value: i64) -> anyhow::Result<()> {
@@ -15,21 +15,51 @@ fn set_limit(plain: &str, column: &str, value: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
+// The bucket writes back its timestamp on each call. Put it back in the future before the next
+// call, keeping the balance left by the server, so elapsed time clamps to zero each time.
+async fn rate_call(
+    token: &Value,
+    burst: i64,
+    mcp: &Mcp,
+    tool: &str,
+    args: Value,
+) -> anyhow::Result<ToolResult> {
+    let id = token["id"].as_str().context("token id")?;
+    psql(&format!(
+        "insert into mcp_rate (token_id, tokens, updated_at)
+         values ('{id}', {burst}, now() + interval '1 day')
+         on conflict (token_id) do update set updated_at = excluded.updated_at"
+    ))?;
+    mcp.call(tool, args).await
+}
+
 #[tokio::test]
 #[ignore = "needs a running backend: contract-tests/run.sh rust"]
 async fn the_rate_bucket_is_per_token() -> anyhow::Result<()> {
     let c = Client::new()?;
-    let (_, slow) = c.token(json!({"scopes": ["read:summary"]})).await?;
+    let (slow_token, slow) = c.token(json!({"scopes": ["read:summary"]})).await?;
     let (_, other) = c.token(json!({"scopes": ["read:summary"]})).await?;
     set_limit(&slow, "rate_per_min", 2)?; // burst min(20, 2)
     let m = Mcp::new(&slow)?;
     for _ in 0..2 {
-        m.ok("get_health_status", json!({"profile": "alex"}))
-            .await?;
-    }
-    let r = m
-        .call("get_health_status", json!({"profile": "alex"}))
+        let r = rate_call(
+            &slow_token,
+            2,
+            &m,
+            "get_health_status",
+            json!({"profile": "alex"}),
+        )
         .await?;
+        assert!(!r.is_error, "{}", r.sc);
+    }
+    let r = rate_call(
+        &slow_token,
+        2,
+        &m,
+        "get_health_status",
+        json!({"profile": "alex"}),
+    )
+    .await?;
     assert_eq!(r.code(), Some("rate_limited"), "{}", r.sc);
     assert!(r.sc["retry_after_s"].as_f64().unwrap_or(0.0) > 0.0);
     assert!(
@@ -40,16 +70,13 @@ async fn the_rate_bucket_is_per_token() -> anyhow::Result<()> {
     Mcp::new(&other)?
         .ok("get_health_status", json!({"profile": "alex"}))
         .await?;
-    // a burst of 20, then refused. rate_per_min 20 keeps the burst at 20 and refills one call every
-    // 3 s, so the 21st call is refused unless the loop takes 3 s or more (the default 60 per minute
-    // refills one every second, which a slow machine reached and the 21st call passed)
-    let (_, fast) = c.token(json!({"scopes": ["read:summary"]})).await?;
-    set_limit(&fast, "rate_per_min", 20)?;
+    // A fresh token with the default rate gets 20 calls before the limiter refuses the next one.
+    let (fast_token, fast) = c.token(json!({"scopes": ["read:summary"]})).await?;
     let m = Mcp::new(&fast)?;
     let mut codes = Vec::new();
     for _ in 0..21 {
         codes.push(
-            m.call("no_such_tool", json!({}))
+            rate_call(&fast_token, 20, &m, "no_such_tool", json!({}))
                 .await?
                 .code()
                 .map(str::to_string),
