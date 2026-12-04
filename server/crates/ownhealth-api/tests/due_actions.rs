@@ -841,6 +841,16 @@ async fn a_decision_on_the_bare_rule_id_still_covers_its_analyte() -> R {
     assert_eq!(h["decision"]["kind"], "dismiss", "{h}");
     assert_eq!(h["decision"]["reason"], "synthetic: measured abroad", "{h}");
 
+    // a `never:` key that names no item of the profile does not reach the bare-rule decision
+    let made_up = format!("/profiles/carmen/due/never:{rule}:no_such_group/decision");
+    let (s, v) = send(&a, "alex", "DELETE", &made_up, None).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let d = due(&a, "alex", "carmen", today).await?;
+    assert_eq!(
+        find(&d, "hidden", gap).map(|h| &h["decision"]["kind"]),
+        Some(&json!("dismiss"))
+    );
+
     // a snooze on the item's own key wins, and its undo brings the old decision back
     let until = today + Duration::days(7);
     let (s, v) = decide(
