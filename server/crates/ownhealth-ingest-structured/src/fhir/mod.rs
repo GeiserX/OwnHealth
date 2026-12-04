@@ -1316,8 +1316,7 @@ impl Run<'_> {
         reference: &str,
     ) -> Result<bool> {
         let medicine = record_medicine(record, &e.resource);
-        // compare what the mapping keeps (a visit's invalid end removed), the same JSON a
-        // reviewed version was stored with
+        // Compare what review stores. Different invalid ends are equivalent if mapping drops both.
         let kept = record.common().fhir.as_ref().unwrap_or(&e.resource);
         let (skip, previous) = self
             .dedupe(&mut *conn, record.table(), tail, kept, medicine, &mut checks)
