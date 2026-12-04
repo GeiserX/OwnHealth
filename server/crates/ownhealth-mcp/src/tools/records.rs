@@ -299,13 +299,12 @@ fn source_provider_visible(source: &RecordSource, device: bool, document_id: Opt
 struct RecordView {
     id: Uuid,
     src: String,
-    date: Option<NaiveDate>,
     row: Value,
 }
 
 impl RecordView {
-    fn new(id: Uuid, src: String, date: Option<NaiveDate>, row: Value) -> Self {
-        Self { id, src, date, row }
+    fn new(id: Uuid, src: String, row: Value) -> Self {
+        Self { id, src, row }
     }
 }
 
@@ -329,7 +328,44 @@ fn field_date(value: Option<&Value>) -> Option<NaiveDate> {
     v2::date(text).or_else(|| v2::instant(text).map(|time| time.date_naive()))
 }
 
-async fn clinical_views(call: &mut Call<'_>, kind: &str, perm: &Permission) -> ToolResult<Vec<RecordView>> {
+/// The request's id, lifecycle, date and cursor filters. Each reads only the version itself, so
+/// running them before the source checks keeps the same rows and leaves those checks to the
+/// versions the page can show.
+struct Filter {
+    wanted: Option<String>,
+    lifecycle: String,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    after: Option<(String, String)>,
+}
+
+impl Filter {
+    fn keeps(&self, id: &str, recorded: &str, current: bool, date: Option<NaiveDate>) -> bool {
+        self.wanted.as_deref().is_none_or(|wanted| wanted == id)
+            && (self.lifecycle == "all" || (self.lifecycle == "current") == current)
+            && self.from.is_none_or(|from| date.is_some_and(|date| date >= from))
+            && self.to.is_none_or(|to| date.is_some_and(|date| date <= to))
+            && self.after.as_ref().is_none_or(|(after_when, after_id)| {
+                recorded < after_when.as_str() || (recorded == after_when.as_str() && id > after_id.as_str())
+            })
+    }
+}
+
+fn log_source_checks(kind: &str, loaded: usize, checked: usize) {
+    tracing::debug!(
+        kind,
+        loaded,
+        checked,
+        "list_records: source checks on the selected versions"
+    );
+}
+
+async fn clinical_views(
+    call: &mut Call<'_>,
+    kind: &str,
+    perm: &Permission,
+    filter: &Filter,
+) -> ToolResult<Vec<RecordView>> {
     let rows = list_record_versions(
         &mut *call.conn,
         kind,
@@ -339,11 +375,7 @@ async fn clinical_views(call: &mut Call<'_>, kind: &str, perm: &Permission) -> T
         VersionView::All,
     )
     .await?;
-    let src_ids: Vec<_> = rows
-        .iter()
-        .filter_map(|row| row["src_id"].as_str().map(str::to_owned))
-        .collect();
-    let sources = sources(call.conn, &src_ids).await?;
+    let loaded = rows.len();
     let secret = &call.rt.settings.secret_key;
     let effective_field = match kind {
         "condition" => "onset",
@@ -353,10 +385,31 @@ async fn clinical_views(call: &mut Call<'_>, kind: &str, perm: &Permission) -> T
         "visit" => "period_start",
         _ => "effective_at",
     };
-    let mut views = Vec::with_capacity(rows.len());
-    let mut docs = HashMap::new();
+    let mut candidates = Vec::new();
     for row in rows {
         let id = serde_json::from_value(row["id"].clone()).map_err(ownhealth_core::Error::from)?;
+        let recorded = row["recorded_at"]
+            .as_str()
+            .and_then(v2::instant)
+            .ok_or_else(|| ownhealth_core::Error::Invalid("Invalid stored record timestamp".into()))?;
+        let date = field_date(row.get(effective_field))
+            .or_else(|| field_date(row.get("effective_at")))
+            .or_else(|| (kind != "procedure").then(|| recorded.date_naive()));
+        let shown = handle(secret, call.principal, kind, id);
+        let recorded = recorded.to_rfc3339_opts(SecondsFormat::Micros, true);
+        if filter.keeps(&shown, &recorded, row["status"] == "current", date) {
+            candidates.push((row, id, shown, recorded));
+        }
+    }
+    log_source_checks(kind, loaded, candidates.len());
+    let src_ids: Vec<_> = candidates
+        .iter()
+        .filter_map(|(row, ..)| row["src_id"].as_str().map(str::to_owned))
+        .collect();
+    let sources = sources(call.conn, &src_ids).await?;
+    let mut views = Vec::with_capacity(candidates.len());
+    let mut docs = HashMap::new();
+    for (row, id, shown, recorded) in candidates {
         let Some(src) = row["src_id"].as_str().and_then(|id| sources.get(id)) else {
             continue;
         };
@@ -365,18 +418,11 @@ async fn clinical_views(call: &mut Call<'_>, kind: &str, perm: &Permission) -> T
         {
             continue;
         }
-        let recorded = row["recorded_at"]
-            .as_str()
-            .and_then(v2::instant)
-            .ok_or_else(|| ownhealth_core::Error::Invalid("Invalid stored record timestamp".into()))?;
-        let date = field_date(row.get(effective_field))
-            .or_else(|| field_date(row.get("effective_at")))
-            .or_else(|| (kind != "procedure").then(|| recorded.date_naive()));
         let mut view = json!({
-            "id": handle(secret, call.principal, kind, id),
+            "id": shown,
             "version": v2::record_version(secret, call.principal, kind, id),
             "lifecycle": row["status"],
-            "recorded_at": recorded.to_rfc3339_opts(SecondsFormat::Micros, true),
+            "recorded_at": recorded,
             "fields": clinical_fields(kind, &row, source::origin_for_kind(Some(&src.kind)))?,
             "src": src.id,
         });
@@ -386,7 +432,7 @@ async fn clinical_views(call: &mut Call<'_>, kind: &str, perm: &Permission) -> T
         if let Some(document) = src.document_id {
             view["fields"]["document_id"] = json!(handle(secret, call.principal, "document", document));
         }
-        views.push(RecordView::new(id, src.id.clone(), date, view));
+        views.push(RecordView::new(id, src.id.clone(), view));
     }
     Ok(views)
 }
@@ -409,23 +455,35 @@ async fn visible_source_doc(
     Ok(visible)
 }
 
-async fn observation_views(call: &mut Call<'_>, perm: &Permission) -> ToolResult<Vec<RecordView>> {
+async fn observation_views(call: &mut Call<'_>, perm: &Permission, filter: &Filter) -> ToolResult<Vec<RecordView>> {
     let rows = list_observation_versions(call.conn, perm, call.as_of.at_utc(), VersionView::All).await?;
-    let ids: Vec<_> = rows.iter().map(|row| row.src_id.clone()).collect();
-    let sources = sources(call.conn, &ids).await?;
+    let loaded = rows.len();
     let secret = &call.rt.settings.secret_key;
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let shown = handle(secret, call.principal, "observation", row.id);
+            let recorded = row.recorded_at.to_rfc3339_opts(SecondsFormat::Micros, true);
+            filter
+                .keeps(&shown, &recorded, row.status == "current", Some(row.local_date()))
+                .then_some((row, shown, recorded))
+        })
+        .collect();
+    log_source_checks("observation", loaded, rows.len());
+    let ids: Vec<_> = rows.iter().map(|(row, ..)| row.src_id.clone()).collect();
+    let sources = sources(call.conn, &ids).await?;
     let mut views = Vec::with_capacity(rows.len());
     let visible = visible_source_ids(call.conn, perm, &ids, &sources, SourceDocumentGate::File).await?;
-    for row in rows {
+    for (row, shown, recorded) in rows {
         let Some(src) = sources.get(&row.src_id) else { continue };
         if !visible.contains(&row.src_id) {
             continue;
         }
         let mut view = json!({
-            "id": handle(secret, call.principal, "observation", row.id),
+            "id": shown,
             "version": v2::record_version(secret, call.principal, "observation", row.id),
             "lifecycle": row.status,
-            "recorded_at": row.recorded_at.to_rfc3339_opts(SecondsFormat::Micros, true),
+            "recorded_at": recorded,
             "fields": observation_fields(&row, source::origin_for_kind(Some(&src.kind)))?,
             "src": row.src_id,
         });
@@ -435,8 +493,7 @@ async fn observation_views(call: &mut Call<'_>, perm: &Permission) -> ToolResult
         if let Some(document) = row.document_id.or(src.document_id) {
             view["fields"]["document_id"] = json!(handle(secret, call.principal, "document", document));
         }
-        let date = row.local_date();
-        views.push(RecordView::new(row.id, row.src_id, Some(date), view));
+        views.push(RecordView::new(row.id, row.src_id, view));
     }
     Ok(views)
 }
@@ -455,7 +512,7 @@ async fn add_links(
     perm: &Permission,
     kind: &str,
     records: &mut [Value],
-    backing: &HashMap<String, (Uuid, Option<NaiveDate>, String)>,
+    backing: &HashMap<String, (Uuid, String)>,
 ) -> ToolResult<()> {
     let secret = &call.rt.settings.secret_key;
     if kind == "medication" {
@@ -469,7 +526,7 @@ async fn add_links(
             .into_iter()
             .collect();
         for row in records.iter_mut() {
-            let Some((id, _, _)) = row["id"].as_str().and_then(|id| backing.get(id)) else {
+            let Some((id, _)) = row["id"].as_str().and_then(|id| backing.get(id)) else {
                 continue;
             };
             let mut handles = Vec::new();
@@ -489,7 +546,7 @@ async fn add_links(
     let ids: Vec<_> = records
         .iter()
         .filter_map(|row| backing.get(row["id"].as_str()?))
-        .map(|row| &row.2)
+        .map(|row| &row.1)
         .collect();
     let mut notes = sqlx::query_as::<_, LinkedNote>(
         "select id, attach_to, body, author_kind, src_id from note \
@@ -560,41 +617,35 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
         .copied()
         .find(|kind| Some(*kind) == call.arg_str("kind"))
         .ok_or_else(v2::bad_input)?;
+    let filter = Filter {
+        wanted: call.arg_str("id").map(str::to_owned),
+        lifecycle: call.arg_str("lifecycle").unwrap_or("current").to_owned(),
+        from,
+        to,
+        after,
+    };
     let views = if kind == "observation" {
         if !observation_access(&perm) {
             return Err(v2::scope_missing().into());
         }
-        observation_views(call, &perm).await?
+        observation_views(call, &perm, &filter).await?
     } else {
         if !perm.has(CLINICAL_SCOPE) {
             return Err(v2::scope_missing().into());
         }
-        clinical_views(call, kind, &perm).await?
+        clinical_views(call, kind, &perm, &filter).await?
     };
 
     let mut backing = HashMap::new();
     let mut rows = Vec::with_capacity(views.len());
     for view in views {
         if let Some(handle) = view.row["id"].as_str() {
-            backing.insert(handle.to_owned(), (view.id, view.date, view.src));
+            backing.insert(handle.to_owned(), (view.id, view.src));
             rows.push(view.row);
         }
     }
     let (mut records, withheld) = visible_v2_rows(call, rows).await?;
-    let wanted = call.arg_str("id");
-    let lifecycle = call.arg_str("lifecycle").unwrap_or("current");
-    records.retain(|row| {
-        let (when, id) = sort_key(row);
-        let date = backing.get(id).and_then(|(_, date, _)| *date);
-        wanted.is_none_or(|wanted| wanted == id)
-            && (lifecycle == "all" || (lifecycle == "current") == (row["lifecycle"] == "current"))
-            && from.is_none_or(|from| date.is_some_and(|date| date >= from))
-            && to.is_none_or(|to| date.is_some_and(|date| date <= to))
-            && after.as_ref().is_none_or(|(after_when, after_id)| {
-                when < after_when.as_str() || (when == after_when.as_str() && id > after_id.as_str())
-            })
-    });
-    if wanted.is_some() && records.is_empty() {
+    if filter.wanted.is_some() && records.is_empty() {
         return Err(unknown().into());
     }
     records.sort_unstable_by(|a, b| {
@@ -610,7 +661,7 @@ pub async fn list_records(call: &mut Call<'_>) -> ToolResult<Answer> {
         .iter()
         .filter_map(|row| {
             let handle = row["id"].as_str()?;
-            backing.get(handle).map(|(id, _, _)| (handle.to_owned(), *id))
+            backing.get(handle).map(|(id, _)| (handle.to_owned(), *id))
         })
         .collect();
 
