@@ -1382,6 +1382,81 @@ async fn one_signers_keyless_card_with_an_identical_relative_is_a_duplicate() ->
     Ok(())
 }
 
+/// A file of two cards corrects a shared relative: the first card, from the relative's issuer, waits
+/// for a person, and the second card, under another Patient identifier, holds the same corrected
+/// relative and is skipped while that item is open. Once the correction is approved, a replay of the
+/// second card alone is a duplicate of the file's own correction, as in v1.0.4, where approving moved
+/// the relative's source to this file. It never adds a second relative.
+#[tokio::test]
+async fn replaying_a_card_after_its_files_correction_was_approved_adds_no_second_relative() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let first_card = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, family_card("1951"))))
+    );
+    let first = import_text(&mut tx, &env, &profile, port, &first_card, None).await?;
+    assert_eq!(
+        (first.summary.accepted, first.summary.queued),
+        (1, 0),
+        "{:?}",
+        first.summary
+    );
+    let link = ownhealth_core::family::list(&mut tx, profile.id, true)
+        .await?
+        .pop()
+        .expect("the first card's relative");
+    assert!(link.ancestor_id.is_some(), "the card shares its relative");
+
+    let mut other_key = family_card("1960");
+    other_key["entry"][0]["resource"]["identifier"][0]["value"] = json!("synthetic-alex-registry");
+    let second_card = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-20), None, other_key)))
+    );
+    let file = format!(
+        "shc:/{} {second_card}",
+        digits(&card(&k, &payload_of(ISS, day(-20), None, family_card("1960"))))
+    );
+    let corrected = import_text(&mut tx, &env, &profile, port, &file, None).await?;
+    assert_ne!(corrected.document_id, first.document_id);
+    assert_eq!(
+        (corrected.summary.accepted, corrected.summary.queued),
+        (0, 1),
+        "{:?}",
+        corrected.summary
+    );
+    assert_eq!(supersedes(&mut tx, corrected.document_id).await?, vec![json!(link.id)]);
+    let held: uuid::Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
+        .bind(corrected.document_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    ownhealth_core::review::accept(&mut tx, held, fam.user("alex"), None).await?;
+    let approved = ownhealth_core::family::list(&mut tx, profile.id, true).await?;
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0].death_date.as_deref(), Some("1960"));
+
+    let replay = import_text(&mut tx, &env, &profile, port, &second_card, None).await?;
+    assert_eq!(replay.document_id, corrected.document_id);
+    assert_eq!(
+        (replay.summary.accepted, replay.summary.queued),
+        (0, 0),
+        "{:?}",
+        replay.summary
+    );
+    let relatives = ownhealth_core::family::list(&mut tx, profile.id, true).await?;
+    assert_eq!(
+        relatives.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![link.id],
+        "the replay added a relative"
+    );
+    Ok(())
+}
+
 /// The database as migration 1391 left the rows of SMART Health Card files (this branch adds no column
 /// or table for them: each card's resources keep the issuer key v1.0.4 gave them, the unsigned key
 /// of the bundle, and the document keeps the flag of its last card), then the upgrade: migration

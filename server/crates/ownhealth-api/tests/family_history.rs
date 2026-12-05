@@ -2045,6 +2045,10 @@ async fn a_non_editor_can_move_and_reimport_a_fhir_bundle_without_duplicating_an
     let (doc, existing) = fhir_bundle_shared_with_lucia(&a).await?;
     let target = a.family.profile("lucia");
     match_fhir_patient(&a, target).await?;
+    // Another file from the same issuer, with the same relative, that Lucía uploads after the move.
+    let mut tx = a.db.pool.begin().await?;
+    let fresh = copy_family_bundle(&a, &mut tx, doc, target, |_| {}).await?;
+    tx.commit().await?;
     assign_family_bundle(&a, "sam", doc, "lucia").await?;
     let moved = family::list(&mut *a.db.pool.acquire().await?, target, true).await?;
     assert_eq!(moved.len(), 1);
@@ -2059,6 +2063,17 @@ async fn a_non_editor_can_move_and_reimport_a_fhir_bundle_without_duplicating_an
     assert_eq!(rows.len(), 1, "{summary:?}");
     assert_eq!((rows[0].id, rows[0].ancestor_id), (existing.id, existing.ancestor_id));
     assert_eq!(summary.reasons.get("duplicate"), Some(&1));
+
+    // The settled move keeps Lucía's link manual, yet the issuer's later file still finds it.
+    let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &a.rt.blobs, fresh).await?;
+    let rows = family::list(&mut tx, target, true).await?;
+    assert_eq!(rows.len(), 1, "{summary:?}");
+    assert_eq!((rows[0].id, rows[0].ancestor_id), (existing.id, existing.ancestor_id));
+    assert_eq!(
+        (summary.accepted, summary.queued, summary.reasons.get("duplicate")),
+        (0, 0, Some(&1)),
+        "{summary:?}"
+    );
     Ok(())
 }
 

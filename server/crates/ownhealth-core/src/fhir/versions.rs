@@ -59,19 +59,33 @@ pub async fn resource_versions(
         ""
     };
     let row_lock = if lock { " for update of f" } else { "" };
-    // A shared relative compares with the resource it last received for this resource id from this
-    // version's issuer: the same document, or a document whose issuer is this version's. A correction
-    // that received nothing, or another issuer's resource, never stands in for it.
-    let (received_revision, revision_id, ancestor_id, sensitive, family_joins, available) =
-        if table == crate::family::TABLE {
-            (
-                "received_revision.received_fhir, ",
-                "ancestor_revision.id",
-                "ancestor.id",
-                "family_access.sensitive",
-                "join family_member_access family_access on family_access.id = f.id
+    // A shared relative's link keeps its first source, so the issuers it matches are those of every
+    // resource the relative received, each with its own source (v1.0.4 moved the fact's source to the
+    // last one instead). `incoming_revision` is the last resource received for this resource id from the
+    // incoming document or issuer (the v1.0.4 rule); when there is one, the version is the same issuer's
+    // and compares with it. Otherwise the version compares with the last resource its link's issuer
+    // sent. A correction that received nothing never stands in for either. A settled document move
+    // that reused a link leaves that link's source manual, so the move's document and resource id
+    // stand in for it.
+    let family = table == crate::family::TABLE;
+    let (received_revision, revision_id, ancestor_id, sensitive, family_joins, available) = if family {
+        (
+            "incoming_revision.received_fhir, received_revision.received_fhir, ",
+            "ancestor_revision.id",
+            "ancestor.id",
+            "family_access.sensitive",
+            "join family_member_access family_access on family_access.id = f.id
              left join family_ancestor ancestor on ancestor.id = f.ancestor_id
              left join family_ancestor_revision ancestor_revision on ancestor_revision.id = ancestor.revision_id
+             left join lateral (
+                select rr.received_fhir from family_ancestor_revision rr
+                join src rs on rs.id = rr.received_src_id
+                left join document rd on rd.id = rs.document_id
+                where rr.ancestor_id = ancestor.id and rr.received_fhir is not null
+                  and rs.kind = 'fhir_import' and rs.import_ref like $2
+                  and (rs.document_id = $3 or (cast($4 as text) is not null and rd.flags->>'fhir_issuer' = $4))
+                order by rr.recorded_at desc, rr.id desc limit 1
+             ) incoming_revision on true
              left join lateral (
                 select rr.received_fhir from family_ancestor_revision rr
                 join src rs on rs.id = rr.received_src_id
@@ -81,19 +95,37 @@ pub async fn resource_versions(
                        or (d.flags->>'fhir_issuer' is not null
                            and rd.flags->>'fhir_issuer' = d.flags->>'fhir_issuer'))
                 order by rr.recorded_at desc, rr.id desc limit 1
-             ) received_revision on true",
-                "and not family_access.unavailable",
-            )
-        } else {
-            ("", "null::uuid", "null::uuid", "cardinality(f.sensitivity) > 0", "", "")
-        };
+             ) received_revision on true
+             left join lateral (
+                select bool_or(coalesce(mv.document_id = $3
+                               or (cast($4 as text) is not null and md.flags->>'fhir_issuer' = $4), false))
+                    as same_issuer
+                from family_ancestor_document_move mv join document md on md.id = mv.document_id
+                where mv.ancestor_id = ancestor.id and not mv.pending and mv.import_ref like $2
+                  and md.profile_id = f.profile_id and md.status = 'active'
+             ) settled_move on true",
+            "and not family_access.unavailable",
+        )
+    } else {
+        ("", "null::uuid", "null::uuid", "cardinality(f.sensitivity) > 0", "", "")
+    };
+    // For every other table these render the v1.0.4 predicates unchanged.
+    let (also_same_issuer, fhir_kind, fhir_ref) = if family {
+        (
+            " or incoming_revision.received_fhir is not null or settled_move.same_issuer",
+            "(s.kind = 'fhir_import' or settled_move.same_issuer is not null)",
+            "(s.import_ref like $2 or settled_move.same_issuer is not null)",
+        )
+    } else {
+        ("", "s.kind = 'fhir_import'", "s.import_ref like $2")
+    };
     // An accepted review item already keeps the received version and links it to the
     // fact it created. Use that snapshot even if approval rewrote the projected FHIR.
     // Imports without a review snapshot retain the stored-FHIR comparison.
     let sql = format!(
         "select f.id, coalesce(coalesce({received_revision}nullif(received.data->'fhir', 'null'::jsonb), f.fhir) = $5
                   {same_medicine}, false) as same_json,
-         coalesce(s.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4), false)
+         coalesce(s.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4){also_same_issuer}, false)
             as same_issuer,
          s.document_id, {sensitive} as sensitive, {category} as category, {revision_id} as ancestor_revision,
          {ancestor_id} as ancestor_id
@@ -107,8 +139,8 @@ pub async fn resource_versions(
               and r.payload->'src'->>'import_ref' = s.import_ref and f.id = any(r.result_ids)
             limit 1
          ) received on true
-         where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ('current', 'provisional')
-            and s.import_ref like $2 {available}
+         where f.profile_id = $1 and {fhir_kind} and f.status in ('current', 'provisional')
+            and {fhir_ref} {available}
          order by f.recorded_at desc, f.id{row_lock}"
     );
     let mut query = sqlx::query_as(AssertSqlSafe(sql.as_str()))
