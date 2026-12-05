@@ -1195,30 +1195,6 @@ async fn two_forms_of_one_card_stored_at_once_share_a_document() -> R {
     Ok(())
 }
 
-const ISS_B: &str = "https://issuer.labsur.example";
-const HOST_B: &str = "issuer.labsur.example";
-
-/// Issuer `ISS` on loopback `port` and `ISS_B` on `port_b`.
-fn two_issuers(port: u16, port_b: u16) -> impl Fn(&str) -> (String, Egress) + Send + Sync {
-    move |url: &str| {
-        let local = |rest: &str, port: u16| {
-            (
-                format!("http://127.0.0.1:{port}{rest}"),
-                Egress {
-                    allow_private: true,
-                    https_only: false,
-                    ..Egress::connector()
-                },
-            )
-        };
-        match (url.strip_prefix(ISS), url.strip_prefix(ISS_B)) {
-            (Some(rest), _) => local(rest, port),
-            (_, Some(rest)) => local(rest, port_b),
-            _ => shc::public(url),
-        }
-    }
-}
-
 /// Alex's card with a shared grandfather who died in `died`. Both signers below write the same
 /// Patient identifier and the same FamilyMemberHistory id.
 fn family_card(died: &str) -> Value {
@@ -1234,108 +1210,6 @@ fn family_card(died: &str) -> Value {
     ]})
 }
 
-/// Two verified cards from two signers that reuse one Patient identifier and one resource id are
-/// two issuers: the second card never corrects the relative the first card shared. An unsigned FHIR
-/// file with the same identifier and id proves no signer, so it never matches the card either. A
-/// repeat of the first card stays a duplicate.
-#[tokio::test]
-async fn two_signers_reusing_a_patient_identifier_and_resource_id_never_change_each_others_relative() -> R {
-    let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
-    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
-    let (k, k_b) = (test_key(7), test_key(9));
-    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
-    let (port_b, _) = site(json!({"keys": [k_b.jwk]}), None).await?;
-    let route = two_issuers(port, port_b);
-    let approved = [HOST.to_string(), HOST_B.to_string()];
-    let receive = async |tx: &mut sqlx::PgConnection, text: &str| -> anyhow::Result<shc::Imported> {
-        let input = shc::read(text.as_bytes())?;
-        let received = Received {
-            bytes: text.as_bytes(),
-            filename: None,
-            input: &input,
-            approved: &approved,
-        };
-        match shc::receive(tx, &env.blobs, &profile, &received, &route, now()).await? {
-            Outcome::Imported(got) => Ok(got),
-            other => anyhow::bail!("not imported: {other:?}"),
-        }
-    };
-    let card_a = format!(
-        "shc:/{}",
-        digits(&card(&k, &payload_of(ISS, day(-30), None, family_card("1951"))))
-    );
-    let first = receive(&mut tx, &card_a).await?;
-    assert_eq!(first.cards[0].iss, ISS);
-    assert_eq!(
-        (first.summary.accepted, first.summary.queued),
-        (1, 0),
-        "{:?}",
-        first.summary
-    );
-    let link = ownhealth_core::family::list(&mut tx, profile.id, true)
-        .await?
-        .pop()
-        .expect("the first card's relative");
-    assert!(link.ancestor_id.is_some(), "the card shares its relative");
-
-    let card_b = format!(
-        "shc:/{}",
-        digits(&card(&k_b, &payload_of(ISS_B, day(-20), None, family_card("1960"))))
-    );
-    let second = receive(&mut tx, &card_b).await?;
-    assert_eq!(second.cards[0].iss, ISS_B);
-    let supersedes: Vec<Value> =
-        sqlx::query_scalar("select payload->'supersedes' from review_item where document_id = $1 and status = 'open'")
-            .bind(second.document_id)
-            .fetch_all(&mut *tx)
-            .await?;
-    assert!(
-        !supersedes.contains(&json!(link.id)),
-        "the second signer's card would correct the first signer's relative: {:?}",
-        second.summary
-    );
-
-    let unsigned = serde_json::to_vec(&family_card("1970"))?;
-    let file = common::store_doc(
-        &mut tx,
-        &env.blobs,
-        &fam,
-        "alex",
-        &unsigned,
-        "unsigned.json",
-        "application/fhir+json",
-    )
-    .await?;
-    let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &env.blobs, file).await?;
-    let supersedes: Vec<Value> =
-        sqlx::query_scalar("select payload->'supersedes' from review_item where document_id = $1 and status = 'open'")
-            .bind(file)
-            .fetch_all(&mut *tx)
-            .await?;
-    assert!(
-        !supersedes.contains(&json!(link.id)),
-        "an unsigned file would correct the signed card's relative: {summary:?}"
-    );
-
-    let unchanged = ownhealth_core::family::get(&mut tx, link.id)
-        .await?
-        .expect("the first card's relative");
-    assert_eq!(unchanged.ancestor_revision, link.ancestor_revision);
-    assert_eq!(unchanged.death_date.as_deref(), Some("1951"));
-
-    let repeat = receive(&mut tx, &card_a).await?;
-    assert_eq!(repeat.document_id, first.document_id);
-    assert_eq!(
-        (repeat.summary.accepted, repeat.summary.queued),
-        (0, 0),
-        "{:?}",
-        repeat.summary
-    );
-    Ok(())
-}
-
 /// [`family_card`] whose bundle names no Patient identifier, Patient id or server address: nothing
 /// in it says whose resources these are.
 fn keyless_family_card(died: &str) -> Value {
@@ -1348,8 +1222,8 @@ fn keyless_family_card(died: &str) -> Value {
 }
 
 /// `bundle` with its relative kept on the profile instead of shared. Shared relatives (migration
-/// 1381) ship in the same release as 1393, so a database 1393 upgrades holds none: an upgrade
-/// fixture holds a profile's own relative, which keeps the resource it received with its source.
+/// 1381) ship in this release, so a database at migration 1391 holds none: an upgrade fixture holds a
+/// profile's own relative.
 fn unshared(mut bundle: Value) -> Value {
     bundle["entry"][1]["resource"]
         .as_object_mut()
@@ -1434,11 +1308,12 @@ async fn one_signers_cards_without_a_patient_key_never_change_each_others_relati
     Ok(())
 }
 
-/// Two of one signer's cards whose bundles say nothing about whose resources they are can hold the
-/// same relative JSON about two people. The second card's relative is never dropped as a copy of the
-/// first card's: a person decides. A repeat of the first card is still a duplicate.
+/// Two of one signer's cards whose bundles say nothing about whose resources they are, holding the
+/// same relative JSON: as in v1.0.4, the second card's relative is a copy of the first card's and is
+/// skipped. It never waits in review and never becomes a second relative. A repeat of the first card
+/// is still a duplicate.
 #[tokio::test]
-async fn one_signers_keyless_cards_with_identical_relatives_send_the_second_to_review() -> R {
+async fn one_signers_keyless_card_with_an_identical_relative_is_a_duplicate() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -1480,23 +1355,20 @@ async fn one_signers_keyless_cards_with_identical_relatives_send_the_second_to_r
     let second = receive(&mut tx, &card_b).await?;
     assert_ne!(second.document_id, first.document_id);
     assert_eq!(
-        (second.summary.accepted, second.summary.queued),
-        (0, 1),
-        "the second card's relative was dropped as a copy: {:?}",
+        (
+            second.summary.accepted,
+            second.summary.queued,
+            second.summary.reasons.get("duplicate").copied()
+        ),
+        (0, 0, Some(1)),
+        "{:?}",
         second.summary
     );
-    let held: Vec<Value> =
-        sqlx::query_scalar("select payload from review_item where document_id = $1 and status = 'open'")
-            .bind(second.document_id)
-            .fetch_all(&mut *tx)
-            .await?;
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert!(held[0]["supersedes"].is_null(), "{}", held[0]);
-    let checks = held[0]["checks"].as_array().cloned().unwrap_or_default();
-    assert!(
-        checks.iter().any(|c| c["name"] == "issuer_unknown" && c["ok"] == false),
-        "{checks:?}"
-    );
+    let open: i64 = sqlx::query_scalar("select count(*) from review_item where document_id = $1 and status = 'open'")
+        .bind(second.document_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(open, 0);
     assert_eq!(ownhealth_core::family::list(&mut tx, profile.id, true).await?.len(), 1);
 
     let repeat = receive(&mut tx, &card_a).await?;
@@ -1510,24 +1382,13 @@ async fn one_signers_keyless_cards_with_identical_relatives_send_the_second_to_r
     Ok(())
 }
 
-/// The database as migration 1391 left it (no bundle issuers, no received sources), then the upgrade.
-/// `doc`'s `fhir_issuer` flag is set first to what a release before 1393 stored: the unsigned key of
-/// `bundle`, its last card's bundle.
-async fn upgrade_from_1391(pool: &sqlx::PgPool, doc: uuid::Uuid, bundle: &Value) -> R {
-    let entries = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(bundle)?, false)?.entries;
-    sqlx::query(
-        "update document set flags = flags || jsonb_build_object('fhir_issuer', cast($1 as text)) where id = $2",
-    )
-    .bind(ownhealth_ingest_structured::fhir::issuer_key(&entries))
-    .bind(doc)
-    .execute(pool)
-    .await?;
+/// The database as migration 1391 left the rows of SMART Health Card files (this branch adds no column
+/// or table for them: each card's resources keep the issuer key v1.0.4 gave them, the unsigned key
+/// of the bundle, and the document keeps the flag of its last card), then the upgrade: migration
+/// 1393 applied again on top.
+async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
     sqlx::raw_sql(
-        "drop function if exists fhir_source_issuer(uuid, text);
-         drop function if exists fhir_same_bundle(uuid, text, text);
-         drop function if exists fhir_legacy_card_issuer(uuid, text);
-         drop table fhir_bundle_issuer;
-         alter table family_ancestor_revision drop column received_src_id;
+        "alter table family_ancestor_revision drop column received_src_id;
          delete from schema_migrations where version = 1393",
     )
     .execute(pool)
@@ -1548,12 +1409,12 @@ async fn supersedes(conn: &mut sqlx::PgConnection, doc: uuid::Uuid) -> anyhow::R
     .await?)
 }
 
-/// v1.0.0 to v1.0.2 approvals could replace a fact's stored resource and keep its `import_ref`. A
-/// card stored before migration 1393 has no recorded issuer, and the upgrade reads nothing back from
-/// that edited resource: another card of the same signer whose relative's id is the edited one's is
-/// never taken for a new version of it.
+/// A SMART Health Card file stored at migration 1391 keeps the issuer v1.0.4 gave it through the
+/// upgrade: its document's flag, the unsigned key of its last card. A card from the same signer and
+/// Patient identifier with a changed relative waits for a person and names the relative it would
+/// replace. The same file again is the same document: a duplicate.
 #[tokio::test]
-async fn an_edited_relative_of_a_card_stored_before_1393_never_takes_another_cards_change() -> R {
+async fn a_card_file_keeps_its_issuer_through_the_upgrade_and_its_replay_is_a_duplicate() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -1575,98 +1436,17 @@ async fn an_edited_relative_of_a_card_stored_before_1393_never_takes_another_car
             other => anyhow::bail!("not imported: {other:?}"),
         }
     };
-    let relative_card = |died: &str, id: &str| {
-        let mut bundle = unshared(family_card(died));
-        bundle["entry"][1]["resource"]["id"] = json!(id);
-        bundle
-    };
-    let bundle_a = relative_card("1951", "synthetic/FamilyMemberHistory/edited");
-    let card_a = format!(
-        "shc:/{}",
-        digits(&card(&k, &payload_of(ISS, day(-30), None, bundle_a.clone())))
-    );
-    let first = receive(&mut tx, &card_a).await?;
-    assert_eq!(
-        (first.summary.accepted, first.summary.queued),
-        (1, 0),
-        "{:?}",
-        first.summary
-    );
-    let link = ownhealth_core::family::list(&mut tx, profile.id, true)
-        .await?
-        .pop()
-        .expect("the card's relative");
-    // What such an approval left: the person's resource, with another id, under the card's reference.
-    sqlx::raw_sql("alter table family_member disable trigger family_member_lifecycle")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("update family_member set fhir = jsonb_set(fhir, '{id}', '\"edited\"') where id = $1")
-        .bind(link.id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::raw_sql("alter table family_member enable trigger family_member_lifecycle")
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    upgrade_from_1391(&env.db.pool, first.document_id, &bundle_a).await?;
-
-    let mut tx = env.tx().await?;
-    let card_b = format!(
-        "shc:/{}",
-        digits(&card(
-            &k,
-            &payload_of(ISS, day(-20), None, relative_card("1960", "edited"))
-        ))
-    );
-    let second = receive(&mut tx, &card_b).await?;
-    assert_ne!(second.document_id, first.document_id);
-    assert!(
-        !supersedes(&mut tx, second.document_id).await?.contains(&json!(link.id)),
-        "another card would replace the edited relative: {:?}",
-        second.summary
-    );
-    let unchanged = ownhealth_core::family::get(&mut tx, link.id)
-        .await?
-        .expect("the edited relative");
-    assert_eq!(unchanged.death_date.as_deref(), Some("1951"));
-    assert_eq!(unchanged.status, "current");
-    Ok(())
-}
-
-/// A SMART Health Card file stored before migration 1393 can hold cards from several issuers, and its
-/// document names only one issuer key: its cards' issuer is unknown. A card from the same signer
-/// with a changed relative waits for a person with no target. The same file again is the same
-/// bundles of the same document: a duplicate.
-#[tokio::test]
-async fn a_card_file_stored_before_1393_has_unknown_issuers_and_its_replay_is_a_duplicate() -> R {
-    let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
-    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
-    let k = test_key(7);
-    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
-    let route = local(port);
-    let approved = [HOST.to_string()];
-    let receive = async |tx: &mut sqlx::PgConnection, text: &str| -> anyhow::Result<shc::Imported> {
-        let input = shc::read(text.as_bytes())?;
-        let received = Received {
-            bytes: text.as_bytes(),
-            filename: None,
-            input: &input,
-            approved: &approved,
-        };
-        match shc::receive(tx, &env.blobs, &profile, &received, &route, now()).await? {
-            Outcome::Imported(got) => Ok(got),
-            other => anyhow::bail!("not imported: {other:?}"),
-        }
-    };
+    // The second card names the same Patient identifier, so the document's flag (its last card's
+    // key) is also the relative's card's key, as in a file one issuer wrote about one person.
+    let mut vaccination = bundle();
+    vaccination["entry"][0] = family_card("1951")["entry"][0].clone();
     let file = format!(
         "shc:/{} shc:/{}",
         digits(&card(
             &k,
             &payload_of(ISS, day(-30), None, unshared(family_card("1951")))
         )),
-        digits(&card(&k, &payload(ISS, day(-30), None)))
+        digits(&card(&k, &payload_of(ISS, day(-30), None, vaccination)))
     );
     let first = receive(&mut tx, &file).await?;
     assert_eq!(first.summary.queued, 0, "{:?}", first.summary);
@@ -1675,7 +1455,7 @@ async fn a_card_file_stored_before_1393_has_unknown_issuers_and_its_replay_is_a_
         .pop()
         .expect("the first card's relative");
     tx.commit().await?;
-    upgrade_from_1391(&env.db.pool, first.document_id, &bundle()).await?;
+    upgrade_from_1391(&env.db.pool).await?;
 
     let mut tx = env.tx().await?;
     let changed = format!(
@@ -1692,7 +1472,7 @@ async fn a_card_file_stored_before_1393_has_unknown_issuers_and_its_replay_is_a_
         "{:?}",
         second.summary
     );
-    assert_eq!(supersedes(&mut tx, second.document_id).await?, vec![Value::Null]);
+    assert_eq!(supersedes(&mut tx, second.document_id).await?, vec![json!(link.id)]);
     let unchanged = ownhealth_core::family::get(&mut tx, link.id)
         .await?
         .expect("the first card's relative");
@@ -1725,40 +1505,70 @@ fn condition_card(status: &str) -> Value {
     ]})
 }
 
-/// A card file imported before migration 1393 holds two cards with one Patient identifier: its
-/// Condition's signer was never recorded. The release took a later card with that identifier for
-/// the same issuer, and a changed Condition waited for a person. After the upgrade it still waits,
-/// with no target, and the Condition stays the one current fact.
-#[tokio::test]
-async fn a_corrected_card_after_the_upgrade_waits_for_a_person_instead_of_adding_a_second_condition() -> R {
-    let env = Env::new().await?;
+/// The Conditions of `profile` that are current, as their clinical status codes, and the id of each.
+async fn current_conditions(
+    conn: &mut sqlx::PgConnection,
+    profile: uuid::Uuid,
+) -> anyhow::Result<Vec<(uuid::Uuid, String)>> {
+    Ok(sqlx::query_as(
+        "select c.id, c.fhir#>>'{clinicalStatus,coding,0,code}' from condition c
+         where c.profile_id = $1 and c.status = 'current' order by c.recorded_at, c.id",
+    )
+    .bind(profile)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Import `cards`, the first a Condition card from `k` and the second a vaccination card with the
+/// same Patient identifier, as one file, then upgrade the database from migration 1391.
+async fn stored_condition_file(
+    env: &Env,
+    profile: &ownhealth_core::access::Profile,
+    k: &TestKey,
+    port: u16,
+) -> anyhow::Result<(shc::Imported, String, uuid::Uuid)> {
     let mut tx = env.tx().await?;
-    let profile = alex(&mut tx).await?;
-    let k = test_key(7);
-    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
     let mut vaccination = bundle();
     vaccination["entry"][0] = condition_card("active")["entry"][0].clone();
-    let file = format!(
-        "shc:/{} shc:/{}",
-        digits(&card(&k, &payload_of(ISS, day(-30), None, condition_card("active")))),
-        digits(&card(&k, &payload_of(ISS, day(-30), None, vaccination.clone())))
+    let vaccination_card = format!(
+        "shc:/{}",
+        digits(&card(k, &payload_of(ISS, day(-30), None, vaccination)))
     );
-    let first = import_text(&mut tx, &env, &profile, port, &file, None).await?;
+    let file = format!(
+        "shc:/{} {vaccination_card}",
+        digits(&card(k, &payload_of(ISS, day(-30), None, condition_card("active"))))
+    );
+    let first = import_text(&mut tx, env, profile, port, &file, None).await?;
     assert_eq!(
         (first.summary.accepted, first.summary.queued),
         (2, 0),
         "{:?}",
         first.summary
     );
+    let original = current_conditions(&mut tx, profile.id).await?;
+    assert_eq!(original.len(), 1);
     tx.commit().await?;
-    upgrade_from_1391(&env.db.pool, first.document_id, &vaccination).await?;
+    upgrade_from_1391(&env.db.pool).await?;
+    Ok((first, vaccination_card, original[0].0))
+}
 
+/// A held correction of a card's Condition, then its approval: the correction names the Condition it
+/// replaces, and approving it leaves one current Condition, the corrected one, as in v1.0.4.
+async fn correct_and_approve(
+    env: &Env,
+    fam: &ownhealth_core::demo::Family,
+    profile: &ownhealth_core::access::Profile,
+    k: &TestKey,
+    port: u16,
+    first: &shc::Imported,
+    original: uuid::Uuid,
+) -> R {
     let mut tx = env.tx().await?;
     let corrected = format!(
         "shc:/{}",
-        digits(&card(&k, &payload_of(ISS, day(-20), None, condition_card("resolved"))))
+        digits(&card(k, &payload_of(ISS, day(-20), None, condition_card("resolved"))))
     );
-    let second = import_text(&mut tx, &env, &profile, port, &corrected, None).await?;
+    let second = import_text(&mut tx, env, profile, port, &corrected, None).await?;
     assert_ne!(second.document_id, first.document_id);
     assert_eq!(
         (second.summary.accepted, second.summary.queued),
@@ -1766,22 +1576,69 @@ async fn a_corrected_card_after_the_upgrade_waits_for_a_person_instead_of_adding
         "{:?}",
         second.summary
     );
-    assert_eq!(supersedes(&mut tx, second.document_id).await?, vec![Value::Null]);
-    let current: Vec<String> = sqlx::query_scalar(
-        "select c.fhir#>>'{clinicalStatus,coding,0,code}' from condition c
-         where c.profile_id = $1 and c.status = 'current'",
-    )
-    .bind(profile.id)
-    .fetch_all(&mut *tx)
-    .await?;
-    assert_eq!(current, vec!["active".to_string()]);
+    assert_eq!(supersedes(&mut tx, second.document_id).await?, vec![json!(original)]);
+    let held: uuid::Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
+        .bind(second.document_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    ownhealth_core::review::accept(&mut tx, held, fam.user("alex"), None).await?;
+    let current = current_conditions(&mut tx, profile.id).await?;
+    assert_eq!(
+        current.iter().map(|(_, status)| status.as_str()).collect::<Vec<_>>(),
+        vec!["resolved"],
+        "approving the correction left {current:?}"
+    );
+    assert_ne!(current[0].0, original);
     Ok(())
 }
 
-/// A card file imported before migration 1393 left its Condition waiting in review (the card named
-/// another person). The release skipped a later card with the same Patient identifier and Condition
-/// id while that item was open, and so does the upgrade: no current Condition appears beside the
-/// waiting one.
+/// A card file stored at migration 1391 holds two cards with one Patient identifier. After the
+/// upgrade, a later card from the same signer with the Condition changed waits for a person and names
+/// the Condition it replaces, and approving it leaves one current Condition, as in v1.0.4.
+#[tokio::test]
+async fn a_corrected_card_after_the_upgrade_replaces_the_condition_when_approved() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    tx.commit().await?;
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let (first, _, original) = stored_condition_file(&env, &profile, &k, port).await?;
+    correct_and_approve(&env, &fam, &profile, &k, port, &first, original).await
+}
+
+/// Replaying one card of a file stored at migration 1391 reuses the file's document, as in v1.0.4.
+/// The other card's Condition still matches a later correction: it waits for a person, names the
+/// Condition it replaces, and approving it leaves one current Condition.
+#[tokio::test]
+async fn replaying_one_card_of_a_stored_file_keeps_the_other_cards_condition_matched() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    tx.commit().await?;
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let (first, vaccination_card, original) = stored_condition_file(&env, &profile, &k, port).await?;
+
+    let mut tx = env.tx().await?;
+    let replay = import_text(&mut tx, &env, &profile, port, &vaccination_card, None).await?;
+    assert_eq!(replay.document_id, first.document_id);
+    assert_eq!(
+        (replay.summary.accepted, replay.summary.queued),
+        (0, 0),
+        "{:?}",
+        replay.summary
+    );
+    tx.commit().await?;
+    correct_and_approve(&env, &fam, &profile, &k, port, &first, original).await
+}
+
+/// A card file stored at migration 1391 left its Condition waiting in review (the card named another
+/// person). v1.0.4 skipped a later card with the same Patient identifier and Condition id while that
+/// item was open, and so does the upgraded database: no current Condition appears beside the waiting
+/// one.
 #[tokio::test]
 async fn a_card_after_the_upgrade_never_adds_a_condition_a_card_stored_before_still_has_waiting() -> R {
     let env = Env::new().await?;
@@ -1806,7 +1663,7 @@ async fn a_card_after_the_upgrade_never_adds_a_condition_a_card_stored_before_st
         first.summary
     );
     tx.commit().await?;
-    upgrade_from_1391(&env.db.pool, first.document_id, &vaccination).await?;
+    upgrade_from_1391(&env.db.pool).await?;
 
     let mut tx = env.tx().await?;
     let corrected = format!(
