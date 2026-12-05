@@ -1457,13 +1457,73 @@ async fn replaying_a_card_after_its_files_correction_was_approved_adds_no_second
     Ok(())
 }
 
+/// A card file whose first card shares a relative and whose second card, a vaccination, names another
+/// Patient identifier: the document keeps the second card's issuer key. Replaying the second card
+/// alone reuses the file's document. A later card from the first card's issuer with the relative
+/// changed still matches the relative the first card shared: it waits for a person and names that
+/// relative, as a later file of the issuer does in v1.0.4. It never adds a second relative.
+#[tokio::test]
+async fn a_later_card_matches_the_relative_an_earlier_card_of_a_card_file_shared() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let mut vaccination = bundle();
+    vaccination["entry"][0] = family_card("1951")["entry"][0].clone();
+    vaccination["entry"][0]["resource"]["identifier"][0]["value"] = json!("synthetic-alex-registry");
+    let vaccination_card = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, vaccination)))
+    );
+    let file = format!(
+        "shc:/{} {vaccination_card}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, family_card("1951"))))
+    );
+    let first = import_text(&mut tx, &env, &profile, port, &file, None).await?;
+    assert_eq!(first.summary.queued, 0, "{:?}", first.summary);
+    let link = ownhealth_core::family::list(&mut tx, profile.id, true)
+        .await?
+        .pop()
+        .expect("the first card's relative");
+    assert!(link.ancestor_id.is_some(), "the card shares its relative");
+
+    let replay = import_text(&mut tx, &env, &profile, port, &vaccination_card, None).await?;
+    assert_eq!(replay.document_id, first.document_id);
+    assert_eq!(
+        (replay.summary.accepted, replay.summary.queued),
+        (0, 0),
+        "{:?}",
+        replay.summary
+    );
+
+    let changed = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-20), None, family_card("1960"))))
+    );
+    let later = import_text(&mut tx, &env, &profile, port, &changed, None).await?;
+    assert_ne!(later.document_id, first.document_id);
+    assert_eq!(
+        (later.summary.accepted, later.summary.queued),
+        (0, 1),
+        "{:?}",
+        later.summary
+    );
+    assert_eq!(supersedes(&mut tx, later.document_id).await?, vec![json!(link.id)]);
+    let relatives = ownhealth_core::family::list(&mut tx, profile.id, true).await?;
+    assert_eq!(relatives.iter().map(|row| row.id).collect::<Vec<_>>(), vec![link.id]);
+    Ok(())
+}
+
 /// The database as migration 1391 left the rows of SMART Health Card files (this branch adds no column
 /// or table for them: each card's resources keep the issuer key v1.0.4 gave them, the unsigned key
 /// of the bundle, and the document keeps the flag of its last card), then the upgrade: migration
 /// 1393 applied again on top.
 async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
     sqlx::raw_sql(
-        "alter table family_ancestor_revision drop column received_src_id;
+        "alter table family_ancestor_revision
+             drop column received_src_id, drop column received_member_id, drop column received_issuer;
          delete from schema_migrations where version = 1393",
     )
     .execute(pool)
