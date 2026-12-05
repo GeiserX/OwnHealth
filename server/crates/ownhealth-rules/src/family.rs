@@ -1316,7 +1316,15 @@ mod shared_history_tests {
         let mut member = MemberIn::new(alex, "GGRFTH");
         member.deceased = true;
         for _ in 0..4 {
-            ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
+            ancestors::create(
+                &mut conn,
+                &member,
+                &src,
+                "person",
+                Some(actor),
+                ancestors::ReceivedIssuer::File,
+            )
+            .await?;
         }
 
         let mut tx = db.pool.begin().await?;
@@ -1347,7 +1355,15 @@ mod shared_history_tests {
         let mut member = MemberIn::new(sam, "GGRFTH");
         member.deceased = true;
         member.sensitivity.push("mental_health".into());
-        let added = ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
+        let added = ancestors::create(
+            &mut conn,
+            &member,
+            &src,
+            "person",
+            Some(actor),
+            ancestors::ReceivedIssuer::File,
+        )
+        .await?;
         let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
         ancestors::link_descendant(&mut conn, &shared, alex, "GGRFTH", true, actor, &src).await?;
         let link = family::list(&mut conn, alex, true)

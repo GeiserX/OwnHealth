@@ -31,7 +31,7 @@ use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept};
 use ownhealth_core::access::{Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
-use ownhealth_core::family::{self, MemberIn};
+use ownhealth_core::family::{self, MemberIn, ancestors::ReceivedIssuer};
 use ownhealth_core::fhir::versions::{
     ResourceIdentity, ResourceVersion, Version, lock_versions, reference_pattern, resource_versions,
     reviewed_move_version, reviewed_version,
@@ -1445,8 +1445,25 @@ impl Run<'_> {
                 self.skipped("duplicate");
                 return Ok(false);
             }
-            self.dedupe_versions(conn, family::TABLE, tail, &e.resource, None, &mut checks)
-                .await?
+            let mut found = Vec::new();
+            let (skip, previous) = self
+                .dedupe_versions(conn, family::TABLE, tail, &e.resource, None, &mut found)
+                .await?;
+            // A change against the moved relative's own link that only repeats what this file
+            // already sent that relative before it moved: the move hands it to this profile's link,
+            // never as a correction over what changed since.
+            let own = match (moved, &previous, member.fhir.as_ref()) {
+                (Some(ancestor), Some(version), Some(resource)) if !skip && version.ancestor_id == Some(ancestor) => {
+                    family::ancestors::received_from_file(conn, ancestor, &src, resource).await?
+                }
+                _ => false,
+            };
+            if own {
+                (false, None)
+            } else {
+                checks.extend(found);
+                (skip, previous)
+            }
         } else {
             self.dedupe(conn, family::TABLE, tail, &e.resource, None, &mut checks)
                 .await?
@@ -1479,9 +1496,10 @@ impl Run<'_> {
                     .move_permission
                     .as_ref()
                     .map(|(permission, actor)| (permission, *actor));
-                commit_moved_family(conn, ancestor, member, src, "import", actor, None).await?;
+                commit_moved_family(conn, ancestor, member, src, "import", actor, None, ReceivedIssuer::File).await?;
             } else if shared {
-                family::ancestors::create(conn, member, &SrcRef::New(src), "import", None).await?;
+                family::ancestors::create(conn, member, &SrcRef::New(src), "import", None, ReceivedIssuer::File)
+                    .await?;
             } else {
                 family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
             }
@@ -1494,6 +1512,8 @@ impl Run<'_> {
             "src": serde_json::to_value(&src)?,
             "supersedes": previous.as_ref().map(|p| p.id),
             "supersedes_ancestor_revision": previous.and_then(|p| p.ancestor_revision),
+            // The card's own issuer key: a later card of the file replaces the document's key.
+            "issuer": self.issuer,
             "checks": serde_json::to_value(&checks)?,
             "identity": self.identity,
             "why_not": decision.why_not,
@@ -1694,6 +1714,7 @@ async fn move_permission(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_moved_family(
     conn: &mut PgConnection,
     ancestor: Uuid,
@@ -1702,6 +1723,7 @@ async fn commit_moved_family(
     accepted_by: &str,
     actor: Option<(&ownhealth_core::access::Permission, Uuid)>,
     received_before_edits: Option<&MemberIn>,
+    issuer: ReceivedIssuer<'_>,
 ) -> Result<Uuid> {
     if member.deceased
         && let Some(id) = family::ancestors::relink_document_move(
@@ -1712,6 +1734,7 @@ async fn commit_moved_family(
             accepted_by,
             actor,
             received_before_edits,
+            issuer,
         )
         .await?
     {
@@ -1721,7 +1744,7 @@ async fn commit_moved_family(
     let creator = if accepted_by == "person" { source.actor_id } else { None };
     let src = SrcRef::New(source);
     let committed = if member.deceased {
-        family::ancestors::create(conn, member, &src, accepted_by, creator).await?
+        family::ancestors::create(conn, member, &src, accepted_by, creator, issuer).await?
     } else {
         family::add(conn, member, &src, accepted_by, None, None).await?
     };
@@ -1743,6 +1766,11 @@ async fn accept_family_item(
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
     let payload = &item.payload;
+    // An item queued before its card's key was recorded stores the file's key, as it did before.
+    let issuer = match payload.get("issuer") {
+        Some(key) => ReceivedIssuer::Card(key.as_str()),
+        None => ReceivedIssuer::File,
+    };
     let mut data = payload
         .get("member")
         .and_then(Value::as_object)
@@ -1841,6 +1869,18 @@ async fn accept_family_item(
     } else {
         held_version(conn, item, user_id, family::TABLE, received_fhir, None, edited).await?
     };
+    // A change against the moved relative's own link that only repeats what this file already sent
+    // that relative before it moved: settle the move onto the link instead of correcting it, so the
+    // shared facts keep what changed since, and the reviewer's edits merge as a move review.
+    let version = match (version, moved, received_fhir) {
+        (Version::Changed(old), Some(ancestor), Some(resource))
+            if family::get(conn, old).await?.and_then(|row| row.ancestor_id) == Some(ancestor)
+                && family::ancestors::received_from_file(conn, ancestor, &source, resource).await? =>
+        {
+            Version::New
+        }
+        (version, _, _) => version,
+    };
     if let Some(ancestor) = moved
         && matches!(version, Version::New)
     {
@@ -1868,6 +1908,7 @@ async fn accept_family_item(
             "person",
             permission.as_ref().map(|p| (p, user_id)),
             received_before_edits.as_ref(),
+            issuer,
         )
         .await?;
         return Ok(vec![id]);
@@ -1920,7 +1961,8 @@ async fn accept_family_item(
                 if let Some(moved) = moved {
                     family::ancestors::lock(conn, &[moved]).await?;
                 }
-                family::ancestors::correct_from(conn, &row, &member, user_id, &src, "updated at the source").await?;
+                family::ancestors::correct_from(conn, &row, &member, user_id, &src, "updated at the source", issuer)
+                    .await?;
                 if let Some(ancestor) = moved {
                     family::ancestors::discard_document_move(conn, ancestor, &source).await?;
                 }
@@ -1944,7 +1986,7 @@ async fn accept_family_item(
                 fhir: received_fhir.cloned(),
                 ..member
             };
-            family::ancestors::create(conn, &member, &src, "person", Some(user_id)).await?
+            family::ancestors::create(conn, &member, &src, "person", Some(user_id), issuer).await?
         }
         Version::New => family::add(conn, &member, &src, "person", None, None).await?,
     };

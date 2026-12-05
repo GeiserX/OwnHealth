@@ -1641,6 +1641,7 @@ async fn a_repeat_compares_with_what_its_own_issuer_last_sent() -> R {
         actor,
         &SrcRef::New(source),
         "updated at the source",
+        ownhealth_core::family::ancestors::ReceivedIssuer::File,
     )
     .await?;
     let row = family::get(&mut tx, row.id).await?.expect("corrected relative");

@@ -674,7 +674,15 @@ async fn add(
             ));
         }
         let user = caller.0.user_id.ok_or_else(unknown)?;
-        let added = ancestors::create(&mut tx, &member, &source, "person", Some(user)).await?;
+        let added = ancestors::create(
+            &mut tx,
+            &member,
+            &source,
+            "person",
+            Some(user),
+            ancestors::ReceivedIssuer::File,
+        )
+        .await?;
         let ancestor = family::get(&mut tx, added.id)
             .await?
             .and_then(|row| row.ancestor_id)
@@ -743,14 +751,22 @@ async fn update(
         .to_string();
     if let Some(ancestor) = old.ancestor_id {
         let user = caller.0.user_id.ok_or_else(unknown)?;
-        ancestors::correct_from(&mut tx, &old, &member, user, &src(&caller.0, old.profile_id), &reason)
-            .await
-            .map_err(|error| match error {
-                ownhealth_core::Error::Lifecycle(message) if message == ancestors::SHARED_RELATIVE_CHANGED => {
-                    shared_relative_changed()
-                }
-                error => error.into(),
-            })?;
+        ancestors::correct_from(
+            &mut tx,
+            &old,
+            &member,
+            user,
+            &src(&caller.0, old.profile_id),
+            &reason,
+            ancestors::ReceivedIssuer::File,
+        )
+        .await
+        .map_err(|error| match error {
+            ownhealth_core::Error::Lifecycle(message) if message == ancestors::SHARED_RELATIVE_CHANGED => {
+                shared_relative_changed()
+            }
+            error => error.into(),
+        })?;
         ancestors::change_documents(
             &mut tx,
             &own,

@@ -1516,6 +1516,82 @@ async fn a_later_card_matches_the_relative_an_earlier_card_of_a_card_file_shared
     Ok(())
 }
 
+/// A card file whose first card corrects a shared relative and whose second card, a vaccination,
+/// names another Patient identifier: the correction waits for a person while the document takes the
+/// second card's issuer key. Approving it stores the first card's key with the resource it received,
+/// so a later file holding the same corrected card is a duplicate of the approved correction, as in
+/// v1.0.4. It never opens a second correction against the relative's older resource.
+#[tokio::test]
+async fn an_approved_correction_keeps_its_cards_issuer_when_a_later_card_replaces_the_files() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let first_card = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, family_card("1951"))))
+    );
+    let first = import_text(&mut tx, &env, &profile, port, &first_card, None).await?;
+    assert_eq!(
+        (first.summary.accepted, first.summary.queued),
+        (1, 0),
+        "{:?}",
+        first.summary
+    );
+    let link = ownhealth_core::family::list(&mut tx, profile.id, true)
+        .await?
+        .pop()
+        .expect("the first card's relative");
+
+    let mut vaccination = bundle();
+    vaccination["entry"][0] = family_card("1951")["entry"][0].clone();
+    vaccination["entry"][0]["resource"]["identifier"][0]["value"] = json!("synthetic-alex-registry");
+    let file = format!(
+        "shc:/{} shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-20), None, family_card("1960")))),
+        digits(&card(&k, &payload_of(ISS, day(-20), None, vaccination)))
+    );
+    let corrected = import_text(&mut tx, &env, &profile, port, &file, None).await?;
+    assert_eq!(corrected.summary.queued, 1, "{:?}", corrected.summary);
+    assert_eq!(supersedes(&mut tx, corrected.document_id).await?, vec![json!(link.id)]);
+    let held: uuid::Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and status = 'open' and payload->>'projection' = 'family_member'",
+    )
+    .bind(corrected.document_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    ownhealth_core::review::accept(&mut tx, held, fam.user("alex"), None).await?;
+    let keys: (Option<String>, Option<String>) = sqlx::query_as(
+        "select (select received_issuer from family_ancestor_revision r join src s on s.id = r.received_src_id
+                 where s.document_id = $1),
+                (select received_issuer from family_ancestor_revision r join src s on s.id = r.received_src_id
+                 where s.document_id = $2)",
+    )
+    .bind(first.document_id)
+    .bind(corrected.document_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(keys.1, keys.0, "the approved correction stored the later card's issuer");
+
+    let again = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-10), None, family_card("1960"))))
+    );
+    let later = import_text(&mut tx, &env, &profile, port, &again, None).await?;
+    assert_ne!(later.document_id, corrected.document_id);
+    assert_eq!(
+        (later.summary.accepted, later.summary.queued),
+        (0, 0),
+        "{:?}",
+        later.summary
+    );
+    let relatives = ownhealth_core::family::list(&mut tx, profile.id, true).await?;
+    assert_eq!(relatives.iter().map(|row| row.id).collect::<Vec<_>>(), vec![link.id]);
+    Ok(())
+}
+
 /// The database as migration 1391 left the rows of SMART Health Card files (this branch adds no column
 /// or table for them: each card's resources keep the issuer key v1.0.4 gave them, the unsigned key
 /// of the bundle, and the document keeps the flag of its last card), then the upgrade: migration

@@ -1709,9 +1709,16 @@ async fn a_card_that_corrected_a_shared_relative_cannot_move() -> R {
         profile_id: Some(alex),
         ..SrcIn::manual(Some(user))
     });
-    let link = family::ancestors::create(&mut conn, &relative, &manual, "person", Some(user))
-        .await?
-        .id;
+    let link = family::ancestors::create(
+        &mut conn,
+        &relative,
+        &manual,
+        "person",
+        Some(user),
+        ownhealth_core::family::ancestors::ReceivedIssuer::File,
+    )
+    .await?
+    .id;
     let link = family::get(&mut conn, link).await?.expect("shared link");
     let card = SrcRef::New(SrcIn {
         profile_id: Some(alex),
@@ -1720,7 +1727,16 @@ async fn a_card_that_corrected_a_shared_relative_cannot_move() -> R {
         ..SrcIn::new("fhir_import")
     });
     relative.notes = Some("Corrected from the card".into());
-    family::ancestors::correct_from(&mut conn, &link, &relative, user, &card, "updated at the source").await?;
+    family::ancestors::correct_from(
+        &mut conn,
+        &link,
+        &relative,
+        user,
+        &card,
+        "updated at the source",
+        ownhealth_core::family::ancestors::ReceivedIssuer::File,
+    )
+    .await?;
     drop(conn);
 
     let resp = post(

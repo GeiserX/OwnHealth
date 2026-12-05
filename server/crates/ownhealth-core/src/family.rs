@@ -1165,6 +1165,12 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
 }
 
 /// Withdraw a document's relatives with all profiles and ancestors locked in ID order.
+///
+/// A shared relative's link belongs to every file whose resource reached it: the file that created
+/// it, and each file whose resource came through it (by an approval or a settled move). The link
+/// stays while another of those files is still active on its profile, as v1.0.4 kept the version
+/// a later file had corrected when the first file went. It goes with the last of them, even when
+/// that file did not create it. A link a person added never goes with a file.
 pub async fn retract_document_members(
     conn: &mut PgConnection,
     document: Uuid,
@@ -1172,14 +1178,20 @@ pub async fn retract_document_members(
     reason: &str,
 ) -> Result<Vec<Uuid>> {
     let mut tx = sqlx::Connection::begin(conn).await?;
-    let members: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+    let candidates: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
         "select m.id, m.profile_id, m.ancestor_id from family_member m join src s on s.id = m.src_id
-         where s.document_id = $1 and m.status in ('current', 'provisional') order by m.id",
+         where m.status in ('current', 'provisional') and (s.document_id = $1 or (
+             m.ancestor_id is not null and s.document_id is not null
+             and m.profile_id = (select profile_id from document where id = $1)
+             and exists (
+                 select 1 from family_ancestor_revision r join src rs on rs.id = r.received_src_id
+                 where r.received_member_id = m.id and r.received_fhir is not null and rs.document_id = $1)))
+         order by m.id",
     )
     .bind(document)
     .fetch_all(&mut *tx)
     .await?;
-    let profiles: Vec<_> = members.iter().map(|(_, profile, _)| *profile).collect();
+    let profiles: Vec<_> = candidates.iter().map(|(_, profile, _)| *profile).collect();
     if !profiles.is_empty() {
         sqlx::query("select id from profile where id = any($1) order by id for no key update")
             .bind(&profiles)
@@ -1193,7 +1205,7 @@ pub async fn retract_document_members(
     .bind(moving)
     .fetch_all(&mut *tx)
     .await?;
-    ancestors.extend(members.iter().filter_map(|(_, _, ancestor)| *ancestor));
+    ancestors.extend(candidates.iter().filter_map(|(_, _, ancestor)| *ancestor));
     let sources = if moving {
         ancestors::document_move_sources(&mut tx, document).await?
     } else {
@@ -1201,15 +1213,28 @@ pub async fn retract_document_members(
     };
     ancestors.extend(sources.iter().map(|(_, ancestor)| *ancestor));
     ancestors::lock(&mut tx, &ancestors).await?;
+    let ids: Vec<Uuid> = candidates.iter().map(|(id, _, _)| *id).collect();
+    let members: Vec<Uuid> = sqlx::query_scalar(
+        "select m.id from family_member m where m.id = any($1) and not (m.ancestor_id is not null and exists (
+             select 1 from family_ancestor_revision r join src rs on rs.id = r.received_src_id
+             join document rd on rd.id = rs.document_id
+             where (r.received_member_id = m.id or r.received_src_id = m.src_id) and r.received_fhir is not null
+               and rs.kind = 'fhir_import' and rd.id <> $2 and rd.status = 'active' and rd.profile_id = m.profile_id))
+         order by m.id",
+    )
+    .bind(&ids)
+    .bind(document)
+    .fetch_all(&mut *tx)
+    .await?;
     if !ancestors.is_empty() && moving {
-        ancestors::stage_document_move(&mut tx, document, sources).await?;
+        ancestors::stage_document_move(&mut tx, document, sources, &members).await?;
     } else if !moving {
         sqlx::query("delete from family_ancestor_document_move where document_id = $1")
             .bind(document)
             .execute(&mut *tx)
             .await?;
     }
-    for (member, _, _) in &members {
+    for member in &members {
         withdraw_member(&mut tx, *member, reason).await?;
     }
     if !ancestors.is_empty() {
@@ -1220,7 +1245,7 @@ pub async fn retract_document_members(
         ancestors::prune_links(&mut tx, &ancestors, household).await?;
     }
     tx.commit().await?;
-    Ok(members.into_iter().map(|(id, _, _)| id).collect())
+    Ok(members)
 }
 
 async fn withdraw_member(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
