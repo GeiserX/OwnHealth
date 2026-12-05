@@ -29,8 +29,9 @@ pub struct ResourceVersion {
     pub same_json: bool,
     pub same_issuer: bool,
     pub ancestor_revision: Option<Uuid>,
-    /// Nothing records who sent this version: its bundle names no issuer, or (a shared relative)
-    /// it holds a received resource from before sources were recorded (migration 1393).
+    /// Nothing records who sent this version: its bundle names no issuer, it came from a SMART
+    /// Health Card file imported before migration 1393 (`fhir_source_issuer`), or (a shared
+    /// relative) it holds a received resource from before sources were recorded.
     pub issuer_unknown: bool,
     ancestor_id: Option<Uuid>,
     document_id: Option<Uuid>,
@@ -39,8 +40,9 @@ pub struct ResourceVersion {
 }
 
 /// The stored versions of `identity` on the profile. `same_issuer` holds for a version from the same
-/// bundle of the same document, or from a bundle whose recorded issuer is `issuer` (each bundle of a
-/// file keeps its own issuer: a SMART Health Card file holds one bundle per card). `bundle` is the
+/// bundle of the same document, or from a bundle whose issuer is `issuer` (each bundle of a file
+/// keeps its own issuer: a SMART Health Card file holds one bundle per card; a file imported before
+/// migration 1393 has the issuer its document recorded, see `fhir_source_issuer`). `bundle` is the
 /// key of the bundle being imported or reviewed (`<bundle>/<type>/<id>` is its `import_ref`).
 pub async fn resource_versions(
     conn: &mut PgConnection,
@@ -83,13 +85,12 @@ pub async fn resource_versions(
              left join lateral (
                 select rr.received_fhir from family_ancestor_revision rr
                 join src rs on rs.id = rr.received_src_id
-                left join fhir_bundle_issuer rbi on rbi.document_id = rs.document_id
-                    and rbi.bundle_key = left(rs.import_ref, length(rs.import_ref) - length($6) - 1)
                 where rr.ancestor_id = ancestor.id and rr.received_fhir is not null and rs.import_ref like $2
                   and ((rs.document_id = s.document_id
                         and left(rs.import_ref, length(rs.import_ref) - length($6) - 1)
                             = left(s.import_ref, length(s.import_ref) - length($6) - 1))
-                       or (bi.issuer is not null and rbi.issuer = bi.issuer))
+                       or (bi.issuer is not null and fhir_source_issuer(rs.document_id,
+                               left(rs.import_ref, length(rs.import_ref) - length($6) - 1)) = bi.issuer))
                 order by rr.recorded_at desc, rr.id desc limit 1
              ) received_revision on true",
                 "and not family_access.unavailable",
@@ -120,8 +121,10 @@ pub async fn resource_versions(
          s.document_id, {sensitive} as sensitive, {category} as category, {revision_id} as ancestor_revision,
          {ancestor_id} as ancestor_id
          from {table} f join src s on s.id = f.src_id
-         left join fhir_bundle_issuer bi on bi.document_id = s.document_id
-             and bi.bundle_key = left(s.import_ref, length(s.import_ref) - length($6) - 1)
+         cross join lateral (
+            select fhir_source_issuer(s.document_id, left(s.import_ref, length(s.import_ref) - length($6) - 1))
+                as issuer
+         ) bi
          {family_joins}
          left join lateral (
             select coalesce(r.payload->'observation', r.payload->'record', r.payload->'member') as data
@@ -213,8 +216,7 @@ async fn review_version(
         .and_then(|reference| reference.strip_suffix(identity.tail))
         .and_then(|reference| reference.strip_suffix('/'));
     let issuer: Option<Option<String>> = sqlx::query_scalar(
-        "select bi.issuer from document d
-         left join fhir_bundle_issuer bi on bi.document_id = d.id and bi.bundle_key = $3
+        "select fhir_source_issuer(d.id, $3) from document d
          where d.id = $1 and ($2 or d.flags->'reviewed_ingest' = 'true'::jsonb)",
     )
     .bind(document_id)

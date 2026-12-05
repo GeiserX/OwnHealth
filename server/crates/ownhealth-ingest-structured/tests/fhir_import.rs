@@ -2380,7 +2380,8 @@ async fn held_fhir_shared_ancestor_normalizes_deceased_before_shared_check_on_no
 /// The database as migration 1391 left it (no bundle issuers, no received sources), then the upgrade.
 async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
     sqlx::raw_sql(
-        "drop table fhir_bundle_issuer;
+        "drop function if exists fhir_source_issuer(uuid, text);
+         drop table fhir_bundle_issuer;
          alter table family_ancestor_revision drop column received_src_id;
          delete from schema_migrations where version = 1393",
     )
@@ -2391,11 +2392,12 @@ async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
     Ok(())
 }
 
-/// A file whose only stored reference is a resource held without a projection (its review item
-/// stores `src.import_ref` alone, with no `src.kind`) still gets its bundle's issuer on upgrade, so
-/// the same resource from the same issuer in another file is the item already open.
+/// A file imported before migration 1393 whose only stored reference is a resource held without a
+/// projection (its review item stores `src.import_ref` alone, with no `src.kind`) keeps its
+/// document's issuer, so the same resource from the same issuer in another file is the item already
+/// open.
 #[tokio::test]
-async fn the_upgrade_records_the_issuer_of_a_bundle_cited_only_by_an_unprojected_item() -> R {
+async fn a_legacy_file_cited_only_by_an_unprojected_item_keeps_its_issuer() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -2416,25 +2418,9 @@ async fn the_upgrade_records_the_issuer_of_a_bundle_cited_only_by_an_unprojected
     let held = items(&mut tx, first, Some("fhir_unmapped")).await?;
     assert_eq!(held.len(), 1);
     assert!(held[0].payload["src"].get("kind").is_none(), "{}", held[0].payload);
-    let issuer: Option<String> = sqlx::query_scalar("select issuer from fhir_bundle_issuer where document_id = $1")
-        .bind(first)
-        .fetch_one(&mut *tx)
-        .await?;
-    // The fixture names its issuer, so a backfill that stores no issuer cannot pass as a match.
-    let issuer = issuer.ok_or_else(|| anyhow::anyhow!("the import stored no issuer for a bundle that names one"))?;
     tx.commit().await?;
 
     upgrade_from_1391(&env.db.pool).await?;
-    let backfilled: Option<Option<String>> =
-        sqlx::query_scalar("select issuer from fhir_bundle_issuer where document_id = $1")
-            .bind(first)
-            .fetch_optional(&env.db.pool)
-            .await?;
-    assert_eq!(
-        backfilled,
-        Some(Some(issuer)),
-        "the upgrade lost the issuer of the held item's bundle"
-    );
 
     let mut tx = env.tx().await?;
     let mut again = bundle.clone();
@@ -2558,53 +2544,6 @@ async fn the_upgrade_keeps_unattributed_received_resources_and_sends_their_match
     Ok(())
 }
 
-/// A release before 1.1 kept resource ids with a `/` in them. The upgrade still finds the bundle
-/// such a resource came from (`<bundle>/<type>/<id>`), so its bundle keeps its issuer.
-#[tokio::test]
-async fn the_upgrade_finds_the_bundle_of_a_resource_id_with_a_slash() -> R {
-    let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
-    let bundle = issued_bundle(
-        &mut tx,
-        &fam,
-        "urn:synthetic-slash-issuer",
-        &[
-            &json!({"resourceType": "CarePlan", "id": "synthetic/plan/2", "status": "active", "intent": "plan",
-                  "subject": {"reference": "Patient/alex-rivera"}}),
-        ],
-    )
-    .await?;
-    let bytes = serde_json::to_vec(&bundle)?;
-    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &bytes, "slash.json", JSON).await?;
-    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
-    assert_eq!(summary.queued, 1, "{summary:?}");
-    let held = items(&mut tx, doc, Some("fhir_unmapped")).await?;
-    assert!(
-        held[0].payload["src"]["import_ref"]
-            .as_str()
-            .is_some_and(|r| r.ends_with("/CarePlan/synthetic/plan/2")),
-        "{}",
-        held[0].payload
-    );
-    let rows = |pool: sqlx::PgPool| async move {
-        sqlx::query_as::<_, (String, Option<String>)>(
-            "select bundle_key, issuer from fhir_bundle_issuer where document_id = $1 order by bundle_key",
-        )
-        .bind(doc)
-        .fetch_all(&pool)
-        .await
-    };
-    tx.commit().await?;
-    let imported = rows(env.db.pool.clone()).await?;
-    assert_eq!(imported.len(), 1);
-    assert!(imported[0].1.is_some(), "{imported:?}");
-
-    upgrade_from_1391(&env.db.pool).await?;
-    assert_eq!(rows(env.db.pool.clone()).await?, imported);
-    Ok(())
-}
-
 /// The bundle keys of `doc`, with their issuers.
 async fn bundle_issuers(pool: &sqlx::PgPool, doc: Uuid) -> anyhow::Result<Vec<(String, Option<String>)>> {
     Ok(
@@ -2615,140 +2554,183 @@ async fn bundle_issuers(pool: &sqlx::PgPool, doc: Uuid) -> anyhow::Result<Vec<(S
     )
 }
 
-/// A release before 1.1 kept a `/` in a Bundle.id and in a resource id at once:
-/// `legacy/FamilyMemberHistory/section/FamilyMemberHistory/original` is resource `original` of
-/// bundle `legacy/FamilyMemberHistory/section`. The upgrade keeps that whole bundle key, so a later
-/// relative from the same issuer whose id is `section/FamilyMemberHistory/original` is not taken
-/// for a new version of the stored relative: a person decides, and nothing is replaced.
+/// Import `bundle` as a new file of Alex's, under `name`.
+async fn import_file(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &ownhealth_core::demo::Family,
+    bundle: &Value,
+    name: &str,
+) -> anyhow::Result<(Uuid, ownhealth_core::ingest::ImportSummary)> {
+    let doc = store_doc(conn, &env.blobs, fam, "alex", &serde_json::to_vec(bundle)?, name, JSON).await?;
+    let summary = import_fhir(conn, &env.blobs, doc).await?;
+    Ok((doc, summary))
+}
+
+/// What each open review item of `doc` would replace (null for none).
+async fn supersedes(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(payload->'supersedes', 'null') from review_item
+             where document_id = $1 and status = 'open'",
+    )
+    .bind(doc)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// A relative kept on the profile, not shared: what a database before migration 1393 can hold.
+fn legacy_relative(died: &str) -> Value {
+    let mut relative = shared_card_relative(died);
+    relative.as_object_mut().expect("the relative").shift_remove("meta");
+    relative["id"] = json!("synthetic-legacy-relative");
+    relative
+}
+
+/// A FHIR file imported before migration 1393 keeps the issuer its document recorded, as the
+/// released code read it: a new file from the same issuer with the same observation and relative is
+/// a duplicate, and one that changed them names the versions it would replace.
 #[tokio::test]
-async fn the_upgrade_keeps_the_whole_bundle_key_when_bundle_and_resource_ids_hold_slashes() -> R {
+async fn a_legacy_file_keeps_its_issuer_for_its_observations_and_relatives() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
-    let issuer = "urn:synthetic-legacy-issuer";
-    // A database 1393 upgrades holds no shared relative (1381 ships with it): the profile's own.
-    let unshared = |died: &str| {
-        let mut r = shared_card_relative(died);
-        r.as_object_mut().expect("the relative").shift_remove("meta");
-        r
-    };
-    let mut original = unshared("1951");
-    original["id"] = json!("original");
-    let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[&original]).await?;
-    bundle["id"] = json!("legacy/FamilyMemberHistory/section");
-    let doc = store_doc(
-        &mut tx,
-        &env.blobs,
-        &fam,
-        "alex",
-        &serde_json::to_vec(&bundle)?,
-        "legacy.json",
-        JSON,
-    )
-    .await?;
-    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
-    assert_eq!(summary.accepted, 1, "{summary:?}");
     let alex = fam.profile("alex");
+    let issuer = "urn:synthetic-legacy-file";
+    let a1c = ips_resource("alex-rivera-hba1c")?;
+    let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[&a1c, &legacy_relative("1951")]).await?;
+    bundle["id"] = json!("synthetic-legacy-file");
+    let (_, summary) = import_file(&mut tx, &env, &fam, &bundle, "legacy.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (2, 0), "{summary:?}");
+    let a1c_id: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '4548-4'")
+        .bind(alex)
+        .fetch_one(&mut *tx)
+        .await?;
     let link = ownhealth_core::family::list(&mut tx, alex, true)
         .await?
         .pop()
         .expect("the relative");
     tx.commit().await?;
-    let imported = bundle_issuers(&env.db.pool, doc).await?;
-    assert_eq!(imported.len(), 1, "{imported:?}");
-    assert_eq!(imported[0].0, "legacy/FamilyMemberHistory/section");
-    assert!(imported[0].1.is_some(), "{imported:?}");
-
     upgrade_from_1391(&env.db.pool).await?;
-    assert_eq!(
-        bundle_issuers(&env.db.pool, doc).await?,
-        imported,
-        "the upgrade cut the bundle key short"
-    );
 
     let mut tx = env.tx().await?;
-    let mut other = unshared("1960");
-    other["id"] = json!("section/FamilyMemberHistory/original");
-    let later = issued_bundle(&mut tx, &fam, issuer, &[&other]).await?;
-    let file = store_doc(
-        &mut tx,
-        &env.blobs,
-        &fam,
-        "alex",
-        &serde_json::to_vec(&later)?,
-        "later.json",
-        JSON,
-    )
-    .await?;
-    let summary = import_fhir(&mut tx, &env.blobs, file).await?;
-    let held = items(&mut tx, file, Some("fhir_unmapped")).await?;
-    assert!(
-        held.iter().all(|item| item.payload["supersedes"] != json!(link.id)),
-        "a later relative would replace the legacy one: {summary:?}"
+    let mut again = bundle.clone();
+    again["id"] = json!("synthetic-legacy-file-again");
+    let (_, repeat) = import_file(&mut tx, &env, &fam, &again, "again.json").await?;
+    assert_eq!(
+        (repeat.accepted, repeat.queued, repeat.reasons.get("duplicate").copied()),
+        (0, 0, Some(2)),
+        "the same issuer's unchanged file was not a duplicate: {repeat:?}"
     );
-    let unchanged = ownhealth_core::family::get(&mut tx, link.id)
-        .await?
-        .expect("the legacy relative");
-    assert_eq!(unchanged.death_date.as_deref(), Some("1951"));
-    assert_eq!(unchanged.status, "current");
+
+    let mut a1c = a1c.clone();
+    a1c["valueQuantity"]["value"] = json!(6.4);
+    let mut changed = issued_bundle(&mut tx, &fam, issuer, &[&a1c, &legacy_relative("1960")]).await?;
+    changed["id"] = json!("synthetic-legacy-file-changed");
+    let (later, summary) = import_file(&mut tx, &env, &fam, &changed, "changed.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 2), "{summary:?}");
+    let mut targets = supersedes(&mut tx, later).await?;
+    targets.sort_by_key(Value::to_string);
+    let mut expected = vec![json!(a1c_id), json!(link.id)];
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(targets, expected, "a change from the same issuer lost its target");
     Ok(())
 }
 
-/// Released importers held a resource of any string type, `careplan` too, and one with no id (its
-/// reference ends in a hash of its JSON). The upgrade gives each bundle its whole key from the stored
-/// resource. A reference whose end the upgrade cannot match exactly to its resource (here an id that
-/// is a JSON object) gets no row, so its issuer is unknown, and the upgrade never stops on it.
+/// Released importers stored each component of an Observation as `<bundle>/Observation/<id>#componentN`
+/// against a resource whose id is `<id>`. A file of such a panel alone, imported before migration
+/// 1393, keeps its document's issuer: each row of a changed panel from the same issuer names the
+/// version it would replace.
 #[tokio::test]
-async fn the_upgrade_never_stops_on_a_held_resource_of_an_unusual_shape() -> R {
+async fn a_legacy_component_observation_keeps_its_files_issuer() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
-    let mut docs = Vec::new();
-    for (n, resource) in [
-        json!({"resourceType": "careplan", "id": "synthetic-lower", "status": "active"}),
-        json!({"resourceType": "CarePlan", "status": "active", "intent": "plan",
-               "subject": {"reference": "Patient/alex-rivera"}}),
-        json!({"resourceType": "CarePlan", "id": {"value": "synthetic-object"}, "status": "active"}),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let mut bundle = issued_bundle(&mut tx, &fam, "urn:synthetic-shape-issuer", &[resource]).await?;
-        bundle["id"] = json!(format!("legacy/shape/{n}"));
-        let doc = store_doc(
-            &mut tx,
-            &env.blobs,
-            &fam,
-            "alex",
-            &serde_json::to_vec(&bundle)?,
-            &format!("shape-{n}.json"),
-            JSON,
-        )
+    let issuer = "urn:synthetic-legacy-panel";
+    let bp = ips_resource("alex-bp-1")?;
+    let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[&bp]).await?;
+    bundle["id"] = json!("panel");
+    let (_, summary) = import_file(&mut tx, &env, &fam, &bundle, "panel.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (2, 0), "{summary:?}");
+    let systolic: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '8480-6'")
+        .bind(fam.profile("alex"))
+        .fetch_one(&mut *tx)
         .await?;
-        let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
-        assert_eq!((summary.accepted, summary.queued), (0, 1), "{n}: {summary:?}");
-        docs.push(doc);
-    }
     tx.commit().await?;
-    let mut imported = Vec::new();
-    for doc in &docs {
-        let rows = bundle_issuers(&env.db.pool, *doc).await?;
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].1.is_some(), "{rows:?}");
-        imported.push(rows);
-    }
-
     upgrade_from_1391(&env.db.pool).await?;
+
+    let mut tx = env.tx().await?;
+    let mut bp = bp.clone();
+    bp["component"][0]["valueQuantity"]["value"] = json!(123);
+    let mut changed = issued_bundle(&mut tx, &fam, issuer, &[&bp]).await?;
+    changed["id"] = json!("panel-2");
+    let (later, summary) = import_file(&mut tx, &env, &fam, &changed, "panel-2.json").await?;
+    // The panel's resource changed, so each of its rows waits as a change of its own version.
     assert_eq!(
-        bundle_issuers(&env.db.pool, docs[0]).await?,
-        imported[0],
-        "lowercase type"
+        (
+            summary.accepted,
+            summary.queued,
+            summary.reasons.get("conflict").copied()
+        ),
+        (0, 2, Some(2)),
+        "the changed panel was not held as a change: {summary:?}"
     );
-    assert_eq!(bundle_issuers(&env.db.pool, docs[1]).await?, imported[1], "no id");
+    let targets = supersedes(&mut tx, later).await?;
+    assert!(
+        targets.contains(&json!(systolic)) && !targets.contains(&Value::Null),
+        "{targets:?}"
+    );
+    Ok(())
+}
+
+/// `bytes` of hex text that does not compress, so it reaches an index at its full length.
+fn long_id(seed: &str, bytes: usize) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut id = String::new();
+    let mut n = 0u32;
+    while id.len() < bytes {
+        id.push_str(&hex::encode(Sha256::digest(format!("{seed}:{n}"))));
+        n += 1;
+    }
+    id.truncate(bytes);
+    id
+}
+
+/// Released importers took a Bundle.id of any length. A file with a 4,112-byte Bundle.id imports and
+/// upgrades, and a later file from the same issuer still finds its observation.
+#[tokio::test]
+async fn a_long_bundle_id_imports_and_upgrades_and_keeps_its_issuer() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-long-bundle";
+    let a1c = ips_resource("alex-rivera-hba1c")?;
+    let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[&a1c]).await?;
+    bundle["id"] = json!(long_id("l", 4112));
+    let (doc, summary) = import_file(&mut tx, &env, &fam, &bundle, "long.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let a1c_id: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '4548-4'")
+        .bind(fam.profile("alex"))
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(bundle_issuers(&env.db.pool, doc).await?.len(), 1);
+    upgrade_from_1391(&env.db.pool).await?;
+
+    let mut tx = env.tx().await?;
+    let mut again = bundle.clone();
+    again["id"] = json!(long_id("m", 4112));
+    let (_, repeat) = import_file(&mut tx, &env, &fam, &again, "long-again.json").await?;
     assert_eq!(
-        bundle_issuers(&env.db.pool, docs[2]).await?,
-        vec![],
-        "an id the upgrade cannot match must leave the issuer unknown"
+        (repeat.accepted, repeat.queued, repeat.reasons.get("duplicate").copied()),
+        (0, 0, Some(1)),
+        "{repeat:?}"
     );
+    let mut a1c = a1c.clone();
+    a1c["valueQuantity"]["value"] = json!(6.4);
+    let mut changed = issued_bundle(&mut tx, &fam, issuer, &[&a1c]).await?;
+    changed["id"] = json!(long_id("n", 4112));
+    let (later, summary) = import_file(&mut tx, &env, &fam, &changed, "long-changed.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    assert_eq!(supersedes(&mut tx, later).await?, vec![json!(a1c_id)]);
     Ok(())
 }
