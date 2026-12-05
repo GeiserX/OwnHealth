@@ -723,6 +723,7 @@ async fn import_with(
         smart_medications,
         report_keys,
         issuer,
+        legacy_issuer: issuer_key(entries),
         summary: ImportSummary::new(document_id.to_string()),
         move_permission,
         reviewed_ingest: ownhealth_core::documents::reviewed_ingest(&mut *conn, document_id).await?,
@@ -829,6 +830,9 @@ struct Run<'a> {
     smart_medications: Option<smart_medication::Index<'a>>,
     report_keys: HashMap<String, String>,
     issuer: Option<String>,
+    /// What a release before migration 1393 took for this bundle's issuer: its unsigned key
+    /// ([`issuer_key`]). A card that release imported is matched by it (`fhir_legacy_card_issuer`).
+    legacy_issuer: Option<String>,
     summary: ImportSummary,
     reviewed_ingest: bool,
     /// Set for a connector pull: the `source_item` ledger and grouped unmapped resources.
@@ -865,7 +869,8 @@ impl Run<'_> {
     }
 
     /// An open review item of the same bundle, or of a bundle from the same issuer, already holds this
-    /// type/id.
+    /// type/id. An item of a card imported before migration 1393 holds it when that release would have
+    /// said so: its document's flag is this bundle's unsigned key (`fhir_legacy_card_issuer`).
     async fn pending(&self, conn: &mut PgConnection, tail: &str) -> Result<bool> {
         let hit: Option<i32> = sqlx::query_scalar(
             "select 1 from review_item ri \
@@ -875,7 +880,9 @@ impl Run<'_> {
              where ri.profile_id = $1 and ri.status = 'open' \
              and ri.kind in ('candidate_row', 'fhir_unmapped') and ri.payload->'src'->>'import_ref' like $2 \
              and ((ri.document_id = $3 and fhir_same_bundle($3, item.bundle, $6)) \
-                  or (cast($4 as text) is not null and bi.issuer = $4)) limit 1",
+                  or (cast($4 as text) is not null and bi.issuer = $4) \
+                  or (cast($7 as text) is not null \
+                      and fhir_legacy_card_issuer(ri.document_id, item.bundle) = $7)) limit 1",
         )
         .bind(self.profile.id)
         .bind(reference_pattern(tail))
@@ -887,6 +894,11 @@ impl Run<'_> {
         })
         .bind(tail)
         .bind(self.bundle_key)
+        .bind(if self.reviewed_ingest {
+            None
+        } else {
+            self.legacy_issuer.as_deref()
+        })
         .fetch_optional(conn)
         .await?;
         Ok(hit.is_some())
@@ -942,6 +954,13 @@ impl Run<'_> {
             false,
         )
         .await?;
+        // A card imported before migration 1393 records no signer. The release took a later bundle with
+        // the unsigned key its document recorded for the same issuer, and a changed resource waited for
+        // a person. It still waits, with no target: the card may be another signer's.
+        let legacy = self.legacy_issuer.is_some()
+            && existing
+                .iter()
+                .any(|version| !version.same_json && version.legacy_issuer == self.legacy_issuer);
         // A relative from a source that names no issuer, on either side, may be this issuer's own:
         // a person decides instead of a second relative being added.
         let unattributed = table == family::TABLE
@@ -958,6 +977,13 @@ impl Run<'_> {
             .into_iter()
             .filter(|version| version.same_issuer || (version.same_json && attributed(version)))
             .min_by_key(|version| (!version.same_issuer, !version.same_json));
+        if legacy && !best.as_ref().is_some_and(|version| version.same_issuer) {
+            checks.push(Check {
+                detail: Some("a card stored before its signer was recorded holds another version".into()),
+                ..Check::fail("issuer_unknown", "conflict")
+            });
+            return Ok((false, None));
+        }
         if unattributed && best.is_none() {
             checks.push(Check {
                 detail: Some("an earlier file that names no issuer holds this relative".into()),

@@ -1525,6 +1525,7 @@ async fn upgrade_from_1391(pool: &sqlx::PgPool, doc: uuid::Uuid, bundle: &Value)
     sqlx::raw_sql(
         "drop function if exists fhir_source_issuer(uuid, text);
          drop function if exists fhir_same_bundle(uuid, text, text);
+         drop function if exists fhir_legacy_card_issuer(uuid, text);
          drop table fhir_bundle_issuer;
          alter table family_ancestor_revision drop column received_src_id;
          delete from schema_migrations where version = 1393",
@@ -1705,5 +1706,125 @@ async fn a_card_file_stored_before_1393_has_unknown_issuers_and_its_replay_is_a_
         "{:?}",
         replay.summary
     );
+    Ok(())
+}
+
+/// Alex's card with a Condition, its Patient identifier and its resource id what every card of this
+/// signer writes.
+fn condition_card(status: &str) -> Value {
+    json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"fullUrl": "resource:0", "resource": {"resourceType": "Patient",
+            "identifier": [{"system": "urn:synthetic-shared-mrn", "value": "synthetic-alex"}],
+            "name": [{"family": "Rivera", "given": ["Alex"]}], "birthDate": "1979-05-14"}},
+        {"fullUrl": "resource:1", "resource": {"resourceType": "Condition", "id": "synthetic-asthma",
+            "clinicalStatus": {"coding": [{"system":
+                "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": status}]},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "195967001",
+                "display": "Asthma"}]},
+            "subject": {"reference": "resource:0"}, "onsetDateTime": "2015-03"}}
+    ]})
+}
+
+/// A card file imported before migration 1393 holds two cards with one Patient identifier: its
+/// Condition's signer was never recorded. The release took a later card with that identifier for
+/// the same issuer, and a changed Condition waited for a person. After the upgrade it still waits,
+/// with no target, and the Condition stays the one current fact.
+#[tokio::test]
+async fn a_corrected_card_after_the_upgrade_waits_for_a_person_instead_of_adding_a_second_condition() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let profile = alex(&mut tx).await?;
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let mut vaccination = bundle();
+    vaccination["entry"][0] = condition_card("active")["entry"][0].clone();
+    let file = format!(
+        "shc:/{} shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, condition_card("active")))),
+        digits(&card(&k, &payload_of(ISS, day(-30), None, vaccination.clone())))
+    );
+    let first = import_text(&mut tx, &env, &profile, port, &file, None).await?;
+    assert_eq!(
+        (first.summary.accepted, first.summary.queued),
+        (2, 0),
+        "{:?}",
+        first.summary
+    );
+    tx.commit().await?;
+    upgrade_from_1391(&env.db.pool, first.document_id, &vaccination).await?;
+
+    let mut tx = env.tx().await?;
+    let corrected = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-20), None, condition_card("resolved"))))
+    );
+    let second = import_text(&mut tx, &env, &profile, port, &corrected, None).await?;
+    assert_ne!(second.document_id, first.document_id);
+    assert_eq!(
+        (second.summary.accepted, second.summary.queued),
+        (0, 1),
+        "{:?}",
+        second.summary
+    );
+    assert_eq!(supersedes(&mut tx, second.document_id).await?, vec![Value::Null]);
+    let current: Vec<String> = sqlx::query_scalar(
+        "select c.fhir#>>'{clinicalStatus,coding,0,code}' from condition c
+         where c.profile_id = $1 and c.status = 'current'",
+    )
+    .bind(profile.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(current, vec!["active".to_string()]);
+    Ok(())
+}
+
+/// A card file imported before migration 1393 left its Condition waiting in review (the card named
+/// another person). The release skipped a later card with the same Patient identifier and Condition
+/// id while that item was open, and so does the upgrade: no current Condition appears beside the
+/// waiting one.
+#[tokio::test]
+async fn a_card_after_the_upgrade_never_adds_a_condition_a_card_stored_before_still_has_waiting() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let profile = alex(&mut tx).await?;
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let mut someone_else = condition_card("active");
+    someone_else["entry"][0]["resource"]["name"] = json!([{"family": "Navarro", "given": ["Jordan"]}]);
+    let mut vaccination = bundle();
+    vaccination["entry"][0] = condition_card("active")["entry"][0].clone();
+    let file = format!(
+        "shc:/{} shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, someone_else))),
+        digits(&card(&k, &payload_of(ISS, day(-30), None, vaccination.clone())))
+    );
+    let first = import_text(&mut tx, &env, &profile, port, &file, None).await?;
+    assert_eq!(
+        (first.summary.accepted, first.summary.queued),
+        (1, 1),
+        "{:?}",
+        first.summary
+    );
+    tx.commit().await?;
+    upgrade_from_1391(&env.db.pool, first.document_id, &vaccination).await?;
+
+    let mut tx = env.tx().await?;
+    let corrected = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-20), None, condition_card("resolved"))))
+    );
+    let second = import_text(&mut tx, &env, &profile, port, &corrected, None).await?;
+    assert_eq!(
+        (second.summary.accepted, second.summary.queued, second.summary.skipped),
+        (0, 0, 1),
+        "{:?}",
+        second.summary
+    );
+    let current: i64 =
+        sqlx::query_scalar("select count(*) from condition where profile_id = $1 and status = 'current'")
+            .bind(profile.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(current, 0);
     Ok(())
 }

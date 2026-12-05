@@ -29,6 +29,18 @@ create function fhir_source_issuer(doc uuid, bundle text) returns text language 
   end
 $$;
 
+-- The issuer key a release before 1393 matched card `bundle` of SMART Health Card file `doc` by: the
+-- document's `fhir_issuer` flag, the unsigned key of its last card, when the key has no row. Null for
+-- any other key. Such a card's signer is unknown, but the release took a later card whose bundle had
+-- this key for the same issuer: a changed resource waited for a person. A card imported since writes
+-- its signed key into the flag, which never equals an unsigned key.
+create function fhir_legacy_card_issuer(doc uuid, bundle text) returns text language sql stable as $$
+  select d.flags->>'fhir_issuer' from document d
+  where d.id = doc and d.flags ? 'shc'
+    and not exists (select 1 from fhir_bundle_issuer b
+                    where b.document_id = doc and md5(b.bundle_key) = md5(bundle) and b.bundle_key = bundle)
+$$;
+
 -- Whether keys `a` and `b` of document `doc` name the same bundle. A SMART Health Card file holds one
 -- bundle per card, each under its own key. Any other document holds one bundle (NDJSON lines and an
 -- Apple Health export's records are read as one), and each importer that read its bytes keyed it its

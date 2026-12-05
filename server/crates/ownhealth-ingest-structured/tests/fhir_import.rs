@@ -2382,6 +2382,7 @@ async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
     sqlx::raw_sql(
         "drop function if exists fhir_source_issuer(uuid, text);
          drop function if exists fhir_same_bundle(uuid, text, text);
+         drop function if exists fhir_legacy_card_issuer(uuid, text);
          drop table fhir_bundle_issuer;
          alter table family_ancestor_revision drop column received_src_id;
          delete from schema_migrations where version = 1393",

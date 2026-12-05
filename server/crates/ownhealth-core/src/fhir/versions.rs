@@ -56,6 +56,10 @@ pub struct ResourceVersion {
     /// Health Card file imported before migration 1393 (`fhir_source_issuer`), or (a shared
     /// relative) it holds a received resource from before sources were recorded.
     pub issuer_unknown: bool,
+    /// The issuer key a release before migration 1393 matched this version by, when it came from a
+    /// SMART Health Card file imported then (`fhir_legacy_card_issuer`): that release took a later
+    /// bundle with this unsigned key for the same issuer.
+    pub legacy_issuer: Option<String>,
     ancestor_id: Option<Uuid>,
     document_id: Option<Uuid>,
     sensitive: bool,
@@ -145,6 +149,8 @@ pub async fn resource_versions(
                   or (cast($4 as text) is not null and bi.issuer = $4), false)
             as same_issuer,
          (bi.issuer is null{unattributed}) as issuer_unknown,
+         fhir_legacy_card_issuer(s.document_id, left(s.import_ref, length(s.import_ref) - length($6) - 1))
+            as legacy_issuer,
          s.document_id, {sensitive} as sensitive, {category} as category, {revision_id} as ancestor_revision,
          {ancestor_id} as ancestor_id
          from {table} f join src s on s.id = f.src_id
