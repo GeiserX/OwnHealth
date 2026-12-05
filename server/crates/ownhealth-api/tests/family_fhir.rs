@@ -544,8 +544,10 @@ async fn family_vital_details_and_sources_round_trip_through_a_profile_archive()
     Ok(())
 }
 
+/// An archive that exported a shared relative carries the shared tag, and importing it gives the
+/// selected profile its own relative, as in v1.0.4: nothing becomes shared.
 #[tokio::test]
-async fn tagged_fhir_import_restores_a_shared_record_in_the_selected_household() -> anyhow::Result<()> {
+async fn tagged_fhir_import_restores_a_local_record_in_the_selected_household() -> anyhow::Result<()> {
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
     let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
@@ -555,33 +557,55 @@ async fn tagged_fhir_import_restores_a_shared_record_in_the_selected_household()
     let mut member = MemberIn::new(alex, "GGRPRN");
     member.death_date = Some("1943".into());
     member.notes = Some("Willow Sound registry reference WS-8.".into());
-    let added = family::ancestors::create(
+    family::ancestors::create(
         &mut c,
         &member,
         &SrcRef::New(SrcIn::manual(None)),
         "person",
         Some(demo.user("alex")),
-        ownhealth_core::family::ancestors::ReceivedIssuer::File,
     )
     .await?;
-    let originally = family::get(&mut c, added.id).await?.expect("original shared relative");
     drop(c);
     let (patient, relatives) = export_family(&db, &blobs, alex).await?;
-    assert!(family::ancestors::tagged(&lines(&relatives)?[0]));
+    let tags = lines(&relatives)?[0]["meta"]["tag"].clone();
+    assert!(
+        tags.as_array()
+            .is_some_and(|tags| tags.iter().any(|tag| tag["system"] == family::ancestors::FHIR_TAG)),
+        "the export marks the shared relative: {tags}"
+    );
+    let shared = async |db: &TestDb| -> anyhow::Result<(i64, i64)> {
+        Ok(sqlx::query_as(
+            "select (select count(*) from family_ancestor), (select count(*) from family_ancestor_revision)",
+        )
+        .fetch_one(&db.pool)
+        .await?)
+    };
+    let before = shared(&db).await?;
     let bytes = [patient, relatives].concat();
     let mut c = db.pool.acquire().await?;
     let (restored, summary) = import_fresh(&mut c, &blobs, alex, "Valegrove restore", &bytes).await?;
     assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
     let rows = family::list(&mut c, restored, true).await?;
     assert_eq!(rows.len(), 1);
-    assert!(rows[0].ancestor_id.is_some());
-    assert_ne!(rows[0].ancestor_id, originally.ancestor_id);
+    assert!(
+        rows[0].ancestor_id.is_none(),
+        "the imported relative stays on the restored profile"
+    );
     assert_eq!(rows[0].notes, member.notes);
+    drop(c);
+    assert_eq!(
+        shared(&db).await?,
+        before,
+        "the import wrote no shared relative or revision"
+    );
     Ok(())
 }
 
+/// A held FHIR update that names a shared relative (only a build that shared imports could queue
+/// one) is refused for every reviewer, as v1.0.4 refuses to supersede a shared row, and the shared
+/// relative keeps its facts and its revision.
 #[tokio::test]
-async fn fhir_review_cannot_update_a_shared_ancestor_for_a_non_editor() -> anyhow::Result<()> {
+async fn a_held_fhir_update_of_a_shared_relative_is_refused() -> anyhow::Result<()> {
     use ownhealth_core::access::set_grant;
     use ownhealth_core::demo::create_rivera_family;
     use ownhealth_core::review::{ReviewItemIn, accept, create_item};
@@ -601,56 +625,36 @@ async fn fhir_review_cannot_update_a_shared_ancestor_for_a_non_editor() -> anyho
     let mut member = MemberIn::new(alex, "GGRMTH");
     member.deceased = true;
     member.notes = Some("Fictional original note".into());
-    let added = family::ancestors::create(
+    let added = family::ancestors::create(&mut conn, &member, &SrcRef::New(src.clone()), "person", Some(owner)).await?;
+    let original = family::get(&mut conn, added.id).await?.expect("shared member");
+    member.notes = Some("Fictional supplied correction".into());
+    let item = create_item(
         &mut conn,
-        &member,
-        &SrcRef::New(src.clone()),
-        "person",
-        Some(owner),
-        ownhealth_core::family::ancestors::ReceivedIssuer::File,
+        &ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            profile_id: Some(alex),
+            household_id: Some(demo.household_id),
+            payload: json!({
+                "projection":"family_member", "supersedes":added.id, "member":member, "src":src,
+            }),
+            ..ReviewItemIn::default()
+        },
     )
     .await?;
-    let revision = family::get(&mut conn, added.id)
-        .await?
-        .expect("shared member")
-        .ancestor_revision
-        .expect("shared revision");
-    member.notes = Some("Fictional supplied correction".into());
-    let make_item = |expected: Uuid| ReviewItemIn {
-        kind: "fhir_unmapped".into(),
-        profile_id: Some(alex),
-        household_id: Some(demo.household_id),
-        payload: json!({
-            "projection":"family_member", "supersedes":added.id,
-            "supersedes_ancestor_revision":expected, "member":member, "src":src,
-        }),
-        ..ReviewItemIn::default()
-    };
-    let item = create_item(&mut conn, &make_item(revision)).await?;
-    let stale = create_item(&mut conn, &make_item(Uuid::new_v4())).await?;
 
-    for id in [item, stale] {
+    for user in [reviewer, owner] {
         let mut tx = db.pool.begin().await?;
-        let error = accept(&mut tx, id, reviewer, None).await;
-        assert!(matches!(error, Err(ownhealth_core::Error::NotFound(_))), "{error:?}");
+        let result = accept(&mut tx, item, user, None).await;
+        assert!(result.is_err(), "{result:?}");
         tx.rollback().await?;
     }
-    let before = family::get(&mut conn, added.id).await?.expect("shared relative");
-    assert_eq!(before.notes.as_deref(), Some("Fictional original note"));
-    let mut tx = db.pool.begin().await?;
-    let edits = json!({"deceased": false});
-    let result = accept(&mut tx, item, owner, Some(&edits)).await;
-    assert!(
-        matches!(result, Err(ownhealth_core::Error::Invalid(ref message))
-        if message == "A shared relative must be deceased."),
-        "{result:?}"
-    );
-    tx.rollback().await?;
-    assert_eq!(accept(&mut conn, item, owner, None).await?, vec![added.id]);
-    let after = family::get(&mut conn, added.id)
-        .await?
-        .expect("updated shared relative");
-    assert_eq!(after.notes.as_deref(), Some("Fictional supplied correction"));
+    let after = family::get(&mut conn, added.id).await?.expect("shared relative");
+    assert_eq!(after.notes, original.notes);
+    assert_eq!(after.ancestor_revision, original.ancestor_revision);
+    let revisions: i64 = sqlx::query_scalar("select count(*) from family_ancestor_revision")
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!(revisions, 1);
     Ok(())
 }
 

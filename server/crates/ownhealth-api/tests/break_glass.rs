@@ -3831,28 +3831,12 @@ async fn hidden_shared_pedigree_links_do_not_use_emergency_scope() -> R {
     let mut ordinary = MemberIn::new(alex, "GGRFTH");
     ordinary.deceased = true;
     ordinary.display_name = Some("Marl Fenreach".into());
-    let ordinary = ancestors::create(
-        &mut conn,
-        &ordinary,
-        &src(alex),
-        "person",
-        Some(bg.env.user("alex")),
-        ownhealth_core::family::ancestors::ReceivedIssuer::File,
-    )
-    .await?;
+    let ordinary = ancestors::create(&mut conn, &ordinary, &src(alex), "person", Some(bg.env.user("alex"))).await?;
     let mut sensitive = MemberIn::new(sams_profile, "GGRMTH");
     sensitive.deceased = true;
     sensitive.display_name = Some("Ona Fenreach".into());
     sensitive.sensitivity = vec!["mental_health".into()];
-    let sensitive = ancestors::create(
-        &mut conn,
-        &sensitive,
-        &src(sams_profile),
-        "person",
-        Some(sam_id),
-        ownhealth_core::family::ancestors::ReceivedIssuer::File,
-    )
-    .await?;
+    let sensitive = ancestors::create(&mut conn, &sensitive, &src(sams_profile), "person", Some(sam_id)).await?;
     let sensitive = get(&mut conn, sensitive.id).await?.expect("shared relative");
     drop(conn);
     let before = bg.uses(emergency).await?;

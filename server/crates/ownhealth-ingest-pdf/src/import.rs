@@ -71,6 +71,11 @@ fn normalizer() -> Normalizer {
     NORMALIZER.read().ok().and_then(|g| *g).unwrap_or(lane_a)
 }
 
+// ---------------------------------------------------------------- retract ----
+
+/// `ingest/retract.py retract_document_facts(conn, document_id, reason)`, lane C's.
+pub use ownhealth_ingest_structured::retract::retract_document_facts;
+
 // ------------------------------------------------------------------ import ----
 
 struct Doc {
@@ -1345,13 +1350,11 @@ pub async fn assign_document(
     let kind = reimport_kind(&doc.mime, cgm);
     // No job replays a card's bundle on the new profile (it re-runs as a PDF). Whatever the card
     // gave the family history would be retracted or dismissed with nothing to bring it back: the
-    // relatives it added, the shared corrections a move would carry (the same sources move staging
-    // reads), a move already waiting, and a family candidate still open for review.
+    // relatives it added and a family candidate still open for review.
     if kind == "import.pdf" {
         let relatives: bool = sqlx::query_scalar(
             "select exists (select 1 from family_member fm join src s on s.id = fm.src_id \
              where s.document_id = $1 and fm.status in ('current', 'provisional')) \
-             or exists (select 1 from family_ancestor_document_move where document_id = $1 and pending) \
              or exists (select 1 from review_item where document_id = $1 and status = 'open' \
                         and payload->>'projection' = 'family_member' and id is distinct from $2)",
         )
@@ -1359,11 +1362,7 @@ pub async fn assign_document(
         .bind(skip_item)
         .fetch_one(&mut *conn)
         .await?;
-        if relatives
-            || !ownhealth_core::family::ancestors::document_move_sources(&mut *conn, document_id)
-                .await?
-                .is_empty()
-        {
+        if relatives {
             return Err(Error::Review(
                 "this document added relatives to the family history, so it cannot move to another profile".into(),
             ));
@@ -1384,24 +1383,12 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
-    ownhealth_ingest_structured::retract::retract_for_document_move(
-        &mut *conn,
-        document_id,
-        "document moved to another profile",
-    )
-    .await?;
-    sqlx::query(
-        "update document set profile_id = $1, identity_match = null,
-         flags = (flags - 'fhir_move_actor') || case when exists (
-             select 1 from family_ancestor_document_move where document_id = $2 and pending
-         ) then jsonb_build_object('fhir_move_actor', $3::uuid) else '{}'::jsonb end
-         where id = $2",
-    )
-    .bind(profile_id)
-    .bind(document_id)
-    .bind(user_id)
-    .execute(&mut *conn)
-    .await?;
+    retract_document_facts(&mut *conn, document_id, "document moved to another profile").await?;
+    sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
+        .bind(profile_id)
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, document_id, doc.profile_id, Some(profile_id)).await?;
     let key = format!("{kind}:{document_id}:{profile_id}");

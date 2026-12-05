@@ -275,6 +275,12 @@ test('restricted family promotion uses the translated owner message and keeps th
 	assert.equal(errKey('invalid', 'Expected document IDs.', (k) => k === key), null);
 });
 
+test('refusing to share an imported relative uses the translated message', () => {
+	const message = 'A relative from an imported file stays on this profile and cannot be shared. It can be added again as a new shared relative.';
+	const key = 'err_family_promotion_imported';
+	assert.equal(errKey('invalid', message, (k) => k === key), key);
+});
+
 test('errors read in plain words: the code first, then the common cause, else the server message', () => {
 	assert.equal(errKey('insufficient_scope', 'Token lacks read:labs', has), 'err_insufficient_scope');
 	assert.equal(errKey('login_failed', 'Wrong name or password.', has), 'err_login');

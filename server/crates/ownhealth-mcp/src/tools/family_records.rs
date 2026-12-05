@@ -1276,6 +1276,7 @@ async fn prepare_member(
         conditions,
         sensitivity: sensitivity.clone(),
         fhir: None,
+        queued_before_dates: false,
     }
     .normalized_with_recorded_death_age(recorded_death_age)
     .map_err(|_| v2::bad_input())?;
@@ -1301,8 +1302,12 @@ async fn prepare_member(
             .await
             .map_err(|error| match error {
                 ownhealth_core::Error::Invalid(message) => {
-                    let fix = (message != ancestors::PROMOTION_OWNER_REQUIRED_MESSAGE)
-                        .then_some("Detach the profile documents first.");
+                    let fix = (![
+                        ancestors::PROMOTION_OWNER_REQUIRED_MESSAGE,
+                        ancestors::PROMOTION_IMPORTED_MESSAGE,
+                    ]
+                    .contains(&message.as_str()))
+                    .then_some("Detach the profile documents first.");
                     super::Fail::from(crate::envelope::ToolError::new("bad_input", message, fix))
                 }
                 other => super::Fail::from(other),
@@ -1469,7 +1474,6 @@ async fn apply_member(
                 &SrcRef::New(source),
                 "person",
                 ctx.proposer.principal.user_id,
-                ancestors::ReceivedIssuer::File,
             )
             .await?;
             (result.id, result.src_id)
@@ -1488,20 +1492,12 @@ async fn apply_member(
                 if !ancestors::can_edit(conn, ancestor, reviewer).await? {
                     return Err(unknown_record().into());
                 }
-                let (_, source) = ancestors::correct_from(
-                    conn,
-                    &row,
-                    &member,
-                    proposer,
-                    &SrcRef::New(source),
-                    reason,
-                    ancestors::ReceivedIssuer::File,
-                )
-                .await
-                .map_err(|error| match error {
-                    ownhealth_core::Error::Lifecycle(_) => super::Fail::from(v2::stale_version()),
-                    other => super::Fail::from(other),
-                })?;
+                let (_, source) = ancestors::correct_from(conn, &row, &member, proposer, &SrcRef::New(source), reason)
+                    .await
+                    .map_err(|error| match error {
+                        ownhealth_core::Error::Lifecycle(_) => super::Fail::from(v2::stale_version()),
+                        other => super::Fail::from(other),
+                    })?;
                 (old_id, source)
             } else {
                 let committed = ancestors::promote(

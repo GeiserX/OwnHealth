@@ -65,7 +65,6 @@ create table family_ancestor_revision (
   changed_by uuid references app_user on delete set null,
   src_id text references src on delete set null,
   source_member_id uuid references family_member on delete set null,
-  received_fhir jsonb,
   recorded_at timestamptz not null default now(),
   unique (ancestor_id, id),
   foreign key (ancestor_id, previous_id) references family_ancestor_revision (ancestor_id, id)
