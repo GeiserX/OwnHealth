@@ -16,6 +16,29 @@ pub struct ResourceIdentity<'a> {
     pub medicine: Option<(&'a str, Option<&'a str>)>,
 }
 
+/// The tail of a received Observation's row reference, `Observation/<id>` plus the `#componentN` of a
+/// panel's component: what follows the bundle key in `import_ref` (`<bundle>/<tail>`). The id is read
+/// from the resource, because an id may itself hold `/Observation/`. A resource with no string id is
+/// keyed by its content hash, which holds no `/`.
+pub fn observation_tail(import_ref: &str, resource: &Value) -> Option<String> {
+    match resource.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        Some(id) => {
+            let base = format!("Observation/{id}");
+            if import_ref.ends_with(&format!("/{base}")) {
+                return Some(base);
+            }
+            let (head, component) = import_ref.rsplit_once("#component")?;
+            (!component.is_empty()
+                && component.bytes().all(|b| b.is_ascii_digit())
+                && head.ends_with(&format!("/{base}")))
+            .then(|| format!("{base}#component{component}"))
+        }
+        None => import_ref
+            .rsplit_once("/Observation/")
+            .map(|(_, tail)| format!("Observation/{tail}")),
+    }
+}
+
 pub fn reference_pattern(tail: &str) -> String {
     format!(
         "%/{}",
@@ -41,9 +64,11 @@ pub struct ResourceVersion {
 
 /// The stored versions of `identity` on the profile. `same_issuer` holds for a version from the same
 /// bundle of the same document, or from a bundle whose issuer is `issuer` (each bundle of a file
-/// keeps its own issuer: a SMART Health Card file holds one bundle per card; a file imported before
-/// migration 1393 has the issuer its document recorded, see `fhir_source_issuer`). `bundle` is the
-/// key of the bundle being imported or reviewed (`<bundle>/<type>/<id>` is its `import_ref`).
+/// keeps its own issuer: a SMART Health Card file holds one bundle per card; a key imported before
+/// migration 1393 has the issuer its document recorded, see `fhir_source_issuer`). Only a SMART Health
+/// Card file holds several bundles: every key of any other document names its one bundle
+/// (`fhir_same_bundle`). `bundle` is the key of the bundle being imported or reviewed
+/// (`<bundle>/<type>/<id>` is its `import_ref`).
 pub async fn resource_versions(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -87,8 +112,9 @@ pub async fn resource_versions(
                 join src rs on rs.id = rr.received_src_id
                 where rr.ancestor_id = ancestor.id and rr.received_fhir is not null and rs.import_ref like $2
                   and ((rs.document_id = s.document_id
-                        and left(rs.import_ref, length(rs.import_ref) - length($6) - 1)
-                            = left(s.import_ref, length(s.import_ref) - length($6) - 1))
+                        and fhir_same_bundle(s.document_id,
+                                left(rs.import_ref, length(rs.import_ref) - length($6) - 1),
+                                left(s.import_ref, length(s.import_ref) - length($6) - 1)))
                        or (bi.issuer is not null and fhir_source_issuer(rs.document_id,
                                left(rs.import_ref, length(rs.import_ref) - length($6) - 1)) = bi.issuer))
                 order by rr.recorded_at desc, rr.id desc limit 1
@@ -114,7 +140,8 @@ pub async fn resource_versions(
     let sql = format!(
         "select f.id, coalesce(coalesce({received_revision}nullif(received.data->'fhir', 'null'::jsonb), f.fhir) = $5
                   {same_medicine}, false) as same_json,
-         coalesce((s.document_id = $3 and left(s.import_ref, length(s.import_ref) - length($6) - 1) = $7)
+         coalesce((s.document_id = $3
+                   and fhir_same_bundle($3, left(s.import_ref, length(s.import_ref) - length($6) - 1), $7))
                   or (cast($4 as text) is not null and bi.issuer = $4), false)
             as same_issuer,
          (bi.issuer is null{unattributed}) as issuer_unknown,
@@ -334,6 +361,36 @@ mod tests {
                 got.map(|_| ()).err()
             );
         }
+    }
+
+    /// The bundle key ends where the resource's own id begins, even when the id holds
+    /// `/Observation/`, and a component row keeps its `#componentN`.
+    #[test]
+    fn an_observation_tail_is_read_from_the_resource_id() {
+        let resource = serde_json::json!({"resourceType": "Observation", "id": "section/Observation/bp"});
+        assert_eq!(
+            observation_tail("reviewed/Observation/section/Observation/bp", &resource).as_deref(),
+            Some("Observation/section/Observation/bp")
+        );
+        assert_eq!(
+            observation_tail("reviewed/Observation/section/Observation/bp#component1", &resource).as_deref(),
+            Some("Observation/section/Observation/bp#component1")
+        );
+        let odd = serde_json::json!({"resourceType": "Observation", "id": "bp#component3"});
+        assert_eq!(
+            observation_tail("b/Observation/bp#component3", &odd).as_deref(),
+            Some("Observation/bp#component3")
+        );
+        assert_eq!(
+            observation_tail("b/Observation/bp#component3#component0", &odd).as_deref(),
+            Some("Observation/bp#component3#component0")
+        );
+        let keyless = serde_json::json!({"resourceType": "Observation"});
+        assert_eq!(
+            observation_tail("b/Observation/0a1b#component2", &keyless).as_deref(),
+            Some("Observation/0a1b#component2")
+        );
+        assert_eq!(observation_tail("b/Observation/other", &resource), None);
     }
 
     /// With no such copy, an unchanged copy the reviewer cannot read still blocks the move, in

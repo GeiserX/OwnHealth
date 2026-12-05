@@ -2381,6 +2381,7 @@ async fn held_fhir_shared_ancestor_normalizes_deceased_before_shared_check_on_no
 async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
     sqlx::raw_sql(
         "drop function if exists fhir_source_issuer(uuid, text);
+         drop function if exists fhir_same_bundle(uuid, text, text);
          drop table fhir_bundle_issuer;
          alter table family_ancestor_revision drop column received_src_id;
          delete from schema_migrations where version = 1393",
@@ -2732,5 +2733,119 @@ async fn a_long_bundle_id_imports_and_upgrades_and_keeps_its_issuer() -> R {
     let (later, summary) = import_file(&mut tx, &env, &fam, &changed, "long-changed.json").await?;
     assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
     assert_eq!(supersedes(&mut tx, later).await?, vec![json!(a1c_id)]);
+    Ok(())
+}
+
+/// An Observation whose id holds `/Observation/` is found again when a held correction of it is
+/// approved: the reviewed bundle's key ends where the resource's own id begins, so approving the
+/// correction replaces the version it corrects instead of adding a second current one.
+#[tokio::test]
+async fn approving_a_correction_of_an_observation_whose_id_holds_a_path_replaces_it() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let issuer = "urn:synthetic-path-id";
+    let mut a1c = ips_resource("alex-rivera-hba1c")?;
+    a1c["id"] = json!("section/Observation/bp");
+    let mut prior = issued_bundle(&mut tx, &fam, issuer, &[&a1c]).await?;
+    prior["id"] = json!("prior");
+    let (_, summary) = import_file(&mut tx, &env, &fam, &prior, "prior.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let original: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '4548-4'")
+        .bind(alex)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    a1c["valueQuantity"]["value"] = json!(6.4);
+    let mut reviewed = issued_bundle(&mut tx, &fam, issuer, &[&a1c]).await?;
+    reviewed["id"] = json!("reviewed");
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&reviewed)?,
+        "reviewed.json",
+        JSON,
+    )
+    .await?;
+    ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    let held = items(&mut tx, doc, None).await?;
+    let [item] = held.as_slice() else {
+        panic!("expected one held observation, got {}", held.len());
+    };
+    let created = review::accept(&mut tx, item.id, fam.user("alex"), None).await?;
+    let current: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select id, supersedes from observation
+         where profile_id = $1 and loinc = '4548-4' and status = 'current'",
+    )
+    .bind(alex)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(
+        current,
+        vec![(created[0], Some(original))],
+        "the approved correction left two current versions"
+    );
+    Ok(())
+}
+
+/// Released importers keyed an ID-less file by the importer that read it: `shl-…` for a SMART Health
+/// Link, `doc-…` for an upload or a pull of the same bytes, which share one document. A resource held
+/// from the link before migration 1393 is the item already open when a pull of the same bytes, or
+/// another file from the same issuer, sends it again, with or without an issuer.
+#[tokio::test]
+async fn a_legacy_link_import_keeps_its_open_items_when_the_same_bytes_are_pulled() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let plan = json!({"resourceType": "CarePlan", "id": "synthetic-linked-plan", "status": "active",
+                      "intent": "plan", "subject": {"reference": "Patient/alex-rivera"}});
+    let issued = issued_bundle(&mut tx, &fam, "urn:synthetic-link-issuer", &[&plan]).await?;
+    // The same bundle with no Patient identifier, id or server address: it names no issuer.
+    let mut anonymous = issued.clone();
+    let patient = &mut anonymous["entry"][0]["resource"];
+    patient.as_object_mut().expect("the Patient").shift_remove("identifier");
+    patient.as_object_mut().expect("the Patient").shift_remove("id");
+    let mut docs = Vec::new();
+    for (bundle, name) in [(&issued, "issued.json"), (&anonymous, "anonymous.json")] {
+        assert!(bundle.get("id").is_none(), "an ID-less file");
+        let doc = store_doc(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            &serde_json::to_vec(bundle)?,
+            name,
+            JSON,
+        )
+        .await?;
+        let linked = import_card(&mut tx, &fam, doc, "shl-0123456789abcdef", bundle).await?;
+        assert_eq!((linked.accepted, linked.queued), (0, 1), "{linked:?}");
+        docs.push(doc);
+    }
+    tx.commit().await?;
+    upgrade_from_1391(&env.db.pool).await?;
+
+    let mut tx = env.tx().await?;
+    for (doc, bundle) in docs.iter().zip([&issued, &anonymous]) {
+        let pulled = import_card(&mut tx, &fam, *doc, "doc-0123456789ab", bundle).await?;
+        assert_eq!(
+            (pulled.queued, pulled.reasons.get("duplicate").copied()),
+            (0, Some(1)),
+            "the pull opened a second item for what the link holds: {pulled:?}"
+        );
+    }
+    let mut elsewhere = issued.clone();
+    elsewhere["id"] = json!("synthetic-link-elsewhere");
+    let (_, repeat) = import_file(&mut tx, &env, &fam, &elsewhere, "elsewhere.json").await?;
+    assert_eq!(
+        (repeat.queued, repeat.reasons.get("duplicate").copied()),
+        (0, Some(1)),
+        "the same issuer's resource was queued twice: {repeat:?}"
+    );
     Ok(())
 }

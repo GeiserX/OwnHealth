@@ -10,20 +10,32 @@ create table fhir_bundle_issuer (
 );
 create unique index fhir_bundle_issuer_key on fhir_bundle_issuer (document_id, md5(bundle_key));
 
--- The issuer of bundle `bundle` of document `doc`. A document imported since this migration records
--- each of its bundles. A document imported before it records none, and is not read back here: the
--- released `src.import_ref` does not say where a Bundle.id with a `/` ends, so no bundle key is
--- rebuilt from it. Such a document keeps the issuer the released code used, its `fhir_issuer` flag,
--- when it holds one bundle (a FHIR, C-CDA, Apple Health or SMART Health Link file). A SMART Health
--- Card file (flag `shc`) can hold several cards from several issuers, and the flag names only the
--- last card's bundle, so its issuer is unknown: only the same bundle of the same document matches it.
+-- The issuer of bundle `bundle` of document `doc`. A bundle imported since this migration has its own
+-- row, and that row decides. A key with no row was written before this migration, and no key is
+-- rebuilt from it: the released `src.import_ref` does not say where a Bundle.id with a `/` ends. Such a
+-- key keeps the issuer the released code used, the document's `fhir_issuer` flag, when the document
+-- holds one bundle (a FHIR, C-CDA, Apple Health or SMART Health Link file). The same bytes read by
+-- another importer since (a SMART Health Link import, then a pull of the same ID-less file) add a row
+-- for their own key only, so the flag still answers for the older key. A SMART Health Card file (flag
+-- `shc`) can hold several cards from several issuers, and the flag names only the last card's bundle,
+-- so a card with no row has an unknown issuer: only the same bundle of the same document matches it.
 create function fhir_source_issuer(doc uuid, bundle text) returns text language sql stable as $$
   select case
-    when exists (select 1 from fhir_bundle_issuer b where b.document_id = doc)
+    when exists (select 1 from fhir_bundle_issuer b
+                 where b.document_id = doc and md5(b.bundle_key) = md5(bundle) and b.bundle_key = bundle)
       then (select b.issuer from fhir_bundle_issuer b
             where b.document_id = doc and md5(b.bundle_key) = md5(bundle) and b.bundle_key = bundle)
     else (select d.flags->>'fhir_issuer' from document d where d.id = doc and not d.flags ? 'shc')
   end
+$$;
+
+-- Whether keys `a` and `b` of document `doc` name the same bundle. A SMART Health Card file holds one
+-- bundle per card, each under its own key. Any other document holds one bundle (NDJSON lines and an
+-- Apple Health export's records are read as one), and each importer that read its bytes keyed it its
+-- own way (`shl-…` for a SMART Health Link, `doc-…` for an upload or a pull of an ID-less file), so
+-- every key of it names that one bundle, as the released code read it.
+create function fhir_same_bundle(doc uuid, a text, b text) returns boolean language sql stable as $$
+  select a = b or exists (select 1 from document d where d.id = doc and not d.flags ? 'shc')
 $$;
 
 -- The source that sent the resource a shared relative's revision received. A revision that received

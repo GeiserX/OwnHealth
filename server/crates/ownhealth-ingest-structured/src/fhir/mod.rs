@@ -16,8 +16,9 @@
 //!   review with reason `conflict`, and accepting it supersedes the old version. "The same resource"
 //!   means the same type/id from the same issuer (`issuer_key`), which each bundle of a document
 //!   records for itself (`fhir_bundle_issuer`): one SMART Health Card file can hold cards from
-//!   several issuers. A file imported before migration 1393 keeps its document's issuer
-//!   (`fhir_source_issuer`), unknown for a SMART Health Card file.
+//!   several issuers. A bundle key imported before migration 1393 keeps its document's issuer
+//!   (`fhir_source_issuer`), unknown for a SMART Health Card file. Any other document holds one
+//!   bundle, so every key it was imported under names it (`fhir_same_bundle`).
 //! - A connector pull ([`import_pull`]) first asks the source's `source_item` ledger, keyed
 //!   `<type>/<id>@<versionId or sha>` (and the Medication's sha for a medicine named only by
 //!   reference), and skips what the source sent before; its unmapped resources become one
@@ -873,7 +874,7 @@ impl Run<'_> {
              cross join lateral (select fhir_source_issuer(ri.document_id, item.bundle) as issuer) bi \
              where ri.profile_id = $1 and ri.status = 'open' \
              and ri.kind in ('candidate_row', 'fhir_unmapped') and ri.payload->'src'->>'import_ref' like $2 \
-             and ((ri.document_id = $3 and item.bundle = $6) \
+             and ((ri.document_id = $3 and fhir_same_bundle($3, item.bundle, $6)) \
                   or (cast($4 as text) is not null and bi.issuer = $4)) limit 1",
         )
         .bind(self.profile.id)
