@@ -29,8 +29,12 @@ pub struct ResourceVersion {
     pub same_json: bool,
     pub same_issuer: bool,
     pub ancestor_revision: Option<Uuid>,
-    ancestor_id: Option<Uuid>,
+    pub ancestor_id: Option<Uuid>,
     document_id: Option<Uuid>,
+    /// The file of the received resource a shared relative's link is compared with, when that
+    /// is not the link's own file. Only the family query returns it.
+    #[sqlx(default)]
+    receipt_document_id: Option<Uuid>,
     sensitive: bool,
     category: Option<String>,
 }
@@ -76,7 +80,7 @@ pub async fn resource_versions(
     let (received_revision, revision_id, ancestor_id, sensitive, family_joins, available) = if family {
         (
             "receipt.incoming, receipt.latest, ",
-            "ancestor_revision.id",
+            "coalesce(receipt.incoming_document, receipt.latest_document) as receipt_document_id, ancestor_revision.id",
             "ancestor.id",
             "family_access.sensitive",
             "join family_member_access family_access on family_access.id = f.id
@@ -87,7 +91,11 @@ pub async fn resource_versions(
                     (array_agg(rr.received_fhir order by rr.recorded_at desc, rr.id desc)
                         filter (where rs.document_id = $3
                                 or (cast($4 as text) is not null and rr.received_issuer = $4)))[1] as incoming,
-                    (array_agg(rr.received_fhir order by rr.recorded_at desc, rr.id desc))[1] as latest
+                    (array_agg(rr.received_fhir order by rr.recorded_at desc, rr.id desc))[1] as latest,
+                    (array_agg(rd.id order by rr.recorded_at desc, rr.id desc)
+                        filter (where rs.document_id = $3
+                                or (cast($4 as text) is not null and rr.received_issuer = $4)))[1] as incoming_document,
+                    (array_agg(rd.id order by rr.recorded_at desc, rr.id desc))[1] as latest_document
                 from family_ancestor_revision rr
                 join src rs on rs.id = rr.received_src_id
                 join document rd on rd.id = rs.document_id
@@ -238,6 +246,13 @@ async fn review_version(
             && match candidate.document_id {
                 Some(source) => crate::documents::file_opens(conn, &permission, source).await?,
                 None => true,
+            }
+            // A shared relative's link is compared with a resource another file may have sent.
+            && match candidate.receipt_document_id {
+                Some(file) if candidate.document_id != Some(file) => {
+                    crate::documents::file_opens(conn, &permission, file).await?
+                }
+                _ => true,
             };
         seen.push(Seen {
             id: candidate.id,

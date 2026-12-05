@@ -995,14 +995,30 @@ async fn an_export_does_not_cite_the_link_for_a_correction_from_another_profile(
             ..SrcIn::manual(Some(actor))
         })
     };
-    let link = family::ancestors::create(&mut conn, &facts, &manual(alex), "person", Some(actor)).await?;
+    let link = family::ancestors::create(
+        &mut conn,
+        &facts,
+        &manual(alex),
+        "person",
+        Some(actor),
+        family::ancestors::ReceivedIssuer::File,
+    )
+    .await?;
     let relative = family::get(&mut conn, link.id).await?.expect("Alex's link");
     family::ancestors::link_descendant(&mut conn, &relative, sam, "GGRFTH", false, actor, &manual(sam)).await?;
     let sam_link = family::list(&mut conn, sam, true).await?.pop().expect("Sam's link");
 
     facts.display_name = Some("Corrected Rivera".into());
-    let (_, citation) =
-        family::ancestors::correct_from(&mut conn, &relative, &facts, actor, &manual(alex), "corrected").await?;
+    let (_, citation) = family::ancestors::correct_from(
+        &mut conn,
+        &relative,
+        &facts,
+        actor,
+        &manual(alex),
+        "corrected",
+        family::ancestors::ReceivedIssuer::File,
+    )
+    .await?;
     for (profile, expected) in [
         (alex, json!(format!("urn:ownhealth:src:{citation}"))),
         (sam, Value::Null),
@@ -1065,6 +1081,7 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
         }),
         "person",
         Some(actor),
+        family::ancestors::ReceivedIssuer::File,
     )
     .await?;
     let ancestor = family::get(&mut conn, link.id)

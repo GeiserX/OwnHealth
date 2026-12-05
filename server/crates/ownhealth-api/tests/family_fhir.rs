@@ -561,6 +561,7 @@ async fn tagged_fhir_import_restores_a_shared_record_in_the_selected_household()
         &SrcRef::New(SrcIn::manual(None)),
         "person",
         Some(demo.user("alex")),
+        ownhealth_core::family::ancestors::ReceivedIssuer::File,
     )
     .await?;
     let originally = family::get(&mut c, added.id).await?.expect("original shared relative");
@@ -600,7 +601,15 @@ async fn fhir_review_cannot_update_a_shared_ancestor_for_a_non_editor() -> anyho
     let mut member = MemberIn::new(alex, "GGRMTH");
     member.deceased = true;
     member.notes = Some("Fictional original note".into());
-    let added = family::ancestors::create(&mut conn, &member, &SrcRef::New(src.clone()), "person", Some(owner)).await?;
+    let added = family::ancestors::create(
+        &mut conn,
+        &member,
+        &SrcRef::New(src.clone()),
+        "person",
+        Some(owner),
+        ownhealth_core::family::ancestors::ReceivedIssuer::File,
+    )
+    .await?;
     let revision = family::get(&mut conn, added.id)
         .await?
         .expect("shared member")

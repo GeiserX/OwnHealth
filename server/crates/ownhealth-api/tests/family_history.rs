@@ -4482,6 +4482,7 @@ async fn a_shared_correction_that_loses_the_race_gets_stale_version() -> R {
             a.family.user("sam"),
             &manual(sam),
             "corrected",
+            ownhealth_core::family::ancestors::ReceivedIssuer::File,
         )
         .await?;
         winner.commit().await?;
@@ -4575,7 +4576,15 @@ async fn created_on_lucia_and_shared_with_sam(a: &App) -> anyhow::Result<Uuid> {
     let mut relative = MemberIn::new(lucia, "GGRFTH");
     relative.deceased = true;
     relative.notes = Some("Fictional register".into());
-    let created = family::ancestors::create(&mut conn, &relative, &manual(lucia), "person", Some(alex)).await?;
+    let created = family::ancestors::create(
+        &mut conn,
+        &relative,
+        &manual(lucia),
+        "person",
+        Some(alex),
+        ownhealth_core::family::ancestors::ReceivedIssuer::File,
+    )
+    .await?;
     let link = family::get(&mut conn, created.id).await?.expect("Lucía's link");
     family::ancestors::link_descendant(&mut conn, &link, sam, "GGRFTH", false, alex, &manual(sam)).await?;
     Ok(link.ancestor_id.expect("shared"))
@@ -4728,7 +4737,15 @@ async fn corrected_ancestor(
     let alex = a.family.profile("alex");
     let user = a.family.user("alex");
     let mut conn = a.db.pool.acquire().await?;
-    let created = family::ancestors::create(&mut conn, received, &manual(alex), "person", Some(user)).await?;
+    let created = family::ancestors::create(
+        &mut conn,
+        received,
+        &manual(alex),
+        "person",
+        Some(user),
+        ownhealth_core::family::ancestors::ReceivedIssuer::File,
+    )
+    .await?;
     let row = family::list(&mut conn, alex, true)
         .await?
         .into_iter()
@@ -4764,6 +4781,7 @@ async fn review_move(
         "person",
         Some((perm, user)),
         Some(&received),
+        ownhealth_core::family::ancestors::ReceivedIssuer::File,
     )
     .await
 }
@@ -5306,6 +5324,31 @@ async fn corrections_through(a: &App, link: Uuid) -> anyhow::Result<i64> {
     .await
 }
 
+/// The profile's current relatives named by `links` (`new` for any other), in list order.
+async fn current_links(a: &App, target: &str, links: &[(&str, Uuid)]) -> anyhow::Result<String> {
+    let rows = family::list(&mut *a.db.pool.acquire().await?, a.family.profile(target), true).await?;
+    let names: Vec<&str> = rows
+        .iter()
+        .map(|row| {
+            links
+                .iter()
+                .find(|(_, link)| *link == row.id)
+                .map_or("new", |(name, _)| *name)
+        })
+        .collect();
+    Ok(format!("links=[{}]", names.join(",")))
+}
+
+/// Whether `doc`'s move is pending (`Some(true)`), settled (`Some(false)`) or absent (`None`).
+async fn move_pending(a: &App, doc: Uuid) -> anyhow::Result<Option<bool>> {
+    Ok(
+        sqlx::query_scalar("select bool_or(pending) from family_ancestor_document_move where document_id = $1")
+            .bind(doc)
+            .fetch_one(&a.db.pool)
+            .await?,
+    )
+}
+
 async fn matching_row(row: &str) -> anyhow::Result<String> {
     const AMENDED: &str = "Fictional register amendment";
     Ok(match row {
@@ -5446,7 +5489,17 @@ async fn matching_row(row: &str) -> anyhow::Result<String> {
             let fresh = family_file_copy(&a, doc, "lucia", "fresh", None, None).await?;
             assign_family_bundle(&a, "alex", doc, "lucia").await?;
             match_fhir_patient(&a, a.family.profile("lucia")).await?;
+            assert_eq!(
+                move_pending(&a, doc).await?,
+                Some(true),
+                "the move settled before the import"
+            );
             import_family_file(&a, fresh).await?;
+            assert_eq!(
+                move_pending(&a, doc).await?,
+                Some(true),
+                "another file's import settled the move"
+            );
             matching_outcome(&a, "lucia", fresh, &[("alex", alex), ("lucia", lucia)]).await?
         }
         "two issuers share one link" => {
@@ -5517,6 +5570,162 @@ async fn matching_row(row: &str) -> anyhow::Result<String> {
     })
 }
 
+/// The rows about which files a shared relative's link belongs to, in their own test so each test's
+/// future stays small enough for a test thread's stack.
+async fn receipt_owner_row(row: &str) -> anyhow::Result<String> {
+    const AMENDED: &str = "Fictional register amendment";
+    Ok(match row {
+        "file that created the link retracted, its correction through that link still active" => {
+            let (a, doc, alex, lucia) = matching_base(false).await?;
+            let correction = family_file_copy(&a, doc, "alex", "b", Some(AMENDED), None).await?;
+            let copy = family_file_copy(&a, doc, "alex", "b2", Some(AMENDED), None).await?;
+            import_family_file(&a, correction).await?;
+            accept_moved_family_item(&a, "alex", correction, json!({})).await?;
+            retract_family_file(&a, doc).await?;
+            import_family_file(&a, copy).await?;
+            let links = [("alex", alex), ("lucia", lucia)];
+            format!(
+                "{} {}",
+                matching_outcome(&a, "alex", copy, &links).await?,
+                current_links(&a, "alex", &links).await?
+            )
+        }
+        "file that created the link moved away, its correction through that link still active" => {
+            let (a, doc, alex, lucia) = matching_base(false).await?;
+            let correction = family_file_copy(&a, doc, "alex", "b", Some(AMENDED), None).await?;
+            let copy = family_file_copy(&a, doc, "alex", "b2", Some(AMENDED), None).await?;
+            import_family_file(&a, correction).await?;
+            accept_moved_family_item(&a, "alex", correction, json!({})).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            import_family_file(&a, copy).await?;
+            let links = [("alex", alex), ("lucia", lucia)];
+            format!(
+                "{} {}",
+                matching_outcome(&a, "alex", copy, &links).await?,
+                current_links(&a, "alex", &links).await?
+            )
+        }
+        "file that created the link retracted, then its correction" => {
+            let (a, doc, alex, lucia) = matching_base(false).await?;
+            let correction = family_file_copy(&a, doc, "alex", "b", Some(AMENDED), None).await?;
+            import_family_file(&a, correction).await?;
+            accept_moved_family_item(&a, "alex", correction, json!({})).await?;
+            retract_family_file(&a, doc).await?;
+            retract_family_file(&a, correction).await?;
+            let links = [("alex", alex), ("lucia", lucia)];
+            format!(
+                "{} {}",
+                matching_outcome(&a, "alex", correction, &links).await?,
+                current_links(&a, "alex", &links).await?
+            )
+        }
+        "a person's correction while a received file's move waits, then the move approved" => {
+            let (a, doc, alex, lucia) = matching_base(false).await?;
+            let newer = family_file_copy(&a, doc, "alex", "a2", Some(AMENDED), None).await?;
+            import_family_file(&a, newer).await?;
+            accept_moved_family_item(&a, "alex", newer, json!({})).await?;
+            assign_family_bundle(&a, "alex", newer, "lucia").await?;
+            match_fhir_patient(&a, a.family.profile("lucia")).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            const MANUAL: &str = "Fictional note a person added";
+            let mut conn = a.db.pool.acquire().await?;
+            let row = family::get(&mut conn, lucia).await?.expect("Lucía's link");
+            let mut corrected = MemberIn::new(a.family.profile("lucia"), &row.relationship);
+            corrected.deceased = true;
+            corrected.notes = Some(MANUAL.into());
+            family::ancestors::correct(&mut conn, &row, &corrected, a.family.user("alex")).await?;
+            drop(conn);
+            let before = corrections_through(&a, lucia).await?;
+            accept_moved_family_item(&a, "alex", newer, json!({})).await?;
+            let corrected = corrections_through(&a, lucia).await? - before;
+            let notes = family::get(&mut *a.db.pool.acquire().await?, lucia)
+                .await?
+                .expect("Lucía's link")
+                .notes;
+            let notes = if notes.as_deref() == Some(MANUAL) {
+                "kept"
+            } else {
+                "replaced"
+            };
+            format!(
+                "{} corrections={corrected} notes={notes}",
+                matching_outcome(&a, "lucia", newer, &[("alex", alex), ("lucia", lucia)]).await?
+            )
+        }
+        "former profile deleted after a settled move" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            let fresh = family_file_copy(&a, doc, "lucia", "fresh", None, None).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            assert_eq!(move_pending(&a, doc).await?, Some(false), "the move did not settle");
+            let mut tx = a.db.pool.begin().await?;
+            ownhealth_auth::household::delete_profile(&mut tx, a.family.profile("alex")).await?;
+            tx.commit().await?;
+            import_family_file(&a, fresh).await?;
+            let links = [("alex", alex), ("lucia", lucia)];
+            format!(
+                "{} {}",
+                matching_outcome(&a, "lucia", fresh, &links).await?,
+                current_links(&a, "lucia", &links).await?
+            )
+        }
+        other => anyhow::bail!("unknown row {other}"),
+    })
+}
+
+/// A shared relative's link is compared with the resource another file sent it. A reviewer who
+/// cannot open that file never resolves an approval against it: Sam, who may read Lucía's records
+/// but not sensitive ones, approves a held file while the only resource Lucía's link received is in
+/// a sensitive file. The approval treats the relative as new, as it does for any version the
+/// reviewer cannot read.
+#[tokio::test]
+async fn an_approval_never_compares_with_a_resource_from_a_file_the_reviewer_cannot_open() -> R {
+    const AMENDED: &str = "Fictional register amendment";
+    let (a, doc, _, lucia) = matching_base(false).await?;
+    let held = family_file_copy(&a, doc, "lucia", "b", Some(AMENDED), None).await?;
+    // An assistant supplied this file: its relative waits for a person, who resolves it then.
+    sqlx::query("update document set flags = flags || '{\"reviewed_ingest\": true}'::jsonb where id = $1")
+        .bind(held)
+        .execute(&a.db.pool)
+        .await?;
+    import_family_file(&a, held).await?;
+    assign_family_bundle(&a, "alex", doc, "lucia").await?;
+    accept_moved_family_item(&a, "alex", doc, json!({})).await?;
+    assert_eq!(move_pending(&a, doc).await?, Some(false), "the move did not settle");
+    let received: i64 = count(
+        &a,
+        "select count(*) from family_ancestor_revision where received_member_id = $1",
+        lucia,
+    )
+    .await?;
+    assert_eq!(received, 1, "Lucía's link did not receive the moved file's resource");
+    sqlx::query("update document set flags = flags || '{\"sensitive\": 1}'::jsonb where id = $1")
+        .bind(doc)
+        .execute(&a.db.pool)
+        .await?;
+    let target = a.family.profile("lucia");
+    let sam_user = a.family.user("sam");
+    let mut tx = a.db.pool.begin().await?;
+    set_grant(
+        &mut tx,
+        sam_user,
+        target,
+        "caregiver",
+        Some(&scope_set(["read:summary", "read:records"])),
+        Some(a.family.user("alex")),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    let item = moved_family_review(&a, held).await?;
+    let mut tx = a.db.pool.begin().await?;
+    let accepted = ownhealth_core::review::accept(&mut tx, item, sam_user, None).await;
+    assert!(accepted.is_ok(), "{:?}", accepted.err());
+    tx.commit().await?;
+    let rows = family::list(&mut *a.db.pool.acquire().await?, target, true).await?;
+    assert_eq!(rows.len(), 2, "the approval resolved against a file Sam cannot open");
+    Ok(())
+}
+
 /// Every shared-relative situation with the outcome v1.0.4 gives it. A replay or a copy of what a
 /// link already received is a duplicate; a change targets the link that received the issuer's
 /// resource; a link that never received it matches nothing. The SMART Health Card replay after an
@@ -5542,11 +5751,11 @@ async fn shared_relative_matching_follows_v1_0_4_in_every_situation() -> R {
         ),
         (
             "another profile's receipt whose file moved here with no move to settle",
-            "relatives=1 held=[lucia]",
+            "relatives=1 held=[] move=settled",
         ),
         (
             "another profile's receipt whose move is pending, approved after a settled move",
-            "relatives=1 held=[] corrections=1",
+            "relatives=1 held=[] move=settled corrections=0",
         ),
         (
             "correction file moved away while its move waits",
@@ -5572,6 +5781,47 @@ async fn shared_relative_matching_follows_v1_0_4_in_every_situation() -> R {
     let mut failed = Vec::new();
     for (row, expected) in rows {
         let got = matching_row(row).await?;
+        let verdict = if got == expected { "ok  " } else { "FAIL" };
+        println!("{verdict} {row}: expected {expected}, got {got}");
+        if got != expected {
+            failed.push(row);
+        }
+    }
+    assert!(failed.is_empty(), "rows that differ from v1.0.4: {failed:?}");
+    Ok(())
+}
+
+/// A shared relative's link belongs to every file whose resource reached it. It stays while one of
+/// them is still active on its profile, as v1.0.4 kept the version a later file had corrected, and
+/// goes with the last. A moved file's own resource that the relative already holds settles its move
+/// without rewriting the shared facts, and deleting the profile the file left keeps the match.
+#[tokio::test]
+async fn a_shared_relatives_link_belongs_to_every_file_that_reached_it() -> R {
+    let rows = [
+        (
+            "file that created the link retracted, its correction through that link still active",
+            "relatives=1 held=[] links=[alex]",
+        ),
+        (
+            "file that created the link moved away, its correction through that link still active",
+            "relatives=1 held=[] links=[alex]",
+        ),
+        (
+            "file that created the link retracted, then its correction",
+            "relatives=0 held=[] links=[]",
+        ),
+        (
+            "a person's correction while a received file's move waits, then the move approved",
+            "relatives=1 held=[] move=settled corrections=0 notes=kept",
+        ),
+        (
+            "former profile deleted after a settled move",
+            "relatives=1 held=[] links=[lucia]",
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (row, expected) in rows {
+        let got = receipt_owner_row(row).await?;
         let verdict = if got == expected { "ok  " } else { "FAIL" };
         println!("{verdict} {row}: expected {expected}, got {got}");
         if got != expected {

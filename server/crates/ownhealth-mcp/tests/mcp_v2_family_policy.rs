@@ -1279,8 +1279,15 @@ async fn shared_for_test(w: &World, relationship: &str) -> anyhow::Result<family
     member.deceased = true;
     member.notes = Some("Original fictional register".into());
     let mut conn = w.conn().await?;
-    let added =
-        family::ancestors::create(&mut conn, &member, &manual_src(alex), "person", Some(w.user("alex"))).await?;
+    let added = family::ancestors::create(
+        &mut conn,
+        &member,
+        &manual_src(alex),
+        "person",
+        Some(w.user("alex")),
+        family::ancestors::ReceivedIssuer::File,
+    )
+    .await?;
     family::get(&mut conn, added.id).await?.context("shared relative")
 }
 
@@ -2038,7 +2045,15 @@ async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() ->
         ..FamilyCondition::default()
     });
     let mut conn = w.db.pool.acquire().await?;
-    let created = family::ancestors::create(&mut conn, &input, &manual_src(sam), "person", Some(actor)).await?;
+    let created = family::ancestors::create(
+        &mut conn,
+        &input,
+        &manual_src(sam),
+        "person",
+        Some(actor),
+        family::ancestors::ReceivedIssuer::File,
+    )
+    .await?;
     let relative = family::get(&mut conn, created.id).await?.context("Sam's relative")?;
     family::ancestors::link_descendant(&mut conn, &relative, alex, "MGRMTH", false, actor, &manual_src(alex)).await?;
     let token = w
