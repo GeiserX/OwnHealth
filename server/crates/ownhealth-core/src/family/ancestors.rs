@@ -160,8 +160,11 @@ pub async fn can_edit(conn: &mut PgConnection, ancestor: Uuid, user: Uuid) -> Re
     .await?)
 }
 
-/// `received_from` is the source that sent `member.fhir`. A revision keeps a received resource only
-/// when it received one, so each stored resource names the issuer and resource it came from.
+/// `received_from` is the source that sent `member.fhir` and the descendant link it came through
+/// (none yet while the import creating that link runs; [`create_record`] fills it in). A revision
+/// keeps a received resource only when it received one, so each stored resource names the issuer,
+/// resource and link it came from. The issuer key is the file's at this moment: the card being
+/// imported, which a later card of the same file replaces on the document.
 #[allow(clippy::too_many_arguments)]
 async fn write_revision(
     conn: &mut PgConnection,
@@ -171,14 +174,16 @@ async fn write_revision(
     member: &MemberIn,
     citation: Option<(&str, Uuid)>,
     reason: Option<&str>,
-    received_from: Option<&str>,
+    received_from: Option<(&str, Option<Uuid>)>,
 ) -> Result<Uuid> {
     let received = member.fhir.as_ref().filter(|_| received_from.is_some());
+    let received_from = received.and(received_from);
     let revision: Uuid = sqlx::query_scalar(
         "insert into family_ancestor_revision
-            (ancestor_id, previous_id, facts, changed_by, received_fhir, received_src_id, recorded_at, src_id,
-             source_member_id, reason)
-         select $1, $2, $3, $4, $5, $9,
+            (ancestor_id, previous_id, facts, changed_by, received_fhir, received_src_id, received_member_id,
+             received_issuer, recorded_at, src_id, source_member_id, reason)
+         select $1, $2, $3, $4, $5, $9, $10,
+                (select d.flags->>'fhir_issuer' from src s join document d on d.id = s.document_id where s.id = $9),
                 greatest(clock_timestamp(), previous.recorded_at + interval '1 microsecond'), $6, $7, $8
          from (values ($2::uuid)) as parent(id)
          left join family_ancestor_revision previous on previous.id = parent.id
@@ -192,7 +197,8 @@ async fn write_revision(
     .bind(citation.map(|(source, _)| source))
     .bind(citation.map(|(_, link)| link))
     .bind(reason)
-    .bind(received.and(received_from))
+    .bind(received_from.map(|(source, _)| source))
+    .bind(received_from.and_then(|(_, link)| link))
     .fetch_one(&mut *conn)
     .await?;
     sqlx::query("update family_ancestor set revision_id = $2 where id = $1")
@@ -313,7 +319,7 @@ async fn create_record(
         other => other.clone(),
     };
     let src_id = ensure_src(&mut tx, &src, Some(member.profile_id)).await?;
-    write_revision(&mut tx, id, actor, None, &member, None, None, Some(&src_id)).await?;
+    let revision = write_revision(&mut tx, id, actor, None, &member, None, None, Some((&src_id, None))).await?;
     let src = SrcRef::Id(src_id);
     if let Some((old, reason, _)) = replaces {
         crate::lifecycle::lock_current(&mut tx, super::TABLE, old).await?;
@@ -328,6 +334,14 @@ async fn create_record(
         None,
         Some(id),
     )
+    .await?;
+    // The first resource came through the link it created.
+    sqlx::query(
+        "update family_ancestor_revision set received_member_id = $2 where id = $1 and received_src_id is not null",
+    )
+    .bind(revision)
+    .bind(link.id)
+    .execute(&mut *tx)
     .await?;
     if let Some((old, reason, _)) = replaces {
         super::repoint_edges_for_member(&mut tx, member.profile_id, old, link.id, reason).await?;
@@ -394,7 +408,7 @@ pub async fn correct_from(
         &input,
         Some((&source, current.id)),
         Some(reason),
-        Some(&source),
+        Some((&source, Some(current.id))),
     )
     .await?;
     tx.commit().await?;
@@ -632,6 +646,7 @@ pub async fn relink_document_move(
             "delete from family_ancestor_document_move where document_id = $1 and import_ref = $2",
         )
     };
+    rehome_moved_receipts(conn, ancestor, source, link).await?;
     if let Some(received) = received_before_edits {
         correct_moved_facts(conn, ancestor, link, member, received, actor, &src).await?;
     }
@@ -642,6 +657,25 @@ pub async fn relink_document_move(
         .await?;
     prune_links(conn, &[ancestor], household).await?;
     Ok(Some(link))
+}
+
+/// A settled move hands the resources this file sent for this relative to the destination link, so
+/// only that link matches them from now on. The link they came through before stays withdrawn or
+/// keeps only what other files sent it.
+async fn rehome_moved_receipts(conn: &mut PgConnection, ancestor: Uuid, source: &SrcIn, link: Uuid) -> Result<()> {
+    sqlx::query(
+        "update family_ancestor_revision r set received_member_id = $4
+         from src s
+         where s.id = r.received_src_id and r.ancestor_id = $1 and r.received_fhir is not null
+           and s.document_id = $2 and s.import_ref = $3",
+    )
+    .bind(ancestor)
+    .bind(source.document_id)
+    .bind(&source.import_ref)
+    .bind(link)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Apply only changes made in review, keeping existing corrections to other shared fields.
@@ -695,7 +729,7 @@ async fn correct_moved_facts(
         &merged,
         Some((&source, link)),
         Some("updated during document move review"),
-        Some(&source),
+        Some((&source, Some(link))),
     )
     .await?;
     Ok(())
@@ -857,6 +891,7 @@ pub async fn settle_duplicate_document_move(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(household) = household {
+        rehome_moved_receipts(conn, ancestor, source, duplicate).await?;
         prune_links(conn, &[ancestor], household).await?;
     }
     Ok(household.is_some())

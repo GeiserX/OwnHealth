@@ -2314,7 +2314,8 @@ async fn held_fhir_shared_ancestor_normalizes_deceased_before_shared_check_on_no
 /// for them), then the upgrade: migration 1393 applied again on top.
 async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
     sqlx::raw_sql(
-        "alter table family_ancestor_revision drop column received_src_id;
+        "alter table family_ancestor_revision
+             drop column received_src_id, drop column received_member_id, drop column received_issuer;
          delete from schema_migrations where version = 1393",
     )
     .execute(pool)

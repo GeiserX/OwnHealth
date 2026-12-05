@@ -5166,3 +5166,418 @@ async fn an_unchanged_reimport_after_an_edited_approval_and_a_relinked_move_queu
     assert_eq!(rows[0].notes.as_deref(), Some(notes));
     Ok(())
 }
+
+// Shared-relative matching: each row is one situation, with what v1.0.4 would have done for it. A
+// resource a shared relative received counts for a link only when it came through that link, by an
+// import, an approval or a settled move, and its file is still active on that link's profile.
+
+/// One import's result on one profile: its current relatives, the review items the file holds with
+/// the relative each would replace (`new` for none), and the state of the file's move, if any.
+async fn matching_outcome(a: &App, target: &str, doc: Uuid, links: &[(&str, Uuid)]) -> anyhow::Result<String> {
+    let relatives = family::list(&mut *a.db.pool.acquire().await?, a.family.profile(target), true)
+        .await?
+        .len();
+    let held: Vec<Option<String>> = sqlx::query_scalar(
+        "select payload->>'supersedes' from review_item where document_id = $1 and status = 'open' order by id",
+    )
+    .bind(doc)
+    .fetch_all(&a.db.pool)
+    .await?;
+    let held: Vec<String> = held
+        .iter()
+        .map(|target| match target {
+            None => "new".to_owned(),
+            Some(id) => links
+                .iter()
+                .find(|(_, link)| link.to_string() == *id)
+                .map_or_else(|| "other".to_owned(), |(name, _)| (*name).to_owned()),
+        })
+        .collect();
+    let pending: Option<bool> =
+        sqlx::query_scalar("select bool_or(pending) from family_ancestor_document_move where document_id = $1")
+            .bind(doc)
+            .fetch_one(&a.db.pool)
+            .await?;
+    let moving = match pending {
+        Some(true) => " move=pending",
+        Some(false) => " move=settled",
+        None => "",
+    };
+    Ok(format!("relatives={relatives} held=[{}]{moving}", held.join(",")))
+}
+
+/// A copy of Alex's file `doc` uploaded to `target`. `note` changes the relative and `patient` makes
+/// another issuer send it.
+async fn family_file_copy(
+    a: &App,
+    doc: Uuid,
+    target: &str,
+    id: &str,
+    note: Option<&str>,
+    patient: Option<&str>,
+) -> anyhow::Result<Uuid> {
+    let mut tx = a.db.pool.begin().await?;
+    let copy = copy_family_bundle(a, &mut tx, doc, a.family.profile(target), |bundle| {
+        bundle["id"] = json!(id);
+        if let Some(note) = note {
+            bundle["entry"][1]["resource"]["note"] = json!([{"text": note}]);
+        }
+        if let Some(patient) = patient {
+            bundle["entry"][0]["resource"]["id"] = json!(patient);
+            bundle["entry"][1]["resource"]["patient"]["reference"] = json!(format!("Patient/{patient}"));
+        }
+    })
+    .await?;
+    tx.commit().await?;
+    Ok(copy)
+}
+
+async fn import_family_file(a: &App, doc: Uuid) -> R {
+    let mut tx = a.db.pool.begin().await?;
+    ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &a.rt.blobs, doc).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn retract_family_file(a: &App, doc: Uuid) -> R {
+    let (status, body) = send(
+        a,
+        "alex",
+        "POST",
+        &format!("/documents/{doc}/retract"),
+        Some(json!({"reason": "fixture: withdraw this fictional file"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+/// Upload the same bytes again, which brings a retracted file back, and import it.
+async fn reupload_family_file(a: &App, doc: Uuid, target: &str) -> R {
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let (sha, size): (String, i64) =
+        sqlx::query_as("select encode(blob_sha256, 'hex'), size_bytes from document where id = $1")
+            .bind(doc)
+            .fetch_one(&a.db.pool)
+            .await?;
+    let mut tx = a.db.pool.begin().await?;
+    let again = create_document(
+        &mut tx,
+        &NewDocument::upload(
+            a.family.household_id,
+            Some(a.family.profile(target)),
+            &sha,
+            "application/fhir+json",
+            size,
+        ),
+    )
+    .await?
+    .id;
+    tx.commit().await?;
+    assert_eq!(again, doc);
+    import_family_file(a, doc).await
+}
+
+/// Alex's file (issuer X) created the shared relative on Alex's profile, and a person linked it to
+/// Lucía. Returns the app, the file, Alex's link and Lucía's link.
+async fn matching_base(lucia_matches_the_file: bool) -> anyhow::Result<(App, Uuid, Uuid, Uuid)> {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let (doc, lucia) = fhir_bundle_shared_with_lucia(&a).await?;
+    let alex = family::list(&mut *a.db.pool.acquire().await?, a.family.profile("alex"), true)
+        .await?
+        .pop()
+        .expect("Alex's link")
+        .id;
+    if lucia_matches_the_file {
+        match_fhir_patient(&a, a.family.profile("lucia")).await?;
+    }
+    Ok((a, doc, alex, lucia.id))
+}
+
+/// Revisions an approval wrote through `link`.
+async fn corrections_through(a: &App, link: Uuid) -> anyhow::Result<i64> {
+    count(
+        a,
+        "select count(*) from family_ancestor_revision where source_member_id = $1",
+        link,
+    )
+    .await
+}
+
+async fn matching_row(row: &str) -> anyhow::Result<String> {
+    const AMENDED: &str = "Fictional register amendment";
+    Ok(match row {
+        "replay of the same file" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            sqlx::query("update document set flags = flags - 'import' where id = $1")
+                .bind(doc)
+                .execute(&a.db.pool)
+                .await?;
+            import_family_file(&a, doc).await?;
+            matching_outcome(&a, "alex", doc, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "copy of a correction approved through the link" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            let correction = family_file_copy(&a, doc, "alex", "b", Some(AMENDED), None).await?;
+            let copy = family_file_copy(&a, doc, "alex", "b2", Some(AMENDED), None).await?;
+            import_family_file(&a, correction).await?;
+            accept_moved_family_item(&a, "alex", correction, json!({})).await?;
+            import_family_file(&a, copy).await?;
+            matching_outcome(&a, "alex", copy, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "new file of the issuer after a settled move onto a link a person added" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            let fresh = family_file_copy(&a, doc, "lucia", "fresh", None, None).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            import_family_file(&a, fresh).await?;
+            matching_outcome(&a, "lucia", fresh, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "moved file retracted, correction approved through the link still active" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            let correction = family_file_copy(&a, doc, "lucia", "b", Some(AMENDED), None).await?;
+            let copy = family_file_copy(&a, doc, "lucia", "b2", Some(AMENDED), None).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            import_family_file(&a, correction).await?;
+            let links = [("alex", alex), ("lucia", lucia)];
+            assert_eq!(
+                matching_outcome(&a, "lucia", correction, &links).await?,
+                "relatives=1 held=[lucia]"
+            );
+            accept_moved_family_item(&a, "alex", correction, json!({})).await?;
+            retract_family_file(&a, doc).await?;
+            import_family_file(&a, copy).await?;
+            matching_outcome(&a, "lucia", copy, &links).await?
+        }
+        "another profile's newer receipt, after a settled move" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            let newer = family_file_copy(&a, doc, "alex", "a2", Some(AMENDED), None).await?;
+            let incoming = family_file_copy(&a, doc, "lucia", "a3", Some(AMENDED), None).await?;
+            import_family_file(&a, newer).await?;
+            accept_moved_family_item(&a, "alex", newer, json!({})).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            import_family_file(&a, incoming).await?;
+            matching_outcome(&a, "lucia", incoming, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "another profile's receipt whose file moved here with no move to settle" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            let newer = family_file_copy(&a, doc, "alex", "a2", Some(AMENDED), None).await?;
+            import_family_file(&a, newer).await?;
+            accept_moved_family_item(&a, "alex", newer, json!({})).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            assign_family_bundle(&a, "alex", newer, "lucia").await?;
+            matching_outcome(&a, "lucia", newer, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "another profile's receipt whose move is pending, approved after a settled move" => {
+            let (a, doc, alex, lucia) = matching_base(false).await?;
+            let newer = family_file_copy(&a, doc, "alex", "a2", Some(AMENDED), None).await?;
+            import_family_file(&a, newer).await?;
+            accept_moved_family_item(&a, "alex", newer, json!({})).await?;
+            assign_family_bundle(&a, "alex", newer, "lucia").await?;
+            let links = [("alex", alex), ("lucia", lucia)];
+            assert_eq!(
+                matching_outcome(&a, "lucia", newer, &links).await?,
+                "relatives=1 held=[new] move=pending"
+            );
+            match_fhir_patient(&a, a.family.profile("lucia")).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            let before = corrections_through(&a, lucia).await?;
+            accept_moved_family_item(&a, "alex", newer, json!({})).await?;
+            let corrected = corrections_through(&a, lucia).await? - before;
+            format!(
+                "{} corrections={corrected}",
+                matching_outcome(&a, "lucia", newer, &links).await?
+            )
+        }
+        "correction file moved away while its move waits" => {
+            let (a, doc, alex, lucia) = matching_base(false).await?;
+            let newer = family_file_copy(&a, doc, "alex", "a2", Some(AMENDED), None).await?;
+            let incoming = family_file_copy(&a, doc, "alex", "a4", Some(AMENDED), None).await?;
+            import_family_file(&a, newer).await?;
+            accept_moved_family_item(&a, "alex", newer, json!({})).await?;
+            assign_family_bundle(&a, "alex", newer, "lucia").await?;
+            import_family_file(&a, incoming).await?;
+            matching_outcome(&a, "alex", incoming, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "file moved on from the link a settled move reused" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            let_alex_import_for_sam(&a).await?;
+            match_fhir_patient(&a, a.family.profile("sam")).await?;
+            let at_lucia = family_file_copy(&a, doc, "lucia", "fresh-lucia", None, None).await?;
+            let at_sam = family_file_copy(&a, doc, "sam", "fresh-sam", None, None).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            assign_family_bundle(&a, "alex", doc, "sam").await?;
+            let links = [("alex", alex), ("lucia", lucia)];
+            import_family_file(&a, at_lucia).await?;
+            import_family_file(&a, at_sam).await?;
+            format!(
+                "lucia: {}; sam: {}",
+                matching_outcome(&a, "lucia", at_lucia, &links).await?,
+                matching_outcome(&a, "sam", at_sam, &links).await?
+            )
+        }
+        "link a person added, no move" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            let fresh = family_file_copy(&a, doc, "lucia", "fresh", None, None).await?;
+            import_family_file(&a, fresh).await?;
+            matching_outcome(&a, "lucia", fresh, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "discarded move" => {
+            let (a, doc, alex, lucia) = matching_base(false).await?;
+            let fresh = family_file_copy(&a, doc, "lucia", "fresh", None, None).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            let item = moved_family_review(&a, doc).await?;
+            let (status, body) = send(
+                &a,
+                "alex",
+                "POST",
+                &format!("/review/{item}/reject"),
+                Some(json!({"reason": "fixture: not this register"})),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            match_fhir_patient(&a, a.family.profile("lucia")).await?;
+            import_family_file(&a, fresh).await?;
+            matching_outcome(&a, "lucia", fresh, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "pending move" => {
+            let (a, doc, alex, lucia) = matching_base(false).await?;
+            let fresh = family_file_copy(&a, doc, "lucia", "fresh", None, None).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            match_fhir_patient(&a, a.family.profile("lucia")).await?;
+            import_family_file(&a, fresh).await?;
+            matching_outcome(&a, "lucia", fresh, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "two issuers share one link" => {
+            ownhealth_ingest_structured::register();
+            let a = app().await?;
+            let (doc, _, _, _, _) = imported_ancestor_with_evidence(&a).await?;
+            let lucia = a.family.profile("lucia");
+            match_fhir_patient(&a, lucia).await?;
+            const Y: Option<&str> = Some("alex-at-another-issuer");
+            let other = family_file_copy(&a, doc, "lucia", "y", None, Y).await?;
+            let same = family_file_copy(&a, doc, "lucia", "x-copy", None, None).await?;
+            let changed = family_file_copy(&a, doc, "lucia", "x-changed", Some(AMENDED), None).await?;
+            let other_changed = family_file_copy(&a, doc, "lucia", "y-changed", Some(AMENDED), Y).await?;
+            // Lucía's link to the relative carries the other issuer's source.
+            import_family_file(&a, other).await?;
+            let mut conn = a.db.pool.acquire().await?;
+            let independent = family::list(&mut conn, lucia, true).await?.pop().expect("Y's relative");
+            family::retract(&mut conn, independent.id, "fixture: link the original relative").await?;
+            let original = family::list(&mut conn, a.family.profile("alex"), true)
+                .await?
+                .pop()
+                .expect("Alex's link");
+            family::ancestors::link_descendant(
+                &mut conn,
+                &original,
+                lucia,
+                "GGRFTH",
+                false,
+                a.family.user("alex"),
+                &SrcRef::Id(independent.src_id),
+            )
+            .await?;
+            let link = family::list(&mut conn, lucia, true)
+                .await?
+                .pop()
+                .expect("Lucía's link")
+                .id;
+            drop(conn);
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            let links = [("lucia", link)];
+            let mut out = Vec::new();
+            for (name, file) in [("x-copy", same), ("x-changed", changed), ("y-changed", other_changed)] {
+                import_family_file(&a, file).await?;
+                out.push(format!(
+                    "{name}: {}",
+                    matching_outcome(&a, "lucia", file, &links).await?
+                ));
+            }
+            out.join("; ")
+        }
+        "retracted correction file uploaded again" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            let correction = family_file_copy(&a, doc, "lucia", "b", Some(AMENDED), None).await?;
+            assign_family_bundle(&a, "alex", doc, "lucia").await?;
+            import_family_file(&a, correction).await?;
+            accept_moved_family_item(&a, "alex", correction, json!({})).await?;
+            retract_family_file(&a, correction).await?;
+            reupload_family_file(&a, correction, "lucia").await?;
+            matching_outcome(&a, "lucia", correction, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        "retracted file that created the link uploaded again" => {
+            let (a, doc, alex, lucia) = matching_base(true).await?;
+            retract_family_file(&a, doc).await?;
+            reupload_family_file(&a, doc, "alex").await?;
+            matching_outcome(&a, "alex", doc, &[("alex", alex), ("lucia", lucia)]).await?
+        }
+        other => anyhow::bail!("unknown row {other}"),
+    })
+}
+
+/// Every shared-relative situation with the outcome v1.0.4 gives it. A replay or a copy of what a
+/// link already received is a duplicate; a change targets the link that received the issuer's
+/// resource; a link that never received it matches nothing. The SMART Health Card replay after an
+/// approved correction is `replaying_a_card_after_its_files_correction_was_approved_adds_no_second_relative`,
+/// and a card file whose later card came from another issuer is
+/// `a_later_card_matches_the_relative_an_earlier_card_of_a_card_file_shared` (both in `shc.rs`).
+#[tokio::test]
+async fn shared_relative_matching_follows_v1_0_4_in_every_situation() -> R {
+    let rows = [
+        ("replay of the same file", "relatives=1 held=[]"),
+        ("copy of a correction approved through the link", "relatives=1 held=[]"),
+        (
+            "new file of the issuer after a settled move onto a link a person added",
+            "relatives=1 held=[]",
+        ),
+        (
+            "moved file retracted, correction approved through the link still active",
+            "relatives=1 held=[]",
+        ),
+        (
+            "another profile's newer receipt, after a settled move",
+            "relatives=1 held=[lucia]",
+        ),
+        (
+            "another profile's receipt whose file moved here with no move to settle",
+            "relatives=1 held=[lucia]",
+        ),
+        (
+            "another profile's receipt whose move is pending, approved after a settled move",
+            "relatives=1 held=[] corrections=1",
+        ),
+        (
+            "correction file moved away while its move waits",
+            "relatives=1 held=[alex]",
+        ),
+        (
+            "file moved on from the link a settled move reused",
+            "lucia: relatives=2 held=[]; sam: relatives=1 held=[]",
+        ),
+        ("link a person added, no move", "relatives=2 held=[]"),
+        ("discarded move", "relatives=2 held=[]"),
+        ("pending move", "relatives=1 held=[]"),
+        (
+            "two issuers share one link",
+            "x-copy: relatives=1 held=[]; x-changed: relatives=1 held=[lucia]; y-changed: relatives=1 held=[lucia]",
+        ),
+        ("retracted correction file uploaded again", "relatives=1 held=[]"),
+        (
+            "retracted file that created the link uploaded again",
+            "relatives=1 held=[]",
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (row, expected) in rows {
+        let got = matching_row(row).await?;
+        let verdict = if got == expected { "ok  " } else { "FAIL" };
+        println!("{verdict} {row}: expected {expected}, got {got}");
+        if got != expected {
+            failed.push(row);
+        }
+    }
+    assert!(failed.is_empty(), "rows that differ from v1.0.4: {failed:?}");
+    Ok(())
+}
