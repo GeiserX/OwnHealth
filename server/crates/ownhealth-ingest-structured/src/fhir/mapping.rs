@@ -1103,19 +1103,47 @@ fn recorded_decision(r: &Value) -> (Option<String>, Option<String>, Option<Naive
 
 // ------------------------------------------------------------- family (v0.3) ----
 
-/// An age in years (`Age`: unit `a`), rounded to whole years.
-fn years(v: Option<&Value>) -> Option<i32> {
+/// An age (`Age`: UCUM units `a`, `mo`, `d`), converted and floored to completed whole years
+/// to match `years_since`. Negative values are rejected.
+fn years_f64(v: Option<&Value>) -> Option<f64> {
     let v = v?;
+    let n = v.get("value")?.as_f64()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
     let unit = v
         .get("code")
         .or_else(|| v.get("unit"))
         .and_then(Value::as_str)
         .unwrap_or("a");
-    if !matches!(unit, "a" | "yr" | "year" | "years") {
-        return None;
-    }
-    let n = v.get("value")?.as_f64()?;
-    (0.0..=130.0).contains(&n).then(|| n.round() as i32)
+    let years = match unit {
+        "a" | "yr" | "year" | "years" => n,
+        "mo" | "month" | "months" => n / 12.0,
+        "wk" | "week" | "weeks" => n * 7.0 / 365.25,
+        "d" | "day" | "days" => n / 365.25,
+        "h" | "hour" | "hours" => n / (24.0 * 365.25),
+        "min" | "minute" | "minutes" => n / (1440.0 * 365.25),
+        _ => return None,
+    };
+    (0.0..=130.0).contains(&years).then_some(years)
+}
+
+fn years(v: Option<&Value>) -> Option<i32> {
+    years_f64(v).map(|y| y.floor() as i32)
+}
+
+/// Whether a FHIR R4 Range carries OwnHealth's explicit sub-year (< 1 year / age 0) marker.
+/// External unmarked ranges like [0 a, 1 a] are inclusive in FHIR and keep their previous handling.
+fn is_marked_sub_year_range(v: Option<&Value>) -> bool {
+    let Some(v) = v else {
+        return false;
+    };
+    years_f64(v.get("low")) == Some(0.0)
+        && years_f64(v.get("high")) == Some(1.0)
+        && list(Some(v), "extension").iter().any(|e| {
+            e.get("url").and_then(Value::as_str) == Some(family::SUB_YEAR_AGE_EXTENSION)
+                && e.get("valueBoolean").and_then(Value::as_bool) == Some(true)
+        })
 }
 
 /// FamilyMemberHistory -> one relative. The relationship must be an HL7 v3 RoleCode family code we
@@ -1150,14 +1178,24 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             "other" => Some("unknown".into()),
             _ => None,
         });
-    let born = r
-        .get("bornDate")
-        .or_else(|| r.get("bornPeriod").and_then(|p| p.get("start")));
-    m.born_year = born
-        .and_then(Value::as_str)
-        .and_then(|s| s.get(..4))
-        .and_then(|y| y.parse().ok());
-    m.death_age = years(r.get("deceasedAge"));
+    let iso_date = |value: Option<&Value>| {
+        value.and_then(Value::as_str).and_then(|s| {
+            let s = s.trim();
+            family::date_precision(s).map(|_| s.to_owned())
+        })
+    };
+    m.born_date = iso_date(r.get("bornDate").or_else(|| r.get("bornString")));
+    m.death_date = iso_date(r.get("deceasedDate").or_else(|| r.get("deceasedString")));
+    if m.born_date.is_none() {
+        // A Period describes a range; retain the year of its start as in earlier imports.
+        m.born_year = r
+            .pointer("/bornPeriod/start")
+            .and_then(Value::as_str)
+            .and_then(|s| s.get(..4))
+            .and_then(|y| y.parse().ok());
+    }
+    m.death_age = years(r.get("deceasedAge")).or_else(|| is_marked_sub_year_range(r.get("deceasedRange")).then_some(0));
+    family::read_member_notes(&mut m, list(Some(r), "note"));
     m.deceased = m.death_age.is_some()
         || r.get("deceasedBoolean").and_then(Value::as_bool).unwrap_or(false)
         || ["deceasedAge", "deceasedDate", "deceasedString", "deceasedRange"]
@@ -1175,18 +1213,17 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             (Some("snomed"), Some(code)) => cat.kind_for_code(code),
             _ => None,
         });
-        if known.is_some_and(|k| k.kind != "other" && text.as_deref() == Some(k.fhir_text())) {
-            // Only marked exports encode local detail in a note. Earlier archives and external
-            // resources use the original code and concept text mapping and keep notes in raw FHIR.
-            text = declared_kind.and_then(|_| {
-                list(Some(c), "note")
-                    .iter()
-                    .filter_map(|n| n.get("text").and_then(Value::as_str))
-                    .map(str::trim)
-                    .find(|t| !t.is_empty() && t.chars().count() <= family::MAX_CONDITION_DETAIL_CHARS)
-                    .map(String::from)
-            });
+        let label_matches = known.is_some_and(|k| k.kind != "other" && text.as_deref() == Some(k.fhir_text()));
+        let (detail, source_note) =
+            family::read_condition_notes(list(Some(c), "note"), declared_kind.is_some() && label_matches);
+        if label_matches {
+            text = detail;
         }
+        let contributed_to_death = match c.get("contributedToDeath") {
+            None => None,
+            Some(Value::Bool(value)) => Some(*value),
+            Some(_) => return unmapped("FamilyMemberHistory condition contributedToDeath must be a boolean"),
+        };
         let kind = known.map_or("other", |k| k.kind.as_str());
         if kind == "other" && text.is_none() {
             return unmapped("FamilyMemberHistory condition without a code or text");
@@ -1196,8 +1233,10 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             .and_then(Value::as_str)
             .and_then(|s| s.trim().strip_prefix(family::APPROX))
             .and_then(|n| n.trim().parse::<i32>().ok());
+        let exact_onset =
+            years(c.get("onsetAge")).or_else(|| is_marked_sub_year_range(c.get("onsetRange")).then_some(0));
         let range = c.get("onsetRange").and_then(|r| years(r.get("low")));
-        let (onset_age, onset_approx) = match (years(c.get("onsetAge")), approx.or(range)) {
+        let (onset_age, onset_approx) = match (exact_onset, approx.or(range)) {
             (Some(a), _) => (Some(a), false),
             (None, Some(a)) => (Some(a), true),
             _ => (None, false),
@@ -1209,6 +1248,8 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             code,
             onset_age,
             onset_approx,
+            source_note,
+            contributed_to_death,
         });
     }
     // our own export carries the exact tags beside the HL7 labels; keep the exact tags, and add any
@@ -1385,7 +1426,70 @@ mod tests {
         let Mapped::Family { member, .. } = family_member_history(&r, Uuid::nil()) else {
             panic!("not mapped");
         };
-        assert_eq!((member.deceased, member.death_age), (true, None));
+        assert_eq!((member.deceased, member.death_age), (true, Some(0)));
+    }
+
+    #[test]
+    fn fhir_age_units_floor_to_completed_years_and_reject_negatives() {
+        let map_age = |age: Value| {
+            let r = json!({
+                "resourceType": "FamilyMemberHistory",
+                "status": "completed",
+                "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "BRO"}]},
+                "deceasedAge": age,
+            });
+            let Mapped::Family { member, .. } = family_member_history(&r, Uuid::nil()) else {
+                panic!("not mapped");
+            };
+            (member.deceased, member.death_age)
+        };
+        assert_eq!(
+            map_age(json!({"value": 18, "unit": "mo", "code": "mo"})),
+            (true, Some(1))
+        );
+        assert_eq!(
+            map_age(json!({"value": 400, "unit": "d", "code": "d"})),
+            (true, Some(1))
+        );
+        assert_eq!(
+            map_age(json!({"value": 0.75, "unit": "a", "code": "a"})),
+            (true, Some(0))
+        );
+        assert_eq!(map_age(json!({"value": -1, "unit": "a", "code": "a"})), (true, None));
+        assert_eq!(map_age(json!({"value": -6, "unit": "mo", "code": "mo"})), (true, None));
+        assert_eq!(map_age(json!({"value": -10, "unit": "d", "code": "d"})), (true, None));
+    }
+
+    /// FHIR R4's common age units include weeks, hours and minutes: the same age in any of them
+    /// maps to the same completed years, for a death age and for a condition's onset.
+    #[test]
+    fn an_age_in_weeks_hours_or_minutes_matches_the_same_age_in_days() {
+        let mapped = |age: Value| {
+            let r = json!({
+                "resourceType": "FamilyMemberHistory",
+                "status": "completed",
+                "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "BRO"}]},
+                "deceasedAge": age,
+                "condition": [{"code": {"coding": [{"system": "http://snomed.info/sct", "code": "22298006"}]}, "onsetAge": age}],
+            });
+            let Mapped::Family { member, .. } = family_member_history(&r, Uuid::nil()) else {
+                panic!("not mapped");
+            };
+            (member.death_age, member.conditions.first().and_then(|c| c.onset_age))
+        };
+        let days = mapped(json!({"value": 21, "unit": "d", "code": "d"}));
+        assert_eq!(days, (Some(0), Some(0)));
+        for age in [
+            json!({"value": 3, "unit": "wk", "code": "wk"}),
+            json!({"value": 504, "unit": "h", "code": "h"}),
+            json!({"value": 30240, "unit": "min", "code": "min"}),
+        ] {
+            assert_eq!(mapped(age.clone()), days, "{age}");
+        }
+        assert_eq!(
+            mapped(json!({"value": 60, "unit": "wk", "code": "wk"})),
+            mapped(json!({"value": 420, "unit": "d", "code": "d"}))
+        );
     }
 
     /// A coded condition's detail comes from its note when the text is the kind's own name (our
@@ -1428,6 +1532,7 @@ mod tests {
             code: Some("C34.9".into()),
             onset_age: None,
             onset_approx: false,
+            ..FamilyCondition::default()
         });
         let exported = family::fhir(&relative).expect("exported");
         assert_eq!(
@@ -1449,6 +1554,7 @@ mod tests {
             code: Some("J45.9".into()),
             onset_age: None,
             onset_approx: false,
+            ..FamilyCondition::default()
         };
         relative.conditions.push(condition.clone());
         let exported = family::fhir(&relative).expect("exported");

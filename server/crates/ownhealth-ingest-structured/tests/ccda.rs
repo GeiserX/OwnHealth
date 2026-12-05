@@ -852,11 +852,12 @@ async fn an_oversized_stored_file_is_refused_by_the_import() -> R {
 /// C-F10: the import holds its document row from its first read, so a move waits for the import to
 /// commit instead of slipping in while it converts.
 #[tokio::test]
-async fn the_import_locks_its_document_before_it_reads_the_profile() -> R {
+async fn the_import_locks_its_profile_before_its_document_and_holds_both() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
     as_isabella(&mut tx, &fam, "lucia").await?;
+    let profile = fam.profile("lucia");
     let bytes = document(&problems_section(&problem_entry(
         "p",
         r#"code="233604007" displayName="Pneumonia""#,
@@ -865,32 +866,78 @@ async fn the_import_locks_its_document_before_it_reads_the_profile() -> R {
     )));
     let doc = store_doc(&mut tx, &env.blobs, &fam, "lucia", &bytes, "p.xml", ccda::MIME).await?;
     tx.commit().await?;
-    // the profile table is held, so the import stops at its profile read
+    // Hold the FHIR versions advisory lock so the import acquires profile -> document and then
+    // pauses at lock_versions, letting us verify that both profile and document are locked in order.
     let mut gate = env.tx().await?;
-    sqlx::query("lock table profile in access exclusive mode")
+    ownhealth_core::fhir::versions::lock_versions(&mut gate, profile).await?;
+    // A separate operation waits on its own key while this import is paused.
+    let unrelated_key = 1246048842543_i64;
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(unrelated_key)
         .execute(&mut *gate)
         .await?;
-    let (pool, blobs) = (env.db.pool.clone(), env.blobs.clone());
-    let run = tokio::spawn(async move {
-        let mut t = pool.begin().await?;
-        let s = import_ccda(&mut t, &blobs, doc).await?;
-        t.commit().await?;
-        anyhow::Ok(s)
+    let mut import_tx = env.tx().await?;
+    let importer: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *import_tx)
+        .await?;
+    let mut decoy_tx = env.tx().await?;
+    let decoy: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *decoy_tx)
+        .await?;
+    let decoy_task = tokio::spawn(async move {
+        sqlx::query("select pg_advisory_xact_lock($1)")
+            .bind(unrelated_key)
+            .execute(&mut *decoy_tx)
+            .await?;
+        decoy_tx.rollback().await
     });
-    let mut waiting = 0i64;
-    for _ in 0..200 {
-        waiting = sqlx::query_scalar(
-            "select count(*) from pg_locks l join pg_class c on c.oid = l.relation \
-             where c.relname = 'profile' and not l.granted",
+    let blobs = env.blobs.clone();
+    let run = tokio::spawn(async move {
+        let imported = import_ccda(&mut import_tx, &blobs, doc).await?;
+        import_tx.commit().await?;
+        Ok::<_, anyhow::Error>(imported)
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let n: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity where pid in ($1, $2) and wait_event_type = 'Lock'",
         )
+        .bind(importer)
+        .bind(decoy)
         .fetch_one(&env.db.pool)
         .await?;
-        if waiting > 0 {
+        if n == 2 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "both waiters should reach their advisory locks"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
-    assert_eq!(waiting, 1, "the import never reached its profile read");
+    let waiting: i64 =
+        sqlx::query_scalar("select count(*) from pg_locks where pid = $1 and locktype = 'advisory' and not granted")
+            .bind(importer)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(waiting, 1, "the import never reached lock_versions");
+    // The profile is held too, taken before the document.
+    let mut mover = env.tx().await?;
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *mover)
+        .await?;
+    let profile_locked = sqlx::query("select 1 from profile where id = $1 for no key update")
+        .bind(profile)
+        .execute(&mut *mover)
+        .await;
+    mover.rollback().await?;
+    anyhow::ensure!(
+        profile_locked
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_string().contains("lock timeout")),
+        "the profile row was free while the import ran: {profile_locked:?}"
+    );
     let mut mover = env.tx().await?;
     sqlx::query("set local lock_timeout = '500ms'")
         .execute(&mut *mover)
@@ -901,6 +948,7 @@ async fn the_import_locks_its_document_before_it_reads_the_profile() -> R {
         .await;
     mover.rollback().await?;
     gate.rollback().await?;
+    decoy_task.await??;
     let s = run.await??;
     assert_eq!(s.accepted, 1, "{s:?}");
     let e = moved

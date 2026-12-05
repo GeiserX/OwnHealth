@@ -557,6 +557,8 @@ pub static APPOINTMENT: ChangeDomain = ChangeDomain {
                     manage: false,
                     checks: Vec::new(),
                     previous_fields: candidate.before,
+                    next_fields: None,
+                    required_documents: Vec::new(),
                 },
                 sources: candidate.sources,
             })
@@ -948,6 +950,8 @@ pub static SUPPLEMENT_PLAN: ChangeDomain = ChangeDomain {
                     manage: false,
                     checks: Vec::new(),
                     previous_fields: candidate.before,
+                    next_fields: None,
+                    required_documents: Vec::new(),
                 },
                 sources: candidate.sources,
             })

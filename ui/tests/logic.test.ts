@@ -268,6 +268,13 @@ const KEYS = new Set([
 ]);
 const has = (k: string) => KEYS.has(k);
 
+test('restricted family promotion uses the translated owner message and keeps the invalid code', () => {
+	const message = 'Only the profile owner can resolve this promotion request.';
+	const key = 'err_family_promotion_owner_required';
+	assert.equal(errKey('invalid', message, (k) => k === key), key);
+	assert.equal(errKey('invalid', 'Expected document IDs.', (k) => k === key), null);
+});
+
 test('errors read in plain words: the code first, then the common cause, else the server message', () => {
 	assert.equal(errKey('insufficient_scope', 'Token lacks read:labs', has), 'err_insufficient_scope');
 	assert.equal(errKey('login_failed', 'Wrong name or password.', has), 'err_login');

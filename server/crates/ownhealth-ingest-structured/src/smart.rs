@@ -1081,7 +1081,7 @@ pub async fn pull_with(
         return Err(JobError::permanent(stop));
     }
     let current: Option<(String, Option<NaiveDate>)> =
-        sqlx::query_as("select display_name, birth_date from profile where id = $1 for share")
+        sqlx::query_as("select display_name, birth_date from profile where id = $1 for no key update")
             .bind(profile_id)
             .fetch_optional(&mut *tx)
             .await?;

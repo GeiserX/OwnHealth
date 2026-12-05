@@ -66,6 +66,9 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/due",
     "/profiles/{p}/family",
     "/profiles/{p}/family-shares",
+    "/profiles/{p}/family/documents",
+    "/profiles/{p}/family/evidence",
+    "/profiles/{p}/family/{id}/documents/{doc}",
     "/profiles/{p}/gaps",
     "/profiles/{p}/gaps/{key}/letter.pdf",
     "/profiles/{p}/genome",
@@ -299,6 +302,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
         let path = route
             .replace("{p}", "alex")
             .replace("{document_id}", &doc)
+            .replace("{doc}", &doc)
             .replace("{item_id}", &item)
             .replace("{proposal_id}", &unavailable)
             .replace("{src_id}", &plain.src_id)
@@ -434,5 +438,97 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
         missing.is_empty(),
         "Changed successful GET responses without one audit row and one notice: {missing:?}"
     );
+    Ok(())
+}
+
+/// The sweep above reaches the shared-evidence download with an unknown relative, so it only sees
+/// 404. A real shared attachment downloads with ordinary access and stays closed to emergency-only
+/// access, which never reads shared evidence.
+#[tokio::test]
+async fn a_shared_attachment_downloads_with_ordinary_access_and_not_with_emergency_access() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    let mut b = setup().await?;
+    let mut sam = b.sam().await?;
+    let id = Uuid::new_v4();
+    let bytes = b"Fictional family register page";
+    let sha = b.env.rt.blobs.put_bytes(BlobOwner::Pending(id), bytes)?;
+    sqlx::query(
+        "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+         values ($1, $2, $3, decode($4, 'hex'), 'application/octet-stream', $5)",
+    )
+    .bind(id)
+    .bind(b.alex_id())
+    .bind(b.env.user("alex"))
+    .bind(&sha)
+    .bind(bytes.len() as i64)
+    .execute(b.env.pool())
+    .await?;
+    let created = b
+        .alex
+        .post(
+            "/api/profiles/alex/family",
+            &json!({"relationship":"GGRFTH", "shared":true, "deceased":true, "attach_document_ids":[id]}),
+        )
+        .await?;
+    assert_eq!(created.status, 201, "{:?}", created.json);
+    let member = created.json["id"].as_str().expect("shared member ID");
+    let path = format!("/api/profiles/alex/family/{member}/documents/{id}");
+
+    let ordinary: Vec<&str> = SCOPES.iter().copied().filter(|s| !s.starts_with("write:")).collect();
+    b.grant_sam("guardian", &ordinary).await?;
+    let granted = sam.get(&path).await?;
+    assert_eq!(granted.status, 200, "{:?}", granted.json);
+    assert_eq!(granted.bytes.as_slice(), bytes.as_slice());
+
+    let without_records: Vec<&str> = ordinary.iter().copied().filter(|s| *s != "read:records").collect();
+    b.grant_sam("guardian", &without_records).await?;
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let emergency = sam.get(&path).await?;
+    assert_eq!(emergency.status, 404, "{:?}", emergency.json);
+    Ok(())
+}
+
+/// An emergency grant for another category leaves ordinary access to a shared attachment as it
+/// was: the download still answers 200 with the same bytes.
+#[tokio::test]
+async fn a_shared_attachment_still_downloads_with_ordinary_access_during_another_emergency_grant() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    let mut b = setup().await?;
+    let mut sam = b.sam().await?;
+    let id = Uuid::new_v4();
+    let bytes = b"Fictional family register page";
+    let sha = b.env.rt.blobs.put_bytes(BlobOwner::Pending(id), bytes)?;
+    sqlx::query(
+        "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+         values ($1, $2, $3, decode($4, 'hex'), 'application/octet-stream', $5)",
+    )
+    .bind(id)
+    .bind(b.alex_id())
+    .bind(b.env.user("alex"))
+    .bind(&sha)
+    .bind(bytes.len() as i64)
+    .execute(b.env.pool())
+    .await?;
+    let created = b
+        .alex
+        .post(
+            "/api/profiles/alex/family",
+            &json!({"relationship":"GGRFTH", "shared":true, "deceased":true, "attach_document_ids":[id]}),
+        )
+        .await?;
+    assert_eq!(created.status, 201, "{:?}", created.json);
+    let member = created.json["id"].as_str().expect("shared member ID");
+    let path = format!("/api/profiles/alex/family/{member}/documents/{id}");
+
+    let ordinary: Vec<&str> = SCOPES
+        .iter()
+        .copied()
+        .filter(|s| !s.starts_with("write:") && *s != "read:labs")
+        .collect();
+    b.grant_sam("guardian", &ordinary).await?;
+    b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let during = sam.get(&path).await?;
+    assert_eq!(during.status, 200, "{:?}", during.json);
+    assert_eq!(during.bytes.as_slice(), bytes.as_slice());
     Ok(())
 }

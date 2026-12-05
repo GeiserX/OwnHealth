@@ -27,6 +27,7 @@ fn cond(kind: &str, onset: Option<i32>) -> FamilyCondition {
         code: None,
         onset_age: onset,
         onset_approx: false,
+        ..FamilyCondition::default()
     }
 }
 
@@ -41,7 +42,7 @@ fn rel(n: u128, code: &str, kind: &str, onset: Option<i32>) -> Relative {
         relationship: code.into(),
         sex,
         conditions: vec![cond(kind, onset)],
-        src: format!("src_{n}"),
+        src: Some(format!("src_{n}")),
     }
 }
 

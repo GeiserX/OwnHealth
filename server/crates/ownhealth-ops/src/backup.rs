@@ -272,6 +272,12 @@ async fn referenced_blobs(conn: &mut PgConnection) -> Result<Vec<(BlobOwner, Str
          where i.raw_released_at is null and (i.profile_id is not null or i.quarantine_id is null or q.status = 'held')"
             .into(),
     );
+    if sqlx::query_scalar::<_, bool>("select to_regclass('family_ancestor_document') is not null")
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        parts.push("select null::uuid, id, blob_sha256 from family_ancestor_document where revoked_at is null".into());
+    }
     parts.push("select profile_id, null::uuid, zip_blob from imaging_import".into());
     let q = format!(
         "select distinct p, d, encode(h, 'hex') from ({}) x where h is not null order by 3, 1, 2",

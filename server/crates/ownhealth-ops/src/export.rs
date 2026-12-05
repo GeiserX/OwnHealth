@@ -301,6 +301,23 @@ pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// The documents a queued change names inside its payload: the ones the reviewer must open, and the
+/// attachment edits of its draft that hold a document id rather than a handle.
+fn proposal_evidence(payload: Option<&Value>) -> impl Iterator<Item = Uuid> + '_ {
+    let required = payload.and_then(|p| p.get("required_documents"));
+    let fields = payload.and_then(|p| p.pointer("/draft/fields"));
+    let drafted = ["attach_document_ids", "detach_document_ids"]
+        .into_iter()
+        .filter_map(move |key| fields.and_then(|f| f.get(key)));
+    required
+        .into_iter()
+        .chain(drafted)
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|s| Uuid::parse_str(s).ok())
+}
+
 fn bump(counts: &mut Map<String, Value>, key: &str, by: u64) {
     let n = counts.get(key).and_then(Value::as_u64).unwrap_or(0);
     counts.insert(key.to_string(), json!(n + by));
@@ -374,19 +391,28 @@ pub async fn export_profile<W: Write + Seek>(
         Option<String>,
         Option<String>,
         Option<Json<Vec<FamilyCondition>>>,
+        Option<Uuid>,
+        Option<Value>,
     );
     for table in &fhir_tables {
         let q = if table == family::TABLE {
             // An edited review item generates a fresh snapshot while keeping the import provenance.
             // Compare against the received FHIR to preserve untouched imports, including those accepted in review.
-            "select m.id::text, m.fhir, m.status, m.src_id, case when s.kind <> 'fhir_import' or ( \
+            "select m.id::text, m.fhir, m.status, case when r.previous_id is not null then rs.id else coalesce(rs.id, m.src_id) end,
+             case when s.kind <> 'fhir_import' or ( \
                m.accepted_by = 'person' and exists ( \
                  select 1 from review_item ri where ri.document_id = s.document_id and ri.profile_id = m.profile_id \
                  and ri.kind = 'fhir_unmapped' and ri.payload->>'projection' = 'family_member' \
                  and m.id = any(ri.result_ids) and ri.payload #> '{member,fhir}' is distinct from m.fhir \
                ) \
-             ) then m.conditions end \
-             from family_member m join src s on s.id = m.src_id where m.profile_id = $1 order by m.id"
+             ) then m.conditions end, m.ancestor_id,
+             case when a.id is not null then r.facts || jsonb_build_object('profile_id', m.profile_id,
+                'relationship', m.relationship, 'deceased', true) end
+             from family_member m join src s on s.id = m.src_id
+             left join family_ancestor a on a.id = m.ancestor_id and a.household_id = (select household_id from profile where id = $1)
+             left join family_ancestor_revision r on r.id = a.revision_id
+             left join src rs on rs.id = r.src_id and rs.profile_id = m.profile_id
+             where m.profile_id = $1 and (m.ancestor_id is null or (a.id is not null and m.status = 'current')) order by m.id"
                 .to_string()
         } else {
             let cols = columns(conn, table).await?;
@@ -401,19 +427,24 @@ pub async fn export_profile<W: Write + Seek>(
                 "null::text"
             };
             format!(
-                "select id::text, fhir, {status}, {src}, null::jsonb from {} where profile_id = $1 order by id",
+                "select id::text, fhir, {status}, {src}, null::jsonb, null::uuid, null::jsonb from {} where profile_id = $1 order by id",
                 quote(table)
             )
         };
         let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
-        while let Some((id, fhir, status, src_id, family_conditions)) = rows.try_next().await? {
+        while let Some((id, fhir, status, src_id, family_conditions, ancestor, shared_facts)) = rows.try_next().await? {
+            let fhir = match shared_facts {
+                Some(value) => Some(family::fhir(&serde_json::from_value(value)?)?),
+                None => fhir,
+            };
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),
             };
             if let Some(Json(conditions)) = family_conditions
+                && ancestor.is_none()
                 && !conditions.is_empty()
             {
                 res.insert("condition".into(), json!(family::fhir_conditions(&conditions)?));
@@ -439,6 +470,18 @@ pub async fn export_profile<W: Write + Seek>(
                 };
                 tags.push(json!({"system": LIFECYCLE_TAG, "code": s}));
                 meta.insert("tag".into(), Value::Array(tags));
+            }
+            if table == family::TABLE
+                && let Some(Value::Array(tags)) = meta.get_mut("tag")
+            {
+                const MEMBER_ID: &str = "urn:ownhealth:family-member-id";
+                tags.retain(|tag| tag["system"] != MEMBER_ID && tag["system"] != family::ancestors::FHIR_TAG);
+                if let Some(id) = ancestor {
+                    tags.push(json!({"system": family::ancestors::FHIR_TAG, "code": id}));
+                }
+                if res["id"].as_str() != Some(id.as_str()) {
+                    tags.push(json!({"system": MEMBER_ID, "code": id}));
+                }
             }
             if let Some(s) = src_id.filter(|s| !s.is_empty()) {
                 meta.insert("source".into(), json!(format!("urn:ownhealth:src:{s}")));
@@ -500,8 +543,54 @@ pub async fn export_profile<W: Write + Seek>(
             missing.push(json!({"path": path, "source_blob": sha}));
         }
     }
-    counts.insert("DocumentReference".into(), json!(docs.len()));
+    let shared_docs = sqlx::query(
+        "select d.*, m.id as member_id from family_ancestor_document d
+         join family_member m on m.ancestor_id = d.ancestor_id and m.status = 'current'
+         join family_ancestor a on a.id = m.ancestor_id
+         join profile p on p.id = m.profile_id and p.household_id = a.household_id
+         where m.profile_id = $1 and d.revoked_at is null order by d.created_at, d.id",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let shared_links = "ownhealth/family_ancestor_document.ndjson";
+    w.touch(shared_links);
+    for row in &shared_docs {
+        let id: Uuid = row.try_get("id")?;
+        let ancestor: Uuid = row.try_get("ancestor_id")?;
+        let member: Uuid = row.try_get("member_id")?;
+        let sha = hex::encode(row.try_get::<Vec<u8>, _>("blob_sha256")?);
+        let filename: Option<String> = row.try_get("filename")?;
+        let path = format!("files/{sha}/{}", safe_name(filename.as_deref()));
+        w.line(
+            "fhir/DocumentReference.ndjson",
+            &json!({
+                "resourceType": "DocumentReference",
+                "id": id,
+                "status": "current",
+                "context": {"related": [{"reference": format!("FamilyMemberHistory/{member}")}]},
+                "content": [{"attachment": {
+                    "contentType": row.try_get::<String, _>("mime")?, "url": path,
+                    "title": filename, "size": row.try_get::<i64, _>("size_bytes")?,
+                }}],
+            }),
+        )?;
+        w.line(
+            shared_links,
+            &json!({"ancestor_id": ancestor, "family_member_id": member, "document_id": id}),
+        )?;
+        if !blocking(|| w.blob(&path, blobs, BlobOwner::Pending(id), &sha))? {
+            missing.push(json!({"path": path, "source_blob": sha}));
+        }
+    }
+    counts.insert("DocumentReference".into(), json!(docs.len() + shared_docs.len()));
+    counts.insert("ownhealth/family_ancestor_document".into(), json!(shared_docs.len()));
     let exported_docs: HashSet<Uuid> = docs.iter().map(|d| d.0).collect();
+    // A family proposal can name shared evidence as well as the profile's own documents.
+    let mut exported_evidence = exported_docs.clone();
+    for row in &shared_docs {
+        exported_evidence.insert(row.try_get("id")?);
+    }
 
     // provenance: one per src id of the profile
     w.touch("fhir/Provenance.ndjson");
@@ -603,7 +692,9 @@ pub async fn export_profile<W: Write + Seek>(
                             .filter_map(|s| Uuid::parse_str(s).ok())
                             .any(|doc_id| !exported_docs.contains(&doc_id))
                     });
-                if doc_moved || ctx_moved {
+                let evidence_moved =
+                    proposal_evidence(obj.get("payload")).any(|doc_id| !exported_evidence.contains(&doc_id));
+                if doc_moved || ctx_moved || evidence_moved {
                     continue;
                 }
             }
@@ -665,6 +756,26 @@ pub async fn export_profile<W: Write + Seek>(
             n += 1;
         }
         counts.insert(format!("ownhealth/{table}"), json!(n));
+    }
+    // An attachment follows a relative's versions. A document moved to another profile is
+    // outside this archive, just as it is outside the family document list.
+    {
+        let path = "ownhealth/family_member_document.ndjson";
+        w.touch(path);
+        let mut rows = sqlx::query_scalar::<_, Value>(
+            "select to_jsonb(l.*) from family_member_document l
+             join family_member m on m.id = l.family_member_id
+             join document d on d.id = l.document_id and d.profile_id = m.profile_id
+             where m.profile_id = $1 order by l.family_member_id, l.document_id",
+        )
+        .bind(profile_id)
+        .fetch(&mut *conn);
+        let mut n = 0u64;
+        while let Some(row) = rows.try_next().await? {
+            w.line(path, &row)?;
+            n += 1;
+        }
+        counts.insert("ownhealth/family_member_document".into(), json!(n));
     }
     blocking(|| w.close_lines())?;
     let versions: Vec<i32> = sqlx::query_scalar("select version from schema_migrations order by version")

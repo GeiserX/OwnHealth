@@ -210,3 +210,46 @@ async fn an_ecg_the_person_uploaded_on_its_own_stays() -> R {
     assert_eq!(status, "active");
     Ok(())
 }
+
+/// A SMART Health Card's bundle can add relatives, whatever form the card came in (here pasted
+/// text). Locking it for a move or a retraction takes its profile in the mode the family retraction
+/// needs before the document row, as for a FHIR file, so two moves of one card cannot deadlock.
+#[tokio::test]
+async fn a_smart_health_card_locks_its_profile_like_a_family_import() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"shc:/5676290952432060",
+        "card.txt",
+        "text/plain",
+    )
+    .await?;
+    sqlx::query("update document set flags = flags || '{\"shc\": []}'::jsonb where id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let mut mover = env.tx().await?;
+    ownhealth_ingest_structured::retract::lock_export_of(&mut mover, doc).await?;
+    let mut other = env.tx().await?;
+    sqlx::query("set local lock_timeout = '300ms'")
+        .execute(&mut *other)
+        .await?;
+    let shared = sqlx::query("select 1 from profile where id = $1 for share")
+        .bind(fam.profile("alex"))
+        .execute(&mut *other)
+        .await;
+    other.rollback().await?;
+    mover.rollback().await?;
+    assert!(
+        shared.as_ref().is_err_and(|e| e.to_string().contains("lock timeout")),
+        "the card's profile was not locked for the family retraction: {shared:?}"
+    );
+    Ok(())
+}

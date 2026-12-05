@@ -94,6 +94,14 @@ impl JobContext {
         }
     }
 
+    /// Release the lease and refund the attempt in the transaction that held the job row
+    /// during apply. Once that transaction commits, the reaper cannot mistake the wait for a crash.
+    pub async fn record_wait(&self, conn: &mut PgConnection, job: &Job, err: &JobError) -> sqlx::Result<()> {
+        debug_assert!(err.waits);
+        record_failure(conn, job, err, Guard::Worker(&self.worker_id)).await?;
+        Ok(())
+    }
+
     /// Long handlers may call this to keep their lease; `run_one` already does it every minute.
     pub async fn heartbeat(&self, job: &Job) -> sqlx::Result<()> {
         sqlx::query("update job set locked_until = now() + make_interval(secs => $1) where id = $2 and locked_by = $3")
@@ -369,6 +377,24 @@ async fn record_failure(
         Guard::Worker(w) => ("locked_by = $3", Some(w)),
         Guard::Expired => ("locked_until < now() and $3::text is null", None),
     };
+    // Apple Health commits its import and job result in one transaction. A replacement worker
+    // or the final-attempt reaper can acknowledge that receipt even after the original lease ends.
+    if job.kind == "import.apple_health"
+        && sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update job set state = 'done', finished_at = now(), locked_by = null, locked_until = null,
+             last_error = null where id = $1 and state = 'running' and result->>'document_id' is not null
+               and $2::text = kind and {guard_sql}"
+        )))
+        .bind(job.id)
+        .bind(&job.kind)
+        .bind(worker)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+            > 0
+    {
+        return Ok("done");
+    }
     let text = err.text();
     if !dead {
         // a wait gives back the attempt the claim took
@@ -379,7 +405,7 @@ async fn record_failure(
         };
         let n = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update job set state = 'queued', locked_by = null, locked_until = null, last_error = $2, \
-             run_after = now() + make_interval(secs => $4), attempts = attempts - $5 \
+             run_after = clock_timestamp() + make_interval(secs => $4), attempts = attempts - $5 \
              where id = $1 and state = 'running' and {guard_sql}"
         )))
         .bind(job.id)
@@ -527,7 +553,9 @@ pub async fn run_one(ctx: &JobContext, queue: &str, kinds: Option<&[String]>) ->
         }
         Err(err) => {
             let state = fail(&ctx.pool, &job, &err, &ctx.worker_id).await?;
-            tracing::warn!(job = job.id, kind = %job.kind, state, error = %err.text(), "job failed");
+            if state != "done" && !(err.waits && state == "lost") {
+                tracing::warn!(job = job.id, kind = %job.kind, state, error = %err.text(), "job failed");
+            }
         }
     }
     Ok(Some(job))

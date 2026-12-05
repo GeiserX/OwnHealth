@@ -16,8 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::BoxFuture;
-use ownhealth_core::Result;
 use ownhealth_core::lifecycle::{self, LIFECYCLE_TABLES};
+use ownhealth_core::{Result, family};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use uuid::Uuid;
@@ -30,6 +30,21 @@ use crate::wearables::{self, STAGED_SAMPLES, StagingAccess};
 pub fn retract_document_facts<'c>(
     conn: &'c mut PgConnection,
     document_id: Uuid,
+    reason: &'c str,
+) -> BoxFuture<'c, Result<Value>> {
+    retract_facts(conn, document_id, false, reason)
+}
+
+/// Like a retraction, but keep the accepted shared relatives available to this document's re-import.
+pub async fn retract_for_document_move(conn: &mut PgConnection, document: Uuid, reason: &str) -> Result<()> {
+    retract_facts(conn, document, true, reason).await?;
+    Ok(())
+}
+
+fn retract_facts<'c>(
+    conn: &'c mut PgConnection,
+    document_id: Uuid,
+    moving: bool,
     reason: &'c str,
 ) -> BoxFuture<'c, Result<Value>> {
     Box::pin(async move {
@@ -51,22 +66,27 @@ pub fn retract_document_facts<'c>(
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
         tables.sort_unstable();
         for table in tables {
-            let direct = if table == "observation" {
-                " or f.document_id = $1"
+            let ids = if table == family::TABLE {
+                family::retract_document_members(&mut *conn, document_id, moving, reason).await?
             } else {
-                ""
+                let direct = if table == "observation" {
+                    " or f.document_id = $1"
+                } else {
+                    ""
+                };
+                let sql = format!(
+                    "select f.id from {table} f left join src s on s.id = f.src_id
+                     where (s.document_id = $1{direct}) and f.status in ('current', 'provisional') order by f.id"
+                );
+                let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
+                    .bind(document_id)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                for id in &ids {
+                    lifecycle::retract(&mut *conn, table, *id, reason).await?;
+                }
+                ids
             };
-            let sql = format!(
-                "select f.id from {table} f left join src s on s.id = f.src_id \
-                 where (s.document_id = $1{direct}) and f.status in ('current', 'provisional') order by f.id"
-            );
-            let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
-                .bind(document_id)
-                .fetch_all(&mut *conn)
-                .await?;
-            for id in &ids {
-                lifecycle::retract(&mut *conn, table, *id, reason).await?;
-            }
             let ids: Vec<Value> = ids.iter().map(|i| json!(i.to_string())).collect();
             if table == "observation" {
                 observations = ids;
@@ -206,28 +226,91 @@ pub async fn queue_after(conn: &mut PgConnection, job: &str, base: &str, payload
     Err(ownhealth_core::Error::Other(why.into()))
 }
 
-/// Take the export lock before locking its document row. If a move commits
-/// while this waits, take the new owner's lock and check the document again.
+#[derive(PartialEq, sqlx::FromRow)]
+struct ExportDocument {
+    profile_id: Option<Uuid>,
+    export_kind: Option<String>,
+    mime: String,
+    shc: bool,
+}
+
+async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> Result<Option<ExportDocument>> {
+    let lock = if lock_row { " for update" } else { "" };
+    Ok(sqlx::query_as(AssertSqlSafe(format!(
+        "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
+         when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
+         mime, flags ? 'shc' as shc from document where id = $1{lock}"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Apple Health ZIP files can include FHIR clinical resources, and a SMART Health Card's bundle can
+/// add relatives whatever its MIME type.
+pub fn imports_family_members(mime: &str, shc: bool) -> bool {
+    shc || matches!(
+        mime,
+        "application/fhir+json" | "application/fhir+ndjson" | "application/zip"
+    )
+}
+
+async fn lock_export_snapshot(conn: &mut PgConnection, hint: Option<&ExportDocument>) -> Result<()> {
+    if let Some(hint) = hint
+        && let (Some(owner), Some(kind)) = (hint.profile_id, &hint.export_kind)
+    {
+        lock_exports(conn, owner, kind).await?;
+    }
+    Ok(())
+}
+
+/// Take the hinted owner's export lock, then the document row. If the owner or export kind changed,
+/// the caller must roll back its savepoint before retrying with fresh profile and export locks.
+pub async fn try_lock_export_document(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    owner: Option<Uuid>,
+    family_import: bool,
+) -> Result<bool> {
+    let hint = export_document(&mut *conn, document_id, false).await?;
+    if hint.as_ref().and_then(|row| row.profile_id) != owner
+        || hint
+            .as_ref()
+            .is_some_and(|row| imports_family_members(&row.mime, row.shc))
+            != family_import
+    {
+        return Ok(false);
+    }
+    lock_export_snapshot(&mut *conn, hint.as_ref()).await?;
+    Ok(export_document(conn, document_id, true).await? == hint)
+}
+
+/// Lock a family-producing import or projected export's profile before its advisory key and document row.
+/// Release stale locks before retrying if a concurrent move changes the owner.
 pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
-    let mut locked = Vec::new();
-    loop {
-        let export: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
-            "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' when flags ? 'strava' then 'strava' \
-             when flags ? 'fitbit_takeout' then 'fitbit_takeout' end \
-             from document where id = $1",
-        )
-        .bind(document_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let Some((Some(owner), Some(flag))) = export else {
-            return Ok(());
-        };
-        if locked.contains(&owner) {
+    for _ in 0..crate::jobs::MAX_REASSIGN_RETRIES {
+        let mut sp = conn.begin().await?;
+        let hint = export_document(&mut sp, document_id, false).await?;
+        if let Some(hint) = &hint
+            && let Some(owner) = hint.profile_id
+        {
+            if imports_family_members(&hint.mime, hint.shc) {
+                // Family-member retraction needs this mode before the document lock.
+                ownhealth_core::access::lock_profile_for_update(&mut sp, owner).await?;
+            } else if hint.export_kind.is_some() {
+                ownhealth_core::access::lock_profile_for_share(&mut sp, owner).await?;
+            }
+        }
+        lock_export_snapshot(&mut sp, hint.as_ref()).await?;
+        if export_document(&mut sp, document_id, true).await? == hint {
+            sp.commit().await?;
             return Ok(());
         }
-        lock_exports(&mut *conn, owner, &flag).await?;
-        locked.push(owner);
+        sp.rollback().await?;
     }
+    Err(ownhealth_core::Error::Lifecycle(format!(
+        "document {document_id} changed repeatedly while locking its export"
+    )))
 }
 
 pub use ownhealth_core::documents::lock_exports;

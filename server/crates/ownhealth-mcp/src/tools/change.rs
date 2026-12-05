@@ -2,7 +2,7 @@
 
 use futures::future::BoxFuture;
 use ownhealth_core::access::{Permission, Principal};
-use ownhealth_core::review::{ChangeDraft, McpChange};
+use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange, ReviewItem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -283,7 +283,12 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
         fingerprint: &fingerprint,
     };
     match lock.receipt(&mut *call.conn, &key).await? {
-        Receipt::Replay(data) => return answer(data, false),
+        Receipt::Replay(data) => {
+            if draft.record_kind == ownhealth_core::family::TABLE {
+                authorize_family_receipt(&mut *call.conn, &context, &data).await?;
+            }
+            return answer(data, false);
+        }
         Receipt::Conflict => return Err(v2::idempotency_conflict().into()),
         Receipt::New => {}
     }
@@ -357,6 +362,25 @@ pub async fn propose_change(call: &mut Call<'_>) -> ToolResult<super::Answer> {
     ));
     write_audit(&mut *call.conn, &audit).await?;
     answer(data, true)
+}
+
+async fn authorize_family_receipt(conn: &mut PgConnection, ctx: &ChangeContext<'_>, receipt: &Value) -> ToolResult<()> {
+    let proposal = receipt["proposal_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(unknown)?;
+    let item = ownhealth_core::review::get_item(&mut *conn, proposal)
+        .await?
+        .filter(|item| {
+            item.proposed_by_token == ctx.principal.token_id
+                && ownhealth_core::review::shows_mcp_change(item, ctx.permission)
+        })
+        .ok_or_else(unknown)?;
+    let change: McpChange = serde_json::from_value(item.payload.clone()).map_err(ownhealth_core::Error::from)?;
+    if !review_documents_open(conn, ctx.permission, &item, &change, true).await? {
+        return Err(unknown().into());
+    }
+    Ok(())
 }
 
 fn answer(data: Value, queued: bool) -> ToolResult<super::Answer> {
@@ -480,6 +504,61 @@ fn care_plan_link_recheck(change: &McpChange) -> bool {
     matches!(change.draft.record_kind.as_str(), "appointment" | "supplement_plan") && change.sensitive && !change.manage
 }
 
+async fn required_document_opens(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    document: Uuid,
+) -> ownhealth_core::Result<bool> {
+    Ok(ownhealth_core::documents::file_opens(&mut *conn, perm, document).await?
+        || ownhealth_core::family::ancestors::evidence_opens(conn, perm, document).await?)
+}
+
+pub(crate) async fn review_documents_open(
+    conn: &mut PgConnection,
+    permission: &Permission,
+    item: &ReviewItem,
+    change: &McpChange,
+    allow_detach_receipt: bool,
+) -> ownhealth_core::Result<bool> {
+    let receipt_member = match (
+        allow_detach_receipt,
+        item.status.as_str(),
+        change.draft.record_kind.as_str(),
+        change.draft.op,
+        item.result_ids.as_deref(),
+    ) {
+        (true, "accepted", ownhealth_core::family::TABLE, ChangeOp::Correct, Some([member])) => Some(*member),
+        _ => None,
+    };
+    // Family proposals store authorized attachments first and authorized detachments last.
+    let detach_count = change
+        .draft
+        .fields
+        .as_ref()
+        .and_then(|fields| fields.get("detach_document_ids"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let detach = change
+        .required_documents
+        .len()
+        .checked_sub(detach_count)
+        .map(|start| &change.required_documents[start..]);
+    for &doc in &change.required_documents {
+        if required_document_opens(&mut *conn, permission, doc).await? {
+            continue;
+        }
+        if let Some(member) = receipt_member
+            && detach.is_some_and(|ids| ids.contains(&doc))
+            && ownhealth_core::family::ancestors::detached_evidence_for_receipt(&mut *conn, permission, member, doc)
+                .await?
+        {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 pub async fn accept_queued(
     conn: &mut PgConnection,
     runtime: &ownhealth_core::Runtime,
@@ -493,6 +572,22 @@ pub async fn accept_queued(
     use crate::v2_contract as v2;
     if edits.is_some_and(|edits| edits.as_object().is_none_or(|map| !map.is_empty())) {
         return Err(v2::bad_input().into());
+    }
+    // Lock the profile in the mode mutations need before locking the proposal row, matching
+    // delete_profile (profile -> review_item) so concurrent approvals and profile deletion never deadlock.
+    let profile_id: Option<Uuid> = sqlx::query_scalar("select profile_id from review_item where id = $1 and kind = $2")
+        .bind(item_id)
+        .bind(ownhealth_core::review::MCP_CHANGE_KIND)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ownhealth_core::Error::NotFound("No such proposal.".into()))?;
+    let profile_id = profile_id.ok_or_else(unknown)?;
+    let profile_exists: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
+        .bind(profile_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if profile_exists.is_none() {
+        return Err(ownhealth_core::Error::NotFound("No such proposal.".into()).into());
     }
     let item = lock_mcp_change(&mut *conn, item_id).await?;
     let profile_id = item.profile_id.ok_or_else(unknown)?;
@@ -508,6 +603,9 @@ pub async fn accept_queued(
         || !review_record_sources_visible(&mut *conn, &permission, &item.payload).await?
     {
         return Err(v2::scope_missing().into());
+    }
+    if !review_documents_open(&mut *conn, &permission, &item, &change, true).await? {
+        return Err(unknown().into());
     }
     let event = |action| {
         let mut e = ownhealth_core::audit::AuditEvent::new("user", "ui", action);

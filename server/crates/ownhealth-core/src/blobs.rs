@@ -338,11 +338,46 @@ pub fn plain_hashed_on(sha256: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether a live [`LocalCopy`] (of this process or another) holds the file at `path`: it keeps a
-/// lock on it while it lives (shared on a link to a plain file, which several readers may hold), and
-/// a killed process's lock went with it.
-fn in_use(path: &Path) -> bool {
-    File::open(path).is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
+/// Remove a `copy-*` temporary file only while holding its exclusive lock, verifying after locking
+/// that the path still refers to the same inode and remains older than `older_than`.
+fn remove_if_unused_copy(path: &Path, older_than: std::time::Duration) -> io::Result<bool> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let locked_meta = file.metadata()?;
+    let path_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if locked_meta.dev() != path_meta.dev() || locked_meta.ino() != path_meta.ino() {
+            return Ok(false);
+        }
+    }
+    let now = std::time::SystemTime::now();
+    let still_old = locked_meta
+        .modified()
+        .ok()
+        .and_then(|m| now.duration_since(m).ok())
+        .is_some_and(|a| a > older_than);
+    if !still_old {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn tmp_name() -> String {
@@ -382,8 +417,25 @@ fn link_file(path: &Path, link: &Path) -> io::Result<()> {
     fs::hard_link(path, link)
 }
 
+/// Create a private (0600) file at `path` that is already exclusively locked before its final name
+/// becomes visible to [`BlobStore::sweep_tmp`]. The file starts as a fresh `.init-*` sibling,
+/// then gets locked and atomically renamed into place.
+pub fn create_locked_private(path: &Path) -> io::Result<File> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "temp path has no parent directory"))?;
+    let staging = dir.join(format!(".init-{}", tmp_name()));
+    let file = create_private(&staging)?;
+    if let Err(e) = file.lock().and_then(|()| fs::rename(&staging, path)) {
+        drop(file);
+        let _ = fs::remove_file(&staging);
+        return Err(e);
+    }
+    Ok(file)
+}
+
 /// A new file only this user may read, for spools and decrypted copies.
-fn create_private(path: &Path) -> io::Result<File> {
+pub fn create_private(path: &Path) -> io::Result<File> {
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -480,6 +532,9 @@ pub async fn removal_lock(conn: &mut sqlx::PgConnection, wait: bool) -> Result<b
         .map_err(lock_error)
 }
 
+/// Remove unreferenced blobs and pending folders through the auth worker.
+pub const UNLINK_JOB: &str = "blobs.unlink";
+
 /// Every column that names a blob, by table, with the profile a row's file belongs to (as text, null
 /// when no one profile owns the row) and which of the table's rows still read the file. The same
 /// columns as `ownhealth_ops::seal::COLUMNS` and `ownhealth_auth::household::BLOB_COLUMNS` (ownhealth-ops
@@ -487,6 +542,12 @@ pub async fn removal_lock(conn: &mut sqlx::PgConnection, wait: bool) -> Result<b
 /// removal check of [`remove_unheld_upload`], built from this list, counts every row a backup counts.
 pub const HOLDERS: &[(&str, &[&str], &str, &str)] = &[
     ("document", &["blob_sha256"], "profile_id::text", "true"),
+    (
+        "family_ancestor_document",
+        &["blob_sha256"],
+        "null::text",
+        "revoked_at is null",
+    ),
     (
         "document_page",
         &["words_blob", "image_blob"],
@@ -1062,9 +1123,7 @@ impl BlobStore {
                 temporary: true,
                 held: None,
             };
-            let mut out = create_private(&copy.path)?;
-            // before a byte is in it: the sweep leaves a locked copy alone ([`in_use`])
-            out.lock()?;
+            let mut out = create_locked_private(&copy.path)?;
             io::copy(&mut reader, &mut out)?;
             out.flush()?;
             copy.held = Some(out);
@@ -1106,9 +1165,7 @@ impl BlobStore {
                     temporary: true,
                     held: None,
                 };
-                let mut out = create_private(&copy.path)?;
-                // before a byte is in it: the sweep leaves a locked copy alone ([`in_use`])
-                out.lock()?;
+                let mut out = create_locked_private(&copy.path)?;
                 io::copy(&mut reader, &mut out)?;
                 out.flush()?;
                 copy.held = Some(out);
@@ -1327,12 +1384,10 @@ impl BlobStore {
         }
     }
 
-    /// Remove upload spools a killed process left in `root/tmp`: regular files named `upload-*`
-    /// (the import route), `push-*` (the push inboxes), `copy-*` (a decrypted local copy), `brands-*`
-    /// (a provider directory vendor file) or 32 hex characters (`put_reader`) last modified more than
-    /// `older_than` ago. The age bound leaves
-    /// another process's live upload alone, and a local copy is left while a [`LocalCopy`] of any
-    /// process still holds it. Returns how many went.
+    /// Remove temporary files last modified more than `older_than` ago under `root/tmp`.
+    /// This covers uploads, inbox pushes, decrypted copies, brand downloads, blob spools, and
+    /// `.init-*` staging files. Locked copies and staging files stay until their owner closes them.
+    /// Returns how many files were removed.
     pub fn sweep_tmp(&self, older_than: std::time::Duration) -> io::Result<usize> {
         let dir = self.root.join("tmp");
         let entries = match fs::read_dir(&dir) {
@@ -1346,21 +1401,33 @@ impl BlobStore {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let spool = ["upload-", "push-", "copy-", "brands-"]
+            let spool = ["upload-", "push-", "copy-", "brands-", ".init-"]
                 .iter()
                 .any(|p| name.starts_with(p));
             let ours = spool || (name.len() == 32 && name.bytes().all(|c| c.is_ascii_hexdigit()));
-            let meta = entry.metadata()?;
-            if !ours || !meta.is_file() {
+            if !ours {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if !meta.is_file() {
                 continue;
             }
             let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok());
-            // a decrypted copy a reader still holds stays, however old: its LocalCopy locks it
-            if age.is_some_and(|a| a > older_than) && !(name.starts_with("copy-") && in_use(&entry.path())) {
-                match fs::remove_file(entry.path()) {
-                    Ok(()) => removed += 1,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+            if age.is_some_and(|a| a > older_than) {
+                if name.starts_with("copy-") || name.starts_with(".init-") {
+                    if remove_if_unused_copy(&entry.path(), older_than)? {
+                        removed += 1;
+                    }
+                } else {
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => removed += 1,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         }
@@ -2048,6 +2115,8 @@ mod tests {
             ("a".repeat(32), true),
             ("copy-0123abcd".to_string(), true),
             ("brands-0123abcd-epic.json".to_string(), true),
+            (".init-0123abcd".to_string(), true),
+            (".init-abcdef12".to_string(), false),
             ("upload-fresh".to_string(), false),
             ("brands-0123abcd-oracle.json".to_string(), false),
             ("notes.txt".to_string(), true),
@@ -2058,14 +2127,39 @@ mod tests {
             }
         }
         let one_hour = std::time::Duration::from_secs(3600);
-        assert_eq!(store.sweep_tmp(one_hour)?, 5);
+        assert_eq!(store.sweep_tmp(one_hour)?, 6);
         let mut left = Vec::new();
         for e in fs::read_dir(&tmp)? {
             left.push(e?.file_name().to_string_lossy().into_owned());
         }
         left.sort();
-        assert_eq!(left, ["brands-0123abcd-oracle.json", "notes.txt", "upload-fresh"]);
+        assert_eq!(
+            left,
+            [
+                ".init-abcdef12",
+                "brands-0123abcd-oracle.json",
+                "notes.txt",
+                "upload-fresh"
+            ]
+        );
         assert_eq!(store.sweep_tmp(one_hour)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_spool_sweep_leaves_an_old_locked_init_file() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = BlobStore::new(dir.path())?;
+        let path = store.staging_path(".init-held")?;
+        let file = create_private(&path)?;
+        file.lock()?;
+        let hour = std::time::Duration::from_secs(3600);
+        file.set_modified(std::time::SystemTime::now() - 2 * hour)?;
+        assert_eq!(store.sweep_tmp(hour)?, 0);
+        assert!(path.exists());
+        drop(file);
+        assert_eq!(store.sweep_tmp(hour)?, 1);
+        assert!(!path.exists());
         Ok(())
     }
 

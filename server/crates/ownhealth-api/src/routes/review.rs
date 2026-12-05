@@ -24,11 +24,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::family::ancestors;
+use ownhealth_core::provenance::SrcIn;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document,
-    shows_household_items, visible,
+    opens_review_documents, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -77,10 +79,16 @@ fn item_out(item: &ReviewItem) -> R<Value> {
     for k in OUT_KEYS {
         out.insert(k.into(), full.get(k).cloned().unwrap_or(Value::Null));
     }
-    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
-        && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
-    {
-        payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+    if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+        match item.kind.as_str() {
+            ownhealth_core::review::MCP_CHANGE_KIND => {
+                payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
+            }
+            "fhir_unmapped" => {
+                payload.shift_remove("supersedes_ancestor_revision");
+            }
+            _ => {}
+        }
     }
     // v0.2: the documents the proposing token read before the proposal; only on items that have them,
     // so the 0.2.0 item shape is unchanged everywhere else
@@ -88,18 +96,6 @@ fn item_out(item: &ReviewItem) -> R<Value> {
         out.insert("context_documents".into(), docs.clone());
     }
     Ok(Value::Object(out))
-}
-
-/// Python truthiness of a JSON value.
-fn truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
 }
 
 /// The caller's permission on the profile document `doc` is on now and the scope it needs, when the
@@ -179,13 +175,19 @@ async fn review_permission(conn: &mut PgConnection, principal: &Principal, profi
     Ok(perm)
 }
 
-/// The item when the caller may see it and review its profile; with `change` (accept, reject, reopen,
-/// dismiss) it must also show on the caller's own grant, since emergency access only reads.
+#[derive(Clone, Copy)]
+enum ReviewAccess {
+    Read,
+    Change,
+    Accept,
+}
+
+/// Mutations need visibility on the caller's own grant because emergency access only reads.
 async fn check(
     conn: &mut PgConnection,
     principal: &Principal,
     item: Option<ReviewItem>,
-    change: bool,
+    access: ReviewAccess,
 ) -> R<ReviewItem> {
     let item = item.ok_or_else(no_item)?;
     let Some(profile_id) = item.profile_id else {
@@ -198,12 +200,13 @@ async fn check(
         return Ok(item);
     };
     let perm = review_permission(conn, principal, profile_id).await?;
-    if !visible(&item, &perm) || !opens_document(conn, &item, &perm).await? {
+    let allow_detach_receipt = !matches!(access, ReviewAccess::Change);
+    if !visible(&item, &perm) || !opens_review_documents(conn, &item, &perm, allow_detach_receipt).await? {
         return Err(no_item());
     }
     let own = perm.own_only();
-    if change {
-        if !visible(&item, &own) || !opens_document(conn, &item, &own).await? {
+    if !matches!(access, ReviewAccess::Read) {
+        if !visible(&item, &own) || !opens_review_documents(conn, &item, &own, allow_detach_receipt).await? {
             return Err(Error::access_denied(
                 "break_glass",
                 "Emergency access only reads; this item needs your own grant.",
@@ -358,7 +361,22 @@ async fn get_one(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<
     let item_id = uuid_path("item_id", &item_id)?;
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, &caller.0, found, false).await?;
+    let open_detach = found.as_ref().is_some_and(|item| {
+        item.kind == review::MCP_CHANGE_KIND
+            && item.status == "open"
+            && item.payload.pointer("/draft/fields/detach_document_ids").is_some()
+    });
+    let item = match check(&mut tx, &caller.0, found, ReviewAccess::Read).await {
+        Err(Fail::Api(error)) if open_detach && error.status == StatusCode::NOT_FOUND => {
+            // Approval revokes evidence in the same commit that changes the status. Recheck the
+            // accepted receipt if the document check saw that commit after our first item read.
+            let accepted = review::get_item(&mut tx, item_id)
+                .await?
+                .filter(|item| item.status == "accepted");
+            check(&mut tx, &caller.0, accepted, ReviewAccess::Read).await?
+        }
+        result => result?,
+    };
     audit(&mut tx, &caller.0, &item, "read").await?;
     let mut out = item_out(&item)?;
     if item.document_id.is_some() {
@@ -397,39 +415,171 @@ async fn accept(
     };
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let found = if let Some(item) = &found
+    let mut found = if let Some(item) = &found
         && item.kind == "agent_proposal"
     {
         // Reject callers without profile access before they wait for a retry's row lock.
         if let Some(profile_id) = item.profile_id {
             review_permission(&mut tx, principal, profile_id).await?;
+            // Profile deletion locks the profile before it deletes the profile's review items. Take
+            // the shared profile lock acceptance needs before the proposal row, in the same order.
+            if ownhealth_core::access::lock_profile_for_share(&mut tx, profile_id).await? {
+                // A retry can refresh the payload and document. Check both against the locked version.
+                review::get_item_for_update(&mut tx, item_id)
+                    .await?
+                    .filter(|locked| locked.profile_id == Some(profile_id))
+            } else {
+                None
+            }
+        } else {
+            review::get_item_for_update(&mut tx, item_id).await?
         }
-        // A retry can refresh the payload and document. Check both against the locked version.
-        review::get_item_for_update(&mut tx, item_id).await?
     } else {
         found
     };
-    // accepting a document_identity item moves its document: lock the row first, as the assign route
-    // does, so a move running at the same time commits before this one reads the owner
+    // accepting a document_identity item moves its document: lock the profile (if assigned) before
+    // the document row to match delete_profile's profile-before-document order, then lock the
+    // document row as the assign route does so a move running at the same time commits before this
+    // one reads the owner
     let mut source_document = None;
-    if let Some(found) = &found
-        && found.kind == "document_identity"
-        && let Some(d) = found.document_id
+    let mut locked_destination = None;
+    if let Some(item) = &found
+        && item.kind == "document_identity"
+        && let Some(d) = item.document_id
     {
-        // a CGM export's lock before its row, as the assign route takes them
-        ownhealth_ingest_structured::retract::lock_export_of(&mut tx, d).await?;
-        if ownhealth_core::documents::lock_owner(&mut tx, d).await?.is_some() {
-            source_document = Some(d);
+        let item_profile = item.profile_id;
+        // Use the valid destination for lock ordering. Return validation errors after access checks.
+        let destination = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref())
+            .ok()
+            .flatten();
+        use ownhealth_ingest_structured::retract::{imports_family_members, try_lock_export_document};
+        let document_hint = async |conn: &mut PgConnection| {
+            sqlx::query_as::<_, (Option<Uuid>, String, bool)>(
+                "select profile_id, mime, flags ? 'shc' from document where id = $1",
+            )
+            .bind(d)
+            .fetch_optional(conn)
+            .await
+        };
+        let mut hint = document_hint(&mut tx).await?;
+        let mut attempts = 0usize;
+        loop {
+            let doc_owner_hint = hint.as_ref().and_then(|row| row.0);
+            let family_import = hint.as_ref().is_some_and(|row| imports_family_members(&row.1, row.2));
+            let mut profiles: Vec<Uuid> = [item_profile, doc_owner_hint, destination]
+                .into_iter()
+                .flatten()
+                .collect();
+            profiles.sort_unstable();
+            profiles.dedup();
+            let mut sp = tx.begin().await?;
+            let mut missing_item_profile = false;
+            let mut missing_doc_owner = false;
+            let mut grant_locked = false;
+            for pid in profiles {
+                let profile_exists = if Some(pid) == doc_owner_hint && family_import {
+                    // Moving a FHIR document can retract family members on the source profile.
+                    ownhealth_core::access::lock_profile_for_update(&mut sp, pid).await?
+                } else {
+                    ownhealth_core::access::lock_profile_for_share(&mut sp, pid).await?
+                };
+                if !profile_exists {
+                    if Some(pid) == item_profile {
+                        missing_item_profile = true;
+                        break;
+                    }
+                    if Some(pid) == doc_owner_hint {
+                        missing_doc_owner = true;
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(uid) = principal.user_id {
+                    // Lock the caller's grant row FOR SHARE in the same ascending profile order
+                    // so a concurrent grant revoke/downgrade serializes with approval before the
+                    // document row is locked.
+                    let grant =
+                        sqlx::query("select 1 from profile_grant where profile_id = $1 and user_id = $2 for share")
+                            .bind(pid)
+                            .bind(uid)
+                            .fetch_optional(&mut *sp)
+                            .await?;
+                    if Some(pid) == destination {
+                        grant_locked = grant.is_some();
+                    }
+                }
+            }
+            if missing_item_profile {
+                sp.rollback().await?;
+                found = None;
+                break;
+            }
+            if missing_doc_owner || !try_lock_export_document(&mut sp, d, doc_owner_hint, family_import).await? {
+                sp.rollback().await?;
+                attempts += 1;
+                if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+                    return Err(Error::Lifecycle(format!(
+                        "document {d} was reassigned repeatedly during review approval"
+                    ))
+                    .into());
+                }
+                hint = document_hint(&mut tx).await?;
+                continue;
+            }
+            if doc_owner_hint.is_some() {
+                source_document = Some(d);
+            }
+            locked_destination = destination.filter(|_| grant_locked);
+            sp.commit().await?;
+            break;
         }
     }
     use ownhealth_core::documents::import_transfer;
-    let is_transfer = found.as_ref().is_some_and(|item| {
-        item.kind == review::MCP_CHANGE_KIND && item.ref_table.as_deref() == Some(import_transfer::REF_TABLE)
-    });
+    let is_mcp_change = found.as_ref().is_some_and(|item| item.kind == review::MCP_CHANGE_KIND);
+    let is_transfer = is_mcp_change
+        && found
+            .as_ref()
+            .is_some_and(|item| item.ref_table.as_deref() == Some(import_transfer::REF_TABLE));
+    // Lock the profile (in the mode the mutation needs) and then the proposal row before running
+    // the approval-specific document check, so overlapping approvals read the committed status and
+    // preserve the detach receipt without deadlocking against profile deletion.
+    let found = if is_mcp_change && !is_transfer {
+        let profile_missing = if let Some(profile_id) = found.as_ref().and_then(|item| item.profile_id) {
+            sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for no key update")
+                .bind(profile_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_none()
+        } else {
+            false
+        };
+        if profile_missing {
+            None
+        } else {
+            match review::lock_mcp_change(&mut tx, item_id).await {
+                Ok(item) => Some(item),
+                Err(Error::NotFound(_)) => None,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    } else if let Some(profile_id) = found.as_ref().and_then(review::family_approval_profile) {
+        let profile_exists = sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for no key update")
+            .bind(profile_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        if profile_exists {
+            review::get_item(&mut tx, item_id).await?
+        } else {
+            None
+        }
+    } else {
+        found
+    };
     let item = if is_transfer {
         found.ok_or_else(no_item)?
     } else {
-        check(&mut tx, principal, found, true).await?
+        check(&mut tx, principal, found, ReviewAccess::Accept).await?
     };
     if item.kind == review::MCP_CHANGE_KIND {
         let mut apply = (*tx).begin().await?;
@@ -475,15 +625,13 @@ async fn accept(
         if let Some(d) = source_document {
             changeable_document(&mut tx, principal, d, "import", "import on this profile").await?;
         }
-        // accepting moves the document: the target needs the same check as POST /documents/{id}/assign
-        let from_edits = edits
-            .as_ref()
-            .and_then(|e| e.get("profile_id"))
-            .filter(|v| truthy(Some(v)));
-        let target = from_edits.or_else(|| item.payload.get("suggested_profile_id").filter(|v| truthy(Some(v))));
-        if let Some(t) = target {
-            let t = t.as_str().map_or_else(|| t.to_string(), str::to_string);
-            caller.require(&mut tx, &t, None, Some("import")).await?;
+        if let Some(target) = ownhealth_ingest_pdf::identity_destination(&item, edits.as_ref())? {
+            caller
+                .require(&mut tx, &target.to_string(), None, Some("import"))
+                .await?;
+            if locked_destination != Some(target) {
+                return Err(Error::access_denied("profile_not_granted", "This profile is unavailable.").into());
+            }
         }
     }
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_document)
@@ -532,8 +680,10 @@ async fn reject(
     let reason = reason.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, principal, found, true).await?;
+    let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
+    let moved_source = lock_moved_family_source(&mut tx, &item).await?;
     review::reject(&mut tx, item_id, principal.user_id.unwrap_or_default(), &reason).await?;
+    discard_closed_move(&mut tx, moved_source).await?;
     audit(&mut tx, principal, &item, "review_reject").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
     tx.commit().await?;
@@ -545,7 +695,7 @@ async fn reopen(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<S
     let item_id = uuid_path("item_id", &item_id)?;
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, principal, found, true).await?;
+    let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
     review::reopen(&mut tx, item_id, principal.user_id.unwrap_or_default()).await?;
     audit(&mut tx, principal, &item, "review_reopen").await?;
     tx.commit().await?;
@@ -572,7 +722,8 @@ async fn dismiss(
     };
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, principal, found, true).await?;
+    let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
+    let moved_source = lock_moved_family_source(&mut tx, &item).await?;
     review::dismiss(
         &mut tx,
         item_id,
@@ -580,10 +731,31 @@ async fn dismiss(
         reason.as_deref(),
     )
     .await?;
+    discard_closed_move(&mut tx, moved_source).await?;
     audit(&mut tx, principal, &item, "review_dismiss").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
     tx.commit().await?;
     Ok(Json(closed(item_id, "dismissed", removed)))
+}
+
+/// Serialize closing a held family resource with moves and approvals on the same profile.
+async fn lock_moved_family_source(conn: &mut PgConnection, item: &ReviewItem) -> R<Option<SrcIn>> {
+    if item.kind == "fhir_unmapped" && item.payload["projection"] == "family_member" {
+        if let Some(profile) = item.profile_id {
+            ownhealth_core::access::lock_profile_for_update(conn, profile).await?;
+        }
+        return Ok(serde_json::from_value(item.payload["src"].clone()).ok());
+    }
+    Ok(None)
+}
+
+async fn discard_closed_move(conn: &mut PgConnection, source: Option<SrcIn>) -> R<()> {
+    if let Some(source) = source
+        && let Some(ancestor) = ancestors::moved_ancestor(conn, &source).await?
+    {
+        ancestors::discard_document_move(conn, ancestor, &source).await?;
+    }
+    Ok(())
 }
 
 /// After a reject or a dismiss: closing the last held study of an upload that put nothing on the
@@ -642,6 +814,41 @@ fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64
     }
 }
 
+/// Retry a concurrent owner change with a fresh profile lock before taking the document again.
+async fn lock_bulk_source(conn: &mut PgConnection, document: Uuid) -> R<Option<Uuid>> {
+    for _ in 0..ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+        let mut attempt = conn.begin().await?;
+        let hint: Option<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
+            .bind(document)
+            .fetch_optional(&mut *attempt)
+            .await?
+            .flatten();
+        let Some(hint) = hint else {
+            return Ok(None);
+        };
+        if ownhealth_core::access::lock_profile_for_share(&mut attempt, hint).await? {
+            let locked: Option<Option<Uuid>> =
+                sqlx::query_scalar("select profile_id from document where id = $1 for share")
+                    .bind(document)
+                    .fetch_optional(&mut *attempt)
+                    .await?;
+            match locked {
+                Some(Some(owner)) if owner == hint => {
+                    attempt.commit().await?;
+                    return Ok(Some(owner));
+                }
+                None | Some(None) => return Ok(None),
+                _ => {}
+            }
+        }
+        attempt.rollback().await?;
+    }
+    Err(Error::Lifecycle(format!(
+        "document {document} was reassigned repeatedly during bulk approval"
+    ))
+    .into())
+}
+
 async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
     let principal = &caller.0;
     let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
@@ -668,18 +875,9 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let document_id = document_id.unwrap_or_default();
 
     let mut tx = rt.pool.begin().await?;
-    // Keep the source owner and category stable until every selected row is decided.
-    let profile: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from document where id = $1 for share")
-        .bind(document_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let Some(Some(profile_id)) = profile else {
-        return Err(Fail::Api(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "No such document.",
-        )));
-    };
+    let profile_id = lock_bulk_source(&mut tx, document_id)
+        .await?
+        .ok_or_else(|| Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such document.")))?;
     let perm = effective_permission(&mut tx, principal, profile_id).await?;
     if !perm.can("review") {
         return Err(cannot_review(&perm));

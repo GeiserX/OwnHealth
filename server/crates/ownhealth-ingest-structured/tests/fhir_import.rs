@@ -1429,6 +1429,374 @@ async fn hold_reviewed_resource(
 }
 
 #[tokio::test]
+async fn edited_shared_family_review_matches_reimports_against_the_latest_received_resource() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-lab-a";
+    let v1 = json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-fmh-1", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+        "deceasedDate": "1951",
+        "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
+    });
+    let actor = fam.user("alex");
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v1", issuer, &v1).await?;
+    let created = review::accept(&mut tx, first.id, actor, None).await?;
+    let [link] = created.as_slice() else {
+        anyhow::bail!("expected one shared family member, got {created:?}");
+    };
+
+    let mut v2 = v1.clone();
+    v2["deceasedDate"] = json!("1954");
+    let second = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v2", issuer, &v2).await?;
+    let edits = json!({"notes": "Verified against the fictional register."});
+    assert_eq!(
+        review::accept(&mut tx, second.id, actor, Some(&edits)).await?,
+        vec![*link]
+    );
+    let member = ownhealth_core::family::get(&mut tx, *link)
+        .await?
+        .expect("accepted ancestor link");
+    assert_eq!(
+        member.notes.as_deref(),
+        Some("Verified against the fictional register.")
+    );
+    let revision = member.ancestor_revision.expect("shared revision");
+
+    let mut outcomes = Vec::new();
+    // Check both re-imports against the same edited version.
+    for (export, resource) in [("synthetic-v2-repeat", &v2), ("synthetic-v1-repeat", &v1)] {
+        let item = hold_reviewed_resource(&mut tx, &env, &fam, export, issuer, resource).await?;
+        let mut approval = sqlx::Connection::begin(&mut *tx).await?;
+        outcomes.push(review::accept(&mut approval, item.id, actor, None).await?);
+        approval.rollback().await?;
+    }
+    assert_eq!(
+        outcomes,
+        [vec![], vec![*link]],
+        "current v2 is unchanged and stale v1 is changed"
+    );
+    let received: Value = sqlx::query_scalar("select received_fhir from family_ancestor_revision where id = $1")
+        .bind(revision)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(received, v2);
+    Ok(())
+}
+
+/// A shared relative's received resource only ever comes from the issuer whose file created it: a
+/// file from another issuer with the same resource and other facts adds its own relative, so a
+/// repeat from the first issuer still matches what that issuer sent.
+#[tokio::test]
+async fn another_issuers_resource_never_becomes_a_shared_relatives_received_version() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let actor = fam.user("alex");
+    let v1 = json!({
+        "resourceType":"FamilyMemberHistory", "id":"synthetic-fmh-issuers", "status":"completed",
+        "patient":{"reference":"Patient/alex-rivera"},
+        "relationship":{"coding":[{"system":ownhealth_core::family::ROLE_CODE,"code":"GGRFTH"}]},
+        "deceasedDate":"1951",
+        "meta":{"tag":[{"system":ownhealth_core::family::ancestors::FHIR_TAG,"code":"shared"}]}
+    });
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-a", "urn:synthetic-issuer-a", &v1).await?;
+    let link = review::accept(&mut tx, first.id, actor, None).await?[0];
+    let ancestor = ownhealth_core::family::get(&mut tx, link)
+        .await?
+        .and_then(|row| row.ancestor_id)
+        .expect("shared relative");
+
+    let mut other = v1.clone();
+    other["deceasedDate"] = json!("1960");
+    let second = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-b", "urn:synthetic-issuer-b", &other).await?;
+    let added = review::accept(&mut tx, second.id, actor, None).await?;
+    assert_eq!(added.len(), 1);
+    assert_ne!(
+        added[0], link,
+        "the other issuer's file corrected the first issuer's relative"
+    );
+    let received: Value = sqlx::query_scalar(
+        "select r.received_fhir from family_ancestor a join family_ancestor_revision r on r.id = a.revision_id
+         where a.id = $1",
+    )
+    .bind(ancestor)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(received, v1);
+
+    let repeat =
+        hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-a-repeat", "urn:synthetic-issuer-a", &v1).await?;
+    assert!(
+        review::accept(&mut tx, repeat.id, actor, None).await?.is_empty(),
+        "the first issuer's repeat is unchanged"
+    );
+    Ok(())
+}
+
+/// A bundle of one card or file from `issuer`: Alex's patient record and `resources`.
+async fn issued_bundle(
+    conn: &mut PgConnection,
+    fam: &ownhealth_core::demo::Family,
+    issuer: &str,
+    resources: &[&Value],
+) -> anyhow::Result<Value> {
+    let alex = ownhealth_core::access::get_profile(conn, fam.profile("alex"))
+        .await?
+        .expect("Alex");
+    let mut entries = vec![json!({"resource": {
+        "resourceType": "Patient", "id": "alex-rivera", "name": [{"text": alex.display_name}],
+        "birthDate": alex.birth_date, "identifier": [{"system": issuer, "value": "synthetic-alex"}]
+    }})];
+    entries.extend(resources.iter().map(|resource| json!({"resource": resource})));
+    Ok(json!({"resourceType": "Bundle", "type": "collection", "entry": entries}))
+}
+
+/// Import one card of a SMART Health Card file: each card is a bundle of the same document.
+async fn import_card(
+    conn: &mut PgConnection,
+    fam: &ownhealth_core::demo::Family,
+    doc: Uuid,
+    card: &str,
+    bundle: &Value,
+) -> anyhow::Result<ownhealth_core::ingest::ImportSummary> {
+    let profile = ownhealth_core::access::get_profile(&mut *conn, fam.profile("alex"))
+        .await?
+        .expect("Alex");
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(bundle)?, false)?;
+    let (summary, _) =
+        ownhealth_ingest_structured::fhir::import_read(conn, &file, &profile, doc, card, "SMART Health Card").await?;
+    Ok(summary)
+}
+
+fn shared_card_relative(died: &str) -> Value {
+    json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-card-relative", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"}, "deceasedDate": died,
+        "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+        "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
+    })
+}
+
+/// A shared relative's later revisions may hold another source's resource or none at all. A repeat
+/// of card A compares with what card A's issuer last sent for that resource, so it stays a duplicate.
+#[tokio::test]
+async fn a_repeat_compares_with_what_its_own_issuer_last_sent() -> R {
+    use ownhealth_core::family::{self, ancestors};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let actor = fam.user("alex");
+    let relative = shared_card_relative("1951");
+    let card_a = issued_bundle(&mut tx, &fam, "urn:synthetic-card-issuer-a", &[&relative]).await?;
+    let cards = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"synthetic cards",
+        "cards.json",
+        JSON,
+    )
+    .await?;
+    assert_eq!(import_card(&mut tx, &fam, cards, "shc-a", &card_a).await?.accepted, 1);
+    let alex = fam.profile("alex");
+    let row = family::list(&mut tx, alex, true)
+        .await?
+        .pop()
+        .expect("card A's relative");
+
+    // Another file's source sends a different resource with the same id, then a person corrects
+    // the relative without sending any.
+    let other = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        b"synthetic other",
+        "other.json",
+        JSON,
+    )
+    .await?;
+    let source = SrcIn {
+        profile_id: Some(alex),
+        document_id: Some(other),
+        import_ref: Some("synthetic-other/FamilyMemberHistory/synthetic-card-relative".into()),
+        actor_kind: "user".into(),
+        actor_id: Some(actor),
+        ..SrcIn::new("fhir_import")
+    };
+    let mut received = family::MemberIn::new(alex, &row.relationship);
+    received.deceased = true;
+    received.death_date = Some("1960".into());
+    received.fhir = Some(shared_card_relative("1960"));
+    ancestors::correct_from(
+        &mut tx,
+        &row,
+        &received,
+        actor,
+        &SrcRef::New(source),
+        "updated at the source",
+        ownhealth_core::family::ancestors::ReceivedIssuer::File,
+    )
+    .await?;
+    let row = family::get(&mut tx, row.id).await?.expect("corrected relative");
+    let mut noted = family::MemberIn::new(alex, &row.relationship);
+    noted.notes = Some("Checked against a fictional register".into());
+    ancestors::correct(&mut tx, &row, &noted, actor).await?;
+
+    let repeat = import_card(&mut tx, &fam, cards, "shc-a", &card_a).await?;
+    assert_eq!(
+        (repeat.accepted, repeat.queued, repeat.reasons.get("duplicate")),
+        (0, 0, Some(&1)),
+        "card A's repeat was compared with another source's resource: {repeat:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_shared_corrections_keep_the_latest_received_fhir_version() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let actor = fam.user("alex");
+    let issuer = "urn:synthetic-version-test";
+    let v1 = json!({
+        "resourceType":"FamilyMemberHistory", "id":"synthetic-fmh", "status":"completed",
+        "patient":{"reference":"Patient/alex-rivera"},
+        "relationship":{"coding":[{"system":ownhealth_core::family::ROLE_CODE,"code":"GGRFTH"}]},
+        "deceasedDate":"1951",
+        "meta":{"tag":[{"system":ownhealth_core::family::ancestors::FHIR_TAG,"code":"shared"}]}
+    });
+    let mut v2 = v1.clone();
+    v2["deceasedDate"] = json!("1954");
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v1", issuer, &v1).await?;
+    let link = review::accept(&mut tx, first.id, actor, None).await?[0];
+    let second = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v2", issuer, &v2).await?;
+    assert_eq!(review::accept(&mut tx, second.id, actor, None).await?, vec![link]);
+    let current = ownhealth_core::family::get(&mut tx, link)
+        .await?
+        .expect("shared member");
+    let mut manual = ownhealth_core::family::MemberIn::new(current.profile_id, &current.relationship);
+    manual.notes = Some("Manually checked the fictional register".into());
+    ownhealth_core::family::ancestors::correct(&mut tx, &current, &manual, actor).await?;
+    let repeat = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-v2-repeat", issuer, &v2).await?;
+    assert!(
+        review::accept(&mut tx, repeat.id, actor, None).await?.is_empty(),
+        "already received v2"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_fhir_update_cannot_overwrite_a_newer_shared_correction() -> R {
+    use ownhealth_core::{documents::NewDocument, family};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let actor = fam.user("alex");
+    let profile = fam.profile("alex");
+    let patient = ownhealth_core::access::get_profile(&mut tx, profile)
+        .await?
+        .expect("synthetic patient");
+    let make = |date| {
+        json!({
+            "resourceType":"Bundle", "type":"collection", "id":"synthetic-registry",
+            "entry":[{"resource":{"resourceType":"Patient","id":"alex-rivera",
+                "name":[{"text":patient.display_name}],"birthDate":patient.birth_date}},
+                {"resource":{
+                    "resourceType":"FamilyMemberHistory","id":"synthetic-register-entry","status":"completed",
+                    "patient":{"reference":"Patient/alex-rivera"},"deceasedDate":date,
+                    "relationship":{"coding":[{"system":family::ROLE_CODE,"code":"GGRFTH"}]},
+                    "meta":{"tag":[{"system":family::ancestors::FHIR_TAG,"code":"shared"}]}
+                }}]
+        })
+    };
+    let mut docs = Vec::new();
+    for date in ["1951", "1954"] {
+        let bytes = serde_json::to_vec(&make(date))?;
+        let sha = env
+            .blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile), &bytes)?;
+        let doc = ownhealth_core::documents::create_document(
+            &mut tx,
+            &NewDocument::upload(
+                fam.household_id,
+                Some(profile),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            ),
+        )
+        .await?
+        .id;
+        import_fhir(&mut tx, &env.blobs, doc).await?;
+        docs.push(doc);
+    }
+    let held = items(&mut tx, docs[1], None).await?;
+    let item = held
+        .iter()
+        .find(|item| item.payload["projection"] == "family_member")
+        .expect("held family update");
+    let current = family::list(&mut tx, profile, true)
+        .await?
+        .pop()
+        .expect("initial shared member");
+    let mut corrected = family::MemberIn::new(profile, &current.relationship);
+    corrected.notes = Some("Direct correction made after the update arrived".into());
+    family::ancestors::correct(&mut tx, &current, &corrected, actor).await?;
+    let outcome = review::accept(&mut tx, item.id, actor, None).await;
+    assert!(
+        matches!(outcome, Err(ownhealth_core::Error::Lifecycle(_))),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reviewed_birth_year_correction_drops_an_incompatible_inherited_death_age() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-fern-register";
+    let resource = json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-age-correction", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+        "bornDate":"1900-01-01", "deceasedDate": "1980-01-01",
+        "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
+    });
+    let actor = fam.user("alex");
+    let original = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-age-first", issuer, &resource).await?;
+    let first = review::accept(&mut tx, original.id, actor, None).await?;
+    let [link] = first.as_slice() else {
+        anyhow::bail!("expected one shared ancestor, got {first:?}");
+    };
+    let row = ownhealth_core::family::get(&mut tx, *link)
+        .await?
+        .expect("shared ancestor");
+    assert_eq!(row.death_age, Some(80));
+
+    let update = hold_reviewed_resource(&mut tx, &env, &fam, "synthetic-age-next", issuer, &resource).await?;
+    let edits = json!({"born_year":1901});
+    assert_eq!(
+        review::accept(&mut tx, update.id, actor, Some(&edits)).await?,
+        vec![*link]
+    );
+    let corrected = ownhealth_core::family::get(&mut tx, *link)
+        .await?
+        .expect("shared ancestor");
+    assert_eq!(corrected.born_date.as_deref(), Some("1901"));
+    assert_eq!(corrected.death_age, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn reviewed_fhir_reexport_preserves_observation_correction() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
@@ -1688,5 +2056,618 @@ async fn reviewer_edits_never_replace_the_received_resource() -> R {
     assert_eq!(fhir, member, "an edit replaced the received family resource");
     let again = hold_reviewed_resource(&mut tx, &env, &fam, "member-again", "urn:labnorte", &member).await?;
     assert!(review::accept(&mut tx, again.id, reviewer, None).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn family_review_edits_drop_impossible_or_living_inherited_death_age() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+
+    let member = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-ancestor-age-bound",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "GGRFTH"}]},
+        "bornDate": "1900-01-01",
+        "deceasedDate": "1980-01-01",
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "age-bound", "urn:labnorte", &member).await?;
+    let edits = json!({"born_year": 2000, "death_date": null});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let (born_year, death_date, death_age, deceased): (Option<i32>, Option<String>, Option<i32>, bool) =
+        sqlx::query_as("select born_year, death_date, death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(born_year, Some(2000));
+    assert_eq!(death_date, None);
+    assert_eq!(death_age, None);
+    assert!(deceased);
+
+    let unshared = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-relative-living",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+        "bornDate": "1900-01-01",
+        "deceasedDate": "1980-01-01",
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "living", "urn:labnorte", &unshared).await?;
+    let edits = json!({"deceased": false, "death_date": null});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let (death_date, death_age, deceased): (Option<String>, Option<i32>, bool) =
+        sqlx::query_as("select death_date, death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(death_date, None);
+    assert_eq!(death_age, None);
+    assert!(!deceased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fhir_age_only_import_marked_living_drops_death_age() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+
+    let age_only = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-relative-age-only",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+        "bornDate": "1920-01-01",
+        "deceasedAge": {"value": 80, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"},
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "age-only", "urn:labnorte", &age_only).await?;
+    let edits = json!({"deceased": false});
+    let created = review::accept(&mut tx, item.id, reviewer, Some(&edits)).await?[0];
+    let (death_date, death_age, deceased): (Option<String>, Option<i32>, bool) =
+        sqlx::query_as("select death_date, death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(death_date, None);
+    assert_eq!(death_age, None);
+    assert!(!deceased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_fhir_family_item_with_impossible_death_age_is_rejected_when_only_notes_edited() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let profile = fam.profile("alex");
+
+    let item_id = review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(fam.household_id),
+            profile_id: Some(profile),
+            payload: json!({
+                "projection": "family_member",
+                "member": {
+                    "profile_id": profile,
+                    "relationship": "GGRFTH",
+                    "born_date": "2000",
+                    "born_year": 2000,
+                    "death_age": 80,
+                    "deceased": true,
+                    "fhir": {
+                        "resourceType": "FamilyMemberHistory",
+                        "id": "synthetic-held-impossible-age",
+                        "status": "completed",
+                        "patient": {"reference": "Patient/alex-rivera"},
+                        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "GGRFTH"}]},
+                        "bornDate": "2000",
+                        "deceasedAge": {"value": 80, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"}
+                    }
+                },
+                "src": {
+                    "profile_id": profile,
+                    "kind": "fhir_import",
+                    "actor_kind": "user",
+                    "actor_id": reviewer,
+                    "label": "Synthetic FHIR import",
+                    "import_ref": "urn:labnorte/FamilyMemberHistory/synthetic-held-impossible-age"
+                },
+                "resource_type": "FamilyMemberHistory",
+            }),
+            ..review::ReviewItemIn::default()
+        },
+    )
+    .await?;
+
+    let edits = json!({"notes": "Reviewed"});
+    let err = review::accept(&mut tx, item_id, reviewer, Some(&edits))
+        .await
+        .expect_err("held FHIR item with bornDate 2000 and death_age 80 must be rejected");
+    assert!(matches!(err, ownhealth_core::Error::Invalid(_)), "{err:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fractional_fhir_death_age_within_elapsed_years_maps_to_family_projection() -> R {
+    use chrono::{Datelike, NaiveDate, Utc};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+
+    // Pick a birth date 16 years and ~6 months before today so completed years since birth is 16:
+    // 16.5 years is plausible, whereas rounding to 17 would exceed the elapsed-age bound.
+    let today = Utc::now().date_naive();
+    let born = NaiveDate::from_ymd_opt(today.year() - 16, 1, 1)
+        .filter(|d| today.years_since(*d) == Some(16))
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(today.year() - 17, 7, 1).expect("valid fallback date"));
+    assert_eq!(today.years_since(born), Some(16));
+
+    let fractional = json!({
+        "resourceType": "FamilyMemberHistory",
+        "id": "synthetic-relative-fractional-age",
+        "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "SIB"}]},
+        "bornDate": born.format("%Y-%m-%d").to_string(),
+        "deceasedAge": {"value": 16.5, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"},
+    });
+    let item = hold_reviewed_resource(&mut tx, &env, &fam, "fractional-age", "urn:labnorte", &fractional).await?;
+    assert_eq!(
+        item.payload.get("projection").and_then(Value::as_str),
+        Some("family_member"),
+        "plausible fractional age must keep an editable family_member projection: {:?}",
+        item.payload
+    );
+    assert_eq!(item.payload["member"]["death_age"], json!(16));
+
+    let created = review::accept(&mut tx, item.id, reviewer, None).await?[0];
+    let (death_age, deceased): (Option<i32>, bool) =
+        sqlx::query_as("select death_age, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(death_age, Some(16));
+    assert!(deceased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_fhir_shared_ancestor_normalizes_deceased_before_shared_check_on_notes_edit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let profile = fam.profile("alex");
+
+    // Isolates the early `member.normalized()?` call in `accept_family_item`: `deceased` starts
+    // false while `death_age` is set, and the resource carries the shared-ancestor tag. Without
+    // early normalization before `shared_import`, `accept_family_item` takes `family::add` and
+    // leaves `ancestor_id` null instead of creating a shared ancestor.
+    let item_id = review::create_item(
+        &mut tx,
+        &review::ReviewItemIn {
+            kind: "fhir_unmapped".into(),
+            household_id: Some(fam.household_id),
+            profile_id: Some(profile),
+            payload: json!({
+                "projection": "family_member",
+                "member": {
+                    "profile_id": profile,
+                    "relationship": "FTH",
+                    "born_date": "1920-01-01",
+                    "born_year": 1920,
+                    "death_age": 80,
+                    "deceased": false,
+                    "fhir": {
+                        "resourceType": "FamilyMemberHistory",
+                        "id": "synthetic-held-shared-normalize",
+                        "meta": {"tag": [{"system": "urn:ownhealth:shared-ancestor", "code": "shared"}]},
+                        "status": "completed",
+                        "patient": {"reference": "Patient/alex-rivera"},
+                        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "FTH"}]},
+                        "bornDate": "1920-01-01",
+                        "deceasedAge": {"value": 80, "unit": "yr", "system": "http://unitsofmeasure.org", "code": "a"}
+                    }
+                },
+                "src": {
+                    "profile_id": profile,
+                    "kind": "fhir_import",
+                    "actor_kind": "user",
+                    "actor_id": reviewer,
+                    "label": "Synthetic FHIR import",
+                    "import_ref": "urn:labnorte/FamilyMemberHistory/synthetic-held-shared-normalize"
+                },
+                "resource_type": "FamilyMemberHistory",
+            }),
+            ..review::ReviewItemIn::default()
+        },
+    )
+    .await?;
+
+    let edits = json!({"notes": "Reviewed"});
+    let created = review::accept(&mut tx, item_id, reviewer, Some(&edits)).await?[0];
+    let (ancestor_id, deceased): (Option<Uuid>, bool) =
+        sqlx::query_as("select ancestor_id, deceased from family_member where id = $1")
+            .bind(created)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert!(deceased);
+    assert!(
+        ancestor_id.is_some(),
+        "expected shared ancestor to be created when early normalization sets deceased=true"
+    );
+    Ok(())
+}
+
+/// The database as migration 1391 left the rows of FHIR files (this branch adds no column or table
+/// for them), then the upgrade: migration 1393 applied again on top.
+async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
+    sqlx::raw_sql(
+        "alter table family_ancestor_revision
+             drop column received_src_id, drop column received_member_id, drop column received_issuer;
+         delete from schema_migrations where version = 1393",
+    )
+    .execute(pool)
+    .await?;
+    let applied = ownhealth_core::migrate::migrate(pool, &ownhealth_core::migrate::embedded()?).await?;
+    assert_eq!(applied, vec![1393]);
+    Ok(())
+}
+
+/// A file imported before migration 1393 whose only stored reference is a resource held without a
+/// projection (its review item stores `src.import_ref` alone, with no `src.kind`) keeps its
+/// document's issuer, so the same resource from the same issuer in another file is the item already
+/// open.
+#[tokio::test]
+async fn a_legacy_file_cited_only_by_an_unprojected_item_keeps_its_issuer() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let bundle = issued_bundle(
+        &mut tx,
+        &fam,
+        "urn:synthetic-plan-issuer",
+        &[
+            &json!({"resourceType": "CarePlan", "id": "synthetic-plan", "status": "active", "intent": "plan",
+                  "subject": {"reference": "Patient/alex-rivera"}}),
+        ],
+    )
+    .await?;
+    let bytes = serde_json::to_vec(&bundle)?;
+    let first = store_doc(&mut tx, &env.blobs, &fam, "alex", &bytes, "plan.json", JSON).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, first).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    let held = items(&mut tx, first, Some("fhir_unmapped")).await?;
+    assert_eq!(held.len(), 1);
+    assert!(held[0].payload["src"].get("kind").is_none(), "{}", held[0].payload);
+    tx.commit().await?;
+
+    upgrade_from_1391(&env.db.pool).await?;
+
+    let mut tx = env.tx().await?;
+    let mut again = bundle.clone();
+    again["id"] = json!("synthetic-plan-reissued");
+    let second = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&again)?,
+        "plan-again.json",
+        JSON,
+    )
+    .await?;
+    let repeat = import_fhir(&mut tx, &env.blobs, second).await?;
+    assert_eq!(
+        (repeat.queued, repeat.skipped),
+        (0, 1),
+        "the same issuer's resource was queued twice: {repeat:?}"
+    );
+    Ok(())
+}
+
+/// Import `bundle` as a new file of Alex's, under `name`.
+async fn import_file(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &ownhealth_core::demo::Family,
+    bundle: &Value,
+    name: &str,
+) -> anyhow::Result<(Uuid, ownhealth_core::ingest::ImportSummary)> {
+    let doc = store_doc(conn, &env.blobs, fam, "alex", &serde_json::to_vec(bundle)?, name, JSON).await?;
+    let summary = import_fhir(conn, &env.blobs, doc).await?;
+    Ok((doc, summary))
+}
+
+/// What each open review item of `doc` would replace (null for none).
+async fn supersedes(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(payload->'supersedes', 'null') from review_item
+             where document_id = $1 and status = 'open'",
+    )
+    .bind(doc)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// A relative kept on the profile, not shared: what a database at migration 1391 can hold.
+fn legacy_relative(died: &str) -> Value {
+    let mut relative = shared_card_relative(died);
+    relative.as_object_mut().expect("the relative").shift_remove("meta");
+    relative["id"] = json!("synthetic-legacy-relative");
+    relative
+}
+
+/// A FHIR file imported before migration 1393 keeps the issuer its document recorded, as the
+/// released code read it: a new file from the same issuer with the same observation and relative is
+/// a duplicate, and one that changed them names the versions it would replace.
+#[tokio::test]
+async fn a_legacy_file_keeps_its_issuer_for_its_observations_and_relatives() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let issuer = "urn:synthetic-legacy-file";
+    let a1c = ips_resource("alex-rivera-hba1c")?;
+    let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[&a1c, &legacy_relative("1951")]).await?;
+    bundle["id"] = json!("synthetic-legacy-file");
+    let (_, summary) = import_file(&mut tx, &env, &fam, &bundle, "legacy.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (2, 0), "{summary:?}");
+    let a1c_id: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '4548-4'")
+        .bind(alex)
+        .fetch_one(&mut *tx)
+        .await?;
+    let link = ownhealth_core::family::list(&mut tx, alex, true)
+        .await?
+        .pop()
+        .expect("the relative");
+    tx.commit().await?;
+    upgrade_from_1391(&env.db.pool).await?;
+
+    let mut tx = env.tx().await?;
+    let mut again = bundle.clone();
+    again["id"] = json!("synthetic-legacy-file-again");
+    let (_, repeat) = import_file(&mut tx, &env, &fam, &again, "again.json").await?;
+    assert_eq!(
+        (repeat.accepted, repeat.queued, repeat.reasons.get("duplicate").copied()),
+        (0, 0, Some(2)),
+        "the same issuer's unchanged file was not a duplicate: {repeat:?}"
+    );
+
+    let mut a1c = a1c.clone();
+    a1c["valueQuantity"]["value"] = json!(6.4);
+    let mut changed = issued_bundle(&mut tx, &fam, issuer, &[&a1c, &legacy_relative("1960")]).await?;
+    changed["id"] = json!("synthetic-legacy-file-changed");
+    let (later, summary) = import_file(&mut tx, &env, &fam, &changed, "changed.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 2), "{summary:?}");
+    let mut targets = supersedes(&mut tx, later).await?;
+    targets.sort_by_key(Value::to_string);
+    let mut expected = vec![json!(a1c_id), json!(link.id)];
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(targets, expected, "a change from the same issuer lost its target");
+    Ok(())
+}
+
+/// Released importers stored each component of an Observation as `<bundle>/Observation/<id>#componentN`
+/// against a resource whose id is `<id>`. A file of such a panel alone, imported before migration
+/// 1393, keeps its document's issuer: each row of a changed panel from the same issuer names the
+/// version it would replace.
+#[tokio::test]
+async fn a_legacy_component_observation_keeps_its_files_issuer() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-legacy-panel";
+    let bp = ips_resource("alex-bp-1")?;
+    let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[&bp]).await?;
+    bundle["id"] = json!("panel");
+    let (_, summary) = import_file(&mut tx, &env, &fam, &bundle, "panel.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (2, 0), "{summary:?}");
+    let systolic: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '8480-6'")
+        .bind(fam.profile("alex"))
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    upgrade_from_1391(&env.db.pool).await?;
+
+    let mut tx = env.tx().await?;
+    let mut bp = bp.clone();
+    bp["component"][0]["valueQuantity"]["value"] = json!(123);
+    let mut changed = issued_bundle(&mut tx, &fam, issuer, &[&bp]).await?;
+    changed["id"] = json!("panel-2");
+    let (later, summary) = import_file(&mut tx, &env, &fam, &changed, "panel-2.json").await?;
+    // The panel's resource changed, so each of its rows waits as a change of its own version.
+    assert_eq!(
+        (
+            summary.accepted,
+            summary.queued,
+            summary.reasons.get("conflict").copied()
+        ),
+        (0, 2, Some(2)),
+        "the changed panel was not held as a change: {summary:?}"
+    );
+    let targets = supersedes(&mut tx, later).await?;
+    assert!(
+        targets.contains(&json!(systolic)) && !targets.contains(&Value::Null),
+        "{targets:?}"
+    );
+    Ok(())
+}
+
+/// `bytes` of hex text that does not compress, so it reaches an index at its full length.
+fn long_id(seed: &str, bytes: usize) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut id = String::new();
+    let mut n = 0u32;
+    while id.len() < bytes {
+        id.push_str(&hex::encode(Sha256::digest(format!("{seed}:{n}"))));
+        n += 1;
+    }
+    id.truncate(bytes);
+    id
+}
+
+/// Released importers took a Bundle.id of any length. A file with a 4,112-byte Bundle.id imports and
+/// upgrades, and a later file from the same issuer still finds its observation.
+#[tokio::test]
+async fn a_long_bundle_id_imports_and_upgrades_and_keeps_its_issuer() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-long-bundle";
+    let a1c = ips_resource("alex-rivera-hba1c")?;
+    let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[&a1c]).await?;
+    bundle["id"] = json!(long_id("l", 4112));
+    let (_, summary) = import_file(&mut tx, &env, &fam, &bundle, "long.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let a1c_id: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '4548-4'")
+        .bind(fam.profile("alex"))
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    upgrade_from_1391(&env.db.pool).await?;
+
+    let mut tx = env.tx().await?;
+    let mut again = bundle.clone();
+    again["id"] = json!(long_id("m", 4112));
+    let (_, repeat) = import_file(&mut tx, &env, &fam, &again, "long-again.json").await?;
+    assert_eq!(
+        (repeat.accepted, repeat.queued, repeat.reasons.get("duplicate").copied()),
+        (0, 0, Some(1)),
+        "{repeat:?}"
+    );
+    let mut a1c = a1c.clone();
+    a1c["valueQuantity"]["value"] = json!(6.4);
+    let mut changed = issued_bundle(&mut tx, &fam, issuer, &[&a1c]).await?;
+    changed["id"] = json!(long_id("n", 4112));
+    let (later, summary) = import_file(&mut tx, &env, &fam, &changed, "long-changed.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    assert_eq!(supersedes(&mut tx, later).await?, vec![json!(a1c_id)]);
+    Ok(())
+}
+
+/// An Observation whose id holds `/Observation/` is found again when a held correction of it is
+/// approved, through its document's issuer as in v1.0.4, so approving the correction replaces the
+/// version it corrects instead of adding a second current one.
+#[tokio::test]
+async fn approving_a_correction_of_an_observation_whose_id_holds_a_path_replaces_it() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let issuer = "urn:synthetic-path-id";
+    let mut a1c = ips_resource("alex-rivera-hba1c")?;
+    a1c["id"] = json!("section/Observation/bp");
+    let mut prior = issued_bundle(&mut tx, &fam, issuer, &[&a1c]).await?;
+    prior["id"] = json!("prior");
+    let (_, summary) = import_file(&mut tx, &env, &fam, &prior, "prior.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let original: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '4548-4'")
+        .bind(alex)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    a1c["valueQuantity"]["value"] = json!(6.4);
+    let mut reviewed = issued_bundle(&mut tx, &fam, issuer, &[&a1c]).await?;
+    reviewed["id"] = json!("reviewed");
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&reviewed)?,
+        "reviewed.json",
+        JSON,
+    )
+    .await?;
+    ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    let held = items(&mut tx, doc, None).await?;
+    let [item] = held.as_slice() else {
+        panic!("expected one held observation, got {}", held.len());
+    };
+    let created = review::accept(&mut tx, item.id, fam.user("alex"), None).await?;
+    let current: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select id, supersedes from observation
+         where profile_id = $1 and loinc = '4548-4' and status = 'current'",
+    )
+    .bind(alex)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(
+        current,
+        vec![(created[0], Some(original))],
+        "the approved correction left two current versions"
+    );
+    Ok(())
+}
+
+/// Released importers keyed an ID-less file by the importer that read it: `shl-…` for a SMART Health
+/// Link, `doc-…` for an upload or a pull of the same bytes, which share one document. A resource held
+/// from the link before migration 1393 is the item already open when a pull of the same bytes, or
+/// another file from the same issuer, sends it again, with or without an issuer.
+#[tokio::test]
+async fn a_legacy_link_import_keeps_its_open_items_when_the_same_bytes_are_pulled() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let plan = json!({"resourceType": "CarePlan", "id": "synthetic-linked-plan", "status": "active",
+                      "intent": "plan", "subject": {"reference": "Patient/alex-rivera"}});
+    let issued = issued_bundle(&mut tx, &fam, "urn:synthetic-link-issuer", &[&plan]).await?;
+    // The same bundle with no Patient identifier, id or server address: it names no issuer.
+    let mut anonymous = issued.clone();
+    let patient = &mut anonymous["entry"][0]["resource"];
+    patient.as_object_mut().expect("the Patient").shift_remove("identifier");
+    patient.as_object_mut().expect("the Patient").shift_remove("id");
+    let mut docs = Vec::new();
+    for (bundle, name) in [(&issued, "issued.json"), (&anonymous, "anonymous.json")] {
+        assert!(bundle.get("id").is_none(), "an ID-less file");
+        let doc = store_doc(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            &serde_json::to_vec(bundle)?,
+            name,
+            JSON,
+        )
+        .await?;
+        let linked = import_card(&mut tx, &fam, doc, "shl-0123456789abcdef", bundle).await?;
+        assert_eq!((linked.accepted, linked.queued), (0, 1), "{linked:?}");
+        docs.push(doc);
+    }
+    tx.commit().await?;
+    upgrade_from_1391(&env.db.pool).await?;
+
+    let mut tx = env.tx().await?;
+    for (doc, bundle) in docs.iter().zip([&issued, &anonymous]) {
+        let pulled = import_card(&mut tx, &fam, *doc, "doc-0123456789ab", bundle).await?;
+        assert_eq!(
+            (pulled.queued, pulled.reasons.get("duplicate").copied()),
+            (0, Some(1)),
+            "the pull opened a second item for what the link holds: {pulled:?}"
+        );
+    }
+    let mut elsewhere = issued.clone();
+    elsewhere["id"] = json!("synthetic-link-elsewhere");
+    let (_, repeat) = import_file(&mut tx, &env, &fam, &elsewhere, "elsewhere.json").await?;
+    assert_eq!(
+        (repeat.queued, repeat.reasons.get("duplicate").copied()),
+        (0, Some(1)),
+        "the same issuer's resource was queued twice: {repeat:?}"
+    );
     Ok(())
 }

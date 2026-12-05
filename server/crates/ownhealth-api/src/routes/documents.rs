@@ -42,6 +42,7 @@ use ownhealth_core::documents::{
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
 use ownhealth_core::{Error, Runtime};
 use serde_json::{Map, Value, json};
+use sqlx::Connection as _;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
@@ -151,7 +152,8 @@ fn summary(
         .and_then(Value::as_object)
         .map(|f| {
             f.iter()
-                .filter(|(k, _)| *k != "metadata_text" && (sensitive || !SENSITIVE_FLAGS.contains(&k.as_str())))
+                .filter(|(k, _)| !matches!(k.as_str(), "metadata_text" | "fhir_move_actor"))
+                .filter(|(k, _)| sensitive || !SENSITIVE_FLAGS.contains(&k.as_str()))
                 .filter(|(k, _)| !(hide_card_rows && *k == SHC_FLAG))
                 .map(|(k, v)| {
                     let mut v = v.clone();
@@ -244,6 +246,24 @@ impl Doc {
     }
 }
 
+fn unknown_document() -> ApiError {
+    unknown("Unknown document.")
+}
+
+async fn document_row(conn: &mut PgConnection, document_id: Uuid) -> Result<PgRow, ApiError> {
+    let sql = format!("select {COLS}, d.blob_sha256 from document d where d.id = $1");
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(document_id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(unknown_document)
+}
+
+fn document_profile(row: &PgRow) -> Result<Uuid, ApiError> {
+    row.try_get::<Option<Uuid>, _>("profile_id")?
+        .ok_or_else(unknown_document)
+}
+
 /// The document row and the caller's permission on its profile; 404 when it is not visible.
 /// `content` (the file, page renders, words) also needs `read:sensitive` when a value read from the
 /// document is sensitive.
@@ -254,22 +274,25 @@ pub async fn visible_document(
     scope_extra: Option<&str>,
     content: bool,
 ) -> Result<Doc, ApiError> {
-    let sql = format!("select {COLS}, d.blob_sha256 from document d where d.id = $1");
-    let row: Option<PgRow> = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(document_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let unknown_doc = || unknown("Unknown document.");
-    let Some(row) = row else { return Err(unknown_doc()) };
-    let Some(profile_id) = row.try_get::<Option<Uuid>, _>("profile_id")? else {
-        return Err(unknown_doc());
-    };
+    let row = document_row(conn, document_id).await?;
+    let profile = document_profile(&row)?;
+    check_document_row(conn, principal, row, profile, scope_extra, content).await
+}
+
+async fn check_document_row(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: PgRow,
+    profile_id: Uuid,
+    scope_extra: Option<&str>,
+    content: bool,
+) -> Result<Doc, ApiError> {
     let sha: Vec<u8> = row.try_get("blob_sha256")?;
     let mut json_row = row_to_json(&row)?;
     json_row.shift_remove("blob_sha256");
     let perm = match effective_permission(&mut *conn, principal, profile_id).await {
         Ok(p) => p,
-        Err(Error::AccessDenied { .. }) => return Err(unknown_doc()),
+        Err(Error::AccessDenied { .. }) => return Err(unknown_document()),
         Err(e) => return Err(e.into()),
     };
     let doc_type = json_row.get("doc_type").and_then(Value::as_str);
@@ -291,7 +314,7 @@ pub async fn visible_document(
         }
         require_step_up(&mut *conn, principal, GENOME_STEP_UP_SECONDS).await?;
     }
-    if content && !perm.may_read_sensitive(doc_scope) && document_is_sensitive(&mut *conn, document_id).await? {
+    if content && !perm.may_read_sensitive(doc_scope) && document_is_sensitive(&mut *conn, row.try_get("id")?).await? {
         return Err(Error::access_denied(
             "insufficient_scope",
             "This document holds sensitive results; it needs read:sensitive.",
@@ -571,7 +594,7 @@ async fn get_document(
     Ok(private_json(Value::Object(out)))
 }
 
-fn file_headers(mime: &str) -> [(header::HeaderName, String); 4] {
+pub(super) fn file_headers(mime: &str) -> [(header::HeaderName, String); 4] {
     [
         (header::CONTENT_TYPE, mime.to_string()),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
@@ -761,6 +784,15 @@ async fn assign(
     Ok(Json(result))
 }
 
+async fn document_owner_changed(conn: &mut PgConnection, document_id: Uuid, expected: Uuid) -> Result<bool, Error> {
+    let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(conn)
+        .await?
+        .flatten();
+    Ok(owner != Some(expected))
+}
+
 /// Move a document with import authority on both profiles and keep the blob rekey and job in the
 /// caller's transaction.
 pub async fn reassign_document(
@@ -770,21 +802,87 @@ pub async fn reassign_document(
     document_id: Uuid,
     profile: &str,
 ) -> R<Value> {
-    // Take the CGM or Garmin export lock before the row, in the order its importer uses.
-    ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
-    // A move running at the same time commits before the owner is read here, so permission and
-    // re-keying both see the owner it left.
-    ownhealth_core::documents::lock_owner(&mut *conn, document_id).await?;
-    let mut doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
-    doc.may_change("import", "import on this profile")?;
-    doc.perm = lock_own_permission(&mut *conn, principal, doc.perm.profile.id).await?;
-    doc.may_change("import", "import on this profile")?;
+    use ownhealth_ingest_structured::retract::{imports_family_members, try_lock_export_document};
+
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
-    let target = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
-    let target = lock_own_permission(&mut *conn, principal, target.profile.id).await?;
-    if !target.can("import") {
-        return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
-    }
+    let mut attempts = 0usize;
+    let target = loop {
+        attempts += 1;
+        if attempts > ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+            return Err(
+                Error::Lifecycle(format!("document {document_id} was reassigned repeatedly during move")).into(),
+            );
+        }
+        // Read current and destination owners without locking, then lock both profiles in ascending
+        // UUID order before taking the export and document locks (profile-before-document order).
+        let row = document_row(&mut *conn, document_id).await?;
+        let source_id = document_profile(&row)?;
+        // Only the role is checked on this unlocked read: an import may still be classifying the
+        // document, so its scope is checked on the locked row below.
+        let early = match effective_permission(&mut *conn, principal, source_id).await {
+            Ok(perm) if perm.can("import") => Ok(()),
+            Ok(perm) => Err(ApiError::from(Error::access_denied(
+                "forbidden",
+                format!("The role {} cannot import on this profile.", perm.role),
+            ))),
+            Err(Error::AccessDenied { .. }) => Err(unknown_document()),
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = early {
+            if document_owner_changed(&mut *conn, document_id, source_id).await? {
+                continue;
+            }
+            return Err(error.into());
+        }
+        let mime: String = row.try_get("mime")?;
+        let flags: Value = row.try_get("flags")?;
+        let family_import = imports_family_members(&mime, flags.get("shc").is_some());
+        let lock_source = async |conn: &mut PgConnection| {
+            if family_import {
+                ownhealth_core::access::lock_own_permission_for_update(conn, principal, source_id).await
+            } else {
+                lock_own_permission(conn, principal, source_id).await
+            }
+        };
+        let target_hint = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
+        let target_id = target_hint.profile.id;
+
+        let mut sp = conn.begin().await?;
+        let earlier_target = if target_id < source_id {
+            Some(lock_own_permission(&mut sp, principal, target_id).await?)
+        } else {
+            None
+        };
+        let source_perm = match lock_source(&mut sp).await {
+            Ok(perm) => perm,
+            Err(error @ Error::AccessDenied { .. }) => {
+                sp.rollback().await?;
+                if document_owner_changed(&mut *conn, document_id, source_id).await? {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let target_perm = match earlier_target {
+            Some(perm) => perm,
+            None if target_id == source_id => source_perm.clone(),
+            None => lock_own_permission(&mut sp, principal, target_id).await?,
+        };
+        if !target_perm.can("import") {
+            return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
+        }
+        if !try_lock_export_document(&mut sp, document_id, Some(source_id), family_import).await? {
+            sp.rollback().await?;
+            continue;
+        }
+        // Classification and scope flags may have changed while we waited for the locks.
+        let mut doc = visible_document(&mut sp, principal, document_id, None, false).await?;
+        doc.perm = source_perm;
+        doc.may_change("import", "import on this profile")?;
+        sp.commit().await?;
+        break target_perm;
+    };
     let job_id = ownhealth_ingest_pdf::assign_document(
         &mut *conn,
         blobs,
@@ -879,10 +977,9 @@ pub async fn retract_document(
     document_id: Uuid,
     reason: &str,
 ) -> R<Value> {
-    // As in assign: take the export lock, then the row lock, then read the owner. A move that
-    // commits while this waits gives the document its new owner, and the permission is checked on it.
+    // As in assign: lock the FHIR or export profile first, then the export key and document row.
+    // Read the owner under those locks so a concurrent move is authorized on its new profile.
     ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
-    ownhealth_core::documents::lock_owner(&mut *conn, document_id).await?;
     let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
     doc.may_change("write", "change this profile")?;
     let reason = ownhealth_core::documents::document_reason(reason)

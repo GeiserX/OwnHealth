@@ -559,7 +559,7 @@ async fn accept_candidate(
         Version::New
     };
     let previous = match version {
-        Version::Unchanged => return Ok(Vec::new()),
+        Version::Unchanged { .. } => return Ok(Vec::new()),
         Version::New => None,
         Version::Changed(old) => Some(old),
     };
@@ -622,6 +622,24 @@ pub async fn accept_with(
     accept_in(conn, Some(blobs), item_id, user_id, edits).await
 }
 
+/// Returns the profile id to lock `FOR NO KEY UPDATE` before locking `review_item` for family
+/// approvals (GEDCOM `family_proposal` and FHIR `FamilyMemberHistory`), matching `delete_profile`.
+pub fn family_approval_profile(item: &ReviewItem) -> Option<Uuid> {
+    let is_family = item.kind == crate::gedcom::KIND
+        || (item.kind == "fhir_unmapped"
+            && item.payload.get("projection").and_then(Value::as_str) == Some("family_member"));
+    if !is_family {
+        return None;
+    }
+    item.profile_id.or_else(|| {
+        item.payload
+            .get("member")
+            .and_then(|m| m.get("profile_id"))
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+    })
+}
+
 async fn accept_in(
     conn: &mut PgConnection,
     blobs: Option<&BlobStore>,
@@ -629,6 +647,17 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
+    if let Some(existing) = get_item(&mut *conn, item_id).await? {
+        if let Some(profile_id) = family_approval_profile(&existing) {
+            if !crate::access::lock_profile_for_update(&mut *conn, profile_id).await? {
+                return Err(Error::Review(format!("review item {item_id} not found")));
+            }
+        } else if let Some(profile_id) = existing.profile_id
+            && !crate::access::lock_profile_for_share(&mut *conn, profile_id).await?
+        {
+            return Err(Error::Review(format!("review item {item_id} not found")));
+        }
+    }
     let item = lock_item(&mut *conn, item_id, "open").await?;
     let moving = MOVING_HANDLERS.read().ok().and_then(|m| m.get(&item.kind).copied());
     let handler = accept_handler(&item.kind);
@@ -673,7 +702,8 @@ async fn accept_in(
     Ok(created)
 }
 
-/// A rejected row never becomes a fact; the item keeps what was read, so it can be reopened.
+/// Mark the item and its candidate row as rejected, keeping the received payload.
+/// When rejection discards a pending family move, reopening cannot restore the shared link.
 pub async fn reject(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reason: &str) -> Result<()> {
     let reason = reason.trim();
     if reason.is_empty() {
@@ -745,6 +775,14 @@ pub async fn bulk_accept(
     user_id: Uuid,
     min_row_conf: f64,
 ) -> Result<Vec<Uuid>> {
+    if let Some(profile_id) = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten()
+    {
+        crate::access::lock_profile_for_share(&mut *conn, profile_id).await?;
+    }
     let mut ids = Vec::new();
     for item in bulk_candidates(conn, document_id, min_row_conf).await? {
         accept(&mut *conn, item.id, user_id, None).await?;
@@ -908,6 +946,16 @@ pub struct McpChange {
     pub manage: bool,
     pub checks: Vec<ChangeCheck>,
     pub previous_fields: Map<String, Value>,
+    /// The values approval stores for fields whose stored value differs from what the draft says or
+    /// that the draft changes without naming them (a family change's dates, precisions and death
+    /// age after normalization). The review card shows these instead of the draft's own values.
+    /// A family change always has it, empty when approval stores no field (a change that only
+    /// attaches files); a family change without it was proposed before the server computed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_fields: Option<Map<String, Value>>,
+    /// References that the reviewer must still be allowed to open before seeing this change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_documents: Vec<Uuid>,
 }
 
 pub fn shows_mcp_change(item: &ReviewItem, perm: &crate::access::Permission) -> bool {

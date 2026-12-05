@@ -322,3 +322,94 @@ async fn a_database_written_by_0_3_0_migrates_to_its_golden_state() -> anyhow::R
 async fn a_database_written_by_0_4_0_migrates_with_the_hash_its_backup_recorded() -> anyhow::Result<()> {
     upgrade("0.4.0").await
 }
+
+#[tokio::test]
+async fn legacy_deceased_relatives_keep_editable_links_and_received_birth_dates() -> anyhow::Result<()> {
+    use ownhealth_core::blobs::BlobStore;
+    use ownhealth_core::demo::create_rivera_family;
+    use ownhealth_core::provenance::{SrcIn, create_src};
+    use std::io::{Cursor, Read};
+
+    let db = TestDb::empty().await?;
+    let all = embedded()?;
+    let split = all.partition_point(|migration| migration.version < 1381);
+    migrate(&db.pool, &all[..split]).await?;
+    let mut tx = db.pool.begin().await?;
+    let household = create_rivera_family(&mut tx, "Synthetic legacy family").await?;
+    let alex = household.profile("alex");
+    let lucia = household.profile("lucia");
+    sqlx::query("delete from profile_grant where profile_id = $1")
+        .bind(lucia)
+        .execute(&mut *tx)
+        .await?;
+    let mut rows = Vec::new();
+    for (profile, kind) in [(alex, "owner"), (lucia, "no-editor")] {
+        let src = create_src(
+            &mut tx,
+            &SrcIn {
+                profile_id: Some(profile),
+                import_ref: Some(format!("synthetic/FamilyMemberHistory/{kind}")),
+                ..SrcIn::new("fhir_import")
+            },
+        )
+        .await?;
+        let received = json!({
+            "resourceType":"FamilyMemberHistory", "status":"completed", "bornDate":"1847-05-12",
+            "deceasedBoolean":true, "name": format!("Synthetic {kind}"),
+        });
+        let id: Uuid = sqlx::query_scalar(
+            "insert into family_member (profile_id, relationship, born_year, deceased, src_id, fhir)
+             values ($1, 'PGRFTH', 1847, true, $2, $3) returning id",
+        )
+        .bind(profile)
+        .bind(src)
+        .bind(received)
+        .fetch_one(&mut *tx)
+        .await?;
+        rows.push((profile, id, kind));
+    }
+    tx.commit().await?;
+    migrate(&db.pool, &all).await?;
+
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut conn = db.pool.acquire().await?;
+    let mut outcomes = Vec::new();
+    for (profile, id, kind) in rows {
+        let mut bytes = Cursor::new(Vec::new());
+        ownhealth_ops::export::export_profile(&mut conn, &blobs, profile, &mut bytes, "zip").await?;
+        let mut archive = zip::ZipArchive::new(bytes)?;
+        let mut resources = String::new();
+        archive
+            .by_name("fhir/FamilyMemberHistory.ndjson")?
+            .read_to_string(&mut resources)?;
+        let exported: Value = serde_json::from_str(resources.trim())?;
+        let (ancestor, born, precision): (Option<Uuid>, String, String) =
+            sqlx::query_as("select ancestor_id, born_date, born_precision from family_member where id = $1")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?;
+        let correction = ownhealth_core::family::MemberIn::new(profile, "MGRFTH");
+        let amended = ownhealth_core::family::supersede(
+            &mut conn,
+            id,
+            &correction,
+            &ownhealth_core::provenance::SrcRef::New(SrcIn::manual(None)),
+            "person",
+            "corrected relationship and living status",
+            ownhealth_core::family::LinkChange::Keep,
+        )
+        .await;
+        outcomes.push((kind, ancestor.is_none(), exported["bornDate"].clone(), amended.is_ok()));
+        assert_eq!((born.as_str(), precision.as_str()), ("1847-05-12", "day"));
+    }
+    assert_eq!(
+        outcomes,
+        [
+            ("owner", true, json!("1847-05-12"), true),
+            ("no-editor", true, json!("1847-05-12"), true),
+        ],
+        "existing relatives stay editable and preserve the original precision",
+    );
+    Ok(())
+}

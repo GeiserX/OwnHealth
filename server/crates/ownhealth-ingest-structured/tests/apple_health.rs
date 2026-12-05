@@ -698,3 +698,255 @@ async fn an_inflating_member_stops_the_import_without_being_read() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn apple_health_stops_if_document_retracted_or_moved_while_waiting_for_profile_lock() -> R {
+    let env = Env::new().await?;
+    let mut setup_tx = env.db.pool.begin().await?;
+    let fam = family(&mut setup_tx).await?;
+    let alex = fam.profile("alex");
+    let sam = fam.profile("sam");
+    let data = zip_of(&ExportSpec {
+        days: 1,
+        seed: 11,
+        ..ExportSpec::default()
+    });
+    let doc_retract = store_doc(&mut setup_tx, &env.blobs, &fam, "alex", &data, "retract.zip", ZIP).await?;
+    let data2 = zip_of(&ExportSpec {
+        days: 1,
+        seed: 22,
+        ..ExportSpec::default()
+    });
+    let doc_move = store_doc(&mut setup_tx, &env.blobs, &fam, "alex", &data2, "move.zip", ZIP).await?;
+    setup_tx.commit().await?;
+
+    // Case 1: document retracted while waiting for Alex's profile lock.
+    let mut hold_tx = env.db.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(alex)
+        .execute(&mut *hold_tx)
+        .await?;
+
+    let pool1 = env.db.pool.clone();
+    let blobs1 = env.blobs.clone();
+    let t1 = tokio::spawn(async move {
+        let mut tx = pool1.begin().await?;
+        let summary = import_apple_health(&mut tx, &blobs1, doc_retract).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(summary)
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid              where not l.granted and a.datname = current_database()",
+        )
+        .fetch_one(&env.db.pool)
+        .await?;
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "import never waited on profile lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(doc_retract)
+        .execute(&mut *hold_tx)
+        .await?;
+    hold_tx.commit().await?;
+
+    let s1 = t1.await??;
+    assert_eq!(s1.accepted, 0);
+    assert_eq!(s1.reasons.get("not_assigned_or_retracted"), Some(&1));
+
+    // Case 2: document moved to Sam while waiting for Alex's profile lock.
+    let mut hold_tx2 = env.db.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(alex)
+        .execute(&mut *hold_tx2)
+        .await?;
+
+    let pool2 = env.db.pool.clone();
+    let blobs2 = env.blobs.clone();
+    let t2 = tokio::spawn(async move {
+        let mut tx = pool2.begin().await?;
+        let summary = import_apple_health(&mut tx, &blobs2, doc_move).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(summary)
+    });
+
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid              where not l.granted and a.datname = current_database()",
+        )
+        .fetch_one(&env.db.pool)
+        .await?;
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "import never waited on profile lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(sam)
+        .bind(doc_move)
+        .execute(&mut *hold_tx2)
+        .await?;
+    hold_tx2.commit().await?;
+
+    let s2 = t2.await??;
+    assert_eq!(s2.accepted, 0);
+    assert_eq!(s2.reasons.get("not_assigned_or_retracted"), Some(&1));
+
+    let samples: i64 = sqlx::query_scalar("select count(*) from wearable_sample where profile_id = $1")
+        .bind(alex)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(samples, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn apple_health_parses_zip_before_taking_profile_lock() -> R {
+    let env = Env::new().await?;
+    let mut setup_tx = env.db.pool.begin().await?;
+    let fam = family(&mut setup_tx).await?;
+    let alex = fam.profile("alex");
+    let mut bad_zip = Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut bad_zip);
+        z.start_file("apple_health_export/export.xml", SimpleFileOptions::default())?;
+        z.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><HealthData><Record broken")?;
+        z.finish()?;
+    }
+    let bad_zip = bad_zip.into_inner();
+    let doc = store_doc(&mut setup_tx, &env.blobs, &fam, "alex", &bad_zip, "bad-xml.zip", ZIP).await?;
+    setup_tx.commit().await?;
+
+    // Hold Alex's profile FOR UPDATE without releasing it.
+    let mut hold_tx = env.db.pool.begin().await?;
+    sqlx::query("select 1 from profile where id = $1 for update")
+        .bind(alex)
+        .execute(&mut *hold_tx)
+        .await?;
+
+    // If ZIP parsing happens before taking the profile lock, this fails immediately with Error::Invalid
+    // instead of blocking on the held profile lock and timing out.
+    let mut tx = env.db.pool.begin().await?;
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        import_apple_health(&mut tx, &env.blobs, doc),
+    )
+    .await
+    .expect("import_apple_health blocked on profile lock before parsing ZIP");
+    assert!(
+        matches!(res, Err(Error::Invalid(_))),
+        "expected Error::Invalid, got {res:?}"
+    );
+    tx.rollback().await?;
+    hold_tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stored_apple_health_job_cannot_read_its_former_profiles_document() -> R {
+    use ownhealth_core::jobs::Job;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "sam",
+        b"intentionally unreadable zip",
+        "stale.zip",
+        ZIP,
+    )
+    .await?;
+    tx.commit().await?;
+    let settings = env.db.settings(env.dir.path())?;
+    let ctx = JobContext::new(env.db.pool.clone(), Arc::new(settings), env.blobs.clone());
+    let job = Job {
+        id: 1,
+        queue: "core".into(),
+        kind: "import.apple_health".into(),
+        payload: json!({"document_id": doc, "profile_id": fam.profile("alex"), "household_id": fam.household_id}),
+        attempts: 1,
+        max_attempts: 3,
+        dedupe_key: None,
+    };
+    for cached in [true, false] {
+        let flags = if cached {
+            json!({"import":{"document_id":doc,"accepted":17}})
+        } else {
+            json!({})
+        };
+        sqlx::query("update document set flags = $2 where id = $1")
+            .bind(doc)
+            .bind(flags)
+            .execute(&env.db.pool)
+            .await?;
+        let out = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx.clone(), job.clone())
+            .await?
+            .expect("stale-job summary");
+        assert_eq!(out["reasons"]["not_assigned_or_retracted"], 1, "{out}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fresh_apple_health_job_returns_the_saved_import_without_staging() -> R {
+    use ownhealth_core::jobs::Job;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let zip = zip_of(&spec(1));
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &zip, "export.zip", ZIP).await?;
+    let summary = import_apple_health(&mut tx, &env.blobs, doc).await?.to_value();
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // A saved import is authoritative, even if the store cannot make a staging copy now.
+    let staging = env.blobs.staging_path("test")?;
+    let staging = staging.parent().expect("staging directory");
+    std::fs::remove_dir_all(staging)?;
+    std::fs::write(staging, b"cannot create a staging file here")?;
+    let ctx = JobContext::new(
+        env.db.pool.clone(),
+        Arc::new(env.db.settings(env.dir.path())?),
+        env.blobs.clone(),
+    );
+    let job = Job {
+        id: 1,
+        queue: "core".into(),
+        kind: "import.apple_health".into(),
+        payload: json!({"profile_id": alex, "household_id": fam.household_id, "blob_sha256": sha}),
+        attempts: 1,
+        max_attempts: 3,
+        dedupe_key: None,
+    };
+    let actual = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job).await?;
+    assert_eq!(actual, Some(summary));
+    let arrivals: i64 = sqlx::query_scalar("select count(*) from document_source where document_id = $1")
+        .bind(doc)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(arrivals, 2);
+    Ok(())
+}

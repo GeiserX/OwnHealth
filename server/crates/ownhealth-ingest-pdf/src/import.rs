@@ -71,11 +71,6 @@ fn normalizer() -> Normalizer {
     NORMALIZER.read().ok().and_then(|g| *g).unwrap_or(lane_a)
 }
 
-// ---------------------------------------------------------------- retract ----
-
-/// `ingest/retract.py retract_document_facts(conn, document_id, reason)`, lane C's.
-pub use ownhealth_ingest_structured::retract::retract_document_facts;
-
 // ------------------------------------------------------------------ import ----
 
 struct Doc {
@@ -1243,6 +1238,23 @@ pub(crate) async fn accept_amended(
     Ok(vec![committed.id])
 }
 
+/// The destination of a document identity approval, shared with its authorization check.
+pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Result<Option<Uuid>> {
+    let edited = edits
+        .and_then(|e| e.get("profile_id"))
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| Error::Invalid("edits.profile_id must be a string".into()))
+        })
+        .transpose()?;
+    Ok(edited
+        .filter(|s| !s.is_empty())
+        .or_else(|| item.payload["suggested_profile_id"].as_str())
+        .and_then(|s| Uuid::parse_str(s).ok()))
+}
+
 /// Accepting the suggestion moves the document to the profile named on its pages and re-imports it.
 pub(crate) async fn accept_identity(
     conn: &mut PgConnection,
@@ -1251,13 +1263,7 @@ pub(crate) async fn accept_identity(
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    let edited = edits
-        .and_then(|e| e.get("profile_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let target = edited
-        .or_else(|| item.payload["suggested_profile_id"].as_str())
-        .and_then(|s| Uuid::parse_str(s).ok())
+    let target = identity_destination(item, edits)?
         .ok_or_else(|| Error::Invalid("document_identity item without a profile".into()))?;
     let document_id = item
         .document_id
@@ -1332,6 +1338,37 @@ pub async fn assign_document(
     if clash.is_some() {
         return Err(Error::Review("that profile already holds this file".into()));
     }
+    let cgm: bool = sqlx::query_scalar("select flags ? 'cgm_csv' from document where id = $1")
+        .bind(document_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let kind = reimport_kind(&doc.mime, cgm);
+    // No job replays a card's bundle on the new profile (it re-runs as a PDF). Whatever the card
+    // gave the family history would be retracted or dismissed with nothing to bring it back: the
+    // relatives it added, the shared corrections a move would carry (the same sources move staging
+    // reads), a move already waiting, and a family candidate still open for review.
+    if kind == "import.pdf" {
+        let relatives: bool = sqlx::query_scalar(
+            "select exists (select 1 from family_member fm join src s on s.id = fm.src_id \
+             where s.document_id = $1 and fm.status in ('current', 'provisional')) \
+             or exists (select 1 from family_ancestor_document_move where document_id = $1 and pending) \
+             or exists (select 1 from review_item where document_id = $1 and status = 'open' \
+                        and payload->>'projection' = 'family_member' and id is distinct from $2)",
+        )
+        .bind(document_id)
+        .bind(skip_item)
+        .fetch_one(&mut *conn)
+        .await?;
+        if relatives
+            || !ownhealth_core::family::ancestors::document_move_sources(&mut *conn, document_id)
+                .await?
+                .is_empty()
+        {
+            return Err(Error::Review(
+                "this document added relatives to the family history, so it cannot move to another profile".into(),
+            ));
+        }
+    }
     let open: Vec<Uuid> = sqlx::query_scalar(
         "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2",
     )
@@ -1342,22 +1379,29 @@ pub async fn assign_document(
     for item_id in open {
         dismiss(&mut *conn, item_id, user_id, Some("document moved to another profile")).await?;
     }
-    let cgm: bool = sqlx::query_scalar("select flags ? 'cgm_csv' from document where id = $1")
-        .bind(document_id)
-        .fetch_one(&mut *conn)
-        .await?;
-    let kind = reimport_kind(&doc.mime, cgm);
     if doc.doc_type.as_deref() == Some("genomics") {
         return Err(Error::Review(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
-    retract_document_facts(&mut *conn, document_id, "document moved to another profile").await?;
-    sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
-        .bind(profile_id)
-        .bind(document_id)
-        .execute(&mut *conn)
-        .await?;
+    ownhealth_ingest_structured::retract::retract_for_document_move(
+        &mut *conn,
+        document_id,
+        "document moved to another profile",
+    )
+    .await?;
+    sqlx::query(
+        "update document set profile_id = $1, identity_match = null,
+         flags = (flags - 'fhir_move_actor') || case when exists (
+             select 1 from family_ancestor_document_move where document_id = $2 and pending
+         ) then jsonb_build_object('fhir_move_actor', $3::uuid) else '{}'::jsonb end
+         where id = $2",
+    )
+    .bind(profile_id)
+    .bind(document_id)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, document_id, doc.profile_id, Some(profile_id)).await?;
     let key = format!("{kind}:{document_id}:{profile_id}");
