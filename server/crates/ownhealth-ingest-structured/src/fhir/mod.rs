@@ -14,11 +14,7 @@
 //!   `fhir_unmapped`, "stored, not projected". Nothing is dropped.
 //! - A resource already imported with the same JSON is skipped; one that changed upstream goes to
 //!   review with reason `conflict`, and accepting it supersedes the old version. "The same resource"
-//!   means the same type/id from the same issuer (`issuer_key`), which each bundle of a document
-//!   records for itself (`fhir_bundle_issuer`): one SMART Health Card file can hold cards from
-//!   several issuers. A bundle key imported before migration 1393 keeps its document's issuer
-//!   (`fhir_source_issuer`), unknown for a SMART Health Card file. Any other document holds one
-//!   bundle, so every key it was imported under names it (`fhir_same_bundle`).
+//!   means the same type/id from the same issuer (`issuer_key`).
 //! - A connector pull ([`import_pull`]) first asks the source's `source_item` ledger, keyed
 //!   `<type>/<id>@<versionId or sha>` (and the Medication's sha for a medicine named only by
 //!   reference), and skips what the source sent before; its unmapped resources become one
@@ -266,7 +262,7 @@ pub(crate) async fn import_fhir_for_profile(
     let ndjson = mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson");
     let file = read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?;
     let key = file.bundle_id.clone().unwrap_or_else(|| format!("doc-{}", &sha[..12]));
-    let (summary, identity) = import_read(conn, &file, &profile, document_id, &key, "FHIR", None).await?;
+    let (summary, identity) = import_read(conn, &file, &profile, document_id, &key, "FHIR").await?;
     mark_imported(conn, document_id, &summary, Some(&identity)).await?;
     Ok(summary)
 }
@@ -514,7 +510,6 @@ pub(crate) async fn import_pull_with_identity(
         &label,
         file.labelled_bundles,
         Some(pull),
-        None,
     )
     .await?;
     if tally.unprojected > 0 {
@@ -565,15 +560,13 @@ pub async fn import_resources(
         label,
         0,
         None,
-        None,
     )
     .await?;
     Ok((summary, identity))
 }
 
 /// [`import_resources`] for a file [`read`] as FHIR: a Bundle labelled sensitive makes the document
-/// sensitive, though it holds no entry. `signer` is the verified `iss` of a SMART Health Card: its
-/// resources' issuer is that signer ([`signed_issuer_key`]), never what the bundle says alone.
+/// sensitive, though it holds no entry.
 pub async fn import_read(
     conn: &mut PgConnection,
     file: &Read,
@@ -581,7 +574,6 @@ pub async fn import_read(
     document_id: Uuid,
     bundle_key: &str,
     label: &str,
-    signer: Option<&str>,
 ) -> Result<(ImportSummary, String)> {
     let (summary, identity, _) = import_with(
         conn,
@@ -593,7 +585,6 @@ pub async fn import_read(
         label,
         file.labelled_bundles,
         None,
-        signer,
     )
     .await?;
     Ok((summary, identity))
@@ -612,7 +603,6 @@ async fn import_with(
     label: &str,
     labelled_bundles: i64,
     pull: Option<Pull<'_>>,
-    signer: Option<&str>,
 ) -> Result<(ImportSummary, String, Tally)> {
     if let Some(e) = entries
         .iter()
@@ -672,26 +662,12 @@ async fn import_with(
     }
 
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
-    let issuer = match signer {
-        Some(iss) => signed_issuer_key(iss, entries),
-        None => issuer_key(entries),
-    };
+    let issuer = issuer_key(entries);
     sqlx::query(
         "update document set flags = flags || jsonb_build_object('fhir_issuer', cast($1 as text)) where id = $2",
     )
     .bind(&issuer)
     .bind(document_id)
-    .execute(&mut *conn)
-    .await?;
-    // The document flag holds the last bundle's issuer; each bundle keeps its own, because the
-    // cards of one SMART Health Card file can come from different issuers.
-    sqlx::query(
-        "insert into fhir_bundle_issuer (document_id, bundle_key, issuer) values ($1, $2, $3)
-         on conflict (document_id, md5(bundle_key)) do update set issuer = excluded.issuer",
-    )
-    .bind(document_id)
-    .bind(bundle_key)
-    .bind(&issuer)
     .execute(&mut *conn)
     .await?;
     lock_versions(&mut *conn, profile.id).await?;
@@ -723,7 +699,6 @@ async fn import_with(
         smart_medications,
         report_keys,
         issuer,
-        legacy_issuer: issuer_key(entries),
         summary: ImportSummary::new(document_id.to_string()),
         move_permission,
         reviewed_ingest: ownhealth_core::documents::reviewed_ingest(&mut *conn, document_id).await?,
@@ -763,24 +738,6 @@ impl<'a> Index<'a> {
 
 /// Who issued these resource ids, as a short hash, or None when the file does not say.
 pub fn issuer_key(entries: &[Entry]) -> Option<String> {
-    unsigned_issuer(entries).map(|k| short_hash(&k))
-}
-
-/// The issuer of a verified SMART Health Card's resources: its signer `iss`, then what the bundle
-/// says ([`issuer_key`]). Two signers that reuse a Patient identifier and a resource id stay two
-/// issuers, and a signed card never matches an unsigned file, which proves no signer. A card whose
-/// bundle names no Patient identifier, Patient id or server address has no issuer key: one signer's
-/// cards about different people can reuse a resource id, so only the same bundle of the same
-/// document is the same resource.
-pub fn signed_issuer_key(iss: &str, entries: &[Entry]) -> Option<String> {
-    issuer_key(entries).map(|key| short_hash(&format!("signed:{iss}|{key}")))
-}
-
-fn short_hash(key: &str) -> String {
-    hex::encode(Sha256::digest(key.as_bytes()))[..16].to_string()
-}
-
-fn unsigned_issuer(entries: &[Entry]) -> Option<String> {
     let patient = entries
         .iter()
         .find(|e| e.resource.get("resourceType").and_then(Value::as_str) == Some("Patient"))
@@ -816,7 +773,7 @@ fn unsigned_issuer(entries: &[Entry]) -> Option<String> {
     {
         key = Some(format!("patient:{}", py::py_str(Some(id))));
     }
-    key
+    key.map(|k| hex::encode(Sha256::digest(k.as_bytes()))[..16].to_string())
 }
 
 struct Run<'a> {
@@ -830,9 +787,6 @@ struct Run<'a> {
     smart_medications: Option<smart_medication::Index<'a>>,
     report_keys: HashMap<String, String>,
     issuer: Option<String>,
-    /// What a release before migration 1393 took for this bundle's issuer: its unsigned key
-    /// ([`issuer_key`]). A card that release imported is matched by it (`fhir_legacy_card_issuer`).
-    legacy_issuer: Option<String>,
     summary: ImportSummary,
     reviewed_ingest: bool,
     /// Set for a connector pull: the `source_item` ledger and grouped unmapped resources.
@@ -868,21 +822,13 @@ impl Run<'_> {
         }
     }
 
-    /// An open review item of the same bundle, or of a bundle from the same issuer, already holds this
-    /// type/id. An item of a card imported before migration 1393 holds it when that release would have
-    /// said so: its document's flag is this bundle's unsigned key (`fhir_legacy_card_issuer`).
+    /// An open review item of the same issuer already holds this type/id.
     async fn pending(&self, conn: &mut PgConnection, tail: &str) -> Result<bool> {
         let hit: Option<i32> = sqlx::query_scalar(
-            "select 1 from review_item ri \
-             cross join lateral (select left(ri.payload->'src'->>'import_ref', \
-                 length(ri.payload->'src'->>'import_ref') - length($5) - 1) as bundle) item \
-             cross join lateral (select fhir_source_issuer(ri.document_id, item.bundle) as issuer) bi \
+            "select 1 from review_item ri left join document d on d.id = ri.document_id \
              where ri.profile_id = $1 and ri.status = 'open' \
              and ri.kind in ('candidate_row', 'fhir_unmapped') and ri.payload->'src'->>'import_ref' like $2 \
-             and ((ri.document_id = $3 and fhir_same_bundle($3, item.bundle, $6)) \
-                  or (cast($4 as text) is not null and bi.issuer = $4) \
-                  or (cast($7 as text) is not null \
-                      and fhir_legacy_card_issuer(ri.document_id, item.bundle) = $7)) limit 1",
+             and (ri.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4)) limit 1",
         )
         .bind(self.profile.id)
         .bind(reference_pattern(tail))
@@ -891,13 +837,6 @@ impl Run<'_> {
             None
         } else {
             self.issuer.as_deref()
-        })
-        .bind(tail)
-        .bind(self.bundle_key)
-        .bind(if self.reviewed_ingest {
-            None
-        } else {
-            self.legacy_issuer.as_deref()
         })
         .fetch_optional(conn)
         .await?;
@@ -944,7 +883,6 @@ impl Run<'_> {
             self.profile.id,
             self.document_id,
             self.issuer.as_deref(),
-            Some(self.bundle_key),
             &ResourceIdentity {
                 table,
                 tail,
@@ -954,42 +892,11 @@ impl Run<'_> {
             false,
         )
         .await?;
-        // A card imported before migration 1393 records no signer. The release took a later bundle with
-        // the unsigned key its document recorded for the same issuer, and a changed resource waited for
-        // a person. It still waits, with no target: the card may be another signer's.
-        let legacy = self.legacy_issuer.is_some()
-            && existing
-                .iter()
-                .any(|version| !version.same_json && version.legacy_issuer == self.legacy_issuer);
-        // A relative from a source that names no issuer, on either side, may be this issuer's own:
-        // a person decides instead of a second relative being added.
-        let unattributed = table == family::TABLE
-            && existing
-                .iter()
-                .any(|version| !version.same_issuer && (self.issuer.is_none() || version.issuer_unknown));
-        // A copy of a relative is the same one only when someone says who sent both: with no issuer
-        // on either side, identical JSON from another file or bundle may be another person's
-        // relative, so only the same bundle of the same document is a repeat.
-        let attributed =
-            |version: &ResourceVersion| table != family::TABLE || (self.issuer.is_some() && !version.issuer_unknown);
         // the issuer's own versions decide first: another issuer's copy never hides its update
         let best = existing
             .into_iter()
-            .filter(|version| version.same_issuer || (version.same_json && attributed(version)))
+            .filter(|version| version.same_issuer || version.same_json)
             .min_by_key(|version| (!version.same_issuer, !version.same_json));
-        if legacy && !best.as_ref().is_some_and(|version| version.same_issuer) {
-            checks.push(Check {
-                detail: Some("a card stored before its signer was recorded holds another version".into()),
-                ..Check::fail("issuer_unknown", "conflict")
-            });
-            return Ok((false, None));
-        }
-        if unattributed && best.is_none() {
-            checks.push(Check {
-                detail: Some("an earlier file that names no issuer holds this relative".into()),
-                ..Check::fail("issuer_unknown", "conflict")
-            });
-        }
         if let Some(version) = &best
             && !version.same_json
         {

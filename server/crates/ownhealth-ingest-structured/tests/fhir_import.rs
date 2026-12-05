@@ -1567,8 +1567,7 @@ async fn import_card(
         .expect("Alex");
     let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(bundle)?, false)?;
     let (summary, _) =
-        ownhealth_ingest_structured::fhir::import_read(conn, &file, &profile, doc, card, "SMART Health Card", None)
-            .await?;
+        ownhealth_ingest_structured::fhir::import_read(conn, &file, &profile, doc, card, "SMART Health Card").await?;
     Ok(summary)
 }
 
@@ -1579,72 +1578,6 @@ fn shared_card_relative(died: &str) -> Value {
         "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
         "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
     })
-}
-
-/// A file of two cards: card A, from issuer A, shares a relative; card B, from issuer B, holds no
-/// family history. A later file from issuer B with the same resource id and other facts is B's own
-/// relative, never a change to the relative card A shared, and a repeat of card A stays a duplicate.
-#[tokio::test]
-async fn each_card_of_a_file_keeps_its_own_issuer_for_the_relatives_it_shares() -> R {
-    let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
-    let (issuer_a, issuer_b) = ("urn:synthetic-card-issuer-a", "urn:synthetic-card-issuer-b");
-    let relative = shared_card_relative("1951");
-    let card_a = issued_bundle(&mut tx, &fam, issuer_a, &[&relative]).await?;
-    let card_b = issued_bundle(&mut tx, &fam, issuer_b, &[]).await?;
-    let cards = store_doc(
-        &mut tx,
-        &env.blobs,
-        &fam,
-        "alex",
-        b"synthetic cards",
-        "cards.json",
-        JSON,
-    )
-    .await?;
-    assert_eq!(import_card(&mut tx, &fam, cards, "shc-a", &card_a).await?.accepted, 1);
-    import_card(&mut tx, &fam, cards, "shc-b", &card_b).await?;
-    let alex = fam.profile("alex");
-    let link = ownhealth_core::family::list(&mut tx, alex, true)
-        .await?
-        .pop()
-        .expect("card A's relative");
-
-    let from_b = issued_bundle(&mut tx, &fam, issuer_b, &[&shared_card_relative("1960")]).await?;
-    let file = store_doc(
-        &mut tx,
-        &env.blobs,
-        &fam,
-        "alex",
-        &serde_json::to_vec(&from_b)?,
-        "issuer-b.json",
-        JSON,
-    )
-    .await?;
-    let summary = import_fhir(&mut tx, &env.blobs, file).await?;
-    let supersedes: Vec<Value> = items(&mut tx, file, None)
-        .await?
-        .iter()
-        .map(|item| item.payload["supersedes"].clone())
-        .collect();
-    assert!(
-        !supersedes.contains(&json!(link.id)),
-        "issuer B's file would change the relative card A shared: {summary:?}"
-    );
-    let unchanged = ownhealth_core::family::get(&mut tx, link.id)
-        .await?
-        .expect("card A's relative");
-    assert_eq!(unchanged.ancestor_revision, link.ancestor_revision);
-    assert_eq!(unchanged.death_date.as_deref(), Some("1951"));
-
-    let repeat = import_card(&mut tx, &fam, cards, "shc-a", &card_a).await?;
-    assert_eq!(
-        (repeat.accepted, repeat.queued, repeat.reasons.get("duplicate")),
-        (0, 0, Some(&1)),
-        "{repeat:?}"
-    );
-    Ok(())
 }
 
 /// A shared relative's later revisions may hold another source's resource or none at all. A repeat
@@ -2377,14 +2310,11 @@ async fn held_fhir_shared_ancestor_normalizes_deceased_before_shared_check_on_no
     Ok(())
 }
 
-/// The database as migration 1391 left it (no bundle issuers, no received sources), then the upgrade.
+/// The database as migration 1391 left the rows of FHIR files (this branch adds no column or table
+/// for them), then the upgrade: migration 1393 applied again on top.
 async fn upgrade_from_1391(pool: &sqlx::PgPool) -> R {
     sqlx::raw_sql(
-        "drop function if exists fhir_source_issuer(uuid, text);
-         drop function if exists fhir_same_bundle(uuid, text, text);
-         drop function if exists fhir_legacy_card_issuer(uuid, text);
-         drop table fhir_bundle_issuer;
-         alter table family_ancestor_revision drop column received_src_id;
+        "alter table family_ancestor_revision drop column received_src_id;
          delete from schema_migrations where version = 1393",
     )
     .execute(pool)
@@ -2446,116 +2376,6 @@ async fn a_legacy_file_cited_only_by_an_unprojected_item_keeps_its_issuer() -> R
     Ok(())
 }
 
-/// A shared relative's revisions stored before migration 1393 do not say who sent their received
-/// resource. The upgrade keeps each resource with no source rather than guess or drop it, even when
-/// the link that imported it is gone, and a later file from another issuer with the same resource id
-/// waits for a person instead of adding a second relative.
-#[tokio::test]
-async fn the_upgrade_keeps_unattributed_received_resources_and_sends_their_matches_to_review() -> R {
-    let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
-    let alex = fam.profile("alex");
-    let relative = |id: &str, died: &str| {
-        let mut r = shared_card_relative(died);
-        r["id"] = json!(id);
-        r
-    };
-    let (gone, kept) = (relative("synthetic-gone", "1940"), relative("synthetic-kept", "1951"));
-    let from_a = issued_bundle(&mut tx, &fam, "urn:synthetic-issuer-a", &[&gone, &kept]).await?;
-    let file = store_doc(
-        &mut tx,
-        &env.blobs,
-        &fam,
-        "alex",
-        &serde_json::to_vec(&from_a)?,
-        "a.json",
-        JSON,
-    )
-    .await?;
-    assert_eq!(import_fhir(&mut tx, &env.blobs, file).await?.accepted, 2);
-    let ancestor_of = |rows: &[ownhealth_core::family::Member], died: &str| {
-        rows.iter()
-            .find(|row| row.death_date.as_deref() == Some(died))
-            .map(|row| (row.id, row.ancestor_id.expect("shared")))
-            .expect("relative")
-    };
-    let rows = ownhealth_core::family::list(&mut tx, alex, true).await?;
-    let ((gone_link, gone_ancestor), (_, kept_ancestor)) = (ancestor_of(&rows, "1940"), ancestor_of(&rows, "1951"));
-    // The link that imported one relative is gone, as when its profile was deleted.
-    sqlx::raw_sql("alter table family_member disable trigger family_member_lifecycle")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("delete from family_member where id = $1")
-        .bind(gone_link)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::raw_sql("alter table family_member enable trigger family_member_lifecycle")
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-
-    upgrade_from_1391(&env.db.pool).await?;
-    for (ancestor, resource) in [(gone_ancestor, &gone), (kept_ancestor, &kept)] {
-        let (received, source): (Option<Value>, Option<String>) = sqlx::query_as(
-            "select r.received_fhir, r.received_src_id from family_ancestor a
-             join family_ancestor_revision r on r.id = a.revision_id where a.id = $1",
-        )
-        .bind(ancestor)
-        .fetch_one(&env.db.pool)
-        .await?;
-        assert_eq!(
-            received.as_ref(),
-            Some(resource),
-            "the upgrade dropped a received resource"
-        );
-        assert_eq!(source, None);
-    }
-
-    let mut tx = env.tx().await?;
-    let from_b = issued_bundle(
-        &mut tx,
-        &fam,
-        "urn:synthetic-issuer-b",
-        &[&relative("synthetic-kept", "1960")],
-    )
-    .await?;
-    let file = store_doc(
-        &mut tx,
-        &env.blobs,
-        &fam,
-        "alex",
-        &serde_json::to_vec(&from_b)?,
-        "b.json",
-        JSON,
-    )
-    .await?;
-    let summary = import_fhir(&mut tx, &env.blobs, file).await?;
-    assert_eq!(
-        (summary.accepted, summary.queued),
-        (0, 1),
-        "a second relative was added beside one whose issuer is unknown: {summary:?}"
-    );
-    let held = items(&mut tx, file, Some("fhir_unmapped")).await?;
-    let checks = held[0].payload["checks"].as_array().cloned().unwrap_or_default();
-    assert!(
-        checks.iter().any(|c| c["name"] == "issuer_unknown" && c["ok"] == false),
-        "{checks:?}"
-    );
-    assert!(held[0].payload["supersedes"].is_null());
-    Ok(())
-}
-
-/// The bundle keys of `doc`, with their issuers.
-async fn bundle_issuers(pool: &sqlx::PgPool, doc: Uuid) -> anyhow::Result<Vec<(String, Option<String>)>> {
-    Ok(
-        sqlx::query_as("select bundle_key, issuer from fhir_bundle_issuer where document_id = $1 order by bundle_key")
-            .bind(doc)
-            .fetch_all(pool)
-            .await?,
-    )
-}
-
 /// Import `bundle` as a new file of Alex's, under `name`.
 async fn import_file(
     conn: &mut PgConnection,
@@ -2580,7 +2400,7 @@ async fn supersedes(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<Va
     .await?)
 }
 
-/// A relative kept on the profile, not shared: what a database before migration 1393 can hold.
+/// A relative kept on the profile, not shared: what a database at migration 1391 can hold.
 fn legacy_relative(died: &str) -> Value {
     let mut relative = shared_card_relative(died);
     relative.as_object_mut().expect("the relative").shift_remove("meta");
@@ -2708,14 +2528,13 @@ async fn a_long_bundle_id_imports_and_upgrades_and_keeps_its_issuer() -> R {
     let a1c = ips_resource("alex-rivera-hba1c")?;
     let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[&a1c]).await?;
     bundle["id"] = json!(long_id("l", 4112));
-    let (doc, summary) = import_file(&mut tx, &env, &fam, &bundle, "long.json").await?;
+    let (_, summary) = import_file(&mut tx, &env, &fam, &bundle, "long.json").await?;
     assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
     let a1c_id: Uuid = sqlx::query_scalar("select id from observation where profile_id = $1 and loinc = '4548-4'")
         .bind(fam.profile("alex"))
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
-    assert_eq!(bundle_issuers(&env.db.pool, doc).await?.len(), 1);
     upgrade_from_1391(&env.db.pool).await?;
 
     let mut tx = env.tx().await?;
@@ -2738,8 +2557,8 @@ async fn a_long_bundle_id_imports_and_upgrades_and_keeps_its_issuer() -> R {
 }
 
 /// An Observation whose id holds `/Observation/` is found again when a held correction of it is
-/// approved: the reviewed bundle's key ends where the resource's own id begins, so approving the
-/// correction replaces the version it corrects instead of adding a second current one.
+/// approved, through its document's issuer as in v1.0.4, so approving the correction replaces the
+/// version it corrects instead of adding a second current one.
 #[tokio::test]
 async fn approving_a_correction_of_an_observation_whose_id_holds_a_path_replaces_it() -> R {
     let env = Env::new().await?;
