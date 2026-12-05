@@ -1279,15 +1279,8 @@ async fn shared_for_test(w: &World, relationship: &str) -> anyhow::Result<family
     member.deceased = true;
     member.notes = Some("Original fictional register".into());
     let mut conn = w.conn().await?;
-    let added = family::ancestors::create(
-        &mut conn,
-        &member,
-        &manual_src(alex),
-        "person",
-        Some(w.user("alex")),
-        family::ancestors::ReceivedIssuer::File,
-    )
-    .await?;
+    let added =
+        family::ancestors::create(&mut conn, &member, &manual_src(alex), "person", Some(w.user("alex"))).await?;
     family::get(&mut conn, added.id).await?.context("shared relative")
 }
 
@@ -2045,15 +2038,7 @@ async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() ->
         ..FamilyCondition::default()
     });
     let mut conn = w.db.pool.acquire().await?;
-    let created = family::ancestors::create(
-        &mut conn,
-        &input,
-        &manual_src(sam),
-        "person",
-        Some(actor),
-        family::ancestors::ReceivedIssuer::File,
-    )
-    .await?;
+    let created = family::ancestors::create(&mut conn, &input, &manual_src(sam), "person", Some(actor)).await?;
     let relative = family::get(&mut conn, created.id).await?.context("Sam's relative")?;
     family::ancestors::link_descendant(&mut conn, &relative, alex, "MGRMTH", false, actor, &manual_src(alex)).await?;
     let token = w
@@ -2127,6 +2112,48 @@ async fn promotion_with_a_profile_document_is_refused_before_queueing() -> R {
         current["data"]["items"][0]["fields"]["documents"],
         row["fields"]["documents"]
     );
+    Ok(())
+}
+
+/// A relative imported from a file stays on its profile: a proposal to share it is refused with the
+/// reason and no detach guidance, and nothing is queued.
+#[tokio::test]
+async fn promotion_of_an_imported_relative_is_refused_before_queueing() -> R {
+    let w = world().await?;
+    let agent = w.connect(&w.tok().await?).await?;
+    let alex = w.pid("alex");
+    let mut relative = MemberIn::new(alex, "GGRFTH");
+    relative.deceased = true;
+    let imported = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        document_id: Some(w.doc_id),
+        import_ref: Some("synthetic-register/FamilyMemberHistory/grandfather".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    let mut conn = w.conn().await?;
+    let row = family::add(&mut conn, &relative, &imported, "import", None, None).await?;
+    let queued = async |conn: &mut sqlx::PgConnection| -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("select count(*) from review_item where status = 'open'")
+                .fetch_one(conn)
+                .await?,
+        )
+    };
+    let before = queued(&mut conn).await?;
+    drop(conn);
+    let visible = family_view(&agent, json!({"profile": "alex", "id": row.id})).await?;
+    let promotion = member_change(
+        "correct",
+        Some(&visible["data"]["items"][0]),
+        json!({"ancestor_record": true}),
+    );
+    let refused = agent.call("propose_change", promotion).await?.err();
+    assert_eq!(refused["code"], "bad_input", "{refused}");
+    assert_eq!(refused["message"], family::ancestors::PROMOTION_IMPORTED_MESSAGE);
+    assert_eq!(refused["fix"], Value::Null, "{refused}");
+    assert_eq!(queued(&mut *w.conn().await?).await?, before);
+    let current = family::get(&mut *w.conn().await?, row.id).await?.expect("the relative");
+    assert!(current.ancestor_id.is_none());
     Ok(())
 }
 

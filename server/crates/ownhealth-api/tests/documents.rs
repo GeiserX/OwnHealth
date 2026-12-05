@@ -1692,10 +1692,11 @@ async fn a_card_that_added_a_relative_cannot_move_and_keeps_the_relative() -> R 
     Ok(())
 }
 
-/// A card that only corrected a shared relative still gave the family history something a move
-/// would carry, and no job could replay it after the move.
+/// Only the card's own local relatives hold it in place. A manual correction that cites the card
+/// belongs to the shared relative, so the card moves and the shared relative keeps its link and its
+/// revisions exactly as they were.
 #[tokio::test]
-async fn a_card_that_corrected_a_shared_relative_cannot_move() -> R {
+async fn a_card_cited_by_a_shared_correction_moves_without_touching_the_shared_relative() -> R {
     use ownhealth_core::family::{self, MemberIn};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     let a = app().await?;
@@ -1709,16 +1710,9 @@ async fn a_card_that_corrected_a_shared_relative_cannot_move() -> R {
         profile_id: Some(alex),
         ..SrcIn::manual(Some(user))
     });
-    let link = family::ancestors::create(
-        &mut conn,
-        &relative,
-        &manual,
-        "person",
-        Some(user),
-        ownhealth_core::family::ancestors::ReceivedIssuer::File,
-    )
-    .await?
-    .id;
+    let link = family::ancestors::create(&mut conn, &relative, &manual, "person", Some(user))
+        .await?
+        .id;
     let link = family::get(&mut conn, link).await?.expect("shared link");
     let card = SrcRef::New(SrcIn {
         profile_id: Some(alex),
@@ -1727,17 +1721,17 @@ async fn a_card_that_corrected_a_shared_relative_cannot_move() -> R {
         ..SrcIn::new("fhir_import")
     });
     relative.notes = Some("Corrected from the card".into());
-    family::ancestors::correct_from(
-        &mut conn,
-        &link,
-        &relative,
-        user,
-        &card,
-        "updated at the source",
-        ownhealth_core::family::ancestors::ReceivedIssuer::File,
-    )
-    .await?;
+    family::ancestors::correct_from(&mut conn, &link, &relative, user, &card, "updated at the source").await?;
     drop(conn);
+    let shared = |pool: sqlx::PgPool| async move {
+        sqlx::query_as::<_, (i64, i64)>(
+            "select (select count(*) from family_ancestor_revision),
+                    (select count(*) from family_member where ancestor_id is not null and status = 'current')",
+        )
+        .fetch_one(&pool)
+        .await
+    };
+    let before = shared(a.rt.pool.clone()).await?;
 
     let resp = post(
         &a,
@@ -1746,21 +1740,22 @@ async fn a_card_that_corrected_a_shared_relative_cannot_move() -> R {
         json!({"profile": "lucia"}),
     )
     .await?;
-    assert_eq!(resp.status, StatusCode::CONFLICT, "{}", resp.json());
-    let state: (Uuid, i64, i64) = sqlx::query_as(
-        "select d.profile_id,
-                (select count(*) from family_ancestor_document_move where document_id = d.id),
-                (select count(*) from job where kind = 'import.pdf' and payload->>'document_id' = d.id::text)
-         from document d where d.id = $1",
-    )
-    .bind(doc)
-    .fetch_one(&a.rt.pool)
-    .await?;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.json());
+    let owner: Uuid = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(owner, a.fam.profile("lucia"), "the card moved");
     assert_eq!(
-        state,
-        (alex, 0, 0),
-        "the card stays on Alex with no move and no import queued"
+        shared(a.rt.pool.clone()).await?,
+        before,
+        "the move wrote no shared revision and withdrew no manual link"
     );
+    let status: String = sqlx::query_scalar("select status from family_member where id = $1")
+        .bind(link.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(status, "current", "the shared link stays on Alex");
     Ok(())
 }
 
@@ -1822,5 +1817,107 @@ async fn a_card_without_relatives_still_moves() -> R {
         .fetch_one(&a.rt.pool)
         .await?;
     assert_eq!(owner, a.fam.profile("lucia"));
+    Ok(())
+}
+
+/// A FHIR file moves as in v1.0.4 while one of its relatives is current and another waits for review:
+/// the file's own relative is retracted and its open item is dismissed. A grandfather a person
+/// shared on Alex keeps his link, and nothing shared is written.
+#[tokio::test]
+async fn a_fhir_file_with_relatives_moves_without_touching_a_shared_relative() -> R {
+    use ownhealth_core::family::{self, MemberIn};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let alex = a.fam.profile("alex");
+    let user = a.fam.user("alex");
+    let bytes = br#"{"resourceType": "Bundle", "type": "collection", "entry": []}"#;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), bytes)?;
+    let doc = create_document(
+        &mut *a.rt.pool.acquire().await?,
+        &NewDocument {
+            filename: Some("family.json"),
+            channel: "fhir",
+            ..NewDocument::upload(
+                a.fam.household_id,
+                Some(alex),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            )
+        },
+    )
+    .await?
+    .id;
+    let mut conn = a.rt.pool.acquire().await?;
+    let mut grandfather = MemberIn::new(alex, "GGRFTH");
+    grandfather.deceased = true;
+    let manual = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(user))
+    });
+    let link = family::ancestors::create(&mut conn, &grandfather, &manual, "person", Some(user)).await?;
+    let imported = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        document_id: Some(doc),
+        import_ref: Some("synthetic-family/FamilyMemberHistory/grandfather".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    let local = family::add(&mut conn, &grandfather, &imported, "import", None, None).await?;
+    drop(conn);
+    let item: Uuid = sqlx::query_scalar(
+        "insert into review_item (household_id, profile_id, kind, payload, document_id)
+         values ($1, $2, 'fhir_unmapped', $3, $4) returning id",
+    )
+    .bind(a.fam.household_id)
+    .bind(alex)
+    .bind(json!({"projection": "family_member", "member": {"profile_id": alex, "relationship": "MTH"}}))
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let shared = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "select (select count(*) from family_ancestor), (select count(*) from family_ancestor_revision),
+                    (select count(*) from family_member where ancestor_id is not null and status = 'current')",
+        )
+        .fetch_one(&a.rt.pool)
+        .await
+    };
+    let before = shared().await?;
+
+    let resp = post(
+        &a,
+        "alex",
+        &format!("/documents/{doc}/assign"),
+        json!({"profile": "lucia"}),
+    )
+    .await?;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.json());
+    let state: (Uuid, String, String, String) = sqlx::query_as(
+        "select d.profile_id, r.status, l.status, m.status
+         from document d, review_item r, family_member l, family_member m
+         where d.id = $1 and r.id = $2 and l.id = $3 and m.id = $4",
+    )
+    .bind(doc)
+    .bind(item)
+    .bind(local.id)
+    .bind(link.id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        state,
+        (
+            a.fam.profile("lucia"),
+            "dismissed".to_owned(),
+            "retracted".to_owned(),
+            "current".to_owned()
+        )
+    );
+    assert_eq!(
+        shared().await?,
+        before,
+        "the move wrote no shared revision and withdrew no manual link"
+    );
     Ok(())
 }

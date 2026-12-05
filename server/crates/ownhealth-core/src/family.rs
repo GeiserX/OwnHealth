@@ -467,6 +467,10 @@ pub struct MemberIn {
     /// The received FamilyMemberHistory (an import); otherwise built from the fields.
     #[serde(default)]
     pub fhir: Option<Value>,
+    /// A relative a release before 1.1 held for review: its approval applies the checks it was
+    /// queued under, which never compared an age at death with the years since birth.
+    #[serde(skip)]
+    pub queued_before_dates: bool,
 }
 
 impl MemberIn {
@@ -489,6 +493,7 @@ impl MemberIn {
             death_place: None,
             notes: None,
             fhir: None,
+            queued_before_dates: false,
         }
     }
 
@@ -559,7 +564,7 @@ impl MemberIn {
             }
         } else if let (Some((first_birth, _)), None) = (born, death) {
             let max = today.years_since(first_birth).unwrap_or(0);
-            if self.death_age.is_some_and(|a| (a as u32) > max) {
+            if self.death_age.is_some_and(|a| (a as u32) > max) && !self.queued_before_dates {
                 return invalid("death_age: cannot exceed age since birth".into());
             }
             recorded = recorded.filter(|&age| (age as u32) <= max);
@@ -1162,90 +1167,6 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
     }
     tx.commit().await?;
     Ok(())
-}
-
-/// Withdraw a document's relatives with all profiles and ancestors locked in ID order.
-///
-/// A shared relative's link belongs to every file whose resource reached it: the file that created
-/// it, and each file whose resource came through it (by an approval or a settled move). The link
-/// stays while another of those files is still active on its profile, as v1.0.4 kept the version
-/// a later file had corrected when the first file went. It goes with the last of them, even when
-/// that file did not create it. A link a person added never goes with a file.
-pub async fn retract_document_members(
-    conn: &mut PgConnection,
-    document: Uuid,
-    moving: bool,
-    reason: &str,
-) -> Result<Vec<Uuid>> {
-    let mut tx = sqlx::Connection::begin(conn).await?;
-    let candidates: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
-        "select m.id, m.profile_id, m.ancestor_id from family_member m join src s on s.id = m.src_id
-         where m.status in ('current', 'provisional') and (s.document_id = $1 or (
-             m.ancestor_id is not null and s.document_id is not null
-             and m.profile_id = (select profile_id from document where id = $1)
-             and exists (
-                 select 1 from family_ancestor_revision r join src rs on rs.id = r.received_src_id
-                 where r.received_member_id = m.id and r.received_fhir is not null and rs.document_id = $1)))
-         order by m.id",
-    )
-    .bind(document)
-    .fetch_all(&mut *tx)
-    .await?;
-    let profiles: Vec<_> = candidates.iter().map(|(_, profile, _)| *profile).collect();
-    if !profiles.is_empty() {
-        sqlx::query("select id from profile where id = any($1) order by id for no key update")
-            .bind(&profiles)
-            .execute(&mut *tx)
-            .await?;
-    }
-    let mut ancestors: Vec<Uuid> = sqlx::query_scalar(
-        "select ancestor_id from family_ancestor_document_move where document_id = $1 and (pending or $2)",
-    )
-    .bind(document)
-    .bind(moving)
-    .fetch_all(&mut *tx)
-    .await?;
-    ancestors.extend(candidates.iter().filter_map(|(_, _, ancestor)| *ancestor));
-    let sources = if moving {
-        ancestors::document_move_sources(&mut tx, document).await?
-    } else {
-        Vec::new()
-    };
-    ancestors.extend(sources.iter().map(|(_, ancestor)| *ancestor));
-    ancestors::lock(&mut tx, &ancestors).await?;
-    let ids: Vec<Uuid> = candidates.iter().map(|(id, _, _)| *id).collect();
-    let members: Vec<Uuid> = sqlx::query_scalar(
-        "select m.id from family_member m where m.id = any($1) and not (m.ancestor_id is not null and exists (
-             select 1 from family_ancestor_revision r join src rs on rs.id = r.received_src_id
-             join document rd on rd.id = rs.document_id
-             where (r.received_member_id = m.id or r.received_src_id = m.src_id) and r.received_fhir is not null
-               and rs.kind = 'fhir_import' and rd.id <> $2 and rd.status = 'active' and rd.profile_id = m.profile_id))
-         order by m.id",
-    )
-    .bind(&ids)
-    .bind(document)
-    .fetch_all(&mut *tx)
-    .await?;
-    if !ancestors.is_empty() && moving {
-        ancestors::stage_document_move(&mut tx, document, sources, &members).await?;
-    } else if !moving {
-        sqlx::query("delete from family_ancestor_document_move where document_id = $1")
-            .bind(document)
-            .execute(&mut *tx)
-            .await?;
-    }
-    for member in &members {
-        withdraw_member(&mut tx, *member, reason).await?;
-    }
-    if !ancestors.is_empty() {
-        let household = sqlx::query_scalar("select household_id from document where id = $1")
-            .bind(document)
-            .fetch_one(&mut *tx)
-            .await?;
-        ancestors::prune_links(&mut tx, &ancestors, household).await?;
-    }
-    tx.commit().await?;
-    Ok(members)
 }
 
 async fn withdraw_member(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {

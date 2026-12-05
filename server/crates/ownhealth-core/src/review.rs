@@ -559,7 +559,7 @@ async fn accept_candidate(
         Version::New
     };
     let previous = match version {
-        Version::Unchanged { .. } => return Ok(Vec::new()),
+        Version::Unchanged => return Ok(Vec::new()),
         Version::New => None,
         Version::Changed(old) => Some(old),
     };
@@ -702,8 +702,7 @@ async fn accept_in(
     Ok(created)
 }
 
-/// Mark the item and its candidate row as rejected, keeping the received payload.
-/// When rejection discards a pending family move, reopening cannot restore the shared link.
+/// A rejected row never becomes a fact; the item keeps what was read, so it can be reopened.
 pub async fn reject(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reason: &str) -> Result<()> {
     let reason = reason.trim();
     if reason.is_empty() {

@@ -142,3 +142,151 @@ async fn family_medical_history_migration_keeps_existing_versions_and_years() ->
     assert_eq!(after, fhir);
     Ok(())
 }
+
+/// The migrations this release adds on top of a database at 1391, the last one 1.0.x shipped.
+const RELEASE_MIGRATIONS: [i32; 3] = [1381, 1382, 1384];
+
+/// A database at migration 1391 holding a relative imported from a FHIR file, written as v1.0.4
+/// writes it (tagged as shared or not, it is the profile's own relative). After the upgrade, the
+/// same file again is a duplicate, a changed copy from the same issuer waits for a person and names
+/// that relative, and approving it replaces the relative on the profile. Nothing becomes shared:
+/// no shared relative, no revision.
+#[tokio::test]
+async fn a_relative_imported_before_the_upgrade_stays_local_and_matches_later_copies() -> anyhow::Result<()> {
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::provenance::{SrcIn, create_src};
+    use ownhealth_core::review::{self, ItemQuery};
+    use ownhealth_ingest_structured::fhir;
+    use serde_json::{Value, json};
+
+    ownhealth_ingest_structured::register();
+    let db = TestDb::empty().await?;
+    let all = embedded()?;
+    let released: Vec<_> = all
+        .iter()
+        .filter(|m| !RELEASE_MIGRATIONS.contains(&m.version))
+        .cloned()
+        .collect();
+    assert_eq!(released.last().map(|m| m.version), Some(1391));
+    migrate(&db.pool, &released).await?;
+
+    let mut tx = db.pool.begin().await?;
+    let household = create_rivera_family(&mut tx, "Synthetic upgrade family").await?;
+    let alex = household.profile("alex");
+    let profile = ownhealth_core::access::get_profile(&mut tx, alex).await?.expect("Alex");
+    let relative = |died: &str| {
+        json!({
+            "resourceType": "FamilyMemberHistory", "id": "synthetic-upgrade-relative", "status": "completed",
+            "patient": {"reference": "Patient/alex-rivera"}, "deceasedDate": died,
+            "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": ownhealth_core::family::ancestors::FHIR_TAG, "code": "shared"}]}
+        })
+    };
+    let bundle = |died: &str| {
+        json!({"resourceType": "Bundle", "type": "collection", "entry": [
+            {"resource": {"resourceType": "Patient", "id": "alex-rivera",
+                "name": [{"text": profile.display_name}], "birthDate": profile.birth_date,
+                "identifier": [{"system": "urn:synthetic-upgrade-issuer", "value": "synthetic-alex"}]}},
+            {"resource": relative(died)}
+        ]})
+    };
+    let read = |died: &str| fhir::read(&serde_json::to_vec(&bundle(died)).expect("json"), false);
+    let document = async |tx: &mut sqlx::PgConnection, seed: u8| -> anyhow::Result<Uuid> {
+        let sha = format!("{seed:02x}").repeat(32);
+        Ok(create_document(
+            tx,
+            &NewDocument::upload(household.household_id, Some(alex), &sha, "application/fhir+json", 64),
+        )
+        .await?
+        .id)
+    };
+
+    // What v1.0.4 stored for the first file: the document's issuer, the source and the relative.
+    let legacy = document(&mut tx, 1).await?;
+    sqlx::query(
+        "update document set flags = flags || jsonb_build_object('fhir_issuer', cast($1 as text)) where id = $2",
+    )
+    .bind(fhir::issuer_key(&read("1951")?.entries))
+    .bind(legacy)
+    .execute(&mut *tx)
+    .await?;
+    let src = create_src(
+        &mut tx,
+        &SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(legacy),
+            import_ref: Some("legacy-file/FamilyMemberHistory/synthetic-upgrade-relative".into()),
+            ..SrcIn::new("fhir_import")
+        },
+    )
+    .await?;
+    let row: Uuid = sqlx::query_scalar(
+        "insert into family_member (profile_id, relationship, deceased, src_id, fhir)
+         values ($1, 'GGRFTH', true, $2, $3) returning id",
+    )
+    .bind(alex)
+    .bind(&src)
+    .bind(relative("1951"))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let applied = migrate(&db.pool, &all).await?;
+    assert_eq!(applied, RELEASE_MIGRATIONS);
+
+    let mut tx = db.pool.begin().await?;
+    let shared = async |tx: &mut sqlx::PgConnection| -> anyhow::Result<(i64, i64, i64)> {
+        Ok(sqlx::query_as(
+            "select (select count(*) from family_ancestor), (select count(*) from family_ancestor_revision),
+                    (select count(*) from family_member where ancestor_id is not null)",
+        )
+        .fetch_one(tx)
+        .await?)
+    };
+    let same = document(&mut tx, 2).await?;
+    let (repeat, _) = fhir::import_read(&mut tx, &read("1951")?, &profile, same, "same-file", "FHIR").await?;
+    assert_eq!(
+        (repeat.accepted, repeat.queued, repeat.reasons.get("duplicate")),
+        (0, 0, Some(&1)),
+        "{repeat:?}"
+    );
+
+    let changed = document(&mut tx, 3).await?;
+    let (update, _) = fhir::import_read(&mut tx, &read("1960")?, &profile, changed, "changed-file", "FHIR").await?;
+    assert_eq!((update.accepted, update.queued), (0, 1), "{update:?}");
+    let items = review::list_items(
+        &mut tx,
+        &ItemQuery {
+            document_id: Some(changed),
+            ..ItemQuery::default()
+        },
+    )
+    .await?;
+    let [item] = items.as_slice() else {
+        anyhow::bail!("expected one held relative, got {items:?}");
+    };
+    assert_eq!(
+        item.payload["supersedes"],
+        json!(row),
+        "the changed copy names the legacy relative"
+    );
+    let accepted = review::accept(&mut tx, item.id, household.user("alex"), None).await?;
+    let [replacement] = accepted.as_slice() else {
+        anyhow::bail!("expected one relative, got {accepted:?}");
+    };
+    let (status, ancestor, died): (String, Option<Uuid>, Value) = sqlx::query_as(
+        "select old.status, new.ancestor_id, new.fhir->'deceasedDate'
+         from family_member old, family_member new where old.id = $1 and new.id = $2",
+    )
+    .bind(row)
+    .bind(replacement)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(
+        (status.as_str(), ancestor, died),
+        ("superseded", None, json!("1960")),
+        "the approved copy replaces the legacy relative on Alex's profile"
+    );
+    assert_eq!(shared(&mut tx).await?, (0, 0, 0), "nothing became shared");
+    Ok(())
+}

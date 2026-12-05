@@ -16,8 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::BoxFuture;
+use ownhealth_core::Result;
 use ownhealth_core::lifecycle::{self, LIFECYCLE_TABLES};
-use ownhealth_core::{Result, family};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use uuid::Uuid;
@@ -30,21 +30,6 @@ use crate::wearables::{self, STAGED_SAMPLES, StagingAccess};
 pub fn retract_document_facts<'c>(
     conn: &'c mut PgConnection,
     document_id: Uuid,
-    reason: &'c str,
-) -> BoxFuture<'c, Result<Value>> {
-    retract_facts(conn, document_id, false, reason)
-}
-
-/// Like a retraction, but keep the accepted shared relatives available to this document's re-import.
-pub async fn retract_for_document_move(conn: &mut PgConnection, document: Uuid, reason: &str) -> Result<()> {
-    retract_facts(conn, document, true, reason).await?;
-    Ok(())
-}
-
-fn retract_facts<'c>(
-    conn: &'c mut PgConnection,
-    document_id: Uuid,
-    moving: bool,
     reason: &'c str,
 ) -> BoxFuture<'c, Result<Value>> {
     Box::pin(async move {
@@ -66,27 +51,28 @@ fn retract_facts<'c>(
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
         tables.sort_unstable();
         for table in tables {
-            let ids = if table == family::TABLE {
-                family::retract_document_members(&mut *conn, document_id, moving, reason).await?
+            let direct = if table == "observation" {
+                " or f.document_id = $1"
             } else {
-                let direct = if table == "observation" {
-                    " or f.document_id = $1"
-                } else {
-                    ""
-                };
-                let sql = format!(
-                    "select f.id from {table} f left join src s on s.id = f.src_id
-                     where (s.document_id = $1{direct}) and f.status in ('current', 'provisional') order by f.id"
-                );
-                let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
-                    .bind(document_id)
-                    .fetch_all(&mut *conn)
-                    .await?;
-                for id in &ids {
-                    lifecycle::retract(&mut *conn, table, *id, reason).await?;
-                }
-                ids
+                ""
             };
+            // A shared ancestor's descendant link belongs to the people who share it, never to a file.
+            let shared_fence = if table == ownhealth_core::family::TABLE {
+                " and f.ancestor_id is null"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "select f.id from {table} f left join src s on s.id = f.src_id \
+                 where (s.document_id = $1{direct}) and f.status in ('current', 'provisional'){shared_fence} order by f.id"
+            );
+            let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
+                .bind(document_id)
+                .fetch_all(&mut *conn)
+                .await?;
+            for id in &ids {
+                lifecycle::retract(&mut *conn, table, *id, reason).await?;
+            }
             let ids: Vec<Value> = ids.iter().map(|i| json!(i.to_string())).collect();
             if table == "observation" {
                 observations = ids;
