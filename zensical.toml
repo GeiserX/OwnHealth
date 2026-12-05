@@ -116,6 +116,7 @@ nav = [
     { "MCP server design" = "design/mcp.md" },
     { "MCP v2 design" = "design/mcp-v2.md" },
     { "Genome data in OwnHealth" = "design/genomics.md" },
+    { "Shared ancestors from imported files" = "design/shared-ancestor-sources.md" },
     { "Security, privacy and regulation" = "design/security-privacy.md" },
   ] },
 ]
