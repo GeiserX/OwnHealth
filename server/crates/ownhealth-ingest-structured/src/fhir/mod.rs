@@ -16,7 +16,8 @@
 //!   review with reason `conflict`, and accepting it supersedes the old version. "The same resource"
 //!   means the same type/id from the same issuer (`issuer_key`), which each bundle of a document
 //!   records for itself (`fhir_bundle_issuer`): one SMART Health Card file can hold cards from
-//!   several issuers.
+//!   several issuers. A file imported before migration 1393 keeps its document's issuer
+//!   (`fhir_source_issuer`), unknown for a SMART Health Card file.
 //! - A connector pull ([`import_pull`]) first asks the source's `source_item` ledger, keyed
 //!   `<type>/<id>@<versionId or sha>` (and the Medication's sha for a medicine named only by
 //!   reference), and skips what the source sent before; its unmapped resources become one
@@ -685,7 +686,7 @@ async fn import_with(
     // cards of one SMART Health Card file can come from different issuers.
     sqlx::query(
         "insert into fhir_bundle_issuer (document_id, bundle_key, issuer) values ($1, $2, $3)
-         on conflict (document_id, bundle_key) do update set issuer = excluded.issuer",
+         on conflict (document_id, md5(bundle_key)) do update set issuer = excluded.issuer",
     )
     .bind(document_id)
     .bind(bundle_key)
@@ -768,8 +769,7 @@ pub fn issuer_key(entries: &[Entry]) -> Option<String> {
 /// issuers, and a signed card never matches an unsigned file, which proves no signer. A card whose
 /// bundle names no Patient identifier, Patient id or server address has no issuer key: one signer's
 /// cards about different people can reuse a resource id, so only the same bundle of the same
-/// document is the same resource. Migration 1393 computes the same key for the cards stored before
-/// it: keep the two in step.
+/// document is the same resource.
 pub fn signed_issuer_key(iss: &str, entries: &[Entry]) -> Option<String> {
     issuer_key(entries).map(|key| short_hash(&format!("signed:{iss}|{key}")))
 }
@@ -870,7 +870,7 @@ impl Run<'_> {
             "select 1 from review_item ri \
              cross join lateral (select left(ri.payload->'src'->>'import_ref', \
                  length(ri.payload->'src'->>'import_ref') - length($5) - 1) as bundle) item \
-             left join fhir_bundle_issuer bi on bi.document_id = ri.document_id and bi.bundle_key = item.bundle \
+             cross join lateral (select fhir_source_issuer(ri.document_id, item.bundle) as issuer) bi \
              where ri.profile_id = $1 and ri.status = 'open' \
              and ri.kind in ('candidate_row', 'fhir_unmapped') and ri.payload->'src'->>'import_ref' like $2 \
              and ((ri.document_id = $3 and item.bundle = $6) \
