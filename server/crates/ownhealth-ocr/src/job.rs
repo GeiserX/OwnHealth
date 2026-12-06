@@ -18,8 +18,8 @@ use ownhealth_core::acceptance::Check;
 use ownhealth_core::arrive::{OCR_JOB, enqueue_ocr, set_ocr_state};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::config::Settings;
-use ownhealth_core::documents::lock_files_owner;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::review_locks::lock_files_owner;
 use ownhealth_ingest_pdf::textlayer::{PWord, PageModel, injection_hits};
 use ownhealth_ingest_pdf::{OcrPages, Word, add_pending_pages, decode_image, import_ocr, render_page_png};
 use serde_json::{Map, Value, json};
@@ -502,6 +502,21 @@ pub async fn backfill(pool: &sqlx::PgPool) -> Result<usize, Error> {
             })
             .unwrap_or_else(|| vec![1]);
         let mut tx = pool.begin().await?;
+        if lock_files_owner(&mut tx, document_id).await?.is_none() {
+            continue;
+        }
+        let still_pending: bool = sqlx::query_scalar(
+            "select exists (select 1 from document d join review_item r on r.document_id = d.id
+             where d.id = $1 and r.id = $2 and d.status = 'active'
+             and d.ocr_state in ('off', 'not_needed') and r.status = 'open')",
+        )
+        .bind(document_id)
+        .bind(item)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !still_pending {
+            continue;
+        }
         let todo = pages_to_read(&mut tx, document_id, &pages).await?;
         if todo.is_empty() {
             continue;

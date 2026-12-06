@@ -1009,15 +1009,6 @@ pub fn shows_mcp_change(item: &ReviewItem, perm: &crate::access::Permission) -> 
         && (!change.manage || (own.role == "owner" || (own.role == "guardian" && own.profile.user_id.is_none())))
 }
 
-pub async fn lock_mcp_change(conn: &mut PgConnection, id: Uuid) -> Result<ReviewItem> {
-    sqlx::query_as("select * from review_item where id = $1 and kind = $2 for update")
-        .bind(id)
-        .bind(MCP_CHANGE_KIND)
-        .fetch_optional(conn)
-        .await?
-        .ok_or_else(|| Error::NotFound("No such proposal.".into()))
-}
-
 pub async fn mark_mcp_change_accepted(
     conn: &mut PgConnection,
     item: &ReviewItem,

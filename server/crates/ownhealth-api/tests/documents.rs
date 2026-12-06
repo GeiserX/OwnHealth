@@ -1116,7 +1116,11 @@ async fn a_move_back_to_no_profile_before_the_item_folder_goes_loses_no_file() -
     tx.commit().await?;
     // back to no profile, as a move would run it, while the item folder's removal waits
     let mut tx = a.rt.pool.begin().await?;
-    let from = ownhealth_core::documents::lock_owner(&mut tx, doc).await?;
+    ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, None).await?;
+    let from: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
     assert_eq!(from, Some(alex));
     sqlx::query("update document set profile_id = null where id = $1")
         .bind(doc)

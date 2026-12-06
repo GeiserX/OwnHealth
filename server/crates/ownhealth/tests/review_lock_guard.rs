@@ -1,0 +1,222 @@
+//! Keep explicit row locks on review dependencies in review_locks.rs.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+use regex::Regex;
+
+// Existing locks with an audited caller. Match the file and SQL, so a second lock in
+// one of these files still needs its own review.
+const AUDITED: &[(&str, &str)] = &[
+    // Profile and upload advisory lock are already held for a reviewed duplicate.
+    (
+        "ownhealth-core/src/documents.rs",
+        "select status = 'active' and profile_id is not distinct from $2 from document where id = $1 for update",
+    ),
+    // The metadata operation holds the profile and grant before reading the document.
+    (
+        "ownhealth-core/src/documents.rs",
+        "select revision, doc_type, flags ? 'cgm_csv' as cgm, status from document where id = $1 and profile_id = $2 for update",
+    ),
+    // Detail reads take the profile, then only the proposal row.
+    (
+        "ownhealth-core/src/documents/import_transfer.rs",
+        "where t.proposal_id = $1 and t.profile_id = $2 and r.status = 'open' for share of r",
+    ),
+    // Quote mutations lock the quote's profile before the document.
+    (
+        "ownhealth-core/src/notes.rs",
+        "and d.profile_id = $2 and d.status = 'active' for share of d",
+    ),
+    // Export jobs lock the profile and export key before reading the document.
+    (
+        "ownhealth-devices/src/cgm_csv.rs",
+        "from document where id = $1 for no key update",
+    ),
+    (
+        "ownhealth-devices/src/garmin_zip.rs",
+        "from document where id = $1 and mime = $2 for update",
+    ),
+    (
+        "ownhealth-ingest-structured/src/apple_health/mod.rs",
+        "select flags from document where id = $1 and profile_id = $2 and status = 'active' for update",
+    ),
+    (
+        "ownhealth-ingest-structured/src/apple_health/mod.rs",
+        "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags from document where id = $1 for update",
+    ),
+    (
+        "ownhealth-ingest-structured/src/jobs.rs",
+        "select profile_id, household_id, status, encode(blob_sha256, 'hex'), mime, filename, flags from document where id = $1 for update",
+    ),
+    // The study importer takes its profile and import locks before opening or refreshing an item.
+    (
+        "ownhealth-imaging/src/import.rs",
+        "and ref_id = $2 and payload->>'study_uid' = $3 order by created_at, id limit 1 for update",
+    ),
+    // Link rebuild locks the import and reads the review rows without locking them.
+    (
+        "ownhealth-imaging/src/rebuild.rs",
+        "select not links_complete from imaging_import where id = $1 for no key update",
+    ),
+    (
+        "ownhealth-imaging/src/rebuild.rs",
+        "select id from imaging_import where id = $1 for key share",
+    ),
+    // PDF and OCR import hold the profile and document before merging pending pages.
+    (
+        "ownhealth-ingest-pdf/src/import.rs",
+        "select id, payload from review_item where document_id = $1 and kind = 'pending_document' and status = 'open' for update",
+    ),
+    // Sealing locks the profiles, documents in ID order, datasets, and then imaging uploads.
+    (
+        "ownhealth-ops/src/seal.rs",
+        "from named n join document d using (id) order by d.id{lock_docs}",
+    ),
+    (
+        "ownhealth-ops/src/seal.rs",
+        "select profile_id from imaging_import where {} order by id{lock_rows}",
+    ),
+    // The sealed inbox claim locks source_item (OF i). Its document subquery only reads.
+    (
+        "ownhealth-ops/src/seal.rs",
+        "and i.raw_released_at is null order by i.source_id, i.external_id{lock_items}",
+    ),
+];
+
+struct Scan {
+    literals: Regex,
+    tables: Regex,
+    locks: Regex,
+}
+
+impl Scan {
+    fn new() -> Result<Self, regex::Error> {
+        Ok(Self {
+            // Skip comments and character literals before looking at ordinary and raw strings.
+            literals: Regex::new(
+                r#####"(?s)//[^\n]*|/\*.*?\*/|b?'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'|(?P<sql>r###".*?"###|r##".*?"##|r#".*?"#|r".*?"|"(?:\\.|[^"\\])*")"#####,
+            )?,
+            tables: Regex::new(
+                r"\b(?:from|join)\s+(?:\w+\.)?(review_item|document|candidate_row|imaging_import)\b(?:\s+(?:as\s+)?(\w+))?",
+            )?,
+            locks: Regex::new(
+                r"\bfor\s+(?:update|no key update|share|key share)\b(?: of (\w+(?:\s*,\s*\w+)*))?|\{lock\w*\}",
+            )?,
+        })
+    }
+
+    fn locks_dependencies(&self, sql: &str) -> bool {
+        self.locks.captures_iter(sql).any(|lock| {
+            self.tables.captures_iter(sql).any(|table| {
+                lock.get(1).is_none_or(|of| {
+                    of.as_str()
+                        .split(',')
+                        .map(str::trim)
+                        .any(|alias| alias == &table[1] || table.get(2).is_some_and(|name| name.as_str() == alias))
+                })
+            })
+        })
+    }
+
+    fn source_locks(&self, source: &str) -> Vec<(usize, String)> {
+        self.literals
+            .captures_iter(source)
+            .filter_map(|token| {
+                let literal = token.name("sql")?;
+                let sql = literal
+                    .as_str()
+                    .trim_start_matches(['r', '#', '"'])
+                    .trim_end_matches(['#', '"'])
+                    .replace("\\\n", " ")
+                    .replace("\\\"", "")
+                    .replace('"', "")
+                    .to_ascii_lowercase();
+                let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.locks_dependencies(&sql).then(|| {
+                    (
+                        source[..literal.start()].bytes().filter(|&c| c == b'\n').count() + 1,
+                        sql,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn walk(
+        &self,
+        crates: &Path,
+        dir: &Path,
+        violations: &mut Vec<String>,
+        audited: &mut BTreeSet<usize>,
+    ) -> anyhow::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                self.walk(crates, &path, violations, audited)?;
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let name = path.strip_prefix(crates)?.to_string_lossy();
+                if name == "ownhealth-core/src/review_locks.rs" {
+                    continue;
+                }
+                for (line, sql) in self.source_locks(&fs::read_to_string(&path)?) {
+                    let audit = AUDITED
+                        .iter()
+                        .position(|(file, snippet)| name == *file && sql.contains(snippet));
+                    if !audit.is_some_and(|index| audited.insert(index)) {
+                        violations.push(format!("{name}:{line}: {sql}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn review_dependency_row_locks_go_through_review_locks() -> anyhow::Result<()> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crate lives under server/crates");
+    let scan = Scan::new()?;
+    let mut violations = Vec::new();
+    let mut audited = BTreeSet::new();
+    for entry in fs::read_dir(crates)? {
+        let dir = entry?.path().join("src");
+        if dir.is_dir() {
+            scan.walk(crates, &dir, &mut violations, &mut audited)?;
+        }
+    }
+    violations.sort();
+    assert!(
+        violations.is_empty(),
+        "Move these row locks into review_locks.rs:\n{}",
+        violations.join("\n")
+    );
+    let stale: Vec<_> = AUDITED
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !audited.contains(i))
+        .collect();
+    assert!(stale.is_empty(), "Remove stale review lock exceptions: {stale:?}");
+    Ok(())
+}
+
+#[test]
+fn lock_scan_checks_join_aliases_and_multiline_clauses() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = r###"
+        // "select id from candidate_row for update"
+        let _ = r#"SELECT d.id FROM "document" d
+            FOR
+            NO KEY UPDATE OF d"#;
+        let _ = "select id from candidate_row for share";
+        let _ = "select id from imaging_import for key share";
+        let _ = "select r.id from review_item r join source s on s.id = r.ref_id for update of r";
+        let _ = "select s.id from review_item r join source s on s.id = r.ref_id for update of s";
+    "###;
+    assert_eq!(scan.source_locks(source).len(), 4);
+    Ok(())
+}

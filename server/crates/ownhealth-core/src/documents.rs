@@ -13,7 +13,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::blobs::{BlobError, BlobOwner, BlobStore, sha256_hex_to_bytes};
@@ -716,22 +716,7 @@ pub const RETRACTED_WITH_DOCUMENT: &str = "document retracted: ";
 /// which a retraction holds until it commits, so an upload that found the document active (and did
 /// not bring it back) brings back no study a retraction took meanwhile.
 pub async fn retracted_study_profiles(conn: &mut PgConnection, document_id: Uuid) -> Result<BTreeSet<Uuid>> {
-    let status: Option<String> = sqlx::query_scalar("select status from document where id = $1 for share")
-        .bind(document_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if status.as_deref() != Some("active") {
-        return Ok(BTreeSet::new());
-    }
-    let rows: Vec<Uuid> = sqlx::query_scalar(
-        "select profile_id from imaging_study where report_document_id = $1 and status = 'retracted' \
-         and starts_with(status_reason, $2) order by id for update",
-    )
-    .bind(document_id)
-    .bind(RETRACTED_WITH_DOCUMENT)
-    .fetch_all(&mut *conn)
-    .await?;
-    Ok(rows.into_iter().collect())
+    crate::review_locks::lock_retracted_study_profiles(conn, document_id).await
 }
 
 /// Brings back each imaging study on one of `profiles` that was retracted with document
@@ -766,8 +751,10 @@ pub async fn create_document_without_reactivation(conn: &mut PgConnection, d: &N
 
 async fn store_document(conn: &mut PgConnection, d: &NewDocument<'_>, reactivate: bool) -> Result<DocumentRef> {
     let sha = sha256_hex_to_bytes(d.blob_sha256)?;
+    let mut tx = conn.begin().await?;
+    let conn = &mut *tx;
     if let Some(p) = d.profile_id {
-        lock_blob(&mut *conn, p, d.blob_sha256, true).await?;
+        crate::review_locks::lock_blob_for_upload(conn, p, d.blob_sha256).await?;
     }
     let row: Option<(Uuid, String)> = sqlx::query_as(
         "select id, status from document where coalesce(profile_id, household_id) = coalesce($1, $2) and blob_sha256 = $3",
@@ -836,6 +823,7 @@ async fn store_document(conn: &mut PgConnection, d: &NewDocument<'_>, reactivate
         .fetch_one(&mut *conn)
         .await?;
         if !active {
+            tx.commit().await?;
             return Ok(DocumentRef {
                 id,
                 created,
@@ -850,6 +838,7 @@ async fn store_document(conn: &mut PgConnection, d: &NewDocument<'_>, reactivate
         .bind(d.source_id)
         .execute(conn)
         .await?;
+    tx.commit().await?;
     Ok(DocumentRef {
         id,
         created,
@@ -1532,31 +1521,6 @@ pub struct Moved {
 /// The job that removes a moved document's copies under the profile it left. [`rekey_document`] queues
 /// it in the move's transaction, so a crash or an error after the commit leaves it to a retry.
 pub const DROP_MOVED_JOB: &str = "blobs.drop_moved";
-
-/// Lock document `document_id`'s row for a move, and return the profile it has now (None: no profile,
-/// or no such document). A move reads the owner here, before its permission check and its re-key, so
-/// two moves at once see each other's result.
-pub async fn lock_owner(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Uuid>> {
-    Ok(
-        sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1 for update")
-            .bind(document_id)
-            .fetch_optional(conn)
-            .await?
-            .flatten(),
-    )
-}
-
-/// Lock document `document_id`'s row and return the owner its files are stored for now (None: no
-/// such document). A job that stores a file of the document after slow work (an OCR layer) stores it
-/// for this owner, in the transaction that records it: a move takes the same lock
-/// ([`lock_owner`]), so it re-keys that file too, or sees the new owner already.
-pub async fn lock_files_owner(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<BlobOwner>> {
-    let row: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from document where id = $1 for update")
-        .bind(document_id)
-        .fetch_optional(conn)
-        .await?;
-    Ok(row.map(|profile| BlobOwner::of_document(profile, document_id)))
-}
 
 /// The raw files of the live inbox rows whose owner resolves through document `document_id` (the row
 /// links it, or its released mail released it), with the owner `blobs::HOLDERS` resolves for each row

@@ -445,10 +445,10 @@ async fn accept(
         let destination = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref())
             .ok()
             .flatten();
-        use ownhealth_ingest_structured::retract::{imports_family_members, try_lock_export_document};
+        use ownhealth_core::review_locks::{document_change_needs_profile_write, try_lock_export_document};
         let document_hint = async |conn: &mut PgConnection| {
-            sqlx::query_as::<_, (Option<Uuid>, String, bool)>(
-                "select profile_id, mime, flags ? 'shc' from document where id = $1",
+            sqlx::query_as::<_, (Option<Uuid>, String, bool, Option<String>)>(
+                "select profile_id, mime, flags ? 'shc', doc_type from document where id = $1",
             )
             .bind(d)
             .fetch_optional(conn)
@@ -458,7 +458,9 @@ async fn accept(
         let mut attempts = 0usize;
         loop {
             let doc_owner_hint = hint.as_ref().and_then(|row| row.0);
-            let family_import = hint.as_ref().is_some_and(|row| imports_family_members(&row.1, row.2));
+            let needs_profile_write = hint
+                .as_ref()
+                .is_some_and(|row| document_change_needs_profile_write(&row.1, row.2, row.3.as_deref()));
             let mut profiles: Vec<Uuid> = [item_profile, doc_owner_hint, destination]
                 .into_iter()
                 .flatten()
@@ -470,7 +472,7 @@ async fn accept(
             let mut missing_doc_owner = false;
             let mut grant_locked = false;
             for pid in profiles {
-                let profile_exists = if Some(pid) == doc_owner_hint && family_import {
+                let profile_exists = if Some(pid) == doc_owner_hint && needs_profile_write {
                     // Moving a FHIR document can retract family members on the source profile.
                     ownhealth_core::access::lock_profile_for_update(&mut sp, pid).await?
                 } else {
@@ -507,7 +509,7 @@ async fn accept(
                 found = None;
                 break;
             }
-            if missing_doc_owner || !try_lock_export_document(&mut sp, d, doc_owner_hint, family_import).await? {
+            if missing_doc_owner || !try_lock_export_document(&mut sp, d, doc_owner_hint, needs_profile_write).await? {
                 sp.rollback().await?;
                 attempts += 1;
                 if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
@@ -533,28 +535,10 @@ async fn accept(
         && found
             .as_ref()
             .is_some_and(|item| item.ref_table.as_deref() == Some(import_transfer::REF_TABLE));
-    // Lock the profile (in the mode the mutation needs) and then the proposal row before running
-    // the approval-specific document check, so overlapping approvals read the committed status and
-    // preserve the detach receipt without deadlocking against profile deletion.
+    // Hold the profile through the approval checks. The MCP handler takes its document
+    // dependencies before locking the proposal row.
     let found = if is_mcp_change && !is_transfer {
-        let profile_missing = if let Some(profile_id) = found.as_ref().and_then(|item| item.profile_id) {
-            sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for no key update")
-                .bind(profile_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_none()
-        } else {
-            false
-        };
-        if profile_missing {
-            None
-        } else {
-            match review::lock_mcp_change(&mut tx, item_id).await {
-                Ok(item) => Some(item),
-                Err(Error::NotFound(_)) => None,
-                Err(err) => return Err(err.into()),
-            }
-        }
+        review_locks::lock_mcp_change_profile(&mut tx, item_id).await?
     } else {
         found
     };

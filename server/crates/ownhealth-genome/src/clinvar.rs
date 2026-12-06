@@ -786,34 +786,15 @@ async fn diff_dataset(
         alerts: 0,
     };
     let mut tx = pool.begin().await?;
-    // Take the document lock before the dataset lock, as seal-legacy does.
-    // The dataset was listed before this point, so its file may have been retracted since. A
-    // retraction locks the document row before it dismisses the file's alerts: it either finished
-    // and this read sees it, or it waits for this transaction and then dismisses what it wrote.
-    let retracted = match ds.document_id {
-        Some(doc) => {
-            sqlx::query_scalar::<_, i32>("select 1 from document where id = $1 and status <> 'retracted' for share")
-                .bind(doc)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_none()
-        }
-        None => false,
-    };
-    // One run at a time per dataset: a second run waits here, then reads the release the first one
-    // compared, so two runs never compare the same release twice.
-    let locked: Option<(String, String, Option<NaiveDate>)> =
-        sqlx::query_as("select status, build, clinvar_compared from genome_dataset where id = $1 for update")
-            .bind(ds.id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let locked =
+        ownhealth_core::review_locks::lock_clinvar_dataset(&mut tx, ds.id, ds.profile_id, ds.document_id).await?;
     let Some((status, build, prev_date)) = locked else {
         report.skipped = Some("no_longer_current");
         return Ok(report);
     };
     let is_current = status == "current";
     let is_retained = is_current || status == "superseded";
-    if !is_retained || retracted {
+    if !is_retained {
         report.skipped = Some("no_longer_current");
         return Ok(report);
     }
@@ -1054,19 +1035,9 @@ async fn diff_dataset(
         // already decided: a dismissed alert is not raised again. An item whose genome file was
         // retracted no longer stands for the change. Datasets run non-chip first within one run; an
         // open chip item found by a later genome file becomes the confirmed item.
-        let earlier: Vec<(Uuid, bool, bool)> = sqlx::query_as(
-            "select r.id, r.status = 'open', coalesce((r.payload->>'unconfirmed')::boolean, false) \
-             from review_item r join genome_event g on g.id = r.ref_id join genome_dataset d on d.id = g.dataset_id \
-             where r.kind = 'genome_reinterpretation' and r.profile_id = $1 and g.variation_id = $2 \
-             and g.release_to = $3 and d.status <> 'retracted' and not exists \
-             (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
-             order by r.created_at, r.id for update of r",
-        )
-        .bind(ds.profile_id)
-        .bind(c.variation_id)
-        .bind(&release_to)
-        .fetch_all(&mut *tx)
-        .await?;
+        let earlier =
+            ownhealth_core::review_locks::lock_prior_clinvar_items(&mut tx, ds.profile_id, c.variation_id, &release_to)
+                .await?;
         if !earlier.is_empty() {
             let chip_only = earlier.iter().all(|(_, _, chip)| *chip);
             if let Some((item, _, _)) = earlier.iter().find(|(_, open, _)| *open)
@@ -1139,13 +1110,7 @@ async fn diff_dataset(
 /// dataset of the person whose file stands, a genome file before a chip. The alert keeps standing
 /// while a file still shows the change. Returns the items moved; the caller dismisses the rest.
 pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<Uuid>> {
-    let open: Vec<(Uuid, Value)> = sqlx::query_as(
-        "select id, payload from review_item where document_id = $1 and status = 'open' \
-         and kind = 'genome_reinterpretation' order by id for update",
-    )
-    .bind(document_id)
-    .fetch_all(&mut *conn)
-    .await?;
+    let open = ownhealth_core::review_locks::lock_clinvar_handover_items(conn, document_id).await?;
     let mut moved = Vec::new();
     for (item, mut payload) in open {
         let other: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(

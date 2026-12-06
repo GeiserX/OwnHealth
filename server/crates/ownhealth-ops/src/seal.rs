@@ -24,7 +24,7 @@
 //! so the job resumes where a stopped run left off and a second run changes nothing. `--dry-run`
 //! reports what a run would do and writes nothing, not even a key.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -320,6 +320,19 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
         let before = owners(&mut conn, &bytes, false).await?;
         warm(blobs, &before.owners).await?;
         let mut tx = conn.begin().await?;
+        // Legacy inbox claims write a profile FK. Fence profile deletion before locking any
+        // of the dependent rows, and re-read owners if a profile disappeared while we waited.
+        let profiles: BTreeSet<_> = before
+            .owners
+            .iter()
+            .filter_map(|owner| match owner {
+                BlobOwner::Profile(profile) => Some(*profile),
+                _ => None,
+            })
+            .collect();
+        if ownhealth_core::review_locks::lock_existing_profiles(&mut tx, &profiles).await? != profiles {
+            continue;
+        }
         // a backup that copies the files now may name the plain file: wait for its copy
         if !blobs::removal_lock(&mut tx, false).await? {
             tracing::info!("waiting for a running backup to finish copying the files");
@@ -649,13 +662,15 @@ mod tests {
             .split_once("async fn diff_dataset(")
             .expect("the ClinVar dataset comparison exists")
             .1;
-        let docs = clinvar
-            .find("from document where id = $1 and status <> 'retracted' for share")
-            .expect("ClinVar locks the document");
-        let datasets = clinvar
-            .find("from genome_dataset where id = $1 for update")
-            .expect("ClinVar locks the dataset");
-        assert!(docs < datasets);
+        assert!(clinvar.contains("review_locks::lock_clinvar_dataset"));
+        let locks = include_str!("../../ownhealth-core/src/review_locks.rs")
+            .split_once("pub async fn lock_clinvar_dataset(")
+            .expect("the shared ClinVar lock helper exists")
+            .1;
+        let profiles = locks.find("lock_profile_for_share(").expect("lock the profiles");
+        let docs = locks.find("lock_document_row(").expect("lock the document");
+        let datasets = locks.find("from genome_dataset").expect("lock the dataset");
+        assert!(profiles < docs && docs < datasets);
     }
 
     #[test]

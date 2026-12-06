@@ -801,7 +801,7 @@ pub async fn reassign_document(
     document_id: Uuid,
     profile: &str,
 ) -> R<Value> {
-    use ownhealth_ingest_structured::retract::{imports_family_members, try_lock_export_document};
+    use ownhealth_core::review_locks::{document_change_needs_profile_write, try_lock_export_document};
 
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
     let mut attempts = 0usize;
@@ -835,9 +835,11 @@ pub async fn reassign_document(
         }
         let mime: String = row.try_get("mime")?;
         let flags: Value = row.try_get("flags")?;
-        let family_import = imports_family_members(&mime, flags.get("shc").is_some());
+        let doc_type: Option<String> = row.try_get("doc_type")?;
+        let needs_profile_write =
+            document_change_needs_profile_write(&mime, flags.get("shc").is_some(), doc_type.as_deref());
         let lock_source = async |conn: &mut PgConnection| {
-            if family_import {
+            if needs_profile_write {
                 ownhealth_core::access::lock_own_permission_for_update(conn, principal, source_id).await
             } else {
                 lock_own_permission(conn, principal, source_id).await
@@ -871,7 +873,7 @@ pub async fn reassign_document(
         if !target_perm.can("import") {
             return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
         }
-        if !try_lock_export_document(&mut sp, document_id, Some(source_id), family_import).await? {
+        if !try_lock_export_document(&mut sp, document_id, Some(source_id), needs_profile_write).await? {
             sp.rollback().await?;
             continue;
         }
@@ -935,17 +937,23 @@ pub(crate) async fn restore_studies(
     conn: &mut PgConnection,
     principal: &Principal,
     document_id: Uuid,
-) -> Result<(), Error> {
+    locked_profiles: &BTreeSet<Uuid>,
+) -> Result<bool, Error> {
+    let Some(profiles) =
+        ownhealth_core::review_locks::try_lock_retracted_studies(conn, document_id, locked_profiles).await?
+    else {
+        return Ok(false);
+    };
     let mut allowed = Vec::new();
-    for profile_id in ownhealth_core::documents::retracted_study_profiles(&mut *conn, document_id).await? {
-        if may_change_study(&mut *conn, principal, profile_id).await? {
+    for profile_id in profiles {
+        if may_change_study(conn, principal, profile_id).await? {
             allowed.push(profile_id);
         }
     }
     if !allowed.is_empty() {
-        ownhealth_core::documents::restore_studies(&mut *conn, document_id, &allowed).await?;
+        ownhealth_core::documents::restore_studies(conn, document_id, &allowed).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Soft delete with a reason: the document leaves the vault, its values are retracted, its open
@@ -978,7 +986,7 @@ pub async fn retract_document(
 ) -> R<Value> {
     // As in assign: lock the profile first, then the export key and document row.
     // Read the owner under those locks so a concurrent move is authorized on its new profile.
-    ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
+    ownhealth_core::review_locks::lock_document_for_retraction(&mut *conn, document_id).await?;
     let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
     doc.may_change("write", "change this profile")?;
     let reason = ownhealth_core::documents::document_reason(reason)

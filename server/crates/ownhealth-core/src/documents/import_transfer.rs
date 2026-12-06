@@ -21,7 +21,7 @@ use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer};
 use crate::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
 use crate::{Error, Result};
 
-use super::{IntakePolicy, StoredFile, dispatch_upload_with_policy, file_opens, lock_blob};
+use super::{IntakePolicy, StoredFile, dispatch_upload_with_policy, file_opens};
 
 pub const CHUNK_BYTES_MAX: usize = 512 * 1024;
 pub const FILE_BYTES_MAX: i64 = 4 * 1024 * 1024 * 1024;
@@ -660,14 +660,15 @@ pub async fn approve(
     proposal_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    use crate::review::{get_item, lock_mcp_change, mark_mcp_change_accepted, shows_mcp_change};
+    use crate::review::{mark_mcp_change_accepted, shows_mcp_change};
+    use crate::review_locks::{lock_mcp_change_after_dependencies, lock_mcp_change_profile, lock_upload_duplicate};
 
-    let hint = get_item(conn, proposal_id).await?.ok_or_else(unavailable)?;
-    let profile_id = hint.profile_id.ok_or_else(unavailable)?;
+    let item = lock_mcp_change_profile(conn, proposal_id)
+        .await?
+        .ok_or_else(unavailable)?;
+    let profile_id = item.profile_id.ok_or_else(unavailable)?;
     let user_id = reviewer.user_id.ok_or_else(unavailable)?;
-    // Profile deletion takes the profile before deleting its proposals.
     let reviewer_permission = own_permission(conn, reviewer, profile_id, unavailable).await?;
-    let item = lock_mcp_change(conn, proposal_id).await?;
     if reviewer.token_id.is_some()
         || item.profile_id != Some(profile_id)
         || item.ref_table.as_deref() != Some(REF_TABLE)
@@ -692,6 +693,7 @@ pub async fn approve(
         event
     };
     if item.status == "accepted" {
+        lock_mcp_change_after_dependencies(conn, &item).await?;
         write_audit(conn, &event("mcp_change_accept_replay")).await?;
         return Ok(Vec::new());
     }
@@ -746,13 +748,8 @@ pub async fn approve(
         return Err(verify_error(TransferError::Unsupported));
     }
     let sha = hex::encode(upload.sha);
-    lock_blob(conn, profile_id, &sha, true).await?;
-    let existing: Option<Uuid> =
-        sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2 for update")
-            .bind(profile_id)
-            .bind(&upload.sha[..])
-            .fetch_optional(&mut *conn)
-            .await?;
+    let existing = lock_upload_duplicate(conn, profile_id, &upload.sha, &sha).await?;
+    let item = lock_mcp_change_after_dependencies(conn, &item).await?;
     let visible = match existing {
         Some(id) => {
             file_opens(conn, &proposer_permission, id).await? && file_opens(conn, &reviewer_permission, id).await?

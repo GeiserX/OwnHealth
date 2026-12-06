@@ -203,39 +203,57 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         });
     }
     drop(files);
-    let result = match dispatch_upload_in_zone(
-        &mut tx,
-        &rt.blobs,
-        perm.profile.household_id,
-        perm.profile.id,
-        &stored,
-        principal.user_id,
-        zone.as_deref(),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(Error::Upload(m)) => {
-            return Err(Fail::Api(ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported_file",
-                m,
-            )));
+    use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
+    let hashes: Vec<&str> = stored.iter().map(|file| file.sha256.as_str()).collect();
+    let mut result = None;
+    for _ in 0..MAX_REASSIGN_RETRIES {
+        let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
+        let locked = lock_upload_profiles(&mut attempt, perm.profile.id, &hashes).await?;
+        let result_for_attempt = match dispatch_upload_in_zone(
+            &mut attempt,
+            &rt.blobs,
+            perm.profile.household_id,
+            perm.profile.id,
+            &stored,
+            principal.user_id,
+            zone.as_deref(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(Error::Upload(m)) => {
+                return Err(Fail::Api(ApiError::new(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "unsupported_file",
+                    m,
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // a report uploaded again brings back the studies retracted with it that the caller may change
+        let documents: Vec<Uuid> = result_for_attempt
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.get("document_id").and_then(Value::as_str))
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect();
+        let mut complete = true;
+        for document_id in documents {
+            if !crate::routes::documents::restore_studies(&mut attempt, principal, document_id, &locked).await? {
+                complete = false;
+                break;
+            }
         }
-        Err(e) => return Err(e.into()),
-    };
-    // a report uploaded again brings back the studies retracted with it that the caller may change
-    let documents: Vec<Uuid> = result
-        .get("items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|i| i.get("document_id").and_then(Value::as_str))
-        .filter_map(|id| Uuid::parse_str(id).ok())
-        .collect();
-    for document_id in documents {
-        crate::routes::documents::restore_studies(&mut tx, principal, document_id).await?;
+        if complete {
+            attempt.commit().await?;
+            result = Some(result_for_attempt);
+            break;
+        }
+        attempt.rollback().await?;
     }
+    let result = result.ok_or_else(|| Error::Lifecycle("The upload's linked studies changed repeatedly.".into()))?;
     let shas: Vec<String> = result
         .get("items")
         .and_then(Value::as_array)

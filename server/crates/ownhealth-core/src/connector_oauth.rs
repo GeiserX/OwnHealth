@@ -1002,6 +1002,10 @@ pub async fn save_connection(
         .await?;
         return Ok(source_id);
     }
+    let source_changed = || refused("source_changed", "This connection was removed or changed. Start again.");
+    if !crate::review_locks::lock_source_for_review(conn, source_id, None, true).await? {
+        return Err(source_changed());
+    }
     let old: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
         "select secret_id, config->>'patient' from source where id = $1 and household_id = $2 and profile_id = $3 \
          and kind = $4 and connector_client_id = $5 for update",
@@ -1013,12 +1017,7 @@ pub async fn save_connection(
     .bind(client.id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((old, patient)) = old else {
-        return Err(refused(
-            "source_changed",
-            "This connection was removed or changed. Start again.",
-        ));
-    };
+    let (old, patient) = old.ok_or_else(source_changed)?;
     // another account at the vendor would bring another person's records into this profile, from
     // this one's cursor: the old grant, config and cursor stay
     if patient.is_some() && t.patient != patient {
@@ -1509,6 +1508,9 @@ async fn revoke_held(
 type Held = (Uuid, Option<Uuid>, Option<Uuid>, Value);
 
 async fn lock_held(conn: &mut PgConnection, source_id: Uuid) -> Result<Option<Held>, OAuthError> {
+    if !crate::review_locks::lock_source_for_review(conn, source_id, None, true).await? {
+        return Ok(None);
+    }
     let kinds: Vec<&str> = OAUTH_KINDS.to_vec();
     Ok(sqlx::query_as(
         "select household_id, secret_id, connector_client_id, config \

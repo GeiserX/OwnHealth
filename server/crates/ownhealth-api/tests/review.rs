@@ -2096,7 +2096,6 @@ async fn assignment_retries_after_owner_and_grant_change(pause_initial_grant_che
         .bind(source)
         .fetch_one(&mut *competing)
         .await?;
-    ownhealth_core::documents::lock_owner(&mut competing, doc).await?;
     ownhealth_ingest_pdf::assign_document(&mut competing, &a.rt.blobs, doc, middle, actor, None).await?;
     sqlx::query("delete from profile_grant where profile_id = $1 and user_id = $2")
         .bind(source)

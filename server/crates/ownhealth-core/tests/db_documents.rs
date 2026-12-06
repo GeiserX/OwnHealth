@@ -551,13 +551,13 @@ async fn a_moved_document_keeps_its_legacy_inbox_file(link: LegacyLink) -> R {
 
     // the move, as assign_document runs it
     let mut tx = c.begin().await?;
-    let from = ownhealth_core::documents::lock_owner(&mut tx, document).await?;
+    ownhealth_core::review_locks::lock_document_for_change(&mut tx, document, Some(sam)).await?;
     sqlx::query("update document set profile_id = $1 where id = $2")
         .bind(sam)
         .bind(document)
         .execute(&mut *tx)
         .await?;
-    ownhealth_core::documents::rekey_document(&mut tx, &blobs, document, from, Some(sam)).await?;
+    ownhealth_core::documents::rekey_document(&mut tx, &blobs, document, Some(alex), Some(sam)).await?;
     tx.commit().await?;
     // the removal the move queues lists the raw file too, so its copy under the old owner goes once no
     // row of that owner names it
@@ -614,7 +614,7 @@ async fn a_filed_document_keeps_its_legacy_inbox_file_readable() -> R {
 #[tokio::test]
 async fn concurrent_moves_of_one_released_mail_keep_its_raw_file_readable() -> R {
     use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{lock_owner, rekey_document};
+    use ownhealth_core::documents::rekey_document;
     use sqlx::Connection;
 
     let db = TestDb::new().await?;
@@ -659,13 +659,13 @@ async fn concurrent_moves_of_one_released_mail_keep_its_raw_file_readable() -> R
     // the first move re-keys and stays open
     let mut first = db.pool.acquire().await?;
     let mut tx = first.begin().await?;
-    let from = lock_owner(&mut tx, documents[0]).await?;
+    ownhealth_core::review_locks::lock_document_for_change(&mut tx, documents[0], Some(sam)).await?;
     sqlx::query("update document set profile_id = $1 where id = $2")
         .bind(sam)
         .bind(documents[0])
         .execute(&mut *tx)
         .await?;
-    rekey_document(&mut tx, &blobs, documents[0], from, Some(sam)).await?;
+    rekey_document(&mut tx, &blobs, documents[0], Some(alex), Some(sam)).await?;
     // the second move of the other document runs meanwhile
     let (pool, store, other) = (db.pool.clone(), blobs.clone(), documents[1]);
     let (send_pid, second_pid) = tokio::sync::oneshot::channel::<i32>();
@@ -676,13 +676,13 @@ async fn concurrent_moves_of_one_released_mail_keep_its_raw_file_readable() -> R
             .fetch_one(&mut *tx)
             .await?;
         let _ = send_pid.send(pid);
-        let from = lock_owner(&mut tx, other).await?;
+        ownhealth_core::review_locks::lock_document_for_change(&mut tx, other, Some(sam)).await?;
         sqlx::query("update document set profile_id = $1 where id = $2")
             .bind(sam)
             .bind(other)
             .execute(&mut *tx)
             .await?;
-        rekey_document(&mut tx, &store, other, from, Some(sam)).await?;
+        rekey_document(&mut tx, &store, other, Some(alex), Some(sam)).await?;
         tx.commit().await?;
         anyhow::Ok(())
     });

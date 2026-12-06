@@ -1493,7 +1493,7 @@ async fn an_upload_again_while_a_move_holds_the_export_lock_waits_before_the_row
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     anyhow::ensure!(seen, "the upload again never waited for Lucía's export lock");
-    // the move locks the row, as lock_owner and assign_document do, and commits
+    // the move locks the row, as assign_document does, and commits
     sqlx::query("select id from document where id = $1 for update")
         .bind(doc)
         .execute(&mut *moving)

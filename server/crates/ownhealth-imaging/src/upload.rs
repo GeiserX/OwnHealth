@@ -6,7 +6,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
-use ownhealth_core::documents::lock_blob;
 use ownhealth_core::jobs::{EnqueueOptions, enqueue};
 use ownhealth_core::{Error, Result};
 use serde_json::json;
@@ -154,7 +153,7 @@ pub async fn record(
 ) -> Result<Recorded> {
     // the lock an upload of these bytes takes (documents::create_document): a profile's copy of them is
     // never removed while this upload names them
-    lock_blob(&mut *conn, profile_id, sha256, true).await?;
+    ownhealth_core::review_locks::lock_blob_for_upload(conn, profile_id, sha256).await?;
     // a release holds the lock exclusively while it deletes: under the shared lock the file stays
     if !blobs.exists(BlobOwner::Profile(profile_id), sha256) {
         return Err(Error::Review(UPLOAD_LOST.into()));

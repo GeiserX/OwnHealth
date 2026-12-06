@@ -1944,7 +1944,7 @@ async fn a_report_uploaded_while_its_retraction_commits_brings_no_study_back() -
         .await?;
     // a retraction in flight, as POST /api/documents/{id}/retract does it, not committed yet
     let mut retracting = w.db.pool.begin().await?;
-    ownhealth_core::documents::lock_owner(&mut retracting, report).await?;
+    ownhealth_core::review_locks::lock_document_for_retraction(&mut retracting, report).await?;
     sqlx::query("update document set status = 'retracted', status_reason = 'wrong click' where id = $1")
         .bind(report)
         .execute(&mut *retracting)
