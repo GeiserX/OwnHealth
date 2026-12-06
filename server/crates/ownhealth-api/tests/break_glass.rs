@@ -4081,3 +4081,67 @@ async fn a_relative_made_sensitive_during_the_patterns_read_is_left_out() -> R {
     assert!(!counted?, "a sensitive relative needs Sam's own read:sensitive");
     Ok(())
 }
+
+/// A document list filtered by type reads only the scope that type needs, so it records no
+/// emergency use of a scope only the other types need, whether it lists or searches page text. A
+/// list that does show a document of an emergency scope records the use.
+#[tokio::test]
+async fn a_filtered_document_list_records_only_the_scope_it_used() -> R {
+    let mut b = setup().await?;
+    let lab = lab_document(&b).await?;
+    // other bytes than the lab report's, or the upload would find that document again
+    let mut others = Vec::new();
+    for doc_type in ["genomics", "discharge"] {
+        let id: Uuid = sqlx::query_scalar(
+            "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, pages) \
+             values ($1, $2, $3, 'application/pdf', 1, $4, 1) returning id",
+        )
+        .bind(b.env.fam().household_id)
+        .bind(b.alex_id())
+        .bind(format!("synthetic {doc_type} report").into_bytes())
+        .bind(doc_type)
+        .fetch_one(b.env.pool())
+        .await?;
+        others.push((doc_type, id));
+    }
+    for doc in std::iter::once(lab).chain(others.iter().map(|(_, id)| *id)) {
+        sqlx::query(
+            "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content, fts)
+             values ($1, 1, 595, 842, true, 'Colesterol LDL 97 mg/dL', to_tsvector('simple', 'Colesterol LDL 97 mg/dL')) \
+             on conflict (document_id, page_no) do update \
+             set text_layer_ok = true, text_content = excluded.text_content, fts = excluded.fts",
+        )
+        .bind(doc)
+        .execute(b.env.pool())
+        .await?;
+    }
+    b.grant_sam("viewer", &["read:labs", "read:documents_text"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b
+        .open_for(b.env.user("sam"), &mut sam, json!(["read:genome", "read:records"]))
+        .await?;
+    let before = b.uses(id).await?;
+    for query in ["?type=lab_report", "?type=lab_report&q=Colesterol"] {
+        let r = sam.get(&format!("/api/profiles/alex/documents{query}")).await?;
+        assert_eq!(r.status, 200, "{query}: {:?}", r.json);
+        let ids: Vec<&str> = r.json["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert_eq!(ids, [lab.to_string()], "{query}: {:?}", r.json);
+        assert_eq!(b.uses(id).await?, before, "{query} recorded emergency use");
+    }
+    let mut uses = before;
+    for (doc_type, doc) in others {
+        let r = sam
+            .get(&format!("/api/profiles/alex/documents?type={doc_type}"))
+            .await?;
+        assert_eq!(r.status, 200, "{:?}", r.json);
+        assert_eq!(r.json["items"][0]["id"], json!(doc.to_string()), "{:?}", r.json);
+        uses += 1;
+        assert_eq!(b.uses(id).await?, uses, "{doc_type}");
+    }
+    Ok(())
+}
