@@ -25,6 +25,8 @@
 	import type { InboxSource } from '#lib/api/inbox';
 	import AgentContext from '#lib/components/inbox/AgentContext.svelte';
 	import ProposalRows from '#lib/components/inbox/ProposalRows.svelte';
+	import SharedRelative from '#lib/components/inbox/SharedRelative.svelte';
+	import { familyTitle, isFamilyKind } from '#lib/logic/sharedFamily';
 	import { FHIR_ITEM_KINDS, clinvarFailing, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
@@ -435,6 +437,7 @@
 			return p.patient_name ? tf('i2_img_t', { what, who: String(p.patient_name) }) : what;
 		}
 		// A scan's chip already says what it is; the line names the file.
+		if (isFamilyKind(i.kind)) return familyTitle(i.kind, p, null, (k, v) => (v ? tf(k, v) : t(k)));
 		if (i.kind === 'family_proposal') return proposalTitle(p as FamilyProposal, i18n.lang, (k, v) => (v ? tf(k, v) : t(k)));
 		if (i.kind === 'pending_document' && i.document_id && docName(i.document_id)) return docName(i.document_id);
 		return t('i2_kind_' + i.kind);
@@ -712,6 +715,7 @@
 								{#if it.kind === 'imaging_study' && imagingAcceptable(it)}<div class="dim" style="font-size:11.5px">{t('i2_img_accept_d')}</div>{/if}
 								{#if it.kind === 'fhir_unmapped_summary'}<div class="dim" style="font-size:11.5px">{t(unmappedKeys(unmappedSummary(it) ?? {}).note)}</div>{/if}
 								{#if it.kind === 'family_proposal'}<div class="dim" style="font-size:11.5px">{t('i2_fp_d')}</div>{/if}
+								{#if isFamilyKind(it.kind)}<SharedRelative item={it} {busy} onact={(fn) => act(fn)} />{/if}
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
 									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
@@ -769,6 +773,8 @@
 							{:else if it.kind === 'source_gap'}
 								<a class="btn sm" href="/connections">{t('con_nav')}</a>
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
+							{:else if isFamilyKind(it.kind)}
+								<!-- the item's own controls sit with its fields -->
 							{:else if it.kind === 'family_proposal'}
 								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>

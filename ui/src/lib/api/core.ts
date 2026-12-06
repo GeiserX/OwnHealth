@@ -2,7 +2,7 @@
 import { filenameFromDisposition } from '#lib/logic/download';
 import { validationDetail } from '#lib/logic/errors';
 import { app } from '#lib/state/app.svelte';
-import type { ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, SourceDetail, Uuid } from './types';
+import type { FamilyPreview, ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, SourceDetail, Uuid } from './types';
 
 export class ApiError extends Error {
 	constructor(
@@ -89,6 +89,9 @@ export const getSource = (srcId: string, includeText = false) =>
 export const listReview = (q: { status?: string; profile?: string; kind?: string; document_id?: Uuid } = {}) =>
 	get<{ items: ReviewItem[]; open: number; open_by_kind?: Record<string, number> }>('/review', q);
 export const getReviewItem = (id: Uuid) => get<ReviewItem>(`/review/${id}`);
+/** A shared-relative item (#305): the fields it would change, or the values a conflict asks to choose between. */
+export const getFamilyPreview = (id: Uuid, ancestorId?: Uuid) =>
+	get<FamilyPreview>(`/review/${id}/family-preview${ancestorId ? `?ancestor_id=${encodeURIComponent(ancestorId)}` : ''}`);
 export const acceptReview = (id: Uuid, edits?: Record<string, unknown>) =>
 	post<{ id: Uuid; status: 'accepted'; result_ids: Uuid[] }>(`/review/${id}/accept`, { edits: edits ?? null });
 export const rejectReview = (id: Uuid, reason: string) => post<{ id: Uuid; status: 'rejected' }>(`/review/${id}/reject`, { reason });

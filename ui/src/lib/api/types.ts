@@ -115,6 +115,19 @@ export interface McpChangeReview extends Record<string, unknown> {
 	checks: { code: string; severity: string }[];
 }
 
+/** GET /review/{id}/family-preview. A link or change item lists the fields it would change on the
+ * shared relative; a conflict item lists the values the files disagree on. Names and values appear
+ * only when the reviewer can open every file behind the relative. */
+export interface FamilyPreview {
+	ancestor_id?: Uuid;
+	digest?: Uuid;
+	display_name?: string | null;
+	unavailable?: boolean;
+	fields?: { field: string; current: unknown; incoming: unknown; after: unknown }[];
+	candidates?: { id: Uuid; display_name: string | null }[];
+	conflicts?: { field: string; current: unknown; values: unknown[] }[];
+}
+
 export interface ReviewItem {
 	id: Uuid;
 	kind:
@@ -134,7 +147,11 @@ export interface ReviewItem {
 		| 'fhir_unmapped_summary'
 		| 'family_proposal'
 		| 'imaging_study'
-		| 'source_gap';
+		| 'source_gap'
+		| 'family_link'
+		| 'family_change'
+		| 'family_conflict'
+		| 'family_adopt';
 	profile_id: Uuid | null;
 	status: 'open' | 'accepted' | 'rejected' | 'dismissed';
 	reasons: string[];
