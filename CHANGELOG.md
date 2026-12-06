@@ -28,6 +28,8 @@ OwnHealth keeps one shared record for each ancestor who has died, so a correctio
 - **Dashboard lab gaps.** A snoozed or dismissed lab gap stays hidden on the dashboard.
 - **Screening intervals.** Due explains the interval used to set the next date, such as 120 months after a colonoscopy.
 - **Rule details.** Rule IDs show as text on the detail screens, so a keyboard, touch screen, or screen reader can read them: under Technical details on Due and Next draw, and beside the result in the drug check and the Family hints and patterns. The dashboard words show no rule IDs.
+- **Apple Health imports.** A large export no longer holds its clinical records and ECG files in memory at the same time. A retried import reconciles with what an earlier attempt already saved.
+- **Background job retries.** A retry now waits its full delay, counted from when the retry is recorded instead of from the start of the transaction.
 - **Assistant trends follow reading time within a day.** When a day has several readings, the MCP trend change and direction now follow the order they were taken, as the web chart does.
 - **Bound results in assistant trends.** Histories of bounds or text stay visible as raw points. Longer mixed trends list bound results alongside the averages.
 - **Apple Health citations.** Assistants see the exports that supplied each day’s wearable readings. A day that combines readings from several exports cites each contributing export.
