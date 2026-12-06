@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::Result;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 pub const BURST: i64 = 20;
@@ -137,8 +137,11 @@ fn round1(x: f64) -> f64 {
 }
 
 /// Take one call from the token's bucket. None when allowed; seconds to wait when not.
+///
+/// Requires an open transaction so the initial insert and `SELECT ... FOR UPDATE` hold their lock
+/// until the caller commits.
 pub async fn take_call(
-    conn: &mut PgConnection,
+    tx: &mut Transaction<'_, Postgres>,
     token_id: Uuid,
     rate_per_min: i64,
     now: Option<DateTime<Utc>>,
@@ -152,12 +155,12 @@ pub async fn take_call(
     .bind(token_id)
     .bind(burst)
     .bind(now)
-    .execute(&mut *conn)
+    .execute(&mut **tx)
     .await?;
     let (tokens, updated_at): (f64, DateTime<Utc>) =
         sqlx::query_as("select tokens, updated_at from mcp_rate where token_id = $1 for update")
             .bind(token_id)
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut **tx)
             .await?;
     let elapsed = ((now - updated_at).num_microseconds().unwrap_or(0) as f64 / 1e6).max(0.0);
     let tokens = burst.min(tokens + elapsed * rate);
@@ -170,7 +173,7 @@ pub async fn take_call(
         .bind(token_id)
         .bind(left)
         .bind(now)
-        .execute(conn)
+        .execute(&mut **tx)
         .await?;
     Ok(wait)
 }

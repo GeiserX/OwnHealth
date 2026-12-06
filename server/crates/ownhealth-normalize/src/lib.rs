@@ -383,6 +383,77 @@ pub struct Derived {
     pub specimen: Option<String>,
 }
 
+/// The derived identity fields copied as one set whenever an observation's normalization is
+/// refreshed.
+#[derive(Debug, Clone)]
+pub struct DerivedIdentity {
+    pub loinc: Option<String>,
+    pub alias_group: String,
+    pub method: Option<String>,
+    pub specimen: Option<String>,
+    pub unit_ucum: Option<String>,
+    pub value_canonical: Option<Decimal>,
+    pub unit_canonical: Option<String>,
+    pub derivation_version: String,
+}
+
+impl DerivedIdentity {
+    pub fn from_derived(derived: &Derived) -> Self {
+        Self {
+            loinc: derived.loinc.clone(),
+            alias_group: derived.alias_group.clone(),
+            method: derived.method.clone(),
+            specimen: derived.specimen.clone(),
+            unit_ucum: derived.unit_ucum.clone(),
+            value_canonical: derived.value_canonical,
+            unit_canonical: derived.unit_canonical.clone(),
+            derivation_version: derivation_version(),
+        }
+    }
+
+    pub fn from_observation(obs: &ObservationIn) -> Self {
+        Self {
+            loinc: obs.loinc.clone(),
+            alias_group: obs.alias_group.clone(),
+            method: obs.method.clone(),
+            specimen: obs.specimen.clone(),
+            unit_ucum: obs.unit_ucum.clone(),
+            value_canonical: obs.value_canonical,
+            unit_canonical: obs.unit_canonical.clone(),
+            derivation_version: obs.derivation_version.clone(),
+        }
+    }
+}
+
+/// Apply the full derived identity (`loinc`, `alias_group`, `method`, `specimen`, `unit_ucum`,
+/// `value_canonical`, `unit_canonical`, `derivation_version`) onto `target` as one set.
+/// `explicit_loinc` wins over the derived LOINC when non-empty; `clear_units` clears
+/// unit/canonical fields for text results.
+pub fn apply_derived_identity(
+    target: &mut ObservationIn,
+    identity: &DerivedIdentity,
+    explicit_loinc: Option<&str>,
+    clear_units: bool,
+) {
+    target.loinc = explicit_loinc
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .or_else(|| identity.loinc.clone());
+    target.alias_group = identity.alias_group.clone();
+    target.method = identity.method.clone();
+    target.specimen = identity.specimen.clone();
+    if clear_units {
+        target.unit_ucum = None;
+        target.value_canonical = None;
+        target.unit_canonical = None;
+    } else {
+        target.unit_ucum = identity.unit_ucum.clone();
+        target.value_canonical = identity.value_canonical;
+        target.unit_canonical = identity.unit_canonical.clone();
+    }
+    target.derivation_version = identity.derivation_version.clone();
+}
+
 /// The truth and parsed layers `derive` reads.
 pub struct DeriveIn<'a> {
     pub printed_name: &'a str,
