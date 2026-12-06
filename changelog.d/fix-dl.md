@@ -1,0 +1,1 @@
+- **Concurrent review decisions.** Moving a document can finish while someone is approving a proposal that cites it. Rejecting, reopening or dismissing a review item no longer interrupts a concurrent profile deletion.

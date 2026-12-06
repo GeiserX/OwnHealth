@@ -211,6 +211,52 @@ async fn check(
     Ok(item)
 }
 
+/// Take the profile lock first, as profile deletion does. For an agent approval, take the
+/// document key-share lock its provenance insert will need before locking the review item,
+/// in the same order as a document move. A refresh can replace the proposal's document.
+/// Roll back the attempt before taking locks for the replacement.
+async fn lock_decision_item(
+    conn: &mut PgConnection,
+    mut hint: ReviewItem,
+    lock_document: bool,
+) -> R<Option<ReviewItem>> {
+    for _ in 0..ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
+        let mut attempt = conn.begin().await?;
+        if let Some(profile) = hint.profile_id
+            && !ownhealth_core::access::lock_profile_for_share(&mut attempt, profile).await?
+        {
+            return Ok(None);
+        }
+        if lock_document && let Some(document) = hint.document_id {
+            sqlx::query("select id from document where id = $1 for key share")
+                .bind(document)
+                .execute(&mut *attempt)
+                .await?;
+        }
+        let Some(locked) = review::get_item_for_update(&mut attempt, hint.id)
+            .await?
+            .filter(|item| item.profile_id == hint.profile_id && item.kind == hint.kind)
+        else {
+            return Ok(None);
+        };
+        if !lock_document || locked.document_id == hint.document_id {
+            attempt.commit().await?;
+            return Ok(Some(locked));
+        }
+        attempt.rollback().await?;
+        hint = locked;
+    }
+    Err(Error::Lifecycle("the proposal document changed repeatedly during approval".into()).into())
+}
+
+/// Check access before waiting on any locks, then authorize the version the decision will use.
+async fn lock_changeable_item(conn: &mut PgConnection, principal: &Principal, item_id: Uuid) -> R<ReviewItem> {
+    let found = review::get_item(conn, item_id).await?;
+    let hint = check(conn, principal, found, ReviewAccess::Change).await?;
+    let locked = lock_decision_item(conn, hint, false).await?;
+    check(conn, principal, locked, ReviewAccess::Change).await
+}
+
 /// The document a decision reads rows from, when the caller may change it: `action` on its profile and
 /// the document's scope on the caller's own grant, since emergency access only reads. A single accept
 /// and a bulk accept both check it, so neither takes a row from a document the other refuses.
@@ -407,27 +453,15 @@ async fn accept(
     };
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    let mut found = if let Some(item) = &found
-        && item.kind == "agent_proposal"
-    {
-        // Reject callers without profile access before they wait for a retry's row lock.
-        if let Some(profile_id) = item.profile_id {
-            review_permission(&mut tx, principal, profile_id).await?;
-            // Profile deletion locks the profile before it deletes the profile's review items. Take
-            // the shared profile lock acceptance needs before the proposal row, in the same order.
-            if ownhealth_core::access::lock_profile_for_share(&mut tx, profile_id).await? {
-                // A retry can refresh the payload and document. Check both against the locked version.
-                review::get_item_for_update(&mut tx, item_id)
-                    .await?
-                    .filter(|locked| locked.profile_id == Some(profile_id))
-            } else {
-                None
+    let mut found = match found {
+        Some(item) if item.kind == "agent_proposal" => {
+            // Reject callers without profile access before they wait for a retry's row lock.
+            if let Some(profile_id) = item.profile_id {
+                review_permission(&mut tx, principal, profile_id).await?;
             }
-        } else {
-            review::get_item_for_update(&mut tx, item_id).await?
+            lock_decision_item(&mut tx, item, true).await?
         }
-    } else {
-        found
+        found => found,
     };
     // accepting a document_identity item moves its document: lock the profile (if assigned) before
     // the document row to match delete_profile's profile-before-document order, then lock the
@@ -671,8 +705,7 @@ async fn reject(
     e.done()?;
     let reason = reason.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
-    let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
+    let item = lock_changeable_item(&mut tx, principal, item_id).await?;
     review::reject(&mut tx, item_id, principal.user_id.unwrap_or_default(), &reason).await?;
     audit(&mut tx, principal, &item, "review_reject").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
@@ -684,8 +717,7 @@ async fn reopen(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<S
     let principal = &caller.0;
     let item_id = uuid_path("item_id", &item_id)?;
     let mut tx = rt.pool.begin().await?;
-    let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
+    let item = lock_changeable_item(&mut tx, principal, item_id).await?;
     review::reopen(&mut tx, item_id, principal.user_id.unwrap_or_default()).await?;
     audit(&mut tx, principal, &item, "review_reopen").await?;
     tx.commit().await?;
@@ -711,8 +743,7 @@ async fn dismiss(
         }
     };
     let mut tx = rt.pool.begin().await?;
-    let found = review::get_item(&mut tx, item_id).await?;
-    let item = check(&mut tx, principal, found, ReviewAccess::Change).await?;
+    let item = lock_changeable_item(&mut tx, principal, item_id).await?;
     review::dismiss(
         &mut tx,
         item_id,
