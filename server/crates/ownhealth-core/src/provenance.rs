@@ -73,6 +73,9 @@ pub struct SrcIn {
     pub candidate_row_id: Option<Uuid>,
     #[serde(default)]
     pub import_ref: Option<String>,
+    /// The exact bundle key assigned at import. Older sources only have `import_ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fhir_bundle_key: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     /// user | token | system
@@ -96,6 +99,7 @@ impl SrcIn {
             extraction_run_id: None,
             candidate_row_id: None,
             import_ref: None,
+            fhir_bundle_key: None,
             label: None,
             actor_kind: system(),
             actor_id: None,
@@ -173,7 +177,7 @@ pub async fn create_src(conn: &mut PgConnection, src: &SrcIn) -> Result<String> 
     let bbox: Option<Vec<f32>> = src.bbox.map(|b| b.iter().map(|v| *v as f32).collect());
     sqlx::query(
         "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
-         import_ref, label, actor_kind, actor_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+         import_ref, label, actor_kind, actor_id, fhir_bundle_key) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(&sid)
     .bind(src.profile_id)
@@ -187,6 +191,7 @@ pub async fn create_src(conn: &mut PgConnection, src: &SrcIn) -> Result<String> 
     .bind(&src.label)
     .bind(&src.actor_kind)
     .bind(src.actor_id)
+    .bind(&src.fhir_bundle_key)
     .execute(conn)
     .await?;
     Ok(sid)

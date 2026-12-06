@@ -1,7 +1,8 @@
 //! Identity and version resolution for FHIR imports and review decisions.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::{AssertSqlSafe, PgConnection, types::Json};
 use uuid::Uuid;
 
 use crate::access::{Principal, lock_own_permission};
@@ -16,19 +17,242 @@ pub struct ResourceIdentity<'a> {
     pub medicine: Option<(&'a str, Option<&'a str>)>,
 }
 
-pub fn reference_pattern(tail: &str) -> String {
+fn reference_pattern(tail: &str) -> String {
     format!(
         "%/{}",
         tail.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
     )
 }
 
+#[derive(Serialize, Deserialize)]
+struct Issuer {
+    patient: Option<String>,
+    signer: Option<String>,
+}
+
+pub struct ImportSource {
+    document_id: Uuid,
+    bundle_key: Option<String>,
+    issuer: Option<Json<Issuer>>,
+    legacy_issuer: Option<String>,
+}
+
+impl ImportSource {
+    pub async fn register(
+        conn: &mut PgConnection,
+        document_id: Uuid,
+        bundle_key: &str,
+        patient: Option<String>,
+        signer: Option<&str>,
+    ) -> Result<Self> {
+        let issuer = Issuer {
+            patient,
+            signer: signer.map(str::to_owned),
+        };
+        // A replay can add provenance for its own bundle. The old flag stays for the files and open
+        // items written before bundle provenance, and for the document kind filter.
+        let (issuer, legacy_issuer) = sqlx::query_as(
+            "update document set flags = flags ||
+               jsonb_build_object('fhir_issuer',
+                   case when $4 then coalesce(flags->'fhir_issuer', 'null'::jsonb)
+                        else coalesce(to_jsonb($3::jsonb->>'patient'), 'null'::jsonb) end,
+                   'fhir_bundles', coalesce(flags->'fhir_bundles', '{}'::jsonb) ||
+                       jsonb_build_object($2::text, coalesce(flags->'fhir_bundles'->$2, $3)))
+             where id = $1 returning flags->'fhir_bundles'->$2, flags->>'fhir_issuer'",
+        )
+        .bind(document_id)
+        .bind(bundle_key)
+        .bind(Json(issuer))
+        .bind(signer.is_some())
+        .fetch_one(conn)
+        .await?;
+        Ok(Self {
+            document_id,
+            bundle_key: Some(bundle_key.to_string()),
+            issuer,
+            legacy_issuer,
+        })
+    }
+
+    fn signer(&self) -> Option<&str> {
+        self.issuer.as_ref().and_then(|i| i.signer.as_deref())
+    }
+
+    /// Signed resources share an issuer or identical content only with the same verified signer.
+    /// For old cards the stored JWS hash is the proof that an issuer applies to this reference.
+    fn comparable(&self, stored: &StoredSource) -> bool {
+        match self.signer() {
+            Some(signer) => {
+                stored
+                    .issuer
+                    .as_ref()
+                    .map_or(stored.legacy_signer.as_deref(), |i| i.signer.as_deref())
+                    == Some(signer)
+            }
+            None => stored.issuer.as_ref().is_none_or(|i| i.signer.is_none()),
+        }
+    }
+
+    fn same_issuer(&self, stored: &StoredSource) -> bool {
+        let same_document = stored.document_id == Some(self.document_id);
+        let patient = self
+            .issuer
+            .as_ref()
+            .map_or(self.legacy_issuer.as_deref(), |i| i.patient.as_deref());
+        if self.signer().is_none() {
+            return same_document || patient.is_some_and(|p| stored.legacy_issuer.as_deref() == Some(p));
+        }
+        // A verified replay can recover a legacy card's own patient key. It applies to that
+        // card's hash, while unsigned imports and legacy decisions keep the document flag.
+        let stored_patient = stored
+            .issuer
+            .as_ref()
+            .or_else(|| {
+                stored
+                    .replayed_issuer
+                    .as_ref()
+                    .filter(|i| i.signer.as_deref() == self.signer())
+            })
+            .map_or(stored.legacy_issuer.as_deref(), |i| i.patient.as_deref());
+        let stored_bundle = stored.bundle_key.as_deref().or_else(|| {
+            stored.legacy_signer.as_ref()?;
+            stored.import_ref.split_once('/').map(|(bundle, _)| bundle)
+        });
+        same_document && self.bundle_key.as_deref() == stored_bundle
+            || patient.is_some_and(|p| stored_patient == Some(p))
+    }
+
+    fn matches_reference(&self, stored: &StoredSource, tail: &str) -> bool {
+        if !stored.matches_tail(tail) {
+            return false;
+        }
+        // An ordinary export can rename its Bundle while keeping its resource ids. Path-qualified
+        // Observation references retain their full bundle scope.
+        if tail.starts_with("Observation/")
+            && let (Some(incoming), Some(previous)) = (self.bundle_key.as_deref(), stored.bundle_key.as_deref())
+            && (incoming.contains('/') || previous.contains('/'))
+        {
+            return incoming == previous;
+        }
+        true
+    }
+
+    pub async fn pending(
+        &self,
+        conn: &mut PgConnection,
+        profile_id: Uuid,
+        tail: &str,
+        resource: &Value,
+        reviewed: bool,
+    ) -> Result<bool> {
+        #[derive(sqlx::FromRow)]
+        struct Pending {
+            #[sqlx(flatten)]
+            source: StoredSource,
+            resource: Option<Value>,
+        }
+        let sql = format!(
+            "select {SOURCE_COLUMNS}, coalesce(ri.payload->'observation'->'fhir',
+                 ri.payload->'record'->'fhir', ri.payload->'member'->'fhir', ri.payload->'resource') as resource
+             from review_item ri left join document d on d.id = ri.document_id
+             cross join lateral (select ri.document_id, ri.payload->'src'->>'import_ref' as import_ref,
+                 ri.payload->'src'->>'fhir_bundle_key' as fhir_bundle_key) s
+             where ri.profile_id = $1 and ri.status = 'open'
+                and ri.kind in ('candidate_row', 'fhir_unmapped') and s.import_ref like $2
+                and (not $3 or ri.document_id = $4)"
+        );
+        let pending: Vec<Pending> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+            .bind(profile_id)
+            .bind(reference_pattern(tail))
+            .bind(reviewed)
+            .bind(self.document_id)
+            .fetch_all(conn)
+            .await?;
+        Ok(pending.iter().any(|item| {
+            let source = &item.source;
+            self.matches_reference(source, tail)
+                && self.comparable(source)
+                && (self.same_issuer(source)
+                    || self.signer().is_some()
+                        && source.document_id == Some(self.document_id)
+                        && item.resource.as_ref() == Some(resource))
+        }))
+    }
+}
+
+const SOURCE_COLUMNS: &str =
+    "s.document_id, s.import_ref, s.fhir_bundle_key as bundle_key, d.flags->>'fhir_issuer' as legacy_issuer,
+     d.flags->'fhir_bundles'->s.fhir_bundle_key as issuer,
+     case when s.fhir_bundle_key is null then d.flags->'fhir_bundles'->split_part(s.import_ref, '/', 1)
+          end as replayed_issuer,
+     (select card->>'iss' from jsonb_array_elements(
+         case when jsonb_typeof(d.flags->'shc') = 'array' then d.flags->'shc' else '[]'::jsonb end
+      ) card where s.fhir_bundle_key is null
+          and split_part(s.import_ref, '/', 1) = 'shc-' || left(card->>'jws', 16) limit 1) as legacy_signer";
+
+#[derive(sqlx::FromRow)]
+struct StoredSource {
+    document_id: Option<Uuid>,
+    import_ref: String,
+    bundle_key: Option<String>,
+    issuer: Option<Json<Issuer>>,
+    legacy_issuer: Option<String>,
+    legacy_signer: Option<String>,
+    replayed_issuer: Option<Json<Issuer>>,
+}
+
+impl StoredSource {
+    // The SQL suffix filter provides the legacy match. Sources with explicit bundle keys can
+    // compare the resource reference at its actual boundary, even when either part holds '/'.
+    fn matches_tail(&self, tail: &str) -> bool {
+        self.bundle_key
+            .as_deref()
+            .is_none_or(|key| bundle_tail(&self.import_ref, key) == Some(tail))
+    }
+}
+
+fn bundle_tail<'a>(reference: &'a str, bundle: &str) -> Option<&'a str> {
+    reference.strip_prefix(bundle)?.strip_prefix('/')
+}
+
+/// A review source written before the bundle key was stored can still find the whole Observation
+/// id in its received JSON. The suffix distinguishes independently stored panel components.
+pub fn observation_tail<'a>(
+    reference: &'a str,
+    bundle: Option<&str>,
+    resource: &Value,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(key) = bundle {
+        return bundle_tail(reference, key).map(std::borrow::Cow::Borrowed);
+    }
+    let (_, last) = reference.rsplit_once("/Observation/")?;
+    if let Some(id) = resource["id"].as_str().filter(|id| !id.is_empty()) {
+        let tail = format!("Observation/{id}");
+        if reference.strip_suffix(&tail).is_some_and(|p| p.ends_with('/')) {
+            return Some(tail.into());
+        }
+        if let Some((_, component)) = last.rsplit_once("#component")
+            && component.parse::<usize>().is_ok()
+        {
+            let tail = format!("{tail}#component{component}");
+            if reference.strip_suffix(&tail).is_some_and(|p| p.ends_with('/')) {
+                return Some(tail.into());
+            }
+        }
+    }
+    // An id-less resource used a hash with no path.
+    Some(format!("Observation/{last}").into())
+}
+
 #[derive(sqlx::FromRow)]
 pub struct ResourceVersion {
     pub id: Uuid,
     pub same_json: bool,
+    #[sqlx(skip)]
     pub same_issuer: bool,
-    document_id: Option<Uuid>,
+    #[sqlx(flatten)]
+    source: StoredSource,
+    resource_id: Option<String>,
     sensitive: bool,
     category: Option<String>,
 }
@@ -36,8 +260,7 @@ pub struct ResourceVersion {
 pub async fn resource_versions(
     conn: &mut PgConnection,
     profile_id: Uuid,
-    document_id: Uuid,
-    issuer: Option<&str>,
+    incoming: &ImportSource,
     identity: &ResourceIdentity<'_>,
     lock: bool,
 ) -> Result<Vec<ResourceVersion>> {
@@ -50,52 +273,73 @@ pub async fn resource_versions(
         return Err(Error::Invalid(format!("unknown FHIR projection table {table}")));
     };
     let same_medicine = if identity.medicine.is_some() {
-        " and coalesce(received.data->>'name', f.name) = $6
+        " and coalesce(received.data->>'name', f.name) = $4
           and (case when received.data->>'name' is not null then received.data->>'code' else f.code end)
-              is not distinct from $7"
+              is not distinct from $5"
     } else {
         ""
     };
     let row_lock = if lock { " for update of f" } else { "" };
-    // A shared ancestor's descendant link is never an import's version: only people create and
-    // correct shared relatives, and an imported relative stays local to its profile.
+    // An imported relative stays local to its profile.
     let shared_fence = if table == crate::family::TABLE {
         " and f.ancestor_id is null"
     } else {
         ""
     };
-    // An accepted review item already keeps the received version and links it to the
-    // fact it created. Use that snapshot even if approval rewrote the projected FHIR.
-    // Imports without a review snapshot retain the stored-FHIR comparison.
+    // A manual visit edit keeps its own source. The nearest imported ancestor supplies the
+    // upstream identity and received content, while the current row remains the correction target.
+    let upstream = if table == "encounter" {
+        "join lateral (
+            with recursive lineage(id, src_id, fhir, supersedes) as (
+                select f.id, f.src_id, f.fhir, f.supersedes
+                union all
+                select p.id, p.src_id, p.fhir, p.supersedes
+                from lineage l join src previous on previous.id = l.src_id
+                join encounter p on p.id = l.supersedes
+                where previous.kind <> 'fhir_import' and p.profile_id = $1 and p.status = 'superseded'
+            )
+            select l.id, l.src_id, l.fhir from lineage l join src proof on proof.id = l.src_id
+            where proof.kind = 'fhir_import'
+         ) upstream on true"
+    } else {
+        "cross join lateral (select f.id, f.src_id, f.fhir) upstream"
+    };
+    // An accepted review item keeps the received version even if approval rewrote the FHIR.
     let sql = format!(
-        "select f.id, coalesce(coalesce(nullif(received.data->'fhir', 'null'::jsonb), f.fhir) = $5
+        "select f.id, coalesce(coalesce(nullif(received.data->'fhir', 'null'::jsonb), upstream.fhir) = $3
                   {same_medicine}, false) as same_json,
-         coalesce(s.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4), false)
-            as same_issuer,
-         s.document_id, cardinality(f.sensitivity) > 0 as sensitive, {category} as category
-         from {table} f join src s on s.id = f.src_id left join document d on d.id = s.document_id
+         {SOURCE_COLUMNS}, upstream.fhir->>'id' as resource_id,
+         cardinality(f.sensitivity) > 0 as sensitive, {category} as category
+         from {table} f {upstream} join src s on s.id = upstream.src_id left join document d on d.id = s.document_id
          left join lateral (
             select coalesce(r.payload->'observation', r.payload->'record', r.payload->'member') as data
             from review_item r
             where s.actor_kind = 'user' and r.document_id = s.document_id
               and r.kind in ('candidate_row', 'fhir_unmapped') and r.status = 'accepted'
-              and r.payload->'src'->>'import_ref' = s.import_ref and f.id = any(r.result_ids)
+              and r.payload->'src'->>'import_ref' = s.import_ref and upstream.id = any(r.result_ids)
             limit 1
          ) received on true
          where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ('current', 'provisional')
             and s.import_ref like $2{shared_fence}
          order by f.recorded_at desc, f.id{row_lock}"
     );
-    let mut query = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+    let mut query = sqlx::query_as::<_, ResourceVersion>(AssertSqlSafe(sql.as_str()))
         .bind(profile_id)
         .bind(reference_pattern(identity.tail))
-        .bind(document_id)
-        .bind(issuer)
         .bind(identity.resource);
     if let Some((name, code)) = identity.medicine {
         query = query.bind(name).bind(code);
     }
-    Ok(query.fetch_all(conn).await?)
+    let mut candidates = query.fetch_all(conn).await?;
+    candidates.retain_mut(|candidate| {
+        let stored = &candidate.source;
+        if !incoming.matches_reference(stored, identity.tail) || !incoming.comparable(stored) {
+            return false;
+        }
+        candidate.same_issuer = incoming.same_issuer(stored);
+        true
+    });
+    Ok(candidates)
 }
 
 /// Callers must already hold the `profile` row lock in the strongest mode the transaction will need
@@ -130,24 +374,34 @@ pub async fn reviewed_version(
     else {
         return Ok(Version::New);
     };
-    let issuer: Option<Option<String>> = sqlx::query_scalar(
-        "select flags->>'fhir_issuer' from document
+    let src = &item.payload["src"];
+    let bundle_key = src["fhir_bundle_key"].as_str();
+    let match_observation = src["import_ref"].as_str().filter(|_| identity.table == "observation");
+    let source: Option<(Option<Json<Issuer>>, Option<String>)> = sqlx::query_as(
+        "select flags->'fhir_bundles'->$2::text, flags->>'fhir_issuer' from document
          where id = $1 and flags->'reviewed_ingest' = 'true'::jsonb",
     )
     .bind(document_id)
+    .bind(bundle_key)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(issuer) = issuer else {
+    let Some((issuer, legacy_issuer)) = source else {
         return Ok(Version::New);
     };
+    let incoming = ImportSource {
+        document_id,
+        bundle_key: bundle_key.map(str::to_owned),
+        issuer,
+        legacy_issuer,
+    };
     let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
-    let candidates = resource_versions(conn, profile_id, document_id, issuer.as_deref(), identity, true).await?;
-    let mut version = Version::New;
+    let candidates = resource_versions(conn, profile_id, &incoming, identity, true).await?;
+    let mut exact = Vec::new();
+    let mut reexports = Vec::new();
     for candidate in candidates {
         if !candidate.same_issuer {
             continue;
         }
-        let unchanged = candidate.same_json && !edited;
         let scope = candidate
             .category
             .as_deref()
@@ -155,17 +409,43 @@ pub async fn reviewed_version(
         if !permission.has(scope) || candidate.sensitive && !permission.may_read_sensitive(scope) {
             continue;
         }
-        if let Some(source) = candidate.document_id
+        if let Some(source) = candidate.source.document_id
             && !crate::documents::file_opens(conn, &permission, source).await?
         {
             continue;
         }
-        if unchanged {
-            return Ok(Version::Unchanged);
+        if let Some(reference) = match_observation {
+            // For legacy sources, confirm the old suffix lookup found the actual resource id.
+            if candidate.resource_id.as_deref() != identity.resource.get("id").and_then(Value::as_str)
+                && identity.resource["id"].is_string()
+            {
+                continue;
+            }
+            if candidate.source.import_ref == reference {
+                exact.push(candidate);
+                continue;
+            }
+            // An ordinary export can rename its Bundle while keeping its resource ids. A
+            // path-qualified bundle is already scoped by its full reference.
+            let has_path = |r: &str| {
+                r.strip_suffix(identity.tail)
+                    .and_then(|b| b.strip_suffix('/'))
+                    .is_some_and(|b| b.contains('/'))
+            };
+            if has_path(reference) || has_path(&candidate.source.import_ref) {
+                continue;
+            }
         }
-        if matches!(version, Version::New) {
-            version = Version::Changed(candidate.id);
-        }
+        reexports.push(candidate);
     }
-    Ok(version)
+    let matches = if exact.is_empty() { &reexports } else { &exact };
+    if matches.iter().any(|c| c.same_json && !edited) {
+        return Ok(Version::Unchanged);
+    }
+    if let Some(candidate) = matches.first()
+        && (match_observation.is_none() || !exact.is_empty() || matches.len() == 1)
+    {
+        return Ok(Version::Changed(candidate.id));
+    }
+    Ok(Version::New)
 }

@@ -33,7 +33,7 @@ use ownhealth_core::access::{Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
-    ResourceIdentity, Version, lock_versions, reference_pattern, resource_versions, reviewed_version,
+    ImportSource, ResourceIdentity, Version, lock_versions, resource_versions, reviewed_version,
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::ObservationIn;
@@ -508,6 +508,7 @@ pub(crate) async fn import_pull_with_identity(
         identity,
         &label,
         file.labelled_bundles,
+        None,
         Some(pull),
     )
     .await?;
@@ -559,6 +560,7 @@ pub async fn import_resources(
         label,
         0,
         None,
+        None,
     )
     .await?;
     Ok((summary, identity))
@@ -574,6 +576,18 @@ pub async fn import_read(
     bundle_key: &str,
     label: &str,
 ) -> Result<(ImportSummary, String)> {
+    import_read_with_signer(conn, file, profile, document_id, bundle_key, label, None).await
+}
+
+pub(crate) async fn import_read_with_signer(
+    conn: &mut PgConnection,
+    file: &Read,
+    profile: &Profile,
+    document_id: Uuid,
+    bundle_key: &str,
+    label: &str,
+    signer: Option<&str>,
+) -> Result<(ImportSummary, String)> {
     let (summary, identity, _) = import_with(
         conn,
         &file.entries,
@@ -583,6 +597,7 @@ pub async fn import_read(
         None,
         label,
         file.labelled_bundles,
+        signer,
         None,
     )
     .await?;
@@ -601,6 +616,7 @@ async fn import_with(
     identity: Option<&str>,
     label: &str,
     labelled_bundles: i64,
+    signer: Option<&str>,
     pull: Option<Pull<'_>>,
 ) -> Result<(ImportSummary, String, Tally)> {
     if let Some(e) = entries
@@ -661,15 +677,8 @@ async fn import_with(
     }
 
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
-    let issuer = issuer_key(entries);
-    sqlx::query(
-        "update document set flags = flags || jsonb_build_object('fhir_issuer', cast($1 as text)) where id = $2",
-    )
-    .bind(&issuer)
-    .bind(document_id)
-    .execute(&mut *conn)
-    .await?;
     lock_versions(&mut *conn, profile.id).await?;
+    let source = ImportSource::register(conn, document_id, bundle_key, issuer_key(entries), signer).await?;
     let mut run = Run {
         profile,
         document_id,
@@ -679,7 +688,7 @@ async fn import_with(
         index: &run_index,
         smart_medications,
         report_keys,
-        issuer,
+        source,
         summary: ImportSummary::new(document_id.to_string()),
         reviewed_ingest: ownhealth_core::documents::reviewed_ingest(&mut *conn, document_id).await?,
         pull,
@@ -765,7 +774,7 @@ struct Run<'a> {
     index: &'a Index<'a>,
     smart_medications: Option<smart_medication::Index<'a>>,
     report_keys: HashMap<String, String>,
-    issuer: Option<String>,
+    source: ImportSource,
     summary: ImportSummary,
     reviewed_ingest: bool,
     /// Set for a connector pull: the `source_item` ledger and grouped unmapped resources.
@@ -796,30 +805,10 @@ impl Run<'_> {
             profile_id: Some(self.profile.id),
             document_id: Some(self.document_id),
             import_ref: Some(reference.to_string()),
+            fhir_bundle_key: Some(self.bundle_key.to_string()),
             label: Some(format!("{} · {rtype} · {day}", self.label)),
             ..SrcIn::new("fhir_import")
         }
-    }
-
-    /// An open review item of the same issuer already holds this type/id.
-    async fn pending(&self, conn: &mut PgConnection, tail: &str) -> Result<bool> {
-        let hit: Option<i32> = sqlx::query_scalar(
-            "select 1 from review_item ri left join document d on d.id = ri.document_id \
-             where ri.profile_id = $1 and ri.status = 'open' \
-             and ri.kind in ('candidate_row', 'fhir_unmapped') and ri.payload->'src'->>'import_ref' like $2 \
-             and (ri.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4)) limit 1",
-        )
-        .bind(self.profile.id)
-        .bind(reference_pattern(tail))
-        .bind(self.document_id)
-        .bind(if self.reviewed_ingest {
-            None
-        } else {
-            self.issuer.as_deref()
-        })
-        .fetch_optional(conn)
-        .await?;
-        Ok(hit.is_some())
     }
 
     /// (skip, superseded candidate). Same JSON from the same issuer: skip. Changed at the same issuer: a
@@ -830,13 +819,20 @@ impl Run<'_> {
     async fn dedupe(
         &self,
         conn: &mut PgConnection,
-        table: &'static str,
-        tail: &str,
-        resource: &Value,
-        medicine: Option<(&str, Option<&str>)>,
+        identity: &ResourceIdentity<'_>,
         checks: &mut Vec<Check>,
     ) -> Result<(bool, Option<Uuid>)> {
-        if self.pending(&mut *conn, tail).await? {
+        if self
+            .source
+            .pending(
+                conn,
+                self.profile.id,
+                identity.tail,
+                identity.resource,
+                self.reviewed_ingest,
+            )
+            .await?
+        {
             return Ok((true, None));
         }
         // An assistant-supplied bundle cannot use a candidate's payload to discover a
@@ -844,20 +840,7 @@ impl Run<'_> {
         if self.reviewed_ingest {
             return Ok((false, None));
         }
-        let existing = resource_versions(
-            conn,
-            self.profile.id,
-            self.document_id,
-            self.issuer.as_deref(),
-            &ResourceIdentity {
-                table,
-                tail,
-                resource,
-                medicine,
-            },
-            false,
-        )
-        .await?;
+        let existing = resource_versions(conn, self.profile.id, &self.source, identity, false).await?;
         // the issuer's own versions decide first: another issuer's copy never hides its update
         if existing.iter().any(|version| version.same_issuer && version.same_json) {
             return Ok((true, None));
@@ -897,7 +880,7 @@ impl Run<'_> {
             "note": note,
             "resource_type": e.rtype(),
             "json_pointer": e.pointer,
-            "src": {"import_ref": reference},
+            "src": {"import_ref": reference, "fhir_bundle_key": self.bundle_key},
             "resource": e.resource,
         });
         create_item(
@@ -1138,7 +1121,12 @@ impl Run<'_> {
         let tail = format!("{}/{rid}", e.rtype());
         let reference = format!("{}/{tail}", self.bundle_key);
         let held = |here: bool| if here { Held::Here } else { Held::Elsewhere };
-        if matches!(m, None | Some(Mapped::Unmapped(_))) && self.pending(&mut *conn, &tail).await? {
+        if matches!(m, None | Some(Mapped::Unmapped(_)))
+            && self
+                .source
+                .pending(conn, self.profile.id, &tail, &e.resource, self.reviewed_ingest)
+                .await?
+        {
             self.skipped("duplicate");
             return Ok(Held::Elsewhere);
         }
@@ -1189,7 +1177,16 @@ impl Run<'_> {
         let resource = &e.resource;
         let mut checks = row.checks.clone();
         let (skip, previous) = self
-            .dedupe(&mut *conn, "observation", tail, resource, None, &mut checks)
+            .dedupe(
+                conn,
+                &ResourceIdentity {
+                    table: "observation",
+                    tail,
+                    resource,
+                    medicine: None,
+                },
+                &mut checks,
+            )
             .await?;
         if skip {
             self.skipped("duplicate");
@@ -1326,7 +1323,16 @@ impl Run<'_> {
         // Compare what review stores. Different invalid ends are equivalent if mapping drops both.
         let kept = record.common().fhir.as_ref().unwrap_or(&e.resource);
         let (skip, previous) = self
-            .dedupe(&mut *conn, record.table(), tail, kept, medicine, &mut checks)
+            .dedupe(
+                conn,
+                &ResourceIdentity {
+                    table: record.table(),
+                    tail,
+                    resource: kept,
+                    medicine,
+                },
+                &mut checks,
+            )
             .await?;
         if skip {
             self.skipped("duplicate");
@@ -1389,7 +1395,16 @@ impl Run<'_> {
         reference: &str,
     ) -> Result<bool> {
         let (skip, previous) = self
-            .dedupe(&mut *conn, family::TABLE, tail, &e.resource, None, &mut checks)
+            .dedupe(
+                conn,
+                &ResourceIdentity {
+                    table: family::TABLE,
+                    tail,
+                    resource: &e.resource,
+                    medicine: None,
+                },
+                &mut checks,
+            )
             .await?;
         if skip {
             self.skipped("duplicate");

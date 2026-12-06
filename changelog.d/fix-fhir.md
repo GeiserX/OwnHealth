@@ -1,0 +1,3 @@
+- **FHIR visit re-imports.** An unchanged visit keeps manual edits when the same source sends it again. A changed visit waits for review against the current version.
+- **SMART Health Cards.** Cards from different verified signers keep separate records, even when their patient and resource identifiers match. Replaying a card keeps the other cards' issuer information.
+- **FHIR Observation corrections.** Approval uses the full Observation reference, including its path and panel component, to find the reading it corrects.

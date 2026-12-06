@@ -2801,3 +2801,60 @@ async fn matching_never_resolves_a_relative_to_a_shared_link() -> R {
     assert_eq!(local.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_held_observation_correction_matches_the_full_reference() -> R {
+    observation_correction(
+        "bundle-a",
+        "bundle-b",
+        "section-a/Observation/bp",
+        "section-b/Observation/bp",
+    )
+    .await?;
+    observation_correction("bundle-a/section-a", "bundle-b/section-b", "bp", "bp").await
+}
+
+async fn observation_correction(a_bundle: &str, b_bundle: &str, a_id: &str, b_id: &str) -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-path-collision";
+    let mut a = ips_resource("alex-rivera-hba1c")?;
+    a["id"] = json!(a_id);
+    let mut b = a.clone();
+    b["id"] = json!(b_id);
+    b["effectiveDateTime"] = json!("2026-05-13T08:00:00Z");
+    b["valueQuantity"]["value"] = json!(6.1);
+
+    tx.commit().await?;
+    let mut originals = Vec::new();
+    for (key, resource) in [(a_bundle, &a), (b_bundle, &b)] {
+        let mut tx = env.tx().await?;
+        let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[resource]).await?;
+        bundle["id"] = json!(key);
+        let (doc, summary) = import_file(&mut tx, &env, &fam, &bundle, "synthetic.json").await?;
+        assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+        let id: Uuid = sqlx::query_scalar("select id from observation where document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *tx)
+            .await?;
+        originals.push(id);
+        tx.commit().await?;
+    }
+    // The second original sorts first in the old suffix lookup.
+    let mut tx = env.tx().await?;
+    a["valueQuantity"]["value"] = json!(6.4);
+    let held = hold_reviewed_resource(&mut tx, &env, &fam, a_bundle, issuer, &a).await?;
+    let replacement = review::accept(&mut tx, held.id, fam.user("alex"), None).await?[0];
+    let supersedes: Uuid = sqlx::query_scalar("select supersedes from observation where id = $1")
+        .bind(replacement)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(supersedes, originals[0]);
+    let unrelated: String = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(originals[1])
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(unrelated, "current");
+    Ok(())
+}

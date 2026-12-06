@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
-use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, reviewed_version};
+use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, observation_tail, reviewed_version};
 use crate::observations::{CommitOptions, ObservationIn, commit_observation, supersede_observation_with_options};
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
@@ -544,12 +544,15 @@ async fn accept_candidate(
         Version::Changed(Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?)
     } else if src.kind == "fhir_import"
         && let Some(resource) = received.get("fhir").filter(|r| r["resourceType"] == "Observation")
-        && let Some((_, suffix)) = src.import_ref.as_deref().and_then(|r| r.rsplit_once("/Observation/"))
+        && let Some(tail) = src
+            .import_ref
+            .as_deref()
+            .and_then(|reference| observation_tail(reference, src.fhir_bundle_key.as_deref(), resource))
     {
         // The source reference distinguishes components of the same received resource.
         let identity = ResourceIdentity {
             table: "observation",
-            tail: &format!("Observation/{suffix}"),
+            tail: &tail,
             resource,
             medicine: None,
         };
