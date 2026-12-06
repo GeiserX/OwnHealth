@@ -175,25 +175,31 @@ pub async fn create_src(conn: &mut PgConnection, src: &SrcIn) -> Result<String> 
     let src = src.clone().validate()?;
     let sid = src.id.clone().unwrap_or_else(new_src_id);
     let bbox: Option<Vec<f32>> = src.bbox.map(|b| b.iter().map(|v| *v as f32).collect());
-    sqlx::query(
+    // Writers without bundle provenance also seed databases at their historical schema versions.
+    let statement = if src.fhir_bundle_key.is_some() {
         "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
-         import_ref, label, actor_kind, actor_id, fhir_bundle_key) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-    )
-    .bind(&sid)
-    .bind(src.profile_id)
-    .bind(&src.kind)
-    .bind(src.document_id)
-    .bind(src.page_no)
-    .bind(bbox)
-    .bind(src.extraction_run_id)
-    .bind(src.candidate_row_id)
-    .bind(&src.import_ref)
-    .bind(&src.label)
-    .bind(&src.actor_kind)
-    .bind(src.actor_id)
-    .bind(&src.fhir_bundle_key)
-    .execute(conn)
-    .await?;
+         import_ref, label, actor_kind, actor_id, fhir_bundle_key) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
+    } else {
+        "insert into src (id, profile_id, kind, document_id, page_no, bbox, extraction_run_id, candidate_row_id, \
+         import_ref, label, actor_kind, actor_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+    };
+    let mut query = sqlx::query(statement)
+        .bind(&sid)
+        .bind(src.profile_id)
+        .bind(&src.kind)
+        .bind(src.document_id)
+        .bind(src.page_no)
+        .bind(bbox)
+        .bind(src.extraction_run_id)
+        .bind(src.candidate_row_id)
+        .bind(&src.import_ref)
+        .bind(&src.label)
+        .bind(&src.actor_kind)
+        .bind(src.actor_id);
+    if let Some(key) = &src.fhir_bundle_key {
+        query = query.bind(key);
+    }
+    query.execute(conn).await?;
     Ok(sid)
 }
 
