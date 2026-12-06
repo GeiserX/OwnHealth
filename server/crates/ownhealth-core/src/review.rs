@@ -134,9 +134,18 @@ static ACCEPT_HANDLERS: LazyLock<RwLock<HashMap<String, AcceptHandler>>> = LazyL
     m.insert("candidate_row".into(), accept_candidate_boxed);
     m.insert(crate::gedcom::KIND.into(), crate::gedcom::accept_proposal_boxed);
     m.insert(crate::family::intake::LINK.into(), crate::family::intake::accept_boxed);
-    m.insert(crate::family::intake::CHANGE.into(), crate::family::intake::accept_boxed);
-    m.insert(crate::family::intake::CONFLICT.into(), crate::family::intake::accept_conflict_boxed);
-    m.insert(crate::family::intake::ADOPT.into(), crate::family::intake::accept_adopt_boxed);
+    m.insert(
+        crate::family::intake::CHANGE.into(),
+        crate::family::intake::accept_boxed,
+    );
+    m.insert(
+        crate::family::intake::CONFLICT.into(),
+        crate::family::intake::accept_conflict_boxed,
+    );
+    m.insert(
+        crate::family::intake::ADOPT.into(),
+        crate::family::intake::accept_adopt_boxed,
+    );
     RwLock::new(m)
 });
 
@@ -658,7 +667,13 @@ fn family_history_profile(item: &ReviewItem) -> Option<Uuid> {
     family_approval_profile(item).or_else(|| {
         matches!(
             item.kind.as_str(),
-            "agent_proposal" | "mcp_change" | "document_identity" | "family_link" | "family_change" | "family_conflict" | "family_adopt"
+            "agent_proposal"
+                | "mcp_change"
+                | "document_identity"
+                | "family_link"
+                | "family_change"
+                | "family_conflict"
+                | "family_adopt"
         )
         .then_some(item.profile_id)
         .flatten()

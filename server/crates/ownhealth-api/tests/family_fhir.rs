@@ -675,6 +675,91 @@ async fn a_held_fhir_update_of_a_shared_relative_is_refused() -> anyhow::Result<
     Ok(())
 }
 
+/// Deleting the profile that first accepted a version keeps that version's first rank (#305,
+/// mutants M4 and M6): Sam's file accepts version 1, Lucía's file brings version 2, which Sam
+/// approves, and then a copy of version 1. After Sam's profile goes, Lucía still sees version 2.
+#[tokio::test]
+async fn deleting_the_first_accepter_keeps_each_versions_first_rank() -> anyhow::Result<()> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::family::intake;
+    use serde_json::json;
+    ownhealth_ingest_structured::register();
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut tx = db.pool.begin().await?;
+    intake::install_sql_mutants(&mut tx).await?;
+    let fam = ownhealth_core::demo::create_rivera_family(&mut tx, "Fernhollow synthetic household").await?;
+    let (sam, lucia, editor) = (fam.profile("sam"), fam.profile("lucia"), fam.user("sam"));
+    let upload = async |tx: &mut sqlx::PgConnection,
+                        profile: Uuid,
+                        version: &str,
+                        died: &str|
+           -> anyhow::Result<(Uuid, ImportSummary)> {
+        let person = get_profile(&mut *tx, profile).await?.expect("profile");
+        let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": Uuid::new_v4().to_string(), "entry": [
+            {"resource": {"resourceType": "Patient", "id": "subject", "name": [{"text": person.display_name}],
+                "birthDate": person.birth_date,
+                "identifier": [{"system": "urn:synthetic-register", "value": "synthetic-shared"}]}},
+            {"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas", "resource": {
+                "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+                "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
+                "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+                "meta": {"versionId": version, "tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}}
+        ]});
+        let bytes = serde_json::to_vec(&bundle)?;
+        let sha = blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+        let doc = create_document(
+            &mut *tx,
+            &NewDocument {
+                filename: Some("relatives.json"),
+                ..NewDocument::upload(
+                    fam.household_id,
+                    Some(profile),
+                    &sha,
+                    "application/fhir+json",
+                    bytes.len() as i64,
+                )
+            },
+        )
+        .await?;
+        let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut *tx, &blobs, doc.id).await?;
+        Ok((doc.id, summary))
+    };
+    let death = async |tx: &mut sqlx::PgConnection| -> anyhow::Result<Option<String>> {
+        Ok(family::list(tx, lucia, true)
+            .await?
+            .into_iter()
+            .find(|m| m.ancestor_id.is_some())
+            .and_then(|m| m.death_date))
+    };
+    // Sam's file makes the shared relative, so Sam is its editor and a guardian of Lucía
+    let (_, first) = upload(&mut tx, sam, "1", "1951").await?;
+    assert_eq!((first.accepted, first.queued), (1, 0), "{first:?}");
+    let (v2, held) = upload(&mut tx, lucia, "2", "1952").await?;
+    assert_eq!((held.accepted, held.queued), (0, 1), "{held:?}");
+    let item: Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
+        .bind(v2)
+        .fetch_one(&mut *tx)
+        .await?;
+    ownhealth_core::review::accept(&mut tx, item, editor, None).await?;
+    assert_eq!(death(&mut tx).await?.as_deref(), Some("1952"));
+    let (_, copy) = upload(&mut tx, lucia, "1", "1951").await?;
+    assert_eq!((copy.accepted, copy.queued), (1, 0), "{copy:?}");
+    assert_eq!(
+        death(&mut tx).await?.as_deref(),
+        Some("1952"),
+        "a copy of version 1 keeps its first rank"
+    );
+    ownhealth_auth::household::delete_profile(&mut tx, sam).await?;
+    assert_eq!(
+        death(&mut tx).await?.as_deref(),
+        Some("1952"),
+        "version 1 keeps its first rank after its first accepter is deleted"
+    );
+    Ok(())
+}
+
 #[test]
 fn ordinary_and_legacy_fhir_annotations_keep_their_meaning() -> anyhow::Result<()> {
     use ownhealth_ingest_structured::fhir::mapping::{Mapped, family_member_history};

@@ -1306,12 +1306,11 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
 }
 
 async fn withdraw_member(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
-    let shared: bool =
-        sqlx::query_scalar("select ancestor_id is not null from family_member where id = $1")
-            .bind(member_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .unwrap_or(false);
+    let shared: bool = sqlx::query_scalar("select ancestor_id is not null from family_member where id = $1")
+        .bind(member_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .unwrap_or(false);
     if shared {
         // An explicit unlink of a shared endpoint: files cannot publish on it again until a person
         // links it again (docs/design/shared-ancestor-sources.md, section 5.7).

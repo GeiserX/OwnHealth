@@ -24,6 +24,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::family::intake;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
@@ -45,6 +46,7 @@ pub fn router() -> Router<Runtime> {
         .route("/review", get(list))
         .route("/review/bulk-accept", post(bulk_accept))
         .route("/review/{item_id}", get(get_one))
+        .route("/review/{item_id}/family-preview", get(family_preview))
         .route("/review/{item_id}/accept", post(accept))
         .route("/review/{item_id}/reject", post(reject))
         .route("/review/{item_id}/reopen", post(reopen))
@@ -384,6 +386,36 @@ async fn get_one(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<
     }
     tx.commit().await?;
     Ok(Json(out))
+}
+
+/// The fields a `family_link` or `family_change` item would change on its shared relative, with the
+/// current and incoming values and the digest an approval sends back, or the values a
+/// `family_conflict` item asks to choose between (#305).
+/// `ancestor_id` previews one of the item's candidates instead of its suggestion.
+async fn family_preview(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(item_id): Path<String>,
+    Query(q): Query<Params>,
+) -> R<Json<Value>> {
+    let item_id = uuid_path("item_id", &item_id)?;
+    let mut e = Errors::new();
+    let chosen = param(&q, "ancestor_id")
+        .filter(|a| !a.is_empty())
+        .and_then(|a| e.uuid("query", "ancestor_id", a));
+    e.done()?;
+    let mut tx = rt.pool.begin().await?;
+    let found = review::get_item(&mut tx, item_id).await?;
+    let item = check(&mut tx, &caller.0, found, ReviewAccess::Change).await?;
+    let user = caller.0.user_id.unwrap_or_default();
+    let preview = match item.kind.as_str() {
+        intake::LINK | intake::CHANGE => intake::preview(&mut tx, &item, user, chosen).await?,
+        intake::CONFLICT => intake::preview_conflict(&mut tx, &item, user).await?,
+        _ => return Err(no_item()),
+    };
+    audit(&mut tx, &caller.0, &item, "read").await?;
+    tx.commit().await?;
+    Ok(Json(preview))
 }
 
 async fn accept(

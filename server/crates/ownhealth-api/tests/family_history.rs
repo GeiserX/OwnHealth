@@ -4189,3 +4189,92 @@ async fn lucia_link(a: &App) -> anyhow::Result<Value> {
     anyhow::ensure!(status == StatusCode::OK, "{family}");
     Ok(family["items"][0].clone())
 }
+
+/// A FHIR file of a shared relative on `profile`: Tomás, tagged, who died in `died`.
+async fn upload_tomas(a: &App, profile: Uuid, version: &str, died: &str) -> anyhow::Result<Uuid> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    let mut c = a.db.pool.acquire().await?;
+    let person = ownhealth_core::access::get_profile(&mut c, profile)
+        .await?
+        .expect("profile");
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": Uuid::new_v4().to_string(), "entry": [
+        {"resource": {"resourceType": "Patient", "id": "subject", "name": [{"text": person.display_name}],
+            "birthDate": person.birth_date,
+            "identifier": [{"system": "urn:synthetic-register", "value": "synthetic-preview"}]}},
+        {"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas", "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"versionId": version, "tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}}
+    ]});
+    let bytes = serde_json::to_vec(&bundle)?;
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+    let doc = create_document(
+        &mut *c,
+        &NewDocument {
+            filename: Some("relatives.json"),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(profile),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    ownhealth_ingest_structured::fhir::import_fhir(&mut c, &a.rt.blobs, doc.id).await?;
+    Ok(doc.id)
+}
+
+#[tokio::test]
+async fn a_family_item_preview_lists_its_fields_and_approval_keeps_what_the_reviewer_keeps() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    // Alex's file makes the shared relative, so Alex is its editor; Lucía's newer version waits
+    upload_tomas(&a, alex, "1", "1951").await?;
+    let v2 = upload_tomas(&a, lucia, "2", "1952").await?;
+    let item: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind like 'family_%' and status = 'open'",
+    )
+    .bind(v2)
+    .fetch_one(&a.db.pool)
+    .await?;
+    let preview_uri = format!("/review/{item}/family-preview");
+    let (status, preview) = send(&a, "alex", "GET", &preview_uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let fields: Vec<&str> = preview["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["field"].as_str())
+        .collect();
+    assert_eq!(fields, ["death"], "{preview}");
+    assert_eq!(preview["candidates"][0]["display_name"], "Tomás Ortega", "{preview}");
+    let digest = preview["digest"].as_str().expect("digest").to_string();
+    let (status, body) = send(
+        &a,
+        "alex",
+        "GET",
+        &format!("{preview_uri}?ancestor_id=not-a-uuid"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let accept = json!({"edits": {"choices": {"death": "keep"}, "digest_seen": digest}});
+    let (status, body) = send(&a, "alex", "POST", &format!("/review/{item}/accept"), Some(accept)).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, list) = send(&a, "alex", "GET", "/profiles/lucia/family", None).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let tomas = list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["relationship"] == "GGRFTH")
+        .expect("Tomás on Lucía");
+    assert_eq!(tomas["death_date"], "1951", "the kept value stays: {tomas}");
+    Ok(())
+}

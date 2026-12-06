@@ -449,6 +449,8 @@ There are four kinds of review item for this flow:
 
 For a publication, the payload holds `observation_id`, `generation`, `suggested_ancestor_id`, `candidates` and `digest_seen`. A target choice needs a fresh preview and digest before approval. Approval computes its own diff. The approval edits carry the reviewer's decision: `ancestor_id` (a target among the candidates), `digest_seen` (the digest of the preview the reviewer saw, needed with a target choice), `choices` (`{field: "take" | "keep" | {"value": v}}`, "take" by default) or `keep_local: true`.
 
+`GET /review/{id}/family-preview` returns that preview. For a link or change item it lists the fields on offer, each with its current, incoming and resulting value, plus the digest and the candidates. `?ancestor_id=` previews another candidate. A candidate shows its name only when the reviewer can open every file behind it. For a conflict item the route returns the values the files disagree on, under the same rule. The review page offers **Take it** and **Keep the current value** for each field. A typed value goes through the API only.
+
 Approval of a publication runs in one transaction.
 
 1. Lock the history head, then the document and the suggested ancestor in the order in section 5.7.

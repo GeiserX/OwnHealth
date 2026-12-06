@@ -565,7 +565,11 @@ fn candidates(chosen: &BTreeMap<&Support, Chosen<'_>>, unit: &Unit) -> Vec<Candi
         c.supports.sort();
         c.publications.sort();
     }
-    out.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| canonical(&a.value).cmp(&canonical(&b.value))));
+    out.sort_by(|a, b| {
+        a.rank
+            .cmp(&b.rank)
+            .then_with(|| canonical(&a.value).cmp(&canonical(&b.value)))
+    });
     out
 }
 
@@ -615,12 +619,10 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
             Some(_) if mutant("M3") && !cands.is_empty() => by_default(&mut conflicts),
             Some((seq, Op::Set(v))) => Decided::Authored(seq, Some(v.clone())),
             Some((seq, Op::Clear)) => Decided::Authored(seq, None),
-            Some((_, Op::Choose(support))) => {
-                match cands.iter().find(|c| c.supports.contains(support)) {
-                    Some(c) => Decided::File(c.clone()),
-                    None => by_default(&mut conflicts),
-                }
-            }
+            Some((_, Op::Choose(support))) => match cands.iter().find(|c| c.supports.contains(support)) {
+                Some(c) => Decided::File(c.clone()),
+                None => by_default(&mut conflicts),
+            },
             Some((_, Op::Release)) | None => by_default(&mut conflicts),
         };
         decided.insert(unit.clone(), d);
@@ -645,10 +647,8 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
         Some(Decided::File(c)) => Some(c.value.clone()),
         _ => None,
     };
-    if let (Some(born), Some(death)) = (
-        value_of(decided.get(&Unit::Born)),
-        value_of(decided.get(&Unit::Death)),
-    ) && !dates_agree(&born, &death)
+    if let (Some(born), Some(death)) = (value_of(decided.get(&Unit::Born)), value_of(decided.get(&Unit::Death)))
+        && !dates_agree(&born, &death)
     {
         let drop = match (decided.get(&Unit::Born), decided.get(&Unit::Death)) {
             (Some(Decided::Authored(..)), Some(Decided::File(_))) => Some(Unit::Death),
@@ -721,7 +721,13 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
         {
             sensitive = true;
             tag_seq = Some(a.seq);
-            tags.extend(v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+            tags.extend(
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string),
+            );
         }
     }
     if !tags.is_empty() {
@@ -841,7 +847,10 @@ mod tests {
 
     #[test]
     fn units_round_trip_through_their_names() {
-        for u in SCALAR_UNITS.into_iter().chain([Unit::Condition("snomed|363346000".into())]) {
+        for u in SCALAR_UNITS
+            .into_iter()
+            .chain([Unit::Condition("snomed|363346000".into())])
+        {
             assert_eq!(u.to_string().parse::<Unit>(), Ok(u.clone()));
         }
         assert!("condition:".parse::<Unit>().is_err());
