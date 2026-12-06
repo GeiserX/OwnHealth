@@ -206,3 +206,6 @@ loinc	alias_group	method	long_name	component	property	time	system	scale	example_
 1977-8	urine_bilirubin_strip		Bilirubin.total [Presence] in Urine	Bilirubin	PrThr	Pt	Urine	Ord		ACTIVE
 3167-4	urine_volume_24h		Volume of 24 hour Urine	Specimen volume	Vol	24H	Urine	Qn	L	ACTIVE
 59069-5	ana_hep2	hep2-ifa	Nuclear Ab [Presence] in Serum by Hep2 substrate	Nuclear Ab	PrThr	Pt	Ser	Ord		ACTIVE
+5048-4	ana_titre		Nuclear Ab [Titer] in Serum by Immunofluorescence	Nuclear Ab	Titr	Pt	Ser	SemiQn	{titer}	ACTIVE
+31147-2	rpr_titre		Reagin Ab [Titer] in Serum by RPR	Reagin Ab	Titr	Pt	Ser	SemiQn	{titer}	ACTIVE
+5371-0	aso_titre		Streptolysin O Ab [Titer] in Serum by Latex agglutination	Streptolysin O Ab	Titr	Pt	Ser	SemiQn	{titer}	ACTIVE

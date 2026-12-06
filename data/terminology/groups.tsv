@@ -162,3 +162,6 @@ sodium_blood	mmol/L	mmol/L	mmol/L	90	200	Sodium (whole blood)	Sodio (sangre)
 potassium_blood	mmol/L	mmol/L	mmol/L	1	12	Potassium (whole blood)	Potasio (sangre)
 ana_hep2						Antinuclear antibodies (HEp-2 IFA)	Anticuerpos antinucleares (HEp-2 IFA)
 anoes						Liver and gastric autoantibody panel (ANOES)	Panel de autoanticuerpos hepáticos y gástricos (ANOES)	local
+ana_titre						Antinuclear antibodies titre	Título de anticuerpos antinucleares (ANA)
+rpr_titre						RPR titre	Título RPR
+aso_titre						Antistreptolysin O titre	Título de antiestreptolisina O (ASLO)

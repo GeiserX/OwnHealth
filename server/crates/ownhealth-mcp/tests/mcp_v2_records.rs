@@ -1951,3 +1951,36 @@ async fn a_rename_correction_with_same_value_and_unit_refreshes_canonical_units(
     assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_date_only_correction_repicks_an_age_banded_numeric_range() -> R {
+    use ownhealth_core::observations::get_observation;
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    sqlx::query("update profile set birth_date = date '2006-03-03' where id = $1")
+        .bind(w.pid("alex"))
+        .execute(&w.db.pool)
+        .await?;
+    let source = SrcIn::manual(Some(w.user("alex")));
+    let banded = observation(
+        &w,
+        json!({
+            "category": "laboratory", "printed_name": "Synthetic banded", "printed_value": "60",
+            "value_num": "60", "printed_ref_range": "Children: <40; Adults: <80",
+            "interpretation": "H", "ref_high": "40", "ref_applies": {"age_max": 17}
+        }),
+        source,
+    )
+    .await?;
+    let queued = propose_correction(&mcp, banded.id, json!({"timing": {"date": "2024-03-03"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected banded"))?;
+    assert_eq!(saved.ref_high, Some(80.into()));
+    assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})));
+    assert_eq!(saved.interpretation.as_deref(), Some("N"));
+    Ok(())
+}

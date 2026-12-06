@@ -855,11 +855,15 @@ async fn trend(
             continue;
         };
         let day = day_of(r);
-        // a first value with no printed range and no lab flag, or an undecidable comparator with no flag,
-        // has nothing to be judged as in-range
-        let unassessed =
-            (!measured_before && r.ref_low.is_none() && r.ref_high.is_none() && r.interpretation.is_none())
-                || (r.value_cmp.is_some() && r.interpretation.is_none());
+        // Share the exact same unassessed policy with ownhealth-rules so chart and engine agree.
+        let has_flag = r.interpretation.as_deref().is_some_and(|s| !s.is_empty())
+            || r.printed_flag.as_deref().is_some_and(|s| !s.is_empty());
+        let unassessed = ownhealth_rules::is_point_unassessed(
+            measured_before,
+            r.ref_low.is_some() || r.ref_high.is_some(),
+            has_flag,
+            r.value_cmp.is_some(),
+        );
         if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(day) {
             slot.insert(status(&mut tx, profile_id, &group, day).await?);
         }

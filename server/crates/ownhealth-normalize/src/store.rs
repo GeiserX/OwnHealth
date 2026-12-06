@@ -164,55 +164,63 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    // a correction reads the stored range in the language it was printed in, as rederive does; the
-    // corrector's language applies to the value they typed, not to the report's range
-    let range_lang = match previous {
-        Some(old) => range_language(&mut *conn, old.document_id).await?,
-        None => row.lang,
-    };
-    let ranges = match printed_range {
-        Some(r) => parse_range(r, range_lang, row.printed_unit)?,
-        None => Vec::new(),
-    };
     let on = row.effective_at.date_naive();
-    let mut range: Option<RefRange> = if ranges.is_empty() {
-        None
+    let age_on = age_at(prof.birth_date, on);
+    let literal_result = pdf && is_literal_result(row.printed_value);
+    let mut resolved_prev: Option<ResolvedRange> = None;
+    let mut range: Option<RefRange> = if let Some(old) = previous {
+        // a correction reads the stored range in the language it was printed in, through the same
+        // single resolver used by hand entry and rederive
+        let range_lang = range_language(&mut *conn, old.document_id).await?;
+        let res = resolve_stored_range(old, range_lang, row.printed_unit, prof.sex_at_birth.as_deref(), age_on)?;
+        if let Some(c) = &res.check {
+            checks.push(c.clone());
+        }
+        let r = res.range.clone();
+        resolved_prev = Some(res);
+        r
     } else {
-        pick_range(&ranges, prof.sex_at_birth.as_deref(), age_at(prof.birth_date, on)).cloned()
-    };
-    if let Some(pr) = printed_range.filter(|r| !r.trim().is_empty()) {
-        if ranges.is_empty() {
-            checks.push(fail(
-                "range",
-                "range_parse",
-                format!("cannot read the range {}", py_repr(pr)),
-            ));
-        } else if let Some(r) = &range {
-            if let (Some(lo), Some(hi)) = (r.low, r.high)
-                && lo >= hi
-            {
+        let ranges = match printed_range {
+            Some(r) => parse_range(r, row.lang, row.printed_unit)?,
+            None => Vec::new(),
+        };
+        let mut r: Option<RefRange> = if ranges.is_empty() {
+            None
+        } else {
+            pick_range(&ranges, prof.sex_at_birth.as_deref(), age_on).cloned()
+        };
+        if let Some(pr) = printed_range.filter(|r| !r.trim().is_empty()) {
+            if ranges.is_empty() {
                 checks.push(fail(
                     "range",
                     "range_parse",
-                    format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
+                    format!("cannot read the range {}", py_repr(pr)),
                 ));
-                range = None;
+            } else if let Some(picked) = &r {
+                if let (Some(lo), Some(hi)) = (picked.low, picked.high)
+                    && lo >= hi
+                {
+                    checks.push(fail(
+                        "range",
+                        "range_parse",
+                        format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
+                    ));
+                    r = None;
+                } else {
+                    checks.push(Check::pass("range"));
+                }
             } else {
-                checks.push(Check::pass("range"));
+                checks.push(fail(
+                    "range",
+                    "range_parse",
+                    "no printed range applies to this profile's sex and age".into(),
+                ));
             }
-        } else {
-            checks.push(fail(
-                "range",
-                "range_parse",
-                "no printed range applies to this profile's sex and age".into(),
-            ));
         }
-    }
-
-    let literal_result = pdf && is_literal_result(row.printed_value);
-    if let Some(old) = previous {
-        range = judging_range(old, range, range_lang, row.printed_unit)?;
-    } else if pdf
+        r
+    };
+    if previous.is_none()
+        && pdf
         && pv.value.is_none()
         && (pv.text_code.is_some() || literal_result)
         && let Some(r) = &mut range
@@ -302,23 +310,18 @@ async fn normalize_with_previous(
         value_text,
         value_code: pv.text_code.clone(),
         method: derived.method,
-        // a correction keeps the bounds the row stored, as rederive does: the range picked again only
-        // judges the value, it never adds numeric bounds the row did not have
-        ref_low: match previous {
-            Some(old) => old.ref_low,
+        // a correction uses the resolved bounds from the single range resolver: stored hand-typed
+        // bounds are kept, while age-banded bounds from printed_ref_range re-pick for the new date
+        ref_low: match &resolved_prev {
+            Some(res) => res.ref_low,
             None => range.as_ref().and_then(|r| r.low),
         },
-        ref_high: match previous {
-            Some(old) => old.ref_high,
+        ref_high: match &resolved_prev {
+            Some(res) => res.ref_high,
             None => range.as_ref().and_then(|r| r.high),
         },
-        ref_applies: match previous {
-            Some(old) if old.ref_low.is_some() || old.ref_high.is_some() => old.ref_applies.clone(),
-            // a range without stored bounds was picked again for this date: keep what it applies to
-            Some(_) => range
-                .as_ref()
-                .map(|r| r.applies_to.clone())
-                .filter(|a| a.as_object().is_some_and(|o| !o.is_empty())),
+        ref_applies: match &resolved_prev {
+            Some(res) => res.ref_applies.clone(),
             None => ref_applies,
         },
         specimen: derived.specimen,
@@ -535,6 +538,167 @@ fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
 /// The range a stored row is judged by, the same for a correction and for rederive: its stored bounds
 /// when it has them (with the operator its printed range gives them), else the range picked again from
 /// its printed text. The stored bounds themselves are never changed here.
+/// Single authoritative range resolution for a stored observation, shared by hand-entry
+/// corrections, MCP corrections, and `rederive`.
+#[derive(Debug, Clone)]
+pub struct ResolvedRange {
+    /// The effective range used to judge the value.
+    pub range: Option<RefRange>,
+    /// Numeric lower bound to persist on the replacement row.
+    pub ref_low: Option<Decimal>,
+    /// Numeric upper bound to persist on the replacement row.
+    pub ref_high: Option<Decimal>,
+    /// `ref_applies` metadata to persist on the replacement row.
+    pub ref_applies: Option<Value>,
+    /// Range parse check for `normalize_correction` when `printed_ref_range` is non-empty.
+    pub check: Option<Check>,
+}
+
+/// True when the row's printed range originated from a hand-entry / agent form rather than a
+/// report or structured import. Keyed on provenance (`document_id` and original `source_kind`),
+/// never on the latest correction's author.
+fn is_manual_range_source(row: &Observation) -> bool {
+    row.document_id.is_none() && matches!(row.source_kind.as_str(), "self_reported" | "agent_written")
+}
+
+fn non_empty_applies(v: &Value) -> Option<Value> {
+    v.as_object().is_some_and(|o| !o.is_empty()).then(|| v.clone())
+}
+
+fn find_matching_band(
+    text: &str,
+    lang: &str,
+    unit: Option<&str>,
+    matches_bounds: impl Fn(&RefRange) -> bool,
+) -> Result<Option<RefRange>> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if let Some(range) = parse_range(text, lang, unit)?.into_iter().find(&matches_bounds) {
+        return Ok(Some(range));
+    }
+    if let Some(range) = crate::text::parse_manual_range(text).filter(&matches_bounds) {
+        return Ok(Some(range));
+    }
+    for l in tables::LANGS {
+        if let Some(range) = parse_range(text, l, unit)?.into_iter().find(&matches_bounds) {
+            return Ok(Some(range));
+        }
+    }
+    // Count-unit fallback: if the unit was cleared (e.g. Spanish `/uL` -> None), recover the
+    // exact band and strictness operator (`<` vs `<=`) from the count-unit reading.
+    if let Some(range) = parse_range(text, lang, Some("/uL"))?.into_iter().find(&matches_bounds) {
+        return Ok(Some(range));
+    }
+    for l in tables::LANGS {
+        if let Some(range) = parse_range(text, l, Some("/uL"))?.into_iter().find(&matches_bounds) {
+            return Ok(Some(range));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve the judging range and persisted bounds for an existing stored observation.
+///
+/// Every path (hand entry, structured writer, MCP correction, and `rederive`) calls this function
+/// so they never disagree on parser selection, `low >= high` rejection, operator recovery when a
+/// unit is cleared, or re-picking an age-banded range when the observation date moves.
+pub fn resolve_stored_range(
+    row: &Observation,
+    lang: &str,
+    unit: Option<&str>,
+    sex: Option<&str>,
+    age: Option<i32>,
+) -> Result<ResolvedRange> {
+    let printed = row.printed_ref_range.as_deref().filter(|s| !s.trim().is_empty());
+    let mut check: Option<Check> = None;
+    let mut picked: Option<RefRange> = None;
+
+    if let Some(pr) = printed {
+        let manual_picked = is_manual_range_source(row)
+            .then(|| crate::text::parse_manual_range(pr))
+            .flatten();
+        if let Some(m) = manual_picked {
+            if let (Some(lo), Some(hi)) = (m.low, m.high)
+                && lo >= hi
+            {
+                check = Some(fail(
+                    "range",
+                    "range_parse",
+                    format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
+                ));
+            } else {
+                check = Some(Check::pass("range"));
+                picked = Some(m);
+            }
+        } else {
+            let ranges = parse_range(pr, lang, unit)?;
+            if ranges.is_empty() {
+                check = Some(fail(
+                    "range",
+                    "range_parse",
+                    format!("cannot read the range {}", py_repr(pr)),
+                ));
+            } else if let Some(r) = pick_range(&ranges, sex, age).cloned() {
+                if let (Some(lo), Some(hi)) = (r.low, r.high)
+                    && lo >= hi
+                {
+                    check = Some(fail(
+                        "range",
+                        "range_parse",
+                        format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
+                    ));
+                } else {
+                    check = Some(Check::pass("range"));
+                    picked = Some(r);
+                }
+            } else {
+                check = Some(fail(
+                    "range",
+                    "range_parse",
+                    "no printed range applies to this profile's sex and age".into(),
+                ));
+            }
+        }
+    }
+
+    let row_applies = row.ref_applies.as_ref().and_then(non_empty_applies);
+
+    if row.ref_low.is_some() || row.ref_high.is_some() {
+        // If stored bounds came from a demographic/age band in printed_ref_range, re-pick the band
+        // for the current date/age instead of keeping the stale band's bounds (#261).
+        if let (Some(applies), Some(pr)) = (&row_applies, printed) {
+            let matches_stored =
+                |r: &RefRange| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == *applies;
+            if find_matching_band(pr, lang, unit, matches_stored)?.is_some() {
+                return Ok(ResolvedRange {
+                    ref_low: picked.as_ref().and_then(|r| r.low),
+                    ref_high: picked.as_ref().and_then(|r| r.high),
+                    ref_applies: picked.as_ref().and_then(|r| non_empty_applies(&r.applies_to)),
+                    range: picked,
+                    check,
+                });
+            }
+        }
+        let r = stored_numeric_range(row, picked, lang, unit)?;
+        return Ok(ResolvedRange {
+            range: Some(r),
+            ref_low: row.ref_low,
+            ref_high: row.ref_high,
+            ref_applies: row_applies,
+            check,
+        });
+    }
+
+    Ok(ResolvedRange {
+        ref_low: None,
+        ref_high: None,
+        ref_applies: picked.as_ref().and_then(|r| non_empty_applies(&r.applies_to)),
+        range: picked,
+        check,
+    })
+}
+
 pub fn judging_range(
     row: &Observation,
     picked: Option<RefRange>,
@@ -566,19 +730,8 @@ pub fn stored_numeric_range(
     // The bounds already stored for this row identify its printed range. Recover its operator
     // even if the correction's locale or unit reads the printed number differently.
     let text = row.printed_ref_range.as_deref().unwrap_or_default();
-    if !text.is_empty() {
-        if let Some(range) = parse_range(text, lang, unit)?.into_iter().find(matches_bounds) {
-            return Ok(range);
-        }
-        // a range typed by hand ("<.5", "<= 1,234") is read the way the form reads it
-        if let Some(range) = crate::text::parse_manual_range(text).filter(matches_bounds) {
-            return Ok(range);
-        }
-        for lang in tables::LANGS {
-            if let Some(range) = parse_range(text, lang, unit)?.into_iter().find(matches_bounds) {
-                return Ok(range);
-            }
-        }
+    if let Some(range) = find_matching_band(text, lang, unit, matches_bounds)? {
+        return Ok(range);
     }
     let (low_inclusive, high_inclusive) = parsed
         .filter(|r| {
@@ -596,17 +749,6 @@ pub fn stored_numeric_range(
         high_inclusive,
         text_code: None,
     })
-}
-
-fn reparse(
-    printed: &str,
-    lang: &str,
-    unit: Option<&str>,
-    sex: Option<&str>,
-    age: Option<i32>,
-) -> Result<Option<RefRange>> {
-    let ranges = parse_range(printed, lang, unit)?;
-    Ok(pick_range(&ranges, sex, age).cloned())
 }
 
 /// Recompute the derived layer (loinc, alias group, canonical, interpretation) after a table change.
@@ -645,12 +787,8 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         };
         let sex = row.sex_at_birth.as_deref();
         let age_then = age_at(row.birth_date, row.effective_date);
-        let printed_range = r.printed_ref_range.as_deref().filter(|s| !s.is_empty());
-        let parsed = printed_range
-            .map(|pr| reparse(pr, lang, r.printed_unit.as_deref(), sex, age_then))
-            .transpose()?
-            .flatten();
-        let range = judging_range(r, parsed, lang, r.printed_unit.as_deref())?;
+        let resolved = resolve_stored_range(r, lang, r.printed_unit.as_deref(), sex, age_then)?;
+        let range = resolved.range;
         // a structured source's LOINC and UCUM code are truth: keep them, whoever accepted the row
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
         let received = r.accepted_by == "import" || fhir_import;
@@ -691,8 +829,11 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         if derived.loinc.is_none() && r.loinc.is_some() {
             continue; // never lose a code a row already had
         }
+        let old_applies = r.ref_applies.as_ref().and_then(non_empty_applies);
+        let band_changed =
+            resolved.ref_low != r.ref_low || resolved.ref_high != r.ref_high || resolved.ref_applies != old_applies;
         let changed = diff(r, &derived);
-        if changed.is_empty() {
+        if changed.is_empty() && !band_changed {
             continue;
         }
         let new = ObservationIn {
@@ -709,9 +850,9 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             value_text: r.value_text.clone(),
             value_code: r.value_code.clone(),
             method: derived.method,
-            ref_low: r.ref_low,
-            ref_high: r.ref_high,
-            ref_applies: r.ref_applies.clone().filter(|v| !v.is_null()),
+            ref_low: resolved.ref_low,
+            ref_high: resolved.ref_high,
+            ref_applies: resolved.ref_applies,
             specimen: r.specimen.clone(),
             loinc: derived.loinc,
             alias_group: derived.alias_group,

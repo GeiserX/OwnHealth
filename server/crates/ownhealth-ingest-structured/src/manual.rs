@@ -4,8 +4,8 @@
 
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, Utc};
 use ownhealth_core::observations::{
-    CommitOptions, Committed, Observation, ObservationIn, commit_observation, get_observation_for_profile,
-    supersede_observation,
+    CommitOptions, Committed, EffectivePrecision, Observation, ObservationIn, commit_observation, correct_observation,
+    get_observation_for_profile,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::titre::manual_text_code;
@@ -297,37 +297,16 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         (Some(r), Some(printed), input.ref_low, input.ref_high, None)
     } else if let Some(prev) = input.previous {
         let pr = prev.printed_ref_range.clone();
-        let mut applies = prev.ref_applies.clone().filter(|v| !v.is_null());
-        // the stored range is read in its own language, as MCP corrections and rederive read it
         let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
-        let printed = pr.as_deref().filter(|s| !s.trim().is_empty());
-        // the printed range picked again with the unit the row will carry, as MCP corrections and
-        // rederive pick it
-        let picked = match printed {
-            Some(pr_str) => {
-                let ranges = normalize::parse_range(pr_str, range_lang, unit)?;
-                let age = normalize::age_at(birth_date, input.effective_at.date_naive());
-                normalize::pick_range(&ranges, sex.as_deref(), age).cloned()
-            }
-            None => None,
-        };
-        let r = if prev.ref_low.is_some() || prev.ref_high.is_some() {
-            normalize::judging_range(prev, picked, range_lang, unit)?
-        } else if let Some(pr_str) = printed {
-            let manual = matches!(prev.source_kind.as_str(), "self_reported" | "agent_written")
-                .then(|| normalize::parse_manual_range(pr_str))
-                .flatten();
-            let selected = manual.or(picked);
-            applies = selected
-                .as_ref()
-                .map(|r| &r.applies_to)
-                .filter(|a| a.as_object().is_some_and(|o| !o.is_empty()))
-                .cloned();
-            selected
-        } else {
-            None
-        };
-        (r, pr, prev.ref_low, prev.ref_high, applies)
+        let age = normalize::age_at(birth_date, input.effective_at.date_naive());
+        let resolved = normalize::resolve_stored_range(prev, range_lang, unit, sex.as_deref(), age)?;
+        (
+            resolved.range,
+            pr,
+            resolved.ref_low,
+            resolved.ref_high,
+            resolved.ref_applies,
+        )
     } else {
         (None, None, None, None, None)
     };
@@ -473,10 +452,19 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
         label: Some("manual".into()), // a code: the UI says "entered by hand" in its language
         ..SrcIn::manual(Some(m.user_id))
     });
-    let committed = match m.corrects {
+    let committed = match &previous {
         Some(old) => {
             let reason = m.reason.filter(|r| !r.is_empty()).unwrap_or("corrected");
-            supersede_observation(&mut *conn, old, &obs, &src, "person", reason, Some(m.user_id)).await?
+            correct_observation(
+                &mut *conn,
+                old,
+                obs,
+                &src,
+                reason,
+                m.user_id,
+                EffectivePrecision::Unspecified,
+            )
+            .await?
         }
         None => {
             commit_observation(
