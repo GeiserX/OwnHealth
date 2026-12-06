@@ -812,7 +812,7 @@ pub(crate) async fn lock_family_history_of_document(conn: &mut PgConnection, doc
 /// The bundle's Patient identifier, `system|value`, for the streams of its relatives.
 fn patient_identifier(entries: &[Entry]) -> Option<String> {
     let patient = entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource)?;
-    py::list(Some(patient), "identifier").into_iter().find_map(|ident| {
+    py::list(Some(patient), "identifier").iter().find_map(|ident| {
         let value = py::get_truthy(Some(ident), "value")?;
         let system = py::get_truthy(Some(ident), "system")
             .map(|s| py::py_str(Some(s)))

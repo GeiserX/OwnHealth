@@ -3929,7 +3929,7 @@ async fn upload_tomas(a: &App, profile: Uuid, version: &str, died: &str) -> anyh
     let bytes = serde_json::to_vec(&bundle)?;
     let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
     let doc = create_document(
-        &mut *c,
+        &mut c,
         &NewDocument {
             filename: Some("relatives.json"),
             ..NewDocument::upload(

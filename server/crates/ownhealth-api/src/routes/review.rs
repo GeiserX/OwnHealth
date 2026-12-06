@@ -3,6 +3,7 @@
 //! ```text
 //! GET  /api/review                     ?status=open&profile=&kind=&document_id=&limit=100&offset=0
 //! GET  /api/review/{id}
+//! GET  /api/review/{id}/family-preview ?ancestor_id=
 //! POST /api/review/{id}/accept         {"edits": {...} | null}
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
