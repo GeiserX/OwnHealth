@@ -1615,6 +1615,8 @@ async fn accept_family_item(
         .cloned()
         .unwrap_or_default();
     let received = data.clone();
+    // An item queued before this release is approved under the checks it was queued with.
+    let queued_before_dates = payload.get(VITAL_DATES).is_none();
     let mut recorded_death_age = None;
     let marking_living = edits.and_then(|fields| fields.get("deceased")) == Some(&Value::Bool(false));
     // a reviewer edits columns, never the resource itself
@@ -1634,17 +1636,23 @@ async fn accept_family_item(
                 }
             }
         }
+        // Such an item keeps its recorded death age through a birth edit, as that release did; only
+        // a death date, which it never had, weighs the age against the dates.
         if e.contains_key("born_year") && !e.contains_key("born_date") && e.get("born_year") != data.get("born_year") {
             data.shift_remove("born_date");
             data.shift_remove("born_precision");
-            take_recorded_death_age(&mut data);
+            if !queued_before_dates {
+                take_recorded_death_age(&mut data);
+            }
         }
         if e.contains_key("born_date") && e.get("born_date") != data.get("born_date") {
             if !e.contains_key("born_year") {
                 data.shift_remove("born_year");
             }
             data.shift_remove("born_precision");
-            take_recorded_death_age(&mut data);
+            if !queued_before_dates {
+                take_recorded_death_age(&mut data);
+            }
         }
         if e.contains_key("death_date") && e.get("death_date") != data.get("death_date") {
             data.shift_remove("death_precision");
@@ -1665,8 +1673,8 @@ async fn accept_family_item(
     }
     let mut member: MemberIn =
         serde_json::from_value(Value::Object(data)).map_err(|e| Error::Invalid(e.to_string()))?;
-    // An item queued before this release is approved under the checks it was queued with.
-    member.queued_before_dates = payload.get(VITAL_DATES).is_none();
+    member.queued_before_dates = queued_before_dates;
+    member.from_file = true;
     let member = if recorded_death_age.is_some() {
         member.normalized_with_recorded_death_age(recorded_death_age)?
     } else {

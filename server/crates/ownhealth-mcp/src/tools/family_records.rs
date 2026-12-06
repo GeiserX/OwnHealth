@@ -1277,6 +1277,7 @@ async fn prepare_member(
         sensitivity: sensitivity.clone(),
         fhir: None,
         queued_before_dates: false,
+        from_file: false,
     }
     .normalized_with_recorded_death_age(recorded_death_age)
     .map_err(|_| v2::bad_input())?;

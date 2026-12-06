@@ -2484,9 +2484,20 @@ async fn fhir_files_keep_their_relatives_local_and_never_touch_a_manual_shared_r
     assert_eq!(local(&mut tx).await?, approved);
     for item in items(&mut tx, later_doc, None).await? {
         let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
-        let _ = review::accept(&mut attempt, item.id, actor, None).await;
+        // The held item still approves, and it adds a relative to Alex's profile only.
+        let ids = review::accept(&mut attempt, item.id, actor, None).await?;
+        let [id] = ids.as_slice() else {
+            anyhow::bail!("expected one relative, got {ids:?}");
+        };
+        let row = family::get(&mut attempt, *id).await?.expect("the approved relative");
+        assert_eq!(
+            (row.profile_id, row.status.as_str(), row.ancestor_id),
+            (alex, "current", None)
+        );
+        assert_eq!(shared_state(&mut attempt).await?, shared);
         attempt.rollback().await?;
     }
+    assert_eq!(local(&mut tx).await?, approved);
     assert_eq!(shared_state(&mut tx).await?, shared);
 
     // Approval, then retraction: the approved relatives go with their file.
@@ -2511,8 +2522,9 @@ async fn fhir_files_keep_their_relatives_local_and_never_touch_a_manual_shared_r
 }
 
 /// A family item held before this version has no `vital_dates` marker and is approved under the
-/// v1.0.4 checks: a death age above the years since birth still goes through. The same item queued
-/// by this version is refused.
+/// v1.0.4 checks: a death age above the years since birth still goes through, and a reviewer's edit
+/// of the birth year keeps the recorded death age. The same item queued by this version is refused,
+/// and the same edit of it drops the age the new birth year rules out.
 #[tokio::test]
 async fn a_family_item_held_before_this_version_is_approved_under_its_old_checks() -> R {
     let env = Env::new().await?;
@@ -2520,11 +2532,11 @@ async fn a_family_item_held_before_this_version_is_approved_under_its_old_checks
     let fam = family(&mut tx).await?;
     let profile = fam.profile("alex");
     let reviewer = fam.user("alex");
-    let item = async |tx: &mut PgConnection, id: &str, marked: bool| -> anyhow::Result<Uuid> {
+    let item = async |tx: &mut PgConnection, id: &str, marked: bool, born: i32| -> anyhow::Result<Uuid> {
         let mut payload = json!({
             "projection": "family_member",
             "member": {
-                "profile_id": profile, "relationship": "FTH", "born_year": 2000,
+                "profile_id": profile, "relationship": "FTH", "born_year": born,
                 "deceased": true, "death_age": 80,
             },
             "src": {
@@ -2548,7 +2560,7 @@ async fn a_family_item_held_before_this_version_is_approved_under_its_old_checks
         )
         .await?)
     };
-    let legacy = item(&mut tx, "synthetic-legacy-age", false).await?;
+    let legacy = item(&mut tx, "synthetic-legacy-age", false, 2000).await?;
     let accepted = review::accept(&mut tx, legacy, reviewer, None).await?;
     let [row] = accepted.as_slice() else {
         anyhow::bail!("expected one relative, got {accepted:?}");
@@ -2556,11 +2568,59 @@ async fn a_family_item_held_before_this_version_is_approved_under_its_old_checks
     let row = ownhealth_core::family::get(&mut tx, *row).await?.expect("the relative");
     assert_eq!((row.born_year, row.death_age), (Some(2000), Some(80)));
 
-    let current = item(&mut tx, "synthetic-current-age", true).await?;
+    let current = item(&mut tx, "synthetic-current-age", true, 2000).await?;
     let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
     let refused = review::accept(&mut attempt, current, reviewer, None).await;
     attempt.rollback().await?;
     assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+
+    // Born 1940, died at 80; the reviewer corrects only the birth year to 2000.
+    let edit = json!({"born_year": 2000});
+    let approve_edited = async |tx: &mut PgConnection, id: Uuid| -> anyhow::Result<ownhealth_core::family::Member> {
+        let accepted = review::accept(tx, id, reviewer, Some(&edit)).await?;
+        let [row] = accepted.as_slice() else {
+            anyhow::bail!("expected one relative, got {accepted:?}");
+        };
+        Ok(ownhealth_core::family::get(tx, *row).await?.expect("the relative"))
+    };
+    let legacy_edited = item(&mut tx, "synthetic-legacy-edited", false, 1940).await?;
+    let row = approve_edited(&mut tx, legacy_edited).await?;
+    assert_eq!(
+        (row.born_year, row.death_age, row.deceased),
+        (Some(2000), Some(80), true)
+    );
+    let current_edited = item(&mut tx, "synthetic-current-edited", true, 1940).await?;
+    let row = approve_edited(&mut tx, current_edited).await?;
+    assert_eq!((row.born_year, row.death_age, row.deceased), (Some(2000), None, true));
+    Ok(())
+}
+
+/// A file that 1.0.4 could read stores the relative 1.0.4 stored: an onset age of 42.8 years is 43,
+/// and a condition that contributed to death leaves a relative the file does not mark deceased living.
+#[tokio::test]
+async fn an_imported_relative_keeps_the_1_0_4_onset_age_and_deceased_flag() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let relative = json!({
+        "resourceType": "FamilyMemberHistory", "id": "synthetic-parity-relative", "status": "completed",
+        "patient": {"reference": "Patient/alex-rivera"},
+        "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "FTH"}]},
+        "condition": [{"code": {"coding": [{"system": "http://snomed.info/sct", "code": "22298006"}]},
+                       "onsetAge": {"value": 42.8, "unit": "a"}, "contributedToDeath": true}]
+    });
+    let bundle = issued_bundle(&mut tx, &fam, "urn:synthetic-parity-issuer", &[&relative]).await?;
+    let (_, summary) = import_file(&mut tx, &env, &fam, &bundle, "parity.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let row = ownhealth_core::family::list(&mut tx, alex, true)
+        .await?
+        .pop()
+        .expect("the relative");
+    assert!(!row.deceased);
+    assert_eq!(row.death_age, None);
+    assert_eq!(row.conditions.0[0].onset_age, Some(43));
+    assert_eq!(row.conditions.0[0].contributed_to_death, Some(true));
     Ok(())
 }
 

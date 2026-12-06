@@ -645,7 +645,11 @@ async fn a_held_fhir_update_of_a_shared_relative_is_refused() -> anyhow::Result<
     for user in [reviewer, owner] {
         let mut tx = db.pool.begin().await?;
         let result = accept(&mut tx, item, user, None).await;
-        assert!(result.is_err(), "{result:?}");
+        assert!(
+            matches!(&result, Err(ownhealth_core::Error::Invalid(message))
+                if message == "a shared ancestor must be corrected through its editor access"),
+            "{result:?}"
+        );
         tx.rollback().await?;
     }
     let after = family::get(&mut conn, added.id).await?.expect("shared relative");
@@ -743,10 +747,10 @@ async fn fractional_sub_year_deceased_age_never_emits_zero_after_notes_edit() ->
         "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "BRO"}]},
         "name": "Fictional Infant Brother",
         "deceasedAge": {
-            "value": 0.75,
-            "unit": "a",
+            "value": 9,
+            "unit": "mo",
             "system": "http://unitsofmeasure.org",
-            "code": "a"
+            "code": "mo"
         }
     });
     let Mapped::Family { member, .. } = family_member_history(&resource, alex) else {
