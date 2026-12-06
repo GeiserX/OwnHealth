@@ -283,6 +283,48 @@ async fn a_proposal_queued_before_this_release_is_accepted_as_it_was_checked() -
 }
 
 #[tokio::test]
+async fn a_relative_1_0_4_proposed_is_proposed_and_accepted_with_its_values() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    // a father born in 2000 who died at 80: 1.0.4 never compared the two
+    let tree = b"0 HEAD\n1 GEDC\n2 VERS 5.5.1\n\
+0 @ME@ INDI\n1 SEX M\n1 FAMC @F1@\n\
+0 @F@ INDI\n1 SEX M\n1 BIRT\n2 DATE 2000\n1 DEAT\n2 AGE 80y\n1 FAMS @F1@\n\
+0 @F1@ FAM\n1 HUSB @F@\n1 CHIL @ME@\n0 TRLR\n";
+    let (s, v) = upload(&a, "alex", "/profiles/alex/family/gedcom", tree, Some("0")).await?;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(
+        (v["proposed"].as_array().map(Vec::len), v["outside"].as_u64()),
+        (Some(1), Some(0)),
+        "{v}"
+    );
+    let items = proposals(&a).await?;
+    let payload = &items[0]["payload"];
+    assert_eq!(
+        (
+            &payload["relationship"],
+            &payload["born_year"],
+            &payload["deceased"],
+            &payload["death_age"]
+        ),
+        (&json!("FTH"), &json!(2000), &json!(true), &json!(80))
+    );
+    let id = items[0]["id"].as_str().expect("the proposal");
+    let (s, v) = post(&a, "alex", &format!("/review/{id}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let rows = family::list(&mut *a.rt.pool.acquire().await?, alex, true).await?;
+    let father = rows
+        .iter()
+        .find(|m| m.relationship == "FTH")
+        .expect("the accepted father");
+    assert_eq!(
+        (father.born_year, father.death_age, father.deceased),
+        (Some(2000), Some(80), true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_gedcom_7_file_in_the_maximal70_shape_parses_and_proposes() -> R {
     let a = app().await?;
     let (s, v) = upload(&a, "alex", "/profiles/alex/family/gedcom/preview", F70, None).await?;

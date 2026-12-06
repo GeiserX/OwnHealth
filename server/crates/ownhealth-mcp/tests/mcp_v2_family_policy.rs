@@ -2524,3 +2524,252 @@ async fn the_review_card_shows_what_approval_stores() -> R {
     assert_eq!(stored(id).await?["born_year"], json!(1879));
     Ok(())
 }
+
+/// A relative as 1.0.4 stored it from a file: born 2000, died at 80, no death date. 1.0.4 never
+/// compared an age at death with the years since birth.
+async fn imported_young_father(w: &World) -> anyhow::Result<Uuid> {
+    let alex = w.pid("alex");
+    let mut relative = MemberIn::new(alex, "FTH");
+    (relative.born_year, relative.deceased, relative.death_age) = (Some(2000), true, Some(80));
+    relative.queued_before_dates = true;
+    relative.from_file = true;
+    let imported = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        document_id: Some(w.doc_id),
+        import_ref: Some("synthetic-register/FamilyMemberHistory/young-father".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    Ok(
+        family::add(&mut *w.conn().await?, &relative, &imported, "import", None, None)
+            .await?
+            .id,
+    )
+}
+
+#[tokio::test]
+async fn a_notes_correction_keeps_an_imported_death_age_the_years_since_birth_rule_out() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let id = imported_young_father(&w).await?;
+    let visible = family_view(&agent, json!({"profile": "alex", "id": id})).await?;
+    let row = &visible["data"]["items"][0];
+    // a correction that changes a date field is checked in full
+    let refused = agent
+        .call(
+            "propose_change",
+            member_change("correct", Some(row), json!({"death_age": 81})),
+        )
+        .await?
+        .err();
+    assert_eq!(refused["code"], "bad_input", "{refused}");
+    let correction = proposal(
+        &agent,
+        member_change("correct", Some(row), json!({"notes": "Checked against the register."})),
+    )
+    .await?;
+    let ids = review(&w, &owner, correction)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let stored = family::get(&mut *w.conn().await?, ids[0])
+        .await?
+        .expect("the corrected relative");
+    assert_ne!(stored.id, id);
+    assert_eq!(
+        (
+            stored.born_year,
+            stored.death_age,
+            stored.deceased,
+            stored.notes.as_deref()
+        ),
+        (Some(2000), Some(80), true, Some("Checked against the register.")),
+        "a notes correction keeps the age at death 1.0.4 stored"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlinking_a_hidden_relative_answers_the_same_whatever_its_hidden_conditions() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    // the token reads Alex, not Carmen, so a relative linked to Carmen is masked
+    let agent = w.connect(&w.tok().await?).await?;
+    let alex = w.pid("alex");
+    let contributing = json!([{"condition_kind": "mi", "contributed_to_death": true}]);
+    let mut answers = Vec::new();
+    for hidden_contribution in [true, false] {
+        let mut mother = MemberIn::new(alex, "MTH");
+        mother.born_year = Some(1955);
+        mother.conditions = vec![FamilyCondition {
+            kind: if hidden_contribution { "mi" } else { "t2d" }.into(),
+            contributed_to_death: hidden_contribution.then_some(true),
+            ..FamilyCondition::default()
+        }];
+        mother.from_file = true;
+        let imported = SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(w.doc_id),
+            import_ref: Some(format!(
+                "synthetic-register/FamilyMemberHistory/mother-{hidden_contribution}"
+            )),
+            ..SrcIn::new("fhir_import")
+        });
+        let row = family::add(
+            &mut *w.conn().await?,
+            &mother,
+            &imported,
+            "import",
+            None,
+            Some(w.pid("carmen")),
+        )
+        .await?;
+        assert!(
+            !family::get(&mut *w.conn().await?, row.id)
+                .await?
+                .expect("the mother")
+                .deceased
+        );
+        let page = family_view(&agent, json!({"profile": "alex", "id": row.id})).await?;
+        let item = &page["data"]["items"][0];
+        assert!(item["fields"].get("conditions").is_none(), "{item}");
+        let living = agent
+            .call(
+                "propose_change",
+                member_change(
+                    "correct",
+                    Some(item),
+                    json!({"linked_profile": null, "conditions": contributing, "deceased": false}),
+                ),
+            )
+            .await?;
+        let living = if living.is_error {
+            living.sc["code"].as_str().unwrap_or_default().to_string()
+        } else {
+            "queued".to_string()
+        };
+        let unlinked = proposal(
+            &agent,
+            member_change(
+                "correct",
+                Some(item),
+                json!({"linked_profile": null, "conditions": contributing}),
+            ),
+        )
+        .await?;
+        let ids = review(&w, &owner, unlinked)
+            .await?
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let stored = family::get(&mut *w.conn().await?, ids[0])
+            .await?
+            .expect("the unlinked mother");
+        answers.push((living, stored.deceased));
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "the answer must not depend on conditions the caller cannot read"
+    );
+    assert_eq!(answers[0], ("bad_input".to_string(), true));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_relative_made_sensitive_during_a_paged_read_is_left_out() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let first = shared_for_test(&w, "FTH").await?;
+    let member = shared_for_test(&w, "GGRFTH").await?;
+    let token = w
+        .token(Tok {
+            scopes: scopes(&["read:records", "write:propose"]),
+            ..Tok::default()
+        })
+        .await?;
+    let agent = w.connect(&token).await?;
+    // the first page pins the read's cutoff; the next page reads the relatives as of then
+    let mut args = json!({"profile": "alex", "limit": 1});
+    let first_page = family_view(&agent, args.clone()).await?;
+    assert_eq!(first_page["data"]["items"][0]["id"], json!(first.id));
+    args["cursor"] = first_page["next_cursor"].clone();
+    assert!(args["cursor"].is_string());
+    let listed = |page: &Value| {
+        page["data"]["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == json!(member.id)))
+    };
+    assert!(
+        listed(&family_view(&agent, args.clone()).await?),
+        "listed while it is not sensitive"
+    );
+
+    // This database only: the relatives read waits on an advisory lock the test holds, after the
+    // statement has taken its snapshot. The sensitive correction commits while it waits.
+    sqlx::query(
+        "create function test_wait_for_gate() returns boolean language plpgsql as $$
+         begin perform pg_advisory_lock_shared(1717); perform pg_advisory_unlock_shared(1717); return true; end $$",
+    )
+    .execute(&w.db.pool)
+    .await?;
+    sqlx::query(
+        "create or replace view family_member_access as
+         select m.id, m.src_id, m.profile_id,
+           case when not test_wait_for_gate() then null
+                when m.ancestor_id is null then cardinality(m.sensitivity) > 0
+                else coalesce(jsonb_array_length(r.facts->'sensitivity') > 0, true) end as sensitive,
+           m.ancestor_id is not null and (m.status <> 'current' or a.id is null) as unavailable
+         from family_member m
+         join profile p on p.id = m.profile_id
+         left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
+         left join family_ancestor_revision r on r.id = a.revision_id",
+    )
+    .execute(&w.db.pool)
+    .await?;
+    let pool = w.db.pool.clone();
+    let mut gate = pool.acquire().await?;
+    sqlx::query("select pg_advisory_lock(1717)").execute(&mut *gate).await?;
+    let correct_while_waiting = async {
+        loop {
+            // only the relatives read itself may wait here; an earlier statement never matches
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database()
+                 and wait_event = 'advisory' and query like '%join family_member_access visible%')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut writer = pool.begin().await?;
+        let current = family::get(&mut writer, member.id)
+            .await?
+            .context("the shared relative")?;
+        let mut sensitive = MemberIn::new(alex, "GGRFTH");
+        sensitive.deceased = true;
+        sensitive.sensitivity = vec!["mental_health".into()];
+        family::ancestors::correct(&mut writer, &current, &sensitive, w.user("alex")).await?;
+        writer.commit().await?;
+        sqlx::query("select pg_advisory_unlock(1717)")
+            .execute(&mut *gate)
+            .await?;
+        anyhow::Ok(())
+    };
+    let (page, corrected) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(family_view(&agent, args.clone()), correct_while_waiting)
+    })
+    .await?;
+    corrected?;
+    let page = page?;
+    assert!(
+        !listed(&page),
+        "a relative sensitive now needs read:sensitive, even on a page read as of an earlier time"
+    );
+    // and the page answers as one read after the change: nothing tells that a relative was there
+    let after = family_view(&agent, args).await?;
+    assert_eq!(
+        (&page["data"], &page["withheld"]),
+        (&after["data"], &after["withheld"]),
+        "{page}"
+    );
+    Ok(())
+}

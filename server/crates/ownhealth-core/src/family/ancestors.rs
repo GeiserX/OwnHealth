@@ -46,13 +46,11 @@ fn facts(member: &MemberIn) -> Result<Value> {
     Ok(value)
 }
 
-pub async fn hydrate(conn: &mut PgConnection, member: &mut Member, cutoff: Option<DateTime<Utc>>) -> Result<bool> {
-    Ok(hydrate_with_current_sensitivity(conn, member, cutoff).await?.is_some())
-}
-
-/// [`hydrate`], and whether the ancestor's current revision is sensitive, read in the same
-/// statement as the facts, so the two never come from different revisions of the ancestor. None
-/// when the facts are unavailable; a member that is not shared is never sensitive through one.
+/// Fill a shared relative with its ancestor's facts at `cutoff` (the current ones without it), and
+/// tell whether the ancestor's current revision is sensitive, read in the same statement as the
+/// facts, so the two never come from different revisions of the ancestor. A read path must check
+/// both. None when the facts are unavailable; a member that is not shared is never sensitive
+/// through one.
 pub async fn hydrate_with_current_sensitivity(
     conn: &mut PgConnection,
     member: &mut Member,
