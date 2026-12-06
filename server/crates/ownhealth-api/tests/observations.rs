@@ -426,6 +426,110 @@ async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
     Ok(())
 }
 
+/// The lab that issued a report reaches only a reader who may open the report, on every HTTP path:
+/// the row's lab, its source label, its alias group, the trend and the source itself. A vital sign
+/// read from a LabNorte report is the case: a read:vitals reader sees the value, never the lab.
+#[tokio::test]
+async fn a_vitals_reader_learns_no_lab_from_labels_groups_or_sources() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let doc: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, 'lab_report', 'LabNorte', 1) returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(a.family.profile("alex"))
+    .bind(b"synthetic LabNorte report".to_vec())
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content) \
+         values ($1, 1, 595, 842, true, 'LabNorte Informe Frecuencia cardiaca 62')",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    let n = normalize_row(
+        &mut tx,
+        &RowIn {
+            profile_id: a.family.profile("alex"),
+            printed_name: "Frecuencia cardiaca",
+            printed_value: "62",
+            printed_unit: Some("/min"),
+            printed_range: None,
+            printed_flag: None,
+            effective_at: Utc
+                .with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
+                .single()
+                .ok_or_else(|| anyhow::anyhow!("date"))?
+                .fixed_offset(),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: Some(doc),
+        },
+    )
+    .await?;
+    let mut obs = n.observation;
+    obs.category = "vital-signs".into();
+    obs.document_id = Some(doc);
+    // an unmapped row of the report: its group carries the lab's slug
+    obs.alias_group = "frecuencia_cardiaca@labnorte".into();
+    let mut src = SrcIn::new("document_region");
+    src.profile_id = Some(a.family.profile("alex"));
+    src.document_id = Some(doc);
+    src.page_no = Some(1);
+    src.bbox = Some([10.0, 20.0, 30.0, 40.0]);
+    src.label = Some("LabNorte · 2026-03-10 · p1".into());
+    src.actor_kind = "system".into();
+    let committed = commit_observation(&mut tx, &obs, &SrcRef::New(src), CommitOptions::new("person")).await?;
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(vec!["read:vitals".to_string(), "read:documents_text".to_string()])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let paths = [
+        "/profiles/alex/observations?category=vital-signs".to_string(),
+        "/profiles/alex/trend?code=frecuencia_cardiaca@labnorte&window=all".to_string(),
+        format!("/sources/{}?include_text=true", committed.src_id),
+    ];
+    let mut leaks = Vec::new();
+    for uri in &paths {
+        let (s, own) = get(&a, "alex", uri).await?;
+        assert_eq!(s, StatusCode::OK, "{uri}: {own}");
+        assert!(
+            own.to_string().contains("LabNorte"),
+            "{uri} hides the lab from its owner: {own}"
+        );
+        let (s, other) = get(&a, "sam", uri).await?;
+        assert_eq!(s, StatusCode::OK, "{uri}: {other}");
+        if other.to_string().to_lowercase().contains("labnorte") {
+            leaks.push((uri.as_str(), other));
+        }
+    }
+    assert!(leaks.is_empty(), "these answers name the lab: {leaks:#?}");
+    let (_, list) = get(&a, "sam", &paths[0]).await?;
+    assert_eq!(
+        list["items"][0]["src_label"],
+        json!("Lab report · 2026-03-10 · p1"),
+        "{list}"
+    );
+    assert_eq!(
+        list["items"][0]["alias_group"],
+        json!("frecuencia_cardiaca@provider"),
+        "{list}"
+    );
+    let (_, source) = get(&a, "sam", &paths[2]).await?;
+    assert_eq!(source["document"]["provider_name"], Value::Null, "{source}");
+    assert_eq!(source["label"], json!("Lab report · 2026-03-10 · p1"), "{source}");
+    assert_eq!(source["text"], Value::Null, "{source}");
+    Ok(())
+}
+
 /// Inside one lab the last change is judged against the RCV and the person's usual level; a switch
 /// to another lab is not judged, and the answer says why.
 #[tokio::test]

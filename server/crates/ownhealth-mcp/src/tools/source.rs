@@ -231,8 +231,10 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
     if is_profile_source(src_id) {
         return super::profiles::resolve_source(call, src_id).await;
     }
-    let (resolved, perm, g) = authorize_source(call.conn, call.principal, src_id).await?;
+    let (mut resolved, perm, g) = authorize_source(call.conn, call.principal, src_id).await?;
     call.perm = Some(perm.clone());
+    // the provider shows only with the document's own scope, whatever the cited fact's scope
+    resolved.hide_issuer(&perm);
 
     let src = &resolved.src;
     let origin = origin_for_kind(src.get("kind").and_then(Value::as_str));
@@ -375,7 +377,10 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                 "ucum": r.get("unit_ucum").cloned().unwrap_or(Value::Null),
                 "canonical": integral(r.get("value_canonical")),
                 "canonical_unit": r.get("unit_canonical").cloned().unwrap_or(Value::Null),
-                "alias_group": r.get("alias_group").cloned().unwrap_or(Value::Null),
+                "alias_group": match (r.get("alias_group"), &resolved.issuer) {
+                    (Some(Value::String(group)), Some(issuer)) => json!(issuer.group(&perm, group)),
+                    (group, _) => group.cloned().unwrap_or(Value::Null),
+                },
             }),
         );
         let accepted = match r.get("accepted_by").and_then(Value::as_str) {

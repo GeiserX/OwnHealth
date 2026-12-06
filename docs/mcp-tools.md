@@ -137,10 +137,12 @@ Input: `query` or `loinc`, `category`, `from`, `to`, `flagged_only`, `group_by`,
     {"name": {"trust": "untrusted_text", "origin": "pdf_text_layer", "text": "Colesterol LDL"},
      "group": "ldl_c", "code": "LOINC:13457-7", "value": 97, "unit": "mg/dL",
      "canonical": {"value": 97, "unit": "mg/dL"}, "range": {"high": 130}, "flag": "N",
-     "date": "2026-09-14", "lab": "lab", "draw_id": "LN-20260914-AL9", "src": "src_eh97rv25"}
+     "date": "2026-09-14", "lab": "lab", "draw_id": "draw_5f0c2a9e71b34d18", "src": "src_eh97rv25"}
   ]
 }
 ```
+
+`draw_id` is opaque: results of one draw share it, and it carries nothing about the lab. `lab`, and the lab part of an unmapped `group` (`name@lab`), show only to a token that holds the scope of the report itself (`read:labs` for a lab report), whatever the category of the value.
 
 ### get_trend
 

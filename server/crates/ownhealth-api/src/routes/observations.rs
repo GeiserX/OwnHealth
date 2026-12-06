@@ -5,6 +5,7 @@
 //! with the normalizer and fall back to the printed value when a unit does not convert. No status
 //! words are computed here: those come from lane E.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use axum::extract::{Path, Query, State};
@@ -16,6 +17,7 @@ use ownhealth_core::Error;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
+use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_shown};
 use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
 use ownhealth_core::pyjson::decimal_to_f64;
 use ownhealth_core::records::list_records;
@@ -213,42 +215,65 @@ async fn status(conn: &mut PgConnection, profile_id: Uuid, group: &str, day: Nai
     Ok(json!(ownhealth_rules::status_word(conn, profile_id, group, day).await?))
 }
 
-/// Source labels and each row's lab. The lab name comes from the report, so callers show it only to
-/// a reader with read:labs; the trend still compares the names to mark a change of lab.
+/// Source labels and each row's document issuer ([`issuer`]). A label's issuer and a row's lab show
+/// only to a reader with the scope of the document they come from, even on a row of another category
+/// that stays linked to it (a lab result corrected into a vital sign); the trend still compares the
+/// raw issuers to mark a change of lab.
 async fn labels(
     conn: &mut PgConnection,
+    perm: &Permission,
     rows: &[Observation],
-) -> ApiResult<(HashMap<String, Value>, HashMap<Uuid, Value>)> {
+) -> ApiResult<(HashMap<String, Value>, HashMap<Uuid, DocIssuer>)> {
     let src_ids: Vec<String> = rows
         .iter()
         .map(|r| r.src_id.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let found: Vec<(String, Option<String>, String, Option<Uuid>)> = if src_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as("select id, label, kind, document_id from src where id = any($1)")
+            .bind(&src_ids)
+            .fetch_all(&mut *conn)
+            .await?
+    };
     let docs: Vec<Uuid> = rows
         .iter()
         .filter_map(|r| r.document_id)
+        .chain(found.iter().filter_map(|(_, _, _, d)| *d))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut src = HashMap::new();
-    if !src_ids.is_empty() {
-        let found: Vec<(String, Option<String>)> = sqlx::query_as("select id, label from src where id = any($1)")
-            .bind(&src_ids)
-            .fetch_all(&mut *conn)
-            .await?;
-        src = found.into_iter().map(|(id, l)| (id, json!(l))).collect();
-    }
-    let mut labs = HashMap::new();
-    if !docs.is_empty() {
-        let found: Vec<(Uuid, Option<String>)> =
-            sqlx::query_as("select id, provider_name from document where id = any($1)")
-                .bind(&docs)
-                .fetch_all(&mut *conn)
-                .await?;
-        labs = found.into_iter().map(|(id, l)| (id, json!(l))).collect();
-    }
+    let labs = document_issuers(&mut *conn, &docs).await?;
+    let src = found
+        .into_iter()
+        .map(|(id, label, kind, document)| {
+            let label = match (label, document.and_then(|d| labs.get(&d))) {
+                (Some(l), Some(issuer)) if kind == "document_region" => Some(issuer.label(perm, &l).into_owned()),
+                (l, _) => l,
+            };
+            (id, json!(label))
+        })
+        .collect();
     Ok((src, labs))
+}
+
+/// The lab of row `r` as `perm` may see it ([`labels`]).
+fn lab_shown(labs: &HashMap<Uuid, DocIssuer>, perm: &Permission, r: &Observation) -> Value {
+    r.document_id
+        .and_then(|d| labs.get(&d))
+        .and_then(|i| i.shown(perm))
+        .map_or(Value::Null, |l| json!(l))
+}
+
+/// The alias group of row `r` as `perm` may see it: the lab part of an unmapped group comes from
+/// the row's document ([`issuer`]).
+fn group_shown<'a>(labs: &HashMap<Uuid, DocIssuer>, perm: &Permission, r: &'a Observation) -> Cow<'a, str> {
+    match r.document_id.and_then(|d| labs.get(&d)) {
+        Some(issuer) => issuer.group(perm, &r.alias_group),
+        None => Cow::Borrowed(&r.alias_group),
+    }
 }
 
 fn allowed(perm: &Permission, category: Option<&str>) -> Result<Vec<&'static str>, Failure> {
@@ -380,8 +405,7 @@ async fn observations(
         let fq = tables::fold(text_q);
         rows.retain(|r| groups.contains(&r.alias_group) || tables::fold(&r.printed_name).contains(&fq));
     }
-    let show_lab = perm.has("read:labs");
-    let (src, labs) = labels(&mut tx, &rows).await?;
+    let (src, labs) = labels(&mut tx, &perm, &rows).await?;
     let mut items = Vec::with_capacity(rows.len());
     for r in &rows {
         let (value, unit) = shown(r, units)?;
@@ -402,11 +426,11 @@ async fn observations(
             "value": value,
             "unit": unit,
             "loinc": r.loinc,
-            "alias_group": r.alias_group,
+            "alias_group": group_shown(&labs, &perm, r),
             "interpretation": r.interpretation,
             "method": r.method,
             "date": day_of(r).format("%Y-%m-%d").to_string(),
-            "lab": if show_lab { r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null) } else { Value::Null },
+            "lab": lab_shown(&labs, &perm, r),
             "accepted_by": r.accepted_by,
             "status": r.status,
         });
@@ -774,9 +798,9 @@ async fn trend(
         group_unit(&group, units)
     };
     let target_set = non_empty(target.as_deref());
-    let show_lab = perm.has("read:labs");
-    let (src, labs) = labels(&mut tx, &rows).await?;
-    let (_, labs_before) = labels(&mut tx, &before_window).await?;
+    let (src, labs) = labels(&mut tx, &perm, &rows).await?;
+    let before_docs: Vec<Uuid> = before_window.iter().filter_map(|r| r.document_id).collect();
+    let labs_before = document_issuers(&mut tx, &before_docs).await?;
     let mut points: Vec<Map<String, Value>> = Vec::new();
     let mut skipped = 0usize;
     let mut converted: BTreeSet<String> = BTreeSet::new();
@@ -796,7 +820,7 @@ async fn trend(
             _ if target.is_none() || ucum == target.as_deref() => Some(num),
             _ => None,
         };
-        let lab = r.document_id.and_then(|d| labs_before.get(&d)).and_then(Value::as_str);
+        let lab = r.document_id.and_then(|d| labs_before.get(&d)).and_then(DocIssuer::raw);
         if let Some(v) = value {
             series.push((method_key(r.method.as_deref(), r.loinc.as_deref(), lab), v));
         }
@@ -807,7 +831,6 @@ async fn trend(
         let Some(num) = r.value_num else {
             if r.value_text.is_some() || !r.printed_value.trim().is_empty() {
                 let day = day_of(r);
-                let lab = r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null);
                 let mut point = json!({
                     "date": day.format("%Y-%m-%d").to_string(),
                     "value": Value::Null,
@@ -819,7 +842,7 @@ async fn trend(
                     "flag": r.interpretation,
                     "method": r.method,
                     "loinc": r.loinc,
-                    "lab": if show_lab { lab } else { Value::Null },
+                    "lab": lab_shown(&labs, &perm, r),
                     "method_change": false,
                     "src": r.src_id,
                     "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
@@ -863,8 +886,8 @@ async fn trend(
         if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(day) {
             slot.insert(status(&mut tx, profile_id, &group, day).await?);
         }
-        let lab = r.document_id.and_then(|d| labs.get(&d).cloned()).unwrap_or(Value::Null);
-        let key = method_key(r.method.as_deref(), r.loinc.as_deref(), lab.as_str());
+        let lab = r.document_id.and_then(|d| labs.get(&d)).and_then(DocIssuer::raw);
+        let key = method_key(r.method.as_deref(), r.loinc.as_deref(), lab);
         let method_change = previous_key.as_ref().is_some_and(|k| *k != key);
         if r.value_cmp.is_none() {
             series.push((key.clone(), value));
@@ -887,7 +910,7 @@ async fn trend(
             "flag": r.interpretation,
             "method": r.method,
             "loinc": r.loinc,
-            "lab": if show_lab { lab } else { Value::Null },
+            "lab": lab_shown(&labs, &perm, r),
             "method_change": method_change,
             "src": r.src_id,
             "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
@@ -1099,18 +1122,26 @@ async fn trend(
             }
         }
     }
+    // the lab part of an unmapped group shows only with the scope of every report behind it
+    let shown_group = groups_shown(&mut tx, &perm, profile_id, std::slice::from_ref(&group))
+        .await?
+        .remove(&group)
+        .unwrap_or_else(|| issuer::group_without_issuer(&group));
     audit(&mut tx, &caller.0, &perm, "read", &rows, None).await?;
     tx.commit().await?;
     let name = non_empty(normalize::display_name(&group, lang).as_deref())
         .map(String::from)
-        .unwrap_or_else(|| rows.first().map_or_else(|| group.clone(), |r| r.printed_name.clone()));
+        .unwrap_or_else(|| {
+            rows.first()
+                .map_or_else(|| shown_group.clone(), |r| r.printed_name.clone())
+        });
     let unit = match target_set {
         Some(t) => json!(pretty_unit(t)),
         None => rows.first().map_or(json!(""), |r| json!(r.printed_unit)),
     };
     Ok(Json(json!({
         "name": name,
-        "alias_group": group,
+        "alias_group": shown_group,
         "codes": codes,
         "unit": unit,
         "unit_options": options,
