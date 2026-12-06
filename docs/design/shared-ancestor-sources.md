@@ -444,7 +444,7 @@ Approval of a publication runs in one transaction.
 3. Check that the approver can open the document.
 4. Check the current binding if the observation has a stream. If the binding now points elsewhere, keeps the stream local, or the suggested ancestor is gone, leave the item open and show the current state.
 5. Resolve the ancestor now. If its digest differs from `digest_seen`, return 409 with the new diff.
-6. For each field the file supplies with a different value, offer these choices. Sensitivity always follows section 5.3.
+6. Resolve the ancestor with the proposed publication and no new authored changes, and compare that result with the current one. Offer these choices for each field whose resolved value or selected support would change, and for each field the file supplies with a different value. A new rank alone can change which support wins a field, even when the file supplies the field's current value. Sensitivity always follows section 5.3.
    - **Take it.** Write a `choose` for the incoming support. This replaces the previous operation for the unit, including a `set` or `clear`. Use a stream choice when the observation has a stream. Otherwise choose its standalone id.
    - **Keep the current value.** Write a `set` with the current value or a `clear` if the field is empty.
    - **Type a value.** Write a `set`.
@@ -582,6 +582,7 @@ Each control proves that the model test can fail. A test-only switch, `OWNHEALTH
 | M7 source version | Drop the source version from the version key | 3 and 6: the third version with content A keeps the first rank and cannot resolve after approval |
 | M8 commit visibility | Filter history by audit timestamps | 9: after a late commit the earlier token admits inputs the reader never saw |
 | M9 standalone lineage | Give a copied entry a new standalone id | 3 and 7: retracting the original loses a choice with an eligible copy |
+| M10 rank-only change | Offer choices only for fields the file supplies with a different value | 8: approving a new version with unchanged content changes another field's resolved value without a choice |
 
 Run the S1 migration and manual writer checks at cutover. Run M8 for authored edits in S1. Run all nine controls against PostgreSQL in S3.
 
