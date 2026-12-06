@@ -1,5 +1,0 @@
-- **Family patterns.** The same-condition pattern no longer groups distinct other-site cancers or different gene variants on one side of the family.
-- **Medication forms.** Switching profiles closes any open add, correct, or stop form so a draft cannot carry over to another person. A save that finishes after the switch leaves the new profile’s draft open.
-- **Medication codes.** Codes sent under an OID show their code system. Equivalent OID and URL codes appear once.
-- **Rule details.** Rule IDs show as text on the detail screens, so a keyboard, touch screen, or screen reader can read them: under Technical details on Due and Next draw, and beside the result in the drug check and the Family hints and patterns. The dashboard words show no rule IDs.
-- **Manual lab entry.** Validation errors use plain language, including errors for invalid comparators, dates, and text lengths.
