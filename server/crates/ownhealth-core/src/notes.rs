@@ -94,6 +94,8 @@ pub struct NoteQuoteIn {
     #[serde(default = "default_quote_origin")]
     pub origin: String,
     pub quoted_text: String,
+    /// Accepted for wire compatibility; ignored on write and computed by the server
+    /// from whether the matched excerpt is a strict subset of the cited bbox or page.
     #[serde(default)]
     pub clipped: bool,
 }
@@ -529,9 +531,11 @@ async fn resolve_quote_documents(
                 .collect::<Vec<_>>()
                 .join(" ");
             let region_words: Vec<_> = region.split_whitespace().collect();
-            let selected = matching_quote_words(&region_words, &q.quoted_text)
-                .ok_or_else(|| Error::Invalid("quote quoted_text does not appear inside the cited bbox.".into()))?;
-            (selected.join(" "), selected.len() < region_words.len())
+            resolve_quote_excerpt(
+                &region_words,
+                &q.quoted_text,
+                "quote quoted_text does not appear inside the cited bbox.",
+            )?
         } else {
             let Some(stored) = text_content.filter(|_| has_layer) else {
                 return Err(Error::Invalid(format!(
@@ -540,9 +544,11 @@ async fn resolve_quote_documents(
                 )));
             };
             let page_words: Vec<_> = stored.split_whitespace().collect();
-            let selected = matching_quote_words(&page_words, &q.quoted_text)
-                .ok_or_else(|| Error::Invalid("quote quoted_text must match whole words on the cited page.".into()))?;
-            (selected.join(" "), q.clipped)
+            resolve_quote_excerpt(
+                &page_words,
+                &q.quoted_text,
+                "quote quoted_text must match whole words on the cited page.",
+            )?
         };
         total_quote_chars += validate_quote_length(&text)?;
         resolved.push(ResolvedQuote {
@@ -555,8 +561,18 @@ async fn resolve_quote_documents(
     Ok(resolved)
 }
 
+/// Validate a requested quote against the words of its cited bbox or page,
+/// returning the canonical source text and whether it is a strict excerpt (`clipped`).
+fn resolve_quote_excerpt(source_words: &[&str], requested: &str, not_found_msg: &str) -> Result<(String, bool)> {
+    let selected = matching_quote_words(source_words, requested).ok_or_else(|| Error::Invalid(not_found_msg.into()))?;
+    Ok((selected.join(" "), selected.len() < source_words.len()))
+}
+
 fn matching_quote_words<'a>(words: &'a [&str], quote: &str) -> Option<&'a [&'a str]> {
     let requested: Vec<_> = quote.split_whitespace().collect();
+    if requested.is_empty() {
+        return None;
+    }
     words.windows(requested.len()).find(|window| {
         window
             .iter()
@@ -1334,5 +1350,22 @@ mod tests {
             all.contains("status in ('current', 'superseded', 'retracted')"),
             "{all}"
         );
+    }
+
+    #[test]
+    fn resolve_quote_excerpt_computes_clipped_and_rejects_partial_words() {
+        let page = ["Synthetic", "reading:", "142", "mg/dL"];
+
+        let (text, clipped) = resolve_quote_excerpt(&page, "reading 142", "no match").expect("partial excerpt matches");
+        assert_eq!(text, "reading: 142");
+        assert!(clipped);
+
+        let (text, clipped) = resolve_quote_excerpt(&page, "Synthetic reading: 142 mg/dL", "no match")
+            .expect("full page excerpt matches");
+        assert_eq!(text, "Synthetic reading: 142 mg/dL");
+        assert!(!clipped);
+
+        assert!(resolve_quote_excerpt(&page, "42", "no match").is_err());
+        assert!(resolve_quote_excerpt(&page, "   ", "no match").is_err());
     }
 }
