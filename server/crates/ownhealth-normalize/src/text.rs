@@ -547,6 +547,9 @@ pub fn parse_range(printed: &str, locale: &str, ucum: Option<&str>) -> Vec<RefRa
     if printed.trim().is_empty() {
         return Vec::new();
     }
+    if range_titre(printed).is_some() {
+        return vec![range(None, None, printed.trim(), Map::new())];
+    }
     let count = is_count_unit(ucum);
     let mut out: Vec<RefRange> = Vec::new();
     let single = ENTRY_SPLIT.split(printed.trim()).count() == 1;

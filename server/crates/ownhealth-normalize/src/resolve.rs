@@ -37,7 +37,7 @@ pub fn property_dims(prop: &str) -> Option<&'static [Dims]> {
         "ACnc" => &[u::D_IU_CONC, u::D_ARB_CONC],
         "CCnc" => &[u::D_CAT_CONC],
         "NCnc" => &[u::D_NUM_CONC],
-        "MFr" | "NFr" | "VFr" | "SFr" | "MRto" | "RelTime" | "SpGrav" | "DistWidth" => &[ZERO],
+        "MFr" | "NFr" | "VFr" | "SFr" | "MRto" | "RelTime" | "SpGrav" | "DistWidth" | "Titr" => &[ZERO],
         "Ratio" => &[ZERO, u::D_MASS_PER_MOL],
         "EntMass" => &[u::D_MASS],
         "EntMeanVol" | "Vol" => &[u::D_VOL],
@@ -119,6 +119,9 @@ re!(SUBSTANCE_FRACTION, r"mol/(?:[a-z]?)mol$");
 
 /// The unit's dimension matches the LOINC property. mmol/mol is a substance fraction (SFr) only.
 pub fn unit_fits(prop: &str, ucum: Option<&str>) -> bool {
+    if prop == "Titr" {
+        return ucum.is_none() || u::dims_of(ucum) == Some(ZERO);
+    }
     let Some(allowed) = property_dims(prop) else {
         return true;
     };

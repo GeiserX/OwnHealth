@@ -1,0 +1,4 @@
+- **Consistent lab reference range resolution.** Hand entry, structured corrections, MCP corrections, and rederive now share one range resolver keyed on where the range came from, apply the same `low >= high` check, recover strict operators when a unit is cleared, and keep the source document link.
+- **Age-banded range updates on date edits.** Moving a lab result's date past an age cutoff re-picks the matching band from its printed reference range across HTTP, structured, MCP, and rederive paths while keeping hand-typed bounds unchanged.
+- **Shipped antibody titre codes.** Added verified LOINC `Titr` codes for ANA (`5048-4`), RPR (`31147-2`), and ASO (`5371-0`) with English and Spanish aliases so dilution results on mapped titre codes auto-accept without review.
+- **Lone lab result status.** The rules engine and the trend chart now share one policy and both leave a single exact lab result with no reference range or flag unassessed.

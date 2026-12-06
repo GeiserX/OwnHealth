@@ -418,3 +418,13 @@ Ammonia	ammonia		curated	2026-11-08
 Zinc	zinc		curated	2026-11-08
 Copper	copper		curated	2026-11-08
 Protein	total_protein		curated	2026-11-08
+ANA titre	ana_titre		curated	2026-12-06
+ANA titer	ana_titre		curated	2026-12-06
+Antinuclear antibodies titre	ana_titre		curated	2026-12-06
+Antinuclear antibodies titer	ana_titre		curated	2026-12-06
+RPR titre	rpr_titre		curated	2026-12-06
+RPR titer	rpr_titre		curated	2026-12-06
+ASO titre	aso_titre		curated	2026-12-06
+ASO titer	aso_titre		curated	2026-12-06
+Antistreptolysin O titre	aso_titre		curated	2026-12-06
+Antistreptolysin O titer	aso_titre		curated	2026-12-06
