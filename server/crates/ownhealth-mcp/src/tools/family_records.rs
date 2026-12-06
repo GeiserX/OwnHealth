@@ -210,7 +210,7 @@ fn member_view(
     version: String,
     call: &Call<'_>,
     linked_handles: &HashMap<Uuid, String>,
-    documents: &[family::FamilyDocument],
+    documents: &[(bool, family::FamilyDocument)],
 ) -> ToolResult<Value> {
     let mode = call.mode.as_str();
     let m = &row.member;
@@ -288,9 +288,9 @@ fn member_view(
         fields.insert("conditions".into(), Value::Array(conds));
         if !documents.is_empty() {
             let mut links = Vec::new();
-            for document in documents {
+            for (evidence, document) in documents {
                 let label_date = (mode == "full").then_some(document.collected_at).flatten();
-                let id = if m.ancestor_id.is_some() {
+                let id = if *evidence {
                     evidence_handle(&call.rt.settings.secret_key, call.principal, document.id)
                 } else {
                     doc_handle(document.id, label_date)
@@ -516,11 +516,28 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                     .linked_profile_id
                     .is_none_or(|id| linked_handles.contains_key(&id))
                 {
+                    let profile_documents =
+                        |docs: Vec<family::FamilyDocument>| docs.into_iter().map(|doc| (false, doc));
                     match row.member.ancestor_id {
+                        // the shared evidence, then this link's own profile documents on the caller's own grant
                         Some(ancestor) => {
-                            ancestors::documents(&mut *call.conn, ancestor, include_sensitive, Some(cutoff)).await?
+                            let mut docs: Vec<_> =
+                                ancestors::documents(&mut *call.conn, ancestor, include_sensitive, Some(cutoff))
+                                    .await?
+                                    .into_iter()
+                                    .map(|doc| (true, doc))
+                                    .collect();
+                            let own = perm.own_only();
+                            if own.has("read:records") {
+                                docs.extend(profile_documents(
+                                    family::visible_documents(&mut *call.conn, &own, id).await?,
+                                ));
+                            }
+                            docs
                         }
-                        None => family::visible_documents(&mut *call.conn, &perm, id).await?,
+                        None => {
+                            profile_documents(family::visible_documents(&mut *call.conn, &perm, id).await?).collect()
+                        }
                     }
                 } else {
                     Vec::new()
@@ -878,6 +895,7 @@ async fn document_ids(
     key: &str,
     shared: bool,
     ancestor: Option<Uuid>,
+    member: Option<Uuid>,
 ) -> ToolResult<Vec<Uuid>> {
     let Some(value) = draft.fields.as_ref().and_then(|fields| fields.get(key)) else {
         return Ok(Vec::new());
@@ -922,6 +940,14 @@ async fn document_ids(
             .collect()
         };
         for handle in handles {
+            // a shared link can hold its own profile documents, kept from a promotion
+            if let (Some(_), Some(member)) = (detach_from, member)
+                && let Ok(id) = profile_document(&mut *conn, perm, &handle).await
+                && !family::attached_documents(&mut *conn, member, &[id]).await?.is_empty()
+            {
+                ids.push(id);
+                continue;
+            }
             let id = if restricted {
                 visible
                     .iter()
@@ -939,40 +965,44 @@ async fn document_ids(
         return Ok(ids);
     }
     for handle in handles {
-        if let Ok(id) = Uuid::parse_str(&handle) {
-            if !ownhealth_core::documents::file_opens(&mut *conn, perm, id).await? {
-                return Err(unknown_record().into());
-            }
-            ids.push(id);
-            continue;
-        }
-        let prefix = handle
-            .rsplit('_')
-            .next()
-            .filter(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_hexdigit()));
-        let Some(prefix) = prefix.filter(|_| handle.starts_with("doc_")) else {
-            return Err(unknown_record().into());
-        };
-        let rows: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
-            "select id, collected_at from document where profile_id = $1
-             and replace(id::text, '-', '') like $2",
-        )
-        .bind(perm.profile.id)
-        .bind(format!("{prefix}%"))
-        .fetch_all(&mut *conn)
-        .await?;
-        let mut found = None;
-        for (id, collected_at) in rows {
-            if (doc_handle(id, collected_at) == handle || doc_handle(id, None) == handle)
-                && ownhealth_core::documents::file_opens(&mut *conn, perm, id).await?
-                && found.replace(id).is_some()
-            {
-                return Err(unknown_record().into());
-            }
-        }
-        ids.push(found.ok_or_else(unknown_record)?);
+        ids.push(profile_document(&mut *conn, perm, &handle).await?);
     }
     Ok(ids)
+}
+
+/// The profile document a handle (or, in full identity mode, a UUID) names, when the caller can open it.
+async fn profile_document(conn: &mut PgConnection, perm: &Permission, handle: &str) -> ToolResult<Uuid> {
+    if let Ok(id) = Uuid::parse_str(handle) {
+        if !ownhealth_core::documents::file_opens(&mut *conn, perm, id).await? {
+            return Err(unknown_record().into());
+        }
+        return Ok(id);
+    }
+    let prefix = handle
+        .rsplit('_')
+        .next()
+        .filter(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_hexdigit()));
+    let Some(prefix) = prefix.filter(|_| handle.starts_with("doc_")) else {
+        return Err(unknown_record().into());
+    };
+    let rows: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select id, collected_at from document where profile_id = $1
+         and replace(id::text, '-', '') like $2",
+    )
+    .bind(perm.profile.id)
+    .bind(format!("{prefix}%"))
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut found = None;
+    for (id, collected_at) in rows {
+        if (doc_handle(id, collected_at) == handle || doc_handle(id, None) == handle)
+            && ownhealth_core::documents::file_opens(&mut *conn, perm, id).await?
+            && found.replace(id).is_some()
+        {
+            return Err(unknown_record().into());
+        }
+    }
+    found.ok_or_else(|| unknown_record().into())
 }
 
 fn optional_field<T: DeserializeOwned>(patch: &Map<String, Value>, key: &str, old: Option<T>) -> ToolResult<Option<T>> {
@@ -1305,17 +1335,11 @@ async fn prepare_member(
         && !existing_shared
         && let Some(row) = &old
     {
-        ancestors::ensure_promotion_preserves_documents(&mut *conn, row.id, ctx.permission)
+        ancestors::ensure_promotable(&mut *conn, row.id)
             .await
             .map_err(|error| match error {
                 ownhealth_core::Error::Invalid(message) => {
-                    let fix = (![
-                        ancestors::PROMOTION_OWNER_REQUIRED_MESSAGE,
-                        ancestors::PROMOTION_IMPORTED_MESSAGE,
-                    ]
-                    .contains(&message.as_str()))
-                    .then_some("Detach the profile documents first.");
-                    super::Fail::from(crate::envelope::ToolError::new("bad_input", message, fix))
+                    super::Fail::from(crate::envelope::ToolError::new("bad_input", message, None))
                 }
                 other => super::Fail::from(other),
             })?;
@@ -1391,8 +1415,17 @@ async fn prepare_member(
         sensitive: is_sensitive,
         keep_documents: !masked_old,
         shared,
-        attach: document_ids(&mut *conn, ctx, draft, "attach_document_ids", shared, ancestor).await?,
-        detach: document_ids(conn, ctx, draft, "detach_document_ids", shared, ancestor).await?,
+        attach: document_ids(&mut *conn, ctx, draft, "attach_document_ids", shared, ancestor, None).await?,
+        detach: document_ids(
+            conn,
+            ctx,
+            draft,
+            "detach_document_ids",
+            shared,
+            ancestor,
+            old.as_ref().map(|r| r.id),
+        )
+        .await?,
     })
 }
 
@@ -1507,16 +1540,7 @@ async fn apply_member(
                     })?;
                 (old_id, source)
             } else {
-                let committed = ancestors::promote(
-                    conn,
-                    &row,
-                    &member,
-                    &SrcRef::New(source),
-                    proposer,
-                    reason,
-                    ctx.proposer.permission,
-                )
-                .await?;
+                let committed = ancestors::promote(conn, &row, &member, &SrcRef::New(source), proposer, reason).await?;
                 (committed.id, committed.src_id)
             }
         }
@@ -1568,13 +1592,22 @@ async fn apply_member(
                 .and_then(|row| row.ancestor_id)
                 .ok_or_else(unknown_record)?;
             let actor = ctx.proposer.principal.user_id.ok_or_else(unknown_record)?;
+            // a detach names shared evidence or one of this link's own profile documents
+            let private = family::attached_documents(conn, id, &candidate.detach).await?;
+            family::change_documents(conn, id, &[], &private, true).await?;
+            let evidence: Vec<Uuid> = candidate
+                .detach
+                .iter()
+                .copied()
+                .filter(|doc| !private.contains(doc))
+                .collect();
             ancestors::change_documents(
                 conn,
                 ctx.proposer.permission,
                 ancestor,
                 actor,
                 &candidate.attach,
-                &candidate.detach,
+                &evidence,
             )
             .await
             .map_err(|e| match e {

@@ -1,0 +1,2 @@
+- Family History keeps a relative's parent-link choices current after a save whose link change failed. Picking another link no longer reports a conflict until the drawer is reopened.
+- Making a local relative shared keeps the profile documents attached to them. The documents stay private to that profile and show on its link to the shared relative, where they can still be detached. Other linked profiles see only the evidence attached to the shared relative. Before, sharing was refused until the documents were detached.

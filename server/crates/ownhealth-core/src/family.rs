@@ -1170,17 +1170,41 @@ pub async fn supersede(
     };
     lifecycle::mark_superseded(&mut tx, TABLE, old_id, Some(reason)).await?;
     let committed = add(&mut tx, new, src, accepted_by, Some(old_id), linked).await?;
+    carry_documents(&mut tx, old_id, committed.id).await?;
+    repoint_edges_for_member(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
+    tx.commit().await?;
+    Ok(committed)
+}
+
+/// A new version of a relative keeps the profile documents attached to the version it replaces,
+/// whether it stays local (a correction) or becomes this profile's link to a shared ancestor (a
+/// promotion). The links stay on this profile's rows, so no other profile sees them.
+async fn carry_documents(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
     sqlx::query(
         "insert into family_member_document (family_member_id, document_id)
          select $2, document_id from family_member_document where family_member_id = $1",
     )
-    .bind(old_id)
-    .bind(committed.id)
-    .execute(&mut *tx)
+    .bind(from)
+    .bind(to)
+    .execute(conn)
     .await?;
-    repoint_edges_for_member(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
-    tx.commit().await?;
-    Ok(committed)
+    Ok(())
+}
+
+/// The documents among `ids` attached to member `member_id` as profile documents (not shared
+/// evidence). A shared link can hold these after a promotion.
+pub async fn attached_documents(conn: &mut PgConnection, member_id: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "select document_id from family_member_document where family_member_id = $1 and document_id = any($2)
+         order by document_id",
+    )
+    .bind(member_id)
+    .bind(ids)
+    .fetch_all(conn)
+    .await?)
 }
 
 /// Withdraw a relative (entered in error, removed by a person). Reason required; nothing is deleted.
