@@ -7,7 +7,7 @@ name: ownhealth
 # nothing, so it cannot ALTER a table, disable a trigger, or UPDATE, DELETE or TRUNCATE the audit log.
 services:
   admin:
-    image: drumsergio/ownhealth:1.0.4
+    image: drumsergio/ownhealth:1.0.5
     build:
       context: .
       target: app
@@ -32,7 +32,7 @@ services:
       - ./keyring/${COMPOSE_PROJECT_NAME}:/keyring
 
   app:
-    image: drumsergio/ownhealth:1.0.4
+    image: drumsergio/ownhealth:1.0.5
     build:
       context: .
       target: app
@@ -81,7 +81,7 @@ services:
   # that carries the engine and the models; it serves no HTTP, it only runs `ocr` jobs.
   ocr:
     profiles: [ocr]
-    image: drumsergio/ownhealth:1.0.4-ocr
+    image: drumsergio/ownhealth:1.0.5-ocr
     build:
       context: .
       target: ocr

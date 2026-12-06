@@ -4011,7 +4011,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -4048,7 +4048,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-api"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -4096,7 +4096,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-auth"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4129,7 +4129,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-contract-tests"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4143,7 +4143,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-core"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-devices"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -4214,7 +4214,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-genome"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4238,7 +4238,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-imaging"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -4270,7 +4270,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-inbox"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "async-imap",
@@ -4296,7 +4296,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-ingest-pdf"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4324,7 +4324,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-ingest-structured"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -4359,7 +4359,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-mcp"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -4402,7 +4402,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-normalize"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4428,7 +4428,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-ocr"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4458,7 +4458,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-ops"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4489,7 +4489,7 @@ dependencies = [
 
 [[package]]
 name = "ownhealth-rules"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "chrono",
