@@ -240,10 +240,7 @@ async fn shown(conn: &mut PgConnection, principal: &Principal, perm: &Permission
             Some(id) => readable(&mut *conn, principal, id, true).await?,
             None => None,
         };
-        if member.ancestor_id.is_some()
-            && (!perm.own_scopes.contains("read:records")
-                || (!member.sensitivity.is_empty() && !perm.own_only().may_read_sensitive("read:records")))
-        {
+        if !family::relative_visible(perm, member.ancestor_id.is_some(), !member.sensitivity.is_empty()) {
             continue;
         }
         if !member.sensitivity.is_empty() {

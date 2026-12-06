@@ -382,8 +382,9 @@ async fn validate_links(
     }
     if !relative_ids.is_empty() {
         // A shared relative's sensitivity is its ancestor's, which `family_member_access` reads.
-        let rows: Vec<(Uuid, bool)> = sqlx::query_as(
-            "select m.id, access.sensitive from family_member m join family_member_access access on access.id = m.id \
+        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+            "select m.id, m.ancestor_id is not null, access.sensitive from family_member m \
+             join family_member_access access on access.id = m.id \
              where m.profile_id = $1 and m.status = 'current' and m.id = any($2)",
         )
         .bind(perm.profile.id)
@@ -392,8 +393,8 @@ async fn validate_links(
         .await?;
         let visible: HashSet<Uuid> = rows
             .into_iter()
-            .filter(|(_, hidden)| !hidden || sensitive)
-            .map(|(id, _)| id)
+            .filter(|(_, shared, sensitive)| crate::family::relative_visible(&own, *shared, *sensitive))
+            .map(|(id, _, _)| id)
             .collect();
         if relative_ids.iter().any(|id| !visible.contains(id)) {
             return Err(Error::NotFound(
@@ -654,9 +655,10 @@ async fn insert_quotes(
     Ok(())
 }
 
-/// Filter out sensitive linked visit/relative handles when the caller lacks `read:sensitive`.
+/// Drop the linked visit and relative handles the caller could not read on their own: a sensitive
+/// visit without `read:sensitive`, and a relative the family list hides (`family::relative_visible`).
 async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows: &mut [NoteRow]) -> Result<()> {
-    if perm.may_read_sensitive("read:records") || rows.is_empty() {
+    if rows.is_empty() {
         return Ok(());
     }
     if !perm.has("read:records") {
@@ -666,8 +668,9 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
         }
         return Ok(());
     }
+    let sensitive = perm.may_read_sensitive("read:records");
     let visit_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.visit_id).collect();
-    let hidden_visits: HashSet<Uuid> = if visit_ids.is_empty() {
+    let hidden_visits: HashSet<Uuid> = if sensitive || visit_ids.is_empty() {
         HashSet::new()
     } else {
         sqlx::query_scalar("select id from encounter where id = any($1) and cardinality(sensitivity) > 0")
@@ -681,11 +684,16 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
     let hidden_rels: HashSet<Uuid> = if rel_ids.is_empty() {
         HashSet::new()
     } else {
-        sqlx::query_scalar("select id from family_member_access where id = any($1) and sensitive")
-            .bind(&rel_ids)
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
+        let rels: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+            "select m.id, m.ancestor_id is not null, access.sensitive from family_member m \
+             join family_member_access access on access.id = m.id where m.id = any($1)",
+        )
+        .bind(&rel_ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        rels.into_iter()
+            .filter(|(_, shared, sensitive)| !crate::family::relative_visible(perm, *shared, *sensitive))
+            .map(|(id, _, _)| id)
             .collect()
     };
     for r in rows {

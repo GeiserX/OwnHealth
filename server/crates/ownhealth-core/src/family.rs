@@ -1265,6 +1265,16 @@ pub async fn get_at_with_current_sensitivity(
         .map(|now_sensitive| (member, now_sensitive)))
 }
 
+/// Whether a caller may see a relative of its profile. A shared relative (`shared`) needs the
+/// caller's own grant, because emergency access never opens one; `sensitive` is the relative's
+/// sensitivity as `family_member_access` reads it (a shared relative's is its ancestor's). The family
+/// list and a note's relative links both apply this one rule.
+pub fn relative_visible(perm: &crate::access::Permission, shared: bool, sensitive: bool) -> bool {
+    let sees =
+        |p: &crate::access::Permission| p.has("read:records") && (!sensitive || p.may_read_sensitive("read:records"));
+    if shared { sees(&perm.own_only()) } else { sees(perm) }
+}
+
 /// The current relatives of a profile, oldest first. Rows with a sensitivity tag only with
 /// `include_sensitive`.
 pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: bool) -> Result<Vec<Member>> {
