@@ -35,7 +35,7 @@ Every operation must keep all of these true after it commits.
 3. **Link visibility.** A current file endpoint is visible while an eligible publication on that profile names that ancestor. A manual endpoint stays visible until it is unlinked. Both require the caller's access.
 4. **Authored values win.** A value that a person set or cleared on one field stays through every file event, until a person changes or releases it. A field that no person touched keeps the provenance of its file.
 5. **Frozen provenance.** We capture the source identity, the received bytes and the entry locator when the file arrives. Nothing rewrites them later. No reader takes identity from a mutable place, such as a document flag or a link's source.
-6. **Idempotence.** Replaying the same observation on the same placement adds no publication or review item. A new receipt of a known version keeps its first acceptance rank. Automatic publication to an existing ancestor requires the rules in section 5.7.
+6. **Idempotence.** Replaying the same observation on the same placement adds no publication or review item. A new receipt of a known version keeps its first acceptance rank. A newly issued version can restore earlier content. Automatic publication to an existing ancestor requires the rules in section 5.7.
 7. **File events change eligibility.** Move, retract, re-upload and profile deletion change placements and document rows. A new placement can receive publications. The resolver derives the facts and the views derive visibility.
 8. **Approval against live state.** Approval checks the placement, binding, approver's rights and inputs in the write transaction. A stale placement closes the item without publishing. Other changes require a fresh decision. Approval for an existing target cannot create another ancestor.
 9. **One access rule.** Access checks, exports and MCP reads use the same eligible inputs as the family view. A comparison or an approval reads only files that the actor can open. A visible shared fact gives no access to its file.
@@ -61,7 +61,7 @@ Each row gives the question, the choice and the reason.
 | D2 | How a file's location is recorded | A placement row for each stay of a file on a profile, with a generation number. Not a state column on observations. | A state column is a mutable row that move code must update across many rows, which is the bug class itself. A new generation also stops an old approval from coming back when a file returns to a profile. |
 | D3 | Stored projection or resolve on read | Resolve on read. If measurements require it, add a cache keyed by an input digest. | A stored projection needs every write path to remember to rebuild it. A cache keyed by the digest of its inputs can never be served stale. |
 | D4 | Source identity | A stream is a namespace (verified SMART signer, connector server, FHIR server base, C-CDA root OID), plus a Patient identity, plus the full resource type and id, in typed columns. If any part is missing, the observation stands alone. | Without a Patient identity, two relatives from one issuer can reuse a resource id. |
-| D5 | Disagreement between sources | Inside one stream, the newest eligible version wins. A person can choose a support at review. If that support disappears and the remaining sources disagree, the earliest accepted value shows with a conflict. | Sources can disagree. Accepting a file later does not settle a disagreement between sources. |
+| D5 | Disagreement between sources | Inside one stream, the eligible version with the highest first acceptance rank wins. A person can choose a support at review. If that support disappears and the remaining sources disagree, the earliest accepted value shows with a conflict. | Sources can disagree. Accepting a file later does not settle a disagreement between sources. |
 | D6 | Scope of a binding | One binding for each profile and stream | The Patient identity belongs to one descendant. A stream on Ana's profile must never route data onto Bruno's link. |
 | D7 | Local or shared | Local by default, as in v1.0.4. Shared when the profile binds the stream to an ancestor, when the resource carries the OwnHealth shared-ancestor tag, or when a person adopts the relative. "Keep local" is a recorded decision. | A household that does not share sees no change. Sharing an existing relative is one explicit act. |
 | D8 | The OwnHealth export tag | The tag code proposes a target. A tagged observation can publish automatically to an existing target if its facts match the target and publication preserves the resolved facts. An unmatched tag creates a new ancestor. | Anyone can write a tag. A tag alone cannot change the facts of an existing ancestor. |
@@ -72,6 +72,7 @@ Each row gives the question, the choice and the reason.
 | D13 | Blue Button | No work | The CMS feed has Patient, Coverage and ExplanationOfBenefit and no FamilyMemberHistory. |
 | D14 | SMART Health Card move guard | Remove it for shared publications. Keep it for local relatives. | Observations store the card, so a moved card needs no replay. The local path still replays. |
 | D15 | Delivery | Six stages, about seven to eight weeks of one engineer, and each stage ships on its own | See section 12. |
+| D16 | As-of reads | Use a household history version captured in a committed read snapshot. | An operation can start before a cutoff and commit after it. |
 
 ## 5. Design
 
@@ -96,7 +97,7 @@ Observations, publications and authored changes freeze their content at write ti
 
 ### 5.2 Schema
 
-The SQL below goes into one numbered migration after the manual sharing tables. Section 8 gives the backfill and constraint order.
+The SQL below shows the final schema. Section 8 gives the order for the numbered migration after the manual sharing tables.
 
 ```sql
 -- Composite keys, so that child rows can prove they belong to one household.
@@ -104,26 +105,36 @@ alter table family_ancestor add unique (id, household_id);
 alter table profile add unique (id, household_id);
 alter table document add unique (id, household_id);
 
+-- The last committed version of the household's retained family history.
+create table family_history_head (
+  household_id uuid primary key references household on delete cascade,
+  version      bigint not null default 0 check (version >= 0)
+);
+alter table family_ancestor add column created_in bigint not null check (created_in >= 0);
+
 -- 1. Each interval when a document was active on a profile.
 create table family_document_placement (
   document_id  uuid not null,
   generation   int  not null check (generation > 0),
   household_id uuid not null,
   profile_id   uuid not null,
-  opened_at    timestamptz not null default now(),
+  opened_at    timestamptz not null,
+  opened_in    bigint not null check (opened_in > 0),
   opened_by    uuid references app_user on delete set null,
   closed_at    timestamptz,
+  closed_in    bigint,
   close_reason text check (close_reason in ('moved', 'retracted')),
   primary key (document_id, generation),
   unique (document_id, generation, profile_id),
   foreign key (document_id, household_id) references document (id, household_id) on delete cascade,
   foreign key (profile_id, household_id) references profile (id, household_id) on delete cascade,
   check ((closed_at is null) = (close_reason is null)),
-  check (closed_at is null or opened_at <= closed_at)
+  check ((closed_in is null) = (close_reason is null)),
+  check (closed_in is null or opened_in <= closed_in)
 );
 create unique index family_document_placement_open
-  on family_document_placement (document_id) where closed_at is null;
-create index on family_document_placement (profile_id) where closed_at is null;
+  on family_document_placement (document_id) where closed_in is null;
+create index on family_document_placement (profile_id) where closed_in is null;
 
 -- 2. What a file said, frozen at receipt. Every FamilyMemberHistory receipt is stored here,
 --    on the local route too, so that adoption and moves never need a replay.
@@ -137,7 +148,9 @@ create table family_source_observation (
   ns              text,               -- verified iss, connector base URL, fullUrl base, root OID
   patient         text,               -- 'system|value' of the Patient identity in that namespace
   resource        text,               -- full 'FamilyMemberHistory/<id>', never split on '/'
-  content_sha256  bytea not null,     -- canonical JSON of the resource without meta
+  source_version  text check (source_version <> ''), -- FHIR meta.versionId for a stream
+  standalone_id   uuid,                -- shared only by copies of this observation
+  content_sha256  bytea not null,      -- canonical resource content
   version_key     bytea not null check (octet_length(version_key) = 32),
   received        jsonb not null,
   facts           jsonb not null,     -- typed AncestorFacts
@@ -145,10 +158,12 @@ create table family_source_observation (
   unique (document_id, entry_locator),
   unique (id, document_id),
   foreign key (document_id, household_id) references document (id, household_id) on delete cascade,
-  check (num_nulls(ns_kind, ns, patient, resource) in (0, 4))
+  check (num_nulls(ns_kind, ns, patient, resource) in (0, 4)),
+  check ((standalone_id is null) = (ns is not null)),
+  check (source_version is null or ns is not null)
 );
 create index family_source_observation_stream
-  on family_source_observation (household_id, ns_kind, ns, patient, resource, content_sha256)
+  on family_source_observation (household_id, ns_kind, ns, patient, resource, version_key)
   where ns is not null;
 
 -- 3. Which ancestor a stream means on one profile. ancestor_id null means "keep local".
@@ -190,7 +205,8 @@ create table family_publication (
   ancestor_id    uuid not null,
   version_key    bytea not null,
   accepted_by    uuid references app_user on delete set null,   -- account, if retained
-  accepted_at    timestamptz not null default now(),
+  accepted_at    timestamptz not null,
+  accepted_in    bigint not null check (accepted_in > 0),
   review_item_id uuid references review_item on delete set null,
   unique (observation_id, generation),
   foreign key (observation_id, document_id)
@@ -210,13 +226,16 @@ create table family_authored_change (
   ancestor_id    uuid not null references family_ancestor on delete cascade,
   change_set     uuid not null,            -- one save or one approval
   actor_id       uuid references app_user on delete set null,
-  recorded_at    timestamptz not null default now(),
+  recorded_at    timestamptz not null,
+  recorded_in    bigint not null check (recorded_in >= 0),
   reason         text,
+  src_id         text references src on delete set null,
+  source_member_id uuid references family_member on delete set null,
   review_item_id uuid references review_item on delete set null,
   unit           text not null check (unit ~ '^(display_name|sex_at_birth|born|born_place|death|death_place|notes|sensitivity|condition:.+)$'),
   op             text not null check (op in ('set', 'clear', 'release', 'choose')),
   value          jsonb,
-  chosen         jsonb,                    -- {"stream": [kind, ns, patient, resource]} or {"observation": id}
+  chosen         jsonb,                    -- {"stream": [kind, ns, patient, resource]} or {"standalone": id}
   check ((op = 'set') = (value is not null)),
   check ((op = 'choose') = (chosen is not null)),
   check (unit <> 'sensitivity' or (op = 'set' and jsonb_array_length(value) > 0))
@@ -231,12 +250,16 @@ alter table family_member
 
 The write guards enforce these rules.
 
-- Observations and acceptance ranks reject updates. Publications and authored changes allow only the declared foreign keys to set attribution columns from a value to null on deletion. Those columns are `accepted_by` and `review_item_id` on a publication, and `actor_id` and `review_item_id` on an authored change. The trigger checks that the referenced row is being deleted and every other column is unchanged. These four tables allow deletion through their parent cascades.
-- A placement closes once with `closed_at` and `close_reason`. Its `opened_by` foreign key can set that column to null on account deletion. All other columns stay fixed.
-- A publication uses its observation's `version_key`. A deferred constraint trigger also requires a current `family_member` endpoint for its `(profile_id, ancestor_id)` when the publication is inserted. A foreign key cannot target the partial unique index on `family_member`.
+- Observations and acceptance ranks reject updates. Publications and authored changes allow only the declared foreign keys to set attribution columns from a value to null on deletion. Those columns are `accepted_by` and `review_item_id` on a publication. On an authored change, they are `actor_id`, `review_item_id`, `src_id`, and `source_member_id`. The trigger checks that the referenced row is being deleted and every other column is unchanged. These four tables allow deletion through their parent cascades.
+- A placement closes once with `closed_in`, `closed_at`, and `close_reason`. Its `opened_by` foreign key can set that column to null on account deletion. All other columns stay fixed.
+- A publication uses its observation's `version_key`. Insert it on an open placement with `accepted_in >= opened_in`. A deferred constraint trigger also requires a current `family_member` endpoint for its `(profile_id, ancestor_id)` when the publication is inserted. A foreign key cannot target the partial unique index on `family_member`.
 - The migration extends the `family_member_lifecycle` guard (today `oh_clinical_lifecycle_guard()`) so an explicit unlink may set `unlinked_at` when it retracts the endpoint. The migration backfill uses the order in section 8.
 
-At receipt, compute `version_key` as an HMAC-SHA-256 of a canonical encoding of `(Support, content_sha256)`. For standalone support, use the observation id in that encoding. Derive the HMAC key from the household key-encryption key with a purpose specific to family version ranks and the household id.
+At receipt, freeze both the source version and the content hash. For a FHIR stream, use a nonempty `meta.versionId` as the opaque `source_version`. Treat a missing version id as null. For FHIR, the content hash excludes `meta.versionId`, `meta.lastUpdated`, and `meta.source`. It includes `meta.tag` and `meta.security`.
+
+Compute `version_key` as an HMAC-SHA-256 of a canonical encoding of `(Support, source_version, content_sha256)`. Derive the HMAC key from the household key-encryption key with a purpose specific to family version ranks and the household id. For standalone support, use `standalone_id` and a null source version.
+
+Say a stream sends version 1 with content A, version 2 with B, and version 3 with A. Version 3 gets a new key at receipt and a new rank on approval. A replay of version 1 keeps its key and rank. An id reused with changed content has a new key and follows the rules for a new version. The resolver never sorts the source ids. With no source version, identical content has one key. A person can make a manual correction when the file gives no way to identify a reversion.
 
 The first publication inserts the rank in the same transaction. The unique key makes concurrent acceptances of the same version use one rank. On conflict, reuse the existing rank. The rank row stores the fingerprint and rank for the life of the household. Profile deletion can remove observations and publications while the rank remains available to other profiles.
 
@@ -249,9 +272,9 @@ One view decides which publications count now. Every current reader uses it. Mov
 ```sql
 create view family_eligible_publication as
 select p.id, p.seq, p.household_id, p.ancestor_id, p.profile_id, p.document_id, p.generation,
-       p.observation_id, p.accepted_at, v.version_rank,
+       p.observation_id, p.accepted_at, p.version_key, v.version_rank,
        oh_document_is_sensitive(p.document_id) as document_sensitive,
-       o.ns_kind, o.ns, o.patient, o.resource, o.content_sha256, o.facts
+       o.ns_kind, o.ns, o.patient, o.resource, o.standalone_id, o.content_sha256, o.facts
 from family_publication p
 join family_document_placement pl
   on pl.document_id = p.document_id
@@ -261,7 +284,7 @@ join document d on d.id = p.document_id
 join family_source_observation o on o.id = p.observation_id
 join family_accepted_version v
   on v.household_id = p.household_id and v.version_key = p.version_key
-where pl.closed_at is null
+where pl.closed_in is null
   and d.status = 'active'
   and d.profile_id = p.profile_id;
 
@@ -285,9 +308,15 @@ select a.id as ancestor_id,
 from family_ancestor a;
 ```
 
-The current view checks the open placement against the live `document` row. The placement and the document status and assignment change in one transaction under the document lock. Tracking starts when a document first takes the shared route. A move closes the old placement and opens the next at the same timestamp. Retraction closes the placement. Reactivation opens a new one. A deferred check requires the open placement of a tracked document to match its active assignment, if it has one. Take the operation timestamp after acquiring the locks. Use it for the placement boundaries, publications, and authored changes from that operation.
+The current view checks the open placement against the live `document` row. The placement and the document status and assignment change in one transaction under the document lock. Tracking starts when a document first takes the shared route. A move closes the old placement and opens the next at the same history version. Retraction closes the placement. Reactivation opens a new one. A deferred check requires the open placement of a tracked document to match its active assignment, if it has one.
 
-`family_eligible_publication_at(cutoff timestamptz)` uses the placement interval as the historical active assignment. It selects `pl.opened_at <= cutoff`, `pl.closed_at is null or cutoff < pl.closed_at`, and `p.accepted_at <= cutoff`. It omits both current `document` status and profile predicates. The resolver also selects authored changes with `recorded_at <= cutoff`. History covers retained rows. A hard purge removes its data from as-of reads as well.
+A transaction that creates an ancestor, opens or closes placements, publishes, or writes authored changes locks its household's `family_history_head` row before other write locks. Create the row at version 0 if absent. Increment the version once when the transaction writes any of these changes and use it for all those rows. Keep the row lock until the outer transaction commits. A rollback leaves the head and the inputs unchanged. After taking the write locks, read `clock_timestamp()` once and pass it as the audit time for the operation. The history predicates use the history version.
+
+A read captures the household head and loads the inputs in the same `REPEATABLE READ` snapshot. A household with no head reads as version 0. Return the version in a server-issued token scoped to the household. An as-of read reuses that token. A transaction that has started but has yet to commit is absent from the captured state.
+
+Current callers can keep reading the latest state. After cutover, callers pass the history token to read earlier shared facts, including on later MCP pages. An explicit post-cutover timestamp without a token returns an unsupported-cutoff error for shared facts. Existing time-based reads of local data and pre-cutover shared history still use their timestamp cutoff.
+
+`family_eligible_publication_at(household, cutoff_version)` selects `pl.opened_in <= cutoff_version`, `pl.closed_in is null or cutoff_version < pl.closed_in`, and `p.accepted_in <= cutoff_version`. It uses the placement interval as the historical active assignment. It omits both current `document` status and profile predicates. The resolver includes ancestors with `created_in <= cutoff_version` and authored changes with `recorded_in <= cutoff_version`. History covers retained rows. A hard purge removes its data from as-of reads as well.
 
 Shared reads require a visible link and the caller's own `read:records` grant. `family::relative_visible` also requires `read:sensitive` for a sensitive ancestor. Emergency access still excludes shared relatives. For shared endpoints, `family_member_access` takes availability from `family_link_visible` and sensitivity from `family_ancestor_sensitive`. The family list, note link validation and redaction, exports, and MCP use that same decision. The editor and shared attachment checks also join through the visible link. Profile document citations still require the caller's own file access.
 
@@ -296,11 +325,11 @@ As-of reads require access through a current visible link and sensitive access i
 ### 5.4 The resolver
 
 ```rust
-/// A source of support: a stream, or one observation when the stream is unknown.
+/// A source of support: a stream, or a standalone observation and its copies.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Support {
     Stream { kind: NsKind, ns: String, patient: String, resource: String },
-    Observation(Uuid),
+    Standalone(Uuid),
 }
 
 pub struct Inputs {
@@ -328,11 +357,11 @@ pub async fn current(conn: &mut PgConnection, ancestors: &[Uuid]) -> Result<Hash
 
 The resolver applies these rules in order:
 
-1. Group publications by `Support`. Several files with the same version of one stream are one support with several citations.
+1. Group publications by `Support`. Several eligible files with the same version of a support contribute separate citations.
 2. Inside a support, take the eligible version with the highest `version_rank` from `family_accepted_version`. The rank survives deletion of the publication that first accepted it. A re-upload of an old version keeps its rank.
 3. For each unit, collect the value of each support's chosen version. A resource that omits a field gives no value for that unit. An explicit absent or unknown value is a value. Equal values merge, and their provenance lists all supports.
 4. Pick the value of each unit by precedence:
-   1. Read the latest authored operation for the unit. `set` and `clear` supply the authored value or absence. `choose` supplies the selected support's current candidate when it has one. `release` restores default selection.
+   1. Read the latest authored operation for the unit. `set` and `clear` supply the authored value or absence. `choose` supplies the selected support's current candidate when it has one. A standalone choice uses the shared `standalone_id`, so it can resolve through any eligible copy. `release` restores default selection.
    2. By default, use the only distinct candidate if there is one. If there are several, use the candidate with the lowest rank and report a `Conflict`. If there are none, leave the unit empty.
 5. Validate the assembled facts (dates against precision, death after birth, age at death). If a file value breaks a rule against an authored value, drop the file value into `withheld` and keep the authored value. If two file values break a rule, keep the lower rank and record a conflict.
 6. `sensitive` is true if any eligible publication carries a sensitivity tag or has `document_sensitive`, or any authored change carries a sensitivity tag. Include every eligible publication, even if the resolver uses a different version for the facts. For current reads, the result equals `family_ancestor_sensitive`.
@@ -350,7 +379,7 @@ A stream is the identity of one resource across files and versions.
 | Uploaded FHIR bundle | `fhir_base`: the base of the entry's `fullUrl`, if it is an absolute URL | The bundle's Patient identifier | Full type and id |
 | C-CDA | `ccda_root`: the organizer `id/@root` | The `recordTarget/patientRole/id` as `root\|extension` | `id/@extension` of the organizer |
 
-If any of the four parts is missing, all four are null and the observation is its own support. An unverified namespace (`fhir_base`, `ccda_root`) can group versions. A new version of a bound stream requires review. A previously accepted version still needs the check in section 5.7. The importer computes each card's stream from that card alone. The shared path never reads `document.flags.fhir_issuer`.
+If any of the four parts is missing, all four are null and the observation uses standalone support. An unverified namespace (`fhir_base`, `ccda_root`) can group versions. A new version of a bound stream requires review. A previously accepted version still needs the check in section 5.7. The importer computes each card's stream from that card alone. The shared path never reads `document.flags.fhir_issuer`.
 
 ### 5.6 Routing: local or shared
 
@@ -362,6 +391,8 @@ The importer stores the observation first, then routes it:
 
 A standalone observation can follow the tagged route or be adopted. The publication names the observation, placement and ancestor directly. Create or check a `family_source_binding` only when the observation has a stream. For a standalone observation, replays use the observation and placement keys. A new placement on another profile needs its own decision.
 
+Give each original standalone observation a fresh `standalone_id` at receipt. OwnHealth can copy a known document within its household. Check read access to the original and write access to the destination. Reuse the standalone id only for an unchanged copy of the same source entry. The copy receives its own observation, locator, and publication. A copy of a copy keeps the same standalone id. The id survives deletion of the original because it has no foreign key to that observation. An independent import gets a fresh id. Equal facts, a tag, and a claimed copy id from the file establish no copy lineage.
+
 ### 5.7 Operations
 
 | Operation | Writes | Result |
@@ -372,7 +403,7 @@ A standalone observation can follow the tagged route or be adopted. The publicat
 | Import, tagged, no target found | Ancestor, endpoint, publication, and binding if the observation has a stream | A new shared ancestor. |
 | Import, untagged, no binding | v1.0.4 local rows, observation, maybe a suggestion | Same as v1.0.4 |
 | Replay of the same file | None | Reuse the observation and check for its publication or review decision on this placement under the document lock. |
-| Copy of a file as a new document | Observations, then the same routing and comparison as an import | An eligible copy of the winning version adds a citation. Retracting one copy leaves the other as support. |
+| Copy of a file as a new document | Observations with the same version keys. Apply the routing and comparison for the new placement. | Each eligible copy has its own citation. Retracting one copy keeps the support and any choice while another copy is eligible. |
 | Approve, with or without edits | see section 6 | |
 | Reject | closes the item | Nothing is published and no binding is made. |
 | Manual correction | authored `set` or `clear` for each changed unit, after a digest check | Holds through every file event |
@@ -387,9 +418,9 @@ A standalone observation can follow the tagged route or be adopted. The publicat
 | Adopt a local relative | One transaction adds or selects the ancestor, adds the endpoint, and supersedes the local row. For a file, publish its observation and bind its stream if present. | The local history stays. A manual local relative becomes an authored baseline. |
 | Keep local | Binding with `ancestor_id` null for a stream. A local decision on the review item for a standalone observation. | A stream stays local on this profile. For a standalone observation, the decision applies to that placement. |
 
-Writers lock the `document` row first (`for no key update`), then the household's unknown tag keys if needed, then `family_ancestor` rows in id order. A move and an approval on the same file run in sequence. The second sees the first one's result.
+For writes that advance history, lock the household head first. Then lock the affected profile and document rows as needed before the household's unknown tag keys and the `family_ancestor` rows. Lock rows of each type in id order. A move and an approval on the same file run in sequence. The second sees the first one's result.
 
-Under those locks, resolve the existing ancestor before and after adding the proposed publication. Use the rank that the publication would commit with. A new rank commits only with its first publication. Publish automatically only if the field values, conflict values, and withheld values stay the same. Changes to citations are allowed. Check the proposed publications together when an operation publishes several to the same ancestor. If the check requires facts from a file the actor cannot open, send the item to review. Matching support and content keys can establish that a publication only adds a citation without opening another file.
+Under those locks, resolve the existing ancestor before and after adding the proposed publication. Use the rank that the publication would commit with. A new rank commits only with its first publication. Publish automatically only if the field values, conflict values, and withheld values stay the same. Changes to citations are allowed. Check the proposed publications together when an operation publishes several to the same ancestor. If the check requires facts from a file the actor cannot open, send the item to review. Matching version keys can establish that a publication only adds a citation without opening another file.
 
 Restoration reuses the same observation on the same profile and ancestor as a prior publication. For a stream, the profile must still bind it to that ancestor. For a standalone observation, use the prior accepted target. Restoration uses the existing rank and requires live file and profile access. It passes the same before/after check as automatic publication: if the resolved facts, conflicts or withheld values would change, it opens a review item instead of resuming. Any other target or profile follows the new placement rules.
 
@@ -408,13 +439,13 @@ For a publication, the payload holds `observation_id`, `generation`, `suggested_
 
 Approval of a publication runs in one transaction.
 
-1. Lock the document, then the suggested ancestor.
+1. Lock the history head, then the document and the suggested ancestor in the order in section 5.7.
 2. Check that generation `g` is still open, the document is active and on the item's profile, and the observation belongs to that document. If not, close the item as "file moved or retracted".
 3. Check that the approver can open the document.
 4. Check the current binding if the observation has a stream. If the binding now points elsewhere, keeps the stream local, or the suggested ancestor is gone, leave the item open and show the current state.
 5. Resolve the ancestor now. If its digest differs from `digest_seen`, return 409 with the new diff.
 6. For each field the file supplies with a different value, offer these choices. Sensitivity always follows section 5.3.
-   - **Take it.** Write a `choose` for the incoming support. This replaces the previous operation for the unit, including a `set` or `clear`. Use a stream choice when the observation has a stream and an observation choice otherwise.
+   - **Take it.** Write a `choose` for the incoming support. This replaces the previous operation for the unit, including a `set` or `clear`. Use a stream choice when the observation has a stream. Otherwise choose its standalone id.
    - **Keep the current value.** Write a `set` with the current value or a `clear` if the field is empty.
    - **Type a value.** Write a `set`.
 7. Resolve with the proposed publication and authored changes. Check that each **Take it** shows the chosen value from that support. If a newer eligible version or validation prevents that, return the new diff and leave the item open. Require ancestor editor access for a change to the resolved facts or for an authored operation.
@@ -430,13 +461,14 @@ Two known v1.0.4 behaviours stay as they are, and each has its own issue. The fi
 
 ## 8. Migration from the manual sharing tables
 
-The database already holds `family_ancestor`, `family_ancestor_revision`, `family_ancestor_editor`, `family_ancestor_document`, and endpoints in `family_member`. The migration runs these steps in order.
+The database already holds `family_ancestor`, `family_ancestor_revision`, `family_ancestor_editor`, `family_ancestor_document`, and endpoints in `family_member`. Stop old shared readers and writers for the S1 cutover.
 
-1. Create the tables and add the endpoint columns in section 5.2.
+1. Create the tables and add the endpoint columns in section 5.2. Add `family_ancestor.created_in` as nullable during the backfill.
 2. Disable `family_member_lifecycle` for the backfill. Set `link_kind = 'manual'` on rows with an `ancestor_id`. Re-enable the trigger. Add and validate the link constraint.
-3. For each ancestor, turn the current revision's facts into one change set of authored `set` operations. Write one per non-empty unit. Keep the revision's `changed_by` and `recorded_at`. Set the reason to `baseline`.
-4. Create the views and switch the shared readers. Rebuild `family_member_access` and `family_ancestor_revision_access` before dropping `family_ancestor.revision_id`. Both take availability from `family_link_visible` instead of a join on current `family_member` rows, and current sensitivity from `family_ancestor_sensitive`. `family_ancestor_revision_access` keeps the historical revision's tag check. Keep ancestor ids, editors, attachments, and citations. Extend the `review_item.kind` check as the new item kinds ship.
-5. Keep `family_ancestor_revision` as read-only history after the switch. As-of reads before the cutover use the retained revisions and the current access checks. Later reads use the resolver.
+3. Set existing ancestors to `created_in = 0` and make the column required. For each ancestor, write one baseline change set at `recorded_in = 0`, with a `set` for each non-empty unit in the current revision. Keep the revision's actor, audit time, source citation, and source member. Set the reason to `baseline`.
+4. Switch the shared readers and writers in the same deployment. Rebuild `family_member_access` and `family_ancestor_revision_access` before dropping the pointer. Both take availability from `family_link_visible` and current sensitivity from `family_ancestor_sensitive`. Keep the historical revision's tag check. Switch the shared source lookup in `provenance.rs` to read retained revisions and authored changes. Use the same link, sensitivity, and profile source-access rules for both. Keep ancestor ids, editors, and attachments.
+5. Replace `ancestors::write_revision` in all manual paths. Creation and promotion through `create_record` write initial authored values and a manual endpoint in one transaction. Promotion also supersedes the local row and repoints its edges in that transaction. Correction through `correct` or `correct_from` checks the current digest under the ancestor lock and writes `set` or `clear` for changed units. Keep the correction's actor, source citation, source member, and reason. Use the change set id where the writer returned a revision id. Switch HTTP and MCP proposal acceptance and version checks to the new writers and digest. Manual links use `link_kind = 'manual'`.
+6. Drop `family_ancestor.revision_id` after the switch. Keep `family_ancestor_revision` as read-only history. Record the timestamp of the cutover while old writers are stopped. Earlier timestamp reads use the retained revisions and current access checks. As-of reads of the new history use the resolver and history token, starting at version 0. Extend the `review_item.kind` check as the new item kinds ship.
 
 ```sql
 alter table family_member
@@ -444,7 +476,7 @@ alter table family_member
   check ((ancestor_id is null) = (link_kind is null));
 ```
 
-The migration test starts with existing shared endpoints and local relatives. It checks that the constraint validates and that resolved facts match the old `hydrate` output. The manual sharing schema has no imported shared publications to backfill.
+The migration test starts with existing shared endpoints and local relatives. It checks that the constraint validates and that resolved facts and citations match the old `hydrate` output. It exercises the normal manual write entry points after the pointer is dropped. The manual sharing schema has no imported shared publications to backfill.
 
 ## 9. Adapters
 
@@ -462,12 +494,14 @@ The model is a separate Rust module of about 300 lines. It shares types with the
 struct Model {
     profiles: BTreeSet<ProfileId>,
     documents: BTreeMap<DocId, Doc>,           // profile, active, generation, cards, sensitive
-    placements: Vec<Placement>,                // doc, generation, profile, opened_at, closed_at
-    observations: BTreeMap<ObsId, Obs>,        // doc, locator, stream or none, content, facts
+    placements: Vec<Placement>,                // doc, generation, profile, opened_in, closed_in
+    observations: BTreeMap<ObsId, Obs>,        // doc, locator, support, source version, content, facts
     bindings: BTreeMap<(ProfileId, Stream), Option<AncestorId>>,
-    publications: Vec<Pub>,                    // obs, generation, profile, ancestor, accepted_at
-    version_ranks: BTreeMap<(HouseholdId, Support, ContentHash), Rank>,
-    authored: Vec<Authored>,                   // ancestor, seq, unit, op
+    publications: Vec<Pub>,                    // obs, generation, profile, ancestor, accepted_in
+    version_ranks: BTreeMap<(HouseholdId, Support, Option<SourceVersion>, ContentHash), Rank>,
+    authored: Vec<Authored>,                   // ancestor, seq, recorded_in, unit, op
+    created_in: BTreeMap<AncestorId, HistoryVersion>,
+    head: BTreeMap<HouseholdId, HistoryVersion>,
     endpoints: BTreeMap<(ProfileId, AncestorId), Endpoint>,  // manual or file, unlinked
     open_items: BTreeMap<ItemId, Item>,
 }
@@ -479,10 +513,10 @@ Its own naive `expected_facts` and `expected_links` functions implement sections
 
 `proptest` generates sequences of up to 30 steps over a small universe. The universe has three profiles (Ana, Bruno, Carla), two signers, two Patient identifiers, three resource ids, few distinct values and one foreign household's tag. The small universe forces collisions. The operations are:
 
-- `Import { profile, cards: Vec<Card { signer, verified, patient, resources }>, tagged }`, which includes multi-card files, keyless cards and reused ids
+- `Import { profile, cards: Vec<Card { signer, verified, patient, resources }>, tagged }`, including keyless cards and resources with opaque version ids, missing version ids, or repeated content
 - `Replay { doc }` and `CopyAsNewDocument { doc, profile }`
 - `Approve { item, choices, typed_values }`, `Reject { item }`
-- `ManualEdit { ancestor, unit, op }`, `Release { ancestor, unit }`
+- `ManualCreate { profile, facts }`, `ManualPromote { local_member }`, `ManualEdit { ancestor, unit, op }`, `Release { ancestor, unit }`
 - `Link { ancestor, profile }`, `Unlink { ancestor, profile }`
 - `Move { doc, to }`, including chains and a move back
 - `Retract { doc }`, `Reupload { doc }`
@@ -500,8 +534,9 @@ Its own naive `expected_facts` and `expected_links` functions implement sections
 6. Each open item either approves as the model predicts or reports stale. No approval writes to an ancestor other than the model's.
 7. Each authored value is present exactly as in the model.
 8. `family_ancestor_sensitive` equals `Resolved::sensitive`. A user without sensitive access sees no fact, note link, citation, or comparison from a sensitive file. An emergency-only grant sees no shared relative.
-9. As-of facts and provenance at each earlier step match the model for retained rows. Test current link access and the current and historical sensitivity checks separately.
+9. As-of facts and provenance at every captured history version match the model for retained rows. Test current link access and the current and historical sensitivity checks separately.
 10. `resolve` with shuffled inputs gives the same output.
+11. After S1 drops the pointer, the normal manual create, promote, and correction paths update the authored inputs and match the model. A stale digest leaves facts and citations unchanged.
 
 Each CI run checks 256 sequences, and a nightly job checks 10,000. Failing seeds are shrunk and saved in `proptest-regressions/`. The regression set starts with one hand-written seed for each case in section 1.
 
@@ -509,11 +544,14 @@ Each CI run checks 256 sequences, and a nightly job checks 10,000. Failing seeds
 
 - Delete the account and review item referenced by a publication and an authored change. Attribution becomes null and the resolved facts stay the same. Attempts to rewrite facts or choices fail.
 - Add an eligible file whose family observation has no sensitivity tags and whose other resources include a sensitive fact. Check the family list, note links, exports, and MCP without `read:sensitive`. Check again after the file becomes ineligible.
-- Read just before and at a move and a retraction. Verify source eligibility follows the placement intervals and the publication time, including after a move back or re-upload.
+- Capture the head before and after a move and a retraction. Verify eligibility at both versions, including after a move back or re-upload. Keep the old token and repeat the read after a late commit.
 - Carla first accepts V1. Ana accepts V2 and then publishes a copy of V1. Delete Carla's profile. Ana still resolves V2 with the same digest and ranks. A later replay of V1 keeps its rank.
 - Accept V2 on a different ancestor. Import V2 on a target where it would replace V1. The target keeps V1 until approval. An equivalent copy of the winning version publishes automatically.
 - Import a tagged observation with no Patient identity. Create and link the ancestor with a standalone publication. Replay the observation, then move it to a new profile. Check there is no binding and the new placement requires its own decision.
 - Apply **Take it** over a prior `set` and `clear`, for the same stream and for a different or standalone support. The chosen value keeps file provenance. If the support disappears, default selection resumes.
+- Approve two versions of a stream with content A and B. Copy the first version and verify B still wins. Approve a third version with content A and verify **Take it** selects the third version with its own citation. Repeat without source version ids and verify the repeated content retains its first rank.
+- Choose a standalone support over an older conflicting support. Publish a verified copy and a copy of that copy. Retract the original and check the choice resolves with the surviving citations. Retract both copies and check default selection resumes even if an independent import with equal facts remains eligible.
+- After the S1 cutover, create a shared relative via HTTP and promote a manual relative through MCP proposal acceptance. Correct them, including clearing a field. Verify the new authored rows, digest checks, access, and citations. Check that the old revision history has no new rows.
 
 ### 10.5 Concurrency tests
 
@@ -525,6 +563,7 @@ These are separate from the model and use two connections:
 - two first acceptances of the same version on different profiles
 - a manual edit against an approval with edits on the same unit
 - a failure injected before commit
+- a writer opens or closes a placement, publishes, or edits a unit, then pauses before commit. A reader captures the prior head while the writer is paused. The old token still resolves to the old inputs after the writer commits. A new token sees the complete change.
 
 Each must end in a state that the model accepts for one of the two serial orders.
 
@@ -534,18 +573,22 @@ Each control proves that the model test can fail. A test-only switch, `OWNHEALTH
 
 | Mutant | Broken part | Assertion that must fail |
 |---|---|---|
-| M1 placement join | `family_eligible_publication` joins on `document_id` only, with no generation and no `closed_at` | 2 and 3: a moved file still feeds Ana, or an old approval revives after a move back |
+| M1 placement join | `family_eligible_publication` joins on `document_id` only, with no generation and no `closed_in` | 2 and 3: a moved file still feeds Ana, or an old approval revives after a move back |
 | M2 signer scope | The stream key drops `patient` | 1 and 3: two Patients' cards from one signer merge into one relative |
 | M3 manual precedence | File values apply after authored values | 3 and 7: a retraction or a move undoes a person's edit |
 | M4 replay rank | The version rank uses the newest acceptance | 3: a re-upload of an old version replaces a newer correction |
 | M5 approval fallback | A stale target falls back to a new ancestor | 1 and 6: a second Rosa appears |
 | M6 rank retention | Recompute the first rank from surviving publications | 3: deleting the first accepter lets an older version replace a newer correction |
+| M7 source version | Drop the source version from the version key | 3 and 6: the third version with content A keeps the first rank and cannot resolve after approval |
+| M8 commit visibility | Filter history by audit timestamps | 9: after a late commit the earlier token admits inputs the reader never saw |
+| M9 standalone lineage | Give a copied entry a new standalone id | 3 and 7: retracting the original loses a choice with an eligible copy |
 
-Run all six controls against PostgreSQL in S3.
+Run the S1 migration and manual writer checks at cutover. Run M8 for authored edits in S1. Run all nine controls against PostgreSQL in S3.
 
 ## 11. Costs
 
 - Reads do more work. A family list resolves every visible ancestor. One household has tens of ancestors with a few inputs each, so one batched query per list is the plan. We measure the family list and the export on a household with 200 ancestors and 20 inputs each. If the p95 server time goes over 100 ms, we add `family_ancestor_resolved (ancestor_id, input_digest, resolved jsonb)`. A read computes the digest in SQL and uses the cache row only when the digests are equal, so it cannot serve a stale value.
+- A household serializes writes that advance its history. Reads use MVCC snapshots and take no history row lock.
 - Review gets more work. Disagreements between sources need a person, and the UI must show each unit with its sources side by side.
 - Identity stays a human decision. The schema guarantees one link for each known identity. Two records with too few identifiers still need a person to say whether they are the same ancestor.
 
@@ -556,9 +599,9 @@ Each stage merges on its own and keeps the product working.
 | Stage | Scope | Estimate |
 |---|---|---|
 | S0 | The `resolve` crate module, the reference model and the `proptest` harness, run against the model only. The resolver's unit tests. | 1 week |
-| S1 | Schema, ordered manual link backfill, authored baselines and access views. Switch the family view, notes, export, and MCP readers. Check parity against the old reads. | 1.5 weeks |
-| S2 | FHIR, SMART Health Card, and Link intake. Add bindings, standalone tagged publications, persistent version ranks, automatic publication checks, replays, copies and link and change review with field choices. Track initial assignments, retractions, and reactivations. Refuse moves of tracked documents until S3. | 1.5 to 2 weeks |
-| S3 | Use placement generations for moves and moves back. Test retraction, re-upload, profile deletion, and as-of reads across the full lifecycle. Run the model against PostgreSQL with the operations shipped so far and mutants M1 to M6. Remove the shared move guard. | 1 to 1.5 weeks |
+| S1 | Schema, ordered manual link backfill, authored baselines, history tokens, and access views. Switch the family view, notes, export, and MCP readers. Switch manual creation, promotion, links, and edits before dropping the revision pointer. Check read parity and manual writes. | 1.5 weeks |
+| S2 | FHIR, SMART Health Card, and Link intake. Add bindings, standalone tagged publications, persistent version ranks, automatic publication checks, source version ids, replays, standalone copy lineage, and link and change review with field choices. Track initial assignments, retractions, and reactivations. Refuse moves of tracked documents until S3. | 1.5 to 2 weeks |
+| S3 | Use placement generations for moves and moves back. Test retraction, re-upload, profile deletion, and as-of reads across the full lifecycle. Run the model against PostgreSQL with the operations shipped so far and mutants M1 to M9. Remove the shared move guard. | 1 to 1.5 weeks |
 | S4 | Conflict review, adopt and keep-local in the UI and MCP. Add those operations to the PostgreSQL model suite. | 1 week |
 | S5 | C-CDA Family History Organizer mapping | 3 to 4 days |
 
