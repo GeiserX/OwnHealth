@@ -816,6 +816,12 @@ async fn get_source_withholds_page_text_of_a_sensitive_document() -> R {
 #[tokio::test]
 async fn get_source_page_text_needs_every_category_on_the_page() -> R {
     let w = world().await?;
+    // the page's document is a lab report, so read:labs opens the document; the facts on the page
+    // decide the rest
+    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+        .bind(w.doc_id)
+        .execute(&w.db.pool)
+        .await?;
     let o = obs("Peso", "80", Some("kg"), "body_weight", Some("29463-7"), "2026-09-14")
         .category("vital-signs")
         .doc(w.doc_id);
