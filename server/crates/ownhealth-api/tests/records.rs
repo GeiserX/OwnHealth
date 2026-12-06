@@ -2728,3 +2728,459 @@ async fn hand_entry_keeps_a_different_loinc_or_printed_name_in_the_same_group() 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn single_exact_lab_result_is_unassessed_on_both_chart_and_rules() -> R {
+    let a = app().await?;
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "99", "date": "2026-03-02"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    assert_eq!(trend["points"][0].get("status"), Some(&Value::Null), "{trend}");
+
+    let mut conn = a.rt.pool.acquire().await?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let word = ownhealth_rules::status_word(&mut conn, a.family.profile("alex"), "ldl_c", day).await?;
+    assert_eq!(
+        word, "nodata",
+        "rules engine must agree with chart on a lone exact lab result"
+    );
+
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "LDL cholesterol", "loinc": "13457-7", "unit": "mg/dL", "value": "101", "date": "2026-03-03"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let day2 = chrono::NaiveDate::from_ymd_opt(2026, 3, 3).expect("date");
+    let word2 = ownhealth_rules::status_word(&mut conn, a.family.profile("alex"), "ldl_c", day2).await?;
+    assert_eq!(word2, "ok", "second exact measurement should be assessed");
+    let (status, trend2) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
+    assert_eq!(status, StatusCode::OK, "{trend2}");
+    assert_eq!(trend2["points"][0].get("status"), Some(&Value::Null), "{trend2}");
+    assert_eq!(trend2["points"][1].get("status"), Some(&json!("ok")), "{trend2}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+    use ownhealth_normalize::{RowIn, normalize_correction, rederive};
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    sqlx::query("update profile set birth_date = date '2006-03-03' where id = $1")
+        .bind(pid)
+        .execute(&a.rt.pool)
+        .await?;
+
+    let es_doc = {
+        use ownhealth_core::documents::{NewDocument, create_document};
+        let mut c = a.rt.pool.acquire().await?;
+        let sha = format!("{:064x}", 0x256u32);
+        let mut d = NewDocument::upload(a.family.household_id, Some(pid), &sha, "application/pdf", 1);
+        d.filename = Some("es.pdf");
+        let id = create_document(&mut c, &d).await?.id;
+        sqlx::query("update document set language = 'es' where id = $1")
+            .bind(id)
+            .execute(&mut *c)
+            .await?;
+        id
+    };
+
+    // Case 1 (#256): hand-entered 6 with <1,234 -> corrected to Negativo -> corrected back to 6.
+    let (s, c1) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic c1", "value": "6", "ref_text": "<1,234", "date": "2026-03-01"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{c1}");
+    let c1_id: Uuid = serde_json::from_value(c1["id"].clone())?;
+    let (s, c1_txt) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic c1", "value": "Negativo", "date": "2026-03-01", "corrects": c1_id}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{c1_txt}");
+    let c1_txt_id: Uuid = serde_json::from_value(c1_txt["id"].clone())?;
+    let (s, c1_back) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic c1", "value": "6", "date": "2026-03-01", "corrects": c1_txt_id}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{c1_back}");
+    let c1_back_id: Uuid = serde_json::from_value(c1_back["id"].clone())?;
+
+    // Case 2 (#256): hand-entered titre 1/160 with "<1/\n80".
+    let (s, c2) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Synthetic c2", "value": "1/160", "ref_text": "<1/\n80", "date": "2026-03-01"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{c2}");
+    let c2_id: Uuid = serde_json::from_value(c2["id"].clone())?;
+
+    // Case 3 (#256): adult, value 5, range "Adults: 5-5", no stored bounds.
+    let mut conn = a.rt.pool.acquire().await?;
+    let c3 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c3".into(),
+            printed_value: "5".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Adults: 5-5".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(5)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c3".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Case 4 (#256): Spanish row, value 1234, unit /uL, stored high 1234, range "<1.234; <=2.234", unit cleared.
+    let c4 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c4".into(),
+            printed_value: "1234".into(),
+            printed_unit: Some("/uL".into()),
+            printed_ref_range: Some("<1.234; <=2.234".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(1234)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: Some(Decimal::from(1234)),
+            ref_applies: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c4".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            document_id: Some(es_doc),
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Case 5 & 6 (#256): Spanish report row, value 5, unit /uL, range "<1.234", no stored bounds.
+    let c5 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c5".into(),
+            printed_value: "5".into(),
+            printed_unit: Some("/uL".into()),
+            printed_ref_range: Some("<1.234".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(5)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c5".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            document_id: Some(es_doc),
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Case 7 (#261): PDF age-banded row (Children: <40; Adults: <80), value 60 at age 17 -> moved to age 18.
+    let c7 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c7".into(),
+            printed_value: "60".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Children: <40; Adults: <80".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(60)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: Some(Decimal::from(40)),
+            ref_applies: Some(json!({"age_max": 17})),
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c7".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2023-03-03T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Verify Case 5 & 6 via add_manual_observation twice (6 then 7) + rederive.
+    let step1 = add_manual_observation(
+        &mut conn,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: uid,
+            name: "Synthetic c5",
+            value: "6",
+            unit: Some("/uL"),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            category: None,
+            loinc: None,
+            value_code: None,
+            note: None,
+            corrects: Some(c5.id),
+            reason: Some("typo"),
+        },
+    )
+    .await?;
+    let r_step1 = get_observation(&mut conn, step1.id).await?.expect("step1");
+    assert_eq!(
+        r_step1.document_id,
+        Some(es_doc),
+        "structured writer must keep document link"
+    );
+    assert_eq!(
+        r_step1.source_kind, "clinical",
+        "structured writer must keep source_kind"
+    );
+    assert_eq!(r_step1.interpretation.as_deref(), Some("N"));
+    let step2 = add_manual_observation(
+        &mut conn,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: uid,
+            name: "Synthetic c5",
+            value: "7",
+            unit: Some("/uL"),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            category: None,
+            loinc: None,
+            value_code: None,
+            note: None,
+            corrects: Some(step1.id),
+            reason: Some("typo2"),
+        },
+    )
+    .await?;
+    let r_step2 = get_observation(&mut conn, step2.id).await?.expect("step2");
+    assert_eq!(
+        r_step2.interpretation.as_deref(),
+        Some("N"),
+        "second structured correction must still use report parser"
+    );
+
+    struct Case<'a> {
+        label: &'a str,
+        id: Uuid,
+        name: &'a str,
+        value: &'a str,
+        unit: Option<&'a str>,
+        date: &'a str,
+        want_flag: Option<&'a str>,
+        want_high: Option<&'a str>,
+        want_applies: Option<Value>,
+    }
+    let cases = [
+        Case {
+            label: "c1_manual_decimal_after_text",
+            id: c1_back_id,
+            name: "Synthetic c1",
+            value: "6",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: Some("H"),
+            want_high: None,
+            want_applies: None,
+        },
+        Case {
+            label: "c2_manual_multiline_titre",
+            id: c2_id,
+            name: "Synthetic c2",
+            value: "1/160",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: Some("A"),
+            want_high: None,
+            want_applies: None,
+        },
+        Case {
+            label: "c3_low_ge_high_dropped",
+            id: c3.id,
+            name: "Synthetic c3",
+            value: "5",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: None,
+            want_high: None,
+            want_applies: None,
+        },
+        Case {
+            label: "c4_es_clear_unit_keeps_strict_op",
+            id: c4.id,
+            name: "Synthetic c4",
+            value: "1234",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: Some("H"),
+            want_high: Some("1234"),
+            want_applies: None,
+        },
+        Case {
+            label: "c7_age_band_date_move",
+            id: c7.id,
+            name: "Synthetic c7",
+            value: "60",
+            unit: None,
+            date: "2024-03-03",
+            want_flag: Some("N"),
+            want_high: Some("80"),
+            want_applies: Some(json!({"age_min": 18})),
+        },
+    ];
+
+    for tc in cases {
+        let old = get_observation(&mut conn, tc.id).await?.expect("old row");
+        let at = chrono::DateTime::parse_from_rfc3339(&format!("{}T12:00:00Z", tc.date))?;
+        let want_high = tc.want_high.map(|s| Decimal::from_str(s).expect("dec"));
+
+        let mcp_out = normalize_correction(
+            &mut conn,
+            &RowIn {
+                profile_id: pid,
+                printed_name: tc.name,
+                printed_value: tc.value,
+                printed_unit: tc.unit,
+                printed_range: old.printed_ref_range.as_deref(),
+                printed_flag: old.printed_flag.as_deref(),
+                effective_at: at,
+                lang: "en",
+                specimen: old.specimen.as_deref(),
+                provider: None,
+                loinc: old.loinc.as_deref(),
+                method: old.method.as_deref(),
+                document_id: old.document_id,
+            },
+            &old,
+            None,
+        )
+        .await?
+        .observation;
+        assert_eq!(mcp_out.interpretation.as_deref(), tc.want_flag, "{} mcp flag", tc.label);
+        assert_eq!(mcp_out.ref_high, want_high, "{} mcp ref_high", tc.label);
+        assert_eq!(mcp_out.ref_applies, tc.want_applies, "{} mcp ref_applies", tc.label);
+
+        let (s, http_out) = post(
+            &a,
+            "alex",
+            "/profiles/alex/manual-observations",
+            json!({
+                "name": tc.name, "value": tc.value, "unit": tc.unit,
+                "date": tc.date, "corrects": tc.id
+            }),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::CREATED, "{} http: {http_out}", tc.label);
+        let http_id: Uuid = serde_json::from_value(http_out["id"].clone())?;
+        let http_row = get_observation(&mut conn, http_id).await?.expect("http row");
+        assert_eq!(
+            http_row.interpretation.as_deref(),
+            tc.want_flag,
+            "{} http flag",
+            tc.label
+        );
+        assert_eq!(http_row.ref_high, want_high, "{} http ref_high", tc.label);
+        assert_eq!(http_row.ref_applies, tc.want_applies, "{} http ref_applies", tc.label);
+    }
+
+    let changed = rederive(&mut conn, Some(pid), None).await?;
+    assert_eq!(changed, 0, "rederive must agree with hand-entry and MCP on every case");
+    Ok(())
+}

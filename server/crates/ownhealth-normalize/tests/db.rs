@@ -1249,3 +1249,44 @@ async fn rederive_preserves_the_interpretation_of_annotated_pdf_results() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn titre_on_shipped_titr_code_is_accepted_without_review() -> R {
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    for (name, lang) in [("ANA titre", "en"), ("Título ANA", "es")] {
+        let out = normalize_row(
+            &mut tx,
+            &RowIn {
+                profile_id: f.profile("alex"),
+                printed_name: name,
+                printed_value: "1/160",
+                printed_unit: None,
+                printed_range: Some("<1/80"),
+                printed_flag: None,
+                effective_at: when(),
+                lang,
+                specimen: None,
+                provider: None,
+                loinc: None,
+                method: None,
+                document_id: None,
+            },
+        )
+        .await?;
+        assert_eq!(
+            out.observation.loinc.as_deref(),
+            Some("5048-4"),
+            "{name}: {:?}",
+            out.checks
+        );
+        assert_eq!(out.observation.interpretation.as_deref(), Some("A"), "{name}");
+        assert!(
+            out.checks.iter().all(|c| c.ok),
+            "{name}: titre on Titr LOINC must pass without review: {:?}",
+            out.checks
+        );
+    }
+    Ok(())
+}

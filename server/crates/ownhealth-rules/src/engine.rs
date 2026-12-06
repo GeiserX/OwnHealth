@@ -23,6 +23,14 @@ use crate::pack::{Pack, PackError, System, int, text, truthy};
 
 pub const FLAGGED: [&str; 5] = ["H", "HH", "L", "LL", "A"];
 
+/// Whether a lab reading lacks enough context to be assessed as in-range: either it is a first
+/// reading with no earlier exact numeric measurement, no reference bounds, and no flag, or it is a
+/// censored reading (`<`, `<=`, `>`, `>=`) with no flag. Shared by `engine::evaluate` and the REST
+/// trend chart so both agree on every point.
+pub fn is_point_unassessed(has_prior_exact: bool, has_ref_bounds: bool, has_flag: bool, has_comparator: bool) -> bool {
+    (!has_prior_exact && !has_ref_bounds && !has_flag) || (has_comparator && !has_flag)
+}
+
 pub fn status_rank(s: &str) -> u8 {
     match s {
         "out" => 4,
@@ -917,7 +925,15 @@ pub async fn evaluate(
                 put(&mut markers, m);
                 continue;
             };
-            m.status = if p.comparator.is_some() && p.flag.is_none() {
+            let has_prior_exact = m.points[..m.points.len() - 1]
+                .iter()
+                .any(|q| q.value.is_some() && q.comparator.is_none());
+            m.status = if is_point_unassessed(
+                has_prior_exact,
+                p.ref_low.is_some() || p.ref_high.is_some(),
+                p.flag.is_some(),
+                p.comparator.is_some(),
+            ) {
                 "nodata"
             } else {
                 "ok"

@@ -648,6 +648,8 @@ async fn observation_input(
             );
             // A different local date can select a different age-specific reference range.
             if at.date_naive() != old.local_date() && old.printed_ref_range.is_some() {
+                observation.ref_low = judged.ref_low;
+                observation.ref_high = judged.ref_high;
                 observation.ref_applies = judged.ref_applies;
                 observation.interpretation = judged.interpretation;
             }
