@@ -20,7 +20,7 @@ OwnHealth keeps one shared record for each ancestor who has died, so a correctio
 - **Printed values and ranges.** Manual entry keeps the value text as typed and carries a range changed during a save into the next draft.
 - **Repeated timed entries.** Saving the same timed observation again adds a source to the existing reading. A different LOINC code, test name, or range keeps its own row.
 - **Exact reference bounds.** Manual observation requests preserve the decimal digits of numeric bounds sent as JSON numbers or strings.
-- **Exact JSON numbers.** The server now parses JSON numbers at full precision (serde_json `arbitrary_precision`), so stored numbers keep the digits they were saved with.
+- **Exact JSON numbers.** The server now parses JSON numbers at full precision (serde_json `arbitrary_precision`), so fields that keep decimal text, such as manual reference bounds, store the digits they were sent with. Values stored as numbers, such as an assistant's observation proposal, keep floating-point precision.
 - **Lab trend status.** A first exact result without a reference range or flag stays unassessed after a censored result such as `<180`.
 - **Lab trend history.** An exact measurement before the chart's time window can inform the status of the first point shown.
 - **FHIR visit imports.** Re-importing an unchanged visit after accepting it in review keeps its saved end date and skips the duplicate.
@@ -37,7 +37,7 @@ OwnHealth keeps one shared record for each ancestor who has died, so a correctio
 - **MCP care-plan pages.** A linked visit or course retracted after the first page stays visible at that page's snapshot.
 - **MCP record paging.** Narrow requests skip document and provider checks for unrelated versions when those checks are unnecessary to preserve the withheld counts. A record with an unreadable stored timestamp fails only the requests whose filters select it.
 
-Take a fresh backup before changing the image tags. Set `admin` and `app` to `drumsergio/ownhealth:1.0.5` and `ocr` to `drumsergio/ownhealth:1.0.5-ocr`. The admin service applies three migrations at startup: `1381_family_medical_history`, `1382_ancestor_evidence_attachment_time` and `1384_shared_ancestor_revision_reason`. They add the shared-ancestor tables and the new relative fields, and fill each relative's birth date from what is already stored. Existing data stays. The status rule pack is unchanged, so no profile's `state_hash` moves. See [Every upgrade](UPGRADING.md#every-upgrade). If you upgrade from 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) with the 1.0.5 tags.
+Take a fresh backup before changing the image tags. Set `admin` and `app` to `drumsergio/ownhealth:1.0.5` and `ocr` to `drumsergio/ownhealth:1.0.5-ocr`. The admin service applies three migrations at startup: `1381_family_medical_history`, `1382_ancestor_evidence_attachment_time` and `1384_shared_ancestor_revision_reason`. They add the shared-ancestor tables and the new relative fields, and fill each relative's birth date from what is already stored. Existing data stays. The status rule pack is unchanged, so an upgrade from 0.4.0 or later moves no profile's `state_hash`. A direct upgrade from 0.3.0 or earlier moves every `state_hash` once, as the 0.4.0 entry says. See [Every upgrade](UPGRADING.md#every-upgrade). If you upgrade from 0.4.0 or earlier, follow [Upgrading to 1.0](UPGRADING.md#upgrading-to-10) with the 1.0.5 tags.
 
 ## 1.0.4 (2026-12-04)
 
