@@ -234,7 +234,7 @@ The write guards enforce these rules.
 - Observations and acceptance ranks reject updates. Publications and authored changes allow only the declared foreign keys to set attribution columns from a value to null on deletion. Those columns are `accepted_by` and `review_item_id` on a publication, and `actor_id` and `review_item_id` on an authored change. The trigger checks that the referenced row is being deleted and every other column is unchanged. These four tables allow deletion through their parent cascades.
 - A placement closes once with `closed_at` and `close_reason`. Its `opened_by` foreign key can set that column to null on account deletion. All other columns stay fixed.
 - A publication uses its observation's `version_key`. A deferred constraint trigger also requires a current `family_member` endpoint for its `(profile_id, ancestor_id)` when the publication is inserted. A foreign key cannot target the partial unique index on `family_member`.
-- The existing `family_member_lifecycle` trigger lets an explicit unlink set `unlinked_at` when it retracts the endpoint. The migration backfill uses the order in section 8.
+- The migration extends the `family_member_lifecycle` guard (today `oh_clinical_lifecycle_guard()`) so an explicit unlink may set `unlinked_at` when it retracts the endpoint. The migration backfill uses the order in section 8.
 
 At receipt, compute `version_key` as an HMAC-SHA-256 of a canonical encoding of `(Support, content_sha256)`. For standalone support, use the observation id in that encoding. Derive the HMAC key from the household key-encryption key with a purpose specific to family version ranks and the household id.
 
@@ -391,7 +391,7 @@ Writers lock the `document` row first (`for no key update`), then the household'
 
 Under those locks, resolve the existing ancestor before and after adding the proposed publication. Use the rank that the publication would commit with. A new rank commits only with its first publication. Publish automatically only if the field values, conflict values, and withheld values stay the same. Changes to citations are allowed. Check the proposed publications together when an operation publishes several to the same ancestor. If the check requires facts from a file the actor cannot open, send the item to review. Matching support and content keys can establish that a publication only adds a citation without opening another file.
 
-Restoration reuses the same observation on the same profile and ancestor as a prior publication. For a stream, the profile must still bind it to that ancestor. For a standalone observation, use the prior accepted target. Restoration uses the existing rank and requires live file and profile access. Any other target or profile follows the new placement rules.
+Restoration reuses the same observation on the same profile and ancestor as a prior publication. For a stream, the profile must still bind it to that ancestor. For a standalone observation, use the prior accepted target. Restoration uses the existing rank and requires live file and profile access. It passes the same before/after check as automatic publication: if the resolved facts, conflicts or withheld values would change, it opens a review item instead of resuming. Any other target or profile follows the new placement rules.
 
 An explicitly unlinked endpoint requires an explicit link before files can publish on it again.
 
@@ -424,7 +424,7 @@ A comparison uses only facts from documents the approver can open. Apply the sam
 
 ## 7. Coexistence with v1.0.4 local matching
 
-The local path does not change. `resource_versions` keeps the v1.0.4 SQL for local relatives (`ancestor_id is null`) and for the seven other tables: `observation`, `condition`, `medication_statement`, `allergy`, `immunization`, `procedure` and `encounter`. The split's parity suite stays and runs on every stage. The importer adds one write on the local path: it stores the observation. No local read uses it.
+The local path does not change. `resource_versions` keeps the v1.0.4 SQL for local relatives (`ancestor_id is null`) and for the seven other tables: `observation`, `condition`, `medication_statement`, `allergy`, `immunization`, `procedure` and `encounter`. The v1.0.4 parity suite stays and runs on every stage. The importer adds one write on the local path: it stores the observation. No local read uses it.
 
 Two known v1.0.4 behaviours stay as they are, and each has its own issue. The first is the issuer collision of one signer with several Patient identifiers. The second is the Observation match on the last segment of a reference. The shared path does not inherit either one, because its streams use the full resource id and the Patient identity.
 
@@ -435,7 +435,7 @@ The database already holds `family_ancestor`, `family_ancestor_revision`, `famil
 1. Create the tables and add the endpoint columns in section 5.2.
 2. Disable `family_member_lifecycle` for the backfill. Set `link_kind = 'manual'` on rows with an `ancestor_id`. Re-enable the trigger. Add and validate the link constraint.
 3. For each ancestor, turn the current revision's facts into one change set of authored `set` operations. Write one per non-empty unit. Keep the revision's `changed_by` and `recorded_at`. Set the reason to `baseline`.
-4. Create the views and switch the shared readers. Rebuild `family_member_access` and `family_ancestor_revision_access` before dropping `family_ancestor.revision_id`. Use `family_ancestor_sensitive` for current sensitivity and keep the historical revision's tag check. Keep ancestor ids, editors, attachments, and citations. Extend the `review_item.kind` check as the new item kinds ship.
+4. Create the views and switch the shared readers. Rebuild `family_member_access` and `family_ancestor_revision_access` before dropping `family_ancestor.revision_id`. Both take availability from `family_link_visible` instead of a join on current `family_member` rows, and current sensitivity from `family_ancestor_sensitive`. `family_ancestor_revision_access` keeps the historical revision's tag check. Keep ancestor ids, editors, attachments, and citations. Extend the `review_item.kind` check as the new item kinds ship.
 5. Keep `family_ancestor_revision` as read-only history after the switch. As-of reads before the cutover use the retained revisions and the current access checks. Later reads use the resolver.
 
 ```sql
