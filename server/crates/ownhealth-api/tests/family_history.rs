@@ -1571,6 +1571,65 @@ async fn an_imported_relative_stays_unshareable_after_a_local_correction() -> R 
     Ok(())
 }
 
+/// A correction of a relative read from a file keeps the deceased flag the file stated: a living
+/// father whose heart attack contributed to death (as only a file records it) stays living after a
+/// notes-only correction. Setting `deceased` still marks him deceased.
+#[tokio::test]
+async fn a_correction_of_an_imported_living_relative_keeps_him_living() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut relative = MemberIn::new(alex, "FTH");
+    relative.conditions = vec![FamilyCondition {
+        kind: "mi".into(),
+        contributed_to_death: Some(true),
+        ..FamilyCondition::default()
+    }];
+    relative.from_file = true;
+    let imported = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        import_ref: Some("synthetic-register/FamilyMemberHistory/living-father".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    let row = family::add(
+        &mut *a.db.pool.acquire().await?,
+        &relative,
+        &imported,
+        "import",
+        None,
+        None,
+    )
+    .await?;
+    let imported_row = family::get(&mut *a.db.pool.acquire().await?, row.id)
+        .await?
+        .expect("the imported relative");
+    assert!(!imported_row.deceased);
+    let correct = async |id: Uuid, body: Value| -> anyhow::Result<family::Member> {
+        let (status, corrected) = send(&a, "alex", "PUT", &format!("/profiles/alex/family/{id}"), Some(body)).await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        let id: Uuid = corrected["id"].as_str().expect("the corrected version").parse()?;
+        Ok(family::get(&mut *a.db.pool.acquire().await?, id)
+            .await?
+            .expect("the corrected relative"))
+    };
+    let conditions = json!([{"kind": "mi", "contributed_to_death": true}]);
+    let notes_only = correct(
+        row.id,
+        json!({"relationship": "FTH", "conditions": conditions, "notes": "Checked against the register."}),
+    )
+    .await?;
+    assert!(
+        !notes_only.deceased,
+        "a notes-only correction keeps the file's living relative living"
+    );
+    let marked = correct(
+        notes_only.id,
+        json!({"relationship": "FTH", "conditions": conditions, "deceased": true}),
+    )
+    .await?;
+    assert!(marked.deceased);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_moved_attachment_no_longer_blocks_promotion() -> R {
     use ownhealth_core::blobs::BlobOwner;

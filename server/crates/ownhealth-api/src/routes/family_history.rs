@@ -309,7 +309,12 @@ async fn link_target(conn: &mut PgConnection, principal: &Principal, v: &Value) 
     Ok(Some(id))
 }
 
-fn member_in(profile_id: Uuid, body: &Map<String, Value>, old: Option<&Member>) -> Result<MemberIn, ApiError> {
+fn member_in(
+    profile_id: Uuid,
+    body: &Map<String, Value>,
+    old: Option<&Member>,
+    stated_deceased: bool,
+) -> Result<MemberIn, ApiError> {
     let mut data: Map<String, Value> = body
         .iter()
         .filter(|(k, _)| {
@@ -352,7 +357,9 @@ fn member_in(profile_id: Uuid, body: &Map<String, Value>, old: Option<&Member>) 
         }
         data.entry("notes").or_insert_with(|| json!(old.notes));
     }
-    let m: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| bad_input(e.to_string()))?;
+    let mut m: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| bad_input(e.to_string()))?;
+    // A correction of a relative read from a file keeps the deceased flag the file stated.
+    m.from_file = stated_deceased;
     m.normalized().map_err(|e| bad_input(e.to_string()))
 }
 
@@ -648,7 +655,7 @@ async fn add(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
-    let member = member_in(perm.profile.id, &body, None)?;
+    let member = member_in(perm.profile.id, &body, None, false)?;
     let own = perm.own_only();
     if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
         return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
@@ -729,7 +736,12 @@ async fn update(
             return Err(shared_relative_changed());
         }
     }
-    let member = member_in(perm.profile.id, &body, keep.then_some(&old))?;
+    let member = member_in(
+        perm.profile.id,
+        &body,
+        keep.then_some(&old),
+        old.keeps_stated_deceased(),
+    )?;
     let own = perm.own_only();
     if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
         return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());

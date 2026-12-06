@@ -1406,10 +1406,9 @@ impl Run<'_> {
             self.summary.accepted += 1;
             return Ok(true);
         }
-        let payload = json!({
+        let mut payload = json!({
             "projection": "family_member",
             "member": serde_json::to_value(member)?,
-            VITAL_DATES: true,
             "src": serde_json::to_value(&src)?,
             "supersedes": previous.map(|p| p.to_string()),
             "checks": serde_json::to_value(&checks)?,
@@ -1418,6 +1417,10 @@ impl Run<'_> {
             "resource_type": e.rtype(),
             "json_pointer": e.pointer,
         });
+        // A relative the mapper read under 1.0.4's checks is approved under them too.
+        if !member.queued_before_dates {
+            payload[VITAL_DATES] = json!(true);
+        }
         create_item(
             conn,
             &ReviewItemIn {
@@ -1598,7 +1601,8 @@ fn held_src(payload: &Value, user_id: Uuid) -> Result<SrcIn> {
 }
 
 /// Marks a held relative queued by a release that checks birth and death dates together. Approval
-/// of an item without it applies the checks of the release that queued it.
+/// of an item without it applies the checks of the release that queued it, or, for a relative the
+/// mapper read under 1.0.4's checks, those checks.
 const VITAL_DATES: &str = "vital_dates";
 
 /// A held relative becomes a family_member version (a correction when it changed upstream).

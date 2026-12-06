@@ -2220,6 +2220,56 @@ async fn promotion_after_a_local_correction_of_an_imported_relative_is_refused()
     Ok(())
 }
 
+/// A correction of a relative read from a file keeps the deceased flag the file stated: a living
+/// father whose heart attack contributed to death stays living after a notes-only correction.
+#[tokio::test]
+async fn a_notes_correction_of_an_imported_living_relative_keeps_him_living() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let alex = w.pid("alex");
+    let mut relative = MemberIn::new(alex, "FTH");
+    relative.conditions = vec![ownhealth_core::family::FamilyCondition {
+        kind: "mi".into(),
+        contributed_to_death: Some(true),
+        ..ownhealth_core::family::FamilyCondition::default()
+    }];
+    relative.from_file = true;
+    let imported = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        document_id: Some(w.doc_id),
+        import_ref: Some("synthetic-register/FamilyMemberHistory/living-father".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    let row = family::add(&mut *w.conn().await?, &relative, &imported, "import", None, None).await?;
+    let imported_row = family::get(&mut *w.conn().await?, row.id)
+        .await?
+        .expect("the imported relative");
+    assert!(!imported_row.deceased);
+    let visible = family_view(&agent, json!({"profile": "alex", "id": row.id})).await?;
+    let correction = proposal(
+        &agent,
+        member_change(
+            "correct",
+            Some(&visible["data"]["items"][0]),
+            json!({"notes": "Checked against the register."}),
+        ),
+    )
+    .await?;
+    let ids = review(&w, &owner, correction)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let stored = family::get(&mut *w.conn().await?, ids[0])
+        .await?
+        .expect("the corrected relative");
+    assert_ne!(stored.id, row.id);
+    assert!(
+        !stored.deceased,
+        "a notes-only correction keeps the file's living relative living"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_caregiver_cannot_see_detach_guidance_for_hidden_promotion_blockers() -> R {
     let w = world().await?;

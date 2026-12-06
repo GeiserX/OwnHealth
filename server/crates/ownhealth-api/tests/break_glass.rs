@@ -3970,3 +3970,114 @@ async fn emergency_patterns_leave_out_a_shared_relative_that_is_sensitive_now() 
     assert!(reads(&mut conn, alex_user).await?);
     Ok(())
 }
+
+/// The facts of a shared relative and the sensitivity of its current revision are read together.
+/// Here a correction that makes the relative sensitive commits after the patterns listed it as not
+/// sensitive but before they read its earlier facts (the second connection holds `src`, which only
+/// the facts read needs, until the first is waiting on it). The facts read then sees the sensitive
+/// revision too, so Sam's emergency read:sensitive alone still does not count the relative.
+#[tokio::test]
+async fn a_relative_made_sensitive_during_the_patterns_read_is_left_out() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::family::{FamilyCondition, MemberIn, ancestors, get};
+    use ownhealth_rules::family::build_rendered;
+    let mut bg = setup().await?;
+    bg.grant_sam("viewer", &["read:records"]).await?;
+    let mut sam = bg.sam().await?;
+    let sam_id = bg.env.user("sam");
+    let emergency = bg.open_for(sam_id, &mut sam, json!(["read:records"])).await?;
+    sqlx::query("alter table break_glass_request drop constraint break_glass_request_categories_check")
+        .execute(bg.env.pool())
+        .await?;
+    sqlx::query("update break_glass_request set categories = categories || array['read:sensitive'] where id = $1")
+        .bind(emergency)
+        .execute(bg.env.pool())
+        .await?;
+    let alex = bg.alex_id();
+    let alex_user = bg.env.user("alex");
+    let household = bg.env.fam().household_id;
+    let mut conn = bg.env.pool().acquire().await?;
+    let mut brother = MemberIn::new(alex, "BRO");
+    brother.deceased = true;
+    brother.conditions = vec![FamilyCondition {
+        kind: "mi".into(),
+        onset_age: Some(50),
+        ..FamilyCondition::default()
+    }];
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(None)
+    });
+    let link = ancestors::create(&mut conn, &brother, &src, "person", Some(alex_user)).await?;
+    sqlx::query("alter table family_member disable trigger family_member_lifecycle")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("update family_member set recorded_at = recorded_at - interval '30 days' where id = $1")
+        .bind(link.id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("alter table family_member enable trigger family_member_lifecycle")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "update family_ancestor_revision set recorded_at = recorded_at - interval '30 days'
+         where ancestor_id = (select ancestor_id from family_member where id = $1)",
+    )
+    .bind(link.id)
+    .execute(&mut *conn)
+    .await?;
+    let as_of = (Utc::now() - Duration::days(10)).date_naive();
+    let member = link.id.to_string();
+    let pool = bg.env.pool().clone();
+    let reads = async |conn: &mut sqlx::PgConnection, user: Uuid| -> anyhow::Result<bool> {
+        let (patterns, _) = ownhealth_core::break_glass::recording(async {
+            ownhealth_core::break_glass::arm(user, pool.clone(), "synthetic patterns".into());
+            let principal = Principal::session(user, household);
+            let perm = effective_permission(&mut *conn, &principal, alex).await?;
+            build_rendered(&mut *conn, &principal, &perm, as_of).await
+        })
+        .await;
+        Ok(patterns?.to_string().contains(&member))
+    };
+    assert!(
+        reads(&mut conn, sam_id).await?,
+        "the relative counts while it is not sensitive"
+    );
+
+    let reader: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let mut writer_conn = pool.acquire().await?;
+    let mut writer = sqlx::Connection::begin(&mut *writer_conn).await?;
+    let current = get(&mut writer, link.id).await?.expect("the shared relative");
+    let mut sensitive = brother.clone();
+    sensitive.sensitivity = vec!["mental_health".into()];
+    ancestors::correct(&mut writer, &current, &sensitive, alex_user).await?;
+    sqlx::query("lock table src in access exclusive mode")
+        .execute(&mut *writer)
+        .await?;
+    let commit_when_waiting = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select coalesce(bool_or(wait_event_type = 'Lock'), false) from pg_stat_activity where pid = $1",
+            )
+            .bind(reader)
+            .fetch_one(&pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        writer.commit().await?;
+        anyhow::Ok(())
+    };
+    // The read must come to wait on `src`; a read that never does fails here instead of hanging.
+    let (counted, committed) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(reads(&mut conn, sam_id), commit_when_waiting)
+    })
+    .await?;
+    committed?;
+    assert!(!counted?, "a sensitive relative needs Sam's own read:sensitive");
+    Ok(())
+}
