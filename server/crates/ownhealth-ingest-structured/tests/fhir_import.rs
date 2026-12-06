@@ -2624,6 +2624,85 @@ async fn an_imported_relative_keeps_the_1_0_4_onset_age_and_deceased_flag() -> R
     Ok(())
 }
 
+/// A file 1.0.4 imported still imports when the years since the relative's birth rule out its age
+/// at death (born 2000, died at 80), and a malformed bornDate still gives its year. The relative
+/// keeps what 1.0.4 stored, whether the file is accepted at once or held and approved.
+#[tokio::test]
+async fn a_file_whose_dates_disagree_imports_what_1_0_4_stored() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let relatives = [
+        json!({
+            "resourceType": "FamilyMemberHistory", "id": "synthetic-late-age", "status": "completed",
+            "patient": {"reference": "Patient/alex-rivera"}, "bornDate": "2000",
+            "deceasedAge": {"value": 80, "unit": "a"},
+            "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "FTH"}]}
+        }),
+        json!({
+            "resourceType": "FamilyMemberHistory", "id": "synthetic-malformed-birth", "status": "completed",
+            "patient": {"reference": "Patient/alex-rivera"}, "bornDate": "1940-13",
+            "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "MTH"}]}
+        }),
+    ];
+    // (relationship, birth year, death age, deceased)
+    type Stored = (String, Option<i32>, Option<i32>, bool);
+    let stored = async |tx: &mut PgConnection| -> anyhow::Result<Vec<Stored>> {
+        let mut rows: Vec<_> = ownhealth_core::family::list(tx, alex, true)
+            .await?
+            .into_iter()
+            .map(|m| (m.relationship, m.born_year, m.death_age, m.deceased))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    };
+    let v1_0_4 = vec![
+        ("FTH".to_string(), Some(2000), Some(80), true),
+        ("MTH".to_string(), Some(1940), None, false),
+    ];
+
+    let mut accepted = sqlx::Connection::begin(&mut *tx).await?;
+    let bundle = issued_bundle(
+        &mut accepted,
+        &fam,
+        "urn:synthetic-dates-issuer",
+        &[&relatives[0], &relatives[1]],
+    )
+    .await?;
+    let (_, summary) = import_file(&mut accepted, &env, &fam, &bundle, "dates.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (2, 0), "{summary:?}");
+    assert_eq!(stored(&mut accepted).await?, v1_0_4);
+    accepted.rollback().await?;
+
+    let bundle = issued_bundle(
+        &mut tx,
+        &fam,
+        "urn:synthetic-dates-issuer",
+        &[&relatives[0], &relatives[1]],
+    )
+    .await?;
+    let doc = store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &serde_json::to_vec(&bundle)?,
+        "dates-held.json",
+        JSON,
+    )
+    .await?;
+    ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 2), "{summary:?}");
+    let reviewer = fam.user("alex");
+    for item in items(&mut tx, doc, None).await? {
+        review::accept(&mut tx, item.id, reviewer, None).await?;
+    }
+    assert_eq!(stored(&mut tx).await?, v1_0_4);
+    Ok(())
+}
+
 /// Matching skips shared links, so a file's relative never resolves to one. Here a link that holds
 /// the file's own resource (only a build that shared imports could write it) gives no match: the
 /// same file again adds the relative to the profile instead of being a duplicate of the link.

@@ -467,11 +467,13 @@ pub struct MemberIn {
     /// The received FamilyMemberHistory (an import); otherwise built from the fields.
     #[serde(default)]
     pub fhir: Option<Value>,
-    /// A relative a release before 1.1 held for review: its approval applies the checks it was
-    /// queued under, which never compared an age at death with the years since birth.
+    /// A relative a release before 1.1 held for review, or one read from a file whose age at death
+    /// the years since its birth rule out: it is checked as 1.0.4 checked it, which never compared
+    /// an age at death with the years since birth.
     #[serde(skip)]
     pub queued_before_dates: bool,
-    /// A relative read from an imported file: its deceased flag is what the file states, as in 1.0.4,
+    /// A relative read from an imported file, or a correction of one that kept the file's flag
+    /// ([`Member::keeps_stated_deceased`]): its deceased flag is what the file states, as in 1.0.4,
     /// so a condition that contributed to death does not set it.
     #[serde(skip)]
     pub from_file: bool,
@@ -672,6 +674,13 @@ pub struct Member {
 }
 
 impl Member {
+    /// Whether this version is living with a condition that contributed to death. Only a file gives
+    /// that (a person's entry marks such a relative deceased), so a correction of it keeps the
+    /// deceased flag as stated, unless the person sets it.
+    pub fn keeps_stated_deceased(&self) -> bool {
+        !self.deceased && self.conditions.0.iter().any(|c| c.contributed_to_death == Some(true))
+    }
+
     pub fn citation(&self) -> Option<&str> {
         match &self.revision_citation {
             RevisionCitation::LinkSource => Some(&self.src_id),
@@ -1201,6 +1210,18 @@ pub async fn get(conn: &mut PgConnection, member_id: Uuid) -> Result<Option<Memb
 }
 
 pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: Option<DateTime<Utc>>) -> Result<Option<Member>> {
+    Ok(get_at_with_current_sensitivity(conn, member_id, cutoff)
+        .await?
+        .map(|(member, _)| member))
+}
+
+/// [`get_at`], with whether a shared relative's current revision is sensitive, read in the same
+/// statement as its facts at `cutoff`, so an access check on both sees one state of the ancestor.
+pub async fn get_at_with_current_sensitivity(
+    conn: &mut PgConnection,
+    member_id: Uuid,
+    cutoff: Option<DateTime<Utc>>,
+) -> Result<Option<(Member, bool)>> {
     let sql = format!(
         "select {MEMBER_COLUMNS} from family_member m left join family_member_link l on l.family_member_id = m.id \
          where m.id = $1"
@@ -1209,10 +1230,12 @@ pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: Option<Dat
         .bind(member_id)
         .fetch_optional(&mut *conn)
         .await?;
-    match row {
-        Some(mut member) => Ok(ancestors::hydrate(conn, &mut member, cutoff).await?.then_some(member)),
-        None => Ok(None),
-    }
+    let Some(mut member) = row else {
+        return Ok(None);
+    };
+    Ok(ancestors::hydrate_with_current_sensitivity(conn, &mut member, cutoff)
+        .await?
+        .map(|now_sensitive| (member, now_sensitive)))
 }
 
 /// The current relatives of a profile, oldest first. Rows with a sensitivity tag only with

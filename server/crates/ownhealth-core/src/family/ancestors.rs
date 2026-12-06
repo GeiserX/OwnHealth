@@ -47,13 +47,27 @@ fn facts(member: &MemberIn) -> Result<Value> {
 }
 
 pub async fn hydrate(conn: &mut PgConnection, member: &mut Member, cutoff: Option<DateTime<Utc>>) -> Result<bool> {
+    Ok(hydrate_with_current_sensitivity(conn, member, cutoff).await?.is_some())
+}
+
+/// [`hydrate`], and whether the ancestor's current revision is sensitive, read in the same
+/// statement as the facts, so the two never come from different revisions of the ancestor. None
+/// when the facts are unavailable; a member that is not shared is never sensitive through one.
+pub async fn hydrate_with_current_sensitivity(
+    conn: &mut PgConnection,
+    member: &mut Member,
+    cutoff: Option<DateTime<Utc>>,
+) -> Result<Option<bool>> {
     let Some(ancestor) = member.ancestor_id else {
-        return Ok(true);
+        return Ok(Some(false));
     };
-    let row: Option<(Uuid, Value, Option<String>, bool)> = sqlx::query_as(
-        "select r.id, r.facts, s.id, r.previous_id is not null from family_ancestor a
+    let row: Option<(Uuid, Value, Option<String>, bool, bool)> = sqlx::query_as(
+        "select r.id, r.facts, s.id, r.previous_id is not null,
+                coalesce(jsonb_array_length(current_revision.facts->'sensitivity') > 0, true)
+         from family_ancestor a
          join profile p on p.id = $2 and a.household_id = p.household_id
          join family_ancestor_revision r on r.ancestor_id = a.id
+         left join family_ancestor_revision current_revision on current_revision.id = a.revision_id
          left join src s on s.id = r.src_id and s.profile_id = p.id
          where a.id = $1 and (($3::timestamptz is null and r.id = a.revision_id) or r.recorded_at <= $3)
          order by r.recorded_at desc, (r.id = a.revision_id) desc, r.id desc limit 1",
@@ -63,11 +77,11 @@ pub async fn hydrate(conn: &mut PgConnection, member: &mut Member, cutoff: Optio
     .bind(cutoff)
     .fetch_optional(conn)
     .await?;
-    let Some((revision, value, source, is_correction)) = row else {
-        return Ok(false);
+    let Some((revision, value, source, is_correction, now_sensitive)) = row else {
+        return Ok(None);
     };
     apply_revision(member, revision, value, source, is_correction)?;
-    Ok(true)
+    Ok(Some(now_sensitive))
 }
 
 pub(super) fn apply_revision(

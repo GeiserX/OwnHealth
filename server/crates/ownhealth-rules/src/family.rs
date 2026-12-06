@@ -550,9 +550,13 @@ pub(crate) async fn relatives(
         None
     };
     let mut out = Vec::with_capacity(rows.len());
-    for (id, relationship, mut sex, mut conditions, link_source, linked, shared, now_sensitive) in rows {
+    for (id, relationship, mut sex, mut conditions, link_source, linked, shared, _) in rows {
         let src = if shared {
-            let Some(row) = ownhealth_core::family::get_at(conn, id, Some(day_end(as_of))).await? else {
+            // The facts at the cutoff and the current sensitivity come from one statement, so a
+            // revision written between two reads cannot pair old facts with a stale sensitivity.
+            let Some((row, now_sensitive)) =
+                ownhealth_core::family::get_at_with_current_sensitivity(conn, id, Some(day_end(as_of))).await?
+            else {
                 continue;
             };
             // Historical facts remain available through current links only.

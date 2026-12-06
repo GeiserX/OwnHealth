@@ -1277,7 +1277,8 @@ async fn prepare_member(
         sensitivity: sensitivity.clone(),
         fhir: None,
         queued_before_dates: false,
-        from_file: false,
+        // A correction of a relative read from a file keeps the deceased flag the file stated.
+        from_file: old.as_ref().is_some_and(|row| row.keeps_stated_deceased()),
     }
     .normalized_with_recorded_death_age(recorded_death_age)
     .map_err(|_| v2::bad_input())?;

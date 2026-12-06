@@ -1157,6 +1157,64 @@ fn is_marked_sub_year_range(v: Option<&Value>) -> bool {
         })
 }
 
+/// Check a relative read from a file. A death age in years rounds as in 1.0.4; when the dates rule
+/// the rounded age out, the completed years may still fit them.
+fn normalized_with_completed_age(m: &MemberIn, completed: Option<i32>) -> ownhealth_core::Result<MemberIn> {
+    match m.clone().normalized() {
+        Err(_) if completed.is_some() && completed != m.death_age => {
+            let mut m = m.clone();
+            m.death_age = completed;
+            m.normalized()
+        }
+        result => result,
+    }
+}
+
+/// A file 1.0.4 could read always imports. When this release's date checks rule the relative out,
+/// the fields they added give way, one at a time, and the relative keeps what 1.0.4 stored: first
+/// the death date goes, then the birth date below its year, and last the relative is read as 1.0.4
+/// read it (its birth year, an age at death in years, without comparing the two). The received
+/// resource keeps every dropped value. Anything 1.0.4 also refused stays unmapped.
+fn normalized_from_file(
+    mut m: MemberIn,
+    completed: Option<i32>,
+    legacy_born_year: Option<i32>,
+    legacy_death_age: Option<i32>,
+) -> ownhealth_core::Result<MemberIn> {
+    let refused = match normalized_with_completed_age(&m, completed) {
+        Ok(m) => return Ok(m),
+        Err(e) => e,
+    };
+    if m.death_date.is_some() {
+        m.death_date = None;
+        m.death_precision = None;
+        if let Ok(m) = normalized_with_completed_age(&m, completed) {
+            return Ok(m);
+        }
+    }
+    // A birth date the mapper kept is a valid ISO date, so its first four characters are its year.
+    let born_year = m
+        .born_date
+        .as_deref()
+        .filter(|d| d.len() > 4)
+        .and_then(|d| d.get(..4))
+        .and_then(|y| y.parse().ok());
+    if born_year.is_some() {
+        m.born_date = None;
+        m.born_precision = None;
+        m.born_year = born_year;
+        if let Ok(m) = normalized_with_completed_age(&m, completed) {
+            return Ok(m);
+        }
+    }
+    m.born_date = None;
+    m.born_precision = None;
+    m.born_year = legacy_born_year;
+    m.death_age = legacy_death_age;
+    m.queued_before_dates = true;
+    m.normalized().map_err(|_| refused)
+}
+
 /// FamilyMemberHistory -> one relative. The relationship must be an HL7 v3 RoleCode family code we
 /// draw. A condition uses the declared OwnHealth kind, a matching SNOMED code or its concept text.
 pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
@@ -1195,15 +1253,22 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
             family::date_precision(s).map(|_| s.to_owned())
         })
     };
+    // The birth year as 1.0.4 read it: the first four characters of bornDate, else of the start of
+    // bornPeriod. A bornDate that is not a valid date (such as `1940-13`) still gives its year.
+    let legacy_born_year: Option<i32> = r
+        .get("bornDate")
+        .or_else(|| r.get("bornPeriod").and_then(|p| p.get("start")))
+        .and_then(Value::as_str)
+        .and_then(|s| s.get(..4))
+        .and_then(|y| y.parse().ok());
+    // The age at death as 1.0.4 read it: an age in years, rounded.
+    let legacy_death_age = age_years(r.get("deceasedAge"))
+        .filter(|&(_, in_years)| in_years)
+        .map(|(years, _)| years.round() as i32);
     m.born_date = iso_date(r.get("bornDate").or_else(|| r.get("bornString")));
     m.death_date = iso_date(r.get("deceasedDate").or_else(|| r.get("deceasedString")));
     if m.born_date.is_none() {
-        // A Period describes a range; retain the year of its start as in earlier imports.
-        m.born_year = r
-            .pointer("/bornPeriod/start")
-            .and_then(Value::as_str)
-            .and_then(|s| s.get(..4))
-            .and_then(|y| y.parse().ok());
+        m.born_year = legacy_born_year;
     }
     m.death_age = years(r.get("deceasedAge")).or_else(|| is_marked_sub_year_range(r.get("deceasedRange")).then_some(0));
     family::read_member_notes(&mut m, list(Some(r), "note"));
@@ -1278,17 +1343,12 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
     m.sensitivity = tags.into_iter().collect();
     m.fhir = Some(r.clone());
     m.from_file = true;
-    // A death age in years rounds as in 1.0.4. When the dates rule the rounded age out, the
-    // completed years still fit them.
-    let completed = completed_years(r.get("deceasedAge"));
-    let normalized = match m.clone().normalized() {
-        Err(_) if completed.is_some() && completed != m.death_age => {
-            m.death_age = completed;
-            m.normalized()
-        }
-        result => result,
-    };
-    match normalized {
+    match normalized_from_file(
+        m,
+        completed_years(r.get("deceasedAge")),
+        legacy_born_year,
+        legacy_death_age,
+    ) {
         Ok(m) => Mapped::Family {
             member: Box::new(m),
             checks: Vec::new(),
@@ -1567,6 +1627,72 @@ mod tests {
                 "{resource}"
             );
         }
+    }
+
+    /// Map a FamilyMemberHistory of a father with `fields`, as (birth year, deceased, death age,
+    /// birth date, death date).
+    fn father_from_file(fields: Value) -> (Option<i32>, bool, Option<i32>, Option<String>, Option<String>) {
+        let mut resource = fields;
+        resource["resourceType"] = json!("FamilyMemberHistory");
+        resource["status"] = json!("completed");
+        resource["relationship"] = json!({"coding": [{"system": family::ROLE_CODE, "code": "FTH"}]});
+        let Mapped::Family { member, .. } = family_member_history(&resource, Uuid::nil()) else {
+            panic!("not mapped: {resource}");
+        };
+        (
+            member.born_year,
+            member.deceased,
+            member.death_age,
+            member.born_date,
+            member.death_date,
+        )
+    }
+
+    /// A file 1.0.4 could read imports even when the years since the birth date rule out its age at
+    /// death. The relative keeps what 1.0.4 stored (the birth year and the age at death in years),
+    /// and the new fields that disagree are left out: a death date that contradicts the age, and a
+    /// death age in months, which 1.0.4 did not read. A person typing the same facts is refused.
+    #[test]
+    fn a_death_age_the_dates_rule_out_still_maps_as_in_1_0_4() {
+        let cases = [
+            (
+                json!({"bornDate": "2000", "deceasedAge": {"value": 80, "unit": "a"}}),
+                (Some(2000), true, Some(80), Some("2000".into()), None),
+            ),
+            (
+                json!({"bornDate": "1940-05-01", "deceasedDate": "2020-01-01",
+                       "deceasedAge": {"value": 50, "unit": "a"}}),
+                (Some(1940), true, Some(50), Some("1940-05-01".into()), None),
+            ),
+            (
+                json!({"bornDate": "2000", "deceasedAge": {"value": 960, "unit": "mo"}}),
+                (Some(2000), true, None, Some("2000".into()), None),
+            ),
+        ];
+        for (fields, v1_0_4) in cases {
+            assert_eq!(father_from_file(fields.clone()), v1_0_4, "{fields}");
+        }
+        let mut typed = MemberIn::new(Uuid::nil(), "FTH");
+        typed.born_year = Some(2000);
+        typed.death_age = Some(80);
+        assert!(typed.normalized().is_err());
+    }
+
+    /// A malformed bornDate gives its year, as 1.0.4 read it; the precise date is simply absent. A
+    /// person typing the same date is refused.
+    #[test]
+    fn a_malformed_born_date_still_gives_its_year_as_in_1_0_4() {
+        assert_eq!(
+            father_from_file(json!({"bornDate": "1940-13"})),
+            (Some(1940), false, None, Some("1940".into()), None)
+        );
+        assert_eq!(
+            father_from_file(json!({"bornDate": "1940-02-30", "deceasedAge": {"value": 79.6, "unit": "a"}})),
+            (Some(1940), true, Some(80), Some("1940".into()), None)
+        );
+        let mut typed = MemberIn::new(Uuid::nil(), "FTH");
+        typed.born_date = Some("1940-13".into());
+        assert!(typed.normalized().is_err());
     }
 
     /// A coded condition's detail comes from its note when the text is the kind's own name (our
