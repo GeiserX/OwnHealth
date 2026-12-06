@@ -104,6 +104,11 @@ async fn retracting_a_fhir_document_withdraws_its_records() -> R {
     let fam = family(&mut tx).await?;
     let p = fam.profile("alex");
     let doc = fhir_doc(&env, &mut tx, &fam).await?;
+    let has_provenance: bool = sqlx::query_scalar("select flags ? 'fhir_bundles' from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(has_provenance);
     let out = retract_document_facts(&mut tx, doc, "document retracted: wrong patient").await?;
     assert!(active_medications(&mut tx, p, None, None, None, true).await?.is_empty());
     for kind in ["condition", "allergy", "immunization", "procedure", "visit"] {
@@ -125,6 +130,7 @@ async fn retracting_a_fhir_document_withdraws_its_records() -> R {
         .fetch_one(&mut *tx)
         .await?;
     assert!(flags.get("import").is_none());
+    assert!(flags.get("fhir_bundles").is_none());
     let again = import_fhir(&mut tx, &env.blobs, doc).await?;
     assert_eq!(again.accepted, 9); // a real import, not the old summary
     Ok(())

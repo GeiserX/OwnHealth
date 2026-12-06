@@ -122,17 +122,25 @@ impl ImportSource {
             || patient.is_some_and(|p| stored_patient == Some(p))
     }
 
-    fn matches_reference(&self, stored: &StoredSource, tail: &str) -> bool {
-        if !stored.matches_tail(tail) {
+    fn matches_reference(&self, stored: &StoredSource, tail: &str, resource: &Value, stored_id: Option<&str>) -> bool {
+        let Some(previous) = reference_bundle(&stored.import_ref, tail) else {
+            return false;
+        };
+        if stored.bundle_key.as_deref().is_some_and(|key| key != previous) {
             return false;
         }
-        // An ordinary export can rename its Bundle while keeping its resource ids. Path-qualified
-        // Observation references retain their full bundle scope.
-        if tail.starts_with("Observation/")
-            && let (Some(incoming), Some(previous)) = (self.bundle_key.as_deref(), stored.bundle_key.as_deref())
-            && (incoming.contains('/') || previous.contains('/'))
-        {
-            return incoming == previous;
+        if !tail.starts_with("Observation/") {
+            return true;
+        }
+        // A legacy suffix can land inside a resource id that contains "/Observation/".
+        if resource["id"].as_str().is_some_and(|id| Some(id) != stored_id) {
+            return false;
+        }
+        // An ordinary export can rename its Bundle. Path-qualified Observation references
+        // keep the entire bundle key, including when it had to be recovered from the reference.
+        let incoming = self.bundle_key.as_deref();
+        if previous.contains('/') || incoming.is_some_and(|key| key.contains('/')) {
+            return incoming == Some(previous);
         }
         true
     }
@@ -170,7 +178,8 @@ impl ImportSource {
             .await?;
         Ok(pending.iter().any(|item| {
             let source = &item.source;
-            self.matches_reference(source, tail)
+            let stored_id = item.resource.as_ref().and_then(|resource| resource["id"].as_str());
+            self.matches_reference(source, tail, resource, stored_id)
                 && self.comparable(source)
                 && (self.same_issuer(source)
                     || self.signer().is_some()
@@ -201,14 +210,8 @@ struct StoredSource {
     replayed_issuer: Option<Json<Issuer>>,
 }
 
-impl StoredSource {
-    // The SQL suffix filter provides the legacy match. Sources with explicit bundle keys can
-    // compare the resource reference at its actual boundary, even when either part holds '/'.
-    fn matches_tail(&self, tail: &str) -> bool {
-        self.bundle_key
-            .as_deref()
-            .is_none_or(|key| bundle_tail(&self.import_ref, key) == Some(tail))
-    }
+fn reference_bundle<'a>(reference: &'a str, tail: &str) -> Option<&'a str> {
+    reference.strip_suffix(tail)?.strip_suffix('/')
 }
 
 fn bundle_tail<'a>(reference: &'a str, bundle: &str) -> Option<&'a str> {
@@ -333,7 +336,13 @@ pub async fn resource_versions(
     let mut candidates = query.fetch_all(conn).await?;
     candidates.retain_mut(|candidate| {
         let stored = &candidate.source;
-        if !incoming.matches_reference(stored, identity.tail) || !incoming.comparable(stored) {
+        if !incoming.matches_reference(
+            stored,
+            identity.tail,
+            identity.resource,
+            candidate.resource_id.as_deref(),
+        ) || !incoming.comparable(stored)
+        {
             return false;
         }
         candidate.same_issuer = incoming.same_issuer(stored);
@@ -376,7 +385,7 @@ pub async fn reviewed_version(
     };
     let src = &item.payload["src"];
     let bundle_key = src["fhir_bundle_key"].as_str();
-    let match_observation = src["import_ref"].as_str().filter(|_| identity.table == "observation");
+    let observation_reference = src["import_ref"].as_str().filter(|_| identity.table == "observation");
     let source: Option<(Option<Json<Issuer>>, Option<String>)> = sqlx::query_as(
         "select flags->'fhir_bundles'->$2::text, flags->>'fhir_issuer' from document
          where id = $1 and flags->'reviewed_ingest' = 'true'::jsonb",
@@ -390,7 +399,9 @@ pub async fn reviewed_version(
     };
     let incoming = ImportSource {
         document_id,
-        bundle_key: bundle_key.map(str::to_owned),
+        bundle_key: bundle_key
+            .or_else(|| reference_bundle(observation_reference?, identity.tail))
+            .map(str::to_owned),
         issuer,
         legacy_issuer,
     };
@@ -414,36 +425,18 @@ pub async fn reviewed_version(
         {
             continue;
         }
-        if let Some(reference) = match_observation {
-            // For legacy sources, confirm the old suffix lookup found the actual resource id.
-            if candidate.resource_id.as_deref() != identity.resource.get("id").and_then(Value::as_str)
-                && identity.resource["id"].is_string()
-            {
-                continue;
-            }
-            if candidate.source.import_ref == reference {
-                exact.push(candidate);
-                continue;
-            }
-            // An ordinary export can rename its Bundle while keeping its resource ids. A
-            // path-qualified bundle is already scoped by its full reference.
-            let has_path = |r: &str| {
-                r.strip_suffix(identity.tail)
-                    .and_then(|b| b.strip_suffix('/'))
-                    .is_some_and(|b| b.contains('/'))
-            };
-            if has_path(reference) || has_path(&candidate.source.import_ref) {
-                continue;
-            }
+        if observation_reference == Some(candidate.source.import_ref.as_str()) {
+            exact.push(candidate);
+        } else {
+            reexports.push(candidate);
         }
-        reexports.push(candidate);
     }
     let matches = if exact.is_empty() { &reexports } else { &exact };
     if matches.iter().any(|c| c.same_json && !edited) {
         return Ok(Version::Unchanged);
     }
     if let Some(candidate) = matches.first()
-        && (match_observation.is_none() || !exact.is_empty() || matches.len() == 1)
+        && (observation_reference.is_none() || !exact.is_empty() || matches.len() == 1)
     {
         return Ok(Version::Changed(candidate.id));
     }
