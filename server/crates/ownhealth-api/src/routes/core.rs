@@ -362,6 +362,8 @@ async fn source(
     };
     redact_hidden_source_fact_reasons(&mut tx, principal, &mut resolved.facts).await?;
     perm.read_scopes();
+    // the provider and the label's issuer show only with the document's own scope
+    resolved.hide_issuer(&perm);
     let s = &resolved.src;
     let page_no = s.get("page_no").and_then(Value::as_i64).filter(|n| *n != 0);
     let mut page_text: Option<String> = None;

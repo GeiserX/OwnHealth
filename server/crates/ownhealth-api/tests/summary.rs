@@ -704,3 +704,53 @@ async fn a_stored_locale_prints_and_only_a_sent_unknown_lang_is_refused() -> R {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     Ok(())
 }
+
+/// A record cited from a lab report prints its source, but the report's lab prints only for a reader
+/// who may open lab reports: the label of a value read from the report names the lab.
+#[tokio::test]
+async fn a_records_reader_prints_no_lab_from_a_source_label() -> R {
+    let env = env().await?;
+    let alex_id = env.profile("alex");
+    let mut c = env.pool().acquire().await?;
+    let doc: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, 'lab_report', 'LabNorte', 1) returning id",
+    )
+    .bind(env.fam().household_id)
+    .bind(alex_id)
+    .bind(b"synthetic LabNorte report".to_vec())
+    .fetch_one(&mut *c)
+    .await?;
+    let mut src = SrcIn::new("document_region");
+    src.profile_id = Some(alex_id);
+    src.document_id = Some(doc);
+    src.page_no = Some(1);
+    src.bbox = Some([10.0, 20.0, 30.0, 40.0]);
+    src.label = Some("LabNorte · 2026-03-10 · p1".into());
+    src.actor_kind = "system".into();
+    let row = RecordIn::from_json(
+        "medication",
+        json!({"profile_id": alex_id, "name": "Atorvastatina", "strength": "20 mg", "started": "2025-01-01"}),
+    )?;
+    add_record(&mut c, &row, &SrcRef::New(src), RecordOptions::new("person")).await?;
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(env.user("sam"))
+        .bind(alex_id)
+        .bind(vec!["read:summary".to_string(), "read:records".to_string()])
+        .execute(&mut *c)
+        .await?;
+    let body = json!({"lang": "es", "specialty": "gp"});
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex.post("/api/profiles/alex/summary.pdf", &body).await?;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let own = lines(&r.bytes);
+    assert!(own.iter().any(|l| l.contains("Atorvastatina")), "{own:#?}");
+    assert!(own.iter().any(|l| l.contains("LabNorte")), "{own:#?}");
+    let mut sam = env.as_user(env.user("sam")).await?;
+    let r = sam.post("/api/profiles/alex/summary.pdf", &body).await?;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let text = lines(&r.bytes);
+    assert!(text.iter().any(|l| l.contains("Atorvastatina")), "{text:#?}");
+    assert!(!text.iter().any(|l| l.to_lowercase().contains("labnorte")), "{text:#?}");
+    Ok(())
+}

@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::ids::{is_src_id, new_src_id};
+use crate::issuer::{DocIssuer, Reader, document_issuers};
 use crate::pyjson::{py_date, row_to_json};
 
 pub const SRC_KINDS: [&str; 9] = [
@@ -271,7 +272,7 @@ pub async fn region_label(
         provider
             .flatten()
             .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "Lab report".into()),
+            .unwrap_or_else(|| crate::issuer::NO_ISSUER.into()),
     ];
     if let Some(at) = effective_at {
         parts.push(py_date(&at.date_naive()));
@@ -296,6 +297,28 @@ pub struct ResolvedSrc {
     /// `{table, id, profile_id, status, status_reason}` for every citing row.
     pub facts: Vec<Map<String, Value>>,
     pub document: Option<Map<String, Value>>,
+    /// The issuer of `document` and the scope it needs ([`crate::issuer`]).
+    pub issuer: Option<DocIssuer>,
+}
+
+impl ResolvedSrc {
+    /// Leave out the issuer `reader` may not see: the document's provider name and the issuer
+    /// part of a document-region label ([`crate::issuer`]).
+    pub fn hide_issuer(&mut self, reader: &impl Reader) {
+        let Some(issuer) = &self.issuer else { return };
+        if let Some(doc) = self.document.as_mut()
+            && issuer.raw().is_some()
+            && issuer.shown(reader).is_none()
+        {
+            doc.insert("provider_name".into(), Value::Null);
+        }
+        if self.src.get("kind").and_then(Value::as_str) == Some("document_region")
+            && let Some(Value::String(label)) = self.src.get("label")
+        {
+            let shown = issuer.label(reader, label).into_owned();
+            self.src.insert("label".into(), Value::String(shown));
+        }
+    }
 }
 
 fn uuid_of(v: Option<&Value>) -> Option<Uuid> {
@@ -328,6 +351,7 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
                 profile_id: None,
                 facts: Vec::new(),
                 document: None,
+                issuer: None,
             },
         );
     }
@@ -378,12 +402,13 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
         .filter_map(|s| uuid_of(s.src.get("document_id")))
         .collect();
     let mut documents = HashMap::new();
+    let document_ids: Vec<Uuid> = document_ids.into_iter().collect();
     if !document_ids.is_empty() {
         for row in sqlx::query(
             "select id, profile_id, doc_type, mime, pages, provider_name, report_status, collected_at, reported_at, \
              encode(blob_sha256, 'hex') as sha256, status from document where id = any($1)",
         )
-        .bind(document_ids.into_iter().collect::<Vec<_>>())
+        .bind(&document_ids)
         .fetch_all(&mut *conn)
         .await?
         {
@@ -391,10 +416,11 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
             documents.insert(id, row_to_json(&row)?);
         }
     }
+    let issuers = document_issuers(&mut *conn, &document_ids).await?;
     for source in sources.values_mut() {
-        source.document = uuid_of(source.src.get("document_id"))
-            .and_then(|id| documents.get(&id))
-            .cloned();
+        let document_id = uuid_of(source.src.get("document_id"));
+        source.issuer = document_id.and_then(|id| issuers.get(&id)).cloned();
+        source.document = document_id.and_then(|id| documents.get(&id)).cloned();
         source.profile_id = uuid_of(source.src.get("profile_id"))
             .or_else(|| source.facts.iter().find_map(|f| uuid_of(f.get("profile_id"))))
             .or_else(|| source.document.as_ref().and_then(|d| uuid_of(d.get("profile_id"))));

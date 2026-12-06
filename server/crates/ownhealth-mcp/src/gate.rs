@@ -529,7 +529,8 @@ pub enum PageRefusal {
     Foreign,
 }
 
-/// Why the caller may not read one page's text (mcp.md 5.7, 9.7), or None. A finished page is
+/// Why the caller may not read one page's text (mcp.md 5.7, 9.7), or None. The caller needs the
+/// scope of the document itself. A finished page is then
 /// permitted when the caller can read every fact extracted from it (committed or still queued). A
 /// page that still holds unextracted content can hold anything, so it needs every category, the
 /// agents genome switch, and a profile that is not a minor: a page an open pending_document item
@@ -550,6 +551,11 @@ pub async fn page_refusal(
     };
     if doc_profile != Some(perm.profile.id) {
         return Ok(Some(PageRefusal::Foreign));
+    }
+    // A page belongs to its document: its header names the issuer, so the document's own scope
+    // decides first, whatever the scopes of the facts read from it (`ownhealth_core::issuer`).
+    if !perm.scopes.contains(doc_scope) {
+        return Ok(Some(PageRefusal::Scope(vec![scope_label(doc_scope)])));
     }
     use ownhealth_core::documents::{GenomeDocumentRefusal, genome_document_refusal};
     if doc_scope == "read:genome"

@@ -9,9 +9,11 @@
 //!
 //! The title is derived (provider, kind, date), never the file's own name or metadata
 //! (security-privacy.md 4.2 #9), and is still `untrusted_text`: the provider name was read from the
-//! document.
+//! document. The provider shows only to a token with the scope the document needs
+//! (`ownhealth_core::issuer`).
 
 use chrono::{DateTime, Utc};
+use ownhealth_core::issuer::DocIssuer;
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -65,6 +67,7 @@ type Row = (
     Option<bool>,
     bool,
     bool,
+    bool,
 );
 
 const SQL: &str = "\
@@ -81,7 +84,8 @@ select d.id, d.collected_at, d.doc_type, d.mime, d.pages, d.ocr_state, d.provide
   coalesce((select r.pages from rows r where r.document_id = d.id), '{}'),
   (select bool_or(g.text_layer_ok) from document_page g where g.document_id = d.id),
   exists (select 1 from pend p where p.document_id = d.id) or d.ocr_state = 'failed',
-  exists (select 1 from rows r where r.document_id = d.id)
+  exists (select 1 from rows r where r.document_id = d.id),
+  coalesce(d.flags ? 'cgm_csv', false)
 from document d
 where d.profile_id = $1 and d.status = 'active'
   and ((($2 in ('unparsed', 'any')) and (exists (select 1 from pend p where p.document_id = d.id) or d.ocr_state = 'failed'))
@@ -127,6 +131,7 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
         .into());
     }
     let pid = call.profile_id()?;
+    let perm = call.perm()?.clone();
     let rows: Vec<Row> = sqlx::query_as(SQL)
         .bind(pid)
         .bind(&state)
@@ -148,8 +153,12 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
         text,
         unparsed,
         review,
+        cgm,
     ) in rows
     {
+        // the provider shows only with the scope the document itself needs ([`DocIssuer`])
+        let issuer = DocIssuer::new(provider, doc_type.as_deref(), cgm);
+        let provider = issuer.shown(&perm);
         let kind = kind_guess(doc_type.as_deref(), &mime);
         let pages = pages.unwrap_or(if mime.starts_with("image/") { 1 } else { 0 });
         let mut pending: Vec<i64> = match pend_pages {
@@ -182,7 +191,7 @@ pub async fn list_pending_documents(call: &mut Call<'_>) -> ToolResult<Answer> {
         m.insert("waiting".into(), json!(waiting));
         m.insert(
             "title".into(),
-            untrusted(Some(&title(provider.as_deref(), kind, collected)), "pdf_text_layer")?,
+            untrusted(Some(&title(provider, kind, collected)), "pdf_text_layer")?,
         );
         out.push(Value::Object(m));
     }
