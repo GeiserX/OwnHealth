@@ -398,21 +398,18 @@ pub async fn export_profile<W: Write + Seek>(
         let q = if table == family::TABLE {
             // An edited review item generates a fresh snapshot while keeping the import provenance.
             // Compare against the received FHIR to preserve untouched imports, including those accepted in review.
-            "select m.id::text, m.fhir, m.status, case when r.previous_id is not null then rs.id else coalesce(rs.id, m.src_id) end,
+            "select m.id::text, m.fhir, m.status, m.src_id,
              case when s.kind <> 'fhir_import' or ( \
                m.accepted_by = 'person' and exists ( \
                  select 1 from review_item ri where ri.document_id = s.document_id and ri.profile_id = m.profile_id \
                  and ri.kind = 'fhir_unmapped' and ri.payload->>'projection' = 'family_member' \
                  and m.id = any(ri.result_ids) and ri.payload #> '{member,fhir}' is distinct from m.fhir \
                ) \
-             ) then m.conditions end, m.ancestor_id,
-             case when a.id is not null then r.facts || jsonb_build_object('profile_id', m.profile_id,
-                'relationship', m.relationship, 'deceased', true) end
+             ) then m.conditions end, m.ancestor_id, null::jsonb
              from family_member m join src s on s.id = m.src_id
              left join family_ancestor a on a.id = m.ancestor_id and a.household_id = (select household_id from profile where id = $1)
-             left join family_ancestor_revision r on r.id = a.revision_id
-             left join src rs on rs.id = r.src_id and rs.profile_id = m.profile_id
-             where m.profile_id = $1 and (m.ancestor_id is null or (a.id is not null and m.status = 'current')) order by m.id"
+             where m.profile_id = $1 and (m.ancestor_id is null or (a.id is not null and m.status = 'current'
+               and exists (select 1 from family_link_visible v where v.member_id = m.id))) order by m.id"
                 .to_string()
         } else {
             let cols = columns(conn, table).await?;
@@ -431,13 +428,29 @@ pub async fn export_profile<W: Write + Seek>(
                 quote(table)
             )
         };
+        // A shared relative's facts and citation come from its resolved inputs.
+        let shared: HashMap<String, (Value, Option<String>)> = if table == family::TABLE {
+            family::list(&mut *conn, profile_id, true)
+                .await?
+                .into_iter()
+                .filter(|m| m.ancestor_id.is_some())
+                .map(|m| {
+                    let facts = family::shared_member_in(&m);
+                    let fhir = family::fhir(&facts)?;
+                    Ok((m.id.to_string(), (fhir, m.citation().map(str::to_string))))
+                })
+                .collect::<Result<_>>()?
+        } else {
+            HashMap::new()
+        };
         let mut rows = sqlx::query_as::<_, FhirRow>(AssertSqlSafe(q))
             .bind(profile_id)
             .fetch(&mut *conn);
-        while let Some((id, fhir, status, src_id, family_conditions, ancestor, shared_facts)) = rows.try_next().await? {
-            let fhir = match shared_facts {
-                Some(value) => Some(family::fhir(&serde_json::from_value(value)?)?),
-                None => fhir,
+        while let Some((id, fhir, status, src_id, family_conditions, ancestor, _)) = rows.try_next().await? {
+            let (fhir, src_id) = match ancestor.and(shared.get(&id)) {
+                Some((value, citation)) => (Some(value.clone()), citation.clone()),
+                None if ancestor.is_some() => continue,
+                None => (fhir, src_id),
             };
             let mut res = match fhir {
                 Some(Value::Object(m)) => m,
@@ -544,8 +557,8 @@ pub async fn export_profile<W: Write + Seek>(
         }
     }
     let shared_docs = sqlx::query(
-        "select d.*, m.id as member_id from family_ancestor_document d
-         join family_member m on m.ancestor_id = d.ancestor_id and m.status = 'current'
+        "select d.*, m.member_id from family_ancestor_document d
+         join family_link_visible m on m.ancestor_id = d.ancestor_id
          join family_ancestor a on a.id = m.ancestor_id
          join profile p on p.id = m.profile_id and p.household_id = a.household_id
          where m.profile_id = $1 and d.revoked_at is null order by d.created_at, d.id",

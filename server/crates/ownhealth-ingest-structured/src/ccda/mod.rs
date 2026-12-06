@@ -75,6 +75,7 @@ const ITEM_REFS: usize = 20;
 
 /// Import a C-CDA document already stored as a blob. Its `flags.ccda` lists what each section gave.
 pub async fn import_ccda(conn: &mut PgConnection, blobs: &BlobStore, document_id: Uuid) -> Result<ImportSummary> {
+    crate::fhir::lock_family_history_of_document(&mut *conn, document_id).await?;
     let Some(doc) = crate::jobs::lock_profile_then_document(&mut *conn, document_id, None).await? else {
         let mut summary = ImportSummary::new(document_id.to_string());
         summary.reasons.insert("not_assigned_or_retracted".into(), 1);

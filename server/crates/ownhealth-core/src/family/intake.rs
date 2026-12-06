@@ -1,0 +1,1738 @@
+//! Relatives from files: frozen observations, placements, publications and the review of
+//! changes to a shared ancestor (`docs/design/shared-ancestor-sources.md`, sections 5.5 to 6).
+//!
+//! The importer stores every FamilyMemberHistory it maps as an observation ([`store`]), then
+//! [`route`]s it: an open binding of its stream on the profile, or the shared-ancestor tag on a
+//! deceased relative, sends it to the shared path; anything else takes the v1.0.4 local path. On
+//! the shared path a file only adds a publication, and only when the comparison of section 5.7
+//! shows that the ancestor's facts, conflicts and withheld values stay the same; any other change
+//! waits for a person in a review item ([`accept`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::resolve::{self, EligiblePublication, Facts, NsKind, Op, Provenance, Resolved, Support, Unit};
+use super::{MemberIn, ancestors, shared};
+use crate::error::{Error, Result};
+use crate::provenance::{SrcIn, SrcRef, ensure_src};
+use crate::review::{self, ReviewItem, ReviewItemIn};
+
+/// The review item kinds of this flow (section 6).
+pub const LINK: &str = "family_link";
+pub const CHANGE: &str = "family_change";
+pub const CONFLICT: &str = "family_conflict";
+pub const ADOPT: &str = "family_adopt";
+
+const VERSION_PURPOSE: &[u8] = b"ownhealth family version rank v1";
+
+static VERSION_SECRET: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
+
+/// Derive the version-rank secret from the key-encryption key once, at start.
+pub fn install_version_secret(kek: &crate::keys::Kek) {
+    let _ = VERSION_SECRET.set(kek.derive(VERSION_PURPOSE));
+}
+
+/// The household's HMAC key for version keys: derived from the KEK with this purpose and the
+/// household id. A store without a KEK (tests, plain blobs) uses a fixed root.
+fn household_key(household: Uuid) -> Zeroizing<[u8; 32]> {
+    let fallback;
+    let root: &[u8] = match VERSION_SECRET.get() {
+        Some(secret) => &secret[..],
+        None => {
+            fallback = Sha256::digest(b"ownhealth family version rank v1 (no kek)");
+            &fallback[..]
+        }
+    };
+    let mut info = VERSION_PURPOSE.to_vec();
+    info.extend_from_slice(household.as_bytes());
+    crate::keys::derive_key(root, &info)
+}
+
+/// HMAC-SHA-256 over the canonical encoding of (support, source version, content hash).
+pub fn version_key(household: Uuid, support: &Support, source_version: Option<&str>, content: &[u8; 32]) -> Vec<u8> {
+    let source_version = if resolve::mutant("M7") { None } else { source_version };
+    let encoded = resolve::canonical(&json!([support.to_json(), source_version, hex::encode(content)]));
+    crate::keys::mac32(&household_key(household)[..], &[encoded.as_bytes()]).to_vec()
+}
+
+/// The FHIR meta keys a server restamps; the content hash leaves them out (section 5.2).
+const SERVER_META: [&str; 3] = ["versionId", "lastUpdated", "source"];
+
+/// sha256 of the canonical resource without `meta.versionId`, `meta.lastUpdated` and `meta.source`.
+pub fn content_sha256(resource: &Value) -> [u8; 32] {
+    let mut r = resource.clone();
+    if let Some(meta) = r.get_mut("meta").and_then(Value::as_object_mut) {
+        for k in SERVER_META {
+            meta.shift_remove(k);
+        }
+    }
+    Sha256::digest(resolve::canonical(&r).as_bytes()).into()
+}
+
+/// The code of the resource's shared-ancestor tag, if it carries one.
+pub fn tag_code(resource: &Value) -> Option<String> {
+    resource
+        .pointer("/meta/tag")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|t| t.get("system").and_then(Value::as_str) == Some(ancestors::FHIR_TAG))
+        .and_then(|t| t.get("code").and_then(Value::as_str))
+        .filter(|c| !c.trim().is_empty())
+        .map(|c| c.trim().to_string())
+}
+
+/// The identity of one resource across files and versions (section 5.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stream {
+    pub kind: NsKind,
+    pub ns: String,
+    pub patient: String,
+    pub resource: String,
+}
+
+impl Stream {
+    /// All four parts, or none: a missing part leaves the observation standalone.
+    pub fn new(kind: NsKind, ns: Option<&str>, patient: Option<&str>, resource: Option<&str>) -> Option<Stream> {
+        let part = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        Some(Stream {
+            kind,
+            ns: part(ns)?,
+            patient: part(patient)?,
+            resource: part(resource)?,
+        })
+    }
+
+    fn support(&self) -> Support {
+        Support::Stream {
+            kind: self.kind,
+            ns: self.ns.clone(),
+            patient: if resolve::mutant("M2") { String::new() } else { self.patient.clone() },
+            resource: self.resource.clone(),
+        }
+    }
+}
+
+/// One FamilyMemberHistory as a file holds it, mapped.
+pub struct Receipt<'a> {
+    pub household: Uuid,
+    pub document: Uuid,
+    /// Where the entry sits in the file: `{bundle_key}{json pointer}`.
+    pub locator: String,
+    pub stream: Option<Stream>,
+    pub resource: &'a Value,
+    pub member: &'a MemberIn,
+}
+
+/// A stored observation.
+#[derive(Debug, Clone)]
+pub struct Observation {
+    pub id: Uuid,
+    pub household: Uuid,
+    pub document: Uuid,
+    pub support: Support,
+    pub version_key: Vec<u8>,
+    pub facts: Facts,
+    pub relationship: String,
+    pub deceased: bool,
+    pub tagged: Option<String>,
+    pub received: Value,
+    /// Stored by an earlier import of this document.
+    pub replay: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct ObservationRow {
+    id: Uuid,
+    household_id: Uuid,
+    document_id: Uuid,
+    ns_kind: Option<String>,
+    ns: Option<String>,
+    patient: Option<String>,
+    resource: Option<String>,
+    standalone_id: Option<Uuid>,
+    version_key: Vec<u8>,
+    facts: Value,
+    relationship: String,
+    deceased: bool,
+    tagged_ancestor: Option<String>,
+    received: Value,
+}
+
+const OBSERVATION_COLUMNS: &str = "id, household_id, document_id, ns_kind, ns, patient, resource, standalone_id, \
+    version_key, facts, relationship, deceased, tagged_ancestor, received";
+
+impl ObservationRow {
+    fn into_observation(self, replay: bool) -> Result<Observation> {
+        let support = Support::of_row(
+            self.ns_kind.as_deref(),
+            self.ns.as_deref(),
+            self.patient.as_deref(),
+            self.resource.as_deref(),
+            self.standalone_id,
+        )
+        .ok_or_else(|| Error::Invalid("an observation without support".into()))?;
+        Ok(Observation {
+            id: self.id,
+            household: self.household_id,
+            document: self.document_id,
+            support,
+            version_key: self.version_key,
+            facts: shared::normalized_facts(&resolve::facts_from_json(&self.facts)),
+            relationship: self.relationship,
+            deceased: self.deceased,
+            tagged: self.tagged_ancestor,
+            received: self.received,
+            replay,
+        })
+    }
+}
+
+/// One observation by id.
+pub async fn observation(conn: &mut PgConnection, id: Uuid) -> Result<Option<Observation>> {
+    let row: Option<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {OBSERVATION_COLUMNS} from family_source_observation where id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(|r| r.into_observation(true)).transpose()
+}
+
+/// Freeze what the file said, once per document and entry. A replay returns the stored row.
+pub async fn store(conn: &mut PgConnection, r: &Receipt<'_>) -> Result<Observation> {
+    let content = content_sha256(r.resource);
+    let source_version = r
+        .stream
+        .as_ref()
+        .and(r.resource.pointer("/meta/versionId").and_then(Value::as_str))
+        .filter(|v| !v.is_empty());
+    let standalone = r.stream.is_none().then(Uuid::new_v4);
+    let support = match (&r.stream, standalone) {
+        (Some(s), _) => s.support(),
+        (None, Some(id)) => Support::Standalone(id),
+        (None, None) => unreachable!("a standalone observation has an id"),
+    };
+    let key = version_key(r.household, &support, source_version, &content);
+    let facts = shared::normalized_facts(&resolve::facts_of(r.member));
+    let stream = r.stream.as_ref();
+    let inserted: Option<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "insert into family_source_observation
+            (household_id, document_id, entry_locator, ns_kind, ns, patient, resource, source_version, standalone_id,
+             content_sha256, version_key, received, facts, relationship, deceased, tagged_ancestor)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         on conflict (document_id, entry_locator) do nothing
+         returning {OBSERVATION_COLUMNS}"
+    )))
+    .bind(r.household)
+    .bind(r.document)
+    .bind(&r.locator)
+    .bind(stream.map(|s| s.kind.as_str()))
+    .bind(stream.map(|s| s.ns.as_str()))
+    .bind(stream.map(|s| match &support {
+        Support::Stream { patient, .. } => patient.clone(),
+        Support::Standalone(_) => s.patient.clone(),
+    }))
+    .bind(stream.map(|s| s.resource.as_str()))
+    .bind(source_version)
+    .bind(standalone)
+    .bind(&content[..])
+    .bind(&key)
+    .bind(r.resource)
+    .bind(resolve::facts_to_json(&facts))
+    .bind(&r.member.relationship)
+    .bind(r.member.deceased)
+    .bind(tag_code(r.resource))
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(row) = inserted {
+        return row.into_observation(false);
+    }
+    let row: ObservationRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {OBSERVATION_COLUMNS} from family_source_observation where document_id = $1 and entry_locator = $2"
+    )))
+    .bind(r.document)
+    .bind(&r.locator)
+    .fetch_one(&mut *conn)
+    .await?;
+    row.into_observation(true)
+}
+
+// ------------------------------------------------------------------ placements ----
+
+/// The open placement of `document` on `profile`, opened now if the document has none there. A
+/// placement open on another profile closes as moved. The caller holds the history head.
+pub async fn placement(conn: &mut PgConnection, document: Uuid, profile: Uuid, actor: Option<Uuid>) -> Result<i32> {
+    let open: Option<(i32, Uuid)> = sqlx::query_as(
+        "select generation, profile_id from family_document_placement where document_id = $1 and closed_in is null",
+    )
+    .bind(document)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match open {
+        Some((generation, on)) if on == profile => return Ok(generation),
+        Some(_) => {
+            close(&mut *conn, document, "moved").await?;
+        }
+        None => {}
+    }
+    Ok(sqlx::query_scalar(
+        "insert into family_document_placement (document_id, generation, household_id, profile_id, opened_by)
+         select $1, coalesce((select max(generation) from family_document_placement where document_id = $1), 0) + 1,
+                d.household_id, $2, $3
+         from document d where d.id = $1
+         returning generation",
+    )
+    .bind(document)
+    .bind(profile)
+    .bind(actor)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// Close the open placement of `document` (`moved` or `retracted`), if it has one. The caller
+/// holds the history head.
+pub async fn close(conn: &mut PgConnection, document: Uuid, reason: &str) -> Result<bool> {
+    Ok(sqlx::query(
+        "update family_document_placement set close_reason = $2 where document_id = $1 and closed_in is null",
+    )
+    .bind(document)
+    .bind(reason)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Whether `document` has ever had a placement: a document that never fed the shared path needs
+/// no history lock to move or retract.
+pub async fn tracked(conn: &mut PgConnection, document: Uuid) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("select exists (select 1 from family_document_placement where document_id = $1)")
+            .bind(document)
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+/// Lock the history head of `document`'s household when the document has placements, before a
+/// move or a retraction locks anything else. Returns whether it holds placements.
+pub async fn lock_for_document_event(conn: &mut PgConnection, document: Uuid) -> Result<bool> {
+    let household: Option<Uuid> = sqlx::query_scalar(
+        "select d.household_id from document d
+         where d.id = $1 and exists (select 1 from family_document_placement p where p.document_id = d.id)",
+    )
+    .bind(document)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match household {
+        Some(h) => {
+            shared::lock_history(conn, h).await?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+// --------------------------------------------------------------------- routing ----
+
+/// What the importer does with an observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Routed {
+    /// The v1.0.4 local path runs. `adopt` names a shared ancestor that looks like the same person.
+    Local { adopt: Option<Uuid> },
+    /// Published on this ancestor; `created` when the import made the ancestor.
+    Published { ancestor: Uuid, created: bool },
+    /// A review item waits for a person.
+    Queued(Uuid),
+    /// This placement already holds the observation's publication or review decision.
+    Replay,
+}
+
+/// The facts a comparison may read: an import reads the files of its own profile, an approver the
+/// files they can open; both read a publication whose version key equals the one being published,
+/// which only adds a citation (section 5.7).
+struct Access<'a> {
+    profile: Uuid,
+    keys: &'a [Vec<u8>],
+    /// Documents the approver can open, for an approval; None for an import.
+    opens: Option<&'a BTreeSet<Uuid>>,
+}
+
+impl Access<'_> {
+    fn reads(&self, cited: &shared::Cited) -> bool {
+        self.keys.contains(&cited.version_key)
+            || match self.opens {
+                Some(opens) => opens.contains(&cited.document_id),
+                None => cited.profile_id == self.profile,
+            }
+    }
+}
+
+/// The effect of a resolution a person sees: facts, conflict values and withheld values.
+fn effect(r: &Resolved) -> (Facts, Vec<(Unit, Vec<Value>)>, Vec<(Unit, Value)>) {
+    let conflicts = r
+        .conflicts
+        .iter()
+        .map(|c| (c.unit.clone(), c.values.iter().map(|v| v.value.clone()).collect()))
+        .collect();
+    let withheld = r.withheld.iter().map(|w| (w.unit.clone(), w.value.clone())).collect();
+    (r.facts.clone(), conflicts, withheld)
+}
+
+/// A proposed publication as the resolver sees it, with the rank it would commit with.
+async fn proposed(conn: &mut PgConnection, obs: &Observation) -> Result<EligiblePublication> {
+    let rank: Option<i64> = sqlx::query_scalar(
+        "select version_rank from family_accepted_version where household_id = $1 and version_key = $2",
+    )
+    .bind(obs.household)
+    .bind(&obs.version_key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(EligiblePublication {
+        id: Uuid::nil(),
+        support: obs.support.clone(),
+        // a new version commits after every rank the household holds
+        version_rank: rank.unwrap_or(i64::MAX),
+        document_sensitive: false,
+        facts: obs.facts.clone(),
+    })
+}
+
+/// The ancestor's current inputs, and whether the actor may read all of them.
+async fn readable_inputs(
+    conn: &mut PgConnection,
+    ancestor: Uuid,
+    access: &Access<'_>,
+) -> Result<Option<(Resolved, shared::Loaded)>> {
+    let mut now = shared::current(&mut *conn, &[ancestor]).await?;
+    let Some((resolved, loaded)) = now.remove(&ancestor) else {
+        return Ok(None);
+    };
+    if loaded.cited.values().all(|c| access.reads(c)) {
+        Ok(Some((resolved, loaded)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Whether adding `obs` to `ancestor` keeps every fact, conflict and withheld value (section 5.7).
+async fn passes(conn: &mut PgConnection, ancestor: Uuid, obs: &Observation, profile: Uuid) -> Result<bool> {
+    let keys = [obs.version_key.clone()];
+    let access = Access {
+        profile,
+        keys: &keys,
+        opens: None,
+    };
+    let Some((before, loaded)) = readable_inputs(&mut *conn, ancestor, &access).await? else {
+        return Ok(false);
+    };
+    let mut inputs = loaded.inputs.clone();
+    inputs.publications.push(proposed(&mut *conn, obs).await?);
+    Ok(effect(&before) == effect(&resolve::resolve(&inputs)))
+}
+
+/// Whether the observation's facts agree with the ancestor's current facts on every unit it
+/// supplies.
+fn agrees(resolved: &Resolved, obs: &Observation) -> bool {
+    obs.facts
+        .iter()
+        .filter(|(unit, _)| **unit != Unit::Sensitivity)
+        .all(|(unit, value)| resolved.facts.get(unit) == Some(value))
+}
+
+async fn open_binding(conn: &mut PgConnection, profile: Uuid, support: &Support) -> Result<Option<Option<Uuid>>> {
+    let Support::Stream {
+        kind,
+        ns,
+        patient,
+        resource,
+    } = support
+    else {
+        return Ok(None);
+    };
+    let row: Option<(Option<Uuid>,)> = sqlx::query_as(
+        "select ancestor_id from family_source_binding
+         where profile_id = $1 and ns_kind = $2 and ns = $3 and patient = $4 and resource = $5 and retired_at is null",
+    )
+    .bind(profile)
+    .bind(kind.as_str())
+    .bind(ns)
+    .bind(patient)
+    .bind(resource)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|(a,)| a))
+}
+
+async fn bind(
+    conn: &mut PgConnection,
+    household: Uuid,
+    profile: Uuid,
+    support: &Support,
+    ancestor: Option<Uuid>,
+    actor: Option<Uuid>,
+) -> Result<()> {
+    let Support::Stream {
+        kind,
+        ns,
+        patient,
+        resource,
+    } = support
+    else {
+        return Ok(());
+    };
+    sqlx::query(
+        "insert into family_source_binding (household_id, profile_id, ns_kind, ns, patient, resource, ancestor_id, bound_by)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
+         on conflict (profile_id, ns_kind, ns, patient, resource) where retired_at is null do nothing",
+    )
+    .bind(household)
+    .bind(profile)
+    .bind(kind.as_str())
+    .bind(ns)
+    .bind(patient)
+    .bind(resource)
+    .bind(ancestor)
+    .bind(actor)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether this placement already holds the observation's publication or a review item about it.
+async fn decided(conn: &mut PgConnection, obs: Uuid, generation: i32) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from family_publication where observation_id = $1 and generation = $2)
+             or exists (select 1 from review_item where kind in ('family_link', 'family_change')
+                        and payload->>'observation_id' = $1::text and (payload->>'generation')::int = $2)",
+    )
+    .bind(obs)
+    .bind(generation)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The profile's endpoint row for `ancestor`: (id, current, unlinked).
+async fn endpoint(conn: &mut PgConnection, profile: Uuid, ancestor: Uuid) -> Result<(Option<Uuid>, bool)> {
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "select id from family_member where profile_id = $1 and ancestor_id = $2 and status = 'current'
+         and unlinked_at is null limit 1",
+    )
+    .bind(profile)
+    .bind(ancestor)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let unlinked: bool = sqlx::query_scalar(
+        "select exists (select 1 from family_member where profile_id = $1 and ancestor_id = $2 and unlinked_at is not null)",
+    )
+    .bind(profile)
+    .bind(ancestor)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((current, unlinked && current.is_none()))
+}
+
+/// Who acts for an import on `profile`: its own account, else its first owner or guardian.
+async fn profile_actor(conn: &mut PgConnection, profile: Uuid) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(p.user_id, (
+            select g.user_id from profile_grant g where g.profile_id = p.id
+            and g.role in ('owner', 'guardian') and not g.break_glass
+            and (g.expires_at is null or g.expires_at > now())
+            order by g.granted_at, g.user_id limit 1
+         )) from profile p where p.id = $1",
+    )
+    .bind(profile)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// A file endpoint for (profile, ancestor), unless one is current.
+async fn ensure_endpoint(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    ancestor: Uuid,
+    relationship: &str,
+    src: &str,
+    accepted_by: &str,
+) -> Result<Uuid> {
+    if let (Some(id), _) = endpoint(&mut *conn, profile, ancestor).await? {
+        return Ok(id);
+    }
+    let mut shell = MemberIn::new(profile, relationship);
+    shell.deceased = true;
+    Ok(super::add_endpoint(
+        conn,
+        &shell,
+        &SrcRef::Id(src.to_string()),
+        accepted_by,
+        None,
+        None,
+        Some(ancestor),
+        Some("file"),
+    )
+    .await?
+    .id)
+}
+
+/// Publish `obs` on its open placement for `ancestor`: endpoint, binding, rank and publication.
+/// The caller holds the history head, the document and the ancestor.
+#[allow(clippy::too_many_arguments)]
+async fn publish(
+    conn: &mut PgConnection,
+    obs: &Observation,
+    profile: Uuid,
+    generation: i32,
+    ancestor: Uuid,
+    src: &str,
+    actor: Option<Uuid>,
+    review_item: Option<Uuid>,
+    accepted_by: &str,
+) -> Result<Uuid> {
+    let member = ensure_endpoint(&mut *conn, profile, ancestor, &obs.relationship, src, accepted_by).await?;
+    bind(&mut *conn, obs.household, profile, &obs.support, Some(ancestor), actor).await?;
+    sqlx::query(
+        "insert into family_accepted_version (household_id, version_key) values ($1, $2) on conflict do nothing",
+    )
+    .bind(obs.household)
+    .bind(&obs.version_key)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "insert into family_publication
+            (household_id, observation_id, document_id, generation, profile_id, ancestor_id, version_key, src_id,
+             accepted_by, review_item_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         on conflict (observation_id, generation) do nothing",
+    )
+    .bind(obs.household)
+    .bind(obs.id)
+    .bind(obs.document)
+    .bind(generation)
+    .bind(profile)
+    .bind(ancestor)
+    .bind(&obs.version_key)
+    .bind(src)
+    .bind(actor)
+    .bind(review_item)
+    .execute(&mut *conn)
+    .await?;
+    Ok(member)
+}
+
+/// The shared ancestor that the tag code names in the household: an ancestor id, or the ancestors
+/// earlier publications of the same code went to.
+async fn tagged_targets(conn: &mut PgConnection, household: Uuid, code: &str) -> Result<Vec<Uuid>> {
+    if let Ok(id) = Uuid::parse_str(code) {
+        let found: Option<Uuid> =
+            sqlx::query_scalar("select id from family_ancestor where id = $1 and household_id = $2")
+                .bind(id)
+                .bind(household)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some(id) = found {
+            return Ok(vec![id]);
+        }
+    }
+    Ok(sqlx::query_scalar(
+        "select distinct p.ancestor_id from family_publication p
+         join family_source_observation o on o.id = p.observation_id
+         where p.household_id = $1 and o.tagged_ancestor = $2 order by 1",
+    )
+    .bind(household)
+    .bind(code)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// A shared ancestor of the household that looks like the same person: deceased, the same
+/// relationship on a profile that links it, and the same name when both have one.
+async fn adopt_candidate(conn: &mut PgConnection, obs: &Observation, profile: Uuid) -> Result<Option<Uuid>> {
+    if !obs.deceased {
+        return Ok(None);
+    }
+    let candidates: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct v.ancestor_id from family_link_visible v
+         where v.profile_id = $1 and v.relationship = $2 order by 1",
+    )
+    .bind(profile)
+    .bind(&obs.relationship)
+    .fetch_all(&mut *conn)
+    .await?;
+    let name = |f: &Facts| {
+        f.get(&Unit::DisplayName)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+    };
+    let ours = name(&obs.facts);
+    let resolved = shared::current(&mut *conn, &candidates).await?;
+    Ok(candidates.into_iter().find(|a| {
+        resolved
+            .get(a)
+            .is_some_and(|(r, _)| ours.is_none() || name(&r.facts).is_none() || name(&r.facts) == ours)
+    }))
+}
+
+/// The payload of a review item about an observation on a placement.
+fn payload(
+    obs: &Observation,
+    generation: i32,
+    suggested: Option<Uuid>,
+    digest: Option<Uuid>,
+    candidates: &[Uuid],
+    member: &MemberIn,
+    src: &SrcIn,
+) -> Result<Value> {
+    Ok(json!({
+        "observation_id": obs.id,
+        "generation": generation,
+        "suggested_ancestor_id": suggested,
+        "digest_seen": digest,
+        "candidates": candidates,
+        "member": serde_json::to_value(member)?,
+        "src": serde_json::to_value(src)?,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn queue(
+    conn: &mut PgConnection,
+    kind: &str,
+    obs: &Observation,
+    profile: Uuid,
+    generation: i32,
+    suggested: Option<Uuid>,
+    candidates: &[Uuid],
+    member: &MemberIn,
+    src: &SrcIn,
+    reason: &str,
+) -> Result<Uuid> {
+    let digest = match suggested {
+        Some(a) => shared::current(&mut *conn, &[a]).await?.get(&a).map(|(r, _)| r.token()),
+        None => None,
+    };
+    review::create_item(
+        conn,
+        &ReviewItemIn {
+            kind: kind.into(),
+            household_id: Some(obs.household),
+            profile_id: Some(profile),
+            document_id: Some(obs.document),
+            reasons: vec![reason.into()],
+            payload: payload(obs, generation, suggested, digest, candidates, member, src)?,
+            ..ReviewItemIn::default()
+        },
+    )
+    .await
+}
+
+/// Route a stored observation of a document on `profile` (section 5.6). `local_previous` is true
+/// when the v1.0.4 match already found a local relative of this resource on the profile: a file
+/// v1.0.4 imported then keeps importing there, and the person can adopt the relative. `member` and
+/// `src` are what the importer mapped, for review items and endpoints.
+pub async fn route(
+    conn: &mut PgConnection,
+    obs: &Observation,
+    profile: Uuid,
+    member: &MemberIn,
+    src: &SrcIn,
+    local_previous: bool,
+) -> Result<Routed> {
+    let binding = open_binding(&mut *conn, profile, &obs.support).await?;
+    let tagged = obs.tagged.is_some() && obs.deceased && !local_previous;
+    if binding.is_none() && !tagged {
+        // a restoration on this profile resumes its prior target (section 5.7)
+        if let Some(prior) = prior_target(&mut *conn, obs, profile).await? {
+            return to_ancestor(conn, obs, profile, prior, member, src, CHANGE).await;
+        }
+        let adopt = adopt_candidate(&mut *conn, obs, profile).await?;
+        return Ok(Routed::Local { adopt });
+    }
+    match binding {
+        Some(None) => return Ok(Routed::Local { adopt: None }),
+        Some(Some(ancestor)) => return to_ancestor(conn, obs, profile, ancestor, member, src, CHANGE).await,
+        None => {}
+    }
+    let code = obs.tagged.clone().unwrap_or_default();
+    // serialize lookup and creation of one unknown code in the household
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 1305))")
+        .bind(format!("{}:{code}", obs.household))
+        .execute(&mut *conn)
+        .await?;
+    let targets = tagged_targets(&mut *conn, obs.household, &code).await?;
+    match targets.as_slice() {
+        [one] => to_ancestor(conn, obs, profile, *one, member, src, LINK).await,
+        [] => create(conn, obs, profile, src).await,
+        many => {
+            let generation = placement(&mut *conn, obs.document, profile, None).await?;
+            if decided(&mut *conn, obs.id, generation).await? {
+                return Ok(Routed::Replay);
+            }
+            let item = queue(
+                conn,
+                LINK,
+                obs,
+                profile,
+                generation,
+                None,
+                many,
+                member,
+                src,
+                "several shared relatives carry this tag",
+            )
+            .await?;
+            Ok(Routed::Queued(item))
+        }
+    }
+}
+
+/// The ancestor a prior publication of this observation on this profile went to, when a stream
+/// keeps that binding or the observation is standalone.
+async fn prior_target(conn: &mut PgConnection, obs: &Observation, profile: Uuid) -> Result<Option<Uuid>> {
+    if matches!(obs.support, Support::Stream { .. }) {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "select ancestor_id from family_publication where observation_id = $1 and profile_id = $2
+         order by seq desc limit 1",
+    )
+    .bind(obs.id)
+    .bind(profile)
+    .fetch_optional(conn)
+    .await?)
+}
+
+async fn to_ancestor(
+    conn: &mut PgConnection,
+    obs: &Observation,
+    profile: Uuid,
+    ancestor: Uuid,
+    member: &MemberIn,
+    src: &SrcIn,
+    kind: &str,
+) -> Result<Routed> {
+    let generation = placement(&mut *conn, obs.document, profile, None).await?;
+    if decided(&mut *conn, obs.id, generation).await? {
+        return Ok(Routed::Replay);
+    }
+    ancestors::lock(&mut *conn, &[ancestor]).await?;
+    let (_, unlinked) = endpoint(&mut *conn, profile, ancestor).await?;
+    let known: bool = sqlx::query_scalar(
+        "select exists (select 1 from family_accepted_version where household_id = $1 and version_key = $2)",
+    )
+    .bind(obs.household)
+    .bind(&obs.version_key)
+    .fetch_one(&mut *conn)
+    .await?;
+    let fits = match kind {
+        // a bound stream publishes a version the household accepted before
+        CHANGE => known,
+        // a tagged relative publishes when its facts are the ancestor's
+        _ => shared::current(&mut *conn, &[ancestor])
+            .await?
+            .get(&ancestor)
+            .is_some_and(|(r, _)| agrees(r, obs)),
+    };
+    if !unlinked && fits && passes(&mut *conn, ancestor, obs, profile).await? {
+        let src_id = file_src(&mut *conn, src, profile).await?;
+        publish(&mut *conn, obs, profile, generation, ancestor, &src_id, None, None, "import").await?;
+        return Ok(Routed::Published {
+            ancestor,
+            created: false,
+        });
+    }
+    let reason = if unlinked {
+        "the profile unlinked this shared relative"
+    } else if kind == CHANGE {
+        "a new version of a shared relative"
+    } else {
+        "the file differs from the shared relative"
+    };
+    let item = queue(
+        conn,
+        kind,
+        obs,
+        profile,
+        generation,
+        Some(ancestor),
+        &[ancestor],
+        member,
+        src,
+        reason,
+    )
+    .await?;
+    Ok(Routed::Queued(item))
+}
+
+async fn file_src(conn: &mut PgConnection, src: &SrcIn, profile: Uuid) -> Result<String> {
+    let src = SrcIn {
+        profile_id: Some(profile),
+        ..src.clone()
+    };
+    ensure_src(conn, &SrcRef::New(src), Some(profile)).await
+}
+
+/// A tagged relative nobody has: a new ancestor, its endpoint, the publication and the binding.
+async fn create(conn: &mut PgConnection, obs: &Observation, profile: Uuid, src: &SrcIn) -> Result<Routed> {
+    let generation = placement(&mut *conn, obs.document, profile, None).await?;
+    if decided(&mut *conn, obs.id, generation).await? {
+        return Ok(Routed::Replay);
+    }
+    let actor = profile_actor(&mut *conn, profile).await?;
+    let ancestor: Uuid =
+        sqlx::query_scalar("insert into family_ancestor (household_id, created_by) values ($1, $2) returning id")
+            .bind(obs.household)
+            .bind(actor)
+            .fetch_one(&mut *conn)
+            .await?;
+    let src_id = file_src(&mut *conn, src, profile).await?;
+    publish(&mut *conn, obs, profile, generation, ancestor, &src_id, None, None, "import").await?;
+    Ok(Routed::Published {
+        ancestor,
+        created: true,
+    })
+}
+
+/// Route again the observations of a document that moved to `profile` with no re-import (a
+/// SMART Health Card): each one that fed a shared relative before follows the new profile's
+/// binding or tag, as a new placement (section 5.7, move).
+pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: Uuid) -> Result<Vec<Routed>> {
+    let rows: Vec<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {OBSERVATION_COLUMNS} from family_source_observation o
+         where o.document_id = $1 and exists (select 1 from family_publication p where p.observation_id = o.id)
+         order by o.entry_locator"
+    )))
+    .bind(document)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let locator: String = sqlx::query_scalar("select entry_locator from family_source_observation where id = $1")
+            .bind(row.id)
+            .fetch_one(&mut *conn)
+            .await?;
+        let obs = row.into_observation(true)?;
+        let mut member = resolve::member_in_of(profile, &obs.relationship, &obs.facts, &[]);
+        member.deceased = obs.deceased;
+        let src = SrcIn {
+            profile_id: Some(profile),
+            document_id: Some(document),
+            import_ref: Some(locator),
+            label: Some("Moved file".into()),
+            ..SrcIn::new("fhir_import")
+        };
+        out.push(route(&mut *conn, &obs, profile, &member, &src, false).await?);
+    }
+    Ok(out)
+}
+
+/// Copy the observations of `from` to `to`, a copy of the same file within the household that
+/// the caller made (section 5.6): each copy keeps the source entry's standalone id and version key,
+/// so a choice of the original follows its copies. The caller checked read access to `from` and
+/// write access to `to`. Each copy routes on `to`'s profile as a new placement.
+pub async fn copy_document(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<Vec<Routed>> {
+    let target: Option<(Uuid, Option<Uuid>)> =
+        sqlx::query_as("select household_id, profile_id from document where id = $1 for no key update")
+            .bind(to)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let source: Option<Uuid> = sqlx::query_scalar("select household_id from document where id = $1")
+        .bind(from)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let (Some((household, Some(profile))), Some(origin)) = (target, source) else {
+        return Err(ancestors::unknown());
+    };
+    if household != origin {
+        return Err(Error::Invalid("a copy stays in its household".into()));
+    }
+    #[derive(sqlx::FromRow)]
+    struct Original {
+        entry_locator: String,
+        content_sha256: Vec<u8>,
+    }
+    let rows: Vec<(ObservationRow, Original)> = {
+        let observations: Vec<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select {OBSERVATION_COLUMNS} from family_source_observation where document_id = $1 order by entry_locator"
+        )))
+        .bind(from)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut out = Vec::new();
+        for o in observations {
+            let original: Original = sqlx::query_as(
+                "select entry_locator, content_sha256 from family_source_observation where id = $1",
+            )
+            .bind(o.id)
+            .fetch_one(&mut *conn)
+            .await?;
+            out.push((o, original));
+        }
+        out
+    };
+    let mut out = Vec::new();
+    for (row, original) in rows {
+        // M9: a copy that takes a fresh standalone id loses its lineage
+        let standalone = match row.standalone_id {
+            Some(_) if resolve::mutant("M9") => Some(Uuid::new_v4()),
+            other => other,
+        };
+        let key = match (standalone, row.standalone_id) {
+            (Some(fresh), Some(old)) if fresh != old => {
+                let mut content = [0u8; 32];
+                content.copy_from_slice(&original.content_sha256);
+                version_key(household, &Support::Standalone(fresh), None, &content)
+            }
+            _ => row.version_key.clone(),
+        };
+        let copied: Option<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "insert into family_source_observation
+                (household_id, document_id, entry_locator, ns_kind, ns, patient, resource, source_version, standalone_id,
+                 content_sha256, version_key, received, facts, relationship, deceased, tagged_ancestor)
+             select household_id, $2, entry_locator, ns_kind, ns, patient, resource, source_version, $3,
+                    content_sha256, $4, received, facts, relationship, deceased, tagged_ancestor
+             from family_source_observation where id = $1
+             on conflict (document_id, entry_locator) do nothing
+             returning {OBSERVATION_COLUMNS}"
+        )))
+        .bind(row.id)
+        .bind(to)
+        .bind(standalone)
+        .bind(&key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(copy) = copied else {
+            continue;
+        };
+        let obs = copy.into_observation(false)?;
+        let mut member = resolve::member_in_of(profile, &obs.relationship, &obs.facts, &[]);
+        member.deceased = obs.deceased;
+        let src = SrcIn {
+            profile_id: Some(profile),
+            document_id: Some(to),
+            import_ref: Some(original.entry_locator),
+            label: Some("Copied file".into()),
+            ..SrcIn::new("fhir_import")
+        };
+        out.push(route(&mut *conn, &obs, profile, &member, &src, false).await?);
+    }
+    Ok(out)
+}
+
+/// An "adopt?" suggestion for a local relative the importer just added.
+pub async fn suggest_adopt(
+    conn: &mut PgConnection,
+    obs: &Observation,
+    profile: Uuid,
+    local_member: Uuid,
+    ancestor: Uuid,
+) -> Result<Uuid> {
+    let open: Option<Uuid> = sqlx::query_scalar(
+        "select id from review_item where kind = 'family_adopt' and status = 'open'
+         and payload->>'member_id' = $1::text and payload->>'suggested_ancestor_id' = $2::text",
+    )
+    .bind(local_member)
+    .bind(ancestor)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = open {
+        return Ok(id);
+    }
+    review::create_item(
+        conn,
+        &ReviewItemIn {
+            kind: ADOPT.into(),
+            household_id: Some(obs.household),
+            profile_id: Some(profile),
+            document_id: Some(obs.document),
+            reasons: vec!["a shared relative looks like the same person".into()],
+            payload: json!({
+                "member_id": local_member,
+                "observation_id": obs.id,
+                "suggested_ancestor_id": ancestor,
+            }),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await
+}
+
+/// Test-only: replace the eligibility view with the mutated join or rank of mutants M1, M4 and M6
+/// (section 10.6), so the model and PostgreSQL tests can watch them fail.
+#[cfg(feature = "testing")]
+pub async fn install_sql_mutants(conn: &mut PgConnection) -> Result<()> {
+    let rank = if resolve::mutant("M6") {
+        "(select min(q.seq) from family_publication q where q.household_id = p.household_id and q.version_key = p.version_key)"
+    } else if resolve::mutant("M4") {
+        "(select max(q.seq) from family_publication q where q.household_id = p.household_id and q.version_key = p.version_key)"
+    } else {
+        "v.version_rank"
+    };
+    let join = if resolve::mutant("M1") {
+        "pl.document_id = p.document_id"
+    } else {
+        "pl.document_id = p.document_id and pl.generation = p.generation and pl.profile_id = p.profile_id"
+    };
+    if !["M1", "M4", "M6"].iter().any(|m| resolve::mutant(m)) {
+        return Ok(());
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create or replace view family_eligible_publication as
+         select p.id, p.seq, p.household_id, p.ancestor_id, p.profile_id, p.document_id, p.generation,
+                p.observation_id, p.src_id, p.accepted_at, p.version_key, {rank}::bigint as version_rank,
+                oh_document_is_sensitive(p.document_id) as document_sensitive,
+                o.ns_kind, o.ns, o.patient, o.resource, o.standalone_id, o.content_sha256, o.facts
+         from family_publication p
+         join family_document_placement pl on {join}
+         join document d on d.id = p.document_id
+         join family_source_observation o on o.id = p.observation_id
+         join family_accepted_version v on v.household_id = p.household_id and v.version_key = p.version_key
+         where pl.closed_in is null and d.status = 'active' and d.profile_id = p.profile_id"
+    )))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------- approval ----
+
+/// What the reviewer decides for one field (section 6, step 6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Choice {
+    /// Choose the incoming support.
+    Take,
+    /// Keep the current value (a `set`, or a `clear` when empty).
+    Keep,
+    /// Type a value (a `set`).
+    Value(Value),
+}
+
+fn parse_choices(edits: Option<&Value>) -> Result<BTreeMap<Unit, Choice>> {
+    let mut out = BTreeMap::new();
+    let Some(map) = edits.and_then(|e| e.get("choices")).and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    for (k, v) in map {
+        let unit: Unit = k
+            .parse()
+            .map_err(|_| Error::Invalid(format!("choices: unknown field {k:?}")))?;
+        let choice = match v {
+            Value::String(s) if s == "take" => Choice::Take,
+            Value::String(s) if s == "keep" => Choice::Keep,
+            Value::Object(m) if m.contains_key("value") => Choice::Value(m["value"].clone()),
+            _ => return Err(Error::Invalid(format!("choices: {k} takes \"take\", \"keep\" or {{\"value\": ...}}"))),
+        };
+        out.insert(unit, choice);
+    }
+    Ok(out)
+}
+
+/// The supports that give each unit's value.
+fn supports_of(r: &Resolved, inputs: &resolve::Inputs) -> BTreeMap<Unit, BTreeSet<Support>> {
+    let by_id: BTreeMap<Uuid, &Support> = inputs.publications.iter().map(|p| (p.id, &p.support)).collect();
+    r.provenance
+        .iter()
+        .map(|(unit, p)| {
+            let s = match p {
+                Provenance::Sources(ids) => ids.iter().filter_map(|id| by_id.get(id).map(|s| (*s).clone())).collect(),
+                Provenance::Authored { .. } => BTreeSet::new(),
+            };
+            (unit.clone(), s)
+        })
+        .collect()
+}
+
+/// The fields whose resolved value or selected support the proposed publication would change, and
+/// those the file supplies with a different value (section 6, step 6).
+pub fn offered(before: &Resolved, after: &Resolved, inputs_before: &resolve::Inputs, inputs_after: &resolve::Inputs, obs: &Observation) -> BTreeSet<Unit> {
+    let mut out = BTreeSet::new();
+    for (unit, value) in &obs.facts {
+        if *unit != Unit::Sensitivity && before.facts.get(unit) != Some(value) {
+            out.insert(unit.clone());
+        }
+    }
+    if resolve::mutant("M10") {
+        return out;
+    }
+    let (sb, sa) = (supports_of(before, inputs_before), supports_of(after, inputs_after));
+    let units: BTreeSet<&Unit> = before.facts.keys().chain(after.facts.keys()).collect();
+    for unit in units {
+        if *unit == Unit::Sensitivity {
+            continue;
+        }
+        if before.facts.get(unit) != after.facts.get(unit) || sb.get(unit) != sa.get(unit) {
+            out.insert(unit.clone());
+        }
+    }
+    out
+}
+
+/// The diff a reviewer sees for an item: the fields on offer with the current and incoming values.
+pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid) -> Result<Value> {
+    let ctx = Context::load(&mut *conn, item, user).await?;
+    let Some(ancestor) = ctx.target(None)? else {
+        return Ok(json!({"fields": [], "candidates": ctx.candidates}));
+    };
+    let Some((before, after, inputs_before, inputs_after)) = ctx.compare(&mut *conn, ancestor).await? else {
+        return Ok(json!({"unavailable": true}));
+    };
+    let fields: Vec<Value> = offered(&before, &after, &inputs_before, &inputs_after, &ctx.obs)
+        .into_iter()
+        .map(|unit| {
+            json!({
+                "field": unit.to_string(),
+                "current": before.facts.get(&unit),
+                "incoming": ctx.obs.facts.get(&unit),
+                "after": after.facts.get(&unit),
+            })
+        })
+        .collect();
+    Ok(json!({"ancestor_id": ancestor, "digest": before.token(), "fields": fields}))
+}
+
+struct Context {
+    obs: Observation,
+    profile: Uuid,
+    generation: i32,
+    suggested: Option<Uuid>,
+    digest_seen: Option<Uuid>,
+    candidates: Vec<Uuid>,
+    opens: BTreeSet<Uuid>,
+}
+
+impl Context {
+    async fn load(conn: &mut PgConnection, item: &ReviewItem, user: Uuid) -> Result<Context> {
+        let p = &item.payload;
+        let uuid = |k: &str| p.get(k).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+        let obs_id = uuid("observation_id").ok_or_else(|| Error::Review("the item names no observation".into()))?;
+        let obs = observation(&mut *conn, obs_id)
+            .await?
+            .ok_or_else(|| Error::Review("the observation is gone".into()))?;
+        let profile = item.profile_id.ok_or_else(|| Error::Review("the item names no profile".into()))?;
+        let generation = p
+            .get("generation")
+            .and_then(Value::as_i64)
+            .and_then(|g| i32::try_from(g).ok())
+            .unwrap_or(0);
+        let candidates = p
+            .get("candidates")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok())).collect())
+            .unwrap_or_default();
+        let opens = approver_opens(&mut *conn, user, obs.household).await?;
+        Ok(Context {
+            obs,
+            profile,
+            generation,
+            suggested: uuid("suggested_ancestor_id"),
+            digest_seen: uuid("digest_seen"),
+            candidates,
+            opens,
+        })
+    }
+
+    /// The target: the suggestion, or the reviewer's choice among the candidates.
+    fn target(&self, edits: Option<&Value>) -> Result<Option<Uuid>> {
+        let chosen = edits
+            .and_then(|e| e.get("ancestor_id"))
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        match chosen {
+            Some(a) if self.candidates.contains(&a) || Some(a) == self.suggested => Ok(Some(a)),
+            Some(_) => Err(Error::Invalid("ancestor_id: not a target this item offers".into())),
+            None => Ok(self.suggested),
+        }
+    }
+
+    /// The current and proposed resolutions over inputs the approver can read.
+    async fn compare(
+        &self,
+        conn: &mut PgConnection,
+        ancestor: Uuid,
+    ) -> Result<Option<(Resolved, Resolved, resolve::Inputs, resolve::Inputs)>> {
+        let keys = [self.obs.version_key.clone()];
+        let access = Access {
+            profile: self.profile,
+            keys: &keys,
+            opens: Some(&self.opens),
+        };
+        let mut now = shared::current(&mut *conn, &[ancestor]).await?;
+        let Some((before, loaded)) = now.remove(&ancestor) else {
+            return Ok(None);
+        };
+        if !loaded.cited.values().all(|c| access.reads(c)) {
+            return Ok(None);
+        }
+        let mut inputs = loaded.inputs.clone();
+        inputs.publications.push(proposed(&mut *conn, &self.obs).await?);
+        let after = resolve::resolve(&inputs);
+        Ok(Some((before, after, loaded.inputs, inputs)))
+    }
+}
+
+/// The documents of the household the approver can open under the file route's rule.
+async fn approver_opens(conn: &mut PgConnection, user: Uuid, household: Uuid) -> Result<BTreeSet<Uuid>> {
+    let principal = crate::access::Principal::session(user, household);
+    let docs: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select d.id, d.profile_id from document d
+         where d.household_id = $1 and d.profile_id is not null and d.status = 'active'
+           and exists (select 1 from family_publication p where p.document_id = d.id
+                       union all select 1 from family_source_observation o where o.document_id = d.id)",
+    )
+    .bind(household)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut by_profile: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    for (doc, profile) in docs {
+        by_profile.entry(profile).or_default().push(doc);
+    }
+    let mut out = BTreeSet::new();
+    for (profile, docs) in by_profile {
+        let perm = match crate::access::effective_permission(&mut *conn, &principal, profile).await {
+            Ok(p) => p.own_only(),
+            Err(Error::AccessDenied { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let open = crate::documents::files_open(&mut *conn, &perm, &docs).await?;
+        for doc in open {
+            let sensitive = crate::documents::document_is_sensitive(&mut *conn, doc).await?;
+            if !sensitive || perm.may_read_sensitive("read:records") {
+                out.insert(doc);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Close an item without publishing (section 6, step 2).
+async fn close_item(conn: &mut PgConnection, item: Uuid, user: Uuid, reason: &str) -> Result<()> {
+    sqlx::query(
+        "update review_item set status = 'rejected', decided_by = $1, decided_at = now(), decision_reason = $2
+         where id = $3 and status = 'open'",
+    )
+    .bind(user)
+    .bind(reason)
+    .bind(item)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The reason an item closes when its file moved or left (section 6, step 2).
+pub const FILE_MOVED: &str = "file moved or retracted";
+
+/// Approve a `family_link` or `family_change` item (section 6). `edits` may carry `ancestor_id`
+/// (a target among the candidates), `choices` ({field: "take" | "keep" | {"value": v}}, "take" by
+/// default) or `keep_local: true`.
+pub async fn accept(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
+    let ctx = Context::load(&mut *conn, item, user).await?;
+    // 1. the history head is held (review::accept_in); then the document, then the ancestor
+    let doc: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("select status, profile_id from document where id = $1 for no key update")
+            .bind(ctx.obs.document)
+            .fetch_optional(&mut *conn)
+            .await?;
+    // 2. the placement, the document and the observation still line up
+    let open: bool = sqlx::query_scalar(
+        "select exists (select 1 from family_document_placement
+                        where document_id = $1 and generation = $2 and profile_id = $3 and closed_in is null)",
+    )
+    .bind(ctx.obs.document)
+    .bind(ctx.generation)
+    .bind(ctx.profile)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !open || doc != Some(("active".into(), Some(ctx.profile))) {
+        close_item(&mut *conn, item.id, user, FILE_MOVED).await?;
+        return Ok(Vec::new());
+    }
+    // 3. the approver can open the document
+    if !ctx.opens.contains(&ctx.obs.document) {
+        return Err(Error::AccessDenied {
+            code: "forbidden".into(),
+            message: "You cannot open the file this relative comes from.".into(),
+            allowed: Vec::new(),
+        });
+    }
+    let member_in: MemberIn = serde_json::from_value(item.payload.get("member").cloned().unwrap_or(Value::Null))
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let src_in: SrcIn = serde_json::from_value(item.payload.get("src").cloned().unwrap_or(Value::Null))
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    if edits.and_then(|e| e.get("keep_local")) == Some(&Value::Bool(true)) {
+        return keep_local(conn, &ctx, &member_in, &src_in, user).await;
+    }
+    // 4. the binding still means the suggested ancestor, which still exists
+    let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
+    let Some(target) = ctx.target(edits)? else {
+        return Err(Error::Invalid("ancestor_id: choose the shared relative".into()));
+    };
+    let exists: bool = sqlx::query_scalar("select exists (select 1 from family_ancestor where id = $1 and household_id = $2)")
+        .bind(target)
+        .bind(ctx.obs.household)
+        .fetch_one(&mut *conn)
+        .await?;
+    let stale = match binding {
+        Some(None) => Some("the profile now keeps this relative local"),
+        Some(Some(bound)) if bound != target => Some("the file's stream now points to another shared relative"),
+        _ if !exists => Some("the shared relative is gone"),
+        _ => None,
+    };
+    if let Some(reason) = stale {
+        // M5: a stale target falls back to a new ancestor
+        if resolve::mutant("M5") {
+            let fresh: Uuid =
+                sqlx::query_scalar("insert into family_ancestor (household_id, created_by) values ($1, $2) returning id")
+                    .bind(ctx.obs.household)
+                    .bind(user)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            let src_id = file_src(&mut *conn, &src_in, ctx.profile).await?;
+            let member = publish(
+                &mut *conn,
+                &ctx.obs,
+                ctx.profile,
+                ctx.generation,
+                fresh,
+                &src_id,
+                Some(user),
+                Some(item.id),
+                "person",
+            )
+            .await?;
+            return Ok(vec![member]);
+        }
+        return Err(Error::Review(reason.into()));
+    }
+    ancestors::lock(&mut *conn, &[target]).await?;
+    // 5. the ancestor is the one the reviewer saw
+    let seen = edits
+        .and_then(|e| e.get("digest_seen"))
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .or(if Some(target) == ctx.suggested { ctx.digest_seen } else { None });
+    let Some((before, after, inputs_before, inputs_after)) = ctx.compare(&mut *conn, target).await? else {
+        return Err(Error::Review("the relative's other files are closed to you; leave this for someone who can open them".into()));
+    };
+    if seen != Some(before.token()) {
+        return Err(Error::Lifecycle(ancestors::SHARED_RELATIVE_CHANGED.into()));
+    }
+    // 6. a choice for each field on offer
+    let offered = offered(&before, &after, &inputs_before, &inputs_after, &ctx.obs);
+    let choices = parse_choices(edits)?;
+    if let Some(stray) = choices.keys().find(|u| !offered.contains(*u)) {
+        return Err(Error::Invalid(format!("choices: {stray} is not on offer")));
+    }
+    let mut ops: Vec<(Unit, Op)> = Vec::new();
+    let mut takes: Vec<Unit> = Vec::new();
+    for unit in &offered {
+        match choices.get(unit).unwrap_or(&Choice::Take) {
+            Choice::Take => {
+                if ctx.obs.facts.contains_key(unit) {
+                    ops.push((unit.clone(), Op::Choose(ctx.obs.support.clone())));
+                    takes.push(unit.clone());
+                } else {
+                    ops.push((unit.clone(), Op::Release));
+                }
+            }
+            Choice::Keep => match before.facts.get(unit) {
+                Some(v) => ops.push((unit.clone(), Op::Set(v.clone()))),
+                None => ops.push((unit.clone(), Op::Clear)),
+            },
+            Choice::Value(v) => ops.push((unit.clone(), Op::Set(shared::normalized_value(unit, v.clone())))),
+        }
+    }
+    // 7. each "take" shows the file's value; a change needs the right to edit the relative
+    let mut inputs = inputs_after.clone();
+    let next_seq = inputs.authored.iter().map(|a| a.seq).max().unwrap_or(0) + 1;
+    for (i, (unit, op)) in ops.iter().enumerate() {
+        inputs.authored.push(resolve::AuthoredChange {
+            seq: next_seq + i as i64,
+            unit: unit.clone(),
+            op: op.clone(),
+        });
+    }
+    let result = resolve::resolve(&inputs);
+    if let Some(unit) = takes.iter().find(|u| result.facts.get(*u) != ctx.obs.facts.get(*u)) {
+        return Err(Error::Review(format!(
+            "the file's {unit} cannot show: a newer version or a date rule wins; review the new diff"
+        )));
+    }
+    if (!ops.is_empty() || result.facts != before.facts)
+        && !ancestors::can_edit(&mut *conn, target, user).await?
+        && !orphan(&mut *conn, target).await?
+    {
+        return Err(Error::AccessDenied {
+            code: "forbidden".into(),
+            message: "Only an editor of this shared relative can change it.".into(),
+            allowed: Vec::new(),
+        });
+    }
+    // 8. binding, endpoint, publication and authored changes
+    let src_id = file_src(&mut *conn, &src_in, ctx.profile).await?;
+    let member = publish(
+        &mut *conn,
+        &ctx.obs,
+        ctx.profile,
+        ctx.generation,
+        target,
+        &src_id,
+        Some(user),
+        Some(item.id),
+        "person",
+    )
+    .await?;
+    if !ops.is_empty() {
+        shared::author(
+            &mut *conn,
+            target,
+            &shared::ChangeSet {
+                actor: Some(user),
+                src_id: Some(&src_id),
+                review_item: Some(item.id),
+                reason: Some("review"),
+                ..shared::ChangeSet::default()
+            },
+            &ops,
+        )
+        .await?;
+    }
+    Ok(vec![member])
+}
+
+/// Whether no profile sees `ancestor` any more (every file that fed it moved or left), so nobody holds
+/// it and the approver of a file that restores it may (section 6, step 7).
+async fn orphan(conn: &mut PgConnection, ancestor: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar("select not exists (select 1 from family_link_visible where ancestor_id = $1)")
+        .bind(ancestor)
+        .fetch_one(conn)
+        .await?)
+}
+
+/// Keep the relative on this profile: a binding to no ancestor for a stream, a local decision for a
+/// standalone observation, and the v1.0.4 local relative.
+async fn keep_local(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    member: &MemberIn,
+    src: &SrcIn,
+    user: Uuid,
+) -> Result<Vec<Uuid>> {
+    bind(&mut *conn, ctx.obs.household, ctx.profile, &ctx.obs.support, None, Some(user)).await?;
+    let mut src = src.clone();
+    src.actor_kind = "user".into();
+    src.actor_id = Some(user);
+    let committed = super::add(conn, member, &SrcRef::New(src), "person", None, None).await?;
+    Ok(vec![committed.id])
+}
+
+/// Share a local relative (section 5.7, adopt): add or select the ancestor, add the endpoint and
+/// supersede the local row. A relative from a file publishes its observation and binds its stream.
+pub async fn adopt(
+    conn: &mut PgConnection,
+    local: Uuid,
+    ancestor: Option<Uuid>,
+    observation_id: Option<Uuid>,
+    user: Uuid,
+) -> Result<Uuid> {
+    let row = super::get(&mut *conn, local).await?.ok_or_else(ancestors::unknown)?;
+    if row.ancestor_id.is_some() || row.status != "current" {
+        return Err(Error::Lifecycle("only a current local relative can be shared".into()));
+    }
+    if !row.deceased {
+        return Err(Error::Invalid("only a deceased relative can be shared".into()));
+    }
+    let obs = match observation_id {
+        Some(id) => Some(observation(&mut *conn, id).await?.ok_or_else(ancestors::unknown)?),
+        None => None,
+    };
+    let Some(obs) = obs else {
+        // a manual relative becomes an authored baseline (promotion)
+        return Err(Error::Invalid("a relative typed in is shared with promote".into()));
+    };
+    let doc: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("select status, profile_id from document where id = $1 for no key update")
+            .bind(obs.document)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if doc != Some(("active".into(), Some(row.profile_id))) {
+        return Err(Error::Review(FILE_MOVED.into()));
+    }
+    let generation = placement(&mut *conn, obs.document, row.profile_id, Some(user)).await?;
+    let target = match ancestor {
+        Some(a) => a,
+        None => sqlx::query_scalar(
+            "insert into family_ancestor (household_id, created_by) values ($1, $2) returning id",
+        )
+        .bind(obs.household)
+        .bind(user)
+        .fetch_one(&mut *conn)
+        .await?,
+    };
+    ancestors::lock(&mut *conn, &[target]).await?;
+    crate::lifecycle::lock_current(&mut *conn, super::TABLE, local).await?;
+    crate::lifecycle::mark_superseded(&mut *conn, super::TABLE, local, Some("shared")).await?;
+    let member = publish(
+        &mut *conn,
+        &obs,
+        row.profile_id,
+        generation,
+        target,
+        &row.src_id,
+        Some(user),
+        None,
+        "person",
+    )
+    .await?;
+    Ok(member)
+}
+
+/// Accept a `family_adopt` suggestion.
+pub async fn accept_adopt(conn: &mut PgConnection, item: &ReviewItem, user: Uuid) -> Result<Vec<Uuid>> {
+    let uuid = |k: &str| {
+        item.payload
+            .get(k)
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+    };
+    let local = uuid("member_id").ok_or_else(|| Error::Review("the item names no relative".into()))?;
+    let ancestor = uuid("suggested_ancestor_id");
+    Ok(vec![adopt(conn, local, ancestor, uuid("observation_id"), user).await?])
+}
+
+/// The observation a local relative from a file was read from, if the importer stored one.
+pub async fn observation_of_member(conn: &mut PgConnection, member: Uuid) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "select o.id from family_member m join src s on s.id = m.src_id
+         join family_source_observation o on o.document_id = s.document_id
+          and o.received->>'resourceType' = m.fhir->>'resourceType' and o.received->>'id' = m.fhir->>'id'
+         where m.id = $1 order by o.received_at limit 1",
+    )
+    .bind(member)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// After a file event, open a `family_conflict` item for each ancestor whose resolver reports a
+/// conflict nobody resolved, unless one is open (section 6).
+pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_: &[Uuid]) -> Result<Vec<Uuid>> {
+    let mut out = Vec::new();
+    let resolved = shared::current(&mut *conn, ancestors_).await?;
+    for (ancestor, (r, _)) in resolved {
+        if r.conflicts.is_empty() {
+            continue;
+        }
+        let open: bool = sqlx::query_scalar(
+            "select exists (select 1 from review_item where kind = 'family_conflict' and status = 'open'
+                            and payload->>'ancestor_id' = $1::text)",
+        )
+        .bind(ancestor)
+        .fetch_one(&mut *conn)
+        .await?;
+        if open {
+            continue;
+        }
+        let profile: Option<Uuid> = sqlx::query_scalar(
+            "select profile_id from family_link_visible where ancestor_id = $1 order by profile_id limit 1",
+        )
+        .bind(ancestor)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let fields: Vec<String> = r.conflicts.iter().map(|c| c.unit.to_string()).collect();
+        out.push(
+            review::create_item(
+                conn,
+                &ReviewItemIn {
+                    kind: CONFLICT.into(),
+                    household_id: Some(household),
+                    profile_id: profile,
+                    reasons: vec!["files disagree about a shared relative".into()],
+                    payload: json!({"ancestor_id": ancestor, "fields": fields, "digest_seen": r.token()}),
+                    ..ReviewItemIn::default()
+                },
+            )
+            .await?,
+        );
+    }
+    Ok(out)
+}
+
+/// Resolve a `family_conflict` item: `choices` maps each field to `{"value": v}` or `"keep"`.
+pub async fn accept_conflict(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
+    let ancestor = item
+        .payload
+        .get("ancestor_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| Error::Review("the item names no shared relative".into()))?;
+    ancestors::lock(&mut *conn, &[ancestor]).await?;
+    let (now, _) = shared::current(&mut *conn, &[ancestor])
+        .await?
+        .remove(&ancestor)
+        .ok_or_else(ancestors::unknown)?;
+    if !ancestors::can_edit(&mut *conn, ancestor, user).await? {
+        return Err(Error::AccessDenied {
+            code: "forbidden".into(),
+            message: "Only an editor of this shared relative can change it.".into(),
+            allowed: Vec::new(),
+        });
+    }
+    let choices = parse_choices(edits)?;
+    let mut ops = Vec::new();
+    for c in &now.conflicts {
+        match choices.get(&c.unit).unwrap_or(&Choice::Keep) {
+            Choice::Value(v) => ops.push((c.unit.clone(), Op::Set(shared::normalized_value(&c.unit, v.clone())))),
+            Choice::Keep | Choice::Take => match now.facts.get(&c.unit) {
+                Some(v) => ops.push((c.unit.clone(), Op::Set(v.clone()))),
+                None => ops.push((c.unit.clone(), Op::Clear)),
+            },
+        }
+    }
+    if !ops.is_empty() {
+        shared::author(
+            &mut *conn,
+            ancestor,
+            &shared::ChangeSet {
+                actor: Some(user),
+                review_item: Some(item.id),
+                reason: Some("conflict"),
+                ..shared::ChangeSet::default()
+            },
+            &ops,
+        )
+        .await?;
+    }
+    Ok(vec![ancestor])
+}
+
+pub fn accept_boxed<'c>(
+    conn: &'c mut PgConnection,
+    item: &'c ReviewItem,
+    user: Uuid,
+    edits: Option<&'c Value>,
+) -> futures::future::BoxFuture<'c, Result<Vec<Uuid>>> {
+    Box::pin(accept(conn, item, user, edits))
+}
+
+pub fn accept_conflict_boxed<'c>(
+    conn: &'c mut PgConnection,
+    item: &'c ReviewItem,
+    user: Uuid,
+    edits: Option<&'c Value>,
+) -> futures::future::BoxFuture<'c, Result<Vec<Uuid>>> {
+    Box::pin(accept_conflict(conn, item, user, edits))
+}
+
+pub fn accept_adopt_boxed<'c>(
+    conn: &'c mut PgConnection,
+    item: &'c ReviewItem,
+    user: Uuid,
+    _edits: Option<&'c Value>,
+) -> futures::future::BoxFuture<'c, Result<Vec<Uuid>>> {
+    Box::pin(accept_adopt(conn, item, user))
+}

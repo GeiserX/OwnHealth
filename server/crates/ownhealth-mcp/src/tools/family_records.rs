@@ -100,10 +100,18 @@ struct VisibleMemberRow {
     src_kind: String,
 }
 
+/// Where a call reads shared relatives' facts: at the history it captured (or its cursor carries),
+/// else at its explicit `as_of`.
+fn shared_cutoff(call: &Call<'_>) -> family::Cutoff {
+    call.family_history
+        .map_or_else(|| call.as_of.at_utc().into(), family::Cutoff::History)
+}
+
 async fn load_member_candidates(
     conn: &mut PgConnection,
     profile_id: Uuid,
     cutoff: DateTime<Utc>,
+    shared_at: family::Cutoff,
     include_sensitive: bool,
 ) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
     let candidates = sqlx::query_as::<_, VisibleMemberRow>(sqlx::AssertSqlSafe(format!(
@@ -129,7 +137,7 @@ async fn load_member_candidates(
         // The facts at the cutoff and the current sensitivity come from one statement: the first
         // query's sensitivity may predate a revision written since, as in `relatives` (rules).
         let Some(now_sensitive) =
-            ancestors::hydrate_with_current_sensitivity(conn, &mut candidate.member, Some(cutoff)).await?
+            ancestors::hydrate_with_current_sensitivity(conn, &mut candidate.member, shared_at).await?
         else {
             continue;
         };
@@ -465,7 +473,8 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     let include_sensitive = perm.may_read_sensitive("read:records");
     let secret = call.rt.settings.secret_key.clone();
 
-    let candidates = load_member_candidates(&mut *call.conn, profile_id, cutoff, include_sensitive).await?;
+    let shared_at = shared_cutoff(call);
+    let candidates = load_member_candidates(&mut *call.conn, profile_id, cutoff, shared_at, include_sensitive).await?;
     let (rows, member_withheld) = gate_family_rows(call, candidates, |row| {
         let revision = row.member.citation().filter(|source| *source != row.member.src_id);
         (&row.member.src_id, revision)
@@ -1405,6 +1414,7 @@ async fn apply_member(
         return Err(v2::scope_missing().into());
     }
     let profile_id = ctx.proposer.permission.profile.id;
+    family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(profile_id)
         .execute(&mut *conn)
@@ -1804,6 +1814,7 @@ async fn apply_edge(conn: &mut PgConnection, ctx: &ReviewContext<'_>, change: &M
         return Err(v2::scope_missing().into());
     }
     let profile_id = ctx.proposer.permission.profile.id;
+    family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(profile_id)
         .execute(&mut *conn)

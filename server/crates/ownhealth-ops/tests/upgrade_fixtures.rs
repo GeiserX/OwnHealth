@@ -103,13 +103,20 @@ fn quoted(name: &str) -> String {
 type Truth = BTreeMap<String, (Vec<String>, i64, String)>;
 
 async fn truth(conn: &mut PgConnection, columns: Option<&Truth>) -> anyhow::Result<Truth> {
-    let tables: Vec<String> = sqlx::query_scalar(
-        "select c.relname::text from pg_trigger t join pg_proc p on p.oid = t.tgfoid \
-         join pg_class c on c.oid = t.tgrelid where p.proname = 'oh_clinical_lifecycle_guard' \
-         union select 'src' union select 'document' order by 1",
-    )
-    .fetch_all(&mut *conn)
-    .await?;
+    // After the migration, read the tables the fixture's release guarded: a later release may guard
+    // one of them with its own function (1392 does for `family_member`).
+    let tables: Vec<String> = match columns {
+        Some(before) => before.keys().cloned().collect(),
+        None => {
+            sqlx::query_scalar(
+                "select c.relname::text from pg_trigger t join pg_proc p on p.oid = t.tgfoid \
+                 join pg_class c on c.oid = t.tgrelid where p.proname = 'oh_clinical_lifecycle_guard' \
+                 union select 'src' union select 'document' order by 1",
+            )
+            .fetch_all(&mut *conn)
+            .await?
+        }
+    };
     let mut out = Truth::new();
     for table in tables {
         let cols: Vec<String> = match columns.and_then(|c| c.get(&table)) {

@@ -1255,7 +1255,13 @@ async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() 
 
     let db = TestDb::empty().await?;
     let migrations = migrate::embedded()?;
-    let before: Vec<_> = migrations.iter().filter(|m| m.version <= 1380).cloned().collect();
+    // Today's note code reads document sensitivity through `oh_document_is_sensitive` (1392, which
+    // needs the family tables of 1381 and 1384), so those apply first.
+    let before: Vec<_> = migrations
+        .iter()
+        .filter(|m| m.version <= 1380 || [1381, 1384, 1392].contains(&m.version))
+        .cloned()
+        .collect();
     migrate::migrate(&db.pool, &before).await?;
     let temp = tempfile::tempdir()?;
     let blobs = BlobStore::new(temp.path())?;

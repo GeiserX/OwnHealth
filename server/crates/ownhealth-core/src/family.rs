@@ -26,6 +26,9 @@ use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
 use crate::provenance::{SrcIn, SrcRef, ensure_src};
 
 pub mod ancestors;
+pub mod intake;
+pub mod resolve;
+pub mod shared;
 
 pub const TABLE: &str = "family_member";
 pub const EDGE_TABLE: &str = "family_edge";
@@ -701,6 +704,38 @@ pub struct Member {
 }
 
 impl Member {
+    /// An empty shared relative of `profile_id`, for facts to fill.
+    pub fn shell(profile_id: Uuid, relationship: &str) -> Member {
+        Member {
+            id: Uuid::nil(),
+            profile_id,
+            relationship: relationship.into(),
+            display_name: None,
+            sex_at_birth: None,
+            born_year: None,
+            deceased: true,
+            death_age: None,
+            born_date: None,
+            born_precision: None,
+            born_place: None,
+            death_date: None,
+            death_precision: None,
+            death_place: None,
+            notes: None,
+            conditions: Json(Vec::new()),
+            sensitivity: Vec::new(),
+            src_id: String::new(),
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            recorded_at: DateTime::<Utc>::MIN_UTC,
+            linked_profile_id: None,
+            ancestor_id: None,
+            ancestor_revision: None,
+            revision_citation: RevisionCitation::default(),
+        }
+    }
+
     /// Whether this version is living with a condition that contributed to death. Only a file gives
     /// that (a person's entry marks such a relative deceased), so a correction of it keeps the
     /// deceased flag as stated, unless the person sets it.
@@ -1062,6 +1097,22 @@ async fn add_version(
     link: Option<Uuid>,
     ancestor_id: Option<Uuid>,
 ) -> Result<Committed> {
+    add_endpoint(conn, member, src, accepted_by, supersedes, link, ancestor_id, None).await
+}
+
+/// [`add_version`], naming the kind of a shared endpoint: `manual` (a person linked it, the
+/// default) or `file` (it shows while a file supports it).
+#[allow(clippy::too_many_arguments)]
+async fn add_endpoint(
+    conn: &mut PgConnection,
+    member: &MemberIn,
+    src: &SrcRef,
+    accepted_by: &str,
+    supersedes: Option<Uuid>,
+    link: Option<Uuid>,
+    ancestor_id: Option<Uuid>,
+    link_kind: Option<&str>,
+) -> Result<Committed> {
     if !ACCEPTED_BY.contains(&accepted_by) {
         return Err(Error::Invalid(format!("accepted_by: unknown value {accepted_by:?}")));
     }
@@ -1100,8 +1151,9 @@ async fn add_version(
     let id: Uuid = sqlx::query_scalar(
         "insert into family_member (profile_id, relationship, display_name, sex_at_birth, born_year, deceased, \
          death_age, conditions, sensitivity, src_id, accepted_by, supersedes, fhir, born_date, born_precision, \
-         born_place, death_date, death_precision, death_place, notes, ancestor_id) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) returning id",
+         born_place, death_date, death_precision, death_place, notes, ancestor_id, link_kind) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, \
+         case when $21::uuid is not null then coalesce($22, 'manual') end) returning id",
     )
     .bind(profile_id)
     .bind(&member.relationship)
@@ -1124,6 +1176,7 @@ async fn add_version(
     .bind(&member.death_place)
     .bind(&member.notes)
     .bind(ancestor_id)
+    .bind(link_kind)
     .fetch_one(&mut *conn)
     .await?;
     if let Some(l) = link {
@@ -1211,7 +1264,31 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
 }
 
 async fn withdraw_member(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
-    lifecycle::retract(&mut *conn, TABLE, member_id, reason).await?;
+    let shared: bool =
+        sqlx::query_scalar("select ancestor_id is not null from family_member where id = $1")
+            .bind(member_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or(false);
+    if shared {
+        // An explicit unlink of a shared endpoint: files cannot publish on it again until a person
+        // links it again (docs/design/shared-ancestor-sources.md, section 5.7).
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(Error::Lifecycle("a retraction needs a reason".into()));
+        }
+        lifecycle::lock_current(&mut *conn, TABLE, member_id).await?;
+        sqlx::query(
+            "update family_member set status = 'retracted', status_reason = $2,
+                 superseded_at = clock_timestamp(), unlinked_at = clock_timestamp() where id = $1",
+        )
+        .bind(member_id)
+        .bind(reason)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        lifecycle::retract(&mut *conn, TABLE, member_id, reason).await?;
+    }
     sqlx::query(
         "update family_edge set status = 'retracted', status_reason = $2, superseded_at = now()
          where status = 'current' and (from_member_id = $1 or to_member_id = $1)",
@@ -1232,11 +1309,33 @@ pub async fn linked_profile(conn: &mut PgConnection, member_id: Uuid) -> Result<
     )
 }
 
-pub async fn get(conn: &mut PgConnection, member_id: Uuid) -> Result<Option<Member>> {
-    get_at(conn, member_id, None).await
+/// Which state a read of shared facts wants: the current one, a time (before the cutover to
+/// resolved history it reads the retained revisions; a later past time is unsupported), or a
+/// captured history version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cutoff {
+    Now,
+    Time(DateTime<Utc>),
+    History(shared::History),
 }
 
-pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: Option<DateTime<Utc>>) -> Result<Option<Member>> {
+impl From<Option<DateTime<Utc>>> for Cutoff {
+    fn from(t: Option<DateTime<Utc>>) -> Self {
+        t.map_or(Cutoff::Now, Cutoff::Time)
+    }
+}
+
+impl From<shared::History> for Cutoff {
+    fn from(h: shared::History) -> Self {
+        Cutoff::History(h)
+    }
+}
+
+pub async fn get(conn: &mut PgConnection, member_id: Uuid) -> Result<Option<Member>> {
+    get_at(conn, member_id, Cutoff::Now).await
+}
+
+pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: impl Into<Cutoff>) -> Result<Option<Member>> {
     Ok(get_at_with_current_sensitivity(conn, member_id, cutoff)
         .await?
         .map(|(member, _)| member))
@@ -1247,8 +1346,9 @@ pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: Option<Dat
 pub async fn get_at_with_current_sensitivity(
     conn: &mut PgConnection,
     member_id: Uuid,
-    cutoff: Option<DateTime<Utc>>,
+    cutoff: impl Into<Cutoff>,
 ) -> Result<Option<(Member, bool)>> {
+    let cutoff = cutoff.into();
     let sql = format!(
         "select {MEMBER_COLUMNS} from family_member m left join family_member_link l on l.family_member_id = m.id \
          where m.id = $1"
@@ -1278,51 +1378,60 @@ pub fn relative_visible(perm: &crate::access::Permission, shared: bool, sensitiv
 /// The current relatives of a profile, oldest first. Rows with a sensitivity tag only with
 /// `include_sensitive`.
 pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: bool) -> Result<Vec<Member>> {
-    #[derive(sqlx::FromRow)]
-    struct ListedMember {
-        #[sqlx(flatten)]
-        member: Member,
-        revision_id: Option<Uuid>,
-        revision_facts: Option<Value>,
-        revision_source: Option<String>,
-        is_correction: bool,
-    }
-
     let sql = format!(
-        "select {MEMBER_COLUMNS}, r.id as revision_id, r.facts as revision_facts, s.id as revision_source,
-                r.previous_id is not null as is_correction
+        "select {MEMBER_COLUMNS}
          from family_member m left join family_member_link l on l.family_member_id = m.id
          join profile p on p.id = m.profile_id
          left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
-         left join family_ancestor_revision r on r.id = a.revision_id and r.ancestor_id = a.id
-         left join src s on s.id = r.src_id and s.profile_id = p.id
          where m.profile_id = $1 and m.status = 'current' and ($2 or m.sensitivity = '{{}}')
+           and (m.ancestor_id is null
+                or (a.id is not null and exists (select 1 from family_link_visible v where v.member_id = m.id)))
          order by m.recorded_at, m.id"
     );
-    let rows = sqlx::query_as::<_, ListedMember>(sqlx::AssertSqlSafe(sql))
+    let rows = sqlx::query_as::<_, Member>(sqlx::AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(include_sensitive)
         .fetch_all(&mut *conn)
         .await?;
+    let ancestors: Vec<Uuid> = rows.iter().filter_map(|m| m.ancestor_id).collect();
+    let resolved = shared::current(&mut *conn, &ancestors).await?;
     let mut visible = Vec::with_capacity(rows.len());
-    for ListedMember {
-        mut member,
-        revision_id,
-        revision_facts,
-        revision_source,
-        is_correction,
-    } in rows
-    {
-        if let Some((revision, facts)) = revision_id.zip(revision_facts) {
-            ancestors::apply_revision(&mut member, revision, facts, revision_source, is_correction)?;
-        } else if member.ancestor_id.is_some() {
-            continue;
+    for mut member in rows {
+        if let Some(ancestor) = member.ancestor_id {
+            let Some((r, loaded)) = resolved.get(&ancestor) else {
+                continue;
+            };
+            if r.sensitive && !include_sensitive {
+                continue;
+            }
+            shared::hydrate(&mut member, r, loaded);
         }
         if include_sensitive || member.sensitivity.is_empty() {
             visible.push(member);
         }
     }
     Ok(visible)
+}
+
+/// The fields of a hydrated shared relative as a version would carry them (export, comparisons).
+pub fn shared_member_in(m: &Member) -> MemberIn {
+    MemberIn {
+        display_name: m.display_name.clone(),
+        sex_at_birth: m.sex_at_birth.clone(),
+        born_year: m.born_year,
+        deceased: true,
+        death_age: m.death_age,
+        conditions: m.conditions.0.clone(),
+        sensitivity: m.sensitivity.clone(),
+        born_date: m.born_date.clone(),
+        born_precision: m.born_precision,
+        born_place: m.born_place.clone(),
+        death_date: m.death_date.clone(),
+        death_precision: m.death_precision,
+        death_place: m.death_place.clone(),
+        notes: m.notes.clone(),
+        ..MemberIn::new(m.profile_id, &m.relationship)
+    }
 }
 
 /// A document's label is shown only on the same terms as its file.

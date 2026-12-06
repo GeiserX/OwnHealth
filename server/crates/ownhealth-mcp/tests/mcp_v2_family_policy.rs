@@ -1478,66 +1478,68 @@ async fn shared_evidence_as_of_excludes_later_adoptions() -> R {
     Ok(())
 }
 
+/// A read at a captured history version sees the shared facts of that version, never a correction
+/// written after the capture, while the current read sees the correction.
 #[tokio::test]
-async fn shared_revision_at_a_tied_timestamp_prefers_current_version() -> R {
+async fn shared_facts_at_a_captured_history_version_ignore_later_corrections() -> R {
     let w = world().await?;
     let member = shared_for_test(&w, "GGRFTH").await?;
-    let current = member.ancestor_revision.context("current revision")?;
-    let at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-        "insert into family_ancestor_revision (id, ancestor_id, facts, recorded_at)
-         select 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid, ancestor_id,
-                jsonb_set(facts, '{notes}', to_jsonb('Earlier fictional register'::text)), recorded_at
-         from family_ancestor_revision where id = $1 returning recorded_at",
-    )
-    .bind(current)
-    .fetch_one(&w.db.pool)
-    .await?;
     let mut conn = w.conn().await?;
-    let reread = family::get_at(&mut conn, member.id, Some(at))
+    let captured = family::shared::capture(&mut conn, w.family.household_id).await?;
+    let mut corrected = MemberIn::new(member.profile_id, &member.relationship);
+    corrected.notes = Some("Later fictional correction".into());
+    family::ancestors::correct(&mut conn, &member, &corrected, w.user("alex")).await?;
+    let then = family::get_at(&mut conn, member.id, captured)
         .await?
-        .context("revision at timestamp")?;
-    assert_eq!(reread.ancestor_revision, Some(current));
-    assert_eq!(reread.notes, member.notes);
+        .context("relative at the captured version")?;
+    assert_eq!(then.notes, member.notes);
+    assert_eq!(then.ancestor_revision, member.ancestor_revision);
+    let now = family::get(&mut conn, member.id).await?.context("current relative")?;
+    assert_eq!(now.notes.as_deref(), Some("Later fictional correction"));
+    assert_ne!(now.ancestor_revision, member.ancestor_revision);
     Ok(())
 }
 
+/// A correction committed by a transaction that began before its predecessor still lands after it
+/// in the household's history: the history head orders writers by commit, not by start time.
 #[tokio::test]
 async fn a_shared_correction_is_recorded_after_its_predecessor_even_in_an_older_transaction() -> R {
     let w = world().await?;
     let first = shared_for_test(&w, "GGRFTH").await?;
     let actor = w.user("alex");
+    let household = w.family.household_id;
     let mut waiting = w.db.pool.begin().await?;
     let _: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *waiting).await?;
     let mut other = w.conn().await?;
     let mut corrected = MemberIn::new(first.profile_id, &first.relationship);
     corrected.notes = Some("First fictional correction".into());
     let previous = family::ancestors::correct(&mut other, &first, &corrected, actor).await?;
+    let after_first = family::shared::capture(&mut other, household).await?;
     let current = family::get(&mut waiting, first.id).await?.context("shared relative")?;
-    assert_eq!(current.ancestor_revision, Some(previous));
     corrected.notes = Some("Second fictional correction".into());
     let newest = family::ancestors::correct(&mut waiting, &current, &corrected, actor).await?;
     waiting.commit().await?;
+    let after_second = family::shared::capture(&mut other, household).await?;
 
-    let (previous_at, newest_at): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
-        "select a.recorded_at, b.recorded_at from family_ancestor_revision a,
-                       family_ancestor_revision b where a.id = $1 and b.id = $2",
+    let (previous_in, newest_in): (i64, i64) = sqlx::query_as(
+        "select (select max(recorded_in) from family_authored_change where change_set = $1),
+                (select max(recorded_in) from family_authored_change where change_set = $2)",
     )
     .bind(previous)
     .bind(newest)
     .fetch_one(&w.db.pool)
     .await?;
-    assert!(
-        previous_at < newest_at,
-        "the two corrections were recorded out of order"
-    );
-    let history = family::get_at(&mut other, first.id, Some(previous_at))
+    assert!(previous_in < newest_in, "the two corrections were recorded out of order");
+    assert_eq!((previous_in, newest_in), (after_first.version, after_second.version));
+    let history = family::get_at(&mut other, first.id, after_first)
         .await?
         .context("historical relative")?;
-    assert_eq!(history.ancestor_revision, Some(previous));
-    let latest = family::get_at(&mut other, first.id, Some(newest_at))
+    assert_eq!(history.notes.as_deref(), Some("First fictional correction"));
+    assert_eq!(history.ancestor_revision, current.ancestor_revision);
+    let latest = family::get_at(&mut other, first.id, after_second)
         .await?
-        .context("latest revision")?;
-    assert_eq!(latest.ancestor_revision, Some(newest));
+        .context("latest version")?;
+    assert_eq!(latest.notes.as_deref(), Some("Second fictional correction"));
     Ok(())
 }
 
@@ -1922,7 +1924,9 @@ async fn shared_retraction_checks_the_version_after_waiting_on_another_editor() 
     )
     .await?;
 
+    // The editor holds what every shared writer takes first: the history head, then the ancestor.
     let mut editor = w.db.pool.begin().await?;
+    family::shared::lock_history(&mut editor, w.family.household_id).await?;
     let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from family_ancestor where id = $1 for update")
         .bind(ancestor)
         .fetch_one(&mut *editor)
@@ -2061,11 +2065,12 @@ async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() ->
     );
 
     input.notes = Some("Synthetic note correction.".into());
-    let revision = family::ancestors::correct(&mut conn, &relative, &input, actor).await?;
-    let restricted_src: String = sqlx::query_scalar("select src_id from family_ancestor_revision where id = $1")
-        .bind(revision)
-        .fetch_one(&mut *conn)
-        .await?;
+    let change_set = family::ancestors::correct(&mut conn, &relative, &input, actor).await?;
+    let restricted_src: String =
+        sqlx::query_scalar("select distinct src_id from family_authored_change where change_set = $1")
+            .bind(change_set)
+            .fetch_one(&mut *conn)
+            .await?;
     let after = family_view(&client, args).await?;
     let pattern = after["data"]["items"]
         .as_array()
@@ -2714,12 +2719,13 @@ async fn a_shared_relative_made_sensitive_during_a_paged_read_is_left_out() -> R
          select m.id, m.src_id, m.profile_id,
            case when not test_wait_for_gate() then null
                 when m.ancestor_id is null then cardinality(m.sensitivity) > 0
-                else coalesce(jsonb_array_length(r.facts->'sensitivity') > 0, true) end as sensitive,
-           m.ancestor_id is not null and (m.status <> 'current' or a.id is null) as unavailable
+                else coalesce(s.sensitive, true) end as sensitive,
+           m.ancestor_id is not null and (a.id is null or v.member_id is null) as unavailable
          from family_member m
          join profile p on p.id = m.profile_id
          left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
-         left join family_ancestor_revision r on r.id = a.revision_id",
+         left join family_ancestor_sensitive s on s.ancestor_id = a.id
+         left join family_link_visible v on v.member_id = m.id",
     )
     .execute(&w.db.pool)
     .await?;

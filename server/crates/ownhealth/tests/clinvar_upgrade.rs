@@ -21,8 +21,10 @@ const CLINVAR: i32 = 1120;
 /// 1250 the `not_assessed_n` and `arg_bytes` that `audit::write_audit` writes (the demo's family
 /// share logs its consent change; 1250 also starts the audit chain, which links that event), and
 /// 1310 the `effective_precision`, `effective_date` and `effective_offset_minutes` that
-/// `observations::insert` writes for every seeded observation. The family seed needs the fields in 1381.
-const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1381];
+/// `observations::insert` writes for every seeded observation. The family seed needs the fields in 1381,
+/// and its shared relative needs the household history head and authored changes of 1392 (which reads
+/// the revision reason of 1384).
+const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1381, 1384, 1392];
 
 async fn hashes(
     conn: &mut PgConnection,

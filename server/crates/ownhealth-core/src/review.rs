@@ -27,7 +27,7 @@ use crate::observations::{CommitOptions, ObservationIn, commit_observation, supe
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
 
-pub const REVIEW_KINDS: [&str; 17] = [
+pub const REVIEW_KINDS: [&str; 21] = [
     "candidate_row",
     "agent_proposal",
     "fhir_unmapped",
@@ -45,6 +45,10 @@ pub const REVIEW_KINDS: [&str; 17] = [
     "family_proposal",
     "imaging_study",
     MCP_CHANGE_KIND,
+    crate::family::intake::LINK,
+    crate::family::intake::CHANGE,
+    crate::family::intake::CONFLICT,
+    crate::family::intake::ADOPT,
 ];
 
 /// Edits correct what was read; they never move a fact to another profile, household, document or
@@ -129,6 +133,10 @@ static ACCEPT_HANDLERS: LazyLock<RwLock<HashMap<String, AcceptHandler>>> = LazyL
     let mut m: HashMap<String, AcceptHandler> = HashMap::new();
     m.insert("candidate_row".into(), accept_candidate_boxed);
     m.insert(crate::gedcom::KIND.into(), crate::gedcom::accept_proposal_boxed);
+    m.insert(crate::family::intake::LINK.into(), crate::family::intake::accept_boxed);
+    m.insert(crate::family::intake::CHANGE.into(), crate::family::intake::accept_boxed);
+    m.insert(crate::family::intake::CONFLICT.into(), crate::family::intake::accept_conflict_boxed);
+    m.insert(crate::family::intake::ADOPT.into(), crate::family::intake::accept_adopt_boxed);
     RwLock::new(m)
 });
 
@@ -640,6 +648,20 @@ pub fn family_approval_profile(item: &ReviewItem) -> Option<Uuid> {
     })
 }
 
+/// The profile whose household's shared family history an accept of `item` may write: family
+/// approvals, agent proposals (they may correct a shared relative) and document moves (they move
+/// placements). Its history head is locked before any other lock, as every shared writer does.
+fn family_history_profile(item: &ReviewItem) -> Option<Uuid> {
+    family_approval_profile(item).or_else(|| {
+        matches!(
+            item.kind.as_str(),
+            "agent_proposal" | "mcp_change" | "document_identity" | "family_link" | "family_change" | "family_conflict" | "family_adopt"
+        )
+        .then_some(item.profile_id)
+        .flatten()
+    })
+}
+
 async fn accept_in(
     conn: &mut PgConnection,
     blobs: Option<&BlobStore>,
@@ -648,6 +670,9 @@ async fn accept_in(
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
     if let Some(existing) = get_item(&mut *conn, item_id).await? {
+        if let Some(profile_id) = family_history_profile(&existing) {
+            crate::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
+        }
         if let Some(profile_id) = family_approval_profile(&existing) {
             if !crate::access::lock_profile_for_update(&mut *conn, profile_id).await? {
                 return Err(Error::Review(format!("review item {item_id} not found")));
@@ -693,7 +718,8 @@ async fn accept_in(
         (None, Some(h), _) => h(&mut *conn, &item, user_id, edits).await?,
         (None, None, _) => Vec::new(), // refused above
     };
-    sqlx::query("update review_item set status = 'accepted', decided_by = $1, decided_at = now(), result_ids = $2 where id = $3")
+    // a handler that closed the item itself (a family item whose file moved) keeps that decision
+    sqlx::query("update review_item set status = 'accepted', decided_by = $1, decided_at = now(), result_ids = $2 where id = $3 and status = 'open'")
         .bind(user_id)
         .bind(&created)
         .bind(item_id)

@@ -582,6 +582,8 @@ pub async fn accept_queued(
         .await?
         .ok_or_else(|| ownhealth_core::Error::NotFound("No such proposal.".into()))?;
     let profile_id = profile_id.ok_or_else(unknown)?;
+    // A change may write shared family history, whose head every shared writer locks first.
+    ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     let profile_exists: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
         .bind(profile_id)
         .fetch_optional(&mut *conn)
