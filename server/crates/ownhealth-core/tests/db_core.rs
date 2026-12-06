@@ -1371,3 +1371,26 @@ async fn shared_family_foreign_keys_and_blob_lookup_are_indexed() -> R {
     assert!(missing.is_empty(), "missing non-partial indexes: {missing:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn supersedable_fact_tables_match_schema() -> R {
+    use ownhealth_core::provenance::{FACT_TABLES, SUPERSEDABLE_FACT_TABLES};
+    use std::collections::BTreeSet;
+
+    let db = TestDb::new().await?;
+    let with_supersedes: Vec<String> = sqlx::query_scalar(
+        "select table_name from information_schema.columns
+         where table_schema = 'public' and column_name = 'supersedes' and table_name = any($1)
+         order by table_name",
+    )
+    .bind(FACT_TABLES.as_slice())
+    .fetch_all(&db.pool)
+    .await?;
+    let expected: BTreeSet<&str> = with_supersedes.iter().map(String::as_str).collect();
+    let actual: BTreeSet<&str> = SUPERSEDABLE_FACT_TABLES.into_iter().collect();
+    assert_eq!(
+        actual, expected,
+        "SUPERSEDABLE_FACT_TABLES must equal the FACT_TABLES that have a supersedes column"
+    );
+    Ok(())
+}

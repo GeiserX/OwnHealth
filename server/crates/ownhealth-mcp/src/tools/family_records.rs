@@ -505,35 +505,55 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 let after = <(i32, String)>::deserialize(cursor).map_err(|_| v2::bad_cursor())?;
                 keyed.retain(|(key, _)| *key > after);
             }
+            let limit = v2::collection_limit(&call.args);
             keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-            keyed.truncate(v2::collection_limit(&call.args).saturating_add(1));
+            keyed.truncate(limit.saturating_add(1));
+            // Load the page's files in batches: shared evidence by ancestor, profile documents by member
+            // (a shared link's on the caller's own grant, as the shared relative itself does).
+            let shows_documents = |linked: Option<Uuid>| linked.is_none_or(|id| linked_handles.contains_key(&id));
+            let page_rows = || {
+                keyed
+                    .iter()
+                    .take(limit)
+                    .map(|(_, row)| *row)
+                    .filter(|row| shows_documents(row.member.linked_profile_id))
+            };
+            let ancestor_ids: Vec<Uuid> = page_rows().filter_map(|row| row.member.ancestor_id).collect();
+            let member_ids = |shared: bool| -> Vec<Uuid> {
+                page_rows()
+                    .filter(|row| row.member.ancestor_id.is_some() == shared)
+                    .map(|row| row.member.id)
+                    .collect()
+            };
+            let (local_ids, link_ids) = (member_ids(false), member_ids(true));
+            let ancestor_docs =
+                ancestors::documents_for(&mut *call.conn, &ancestor_ids, include_sensitive, Some(cutoff)).await?;
+            let own = perm.own_only();
+            let mut link_docs = if own.has("read:records") {
+                agent_documents_for(&mut *call.conn, &own, &link_ids).await?
+            } else {
+                HashMap::new()
+            };
+            let mut local_docs = agent_documents_for(&mut *call.conn, &perm, &local_ids).await?;
+            let profile_documents = |docs: Option<Vec<family::FamilyDocument>>| {
+                docs.unwrap_or_default().into_iter().map(|doc| (false, doc))
+            };
             let mut items = Vec::with_capacity(keyed.len());
-            for (key, row) in keyed {
+            for (idx, (key, row)) in keyed.into_iter().enumerate() {
                 let id = row.member.id;
                 let version = member_version(&secret, call.principal, &row.member);
-                let documents = if row
-                    .member
-                    .linked_profile_id
-                    .is_none_or(|id| linked_handles.contains_key(&id))
-                {
-                    let profile_documents =
-                        |docs: Vec<family::FamilyDocument>| docs.into_iter().map(|doc| (false, doc));
+                let documents: Vec<_> = if idx < limit && shows_documents(row.member.linked_profile_id) {
                     match row.member.ancestor_id {
                         // the shared evidence, then this link's own profile documents on the caller's own grant
-                        Some(ancestor) => {
-                            let mut docs: Vec<_> =
-                                ancestors::documents(&mut *call.conn, ancestor, include_sensitive, Some(cutoff))
-                                    .await?
-                                    .into_iter()
-                                    .map(|doc| (true, doc))
-                                    .collect();
-                            let own = perm.own_only();
-                            if own.has("read:records") {
-                                docs.extend(profile_documents(agent_documents(&mut *call.conn, &own, id).await?));
-                            }
-                            docs
-                        }
-                        None => profile_documents(agent_documents(&mut *call.conn, &perm, id).await?).collect(),
+                        Some(ancestor) => ancestor_docs
+                            .get(&ancestor)
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .map(|doc| (true, doc))
+                            .chain(profile_documents(link_docs.remove(&id)))
+                            .collect(),
+                        None => profile_documents(local_docs.remove(&id)).collect(),
                     }
                 } else {
                     Vec::new()
@@ -966,19 +986,25 @@ async fn document_ids(
     Ok(ids)
 }
 
-/// A member's profile documents an agent may see: the caller's file grant and, as for every document
-/// MCP shows, the provider policy ([`records::document_visible`]).
-async fn agent_documents(
+/// Members' profile documents an agent may see, keyed by member: the caller's file grant and, as for
+/// every document MCP shows, the provider policy ([`records::document_visible`]). A member with no
+/// such document has no entry.
+async fn agent_documents_for(
     conn: &mut PgConnection,
     perm: &Permission,
-    member: Uuid,
-) -> ToolResult<Vec<family::FamilyDocument>> {
-    let mut shown = Vec::new();
-    for doc in family::visible_documents(&mut *conn, perm, member).await? {
-        if records::document_visible(&mut *conn, perm, doc.id).await? {
-            shown.push(doc);
+    members: &[Uuid],
+) -> ToolResult<HashMap<Uuid, Vec<family::FamilyDocument>>> {
+    let mut shown = family::visible_documents_for(&mut *conn, perm, members).await?;
+    for docs in shown.values_mut() {
+        let mut kept = Vec::with_capacity(docs.len());
+        for doc in std::mem::take(docs) {
+            if records::document_visible(&mut *conn, perm, doc.id).await? {
+                kept.push(doc);
+            }
         }
+        *docs = kept;
     }
+    shown.retain(|_, docs| !docs.is_empty());
     Ok(shown)
 }
 

@@ -154,3 +154,50 @@ async fn propose_daily_cap() -> R {
     assert_eq!(e["code"], "propose_cap");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_calls_on_new_token_respect_rate_limit() -> R {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    let w = world().await?;
+    let tid = w.token_id(&w.tok().await?).await?;
+    let t0 = Utc.with_ymd_and_hms(2026, 11, 7, 12, 0, 0).single();
+    let callers = 6usize;
+    let limit = 2i64;
+    let barrier = Arc::new(Barrier::new(callers));
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..callers {
+        let pool = w.db.pool.clone();
+        let barrier = Arc::clone(&barrier);
+        set.spawn(async move {
+            let mut tx = pool.begin().await?;
+            barrier.wait().await;
+            let wait = take_call(&mut tx, tid, limit, t0).await?;
+            tx.commit().await?;
+            Ok::<Option<f64>, anyhow::Error>(wait)
+        });
+    }
+    let mut allowed = 0usize;
+    let mut rejected = 0usize;
+    while let Some(res) = set.join_next().await {
+        match res?? {
+            None => allowed += 1,
+            Some(wait) => {
+                assert!(wait > 0.0, "expected positive retry wait, got {wait}");
+                rejected += 1;
+            }
+        }
+    }
+    assert_eq!(
+        allowed, limit as usize,
+        "only the burst limit may pass on concurrent first calls"
+    );
+    assert_eq!(rejected, callers - limit as usize);
+    let left: f64 = sqlx::query_scalar("select tokens from mcp_rate where token_id = $1")
+        .bind(tid)
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert!(left.abs() < 1e-9, "bucket should be drained to 0, got {left}");
+    Ok(())
+}

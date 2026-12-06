@@ -1586,3 +1586,112 @@ async fn get_source_redacts_superseded_reason_when_successor_src_is_null() -> R 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn get_source_on_superseded_genome_dataset_returns_source() -> R {
+    use ownhealth_genome::synthetic;
+
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let first_facts = synthetic::alex_facts();
+    let mut second_facts = synthetic::alex_facts();
+    second_facts["provenance"]["db_versions"]["cpic"] = json!("2026-02");
+    {
+        let mut conn = w.conn().await?;
+        synthetic::seed_genome(
+            &mut conn,
+            &w.rt.blobs,
+            w.family.household_id,
+            alex,
+            &first_facts,
+            &[],
+            "genome-facts-v1.json",
+            None,
+        )
+        .await?;
+        synthetic::seed_genome(
+            &mut conn,
+            &w.rt.blobs,
+            w.family.household_id,
+            alex,
+            &second_facts,
+            &[],
+            "genome-facts-v2.json",
+            None,
+        )
+        .await?;
+    }
+    let superseded_src: String = sqlx::query_scalar(
+        "select src_id from genome_dataset where profile_id = $1 and status = 'superseded' order by imported_at asc limit 1",
+    )
+    .bind(alex)
+    .fetch_one(&w.db.pool)
+    .await?;
+
+    let mcp = w.connect(&w.tok_scopes(scopes(&["read:genome"])).await?).await?;
+    let res = mcp.call("get_source", json!({"src_id": superseded_src})).await?.ok();
+    assert_eq!(res["data"]["status"], "superseded", "{res}");
+    assert_eq!(res["data"]["fact"]["table"], "genome_dataset", "{res}");
+    assert_eq!(res["data"].get("superseded_by"), Some(&Value::Null), "{res}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_date_only_correction_updates_an_outdated_unmapped_alias_group() -> R {
+    use ownhealth_core::observations::get_observation;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
+    tx.commit().await?;
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    sqlx::query("update document set provider_name = 'LabNorte' where id = $1")
+        .bind(document)
+        .execute(&w.db.pool)
+        .await?;
+
+    for (name, bare_group, range) in [
+        (
+            "Synthetic rare factor",
+            "synthetic_rare_factor",
+            Some("Children: <40; Adults: <80"),
+        ),
+        ("Synthetic rare factor no range", "synthetic_rare_factor_no_range", None),
+    ] {
+        let mut fields = json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "document_id": document,
+            "printed_name": name,
+            "printed_value": "5",
+            "value_num": "5",
+            "printed_unit": "U/L",
+            "unit_ucum": "U/L",
+            "derivation_version": ownhealth_normalize::derivation_version(),
+            "alias_group": bare_group,
+        });
+        if let Some(r) = range {
+            fields["printed_ref_range"] = json!(r);
+        }
+        let row = observation(&w, fields, SrcIn::manual(Some(w.user("alex")))).await?;
+        let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2026-05-02"}}))
+            .await?
+            .ok();
+        let id = accept_correction(&w, queued).await?;
+        let saved = get_observation(&mut *w.conn().await?, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+        assert_eq!(
+            saved.alias_group,
+            format!("{bare_group}@labnorte"),
+            "date-only correction for {name} must update alias_group to include lab"
+        );
+    }
+    let mut tx = w.db.pool.begin().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
+        0
+    );
+    Ok(())
+}

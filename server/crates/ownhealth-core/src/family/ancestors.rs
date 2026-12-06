@@ -568,17 +568,45 @@ pub async fn documents(
     sensitive: bool,
     cutoff: Option<DateTime<Utc>>,
 ) -> Result<Vec<super::FamilyDocument>> {
-    Ok(sqlx::query_as(
-        "select id, filename, null::timestamptz as collected_at
-         from family_ancestor_document where ancestor_id = $1 and revoked_at is null
+    Ok(documents_for(conn, &[ancestor], sensitive, cutoff)
+        .await?
+        .remove(&ancestor)
+        .unwrap_or_default())
+}
+
+/// [`documents`] for many shared ancestors in one query, keyed by ancestor id; an ancestor with no
+/// visible document has no entry.
+pub async fn documents_for(
+    conn: &mut PgConnection,
+    ancestors: &[Uuid],
+    sensitive: bool,
+    cutoff: Option<DateTime<Utc>>,
+) -> Result<std::collections::HashMap<Uuid, Vec<super::FamilyDocument>>> {
+    #[derive(sqlx::FromRow)]
+    struct Linked {
+        ancestor_id: Uuid,
+        #[sqlx(flatten)]
+        document: super::FamilyDocument,
+    }
+    let mut out = std::collections::HashMap::new();
+    if ancestors.is_empty() {
+        return Ok(out);
+    }
+    let rows: Vec<Linked> = sqlx::query_as(
+        "select ancestor_id, id, filename, null::timestamptz as collected_at
+         from family_ancestor_document where ancestor_id = any($1) and revoked_at is null
          and ($2 or not sensitivity) and ($3::timestamptz is null or coalesce(attached_at, created_at) <= $3)
-         order by created_at, id",
+         order by ancestor_id, created_at, id",
     )
-    .bind(ancestor)
+    .bind(ancestors)
     .bind(sensitive)
     .bind(cutoff)
     .fetch_all(conn)
-    .await?)
+    .await?;
+    for row in rows {
+        out.entry(row.ancestor_id).or_insert_with(Vec::new).push(row.document);
+    }
+    Ok(out)
 }
 
 pub async fn document(
