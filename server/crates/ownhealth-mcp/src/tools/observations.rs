@@ -4,10 +4,14 @@
 //! `code` the LOINC. Anything printed (the analyte name as the lab wrote it, a text result, an
 //! unparsed unit, the lab's name) is untrusted text and goes out wrapped.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use hmac::{Hmac, KeyInit, Mac};
+use ownhealth_core::access::Permission;
+use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_shown};
 use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
 use ownhealth_core::pyjson::{py_date, py_num};
 use ownhealth_core::records::list_records;
@@ -16,6 +20,7 @@ use regex::Regex;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::wearables::add_day_sources;
@@ -224,7 +229,8 @@ pub fn doc_handle(doc_id: Uuid, collected_at: Option<DateTime<Utc>>) -> String {
 
 #[derive(Debug, Clone)]
 pub struct DocInfo {
-    pub provider_name: Option<String>,
+    /// The document's issuer, shown only with the document's own scope ([`issuer`]).
+    pub issuer: DocIssuer,
     pub collected_at: Option<DateTime<Utc>>,
 }
 
@@ -239,23 +245,40 @@ pub async fn documents(call: &mut Call<'_>, ids: &[Option<Uuid>]) -> ToolResult<
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(Uuid, Option<String>, Option<DateTime<Utc>>)> =
-        sqlx::query_as("select id, provider_name, collected_at from document where id = any($1)")
+    let mut issuers = document_issuers(&mut *call.conn, &ids).await?;
+    let rows: Vec<(Uuid, Option<DateTime<Utc>>)> =
+        sqlx::query_as("select id, collected_at from document where id = any($1)")
             .bind(&ids)
             .fetch_all(&mut *call.conn)
             .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, provider_name, collected_at)| {
-            (
-                id,
-                DocInfo {
-                    provider_name,
-                    collected_at,
-                },
-            )
+        .filter_map(|(id, collected_at)| {
+            let issuer = issuers.remove(&id)?;
+            Some((id, DocInfo { issuer, collected_at }))
         })
         .collect())
+}
+
+/// A draw's id over MCP: opaque, so it never carries the import's report key (whose first part
+/// names the lab's template), and stable, so every result of one draw shares it.
+pub fn draw_handle(secret: &str, report_key: &str) -> String {
+    let key = Sha256::digest(format!("ownhealth.mcp.draw:{secret}").as_bytes());
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap_or_else(|_| {
+        // HMAC accepts keys of any length; this branch cannot run.
+        <Hmac<Sha256> as KeyInit>::new_from_slice(&[0u8; 32]).unwrap_or_else(|_| unreachable!())
+    });
+    mac.update(report_key.as_bytes());
+    format!("draw_{}", hex::encode(&mac.finalize().into_bytes()[..8]))
+}
+
+/// What one row shows of where it came from: `perm` decides the lab and the lab part of the group
+/// ([`issuer`]), `secret` keys the draw id ([`draw_handle`]).
+pub struct RowView<'a> {
+    pub perm: &'a Permission,
+    pub secret: &'a str,
+    pub full: bool,
+    pub units: &'a str,
 }
 
 fn wrap(text: Option<&str>, origin: &str) -> Value {
@@ -313,7 +336,8 @@ fn range_of(r: &Observation) -> Value {
     Value::Object(m)
 }
 
-pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, full: bool, units: &str) -> Map<String, Value> {
+pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_>) -> Map<String, Value> {
+    let (full, units) = (view.full, view.units);
     let origin = origin_of(r);
     let doc = r.document_id.and_then(|d| docs.get(&d));
     let value = match r.value_num {
@@ -335,17 +359,20 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, full: bool, units
         None => wrap(r.printed_unit.as_deref(), origin),
     };
     let lab = doc
-        .and_then(|d| d.provider_name.as_deref().filter(|p| !p.is_empty()))
+        .and_then(|d| d.issuer.shown(view.perm))
         .map_or(Value::Null, |p| wrap(Some(p), "pdf_text_layer"));
+    let group = doc.map_or(Cow::Borrowed(r.alias_group.as_str()), |d| {
+        d.issuer.group(view.perm, &r.alias_group)
+    });
     let draw_id = match r.report_key.as_deref().filter(|k| !k.is_empty()) {
-        Some(k) => json!(k),
+        Some(k) => json!(draw_handle(view.secret, k)),
         None => r
             .document_id
             .map_or(Value::Null, |d| json!(doc_handle(d, doc.and_then(|x| x.collected_at)))),
     };
     let mut out = Map::new();
     insert_some(&mut out, "name", wrap(Some(&r.printed_name), origin));
-    insert_some(&mut out, "group", json!(r.alias_group));
+    insert_some(&mut out, "group", json!(group));
     insert_some(
         &mut out,
         "code",
@@ -462,8 +489,11 @@ async fn resolve(
     .fetch_all(&mut *call.conn)
     .await?;
     codes.sort();
+    // the lab part of an unmapped group shows only with the scope of every report behind it
+    let perm = call.perm()?.clone();
+    let shown = groups_shown(&mut *call.conn, &perm, pid, &list).await?;
     let mut resolved = Map::new();
-    resolved.insert("alias_groups".into(), json!(list));
+    resolved.insert("alias_groups".into(), json!(shown.into_values().collect::<Vec<_>>()));
     resolved.insert(
         "codes".into(),
         json!(codes.iter().map(|c| format!("LOINC:{c}")).collect::<Vec<_>>()),
@@ -699,18 +729,14 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
         let mut seen: HashSet<String> = HashSet::new();
         rows.retain(|r| seen.insert(r.alias_group.clone()));
     }
-    // the lab name comes from the report: only a reader who may open lab reports sees it
-    let show_lab = call.has("read:labs");
-    let mut results: Vec<Value> = rows
-        .iter()
-        .map(|r| {
-            let mut m = obs_row(r, &docs, full, &call.units);
-            if !show_lab {
-                m.shift_remove("lab");
-            }
-            Value::Object(m)
-        })
-        .collect();
+    // the lab name comes from the report: only a reader who may open that report sees it
+    let view = RowView {
+        perm: call.perm()?,
+        secret: &call.rt.settings.secret_key,
+        full,
+        units: &call.units,
+    };
+    let mut results: Vec<Value> = rows.iter().map(|r| Value::Object(obs_row(r, &docs, &view))).collect();
     if rows
         .iter()
         .any(|r| r.value_num.is_some() && r.value_canonical.is_none())
@@ -1247,17 +1273,20 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         let keys: Vec<ownhealth_rules::engine::MethodKey> = rows
             .iter()
             .map(|r| {
-                let lab = r
-                    .document_id
-                    .and_then(|d| docs.get(&d))
-                    .and_then(|d| d.provider_name.as_deref());
+                let lab = r.document_id.and_then(|d| docs.get(&d)).and_then(|d| d.issuer.raw());
                 ownhealth_rules::engine::method_key(r.method.as_deref(), r.loinc.as_deref(), lab)
             })
             .collect();
         let switched = |i: usize| i > 0 && keys[i] != keys[i - 1];
+        let view = RowView {
+            perm: call.perm()?,
+            secret: &call.rt.settings.secret_key,
+            full: false,
+            units: &call.units,
+        };
         let mut raw_points: Vec<Map<String, Value>> = Vec::new();
         for (i, (r, c)) in rows.iter().zip(&cans).enumerate() {
-            let p = obs_row(r, &empty_docs, false, &call.units);
+            let p = obs_row(r, &empty_docs, &view);
             let mut point = Map::new();
             for (k, v) in [
                 ("date", p.get("date").cloned()),
@@ -1380,9 +1409,14 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             stats["last_vs_previous_pct"] = Value::Null;
         }
         let with_canonical = raw_points.iter().filter(|p| p.contains_key("canonical")).count();
-        let name = match rows.last() {
-            Some(r) => json!(r.alias_group),
-            None => groups.iter().next().map_or(Value::Null, |g| json!(g)),
+        let name = match rows.last().map(|r| &r.alias_group).or_else(|| groups.iter().next()) {
+            Some(g) => {
+                // the lab part of an unmapped group shows only with the scope of every report behind it
+                let perm = call.perm()?.clone();
+                let shown = groups_shown(&mut *call.conn, &perm, perm.profile.id, std::slice::from_ref(g)).await?;
+                json!(shown.get(g).cloned().unwrap_or_else(|| issuer::group_without_issuer(g)))
+            }
+            None => Value::Null,
         };
         let coverage = if raw_points.is_empty() {
             0
