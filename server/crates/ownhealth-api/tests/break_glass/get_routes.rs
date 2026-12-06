@@ -96,6 +96,7 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/wearables/{metric}",
     "/review",
     "/review/{item_id}",
+    "/review/{item_id}/family-preview",
     "/rules",
     "/shl/{id}/file/{ticket}",
     "/shl/{id}/ice",

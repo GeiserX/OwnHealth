@@ -585,6 +585,8 @@ Each must end in a state that the model accepts for one of the two serial orders
 
 Each control proves that the model test can fail. A test-only switch, `OWNHEALTH_MUTANT`, swaps in a broken part: the resolver reads it, and the test harness replaces the view in the test database. A CI job, `family-model-mutants`, runs each mutant with the regression seeds, 256 random sequences and the late-commit concurrency test of section 10.5. It passes only if each mutant fails. M8 fails only under that concurrency test, because sequential runs commit in timestamp order; from S1 on, M8 runs it against authored edits too.
 
+What ships with #305: each mutant has a deterministic test that fails under it (`shared_family.rs` in ownhealth-ingest-structured and `deleting_the_first_accepter_keeps_each_versions_first_rank` in ownhealth-api's `family_fhir.rs`), and the `family-model-mutants` CI job runs those tests under every mutant. The random-sequence model of sections 10.1 to 10.3 and its 256 sequences are not built yet; until they are, the job runs the deterministic tests only.
+
 | Mutant | Broken part | Assertion that must fail |
 |---|---|---|
 | M1 placement join | `family_eligible_publication` joins on `document_id` only, with no generation and no `closed_in` | 2 and 3: a moved file still feeds Ana, or an old approval revives after a move back |
@@ -619,6 +621,8 @@ Each stage merges on its own and keeps the product working.
 | S3 | Use placement generations for moves and moves back. Test retraction, re-upload, profile deletion, and as-of reads across the full lifecycle. Run the model against PostgreSQL with the operations shipped so far and mutants M1 to M9. Remove the shared move guard. | 1 to 1.5 weeks |
 | S4 | Conflict review, adopt and keep-local in the UI and MCP. Add those operations to the PostgreSQL model suite. | 1 week |
 | S5 | C-CDA Family History Organizer mapping | 3 to 4 days |
+
+#305 ships S0 to S4 without the random-sequence model (section 10.6). S5 is not built: a C-CDA file still adds no relatives, as in 1.0.4, and its import only takes the household history lock.
 
 The full plan takes about seven to eight weeks for one engineer.
 

@@ -379,7 +379,9 @@ impl Access<'_> {
 }
 
 /// The effect of a resolution a person sees: facts, conflict values and withheld values.
-fn effect(r: &Resolved) -> (Facts, Vec<(Unit, Vec<Value>)>, Vec<(Unit, Value)>) {
+type Effect = (Facts, Vec<(Unit, Vec<Value>)>, Vec<(Unit, Value)>);
+
+fn effect(r: &Resolved) -> Effect {
     let conflicts = r
         .conflicts
         .iter()

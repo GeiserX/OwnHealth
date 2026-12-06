@@ -111,6 +111,68 @@ jobs:
       - name: MCP latency budget (alone)
         run: cargo test -p ownhealth-mcp --test audit_chain --locked -- --ignored
 
+  # Positive controls for shared relatives from files (docs/design/shared-ancestor-sources.md 10.6):
+  # OWNHEALTH_MUTANT swaps in one broken part (the resolver reads it, the tests replace the
+  # eligibility view), and the job passes only if the family tests catch every mutant. The same
+  # tests pass with no mutant in the server job above.
+  family-model-mutants:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.11
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: server
+    env:
+      OWNHEALTH_TEST_ADMIN_URL: postgresql://postgres:postgres@127.0.0.1:55432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ${{ hashFiles('server/Cargo.toml') }}
+      - name: PDFium (pinned, sha256-checked)
+        working-directory: .
+        run: bash scripts/fetch-pdfium.sh linux-x64
+      - run: mkdir -p static
+      - name: Every mutant turns a family test red
+        shell: bash
+        run: |
+          run() {
+            cargo test --locked -p ownhealth-ingest-structured --test shared_family --no-fail-fast "$@" &&
+              cargo test --locked -p ownhealth-api --test family_fhir --no-fail-fast "$@"
+          }
+          run --no-run
+          survived=()
+          for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10; do
+            # with a mutant, the first target that goes red is enough
+            if OWNHEALTH_MUTANT=$m run > "/tmp/$m.log" 2>&1; then
+              survived+=("$m")
+            else
+              echo "$m caught by: $(grep -E '^test .* FAILED$' "/tmp/$m.log" | awk '{print $2}' | sort -u | tr '\n' ' ')"
+            fi
+          done
+          if (( ${#survived[@]} )); then
+            echo "::error::Mutants no family test caught: ${survived[*]}"
+            exit 1
+          fi
+
   # The OCR engine (v0.2): the `ocr` feature links ONNX Runtime, so it gets its own lints, and the
   # real engine runs on the pinned models (scripts/fetch-ocr-models.sh, cached by their sums): the
   # exit-criteria test (ignored by default: it needs the models and an optimised build) reads the
