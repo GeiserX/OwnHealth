@@ -665,6 +665,134 @@ async fn a_note_hides_a_shared_relative_whose_ancestor_is_sensitive() -> R {
     Ok(())
 }
 
+/// Create a deceased shared relative of Alex, sensitive or not.
+async fn shared_relative_of_alex(a: &App, sensitivity: &[&str]) -> anyhow::Result<Uuid> {
+    use ownhealth_core::family::{MemberIn, ancestors};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let alex = a.family.profile("alex");
+    let mut ancestor = MemberIn::new(alex, "GGRFTH");
+    ancestor.deceased = true;
+    ancestor.sensitivity = sensitivity.iter().map(|s| (*s).to_string()).collect();
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(None)
+    });
+    let shared = ancestors::create(
+        &mut *a.rt.pool.acquire().await?,
+        &ancestor,
+        &src,
+        "person",
+        Some(a.family.user("alex")),
+    )
+    .await?;
+    Ok(shared.id)
+}
+
+#[tokio::test]
+async fn a_note_links_the_relatives_the_family_list_shows_to_the_same_reader() -> R {
+    use std::collections::BTreeSet;
+    let a = app().await?;
+    let plain_shared = shared_relative_of_alex(&a, &[]).await?.to_string();
+    let sensitive_shared = shared_relative_of_alex(&a, &["mental_health"]).await?.to_string();
+    let mut relatives = vec![plain_shared.clone(), sensitive_shared.clone()];
+    for body in [
+        json!({"relationship": "FTH"}),
+        json!({"relationship": "MTH", "linked_profile": "carmen"}),
+        json!({"relationship": "SIS", "sensitivity": ["mental_health"]}),
+    ] {
+        let (s, row) = req_as(&a, "alex", Method::POST, "/profiles/alex/family", Some(body)).await?;
+        assert_eq!(s, StatusCode::CREATED, "{row}");
+        relatives.push(row["id"].as_str().expect("relative id").to_owned());
+    }
+    let (local, linked, local_sensitive) = (relatives[2].clone(), relatives[3].clone(), relatives[4].clone());
+    let (s, note) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "note", "body": "Synthetic note about relatives.", "relative_ids": relatives})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{note:?}");
+    let note_uri = format!("/profiles/alex/notes/{}", note["id"].as_str().expect("note id"));
+
+    // (grant categories, emergency grant, the relatives this reader should see)
+    let with_sensitive = vec!["read:summary", "read:records", "read:sensitive"];
+    let cases = [
+        (
+            with_sensitive.clone(),
+            false,
+            vec![&plain_shared, &sensitive_shared, &local, &linked, &local_sensitive],
+        ),
+        (with_sensitive, true, vec![&local, &linked, &local_sensitive]),
+        (vec!["read:summary", "read:records"], true, vec![&local, &linked]),
+    ];
+    for (categories, emergency, expected) in cases {
+        sqlx::query(
+            "insert into profile_grant (user_id, profile_id, role, categories, break_glass, expires_at) \
+             values ($1, $2, 'viewer', $3, $4, case when $4 then now() + interval '14 days' end) \
+             on conflict (user_id, profile_id) do update set role = 'viewer', categories = $3, \
+             break_glass = $4, expires_at = case when $4 then now() + interval '14 days' end",
+        )
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(&categories)
+        .bind(emergency)
+        .execute(&a.rt.pool)
+        .await?;
+        let (s, family) = req_as(&a, "sam", Method::GET, "/profiles/alex/family", None).await?;
+        assert_eq!(s, StatusCode::OK, "{family}");
+        let listed: BTreeSet<String> = family["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .filter(|id| relatives.contains(id))
+            .collect();
+        let (s, shown) = req_as(&a, "sam", Method::GET, &note_uri, None).await?;
+        assert_eq!(s, StatusCode::OK, "{shown}");
+        let linked_ids: BTreeSet<String> = shown["relative_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let want: BTreeSet<String> = expected.into_iter().cloned().collect();
+        assert_eq!(listed, want, "family list, {categories:?} emergency={emergency}");
+        assert_eq!(linked_ids, want, "note links, {categories:?} emergency={emergency}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_note_cannot_link_a_sensitive_shared_relative_without_read_sensitive() -> R {
+    let a = app().await?;
+    grant_guardian_without_sensitive(&a).await?;
+    let plain_shared = shared_relative_of_alex(&a, &[]).await?;
+    let sensitive_shared = shared_relative_of_alex(&a, &["mental_health"]).await?;
+    let post = |relative: Uuid| json!({"kind": "note", "body": "Synthetic note about a shared relative.", "relative_ids": [relative]});
+    let (s, body) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(post(sensitive_shared)),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    let (s, body) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(post(plain_shared)),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(body["relative_ids"], json!([plain_shared]), "{body}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn list_notes_visit_id_filter_hides_sensitive_visit() -> R {
     let a = app().await?;
