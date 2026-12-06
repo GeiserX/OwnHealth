@@ -42,12 +42,12 @@ pub async fn lock_history_of_profile(conn: &mut PgConnection, profile: Uuid) -> 
 
 /// The committed history version of a household, as this snapshot sees it (0 with no head).
 pub async fn head_version(conn: &mut PgConnection, household: Uuid) -> Result<i64> {
-    Ok(sqlx::query_scalar(
-        "select coalesce((select version from family_history_head where household_id = $1), 0)",
+    Ok(
+        sqlx::query_scalar("select coalesce((select version from family_history_head where household_id = $1), 0)")
+            .bind(household)
+            .fetch_one(conn)
+            .await?,
     )
-    .bind(household)
-    .fetch_one(conn)
-    .await?)
 }
 
 /// A captured state of one household's shared history: the committed head version and the clock
@@ -374,7 +374,9 @@ pub fn hydrate(member: &mut Member, resolved: &Resolved, loaded: &Loaded) {
         .max_by_key(|(id, c)| (loaded.accepted_in.get(id).copied().unwrap_or(0), c.seq))
         .map(|(id, c)| (loaded.accepted_in.get(id).copied().unwrap_or(0), c));
     let source = match (newest_authored, newest_publication) {
-        (Some(a), Some((accepted, c))) if accepted > a.recorded_in => Some((Some(c.src_id.clone()), Some(c.profile_id))),
+        (Some(a), Some((accepted, c))) if accepted > a.recorded_in => {
+            Some((Some(c.src_id.clone()), Some(c.profile_id)))
+        }
         (Some(a), _) => Some((a.src_id.clone(), a.src_profile)),
         (None, Some((_, c))) => Some((Some(c.src_id.clone()), Some(c.profile_id))),
         (None, None) => None,

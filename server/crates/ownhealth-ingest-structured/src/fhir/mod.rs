@@ -478,10 +478,10 @@ pub(crate) async fn import_pull_with_identity(
     ) = sqlx::query_as(
         "select kind, label, profile_id, config#>>'{endpoints,issuer}', config->>'patient' from source where id = $1",
     )
-            .bind(source_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("unknown source {source_id}")))?;
+    .bind(source_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("unknown source {source_id}")))?;
     if source_profile != Some(profile_id) {
         return Err(Error::Invalid(
             "a pull is stored on the profile of its connection".into(),
@@ -593,7 +593,9 @@ pub enum FamilyNs {
     },
     /// A C-CDA document: each organizer's `id` as `urn:hl7ii:{root}:{extension}` in the entry's
     /// `fullUrl`, under the `recordTarget` patient id (`root|extension`).
-    Ccda { patient: Option<String> },
+    Ccda {
+        patient: Option<String>,
+    },
 }
 
 /// [`import_read`] for the relatives of one SMART Health Card: their streams live under the card's
@@ -730,11 +732,12 @@ async fn import_with(
     let issuer = issuer_key(entries);
     let family_patient = match &family_ns {
         FamilyNs::Ccda { patient } => patient.clone(),
-        FamilyNs::Connector { patient, .. } => patient
-            .clone()
-            .or_else(|| entries.iter().find(|e| e.rtype() == "Patient").and_then(|e| {
-                py::get_truthy(Some(&e.resource), "id").map(|id| py::py_str(Some(id)))
-            })),
+        FamilyNs::Connector { patient, .. } => patient.clone().or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.rtype() == "Patient")
+                .and_then(|e| py::get_truthy(Some(&e.resource), "id").map(|id| py::py_str(Some(id))))
+        }),
         _ => patient_identifier(entries),
     };
     sqlx::query(
@@ -1509,7 +1512,9 @@ impl Run<'_> {
             FamilyNs::File => {
                 family::intake::Stream::new(NsKind::FhirBase, full_url_base(e).as_deref(), patient, Some(&resource))
             }
-            FamilyNs::Signer(iss) => family::intake::Stream::new(NsKind::ShcSigner, Some(iss), patient, Some(&resource)),
+            FamilyNs::Signer(iss) => {
+                family::intake::Stream::new(NsKind::ShcSigner, Some(iss), patient, Some(&resource))
+            }
             FamilyNs::Connector { base, .. } => {
                 family::intake::Stream::new(NsKind::Connector, base.as_deref(), patient, Some(&resource))
             }
@@ -1548,7 +1553,15 @@ impl Run<'_> {
         let routed = if self.reviewed_ingest {
             family::intake::Routed::Local { adopt: None }
         } else {
-            family::intake::route(&mut *conn, &obs, self.profile.id, member, &src, skip || previous.is_some()).await?
+            family::intake::route(
+                &mut *conn,
+                &obs,
+                self.profile.id,
+                member,
+                &src,
+                skip || previous.is_some(),
+            )
+            .await?
         };
         let adopt = match routed {
             family::intake::Routed::Local { adopt } => adopt,

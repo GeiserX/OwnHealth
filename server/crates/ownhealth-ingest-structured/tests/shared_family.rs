@@ -98,7 +98,10 @@ async fn upload(
     patient: Option<&str>,
     rels: &[Rel<'_>],
 ) -> anyhow::Result<(Uuid, ImportSummary)> {
-    let data = serde_json::to_vec(&bundle(conn, fam, slug, patient, rels).await?)?;
+    // a fresh Bundle.id makes every upload its own document, even with the same relatives
+    let mut file = bundle(conn, fam, slug, patient, rels).await?;
+    file["id"] = json!(Uuid::new_v4().to_string());
+    let data = serde_json::to_vec(&file)?;
     let doc = store_doc(conn, &env.blobs, fam, slug, &data, "relatives.json", JSON).await?;
     let summary = import_fhir(conn, &env.blobs, doc).await?;
     Ok((doc, summary))
@@ -167,7 +170,7 @@ async fn approve(
     user: Uuid,
     mut edits: Value,
 ) -> anyhow::Result<Vec<Uuid>> {
-    let preview = intake::preview(conn, item, user).await?;
+    let preview = intake::preview(conn, item, user, None).await?;
     edits["digest_seen"] = preview["digest"].clone();
     Ok(review::accept(conn, item.id, user, Some(&edits)).await?)
 }
@@ -419,7 +422,10 @@ async fn a_stale_target_never_makes_a_second_ancestor() -> R {
     let local = family::get(&mut tx, kept[0]).await?.expect("local relative");
     assert_eq!((local.profile_id, local.ancestor_id), (alex, None));
     let refused = review::accept(&mut tx, first.id, user, None).await;
-    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        matches!(&refused, Err(Error::Review(m)) if m.contains("keeps this relative local")),
+        "{refused:?}"
+    );
     assert_eq!(count(&mut tx, "select count(*) from family_ancestor").await?, 1);
     assert!(shared_rows(&mut tx, alex).await?.is_empty());
     Ok(())
@@ -509,7 +515,7 @@ async fn a_rank_change_alone_puts_a_field_on_offer() -> R {
     };
     let (d2, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[x2]).await?;
     let item = one_item(&mut tx, d2, intake::CHANGE).await?;
-    let preview = intake::preview(&mut tx, &item, user).await?;
+    let preview = intake::preview(&mut tx, &item, user, None).await?;
     let fields: Vec<&str> = preview["fields"]
         .as_array()
         .expect("fields")

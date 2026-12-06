@@ -1529,7 +1529,10 @@ async fn a_shared_correction_is_recorded_after_its_predecessor_even_in_an_older_
     .bind(newest)
     .fetch_one(&w.db.pool)
     .await?;
-    assert!(previous_in < newest_in, "the two corrections were recorded out of order");
+    assert!(
+        previous_in < newest_in,
+        "the two corrections were recorded out of order"
+    );
     assert_eq!((previous_in, newest_in), (after_first.version, after_second.version));
     let history = family::get_at(&mut other, first.id, after_first)
         .await?
