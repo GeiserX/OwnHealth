@@ -653,11 +653,19 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
     }))
 }
 
-/// Lock order for every transaction that locks a `profile` row together with `document`,
-/// FHIR version locks (`lock_versions`), `review_item`, or `import_transfer` rows:
-/// always lock `profile` first in the strongest mode the transaction will need
-/// (`FOR UPDATE` for deletion and `FOR NO KEY UPDATE` for other writes and family
-/// mutations), then take the other row or advisory locks.
+/// Lock order for document and review mutations (see [`crate::review_locks`]).
+///
+/// | Order | Lock |
+/// | --- | --- |
+/// | 1 | Profiles in ascending UUID order, in the strongest mode needed |
+/// | 2 | Export advisory locks, when needed |
+/// | 3 | Documents |
+/// | 4 | Imaging uploads (zip advisory lock then `imaging_import`) or candidate rows |
+/// | 5 | Review items |
+///
+/// The profile also precedes grant locks for moves, FHIR version locks, and import transfers.
+/// Use `FOR UPDATE` for deletion and `FOR NO KEY UPDATE` for writes such as family mutations.
+/// The exclusive deletion lock fences off its FK-driven passes over dependent rows.
 pub async fn lock_profile_for_update(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
     let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
         .bind(profile_id)

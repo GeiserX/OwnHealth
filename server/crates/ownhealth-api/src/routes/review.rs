@@ -25,6 +25,7 @@ use axum::{Json, Router};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
+use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document,
@@ -211,49 +212,11 @@ async fn check(
     Ok(item)
 }
 
-/// Take the profile lock first, as profile deletion does. For an agent approval, take the
-/// document key-share lock its provenance insert will need before locking the review item,
-/// in the same order as a document move. A refresh can replace the proposal's document.
-/// Roll back the attempt before taking locks for the replacement.
-async fn lock_decision_item(
-    conn: &mut PgConnection,
-    mut hint: ReviewItem,
-    lock_document: bool,
-) -> R<Option<ReviewItem>> {
-    for _ in 0..ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
-        let mut attempt = conn.begin().await?;
-        if let Some(profile) = hint.profile_id
-            && !ownhealth_core::access::lock_profile_for_share(&mut attempt, profile).await?
-        {
-            return Ok(None);
-        }
-        if lock_document && let Some(document) = hint.document_id {
-            sqlx::query("select id from document where id = $1 for key share")
-                .bind(document)
-                .execute(&mut *attempt)
-                .await?;
-        }
-        let Some(locked) = review::get_item_for_update(&mut attempt, hint.id)
-            .await?
-            .filter(|item| item.profile_id == hint.profile_id && item.kind == hint.kind)
-        else {
-            return Ok(None);
-        };
-        if !lock_document || locked.document_id == hint.document_id {
-            attempt.commit().await?;
-            return Ok(Some(locked));
-        }
-        attempt.rollback().await?;
-        hint = locked;
-    }
-    Err(Error::Lifecycle("the proposal document changed repeatedly during approval".into()).into())
-}
-
 /// Check access before waiting on any locks, then authorize the version the decision will use.
 async fn lock_changeable_item(conn: &mut PgConnection, principal: &Principal, item_id: Uuid) -> R<ReviewItem> {
     let found = review::get_item(conn, item_id).await?;
     let hint = check(conn, principal, found, ReviewAccess::Change).await?;
-    let locked = lock_decision_item(conn, hint, false).await?;
+    let locked = review_locks::lock_review_item(conn, hint, Decision::Change).await?;
     check(conn, principal, locked, ReviewAccess::Change).await
 }
 
@@ -459,7 +422,11 @@ async fn accept(
             if let Some(profile_id) = item.profile_id {
                 review_permission(&mut tx, principal, profile_id).await?;
             }
-            lock_decision_item(&mut tx, item, true).await?
+            review_locks::lock_review_item(&mut tx, item, Decision::Accept(edits.as_ref())).await?
+        }
+        Some(item) if item.kind != "document_identity" && item.kind != review::MCP_CHANGE_KIND => {
+            let item = check(&mut tx, principal, Some(item), ReviewAccess::Accept).await?;
+            review_locks::lock_review_item(&mut tx, item, Decision::Accept(edits.as_ref())).await?
         }
         found => found,
     };
@@ -587,17 +554,6 @@ async fn accept(
                 Err(Error::NotFound(_)) => None,
                 Err(err) => return Err(err.into()),
             }
-        }
-    } else if let Some(profile_id) = found.as_ref().and_then(review::family_approval_profile) {
-        let profile_exists = sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for no key update")
-            .bind(profile_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
-        if profile_exists {
-            review::get_item(&mut tx, item_id).await?
-        } else {
-            None
         }
     } else {
         found
@@ -813,41 +769,6 @@ fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64
     }
 }
 
-/// Retry a concurrent owner change with a fresh profile lock before taking the document again.
-async fn lock_bulk_source(conn: &mut PgConnection, document: Uuid) -> R<Option<Uuid>> {
-    for _ in 0..ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
-        let mut attempt = conn.begin().await?;
-        let hint: Option<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
-            .bind(document)
-            .fetch_optional(&mut *attempt)
-            .await?
-            .flatten();
-        let Some(hint) = hint else {
-            return Ok(None);
-        };
-        if ownhealth_core::access::lock_profile_for_share(&mut attempt, hint).await? {
-            let locked: Option<Option<Uuid>> =
-                sqlx::query_scalar("select profile_id from document where id = $1 for share")
-                    .bind(document)
-                    .fetch_optional(&mut *attempt)
-                    .await?;
-            match locked {
-                Some(Some(owner)) if owner == hint => {
-                    attempt.commit().await?;
-                    return Ok(Some(owner));
-                }
-                None | Some(None) => return Ok(None),
-                _ => {}
-            }
-        }
-        attempt.rollback().await?;
-    }
-    Err(Error::Lifecycle(format!(
-        "document {document} was reassigned repeatedly during bulk approval"
-    ))
-    .into())
-}
-
 async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
     let principal = &caller.0;
     let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
@@ -874,7 +795,7 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let document_id = document_id.unwrap_or_default();
 
     let mut tx = rt.pool.begin().await?;
-    let profile_id = lock_bulk_source(&mut tx, document_id)
+    let profile_id = review_locks::lock_assigned_document(&mut tx, document_id)
         .await?
         .ok_or_else(|| Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "not_found", "No such document.")))?;
     let perm = effective_permission(&mut tx, principal, profile_id).await?;
@@ -885,8 +806,15 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let own = doc.perm.own_only();
     let items = review::bulk_candidates(&mut tx, document_id, min_row_conf).await?;
     let mut accepted = Vec::new();
-    for item in items {
-        if item.profile_id == Some(profile_id) && visible(&item, &own) {
+    for hint in items {
+        if !visible(&hint, &own) {
+            continue;
+        }
+        let Some(item) = review::lock_bulk_candidate(&mut tx, hint, document_id, profile_id, min_row_conf).await?
+        else {
+            continue;
+        };
+        if visible(&item, &own) {
             review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), None).await?;
             accepted.push(item.id);
         }

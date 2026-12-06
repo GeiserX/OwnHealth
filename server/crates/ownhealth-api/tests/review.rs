@@ -2242,7 +2242,7 @@ async fn review_lock_order_agent_accept_and_document_move() -> R {
     Ok(())
 }
 
-async fn delete_profile_during_review_change(action: &str, imaging: bool) -> R {
+async fn delete_profile_during_review_change(action: &str, imaging: bool, direct: bool) -> R {
     let a = app().await?;
     let profile = a.family.profile("alex");
     let mut setup = a.rt.pool.begin().await?;
@@ -2309,11 +2309,26 @@ async fn delete_profile_during_review_change(action: &str, imaging: bool) -> R {
         .execute(&mut *deleting)
         .await?;
     let uri = format!("/review/{item}/{action}");
-    let changing = a.post(
-        "alex",
-        &uri,
-        (action == "reject").then(|| json!({"reason": "wrong person"})),
-    );
+    let changing = async {
+        if direct {
+            let mut conn = a.conn().await?;
+            let result = ownhealth_core::review::reject(&mut conn, item, a.family.user("alex"), "wrong person").await;
+            assert!(
+                matches!(&result, Err(ownhealth_core::Error::Review(message)) if message.contains("not found")),
+                "core reject after deletion: {result:?}"
+            );
+        } else {
+            let (status, body) = a
+                .post(
+                    "alex",
+                    &uri,
+                    (action == "reject").then(|| json!({"reason": "wrong person"})),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{action}: {body}");
+        }
+        Ok::<_, anyhow::Error>(())
+    };
     let deleting = async {
         wait_for_review_lock(&a.rt.pool, deleter, None).await?;
         ownhealth_auth::household::delete_profile(&mut deleting, profile)
@@ -2324,30 +2339,34 @@ async fn delete_profile_during_review_change(action: &str, imaging: bool) -> R {
     };
     let (changed, deleted) = tokio::join!(changing, deleting);
     deleted?;
-    let (status, body) = changed?;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{action}: {body}");
+    changed?;
     assert_eq!(count(&a, "review_item", profile).await?, 0);
     Ok(())
 }
 
 #[tokio::test]
 async fn review_lock_order_reject_candidate_and_profile_delete() -> R {
-    delete_profile_during_review_change("reject", false).await
+    delete_profile_during_review_change("reject", false, false).await
 }
 
 #[tokio::test]
 async fn review_lock_order_reopen_candidate_and_profile_delete() -> R {
-    delete_profile_during_review_change("reopen", false).await
+    delete_profile_during_review_change("reopen", false, false).await
 }
 
 #[tokio::test]
 async fn review_lock_order_dismiss_imaging_and_profile_delete() -> R {
-    delete_profile_during_review_change("dismiss", true).await
+    delete_profile_during_review_change("dismiss", true, false).await
 }
 
 #[tokio::test]
 async fn review_lock_order_reject_imaging_and_profile_delete() -> R {
-    delete_profile_during_review_change("reject", true).await
+    delete_profile_during_review_change("reject", true, false).await
+}
+
+#[tokio::test]
+async fn review_lock_order_core_reject_and_profile_delete() -> R {
+    delete_profile_during_review_change("reject", false, true).await
 }
 
 #[tokio::test]
@@ -2434,5 +2453,420 @@ async fn review_lock_order_agent_accept_retries_with_the_refreshed_document() ->
             .fetch_one(&a.rt.pool)
             .await?;
     assert_eq!(evidence, refreshed);
+    Ok(())
+}
+
+async fn accept_while_document_changes(kind: &str, retract: bool) -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    ownhealth_ingest_pdf::register();
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let destination = a.family.profile("lucia");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    let observation = lane_i::obs(profile, "97", json!({"document_id": document}));
+    let src = json!({"kind": "document_region", "profile_id": profile, "document_id": document,
+                     "page_no": 1, "bbox": [70.0, 120.0, 105.0, 134.0]});
+    let payload = match kind {
+        "amended_report" => {
+            let old = commit_observation(
+                &mut setup,
+                &lane_i::obs(profile, "95", json!({})),
+                &SrcRef::New(SrcIn::manual(None)),
+                CommitOptions::new("person"),
+            )
+            .await?;
+            json!({"observation": observation, "src": src, "old_observation_id": old.id})
+        }
+        "fhir_unmapped" => json!({
+            "projection": "record",
+            "record_kind": "condition",
+            "record": {"profile_id": profile, "text": "Synthetic condition"},
+            "src": {"kind": "fhir_import", "profile_id": profile, "document_id": document,
+                    "import_ref": "bundle#1"},
+        }),
+        _ => json!({"observation": observation, "src": src}),
+    };
+    let proposal = create_item(
+        &mut setup,
+        &ReviewItemIn {
+            kind: kind.into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(profile),
+            document_id: Some(document),
+            payload,
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    setup.commit().await?;
+
+    let mut writer = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *writer)
+        .await?;
+    sqlx::query("select id from profile where id = any($1) order by id for share")
+        .bind(&[profile, destination][..])
+        .execute(&mut *writer)
+        .await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+        .bind(document)
+        .fetch_one(&mut *writer)
+        .await?;
+    let uri = format!("/review/{proposal}/accept");
+    let approving = a.post("alex", &uri, Some(json!({})));
+    let writing = async {
+        wait_for_review_lock(&a.rt.pool, blocker, None).await?;
+        if retract {
+            let principal = ownhealth_core::access::Principal::session(a.family.user("alex"), a.family.household_id);
+            ownhealth_api::routes::documents::retract_document(&mut writer, &principal, document, "Wrong file")
+                .await
+                .map_err(|e| anyhow::anyhow!("document retraction failed: {e:?}"))?;
+        } else {
+            ownhealth_ingest_pdf::assign_document(
+                &mut writer,
+                &a.rt.blobs,
+                document,
+                destination,
+                a.family.user("alex"),
+                None,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("document move failed: {e:?}"))?;
+        }
+        writer.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (approved, written) = tokio::join!(approving, writing);
+    written?;
+    let (status, body) = approved?;
+    assert_eq!(status, StatusCode::CONFLICT, "{kind}: {body}");
+    assert_eq!(status_of(&a, proposal).await?, "dismissed");
+    assert_eq!(
+        count(&a, "observation", profile).await?,
+        i64::from(kind == "amended_report")
+    );
+    assert_eq!(count(&a, "condition", profile).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_lock_order_candidate_accept_and_document_move() -> R {
+    accept_while_document_changes("candidate_row", false).await
+}
+
+#[tokio::test]
+async fn review_lock_order_candidate_accept_and_document_retract() -> R {
+    accept_while_document_changes("candidate_row", true).await
+}
+
+#[tokio::test]
+async fn review_lock_order_amended_accept_and_document_move() -> R {
+    accept_while_document_changes("amended_report", false).await
+}
+
+#[tokio::test]
+async fn review_lock_order_fhir_accept_and_document_move() -> R {
+    accept_while_document_changes("fhir_unmapped", false).await
+}
+
+#[tokio::test]
+async fn review_lock_order_plain_pdf_retract_and_profile_delete() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut tx, &a, "alex").await?;
+    let item = create_item(
+        &mut tx,
+        &ReviewItemIn {
+            kind: "candidate_row".into(),
+            profile_id: Some(profile),
+            document_id: Some(document),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let mut deleting = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *deleting)
+        .await?;
+    let deleter: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
+        .bind(profile)
+        .fetch_one(&mut *deleting)
+        .await?;
+    sqlx::query("select id from review_item where id = $1 for update")
+        .bind(item)
+        .execute(&mut *deleting)
+        .await?;
+    let uri = format!("/documents/{document}/retract");
+    let retracting = a.post("alex", &uri, Some(json!({"reason": "Wrong file"})));
+    let deleting = async {
+        wait_for_review_lock(&a.rt.pool, deleter, None).await?;
+        ownhealth_auth::household::delete_profile(&mut deleting, profile).await?;
+        deleting.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (retracted, deleted) = tokio::join!(retracting, deleting);
+    deleted?;
+    let (status, body) = retracted?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(count(&a, "review_item", profile).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_lock_order_imaging_remove_and_profile_delete() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let upload: Uuid = sqlx::query_scalar(
+        "insert into imaging_import (profile_id, zip_blob, size_bytes, files)
+         values ($1, decode(repeat('18', 32), 'hex'), 1, 1) returning id",
+    )
+    .bind(profile)
+    .fetch_one(&mut *tx)
+    .await?;
+    create_item(
+        &mut tx,
+        &ReviewItemIn {
+            kind: ownhealth_imaging::import::REVIEW_KIND.into(),
+            profile_id: Some(profile),
+            ref_table: Some("imaging_import".into()),
+            ref_id: Some(upload),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let mut deleting = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *deleting)
+        .await?;
+    let deleter: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
+        .bind(profile)
+        .fetch_one(&mut *deleting)
+        .await?;
+    sqlx::query("select id from imaging_import where id = $1 for update")
+        .bind(upload)
+        .execute(&mut *deleting)
+        .await?;
+    let uri = format!("/imaging/imports/{upload}");
+    let req = http::Request::delete(uri)
+        .header("cookie", a.cookie("alex").await?)
+        .body(axum::body::Body::empty())?;
+    let deleting = async {
+        wait_for_review_lock(&a.rt.pool, deleter, None).await?;
+        ownhealth_auth::household::delete_profile(&mut deleting, profile).await?;
+        deleting.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (removed, deleted) = tokio::join!(a.send(req), deleting);
+    deleted?;
+    let (status, body) = removed?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(count(&a, "review_item", profile).await?, 0);
+    Ok(())
+}
+
+async fn lock_order_propose(a: &App, token: &str, document: Uuid) -> anyhow::Result<Value> {
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    let doc_id = format!("doc_undated_{}", &document.simple().to_string()[..8]);
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "propose", "arguments": {
+            "profile": "alex", "kind": "observations", "payload": {"doc_id": doc_id, "rows": [
+                {"page": 1, "name": "Colesterol LDL", "value": "97", "unit": "mg/dL", "date": "2026-09-14"}
+            ]}},
+            "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                      "io.modelcontextprotocol/clientCapabilities": {}}}});
+    let req = http::Request::post("/mcp")
+        .header("host", "127.0.0.1:8080")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("authorization", format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "propose")
+        .body(Body::from(call.to_string()))?;
+    let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await?)?;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    Ok(body)
+}
+
+#[tokio::test]
+async fn review_lock_order_mcp_refresh_waits_on_the_document_before_the_item() -> R {
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let token = a.pat().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut tx, &a, "alex").await?;
+    // A page with an extracted row is readable under the ordinary lab scopes.
+    create_item(
+        &mut tx,
+        &ReviewItemIn {
+            kind: "candidate_row".into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(profile),
+            document_id: Some(document),
+            payload: json!({"page_no": 1, "observation": lane_i::obs(profile, "97", json!({}))}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    lock_order_propose(&a, &token, document).await?;
+    // Reproduce an earlier ungrounded proposal of the same request.
+    let item: Uuid = sqlx::query_scalar(
+        "update review_item set document_id = null, payload = payload - 'rows'
+         where profile_id = $1 and kind = 'agent_proposal' and document_id = $2 returning id",
+    )
+    .bind(profile)
+    .bind(document)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let mut holding = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *holding)
+        .await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+        .bind(document)
+        .fetch_one(&mut *holding)
+        .await?;
+    let probing = async {
+        wait_for_review_lock(&a.rt.pool, holder, None).await?;
+        // This is the row a document writer must be free to lock while the refresh waits.
+        let result = sqlx::query("select id from review_item where id = $1 for update nowait")
+            .bind(item)
+            .execute(&mut *holding)
+            .await;
+        holding.rollback().await?;
+        result?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (refreshed, probed) = tokio::join!(lock_order_propose(&a, &token, document), probing);
+    probed?;
+    refreshed?;
+    let attached: Option<Uuid> = sqlx::query_scalar("select document_id from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(attached, Some(document));
+    let proposals: i64 =
+        sqlx::query_scalar("select count(*) from review_item where profile_id = $1 and kind = 'agent_proposal'")
+            .bind(profile)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(proposals, 1);
+    Ok(())
+}
+
+async fn another_lock_order_pdf(a: &App, profile: Uuid, name: &str) -> anyhow::Result<Uuid> {
+    let pdf = lane_i::glucose_pdf(name);
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &pdf)?;
+    Ok(create_document(
+        &mut *a.conn().await?,
+        &NewDocument::upload(
+            a.family.household_id,
+            Some(profile),
+            &sha,
+            "application/pdf",
+            pdf.len() as i64,
+        ),
+    )
+    .await?
+    .id)
+}
+
+#[tokio::test]
+async fn review_lock_order_agent_accept_refuses_mismatched_payload_document() -> R {
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let document = another_lock_order_pdf(&a, profile, "LN-EXPECTED").await?;
+    let wrong = another_lock_order_pdf(&a, profile, "LN-MISMATCH").await?;
+    let item = create_item(
+        &mut *a.conn().await?,
+        &ReviewItemIn {
+            kind: "agent_proposal".into(),
+            profile_id: Some(profile),
+            document_id: Some(document),
+            payload: grounded_proposal(profile, wrong),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    let (status, body) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["code"], "conflict");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert_eq!(count(&a, "observation", profile).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_lock_order_agent_accept_exhausted_retries_returns_conflict() -> R {
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut documents = Vec::new();
+    for i in 0..4 {
+        documents.push(another_lock_order_pdf(&a, profile, &format!("LN-RETRY-{i}")).await?);
+    }
+    let item = create_item(
+        &mut *a.conn().await?,
+        &ReviewItemIn {
+            kind: "agent_proposal".into(),
+            profile_id: Some(profile),
+            document_id: Some(documents[0]),
+            payload: grounded_proposal(profile, documents[0]),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    let lock = async |document| {
+        let mut tx = a.rt.pool.begin().await?;
+        let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from document where id = $1 for update")
+            .bind(document)
+            .fetch_one(&mut *tx)
+            .await?;
+        Ok::<_, anyhow::Error>((tx, holder))
+    };
+    let mut held = Some(lock(documents[0]).await?);
+    let uri = format!("/review/{item}/accept");
+    let refreshing = async {
+        for (index, next) in documents[1..].iter().enumerate() {
+            let (tx, holder) = held.take().expect("the current document is locked");
+            wait_for_review_lock(&a.rt.pool, holder, None).await?;
+            sqlx::query("update review_item set document_id = $2, payload = $3 where id = $1")
+                .bind(item)
+                .bind(next)
+                .bind(grounded_proposal(profile, *next))
+                .execute(&a.rt.pool)
+                .await?;
+            if index < 2 {
+                held = Some(lock(*next).await?);
+            }
+            tx.commit().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (approved, refreshed) = tokio::join!(a.post("alex", &uri, Some(json!({}))), refreshing);
+    refreshed?;
+    let (status, body) = approved?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["code"], "conflict");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert_eq!(count(&a, "observation", profile).await?, 0);
     Ok(())
 }

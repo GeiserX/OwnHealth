@@ -92,11 +92,11 @@ struct Doc {
     reviewed_ingest: bool,
 }
 
-async fn lock_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
+async fn get_document(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Doc>> {
     let row = sqlx::query(
         "select id, household_id, profile_id, status, mime, blob_sha256, doc_type, created_at, \
          coalesce(flags->>'encrypted' = 'true', false) as encrypted, \
-         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest from document where id = $1 for update",
+         coalesce(flags->'reviewed_ingest' = 'true'::jsonb, false) as reviewed_ingest from document where id = $1",
     )
     .bind(document_id)
     .fetch_optional(conn)
@@ -214,7 +214,8 @@ async fn import_inner(
     ocr_in: Option<&OcrPages>,
 ) -> Result<ImportSummary> {
     let threshold = opts.threshold.max(MIN_THRESHOLD);
-    let doc = lock_document(&mut *conn, document_id)
+    ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await?;
+    let doc = get_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
     let mut summary = ImportSummary::new(document_id.to_string());
@@ -1243,22 +1244,7 @@ pub(crate) async fn accept_amended(
     Ok(vec![committed.id])
 }
 
-/// The destination of a document identity approval, shared with its authorization check.
-pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Result<Option<Uuid>> {
-    let edited = edits
-        .and_then(|e| e.get("profile_id"))
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| Error::Invalid("edits.profile_id must be a string".into()))
-        })
-        .transpose()?;
-    Ok(edited
-        .filter(|s| !s.is_empty())
-        .or_else(|| item.payload["suggested_profile_id"].as_str())
-        .and_then(|s| Uuid::parse_str(s).ok()))
-}
+pub use ownhealth_core::review::identity_destination;
 
 /// Accepting the suggestion moves the document to the profile named on its pages and re-imports it.
 pub(crate) async fn accept_identity(
@@ -1311,10 +1297,8 @@ pub async fn assign_document(
     user_id: Uuid,
     skip_item: Option<Uuid>,
 ) -> Result<Option<i64>> {
-    // Take the CGM or Garmin export lock before the document row. A caller that locked the row
-    // already holds the export lock, as the assign route does.
-    ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
-    let doc = lock_document(&mut *conn, document_id)
+    ownhealth_core::review_locks::lock_document_for_change(conn, document_id, Some(profile_id)).await?;
+    let doc = get_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
     let target: Option<Uuid> = sqlx::query_scalar("select household_id from profile where id = $1")
@@ -1369,7 +1353,7 @@ pub async fn assign_document(
         }
     }
     let open: Vec<Uuid> = sqlx::query_scalar(
-        "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2",
+        "select id from review_item where document_id = $1 and status = 'open' and id is distinct from $2 order by id",
     )
     .bind(document_id)
     .bind(skip_item)

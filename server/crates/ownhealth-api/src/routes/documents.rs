@@ -976,7 +976,7 @@ pub async fn retract_document(
     document_id: Uuid,
     reason: &str,
 ) -> R<Value> {
-    // As in assign: lock the FHIR or export profile first, then the export key and document row.
+    // As in assign: lock the profile first, then the export key and document row.
     // Read the owner under those locks so a concurrent move is authorized on its new profile.
     ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
     let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
@@ -1025,10 +1025,11 @@ pub async fn retract_document(
     // A ClinVar alert of this file moves to another current file of the person that shows the same
     // change; only an alert no other file stands for is dismissed below.
     ownhealth_genome::clinvar::hand_over_alerts(&mut *conn, document_id).await?;
-    let open: Vec<Uuid> = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
-        .bind(document_id)
-        .fetch_all(&mut *conn)
-        .await?;
+    let open: Vec<Uuid> =
+        sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open' order by id")
+            .bind(document_id)
+            .fetch_all(&mut *conn)
+            .await?;
     for item_id in open {
         ownhealth_core::review::dismiss(
             &mut *conn,

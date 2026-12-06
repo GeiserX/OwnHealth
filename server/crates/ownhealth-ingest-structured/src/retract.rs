@@ -212,91 +212,10 @@ pub async fn queue_after(conn: &mut PgConnection, job: &str, base: &str, payload
     Err(ownhealth_core::Error::Other(why.into()))
 }
 
-#[derive(PartialEq, sqlx::FromRow)]
-struct ExportDocument {
-    profile_id: Option<Uuid>,
-    export_kind: Option<String>,
-    mime: String,
-    shc: bool,
-}
-
-async fn export_document(conn: &mut PgConnection, id: Uuid, lock_row: bool) -> Result<Option<ExportDocument>> {
-    let lock = if lock_row { " for update" } else { "" };
-    Ok(sqlx::query_as(AssertSqlSafe(format!(
-        "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
-         when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
-         mime, flags ? 'shc' as shc from document where id = $1{lock}"
-    )))
-    .bind(id)
-    .fetch_optional(conn)
-    .await?)
-}
-
-/// Apple Health ZIP files can include FHIR clinical resources, and a SMART Health Card's bundle can
-/// add relatives whatever its MIME type.
-pub fn imports_family_members(mime: &str, shc: bool) -> bool {
-    shc || matches!(
-        mime,
-        "application/fhir+json" | "application/fhir+ndjson" | "application/zip"
-    )
-}
-
-async fn lock_export_snapshot(conn: &mut PgConnection, hint: Option<&ExportDocument>) -> Result<()> {
-    if let Some(hint) = hint
-        && let (Some(owner), Some(kind)) = (hint.profile_id, &hint.export_kind)
-    {
-        lock_exports(conn, owner, kind).await?;
-    }
-    Ok(())
-}
-
-/// Take the hinted owner's export lock, then the document row. If the owner or export kind changed,
-/// the caller must roll back its savepoint before retrying with fresh profile and export locks.
-pub async fn try_lock_export_document(
-    conn: &mut PgConnection,
-    document_id: Uuid,
-    owner: Option<Uuid>,
-    family_import: bool,
-) -> Result<bool> {
-    let hint = export_document(&mut *conn, document_id, false).await?;
-    if hint.as_ref().and_then(|row| row.profile_id) != owner
-        || hint
-            .as_ref()
-            .is_some_and(|row| imports_family_members(&row.mime, row.shc))
-            != family_import
-    {
-        return Ok(false);
-    }
-    lock_export_snapshot(&mut *conn, hint.as_ref()).await?;
-    Ok(export_document(conn, document_id, true).await? == hint)
-}
-
-/// Lock a family-producing import or projected export's profile before its advisory key and document row.
-/// Release stale locks before retrying if a concurrent move changes the owner.
-pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
-    for _ in 0..crate::jobs::MAX_REASSIGN_RETRIES {
-        let mut sp = conn.begin().await?;
-        let hint = export_document(&mut sp, document_id, false).await?;
-        if let Some(hint) = &hint
-            && let Some(owner) = hint.profile_id
-        {
-            if imports_family_members(&hint.mime, hint.shc) {
-                // Family-member retraction needs this mode before the document lock.
-                ownhealth_core::access::lock_profile_for_update(&mut sp, owner).await?;
-            } else if hint.export_kind.is_some() {
-                ownhealth_core::access::lock_profile_for_share(&mut sp, owner).await?;
-            }
-        }
-        lock_export_snapshot(&mut sp, hint.as_ref()).await?;
-        if export_document(&mut sp, document_id, true).await? == hint {
-            sp.commit().await?;
-            return Ok(());
-        }
-        sp.rollback().await?;
-    }
-    Err(ownhealth_core::Error::Lifecycle(format!(
-        "document {document_id} changed repeatedly while locking its export"
-    )))
-}
-
 pub use ownhealth_core::documents::lock_exports;
+pub use ownhealth_core::review_locks::{imports_family_members, try_lock_export_document};
+
+/// Lock the owner, any export advisory key, and the document before retracting its facts.
+pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
+    ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await
+}

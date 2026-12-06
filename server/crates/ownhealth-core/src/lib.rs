@@ -44,6 +44,7 @@ pub mod pyrandom;
 pub mod quarantine;
 pub mod records;
 pub mod review;
+pub mod review_locks;
 pub mod runtime;
 pub mod secrets;
 pub mod sources;

@@ -1,1 +1,1 @@
-- **Concurrent review decisions.** Moving a document can finish while someone is approving a proposal that cites it. Rejecting, reopening or dismissing a review item no longer interrupts a concurrent profile deletion.
+- **Concurrent review and import changes.** Document moves and retractions, profile deletion, imaging upload removal, and agent proposal refreshes now wait for overlapping review decisions safely. An approval refuses a proposal whose stored rows cite a different document.

@@ -12,11 +12,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, RwLock};
 
+use crate::review_locks::{self, Decision};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
@@ -421,17 +422,10 @@ pub async fn get_item(conn: &mut PgConnection, item_id: Uuid) -> Result<Option<R
         .await?)
 }
 
-/// Read the review item under a row lock so authorization and a decision use the same version.
-pub async fn get_item_for_update(conn: &mut PgConnection, item_id: Uuid) -> Result<Option<ReviewItem>> {
-    Ok(sqlx::query_as("select * from review_item where id = $1 for update")
-        .bind(item_id)
-        .fetch_optional(conn)
-        .await?)
-}
-
-async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str) -> Result<ReviewItem> {
-    let item = get_item_for_update(conn, item_id).await?;
-    let item = item.ok_or_else(|| Error::Review(format!("review item {item_id} not found")))?;
+async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str, decision: Decision<'_>) -> Result<ReviewItem> {
+    let item = review_locks::lock_review_decision(conn, item_id, decision)
+        .await?
+        .ok_or_else(|| Error::Review(format!("review item {item_id} not found")))?;
     if item.status != want {
         return Err(Error::Review(format!(
             "review item {item_id} is {}, not {want}",
@@ -640,6 +634,23 @@ pub fn family_approval_profile(item: &ReviewItem) -> Option<Uuid> {
     })
 }
 
+/// The destination of a document identity approval, shared with its authorization check.
+pub fn identity_destination(item: &ReviewItem, edits: Option<&Value>) -> Result<Option<Uuid>> {
+    let edited = edits
+        .and_then(|e| e.get("profile_id"))
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| Error::Invalid("edits.profile_id must be a string".into()))
+        })
+        .transpose()?;
+    Ok(edited
+        .filter(|s| !s.is_empty())
+        .or_else(|| item.payload["suggested_profile_id"].as_str())
+        .and_then(|s| Uuid::parse_str(s).ok()))
+}
+
 async fn accept_in(
     conn: &mut PgConnection,
     blobs: Option<&BlobStore>,
@@ -647,18 +658,9 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    if let Some(existing) = get_item(&mut *conn, item_id).await? {
-        if let Some(profile_id) = family_approval_profile(&existing) {
-            if !crate::access::lock_profile_for_update(&mut *conn, profile_id).await? {
-                return Err(Error::Review(format!("review item {item_id} not found")));
-            }
-        } else if let Some(profile_id) = existing.profile_id
-            && !crate::access::lock_profile_for_share(&mut *conn, profile_id).await?
-        {
-            return Err(Error::Review(format!("review item {item_id} not found")));
-        }
-    }
-    let item = lock_item(&mut *conn, item_id, "open").await?;
+    let mut decision = conn.begin().await?;
+    let conn = &mut *decision;
+    let item = lock_item(&mut *conn, item_id, "open", Decision::Accept(edits)).await?;
     let moving = MOVING_HANDLERS.read().ok().and_then(|m| m.get(&item.kind).copied());
     let handler = accept_handler(&item.kind);
     if moving.is_none() && handler.is_none() {
@@ -697,8 +699,9 @@ async fn accept_in(
         .bind(user_id)
         .bind(&created)
         .bind(item_id)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
+    decision.commit().await?;
     Ok(created)
 }
 
@@ -708,7 +711,9 @@ pub async fn reject(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reaso
     if reason.is_empty() {
         return Err(Error::Review("a rejection needs a reason".into()));
     }
-    let item = lock_item(&mut *conn, item_id, "open").await?;
+    let mut decision = conn.begin().await?;
+    let conn = &mut *decision;
+    let item = lock_item(&mut *conn, item_id, "open", Decision::Change).await?;
     sqlx::query(
         "update review_item set status = 'rejected', decided_by = $1, decided_at = now(), decision_reason = $2 where id = $3",
     )
@@ -720,14 +725,17 @@ pub async fn reject(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reaso
     if let Some(row_id) = item.candidate_row_id {
         sqlx::query("update candidate_row set state = 'rejected' where id = $1")
             .bind(row_id)
-            .execute(conn)
+            .execute(&mut *conn)
             .await?;
     }
+    decision.commit().await?;
     Ok(())
 }
 
 pub async fn reopen(conn: &mut PgConnection, item_id: Uuid, _user_id: Uuid) -> Result<()> {
-    let item = lock_item(&mut *conn, item_id, "rejected").await?;
+    let mut decision = conn.begin().await?;
+    let conn = &mut *decision;
+    let item = lock_item(&mut *conn, item_id, "rejected", Decision::Change).await?;
     if item.kind == "source_gap" {
         return Err(Error::Review("OwnHealth manages this sync alert automatically.".into()));
     }
@@ -746,23 +754,27 @@ pub async fn reopen(conn: &mut PgConnection, item_id: Uuid, _user_id: Uuid) -> R
     if let Some(row_id) = item.candidate_row_id {
         sqlx::query("update candidate_row set state = 'in_review' where id = $1")
             .bind(row_id)
-            .execute(conn)
+            .execute(&mut *conn)
             .await?;
     }
+    decision.commit().await?;
     Ok(())
 }
 
 /// For informational items (job_failed, restore_check_failed, rederive_diff).
 pub async fn dismiss(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reason: Option<&str>) -> Result<()> {
-    lock_item(&mut *conn, item_id, "open").await?;
+    let mut decision = conn.begin().await?;
+    let conn = &mut *decision;
+    lock_item(&mut *conn, item_id, "open", Decision::Change).await?;
     sqlx::query(
         "update review_item set status = 'dismissed', decided_by = $1, decided_at = now(), decision_reason = $2 where id = $3",
     )
     .bind(user_id)
     .bind(reason)
     .bind(item_id)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    decision.commit().await?;
     Ok(())
 }
 
@@ -774,32 +786,59 @@ pub async fn bulk_accept(
     user_id: Uuid,
     min_row_conf: f64,
 ) -> Result<Vec<Uuid>> {
-    if let Some(profile_id) = sqlx::query_scalar::<_, Option<Uuid>>("select profile_id from document where id = $1")
-        .bind(document_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .flatten()
-    {
-        crate::access::lock_profile_for_share(&mut *conn, profile_id).await?;
-    }
+    let mut decision = conn.begin().await?;
+    let conn = &mut *decision;
+    let Some(profile_id) = review_locks::lock_assigned_document(conn, document_id).await? else {
+        decision.rollback().await?;
+        return Ok(Vec::new());
+    };
     let mut ids = Vec::new();
-    for item in bulk_candidates(conn, document_id, min_row_conf).await? {
+    for hint in bulk_candidates(&mut *conn, document_id, min_row_conf).await? {
+        let Some(item) = lock_bulk_candidate(conn, hint, document_id, profile_id, min_row_conf).await? else {
+            continue;
+        };
         accept(&mut *conn, item.id, user_id, None).await?;
         ids.push(item.id);
     }
+    decision.commit().await?;
     Ok(ids)
 }
 
-/// Open, high-confidence candidate rows eligible for bulk review, locked until the caller decides.
+/// Hints for the open, high-confidence candidates that may be eligible for bulk review.
 pub async fn bulk_candidates(conn: &mut PgConnection, document_id: Uuid, min_row_conf: f64) -> Result<Vec<ReviewItem>> {
     Ok(sqlx::query_as(
         "select * from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open'
-         and reasons = '{}' and coalesce(row_conf, 0) >= $2 order by created_at, id for update",
+         and reasons = '{}' and coalesce(row_conf, 0) >= $2 order by created_at, id",
     )
     .bind(document_id)
     .bind(min_row_conf)
     .fetch_all(conn)
     .await?)
+}
+
+/// Recheck bulk eligibility after taking the item's ordered locks.
+pub async fn lock_bulk_candidate(
+    conn: &mut PgConnection,
+    hint: ReviewItem,
+    document: Uuid,
+    profile: Uuid,
+    min_row_conf: f64,
+) -> Result<Option<ReviewItem>> {
+    if hint.profile_id != Some(profile) {
+        return Ok(None);
+    }
+    let locked = review_locks::lock_review_item(conn, hint, Decision::Accept(None)).await?;
+    let Some(item) =
+        locked.filter(|item| item.status == "open" && item.document_id == Some(document) && item.reasons.is_empty())
+    else {
+        return Ok(None);
+    };
+    let eligible: bool = sqlx::query_scalar("select coalesce(row_conf, 0) >= $2 from review_item where id = $1")
+        .bind(item.id)
+        .bind(min_row_conf)
+        .fetch_one(conn)
+        .await?;
+    Ok(eligible.then_some(item))
 }
 
 /// The filters of `list_items`. `profile_ids: Some(..)` keeps those profiles and household items

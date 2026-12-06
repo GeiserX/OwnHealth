@@ -9,9 +9,7 @@ use serde_json::Value;
 use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-/// Maximum retries when a document is concurrently reassigned between the unlocked profile hint
-/// read and the locked document read.
-pub const MAX_REASSIGN_RETRIES: usize = 3;
+pub use ownhealth_core::review_locks::MAX_REASSIGN_RETRIES;
 
 /// Locked document metadata fetched after acquiring its profile lock first.
 #[derive(Debug)]
