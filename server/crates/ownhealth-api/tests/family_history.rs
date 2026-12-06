@@ -1375,23 +1375,6 @@ async fn family_documents_hide_existing_sensitive_attachments() -> R {
 
     let mut promotion = body.clone();
     promotion["shared"] = json!(true);
-    let (status, refused) = send(&a, "alex", "PUT", &update, Some(promotion.clone())).await?;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-    assert_eq!(refused["detail"]["code"], "invalid");
-    assert_eq!(
-        refused["detail"]["message"],
-        "Detach this relative's profile documents before making them shared."
-    );
-    let (status, refused) = send(&a, "sam", "PUT", &update, Some(promotion.clone())).await?;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-    assert_eq!(
-        refused["detail"],
-        json!({
-            "code": "invalid",
-            "message": "Only the profile owner can resolve this promotion request."
-        })
-    );
-
     promotion["detach_document_ids"] = json!([doc]);
     let (status, refused) = send(&a, "alex", "PUT", &update, Some(promotion)).await?;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
@@ -1454,6 +1437,125 @@ async fn family_documents_hide_existing_sensitive_attachments() -> R {
             .fetch_all(&a.db.pool)
             .await?;
     assert!(!audit_ids.contains(&doc.to_string()));
+    Ok(())
+}
+
+/// Promoting a local relative keeps its private profile document on the profile's new link (#240).
+/// Only that profile sees the document or its name; another linked profile sees the shared evidence
+/// only. The owner can still detach the document from the shared link afterwards.
+#[tokio::test]
+async fn promotion_keeps_a_private_document_on_the_originating_link_only() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let bytes = b"Synthetic burial register extract";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
+    let mut c = a.db.pool.acquire().await?;
+    let doc = create_document(
+        &mut c,
+        &NewDocument {
+            filename: Some("synthetic-register-extract.pdf"),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(alex),
+                &sha,
+                "application/pdf",
+                bytes.len() as i64,
+            )
+        },
+    )
+    .await?
+    .id;
+    drop(c);
+    let uri = "/profiles/alex/family";
+    let body = json!({"relationship": "GGRFTH", "display_name": "Synthetic Fenwick", "deceased": true});
+    let mut add = body.clone();
+    add["attach_document_ids"] = json!([doc]);
+    let (status, local) = send(&a, "alex", "POST", uri, Some(add)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{local}");
+    assert_eq!(local["documents"][0]["id"], json!(doc));
+
+    let mut promotion = body.clone();
+    promotion["shared"] = json!(true);
+    let local_id = local["id"].as_str().expect("local relative");
+    let (status, shared) = send(&a, "alex", "PUT", &format!("{uri}/{local_id}"), Some(promotion)).await?;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    assert_eq!(shared["shared"], true);
+    assert_eq!(
+        shared["documents"],
+        json!([]),
+        "a private document is not shared evidence"
+    );
+    assert_eq!(shared["profile_documents"][0]["id"], json!(doc));
+    assert_eq!(
+        shared["profile_documents"][0]["filename"],
+        "synthetic-register-extract.pdf"
+    );
+    let (_, listed) = send(&a, "alex", "GET", uri, None).await?;
+    let row = listed["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|row| row["id"] == shared["id"])
+        .expect("Alex's shared link")
+        .clone();
+    assert_eq!(row["profile_documents"][0]["id"], json!(doc));
+
+    // Evidence attached to the ancestor itself is what Sam's link shows.
+    let evidence = Uuid::new_v4();
+    let evidence_sha =
+        a.rt.blobs
+            .put_bytes(BlobOwner::Pending(evidence), b"Synthetic parish page")?;
+    sqlx::query(
+        "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
+         values ($1, $2, $3, decode($4, 'hex'), 'application/octet-stream', 21)",
+    )
+    .bind(evidence)
+    .bind(alex)
+    .bind(a.family.user("alex"))
+    .bind(&evidence_sha)
+    .execute(&a.db.pool)
+    .await?;
+    let shared_id = shared["id"].as_str().expect("shared link");
+    let mut attach = body.clone();
+    attach["shared_revision"] = shared["shared_revision"].clone();
+    attach["attach_document_ids"] = json!([evidence]);
+    let (status, with_evidence) = send(&a, "alex", "PUT", &format!("{uri}/{shared_id}"), Some(attach)).await?;
+    assert_eq!(status, StatusCode::OK, "{with_evidence}");
+    assert_eq!(with_evidence["documents"][0]["id"], json!(evidence));
+    assert_eq!(with_evidence["profile_documents"][0]["id"], json!(doc));
+    let (status, response) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("{uri}/{shared_id}/descendants"),
+        Some(json!({"profile":"sam", "relationship":"GGRFTH"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
+    let (_, sam) = send(&a, "sam", "GET", "/profiles/sam/family", None).await?;
+    let sam_row = sam["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|row| row["shared"] == true)
+        .expect("Sam's shared link")
+        .clone();
+    assert_eq!(sam_row["documents"][0]["id"], json!(evidence));
+    assert_eq!(sam_row["profile_documents"], json!([]));
+    assert!(!sam.to_string().contains(&doc.to_string()), "{sam}");
+    assert!(!sam.to_string().contains("synthetic-register-extract"), "{sam}");
+
+    // The owner detaches the private document through the shared link; the evidence stays.
+    let mut detach = body;
+    detach["shared_revision"] = with_evidence["shared_revision"].clone();
+    detach["detach_document_ids"] = json!([doc]);
+    let (status, detached) = send(&a, "alex", "PUT", &format!("{uri}/{shared_id}"), Some(detach)).await?;
+    assert_eq!(status, StatusCode::OK, "{detached}");
+    assert_eq!(detached["profile_documents"], json!([]));
+    assert_eq!(detached["documents"][0]["id"], json!(evidence));
     Ok(())
 }
 
@@ -1756,7 +1858,7 @@ async fn unlinking_a_hidden_relative_answers_the_same_whatever_its_hidden_condit
 }
 
 #[tokio::test]
-async fn a_moved_attachment_no_longer_blocks_promotion() -> R {
+async fn a_promoted_attachment_moved_to_another_profile_leaves_the_shared_link() -> R {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};
 
@@ -1791,8 +1893,12 @@ async fn a_moved_attachment_no_longer_blocks_promotion() -> R {
     let original: Uuid = serde_json::from_value(member["id"].clone())?;
     let update = format!("{uri}/{original}");
     let promotion = json!({"relationship": "GGRFTH", "deceased": true, "shared": true});
-    let (status, refused) = send(&a, "alex", "PUT", &update, Some(promotion.clone())).await?;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let (status, shared) = send(&a, "alex", "PUT", &update, Some(promotion)).await?;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    assert_eq!(shared["shared"], true, "{shared}");
+    assert_eq!(shared["documents"], json!([]));
+    assert_eq!(shared["profile_documents"][0]["id"], json!(doc));
+    let link: Uuid = serde_json::from_value(shared["id"].clone())?;
 
     let (status, moved) = send(
         &a,
@@ -1807,16 +1913,22 @@ async fn a_moved_attachment_no_longer_blocks_promotion() -> R {
         "select d.profile_id from family_member_document l join document d on d.id = l.document_id
          where l.family_member_id = $1 and d.id = $2",
     )
-    .bind(original)
+    .bind(link)
     .bind(doc)
     .fetch_one(&a.db.pool)
     .await?;
     assert_eq!(owner, a.family.profile("sam"));
 
-    let (status, shared) = send(&a, "alex", "PUT", &update, Some(promotion)).await?;
-    assert_eq!(status, StatusCode::OK, "{shared}");
-    assert_eq!(shared["shared"], true, "{shared}");
-    assert_eq!(shared["documents"], json!([]));
+    // A document moved to another profile no longer shows on Alex's link.
+    let (_, listed) = send(&a, "alex", "GET", uri, None).await?;
+    let row = listed["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|row| row["id"] == shared["id"])
+        .expect("Alex's shared link")
+        .clone();
+    assert_eq!(row["profile_documents"], json!([]), "{row}");
     Ok(())
 }
 

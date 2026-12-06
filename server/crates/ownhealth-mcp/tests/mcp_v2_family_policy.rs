@@ -2080,7 +2080,7 @@ async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() ->
 }
 
 #[tokio::test]
-async fn promotion_with_a_profile_document_is_refused_before_queueing() -> R {
+async fn promotion_keeps_a_profile_document_on_the_shared_link() -> R {
     let w = world().await?;
     let owner = Principal::session(w.user("alex"), w.family.household_id);
     let agent = w.connect(&w.tok().await?).await?;
@@ -2100,17 +2100,28 @@ async fn promotion_with_a_profile_document_is_refused_before_queueing() -> R {
         .map_err(|err| anyhow::anyhow!("{err:?}"))?;
     let visible = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
     let row = &visible["data"]["items"][0];
+    assert!(row["fields"]["documents"][0]["id"].is_string(), "{row}");
     let promotion = member_change("correct", Some(row), json!({"ancestor_record": true}));
-    let refused = agent.call("propose_change", promotion).await?.err();
-    assert_eq!(refused["code"], "bad_input", "{refused}");
-    assert_eq!(
-        refused["message"],
-        "Detach this relative's profile documents before making them shared."
-    );
+    let promoted = proposal(&agent, promotion).await?;
+    let ids = review(&w, &owner, promoted)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
     let current = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
-    assert_eq!(
-        current["data"]["items"][0]["fields"]["documents"],
-        row["fields"]["documents"]
+    let shared = &current["data"]["items"][0];
+    assert_eq!(shared["fields"]["shared"], true, "{shared}");
+    assert_eq!(shared["fields"]["documents"], row["fields"]["documents"], "{shared}");
+
+    // The private document can still be detached through the shared link.
+    let handle = shared["fields"]["documents"][0]["id"].clone();
+    let detach = member_change("correct", Some(shared), json!({"detach_document_ids": [handle]}));
+    let detached = proposal(&agent, detach).await?;
+    let ids = review(&w, &owner, detached)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let after = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
+    assert!(
+        after["data"]["items"][0]["fields"].get("documents").is_none(),
+        "{after}"
     );
     Ok(())
 }
@@ -2271,7 +2282,7 @@ async fn a_notes_correction_of_an_imported_living_relative_keeps_him_living() ->
 }
 
 #[tokio::test]
-async fn a_caregiver_cannot_see_detach_guidance_for_hidden_promotion_blockers() -> R {
+async fn a_caregiver_promotion_keeps_a_hidden_document_without_revealing_it() -> R {
     let w = world().await?;
     let owner = Principal::session(w.user("alex"), w.family.household_id);
     let agent = w.connect(&w.tok().await?).await?;
@@ -2319,14 +2330,20 @@ async fn a_caregiver_cannot_see_detach_guidance_for_hidden_promotion_blockers() 
     let hidden = family_view(&sam, view).await?;
     let row = &hidden["data"]["items"][0];
     assert!(row["fields"].get("documents").is_none(), "{row}");
+    // A document the caregiver cannot open neither blocks the promotion nor shows in its answer.
     let promotion = member_change("correct", Some(row), json!({"ancestor_record": true}));
-    let refused = sam.call("propose_change", promotion).await?.err();
-    assert_eq!(refused["code"], "bad_input", "{refused}");
-    assert_eq!(
-        refused["message"],
-        "Only the profile owner can resolve this promotion request."
-    );
-    assert_eq!(refused["fix"], Value::Null, "{refused}");
+    let answer = sam.call("propose_change", promotion).await?.ok();
+    assert!(!answer.to_string().contains(&w.doc_id.to_string()), "{answer}");
+    let queued: Uuid = answer["data"]["proposal_id"].as_str().context("proposal id")?.parse()?;
+    let ids = review(&w, &owner, queued)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let shared = family::get(&mut *w.conn().await?, ids[0])
+        .await?
+        .expect("the shared link");
+    assert!(shared.ancestor_id.is_some());
+    let kept = family::attached_documents(&mut *w.conn().await?, shared.id, &[w.doc_id]).await?;
+    assert_eq!(kept, vec![w.doc_id], "the hidden document stays on the owner's link");
     Ok(())
 }
 
