@@ -1461,13 +1461,35 @@ async fn replaying_a_card_after_its_files_correction_was_approved_adds_no_second
     Ok(())
 }
 
-/// A card file whose first card adds a relative and whose second card, a vaccination, names another
-/// Patient identifier: the document keeps the second card's issuer key. Replaying the second card
-/// alone reuses the file's document. A later card from the first card's issuer with the relative
-/// changed is compared with the document's key, as in v1.0.4, so it finds no version and adds a
-/// second relative. `pr298-issue-signer-scoped-issuers.md` tracks this v1.0.4 behaviour.
+/// Write the source and open-item shape from v1.0.4, with its last card's document-wide key.
+async fn legacy_card_file(conn: &mut sqlx::PgConnection, doc: uuid::Uuid, last: &Value) -> anyhow::Result<()> {
+    let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(last)?, false)?;
+    let issuer = ownhealth_ingest_structured::fhir::issuer_key(&file.entries);
+    sqlx::query("update document set flags = (flags - 'fhir_bundles') || jsonb_build_object('fhir_issuer', $2::text) where id = $1")
+        .bind(doc)
+        .bind(issuer)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("update src set fhir_bundle_key = null where document_id = $1")
+        .bind(doc)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("update review_item set payload = payload #- '{src,fhir_bundle_key}' where document_id = $1")
+        .bind(doc)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// In v1.0.4 the file kept its last card's key. A replay can restore the other card's key from
+/// verified input without changing the document-wide key that legacy decisions still read.
 #[tokio::test]
-async fn a_later_card_after_a_card_file_is_matched_by_the_files_last_key_as_in_v1_0_4() -> R {
+async fn a_legacy_card_file_recovers_only_the_replayed_cards_issuer() -> R {
+    check_legacy_card_replay(false).await?;
+    check_legacy_card_replay(true).await
+}
+
+async fn check_legacy_card_replay(replay_first: bool) -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -1479,14 +1501,16 @@ async fn a_later_card_after_a_card_file_is_matched_by_the_files_last_key_as_in_v
     vaccination["entry"][0]["resource"]["identifier"][0]["value"] = json!("synthetic-alex-registry");
     let vaccination_card = format!(
         "shc:/{}",
-        digits(&card(&k, &payload_of(ISS, day(-30), None, vaccination)))
+        digits(&card(&k, &payload_of(ISS, day(-30), None, vaccination.clone())))
     );
-    let file = format!(
-        "shc:/{} {vaccination_card}",
+    let relative_card = format!(
+        "shc:/{}",
         digits(&card(&k, &payload_of(ISS, day(-30), None, family_card("1951"))))
     );
+    let file = format!("{relative_card} {vaccination_card}");
     let first = import_text(&mut tx, &env, &profile, port, &file, None).await?;
     assert_eq!(first.summary.queued, 0, "{:?}", first.summary);
+    legacy_card_file(&mut tx, first.document_id, &vaccination).await?;
     let link = ownhealth_core::family::list(&mut tx, profile.id, true)
         .await?
         .pop()
@@ -1496,7 +1520,12 @@ async fn a_later_card_after_a_card_file_is_matched_by_the_files_last_key_as_in_v
         "a card relative tagged as shared stays on the profile"
     );
 
-    let replay = import_text(&mut tx, &env, &profile, port, &vaccination_card, None).await?;
+    let replay_text = if replay_first {
+        &relative_card
+    } else {
+        &vaccination_card
+    };
+    let replay = import_text(&mut tx, &env, &profile, port, replay_text, None).await?;
     assert_eq!(replay.document_id, first.document_id);
     assert_eq!(
         (replay.summary.accepted, replay.summary.queued),
@@ -1511,14 +1540,21 @@ async fn a_later_card_after_a_card_file_is_matched_by_the_files_last_key_as_in_v
     );
     let later = import_text(&mut tx, &env, &profile, port, &changed, None).await?;
     assert_ne!(later.document_id, first.document_id);
+    let expected = if replay_first { (0, 1) } else { (1, 0) };
     assert_eq!(
         (later.summary.accepted, later.summary.queued),
-        (1, 0),
+        expected,
         "{:?}",
         later.summary
     );
+    let targets = supersedes(&mut tx, later.document_id).await?;
+    if replay_first {
+        assert_eq!(targets, vec![json!(link.id)]);
+    } else {
+        assert!(targets.is_empty());
+    }
     let relatives = ownhealth_core::family::list(&mut tx, profile.id, true).await?;
-    assert_eq!(relatives.len(), 2, "{relatives:?}");
+    assert_eq!(relatives.len(), if replay_first { 1 } else { 2 }, "{relatives:?}");
     assert!(relatives.iter().any(|row| row.id == link.id));
     assert!(relatives.iter().all(|row| row.ancestor_id.is_none()));
     Ok(())
@@ -1645,7 +1681,7 @@ async fn current_conditions(
 }
 
 /// Import `cards`, the first a Condition card from `k` and the second a vaccination card with the
-/// same Patient identifier, as one file.
+/// different Patient identifier, as one file.
 async fn stored_condition_file(
     env: &Env,
     profile: &ownhealth_core::access::Profile,
@@ -1655,6 +1691,7 @@ async fn stored_condition_file(
     let mut tx = env.tx().await?;
     let mut vaccination = bundle();
     vaccination["entry"][0] = condition_card("active")["entry"][0].clone();
+    vaccination["entry"][0]["resource"]["identifier"][0]["value"] = json!("synthetic-alex-registry");
     let vaccination_card = format!(
         "shc:/{}",
         digits(&card(k, &payload_of(ISS, day(-30), None, vaccination)))
@@ -1716,8 +1753,8 @@ async fn correct_and_approve(
     Ok(())
 }
 
-/// A card file holds two cards with one Patient identifier. A later card from the same signer with the Condition changed waits for a person and names
-/// the Condition it replaces, and approving it leaves one current Condition, as in v1.0.4.
+/// A later card from the same signer and Patient identifier waits for review and names its target.
+/// Approving it leaves one current Condition.
 #[tokio::test]
 async fn a_corrected_card_replaces_the_condition_when_approved() -> R {
     let env = Env::new().await?;
@@ -1784,6 +1821,14 @@ async fn a_later_card_never_adds_a_condition_a_stored_card_still_has_waiting() -
         "{:?}",
         first.summary
     );
+    legacy_card_file(&mut tx, first.document_id, &vaccination).await?;
+    let replay = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, vaccination.clone())))
+    );
+    let replayed = import_text(&mut tx, &env, &profile, port, &replay, None).await?;
+    assert_eq!(replayed.document_id, first.document_id);
+    assert_eq!((replayed.summary.accepted, replayed.summary.queued), (0, 0));
     tx.commit().await?;
 
     let mut tx = env.tx().await?;
@@ -1804,5 +1849,72 @@ async fn a_later_card_never_adds_a_condition_a_stored_card_still_has_waiting() -
             .fetch_one(&mut *tx)
             .await?;
     assert_eq!(current, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_cards_match_only_their_own_signer_and_unsigned_files_stay_separate() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let second_issuer = format!("{ISS}/registry");
+    let a = test_key(7);
+    let b = test_key(8);
+    let (port, _) = serve(vec![
+        (
+            "/.well-known/jwks.json".to_string(),
+            json!({"keys": [a.jwk]}).to_string(),
+        ),
+        (
+            "/registry/.well-known/jwks.json".to_string(),
+            json!({"keys": [b.jwk]}).to_string(),
+        ),
+    ])
+    .await?;
+    let signed = |key, issuer, status| {
+        format!(
+            "shc:/{}",
+            digits(&card(key, &payload_of(issuer, day(-30), None, condition_card(status))))
+        )
+    };
+
+    let first = import_text(&mut tx, &env, &profile, port, &signed(&a, ISS, "active"), None).await?;
+    let original = current_conditions(&mut tx, profile.id).await?[0].0;
+    let second = import_text(
+        &mut tx,
+        &env,
+        &profile,
+        port,
+        &signed(&b, &second_issuer, "resolved"),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        (second.summary.accepted, second.summary.queued),
+        (1, 0),
+        "{:?}",
+        second.summary
+    );
+    assert!(supersedes(&mut tx, second.document_id).await?.is_empty());
+
+    // Identical JSON from a different signing identity is a separate source too.
+    let unsigned = serde_json::to_vec(&condition_card("active"))?;
+    let doc = common::store_doc(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        "alex",
+        &unsigned,
+        "unsigned.json",
+        common::JSON,
+    )
+    .await?;
+    let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+
+    let update = import_text(&mut tx, &env, &profile, port, &signed(&a, ISS, "resolved"), None).await?;
+    assert_ne!(update.document_id, first.document_id);
+    assert_eq!(supersedes(&mut tx, update.document_id).await?, vec![json!(original)]);
     Ok(())
 }

@@ -179,3 +179,61 @@ async fn the_same_visit_from_another_issuer_is_skipped() -> R {
     assert_eq!(visits.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_manual_visit_edit_keeps_its_import_identity() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, supersede_record};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let (first, _) = import(&mut tx, &env, &fam, ISSUER, "original", encounter(BAD_END)?).await?;
+    let held = held_visits(&mut tx, first).await?;
+    let original = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+
+    let mut current_id = original;
+    for end in ["2026-05-12T07:15:00Z", "2026-05-12T07:45:00Z"] {
+        let mut fields = list_records(&mut tx, "visit", profile, None, true).await?.remove(0);
+        fields.shift_remove("fhir");
+        fields.insert("period_end".into(), json!(end));
+        let record = RecordIn::from_json("visit", Value::Object(fields))?;
+        current_id = supersede_record(
+            &mut tx,
+            current_id,
+            &record,
+            &SrcRef::New(SrcIn::manual(Some(fam.user("alex")))),
+            "person",
+            "corrected",
+        )
+        .await?
+        .id;
+    }
+    let (again, summary) = import(&mut tx, &env, &fam, ISSUER, "reexport", encounter(BAD_END)?).await?;
+    assert_eq!(summary.reasons.get("duplicate"), Some(&1), "{summary:?}");
+    assert!(held_visits(&mut tx, again).await?.is_empty());
+    let current = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(current_id));
+    assert_eq!(current[0]["period_end"], "2026-05-12T07:45:00+00:00");
+
+    let (changed, _) = import(
+        &mut tx,
+        &env,
+        &fam,
+        ISSUER,
+        "changed",
+        encounter("2026-05-12T10:00:00+02:00")?,
+    )
+    .await?;
+    let held = held_visits(&mut tx, changed).await?;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].payload["supersedes"], json!(current_id));
+    let approved = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+    let current = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(approved));
+    assert_eq!(current[0]["supersedes"], json!(current_id));
+    Ok(())
+}

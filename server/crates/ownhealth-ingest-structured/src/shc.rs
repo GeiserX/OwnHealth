@@ -1148,12 +1148,13 @@ pub async fn store(
 
     let mut summary = ImportSummary::new(document_id.to_string());
     let mut identity: Option<String> = None;
-    for (jws, card) in input.cards.iter().zip(&cards) {
+    for card in &cards {
         let bundle = serde_json::to_vec(&card.bundle)?;
         let file = fhir::read(&bundle, false)?;
-        let key = format!("shc-{}", &hex::encode(Sha256::digest(jws.as_bytes()))[..16]);
+        let key = format!("shc-{}", &card.jws_sha[..16]);
         let label = format!("SMART Health Card · {}", card.host);
-        let (one, who) = fhir::import_read(&mut *conn, &file, profile, document_id, &key, &label).await?;
+        let (one, who) =
+            fhir::import_read_with_signer(conn, &file, profile, document_id, &key, &label, Some(&card.iss)).await?;
         summary.accepted += one.accepted;
         summary.queued += one.queued;
         summary.skipped += one.skipped;
