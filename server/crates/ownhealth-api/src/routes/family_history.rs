@@ -431,9 +431,9 @@ async fn fill_documents(conn: &mut PgConnection, perm: &Permission, row: &mut Sh
     fill_all_documents(conn, perm, std::slice::from_mut(row)).await
 }
 
-/// Local members' files load in one batch; a shared ancestor's evidence comes from its own store,
-/// and a shared link's private profile documents load in a second batch on the caller's own grant,
-/// as the shared relative itself does.
+/// Local members' files, shared ancestors' evidence and shared links' private profile documents
+/// each load in one batch; a link's private documents come from the caller's own grant, as the
+/// shared relative itself does.
 async fn fill_all_documents(conn: &mut PgConnection, perm: &Permission, rows: &mut [Shown]) -> Result<(), ApiError> {
     let ids = |shared: bool| -> Vec<Uuid> {
         rows.iter()
@@ -449,11 +449,20 @@ async fn fill_all_documents(conn: &mut PgConnection, perm: &Permission, rows: &m
     } else {
         Default::default()
     };
+    let shared: Vec<Uuid> = if perm.own_scopes.contains("read:records") {
+        rows.iter()
+            .filter(|row| documents_shown(perm, row))
+            .filter_map(|row| row.member.ancestor_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shared = ancestors::documents_for(&mut *conn, &shared, own.may_read_sensitive("read:records"), None).await?;
     for row in rows.iter_mut().filter(|row| documents_shown(perm, row)) {
         row.documents = match row.member.ancestor_id {
             Some(id) if perm.own_scopes.contains("read:records") => {
                 row.profile_documents = private.remove(&row.member.id).unwrap_or_default();
-                ancestors::documents(&mut *conn, id, own.may_read_sensitive("read:records"), None).await?
+                shared.get(&id).cloned().unwrap_or_default()
             }
             Some(_) => Vec::new(),
             None => local.remove(&row.member.id).unwrap_or_default(),

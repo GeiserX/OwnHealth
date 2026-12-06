@@ -1,0 +1,4 @@
+- **MCP rate limiting.** Concurrent first calls on a brand-new API token now share the rate-limit bucket atomically instead of bypassing the burst cap.
+- **MCP source lookup for genome imports.** Calling `get_source` on a source cited by a superseded genome dataset now returns the source with `superseded_by: null` instead of a server error.
+- **MCP date-only observation corrections.** A date-only MCP correction now refreshes the observations alias group from the reports lab, so unmapped lab rows stay in their lab trend series without waiting for rederive.
+- **Family history evidence paging.** Paged MCP and HTTP family history reads now batch ancestor and local evidence queries per page instead of querying per relative.

@@ -637,9 +637,10 @@ async fn observation_input(
                 && requested_code.is_none_or(|code| Some(code) == old_code) =>
         {
             let mut observation = old.correction_input(at);
+            let judged = normalize_correction(conn, &inputs, old, None).await?.observation;
+            observation.alias_group = judged.alias_group;
             // A different local date can select a different age-specific reference range.
             if at.date_naive() != old.local_date() && old.printed_ref_range.is_some() {
-                let judged = normalize_correction(conn, &inputs, old, None).await?.observation;
                 observation.ref_applies = judged.ref_applies;
                 observation.interpretation = judged.interpretation;
             }
