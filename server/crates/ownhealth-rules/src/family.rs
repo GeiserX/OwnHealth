@@ -503,6 +503,7 @@ type Row = (
     String,
     Option<Uuid>,
     bool,
+    bool,
 );
 
 pub(crate) enum LinkedAccess {
@@ -513,8 +514,9 @@ pub(crate) enum LinkedAccess {
 /// The relatives of one profile the caller may read, as the store knew them at the end of `as_of`:
 /// sensitive rows only when `sensitive` (`Permission::may_read_sensitive("read:records")`), and no
 /// relative linked to a profile the caller cannot read (read:records there). Exports restrict
-/// linked profiles to the caller's ordinary grant. A shared ancestor's current sensitivity
-/// restricts access to the link, and the cutoff revision can also restrict its historical facts.
+/// linked profiles to the caller's ordinary grant. A shared ancestor's facts need the caller's own
+/// read:sensitive when the cutoff revision or the current one is sensitive, as in
+/// `family_ancestor_revision_access`.
 pub(crate) async fn relatives(
     conn: &mut PgConnection,
     principal: &Principal,
@@ -524,7 +526,8 @@ pub(crate) async fn relatives(
     linked_access: LinkedAccess,
 ) -> Result<Vec<Relative>> {
     let sql = format!(
-        "select m.id, m.relationship, m.sex_at_birth, m.conditions, m.src_id, l.linked_profile_id, m.ancestor_id is not null \
+        "select m.id, m.relationship, m.sex_at_birth, m.conditions, m.src_id, l.linked_profile_id, m.ancestor_id is not null, \
+                access.sensitive \
          from family_member m join family_member_access access on access.id = m.id
          left join family_member_link l on l.family_member_id = m.id \
          where m.profile_id = $1 and ($3 or not access.sensitive) and {} \
@@ -537,7 +540,7 @@ pub(crate) async fn relatives(
         .bind(sensitive)
         .fetch_all(&mut *conn)
         .await?;
-    let own_permission = if rows.iter().any(|(_, _, _, _, _, _, shared)| *shared) {
+    let own_permission = if rows.iter().any(|(_, _, _, _, _, _, shared, _)| *shared) {
         Some(
             effective_permission(&mut *conn, principal, profile_id)
                 .await?
@@ -547,7 +550,7 @@ pub(crate) async fn relatives(
         None
     };
     let mut out = Vec::with_capacity(rows.len());
-    for (id, relationship, mut sex, mut conditions, link_source, linked, shared) in rows {
+    for (id, relationship, mut sex, mut conditions, link_source, linked, shared, now_sensitive) in rows {
         let src = if shared {
             let Some(row) = ownhealth_core::family::get_at(conn, id, Some(day_end(as_of))).await? else {
                 continue;
@@ -558,7 +561,8 @@ pub(crate) async fn relatives(
             }
             if !own_permission.as_ref().is_some_and(|own| {
                 own.has("read:records")
-                    && (row.sensitivity.is_empty() || (sensitive && own.may_read_sensitive("read:records")))
+                    && ((row.sensitivity.is_empty() && !now_sensitive)
+                        || (sensitive && own.may_read_sensitive("read:records")))
             }) {
                 continue;
             }

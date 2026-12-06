@@ -1505,6 +1505,72 @@ async fn an_imported_relative_cannot_be_shared() -> R {
     Ok(())
 }
 
+/// A local correction does not make an imported relative shareable: the corrected version has a
+/// person's source, but the relative still came from the file, so sharing it is refused.
+#[tokio::test]
+async fn an_imported_relative_stays_unshareable_after_a_local_correction() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut relative = MemberIn::new(alex, "GGRFTH");
+    relative.deceased = true;
+    let imported = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        import_ref: Some("synthetic-register/FamilyMemberHistory/corrected-grandfather".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    let row = family::add(
+        &mut *a.db.pool.acquire().await?,
+        &relative,
+        &imported,
+        "import",
+        None,
+        None,
+    )
+    .await?;
+    let correction = json!({"relationship": "GGRFTH", "deceased": true, "notes": "Checked against the register."});
+    let (status, corrected) = send(
+        &a,
+        "alex",
+        "PUT",
+        &format!("/profiles/alex/family/{}", row.id),
+        Some(correction),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{corrected}");
+    let successor: Uuid = corrected["id"].as_str().expect("the corrected version").parse()?;
+    assert_ne!(successor, row.id);
+    let promotion = json!({"relationship": "GGRFTH", "deceased": true, "shared": true});
+    let (status, refused) = send(
+        &a,
+        "alex",
+        "PUT",
+        &format!("/profiles/alex/family/{successor}"),
+        Some(promotion),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains(family::ancestors::PROMOTION_IMPORTED_MESSAGE),
+        "{refused}"
+    );
+    let current = family::get(&mut *a.db.pool.acquire().await?, successor)
+        .await?
+        .expect("the corrected relative");
+    assert_eq!((current.status.as_str(), current.ancestor_id), ("current", None));
+    assert_eq!(
+        count(
+            &a,
+            "select count(*) from family_ancestor where household_id = $1",
+            a.family.household_id
+        )
+        .await?,
+        0
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_moved_attachment_no_longer_blocks_promotion() -> R {
     use ownhealth_core::blobs::BlobOwner;

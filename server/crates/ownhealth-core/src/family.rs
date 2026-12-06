@@ -471,6 +471,10 @@ pub struct MemberIn {
     /// queued under, which never compared an age at death with the years since birth.
     #[serde(skip)]
     pub queued_before_dates: bool,
+    /// A relative read from an imported file: its deceased flag is what the file states, as in 1.0.4,
+    /// so a condition that contributed to death does not set it.
+    #[serde(skip)]
+    pub from_file: bool,
 }
 
 impl MemberIn {
@@ -494,6 +498,7 @@ impl MemberIn {
             notes: None,
             fhir: None,
             queued_before_dates: false,
+            from_file: false,
         }
     }
 
@@ -576,7 +581,7 @@ impl MemberIn {
         self.deceased |= self.death_age.is_some()
             || death.is_some()
             || self.death_place.is_some()
-            || self.conditions.iter().any(|c| c.contributed_to_death == Some(true));
+            || (!self.from_file && self.conditions.iter().any(|c| c.contributed_to_death == Some(true)));
         if let Some(s) = self.sensitivity.iter().find(|s| !SENSITIVITY.contains(&s.as_str())) {
             return invalid(format!("sensitivity: unknown value {s:?}"));
         }

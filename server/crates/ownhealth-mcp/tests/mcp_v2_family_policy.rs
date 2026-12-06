@@ -2157,6 +2157,69 @@ async fn promotion_of_an_imported_relative_is_refused_before_queueing() -> R {
     Ok(())
 }
 
+/// A local correction does not make an imported relative shareable: after an approved correction the
+/// current version has the agent's source, and a proposal to share it is still refused before queueing.
+#[tokio::test]
+async fn promotion_after_a_local_correction_of_an_imported_relative_is_refused() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let alex = w.pid("alex");
+    let mut relative = MemberIn::new(alex, "GGRFTH");
+    relative.deceased = true;
+    let imported = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        document_id: Some(w.doc_id),
+        import_ref: Some("synthetic-register/FamilyMemberHistory/corrected-grandfather".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    let row = family::add(&mut *w.conn().await?, &relative, &imported, "import", None, None).await?;
+    let visible = family_view(&agent, json!({"profile": "alex", "id": row.id})).await?;
+    let correction = proposal(
+        &agent,
+        member_change(
+            "correct",
+            Some(&visible["data"]["items"][0]),
+            json!({"notes": "Checked against the register."}),
+        ),
+    )
+    .await?;
+    let ids = review(&w, &owner, correction)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let successor = ids[0];
+    assert_ne!(successor, row.id);
+    let kind: String =
+        sqlx::query_scalar("select s.kind from family_member m join src s on s.id = m.src_id where m.id = $1")
+            .bind(successor)
+            .fetch_one(&mut *w.conn().await?)
+            .await?;
+    assert_ne!(kind, "fhir_import");
+    let queued = async |conn: &mut sqlx::PgConnection| -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("select count(*) from review_item where status = 'open'")
+                .fetch_one(conn)
+                .await?,
+        )
+    };
+    let before = queued(&mut *w.conn().await?).await?;
+    let current = family_view(&agent, json!({"profile": "alex", "id": successor})).await?;
+    let promotion = member_change(
+        "correct",
+        Some(&current["data"]["items"][0]),
+        json!({"ancestor_record": true}),
+    );
+    let refused = agent.call("propose_change", promotion).await?.err();
+    assert_eq!(refused["code"], "bad_input", "{refused}");
+    assert_eq!(refused["message"], family::ancestors::PROMOTION_IMPORTED_MESSAGE);
+    assert_eq!(queued(&mut *w.conn().await?).await?, before);
+    let stored = family::get(&mut *w.conn().await?, successor)
+        .await?
+        .expect("the relative");
+    assert!(stored.ancestor_id.is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_caregiver_cannot_see_detach_guidance_for_hidden_promotion_blockers() -> R {
     let w = world().await?;

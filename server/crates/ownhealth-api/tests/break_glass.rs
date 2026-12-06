@@ -3883,3 +3883,90 @@ async fn hidden_shared_pedigree_links_do_not_use_emergency_scope() -> R {
     assert!(nodes.iter().any(|n| n["id"] == json!(ordinary.id)));
     Ok(())
 }
+
+/// A shared relative's facts on an earlier day count as sensitive when its current revision is, as
+/// the revision-access view rules. Sam's emergency read:sensitive alone does not bring them into
+/// Alex's patterns for that day; Alex, with their own read:sensitive, still has them.
+#[tokio::test]
+async fn emergency_patterns_leave_out_a_shared_relative_that_is_sensitive_now() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::family::{FamilyCondition, MemberIn, ancestors, get};
+    use ownhealth_rules::family::build_rendered;
+    let mut bg = setup().await?;
+    bg.grant_sam("viewer", &["read:records"]).await?;
+    let mut sam = bg.sam().await?;
+    let sam_id = bg.env.user("sam");
+    let emergency = bg.open_for(sam_id, &mut sam, json!(["read:records"])).await?;
+    // As in `hidden_shared_pedigree_links_do_not_use_emergency_scope`: inject a sensitive emergency
+    // scope, which the normal setup refuses.
+    sqlx::query("alter table break_glass_request drop constraint break_glass_request_categories_check")
+        .execute(bg.env.pool())
+        .await?;
+    sqlx::query("update break_glass_request set categories = categories || array['read:sensitive'] where id = $1")
+        .bind(emergency)
+        .execute(bg.env.pool())
+        .await?;
+    let alex = bg.alex_id();
+    let alex_user = bg.env.user("alex");
+    let household = bg.env.fam().household_id;
+    let mut conn = bg.env.pool().acquire().await?;
+    let mut brother = MemberIn::new(alex, "BRO");
+    brother.deceased = true;
+    brother.conditions = vec![FamilyCondition {
+        kind: "mi".into(),
+        onset_age: Some(50),
+        ..FamilyCondition::default()
+    }];
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(None)
+    });
+    let link = ancestors::create(&mut conn, &brother, &src, "person", Some(alex_user)).await?;
+    // The link and its first revision date from a month ago.
+    sqlx::query("alter table family_member disable trigger family_member_lifecycle")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("update family_member set recorded_at = recorded_at - interval '30 days' where id = $1")
+        .bind(link.id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("alter table family_member enable trigger family_member_lifecycle")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "update family_ancestor_revision set recorded_at = recorded_at - interval '30 days'
+         where ancestor_id = (select ancestor_id from family_member where id = $1)",
+    )
+    .bind(link.id)
+    .execute(&mut *conn)
+    .await?;
+    let as_of = (Utc::now() - Duration::days(10)).date_naive();
+    let member = link.id.to_string();
+    let pool = bg.env.pool().clone();
+    // As the REST layer does for every request: Sam's open request counts only while armed.
+    let reads = async |conn: &mut sqlx::PgConnection, user: Uuid| -> anyhow::Result<bool> {
+        let (patterns, _) = ownhealth_core::break_glass::recording(async {
+            ownhealth_core::break_glass::arm(user, pool.clone(), "synthetic patterns".into());
+            let principal = Principal::session(user, household);
+            let perm = effective_permission(&mut *conn, &principal, alex).await?;
+            build_rendered(&mut *conn, &principal, &perm, as_of).await
+        })
+        .await;
+        Ok(patterns?.to_string().contains(&member))
+    };
+    assert!(
+        reads(&mut conn, sam_id).await?,
+        "the relative counts while it is not sensitive"
+    );
+
+    let current = get(&mut conn, link.id).await?.expect("the shared relative");
+    let mut sensitive = brother.clone();
+    sensitive.sensitivity = vec!["mental_health".into()];
+    ancestors::correct(&mut conn, &current, &sensitive, alex_user).await?;
+    assert!(
+        !reads(&mut conn, sam_id).await?,
+        "a sensitive relative needs Sam's own read:sensitive"
+    );
+    assert!(reads(&mut conn, alex_user).await?);
+    Ok(())
+}

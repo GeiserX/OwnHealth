@@ -1103,9 +1103,9 @@ fn recorded_decision(r: &Value) -> (Option<String>, Option<String>, Option<Naive
 
 // ------------------------------------------------------------- family (v0.3) ----
 
-/// An age (`Age`: UCUM units `a`, `mo`, `d`), converted and floored to completed whole years
-/// to match `years_since`. Negative values are rejected.
-fn years_f64(v: Option<&Value>) -> Option<f64> {
+/// An age (`Age`: UCUM units `a`, `mo`, `wk`, `d`, `h`, `min`) in years, and whether its unit is
+/// years. Negative values are rejected.
+fn age_years(v: Option<&Value>) -> Option<(f64, bool)> {
     let v = v?;
     let n = v.get("value")?.as_f64()?;
     if !n.is_finite() || n < 0.0 {
@@ -1116,20 +1116,31 @@ fn years_f64(v: Option<&Value>) -> Option<f64> {
         .or_else(|| v.get("unit"))
         .and_then(Value::as_str)
         .unwrap_or("a");
-    let years = match unit {
-        "a" | "yr" | "year" | "years" => n,
-        "mo" | "month" | "months" => n / 12.0,
-        "wk" | "week" | "weeks" => n * 7.0 / 365.25,
-        "d" | "day" | "days" => n / 365.25,
-        "h" | "hour" | "hours" => n / (24.0 * 365.25),
-        "min" | "minute" | "minutes" => n / (1440.0 * 365.25),
+    let (years, in_years) = match unit {
+        "a" | "yr" | "year" | "years" => (n, true),
+        "mo" | "month" | "months" => (n / 12.0, false),
+        "wk" | "week" | "weeks" => (n * 7.0 / 365.25, false),
+        "d" | "day" | "days" => (n / 365.25, false),
+        "h" | "hour" | "hours" => (n / (24.0 * 365.25), false),
+        "min" | "minute" | "minutes" => (n / (1440.0 * 365.25), false),
         _ => return None,
     };
-    (0.0..=130.0).contains(&years).then_some(years)
+    (0.0..=130.0).contains(&years).then_some((years, in_years))
 }
 
+fn years_f64(v: Option<&Value>) -> Option<f64> {
+    age_years(v).map(|(years, _)| years)
+}
+
+/// An age in whole years. An age in years rounds, as 1.0.4 stored it; an age in a smaller unit,
+/// which 1.0.4 did not read, counts completed years.
 fn years(v: Option<&Value>) -> Option<i32> {
-    years_f64(v).map(|y| y.floor() as i32)
+    age_years(v).map(|(years, in_years)| (if in_years { years.round() } else { years.floor() }) as i32)
+}
+
+/// An age in completed years, as `years_since` counts them.
+fn completed_years(v: Option<&Value>) -> Option<i32> {
+    years_f64(v).map(|years| years.floor() as i32)
 }
 
 /// Whether a FHIR R4 Range carries OwnHealth's explicit sub-year (< 1 year / age 0) marker.
@@ -1219,11 +1230,8 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
         if label_matches {
             text = detail;
         }
-        let contributed_to_death = match c.get("contributedToDeath") {
-            None => None,
-            Some(Value::Bool(value)) => Some(*value),
-            Some(_) => return unmapped("FamilyMemberHistory condition contributedToDeath must be a boolean"),
-        };
+        // 1.0.4 ignored this element, so a value that is not a boolean is ignored, not refused.
+        let contributed_to_death = c.get("contributedToDeath").and_then(Value::as_bool);
         let kind = known.map_or("other", |k| k.kind.as_str());
         if kind == "other" && text.is_none() {
             return unmapped("FamilyMemberHistory condition without a code or text");
@@ -1269,7 +1277,18 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
     }
     m.sensitivity = tags.into_iter().collect();
     m.fhir = Some(r.clone());
-    match m.normalized() {
+    m.from_file = true;
+    // A death age in years rounds as in 1.0.4. When the dates rule the rounded age out, the
+    // completed years still fit them.
+    let completed = completed_years(r.get("deceasedAge"));
+    let normalized = match m.clone().normalized() {
+        Err(_) if completed.is_some() && completed != m.death_age => {
+            m.death_age = completed;
+            m.normalized()
+        }
+        result => result,
+    };
+    match normalized {
         Ok(m) => Mapped::Family {
             member: Box::new(m),
             checks: Vec::new(),
@@ -1429,8 +1448,9 @@ mod tests {
         assert_eq!((member.deceased, member.death_age), (true, Some(0)));
     }
 
+    /// An age in years rounds as in 1.0.4; an age in months or days counts completed years.
     #[test]
-    fn fhir_age_units_floor_to_completed_years_and_reject_negatives() {
+    fn fhir_ages_in_years_round_smaller_units_floor_and_negatives_are_rejected() {
         let map_age = |age: Value| {
             let r = json!({
                 "resourceType": "FamilyMemberHistory",
@@ -1453,6 +1473,10 @@ mod tests {
         );
         assert_eq!(
             map_age(json!({"value": 0.75, "unit": "a", "code": "a"})),
+            (true, Some(1))
+        );
+        assert_eq!(
+            map_age(json!({"value": 9, "unit": "mo", "code": "mo"})),
             (true, Some(0))
         );
         assert_eq!(map_age(json!({"value": -1, "unit": "a", "code": "a"})), (true, None));
@@ -1490,6 +1514,59 @@ mod tests {
             mapped(json!({"value": 60, "unit": "wk", "code": "wk"})),
             mapped(json!({"value": 420, "unit": "d", "code": "d"}))
         );
+    }
+
+    /// A resource that 1.0.4 could read maps to the relative 1.0.4 stored. The expected values are
+    /// 1.0.4's: an age in years rounds (onset 42.8 is 43, a range from 59.6 is 60, death at 80.5 is
+    /// 81, at 79.6 is 80), and the deceased flag is what the resource states, whatever a condition
+    /// says about contributing to death. A contributedToDeath that is not a boolean is ignored.
+    #[test]
+    fn a_resource_without_this_release_s_fields_maps_as_in_1_0_4() {
+        let mi = json!({"coding": [{"system": SNOMED, "code": "22298006"}]});
+        let cases = [
+            (
+                json!({"relationship": {"coding": [{"system": family::ROLE_CODE, "code": "FTH"}]},
+                       "condition": [{"code": mi, "onsetAge": {"value": 42.8, "unit": "a"},
+                                      "contributedToDeath": true}]}),
+                (None, false, None, vec![(Some(43), false)]),
+            ),
+            (
+                json!({"relationship": {"coding": [{"system": family::ROLE_CODE, "code": "MTH"}]},
+                       "deceasedAge": {"value": 80.5, "code": "a"},
+                       "condition": [{"code": {"text": "Fictional condition"},
+                                      "onsetRange": {"low": {"value": 59.6, "unit": "a"}}}]}),
+                (None, true, Some(81), vec![(Some(60), true)]),
+            ),
+            (
+                json!({"relationship": {"coding": [{"system": family::ROLE_CODE, "code": "BRO"}]},
+                       "deceasedBoolean": false,
+                       "condition": [{"code": mi, "onsetAge": {"value": 51.5, "code": "a"},
+                                      "contributedToDeath": "yes"}]}),
+                (None, false, None, vec![(Some(52), false)]),
+            ),
+            (
+                json!({"relationship": {"coding": [{"system": family::ROLE_CODE, "code": "MGRMTH"}]},
+                       "bornDate": "1940-05-01", "deceasedAge": {"value": 79.6, "unit": "yr"}}),
+                (Some(1940), true, Some(80), vec![]),
+            ),
+        ];
+        for (mut resource, v1_0_4) in cases {
+            resource["resourceType"] = json!("FamilyMemberHistory");
+            resource["status"] = json!("completed");
+            let Mapped::Family { member, .. } = family_member_history(&resource, Uuid::nil()) else {
+                panic!("not mapped: {resource}");
+            };
+            let onsets: Vec<_> = member
+                .conditions
+                .iter()
+                .map(|c| (c.onset_age, c.onset_approx))
+                .collect();
+            assert_eq!(
+                (member.born_year, member.deceased, member.death_age, onsets),
+                v1_0_4,
+                "{resource}"
+            );
+        }
     }
 
     /// A coded condition's detail comes from its note when the text is the kind's own name (our

@@ -164,7 +164,7 @@ async fn a_relative_imported_before_the_upgrade_stays_local_and_matches_later_co
     let all = embedded()?;
     let released: Vec<_> = all
         .iter()
-        .filter(|m| !RELEASE_MIGRATIONS.contains(&m.version))
+        .filter(|m| m.version <= 1391 && !RELEASE_MIGRATIONS.contains(&m.version))
         .cloned()
         .collect();
     assert_eq!(released.last().map(|m| m.version), Some(1391));
@@ -232,7 +232,9 @@ async fn a_relative_imported_before_the_upgrade_stays_local_and_matches_later_co
     tx.commit().await?;
 
     let applied = migrate(&db.pool, &all).await?;
-    assert_eq!(applied, RELEASE_MIGRATIONS);
+    // A later release may add migrations above 1391; up to 1391, the upgrade applies exactly these.
+    let up_to_1391: Vec<_> = applied.iter().copied().filter(|v| *v <= 1391).collect();
+    assert_eq!(up_to_1391, RELEASE_MIGRATIONS);
 
     let mut tx = db.pool.begin().await?;
     let shared = async |tx: &mut sqlx::PgConnection| -> anyhow::Result<(i64, i64, i64)> {
@@ -274,8 +276,8 @@ async fn a_relative_imported_before_the_upgrade_stays_local_and_matches_later_co
     let [replacement] = accepted.as_slice() else {
         anyhow::bail!("expected one relative, got {accepted:?}");
     };
-    let (status, ancestor, died): (String, Option<Uuid>, Value) = sqlx::query_as(
-        "select old.status, new.ancestor_id, new.fhir->'deceasedDate'
+    let (status, profile_id, current, ancestor, died): (String, Uuid, String, Option<Uuid>, Value) = sqlx::query_as(
+        "select old.status, new.profile_id, new.status, new.ancestor_id, new.fhir->'deceasedDate'
          from family_member old, family_member new where old.id = $1 and new.id = $2",
     )
     .bind(row)
@@ -283,8 +285,8 @@ async fn a_relative_imported_before_the_upgrade_stays_local_and_matches_later_co
     .fetch_one(&mut *tx)
     .await?;
     assert_eq!(
-        (status.as_str(), ancestor, died),
-        ("superseded", None, json!("1960")),
+        (status.as_str(), profile_id, current.as_str(), ancestor, died),
+        ("superseded", alex, "current", None, json!("1960")),
         "the approved copy replaces the legacy relative on Alex's profile"
     );
     assert_eq!(shared(&mut tx).await?, (0, 0, 0), "nothing became shared");

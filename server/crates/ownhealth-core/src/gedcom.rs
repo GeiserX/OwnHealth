@@ -948,7 +948,10 @@ fn take<K: Ord>(counts: &mut BTreeMap<K, usize>, k: &K) -> bool {
     }
 }
 
-/// The member a proposal's payload describes.
+/// The member a proposal's payload describes. A proposal is checked when it is queued, and a
+/// proposal queued before 1.1 was checked without comparing its death age with the years since
+/// birth, so the payload is read under those checks: one queued now passed the stricter check
+/// already, and the years since birth only grow.
 fn member_from(profile_id: Uuid, p: &Value) -> Result<MemberIn> {
     let bad = || Error::Review("this family proposal is not readable".into());
     let relationship = p.get("relationship").and_then(Value::as_str).ok_or_else(bad)?;
@@ -963,6 +966,7 @@ fn member_from(profile_id: Uuid, p: &Value) -> Result<MemberIn> {
         .get("death_age")
         .and_then(Value::as_i64)
         .and_then(|a| i32::try_from(a).ok());
+    m.queued_before_dates = true;
     m.normalized()
 }
 

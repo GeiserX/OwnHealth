@@ -250,6 +250,38 @@ async fn a_tree_proposes_each_relative_once_and_accept_adds_one_while_dismiss_ad
     Ok(())
 }
 
+/// A proposal queued by a release before 1.1 was checked without comparing its death age with the
+/// years since birth. It is still accepted as it is, with the age it was queued with.
+#[tokio::test]
+async fn a_proposal_queued_before_this_release_is_accepted_as_it_was_checked() -> R {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let id = create_item(
+        &mut *a.rt.pool.acquire().await?,
+        &ReviewItemIn {
+            kind: ownhealth_core::gedcom::KIND.into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(alex),
+            payload: json!({
+                "source": "gedcom", "version": "5.5.1", "relationship": "FTH", "label": {"en": "father"},
+                "sex_at_birth": "male", "born_year": 2000, "deceased": true, "death_age": 100,
+            }),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    let (s, v) = post(&a, "alex", &format!("/review/{id}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let rows = family::list(&mut *a.rt.pool.acquire().await?, alex, true).await?;
+    let father = rows
+        .iter()
+        .find(|m| m.relationship == "FTH" && m.born_year == Some(2000))
+        .expect("the accepted father");
+    assert_eq!((father.death_age, father.deceased), (Some(100), true));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_gedcom_7_file_in_the_maximal70_shape_parses_and_proposes() -> R {
     let a = app().await?;

@@ -189,15 +189,22 @@ pub async fn create(
 }
 
 /// Refuse to make a local relative shared when it came from an imported file or still has profile
-/// documents attached.
+/// documents attached. A relative came from a file when any version in its correction chain on this
+/// profile did. A local correction gives the new version a person's or an agent's source, but the
+/// relative is still the one the file sent.
 pub async fn ensure_promotion_preserves_documents(
     conn: &mut PgConnection,
     member: Uuid,
     permission: &Permission,
 ) -> Result<()> {
     let imported: bool = sqlx::query_scalar(
-        "select exists (select 1 from family_member m join src s on s.id = m.src_id
-         where m.id = $1 and s.kind = 'fhir_import')",
+        "with recursive chain (id, profile_id, src_id, supersedes) as (
+             select id, profile_id, src_id, supersedes from family_member where id = $1
+             union
+             select p.id, p.profile_id, p.src_id, p.supersedes
+             from family_member p join chain c on p.id = c.supersedes and p.profile_id = c.profile_id
+         )
+         select exists (select 1 from chain c join src s on s.id = c.src_id where s.kind = 'fhir_import')",
     )
     .bind(member)
     .fetch_one(&mut *conn)
