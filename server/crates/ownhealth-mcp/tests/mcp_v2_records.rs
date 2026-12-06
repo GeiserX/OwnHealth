@@ -1695,3 +1695,88 @@ async fn a_date_only_correction_updates_an_outdated_unmapped_alias_group() -> R 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_date_only_correction_refreshes_full_derived_identity_after_mapping_change() -> R {
+    use ownhealth_core::observations::get_observation;
+    use ownhealth_normalize::{AliasIn, add_alias};
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
+    tx.commit().await?;
+
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    sqlx::query("update document set provider_name = 'LabNorte' where id = $1")
+        .bind(document)
+        .execute(&w.db.pool)
+        .await?;
+
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "document_id": document,
+            "printed_name": "Coles LDL hoja",
+            "printed_value": "110",
+            "value_num": "110",
+            "printed_unit": "mg/dL",
+            "unit_ucum": null,
+            "value_canonical": null,
+            "unit_canonical": null,
+            "loinc": null,
+            "derivation_version": "0",
+            "alias_group": "coles_ldl_hoja@labnorte",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    {
+        let mut conn = w.conn().await?;
+        add_alias(
+            &mut conn,
+            &AliasIn {
+                household_id: w.family.household_id,
+                alias: "Coles LDL hoja",
+                alias_group: "ldl_c",
+                lang: None,
+                added_by: Some(w.user("alex")),
+                unit: None,
+                specimen: None,
+                loinc: Some("13457-7"),
+            },
+        )
+        .await?;
+    }
+
+    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2026-05-02"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+
+    assert_eq!(saved.alias_group, "ldl_c");
+    assert_eq!(saved.loinc.as_deref(), Some("13457-7"));
+    assert_eq!(saved.unit_ucum.as_deref(), Some("mg/dL"));
+    assert!(
+        saved.value_canonical.is_some(),
+        "expected value_canonical to be populated after mapping change"
+    );
+    assert!(
+        saved.unit_canonical.is_some(),
+        "expected unit_canonical to be populated after mapping change"
+    );
+    assert_eq!(saved.derivation_version, ownhealth_normalize::derivation_version());
+
+    let mut tx = w.db.pool.begin().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
+        0
+    );
+    Ok(())
+}

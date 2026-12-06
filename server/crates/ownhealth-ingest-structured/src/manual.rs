@@ -383,12 +383,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         .or_else(|| input.previous.map(|row| row.category.as_str()))
         .unwrap_or("laboratory")
         .to_string();
-    let loinc = input
-        .loinc
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .or(derived.loinc);
-
+    let derived_identity = normalize::DerivedIdentity::from_derived(&derived);
     let mut obs = ObservationIn {
         profile_id: input.profile_id,
         category,
@@ -402,18 +397,18 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         value_cmp: value_cmp.map(String::from),
         value_text,
         value_code: text_code.map(String::from),
-        method: derived.method,
+        method: None,
         ref_low: if is_text_result { None } else { stored_low },
         ref_high: if is_text_result { None } else { stored_high },
         ref_applies: stored_applies,
-        specimen: derived.specimen,
-        loinc,
-        alias_group: derived.alias_group,
-        unit_ucum: if is_text_result { None } else { derived.unit_ucum },
-        value_canonical: if is_text_result { None } else { derived.value_canonical },
-        unit_canonical: if is_text_result { None } else { derived.unit_canonical },
+        specimen: None,
+        loinc: None,
+        alias_group: String::new(),
+        unit_ucum: None,
+        value_canonical: None,
+        unit_canonical: None,
         interpretation: derived.interpretation,
-        derivation_version: normalize::derivation_version(),
+        derivation_version: String::new(),
         effective_at: input.effective_at,
         // a correction stays on the report it corrects, with its sensitivity, as correct_observation
         // keeps them: rederive reads the range in that report's language
@@ -423,6 +418,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         sensitivity: input.previous.map(|p| p.sensitivity.clone()).unwrap_or_default(),
         fhir: None,
     };
+    normalize::apply_derived_identity(&mut obs, &derived_identity, input.loinc, is_text_result);
 
     if let Some(code) = input.value_code {
         obs.value_code = Some(code.into());

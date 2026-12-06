@@ -2977,7 +2977,20 @@ async fn family_members_page_batches_evidence_and_preserves_order_across_pages()
         .await?;
     let agent = w.connect(&token).await?;
 
-    let table_scans = |pool: sqlx::PgPool| async move {
+    // PostgreSQL 15+ defers per-backend table-stat flushes for up to 1000 ms after a backend's
+    // previous flush (PGSTAT_MIN_INTERVAL). Sleeping >1.1 s, acquiring every open connection in the
+    // shared pool at once, and running a trivial statement on each forces every backend to flush
+    // its pending stats before pg_stat_clear_snapshot() reads the counters.
+    let flush_and_read_table_scans = |pool: sqlx::PgPool| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+        let count = pool.size().max(1) as usize;
+        let mut conns = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut conn = pool.acquire().await?;
+            sqlx::query("select 1").execute(&mut *conn).await?;
+            conns.push(conn);
+        }
+        drop(conns);
         let mut conn = pool.acquire().await?;
         sqlx::query("select pg_stat_clear_snapshot()")
             .execute(&mut *conn)
@@ -2995,11 +3008,13 @@ async fn family_members_page_batches_evidence_and_preserves_order_across_pages()
         Ok::<(i64, i64), anyhow::Error>((anc, loc))
     };
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let (anc_before, loc_before) = table_scans(w.db.pool.clone()).await?;
+    // Walk all pages with limit=6 (at least 3 pages across 16+ relatives).
+    let (anc_before, loc_before) = flush_and_read_table_scans(w.db.pool.clone()).await?;
     let mut paged_items = Vec::new();
     let mut cursor: Option<Value> = None;
     let mut page_num = 0usize;
+    let mut expected_anc_scans = 0i64;
+    let mut expected_loc_scans = 0i64;
     loop {
         page_num += 1;
         let mut args = json!({"profile": "alex", "limit": 6});
@@ -3008,35 +3023,35 @@ async fn family_members_page_batches_evidence_and_preserves_order_across_pages()
         }
         let page = family_view(&agent, args).await?;
         let items = page["data"]["items"].as_array().context("page items")?;
+        if items.iter().any(|item| item["fields"]["shared"] == true) {
+            expected_anc_scans += 1;
+            // the shared links' own profile documents load in one batch of their own
+            expected_loc_scans += 1;
+        }
+        if items.iter().any(|item| item["fields"]["shared"] != true) {
+            expected_loc_scans += 1;
+        }
         paged_items.extend(items.iter().cloned());
         if page["next_cursor"].is_null() {
             break;
         }
         cursor = Some(page["next_cursor"].clone());
     }
-    // PostgreSQL flushes per-backend pg_stat_user_tables counters at least every 500 ms.
-    let mut total_anc_scans = 0i64;
-    let mut total_loc_scans = 0i64;
-    for _ in 0..40 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let (anc_after, loc_after) = table_scans(w.db.pool.clone()).await?;
-        total_anc_scans = anc_after - anc_before;
-        total_loc_scans = loc_after - loc_before;
-        if total_anc_scans > 0 && total_loc_scans > 0 {
-            break;
-        }
-    }
-    eprintln!("total across {page_num} pages: anc_scans={total_anc_scans}, loc_scans={total_loc_scans}");
-    assert!(page_num >= 3, "expected at least 3 pages, got {page_num}");
-    assert!(
-        (1..=page_num as i64).contains(&total_anc_scans),
-        "expected 1..={page_num} batched scans on family_ancestor_document, got {total_anc_scans}"
+    let (anc_after, loc_after) = flush_and_read_table_scans(w.db.pool.clone()).await?;
+    let total_anc_scans = anc_after - anc_before;
+    let total_loc_scans = loc_after - loc_before;
+    eprintln!(
+        "total across {page_num} pages: anc_scans={total_anc_scans} (expected {expected_anc_scans}), loc_scans={total_loc_scans} (expected {expected_loc_scans})"
     );
-    // per page, one batch for local relatives and one for shared links' own profile documents
-    assert!(
-        (1..=2 * page_num as i64).contains(&total_loc_scans),
-        "expected 1..={} batched scans on family_member_document, got {total_loc_scans}",
-        2 * page_num
+    assert!(page_num >= 3, "expected at least 3 pages, got {page_num}");
+    assert!(expected_anc_scans >= 2 && expected_loc_scans >= 2);
+    assert_eq!(
+        total_anc_scans, expected_anc_scans,
+        "expected exactly {expected_anc_scans} batched scans on family_ancestor_document, got {total_anc_scans}"
+    );
+    assert_eq!(
+        total_loc_scans, expected_loc_scans,
+        "expected exactly {expected_loc_scans} batched scans on family_member_document, got {total_loc_scans}"
     );
 
     // Compare against large-page output (following next_cursor on byte-budget trim)
