@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use ownhealth_core::Error;
 use ownhealth_core::access::{self, Permission, Principal, effective_permission};
 use ownhealth_core::documents::{document_is_sensitive, file_opens};
-use ownhealth_core::provenance::{FACT_TABLES, ResolvedSrc, resolve_src};
+use ownhealth_core::provenance::{FACT_TABLES, ResolvedSrc, SUPERSEDABLE_FACT_TABLES, resolve_src};
 use ownhealth_core::pyjson::{py_date, row_to_json};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
@@ -272,11 +272,15 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
         let status = fact.get("status").and_then(Value::as_str).unwrap_or_default();
         let mut successor_hidden = false;
         if status == "superseded" {
-            let sql = format!("select src_id from {table} where supersedes = $1");
-            let by: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(sql))
-                .bind(fid)
-                .fetch_optional(&mut *call.conn)
-                .await?;
+            let by: Option<Option<String>> = if SUPERSEDABLE_FACT_TABLES.contains(&table) {
+                let sql = format!("select src_id from {table} where supersedes = $1");
+                sqlx::query_scalar(AssertSqlSafe(sql))
+                    .bind(fid)
+                    .fetch_optional(&mut *call.conn)
+                    .await?
+            } else {
+                None
+            };
             match by {
                 None => {
                     data.insert("superseded_by".into(), Value::Null);

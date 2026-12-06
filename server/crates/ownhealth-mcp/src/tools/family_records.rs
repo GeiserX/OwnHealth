@@ -505,27 +505,44 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 let after = <(i32, String)>::deserialize(cursor).map_err(|_| v2::bad_cursor())?;
                 keyed.retain(|(key, _)| *key > after);
             }
+            let limit = v2::collection_limit(&call.args);
             keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-            keyed.truncate(v2::collection_limit(&call.args).saturating_add(1));
-            let mut items = Vec::with_capacity(keyed.len());
-            for (key, row) in keyed {
-                let id = row.member.id;
-                let version = member_version(&secret, call.principal, &row.member);
-                let documents = if row
+            keyed.truncate(limit.saturating_add(1));
+            let mut ancestor_ids = Vec::new();
+            let mut local_ids = Vec::new();
+            for (_, row) in keyed.iter().take(limit) {
+                if row
                     .member
                     .linked_profile_id
                     .is_none_or(|id| linked_handles.contains_key(&id))
                 {
                     match row.member.ancestor_id {
-                        Some(ancestor) => {
-                            ancestors::documents(&mut *call.conn, ancestor, include_sensitive, Some(cutoff)).await?
-                        }
-                        None => family::visible_documents(&mut *call.conn, &perm, id).await?,
+                        Some(ancestor) => ancestor_ids.push(ancestor),
+                        None => local_ids.push(row.member.id),
+                    }
+                }
+            }
+            let ancestor_docs =
+                ancestors::documents_for(&mut *call.conn, &ancestor_ids, include_sensitive, Some(cutoff)).await?;
+            let local_docs = family::visible_documents_for(&mut *call.conn, &perm, &local_ids).await?;
+            let mut items = Vec::with_capacity(keyed.len());
+            for (idx, (key, row)) in keyed.into_iter().enumerate() {
+                let id = row.member.id;
+                let version = member_version(&secret, call.principal, &row.member);
+                let documents = if idx < limit
+                    && row
+                        .member
+                        .linked_profile_id
+                        .is_none_or(|id| linked_handles.contains_key(&id))
+                {
+                    match row.member.ancestor_id {
+                        Some(ancestor) => ancestor_docs.get(&ancestor).map(Vec::as_slice).unwrap_or(&[]),
+                        None => local_docs.get(&id).map(Vec::as_slice).unwrap_or(&[]),
                     }
                 } else {
-                    Vec::new()
+                    &[]
                 };
-                let item = member_view(row, &key.1, version, call, &linked_handles, &documents)?;
+                let item = member_view(row, &key.1, version, call, &linked_handles, documents)?;
                 backing.insert(key.1.clone(), id);
                 items.push((key, item));
             }

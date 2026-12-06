@@ -423,19 +423,32 @@ async fn fill_documents(conn: &mut PgConnection, perm: &Permission, row: &mut Sh
     fill_all_documents(conn, perm, std::slice::from_mut(row)).await
 }
 
-/// Local members' files load in one batch; a shared ancestor's come from its own store.
+/// Local members' files and shared ancestors' files each load in one batch.
 async fn fill_all_documents(conn: &mut PgConnection, perm: &Permission, rows: &mut [Shown]) -> Result<(), ApiError> {
     let local: Vec<Uuid> = rows
         .iter()
         .filter(|row| row.member.ancestor_id.is_none() && documents_shown(perm, row))
         .map(|row| row.member.id)
         .collect();
+    let shared: Vec<Uuid> = if perm.own_scopes.contains("read:records") {
+        rows.iter()
+            .filter(|row| documents_shown(perm, row))
+            .filter_map(|row| row.member.ancestor_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut local = family::visible_documents_for(&mut *conn, perm, &local).await?;
+    let shared = ancestors::documents_for(
+        &mut *conn,
+        &shared,
+        perm.own_only().may_read_sensitive("read:records"),
+        None,
+    )
+    .await?;
     for row in rows.iter_mut().filter(|row| documents_shown(perm, row)) {
         row.documents = match row.member.ancestor_id {
-            Some(id) if perm.own_scopes.contains("read:records") => {
-                ancestors::documents(&mut *conn, id, perm.own_only().may_read_sensitive("read:records"), None).await?
-            }
+            Some(id) if perm.own_scopes.contains("read:records") => shared.get(&id).cloned().unwrap_or_default(),
             Some(_) => Vec::new(),
             None => local.remove(&row.member.id).unwrap_or_default(),
         };

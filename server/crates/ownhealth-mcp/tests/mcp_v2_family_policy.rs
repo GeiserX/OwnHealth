@@ -2773,3 +2773,150 @@ async fn a_shared_relative_made_sensitive_during_a_paged_read_is_left_out() -> R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn family_members_page_batches_evidence_and_preserves_order_across_pages() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let user = w.user("alex");
+
+    // 8 shared ancestors (each with 2 visible docs; one also has a sensitive doc)
+    for i in 0..8 {
+        let member = shared_for_test(&w, "GGRFTH").await?;
+        let ancestor = member.ancestor_id.context("ancestor")?;
+        for j in 0..2 {
+            sqlx::query(
+                "insert into family_ancestor_document (ancestor_id, uploaded_by, blob_sha256, mime, size_bytes, filename, attached_at, sensitivity)
+                 select $1, $2, blob_sha256, mime, size_bytes, $4, clock_timestamp(), false from document where id = $3",
+            )
+            .bind(ancestor)
+            .bind(user)
+            .bind(w.doc_id)
+            .bind(format!("synth-anc-{i}-{j}.pdf"))
+            .execute(&w.db.pool)
+            .await?;
+        }
+        if i == 0 {
+            sqlx::query(
+                "insert into family_ancestor_document (ancestor_id, uploaded_by, blob_sha256, mime, size_bytes, filename, attached_at, sensitivity)
+                 select $1, $2, blob_sha256, mime, size_bytes, 'synth-anc-sensitive.pdf', clock_timestamp(), true from document where id = $3",
+            )
+            .bind(ancestor)
+            .bind(user)
+            .bind(w.doc_id)
+            .execute(&w.db.pool)
+            .await?;
+        }
+    }
+
+    // 8 local relatives (each linked to Alex's synthetic document)
+    for _ in 0..8 {
+        let mut m = MemberIn::new(alex, "MAUNT");
+        m.notes = Some("Synthetic local relative".into());
+        let mut conn = w.conn().await?;
+        let added = family::add(&mut conn, &m, &manual_src(alex), "person", None, None).await?;
+        sqlx::query("insert into family_member_document values ($1, $2)")
+            .bind(added.id)
+            .bind(w.doc_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    let token = w
+        .token(Tok {
+            scopes: scopes(&["read:records"]),
+            ..Tok::default()
+        })
+        .await?;
+    let agent = w.connect(&token).await?;
+
+    let table_scans = |pool: sqlx::PgPool| async move {
+        let mut conn = pool.acquire().await?;
+        sqlx::query("select pg_stat_clear_snapshot()")
+            .execute(&mut *conn)
+            .await?;
+        let anc: i64 = sqlx::query_scalar(
+            "select coalesce(seq_scan, 0) + coalesce(idx_scan, 0) from pg_stat_user_tables where relname = 'family_ancestor_document'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        let loc: i64 = sqlx::query_scalar(
+            "select coalesce(seq_scan, 0) + coalesce(idx_scan, 0) from pg_stat_user_tables where relname = 'family_member_document'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok::<(i64, i64), anyhow::Error>((anc, loc))
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (anc_before, loc_before) = table_scans(w.db.pool.clone()).await?;
+    let mut paged_items = Vec::new();
+    let mut cursor: Option<Value> = None;
+    let mut page_num = 0usize;
+    loop {
+        page_num += 1;
+        let mut args = json!({"profile": "alex", "limit": 6});
+        if let Some(c) = &cursor {
+            args["cursor"] = c.clone();
+        }
+        let page = family_view(&agent, args).await?;
+        let items = page["data"]["items"].as_array().context("page items")?;
+        paged_items.extend(items.iter().cloned());
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        cursor = Some(page["next_cursor"].clone());
+    }
+    // PostgreSQL flushes per-backend pg_stat_user_tables counters at least every 500 ms.
+    let mut total_anc_scans = 0i64;
+    let mut total_loc_scans = 0i64;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (anc_after, loc_after) = table_scans(w.db.pool.clone()).await?;
+        total_anc_scans = anc_after - anc_before;
+        total_loc_scans = loc_after - loc_before;
+        if total_anc_scans > 0 && total_loc_scans > 0 {
+            break;
+        }
+    }
+    eprintln!("total across {page_num} pages: anc_scans={total_anc_scans}, loc_scans={total_loc_scans}");
+    assert!(page_num >= 3, "expected at least 3 pages, got {page_num}");
+    assert!(
+        (1..=page_num as i64).contains(&total_anc_scans),
+        "expected 1..={page_num} batched scans on family_ancestor_document, got {total_anc_scans}"
+    );
+    assert!(
+        (1..=page_num as i64).contains(&total_loc_scans),
+        "expected 1..={page_num} batched scans on family_member_document, got {total_loc_scans}"
+    );
+
+    // Compare against large-page output (following next_cursor on byte-budget trim)
+    let mut expected_items = Vec::new();
+    let mut ref_cursor: Option<Value> = None;
+    loop {
+        let mut args = json!({"profile": "alex", "limit": 50});
+        if let Some(c) = &ref_cursor {
+            args["cursor"] = c.clone();
+        }
+        let p = family_view(&agent, args).await?;
+        assert!(
+            !p.to_string().contains("synth-anc-sensitive.pdf"),
+            "sensitive ancestor evidence must stay hidden"
+        );
+        expected_items.extend(p["data"]["items"].as_array().context("all items")?.iter().cloned());
+        if p["next_cursor"].is_null() {
+            break;
+        }
+        ref_cursor = Some(p["next_cursor"].clone());
+    }
+    assert!(
+        expected_items.len() >= 16,
+        "expected >= 16 relatives, got {}",
+        expected_items.len()
+    );
+    assert_eq!(
+        paged_items, expected_items,
+        "paged items and ordering must match unpaged output identically"
+    );
+    Ok(())
+}

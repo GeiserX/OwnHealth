@@ -21,7 +21,7 @@ use ownhealth_core::audit::{AuditEvent, write_audit_at};
 use ownhealth_core::documents::{
     document_is_sensitive, document_profile_scope, file_opens, files_open, http_genome_document_refusal,
 };
-use ownhealth_core::provenance::{ResolvedSrc, resolve_sources};
+use ownhealth_core::provenance::{ResolvedSrc, SUPERSEDABLE_FACT_TABLES, resolve_sources};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::gate::{self, Why};
 use serde_json::{Map, Value, json};
@@ -155,24 +155,6 @@ async fn profiles(State(rt): State<Runtime>, caller: crate::Caller) -> Result<Js
     tx.commit().await?;
     Ok(Json(Value::Array(summaries(&perms, &caller.0, aom))))
 }
-
-const SUPERSEDABLE_FACT_TABLES: [&str; 15] = [
-    "observation",
-    "condition",
-    "medication_statement",
-    "allergy",
-    "immunization",
-    "procedure",
-    "encounter",
-    "genome_finding",
-    "note",
-    "family_member",
-    "family_edge",
-    "care_directive",
-    "cycle_entry",
-    "appointment",
-    "supplement_plan",
-];
 
 fn unknown_source() -> Fail {
     Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown source."))

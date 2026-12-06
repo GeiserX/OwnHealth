@@ -50,6 +50,25 @@ pub const FACT_TABLES: [&str; 17] = [
     "cycle_entry",
 ];
 
+/// The subset of [`FACT_TABLES`] that carry a `supersedes` column.
+pub const SUPERSEDABLE_FACT_TABLES: [&str; 15] = [
+    "observation",
+    "condition",
+    "medication_statement",
+    "allergy",
+    "immunization",
+    "procedure",
+    "encounter",
+    "genome_finding",
+    "note",
+    "family_member",
+    "family_edge",
+    "care_directive",
+    "cycle_entry",
+    "appointment",
+    "supplement_plan",
+];
+
 fn system() -> String {
     "system".into()
 }

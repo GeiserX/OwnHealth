@@ -1326,7 +1326,7 @@ pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: 
 }
 
 /// A document's label is shown only on the same terms as its file.
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct FamilyDocument {
     pub id: Uuid,
     pub filename: Option<String>,
