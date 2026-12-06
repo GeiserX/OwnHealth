@@ -1918,3 +1918,128 @@ async fn signed_cards_match_only_their_own_signer_and_unsigned_files_stay_separa
     assert_eq!(supersedes(&mut tx, update.document_id).await?, vec![json!(original)]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_fresh_signed_card_matches_a_manual_visit_after_retraction() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, list_records, supersede_record};
+    use ownhealth_core::review;
+    use ownhealth_ingest_structured::retract::retract_document_facts;
+    use sqlx::Connection as _;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let user = fam.user("alex");
+    let key = test_key(7);
+    let (port, _) = serve(vec![(
+        "/.well-known/jwks.json".into(),
+        json!({"keys": [key.jwk]}).to_string(),
+    )])
+    .await?;
+
+    let visit_bundle = |end: &str| {
+        let mut bundle = condition_card("active");
+        bundle["entry"][1]["resource"] = json!({
+            "resourceType": "Encounter", "id": "synthetic-visit", "status": "finished",
+            "class": {"code": "AMB", "display": "Ambulatory"},
+            "subject": {"reference": "resource:0"},
+            "period": {"start": "2026-05-12T07:00:00Z", "end": end}
+        });
+        bundle
+    };
+    let signed = |issued, end| {
+        format!(
+            "shc:/{}",
+            digits(&card(&key, &payload_of(ISS, issued, None, visit_bundle(end))))
+        )
+    };
+    let first = import_text(
+        &mut tx,
+        &env,
+        &profile,
+        port,
+        &signed(day(-30), "2026-05-12T08:00:00Z"),
+        None,
+    )
+    .await?;
+    assert_eq!((first.summary.accepted, first.summary.queued), (1, 0));
+    let mut original = list_records(&mut tx, "visit", profile.id, None, true).await?.remove(0);
+    let id = serde_json::from_value(original["id"].clone())?;
+    original.shift_remove("fhir");
+    original.insert("period_end".into(), json!("2026-05-12T08:30:00Z"));
+    let manual = supersede_record(
+        &mut tx,
+        id,
+        &RecordIn::from_json("visit", Value::Object(original))?,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        "person",
+        "corrected",
+    )
+    .await?
+    .id;
+
+    // Use the same fact retraction that runs when the document status changes.
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(first.document_id)
+        .execute(&mut *tx)
+        .await?;
+    retract_document_facts(&mut tx, first.document_id, "document retracted").await?;
+    assert!(!has_fhir_bundle_flags(&mut tx, first.document_id).await?);
+    let current = list_records(&mut tx, "visit", profile.id, None, true).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(manual));
+
+    // Identical unsigned content must still count as a separate visit after retraction.
+    let mut unsigned_import = tx.begin().await?;
+    let unsigned = serde_json::to_vec(&visit_bundle("2026-05-12T08:00:00Z"))?;
+    let doc = common::store_doc(
+        &mut unsigned_import,
+        &env.blobs,
+        &fam,
+        "alex",
+        &unsigned,
+        "unsigned.json",
+        common::JSON,
+    )
+    .await?;
+    let unsigned_summary =
+        ownhealth_ingest_structured::fhir::import_fhir(&mut unsigned_import, &env.blobs, doc).await?;
+    unsigned_import.rollback().await?;
+
+    let fixed_end = "2026-05-12T09:00:00Z";
+    let correction = import_text(&mut tx, &env, &profile, port, &signed(day(-20), fixed_end), None).await?;
+    assert_ne!(correction.document_id, first.document_id);
+    let current = list_records(&mut tx, "visit", profile.id, None, true).await?;
+    assert_eq!(current.len(), 1, "a fresh card made a duplicate visit");
+    assert_eq!((correction.summary.accepted, correction.summary.queued), (0, 1));
+    assert_eq!(supersedes(&mut tx, correction.document_id).await?, vec![json!(manual)]);
+    let item = review::list_items(
+        &mut tx,
+        &review::ItemQuery {
+            document_id: Some(correction.document_id),
+            status: Some("open".into()),
+            ..review::ItemQuery::default()
+        },
+    )
+    .await?
+    .remove(0);
+    let approved = review::accept(&mut tx, item.id, user, None).await?[0];
+    let current = list_records(&mut tx, "visit", profile.id, None, true).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(approved));
+    assert_eq!(current[0]["supersedes"], json!(manual));
+    assert_eq!((unsigned_summary.accepted, unsigned_summary.queued), (1, 0));
+    assert!(!has_fhir_bundle_flags(&mut tx, first.document_id).await?);
+    Ok(())
+}
+
+async fn has_fhir_bundle_flags(conn: &mut sqlx::PgConnection, doc: uuid::Uuid) -> anyhow::Result<bool> {
+    Ok(
+        sqlx::query_scalar("select flags ? 'fhir_bundles' from document where id = $1")
+            .bind(doc)
+            .fetch_one(conn)
+            .await?,
+    )
+}

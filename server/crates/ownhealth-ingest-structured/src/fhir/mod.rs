@@ -1351,7 +1351,7 @@ impl Run<'_> {
             self.summary.accepted += 1;
             return Ok(true);
         }
-        let payload = json!({
+        let mut payload = json!({
             "projection": "record",
             "record_kind": record.kind(),
             "record": record_json(record)?,
@@ -1363,6 +1363,9 @@ impl Run<'_> {
             "resource_type": e.rtype(),
             "json_pointer": e.pointer,
         });
+        if record.kind() == "visit" && previous.is_some() {
+            payload[FOLLOW_VISIT_EDITS] = json!(true);
+        }
         create_item(
             conn,
             &ReviewItemIn {
@@ -1504,6 +1507,9 @@ fn record_medicine<'a>(record: &'a RecordIn, resource: &Value) -> Option<(&'a st
     }
 }
 
+// Older items keep their saved targets, even when a later edit superseded them.
+const FOLLOW_VISIT_EDITS: &str = "follow_visit_edits";
+
 async fn held_version(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -1514,9 +1520,13 @@ async fn held_version(
     edited: bool,
 ) -> Result<Version> {
     if let Some(old) = item.payload.get("supersedes").and_then(Value::as_str) {
-        return Ok(Version::Changed(
-            Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?,
-        ));
+        let saved = Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?;
+        let current = if table == "encounter" && item.payload[FOLLOW_VISIT_EDITS] == true {
+            visit_correction_target(conn, item, user_id, saved).await?
+        } else {
+            saved
+        };
+        return Ok(Version::Changed(current));
     }
     let Some(resource) = received else {
         return Ok(Version::New);
@@ -1531,6 +1541,57 @@ async fn held_version(
         medicine,
     };
     reviewed_version(conn, item, user_id, &identity, edited).await
+}
+
+/// Follow only manual successors. A newer imported Encounter has its own upstream version
+/// and must get its own review decision.
+async fn visit_correction_target(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    saved: Uuid,
+) -> Result<Uuid> {
+    let conflict = || Error::Lifecycle("the visit correction target is no longer available".into());
+    let (Some(profile), Some(household)) = (item.profile_id, item.household_id) else {
+        return Err(conflict());
+    };
+    let permission = ownhealth_core::access::lock_own_permission(
+        conn,
+        &ownhealth_core::access::Principal::session(user_id, household),
+        profile,
+    )
+    .await?;
+
+    // Lock the destination row so a concurrent edit cannot branch the lineage at approval.
+    let targets: Vec<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+        "with recursive lineage(id, status) as (
+            select id, status from encounter where id = $1 and profile_id = $2
+            union all
+            select e.id, e.status from lineage l
+            join encounter e on e.supersedes = l.id and e.profile_id = $2
+            join src s on s.id = e.src_id and s.kind = 'manual'
+            where l.status = 'superseded'
+         )
+         select e.id, cardinality(e.sensitivity) > 0, s.document_id
+         from lineage l join encounter e on e.id = l.id join src s on s.id = e.src_id
+         where e.status in ('current', 'provisional') for update of e",
+    )
+    .bind(saved)
+    .bind(profile)
+    .fetch_all(&mut *conn)
+    .await?;
+    let [(target, sensitive, source)] = targets.as_slice() else {
+        return Err(conflict());
+    };
+    if !permission.has("read:records") || *sensitive && !permission.may_read_sensitive("read:records") {
+        return Err(conflict());
+    }
+    if let Some(source) = source
+        && !ownhealth_core::documents::file_opens(conn, &permission, *source).await?
+    {
+        return Err(conflict());
+    }
+    Ok(*target)
 }
 
 /// A held record becomes a record (a correction when it changed upstream). A resource we do not
