@@ -544,10 +544,11 @@ async fn family_vital_details_and_sources_round_trip_through_a_profile_archive()
     Ok(())
 }
 
-/// An archive that exported a shared relative carries the shared tag, and importing it gives the
-/// selected profile its own relative, as in v1.0.4: nothing becomes shared.
+/// An archive that exported a shared relative carries the shared tag, and importing it into another
+/// household restores the relative as a shared relative there (#305). The tag names an ancestor of
+/// the first household, which the import never touches.
 #[tokio::test]
-async fn tagged_fhir_import_restores_a_local_record_in_the_selected_household() -> anyhow::Result<()> {
+async fn tagged_fhir_import_restores_a_shared_relative_in_the_selected_household() -> anyhow::Result<()> {
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
     let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
@@ -557,7 +558,7 @@ async fn tagged_fhir_import_restores_a_local_record_in_the_selected_household() 
     let mut member = MemberIn::new(alex, "GGRPRN");
     member.death_date = Some("1943".into());
     member.notes = Some("Willow Sound registry reference WS-8.".into());
-    family::ancestors::create(
+    let original = family::ancestors::create(
         &mut c,
         &member,
         &SrcRef::New(SrcIn::manual(None)),
@@ -565,6 +566,7 @@ async fn tagged_fhir_import_restores_a_local_record_in_the_selected_household() 
         Some(demo.user("alex")),
     )
     .await?;
+    let original_ancestor = family::get(&mut c, original.id).await?.and_then(|m| m.ancestor_id);
     drop(c);
     let (patient, relatives) = export_family(&db, &blobs, alex).await?;
     let tags = lines(&relatives)?[0]["meta"]["tag"].clone();
@@ -587,16 +589,27 @@ async fn tagged_fhir_import_restores_a_local_record_in_the_selected_household() 
     assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
     let rows = family::list(&mut c, restored, true).await?;
     assert_eq!(rows.len(), 1);
-    assert!(
-        rows[0].ancestor_id.is_none(),
-        "the imported relative stays on the restored profile"
+    let restored_ancestor = rows[0].ancestor_id.expect("the tagged relative restores as shared");
+    assert_ne!(Some(restored_ancestor), original_ancestor);
+    let household: Uuid = sqlx::query_scalar("select household_id from family_ancestor where id = $1")
+        .bind(restored_ancestor)
+        .fetch_one(&mut *c)
+        .await?;
+    let restored_household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(restored)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(
+        household, restored_household,
+        "the restored relative lives in the selected household"
     );
     assert_eq!(rows[0].notes, member.notes);
+    assert_eq!(rows[0].death_date, member.death_date);
     drop(c);
     assert_eq!(
         shared(&db).await?,
-        before,
-        "the import wrote no shared relative or revision"
+        (before.0 + 1, before.1),
+        "one new shared relative, and no revision"
     );
     Ok(())
 }
@@ -655,10 +668,10 @@ async fn a_held_fhir_update_of_a_shared_relative_is_refused() -> anyhow::Result<
     let after = family::get(&mut conn, added.id).await?.expect("shared relative");
     assert_eq!(after.notes, original.notes);
     assert_eq!(after.ancestor_revision, original.ancestor_revision);
-    let revisions: i64 = sqlx::query_scalar("select count(*) from family_ancestor_revision")
+    let authored: i64 = sqlx::query_scalar("select count(distinct change_set) from family_authored_change")
         .fetch_one(&mut *conn)
         .await?;
-    assert_eq!(revisions, 1);
+    assert_eq!(authored, 1, "only the creation's change set");
     Ok(())
 }
 

@@ -1352,9 +1352,11 @@ pub async fn assign_document(
     // gave the family history would be retracted or dismissed with nothing to bring it back: the
     // relatives it added and a family candidate still open for review.
     if kind == "import.pdf" {
+        // Relatives the card shared move with it (their observations route again on the new
+        // profile, below); its own local relatives would be lost, as in v1.0.4.
         let relatives: bool = sqlx::query_scalar(
             "select exists (select 1 from family_member fm join src s on s.id = fm.src_id \
-             where s.document_id = $1 and fm.status in ('current', 'provisional')) \
+             where s.document_id = $1 and fm.ancestor_id is null and fm.status in ('current', 'provisional')) \
              or exists (select 1 from review_item where document_id = $1 and status = 'open' \
                         and payload->>'projection' = 'family_member' and id is distinct from $2)",
         )
@@ -1383,12 +1385,18 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
+    // the file's stay on the old profile ends as a move, before its facts are withdrawn
+    ownhealth_core::family::intake::close(&mut *conn, document_id, "moved").await?;
     retract_document_facts(&mut *conn, document_id, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
+    if kind == "import.pdf" {
+        // no job reads a card's bundle again: its relatives route on the new profile now
+        ownhealth_core::family::intake::reroute_document(&mut *conn, document_id, profile_id).await?;
+    }
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, document_id, doc.profile_id, Some(profile_id)).await?;
     let key = format!("{kind}:{document_id}:{profile_id}");

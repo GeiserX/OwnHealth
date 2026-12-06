@@ -229,6 +229,7 @@ pub(crate) async fn import_fhir_for_profile(
     document_id: Uuid,
     approved_profile: Option<Uuid>,
 ) -> Result<ImportSummary> {
+    lock_family_history_of_document(&mut *conn, document_id).await?;
     let Some(doc) = crate::jobs::lock_profile_then_document(&mut *conn, document_id, approved_profile).await? else {
         let mut summary = ImportSummary::new(document_id.to_string());
         summary.reasons.insert("not_assigned_or_retracted".into(), 1);
@@ -465,9 +466,18 @@ pub(crate) async fn import_pull_with_identity(
         .await?;
     let profile_id =
         profile_id.ok_or_else(|| Error::Invalid("a pull is stored on the profile of its connection".into()))?;
+    // the pull may add shared family history, whose head every shared writer locks first
+    family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
-    let (kind, label, source_profile, issuer): (String, String, Option<Uuid>, Option<String>) =
-        sqlx::query_as("select kind, label, profile_id, config#>>'{endpoints,issuer}' from source where id = $1")
+    let (kind, label, source_profile, issuer, granted_patient): (
+        String,
+        String,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select kind, label, profile_id, config#>>'{endpoints,issuer}', config->>'patient' from source where id = $1",
+    )
             .bind(source_id)
             .fetch_optional(&mut *conn)
             .await?
@@ -510,6 +520,10 @@ pub(crate) async fn import_pull_with_identity(
         file.labelled_bundles,
         None,
         Some(pull),
+        FamilyNs::Connector {
+            base: fhir_base.clone(),
+            patient: granted_patient,
+        },
     )
     .await?;
     if tally.unprojected > 0 {
@@ -561,6 +575,57 @@ pub async fn import_resources(
         0,
         None,
         None,
+        FamilyNs::File,
+    )
+    .await?;
+    Ok((summary, identity))
+}
+
+/// Where the source streams of a file's relatives live (`docs/design/shared-ancestor-sources.md`,
+/// section 5.5): an uploaded file's `fullUrl` base, a SMART Health Card's verified signer, or a
+/// connector's authenticated server and the patient its grant names.
+#[derive(Debug, Clone, Default)]
+pub enum FamilyNs {
+    #[default]
+    File,
+    Signer(String),
+    Connector {
+        base: Option<String>,
+        patient: Option<String>,
+    },
+    /// A C-CDA document: each organizer's `id` as `urn:hl7ii:{root}:{extension}` in the entry's
+    /// `fullUrl`, under the `recordTarget` patient id (`root|extension`).
+    Ccda { patient: Option<String> },
+}
+
+/// [`import_read`] for the relatives of one SMART Health Card: their streams live under the card's
+/// verified `iss`.
+pub async fn import_read_ns(
+    conn: &mut PgConnection,
+    file: &Read,
+    profile: &Profile,
+    document_id: Uuid,
+    bundle_key: &str,
+    label: &str,
+    ns: FamilyNs,
+) -> Result<(ImportSummary, String)> {
+    // the card's verified signer also keys the import source of its other facts
+    let signer = match &ns {
+        FamilyNs::Signer(iss) => Some(iss.clone()),
+        _ => None,
+    };
+    let (summary, identity, _) = import_with(
+        conn,
+        &file.entries,
+        profile,
+        document_id,
+        bundle_key,
+        None,
+        label,
+        file.labelled_bundles,
+        signer.as_deref(),
+        None,
+        ns,
     )
     .await?;
     Ok((summary, identity))
@@ -599,6 +664,7 @@ pub(crate) async fn import_read_with_signer(
         file.labelled_bundles,
         signer,
         None,
+        FamilyNs::File,
     )
     .await?;
     Ok((summary, identity))
@@ -618,6 +684,7 @@ async fn import_with(
     labelled_bundles: i64,
     signer: Option<&str>,
     pull: Option<Pull<'_>>,
+    family_ns: FamilyNs,
 ) -> Result<(ImportSummary, String, Tally)> {
     if let Some(e) = entries
         .iter()
@@ -676,7 +743,21 @@ async fn import_with(
         }
     }
 
+    if entries.iter().any(|e| e.rtype() == "FamilyMemberHistory") {
+        // the history head comes before the profile; the entry points lock it first, this one
+        // re-takes it for callers that hold no profile lock yet
+        family::shared::lock_history_of_profile(&mut *conn, profile.id).await?;
+    }
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
+    let family_patient = match &family_ns {
+        FamilyNs::Ccda { patient } => patient.clone(),
+        FamilyNs::Connector { patient, .. } => patient
+            .clone()
+            .or_else(|| entries.iter().find(|e| e.rtype() == "Patient").and_then(|e| {
+                py::get_truthy(Some(&e.resource), "id").map(|id| py::py_str(Some(id)))
+            })),
+        _ => patient_identifier(entries),
+    };
     lock_versions(&mut *conn, profile.id).await?;
     let source = ImportSource::register(conn, document_id, bundle_key, issuer_key(entries), signer).await?;
     let mut run = Run {
@@ -693,6 +774,8 @@ async fn import_with(
         reviewed_ingest: ownhealth_core::documents::reviewed_ingest(&mut *conn, document_id).await?,
         pull,
         tally: Tally::default(),
+        family_ns,
+        family_patient,
     };
     for e in entries {
         run.one(conn, e).await?;
@@ -723,6 +806,40 @@ impl<'a> Index<'a> {
         let tail = parts[parts.len().saturating_sub(2)..].join("/");
         self.0.get(&tail).copied()
     }
+}
+
+/// Lock the history head of the document's household before its profile: an import may add shared
+/// family history (`docs/design/shared-ancestor-sources.md`, section 5.7).
+pub(crate) async fn lock_family_history_of_document(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
+    let household: Option<Uuid> = sqlx::query_scalar("select household_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(h) = household {
+        family::shared::lock_history(conn, h).await?;
+    }
+    Ok(())
+}
+
+/// The bundle's Patient identifier, `system|value`, for the streams of its relatives.
+fn patient_identifier(entries: &[Entry]) -> Option<String> {
+    let patient = entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource)?;
+    py::list(Some(patient), "identifier").into_iter().find_map(|ident| {
+        let value = py::get_truthy(Some(ident), "value")?;
+        let system = py::get_truthy(Some(ident), "system")
+            .map(|s| py::py_str(Some(s)))
+            .unwrap_or_default();
+        Some(format!("{system}|{}", py::py_str(Some(value))))
+    })
+}
+
+/// The base of an absolute `fullUrl` that ends with the resource's type and id.
+fn full_url_base(e: &Entry) -> Option<String> {
+    let url = e.full_url.as_deref()?;
+    let tail = format!("/{}/{}", e.rtype(), py::py_str(e.resource.get("id")));
+    ((url.starts_with("http://") || url.starts_with("https://")) && url.ends_with(&tail))
+        .then(|| url[..url.len() - tail.len()].trim_end_matches('/').to_string())
+        .filter(|b| !b.is_empty())
 }
 
 /// Who issued these resource ids, as a short hash, or None when the file does not say.
@@ -780,6 +897,8 @@ struct Run<'a> {
     /// Set for a connector pull: the `source_item` ledger and grouped unmapped resources.
     pull: Option<Pull<'a>>,
     tally: Tally,
+    family_ns: FamilyNs,
+    family_patient: Option<String>,
 }
 
 impl Run<'_> {
@@ -1387,6 +1506,32 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
+    /// The source stream of a relative (section 5.5), or None when a part is missing.
+    fn family_stream(&self, e: &Entry) -> Option<family::intake::Stream> {
+        use family::resolve::NsKind;
+        let patient = self.family_patient.as_deref();
+        if let FamilyNs::Ccda { .. } = &self.family_ns {
+            let (root, extension) = e
+                .full_url
+                .as_deref()
+                .and_then(|u| u.strip_prefix("urn:hl7ii:"))
+                .and_then(|u| u.split_once(':'))?;
+            return family::intake::Stream::new(NsKind::CcdaRoot, Some(root), patient, Some(extension));
+        }
+        let id = py::get_truthy(Some(&e.resource), "id").map(|id| py::py_str(Some(id)))?;
+        let resource = format!("{}/{id}", e.rtype());
+        match &self.family_ns {
+            FamilyNs::File => {
+                family::intake::Stream::new(NsKind::FhirBase, full_url_base(e).as_deref(), patient, Some(&resource))
+            }
+            FamilyNs::Signer(iss) => family::intake::Stream::new(NsKind::ShcSigner, Some(iss), patient, Some(&resource)),
+            FamilyNs::Connector { base, .. } => {
+                family::intake::Stream::new(NsKind::Connector, base.as_deref(), patient, Some(&resource))
+            }
+            FamilyNs::Ccda { .. } => None,
+        }
+    }
+
     /// A relative (v0.3): auto-accepted under the same rule as records, held in review otherwise.
     async fn family(
         &mut self,
@@ -1409,6 +1554,42 @@ impl Run<'_> {
                 &mut checks,
             )
             .await?;
+        // every relative read from a file is frozen as an observation, on the local path too
+        let obs = family::intake::store(
+            &mut *conn,
+            &family::intake::Receipt {
+                household: self.profile.household_id,
+                document: self.document_id,
+                locator: format!("{}{}", self.bundle_key, e.pointer),
+                stream: self.family_stream(e),
+                resource: &e.resource,
+                member,
+            },
+        )
+        .await?;
+        let src = self.src(reference, None);
+        // An assistant-supplied bundle holds every relative for review on the local path, as in v1.0.4.
+        let routed = if self.reviewed_ingest {
+            family::intake::Routed::Local { adopt: None }
+        } else {
+            family::intake::route(&mut *conn, &obs, self.profile.id, member, &src, skip || previous.is_some()).await?
+        };
+        let adopt = match routed {
+            family::intake::Routed::Local { adopt } => adopt,
+            family::intake::Routed::Published { .. } => {
+                self.summary.accepted += 1;
+                return Ok(true);
+            }
+            family::intake::Routed::Queued(_) => {
+                self.summary.queued += 1;
+                self.count(&["shared_relative".to_string()]);
+                return Ok(true);
+            }
+            family::intake::Routed::Replay => {
+                self.skipped("duplicate");
+                return Ok(false);
+            }
+        };
         if skip {
             self.skipped("duplicate");
             return Ok(false);
@@ -1420,9 +1601,11 @@ impl Run<'_> {
         };
         let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
-        let src = self.src(reference, None);
         if decision.auto {
-            family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
+            let added = family::add(&mut *conn, member, &SrcRef::New(src), "import", None, None).await?;
+            if let Some(ancestor) = adopt {
+                family::intake::suggest_adopt(conn, &obs, self.profile.id, added.id, ancestor).await?;
+            }
             self.summary.accepted += 1;
             return Ok(true);
         }

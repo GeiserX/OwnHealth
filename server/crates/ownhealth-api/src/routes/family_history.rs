@@ -1192,7 +1192,10 @@ fn edge_in(profile_id: Uuid, body: &Map<String, Value>) -> Result<EdgeIn, ApiErr
 
 /// Serialize graph mutations and visibility checks against concurrent member or edge writes
 /// on the same profile, matching the profile lock order used in `ownhealth_core::family`.
+/// Lock the household's family history head, then the profile: every family write takes the head
+/// before any other write lock (docs/design/shared-ancestor-sources.md, section 5.3).
 async fn lock_profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<(), ApiError> {
+    family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     sqlx::query("select 1 from profile where id = $1 for no key update")
         .bind(profile_id)
         .execute(&mut *conn)

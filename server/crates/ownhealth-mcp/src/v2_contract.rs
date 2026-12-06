@@ -230,6 +230,10 @@ pub fn returned_ids(data: &Value, key: &str, id_field: &str, ids_by_handle: &[(S
 pub(crate) struct Cursor {
     pub cutoff: DateTime<FixedOffset>,
     pub after: Value,
+    /// The household's shared family history captured by the first page, which later pages read
+    /// shared relatives at (`docs/design/shared-ancestor-sources.md`, section 5.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_history: Option<ownhealth_core::family::shared::History>,
 }
 
 fn cursor_box(secret: &str) -> Result<SecretBox> {

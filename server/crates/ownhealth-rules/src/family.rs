@@ -1344,8 +1344,10 @@ mod shared_history_tests {
         Ok(())
     }
 
+    /// A shared relative's sensitivity only grows: a later correction cannot clear it, and a
+    /// correction that adds it hides the relative from reports read without read:sensitive.
     #[tokio::test]
-    async fn report_sensitivity_applies_to_the_shared_revision_at_cutoff() -> anyhow::Result<()> {
+    async fn report_sensitivity_follows_the_shared_relative_and_never_shrinks() -> anyhow::Result<()> {
         let db = TestDb::new().await?;
         let mut conn = db.pool.acquire().await?;
         let household = ownhealth_core::demo::create_rivera_family(&mut conn, "Fenreach report fixture").await?;
@@ -1354,8 +1356,9 @@ mod shared_history_tests {
         let actor = household.user("sam");
         let owner = Principal::session(household.user("alex"), household.household_id);
         let day = ownhealth_core::access::today_utc().succ_opt().expect("next day");
-        let before = relatives(&mut conn, &owner, alex, false, day, LinkedAccess::Ordinary).await?;
         let src = SrcRef::New(SrcIn::manual(Some(actor)));
+
+        // Sensitive from the start: the report without read:sensitive leaves it out.
         let mut member = MemberIn::new(sam, "GGRFTH");
         member.deceased = true;
         member.sensitivity.push("mental_health".into());
@@ -1367,35 +1370,30 @@ mod shared_history_tests {
             .into_iter()
             .find(|row| row.ancestor_id == shared.ancestor_id)
             .expect("Alex's descendant link");
-        member.sensitivity.clear();
-        let current = ancestors::correct(&mut conn, &shared, &member, actor).await?;
-        sqlx::query("update family_ancestor_revision set recorded_at = $2 where id = $1")
-            .bind(current)
-            .bind(day_end(day) + chrono::Duration::seconds(1))
-            .execute(&mut *conn)
-            .await?;
-
         let report = relatives(&mut conn, &owner, alex, false, day, LinkedAccess::Ordinary).await?;
-        assert_eq!(
-            report.iter().map(|row| row.id).collect::<Vec<_>>(),
-            before.iter().map(|row| row.id).collect::<Vec<_>>()
-        );
+        assert!(report.iter().all(|row| row.id != link.id));
         let authorized = relatives(&mut conn, &owner, alex, true, day, LinkedAccess::Ordinary).await?;
         assert!(authorized.iter().any(|row| row.id == link.id));
-        let later = day_end(day) + chrono::Duration::seconds(2);
-        sqlx::query("update family_ancestor_revision set recorded_at = $2 where id = $1")
-            .bind(current)
-            .bind(day_end(day) - chrono::Duration::seconds(1))
-            .execute(&mut *conn)
-            .await?;
-        member.sensitivity.push("mental_health".into());
+        member.sensitivity.clear();
         let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
-        let now_sensitive = ancestors::correct(&mut conn, &shared, &member, actor).await?;
-        sqlx::query("update family_ancestor_revision set recorded_at = $2 where id = $1")
-            .bind(now_sensitive)
-            .bind(later)
-            .execute(&mut *conn)
-            .await?;
+        let cleared = ancestors::correct(&mut conn, &shared, &member, actor).await;
+        assert!(matches!(cleared, Err(ownhealth_core::Error::Invalid(_))), "{cleared:?}");
+
+        // Plain at first, sensitive after a correction: the report follows the current facts.
+        let mut plain = MemberIn::new(sam, "GGRMTH");
+        plain.deceased = true;
+        let added = ancestors::create(&mut conn, &plain, &src, "person", Some(actor)).await?;
+        let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
+        ancestors::link_descendant(&mut conn, &shared, alex, "GGRMTH", true, actor, &src).await?;
+        let link = family::list(&mut conn, alex, true)
+            .await?
+            .into_iter()
+            .find(|row| row.ancestor_id == shared.ancestor_id)
+            .expect("Alex's descendant link");
+        let report = relatives(&mut conn, &owner, alex, false, day, LinkedAccess::Ordinary).await?;
+        assert!(report.iter().any(|row| row.id == link.id));
+        plain.sensitivity.push("mental_health".into());
+        ancestors::correct(&mut conn, &shared, &plain, actor).await?;
         let report = relatives(&mut conn, &owner, alex, false, day, LinkedAccess::Ordinary).await?;
         assert!(report.iter().all(|row| row.id != link.id));
         let authorized = relatives(&mut conn, &owner, alex, true, day, LinkedAccess::Ordinary).await?;
@@ -1403,8 +1401,8 @@ mod shared_history_tests {
         Ok(())
     }
 
-    /// A pattern cites the shared revision that supplied its condition, as selected at the cutoff,
-    /// never the source of the descendant link. Another profile's revision source stays restricted.
+    /// A pattern cites the shared input that supplied its condition, as selected at the cutoff,
+    /// never the source of the descendant link. Another profile's correction source stays restricted.
     #[tokio::test]
     async fn a_pattern_cites_the_shared_revision_that_supplied_its_condition() -> anyhow::Result<()> {
         let db = TestDb::new().await?;
@@ -1426,11 +1424,14 @@ mod shared_history_tests {
             kind: "cancer_ovary".into(),
             ..family::FamilyCondition::default()
         });
-        let revision = ancestors::correct(&mut conn, &shared, &member, actor).await?;
-        let revision_src: String = sqlx::query_scalar("select src_id from family_ancestor_revision where id = $1")
-            .bind(revision)
-            .fetch_one(&mut *conn)
-            .await?;
+        // the history before the correction, for the read at that version below
+        let before_correction = family::shared::capture(&mut conn, household.household_id).await?;
+        let change_set = ancestors::correct(&mut conn, &shared, &member, actor).await?;
+        let revision_src: String =
+            sqlx::query_scalar("select distinct src_id from family_authored_change where change_set = $1")
+                .bind(change_set)
+                .fetch_one(&mut *conn)
+                .await?;
         assert_ne!(revision_src, shared.src_id);
 
         let of = |rows: Vec<Relative>, id: Uuid| rows.into_iter().find(|row| row.id == id).expect("relative");
@@ -1452,18 +1453,14 @@ mod shared_history_tests {
         assert_eq!(on_alex.conditions.len(), 1);
         assert_eq!(on_alex.src, None, "a revision from another profile is not cited there");
 
-        // Before the correction the condition is absent and the first revision cites its link.
-        sqlx::query("update family_ancestor_revision set recorded_at = $2 where id = $1")
-            .bind(revision)
-            .bind(day_end(day) + chrono::Duration::seconds(1))
-            .execute(&mut *conn)
-            .await?;
-        let before = of(
-            relatives(&mut conn, &sam_reader, sam, true, day, LinkedAccess::Ordinary).await?,
-            shared.id,
-        );
+        // At the history version before the correction the condition is absent, and the relative
+        // cites its link: the person who created it wrote no authored change with a source.
+        let sam_perm = effective_permission(&mut conn, &sam_reader, sam).await?.own_only();
+        let before = family_gate::relative(&mut conn, &sam_perm, shared.id, before_correction)
+            .await?
+            .expect("the relative at the earlier version");
         assert!(before.conditions.is_empty());
-        assert_eq!(before.src.as_deref(), Some(shared.src_id.as_str()));
+        assert_eq!(before.citation(), Some(shared.src_id.as_str()));
         Ok(())
     }
 }

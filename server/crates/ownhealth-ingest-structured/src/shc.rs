@@ -1070,6 +1070,8 @@ pub async fn store(
         bytes, filename, input, ..
     } = *received;
     let held: Vec<Value> = cards.iter().map(|c| json!({"jws": c.jws_sha})).collect();
+    // a card may add shared family history, whose head every shared writer locks first
+    ownhealth_core::family::shared::lock_history(&mut *conn, profile.household_id).await?;
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
     // one store per profile at a time, so two forms of one card sent together share a document
     sqlx::query("select pg_advisory_xact_lock(hashtext($1))")
@@ -1153,8 +1155,17 @@ pub async fn store(
         let file = fhir::read(&bundle, false)?;
         let key = format!("shc-{}", &card.jws_sha[..16]);
         let label = format!("SMART Health Card · {}", card.host);
-        let (one, who) =
-            fhir::import_read_with_signer(conn, &file, profile, document_id, &key, &label, Some(&card.iss)).await?;
+        // each card's relatives live under its own verified signer, never the document's flags
+        let (one, who) = fhir::import_read_ns(
+            &mut *conn,
+            &file,
+            profile,
+            document_id,
+            &key,
+            &label,
+            fhir::FamilyNs::Signer(card.iss.clone()),
+        )
+        .await?;
         summary.accepted += one.accepted;
         summary.queued += one.queued;
         summary.skipped += one.skipped;

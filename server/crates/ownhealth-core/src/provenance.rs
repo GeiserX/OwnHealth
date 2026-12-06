@@ -370,18 +370,44 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
             }
         }
     }
-    // A revision source describes the link present when the correction was made. A later relink
-    // has its own provenance and is never part of that historical source.
+    // A shared relative's source describes the link present when its input was made: a retained
+    // revision (all of them history since the cutover), an authored change (superseded once no unit
+    // takes its value from it) or a file's publication (superseded once it is no longer eligible).
+    // A later relink has its own provenance and is never part of that historical source.
     for row in sqlx::query(
         "select m.id, m.profile_id,
-                case when m.status = 'current' and r.id <> a.revision_id then 'superseded' else m.status end as status,
+                case when m.status = 'current' then 'superseded' else m.status end as status,
                 m.status_reason, r.src_id
          from family_ancestor_revision r
          join family_ancestor a on a.id = r.ancestor_id
          join src s on s.id = r.src_id
          join profile p on p.id = s.profile_id and p.household_id = a.household_id
          join family_member m on m.id = r.source_member_id and m.ancestor_id = a.id and m.profile_id = p.id
-         where r.src_id = any($1)",
+         where r.src_id = any($1)
+         union all
+         select m.id, m.profile_id,
+                case when m.status = 'current' and not exists (
+                  select 1 from family_authored_change c2
+                  where c2.ancestor_id = c.ancestor_id and c2.src_id = c.src_id
+                    and c2.seq = (select max(c3.seq) from family_authored_change c3
+                                  where c3.ancestor_id = c2.ancestor_id and c3.unit = c2.unit)
+                ) then 'superseded' else m.status end,
+                m.status_reason, c.src_id
+         from (select distinct ancestor_id, src_id, source_member_id from family_authored_change
+               where src_id = any($1)) c
+         join family_ancestor a on a.id = c.ancestor_id
+         join src s on s.id = c.src_id
+         join profile p on p.id = s.profile_id and p.household_id = a.household_id
+         join family_member m on m.id = c.source_member_id and m.ancestor_id = a.id and m.profile_id = p.id
+         union all
+         select m.id, m.profile_id,
+                case when m.status = 'current' and not exists (
+                  select 1 from family_eligible_publication e where e.id = fp.id
+                ) then 'superseded' else m.status end,
+                m.status_reason, fp.src_id
+         from family_publication fp
+         join family_member m on m.profile_id = fp.profile_id and m.ancestor_id = fp.ancestor_id and m.status = 'current'
+         where fp.src_id = any($1)",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)

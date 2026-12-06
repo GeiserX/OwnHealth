@@ -80,6 +80,22 @@ pub fn retract_document_facts<'c>(
                 records.insert(table.to_string(), Value::Array(ids));
             }
         }
+        // The file's publications stop counting: its placement closes (a move closed it first, as
+        // moved). Shared relatives resolve again from their remaining inputs; one whose files now
+        // disagree gets a conflict to review.
+        let fed: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "select distinct p.household_id, p.ancestor_id from family_publication p
+             join family_document_placement pl on pl.document_id = p.document_id and pl.generation = p.generation
+             where p.document_id = $1 and pl.closed_in is null",
+        )
+        .bind(document_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        if ownhealth_core::family::intake::close(&mut *conn, document_id, "retracted").await? {
+            for (household, ancestor) in fed {
+                ownhealth_core::family::intake::flag_conflicts(&mut *conn, household, &[ancestor]).await?;
+            }
+        }
         let mut samples = conn.begin().await?;
         let mut gone: Vec<(Uuid, String, i16)> = sqlx::query_as(
             "delete from wearable_sample where document_id = $1 returning profile_id, metric, source_id",
@@ -280,6 +296,8 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
     for _ in 0..crate::jobs::MAX_REASSIGN_RETRIES {
         let mut sp = conn.begin().await?;
         let hint = export_document(&mut sp, document_id, false).await?;
+        // a document that fed shared relatives moves or leaves under the history head, taken first
+        ownhealth_core::family::intake::lock_for_document_event(&mut sp, document_id).await?;
         if let Some(hint) = &hint
             && let Some(owner) = hint.profile_id
         {

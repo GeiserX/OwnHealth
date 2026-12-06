@@ -2459,8 +2459,8 @@ async fn document_retraction_never_waits_on_or_withdraws_a_shared_relative() -> 
             .execute(&mut *setup)
             .await?;
         sqlx::query(
-            "insert into family_member (id, profile_id, ancestor_id, relationship, deceased, src_id, fhir)
-             values ($1, $2, $3, 'GGRFTH', true, $4, '{}')",
+            "insert into family_member (id, profile_id, ancestor_id, relationship, deceased, src_id, fhir, link_kind)
+             values ($1, $2, $3, 'GGRFTH', true, $4, '{}', 'file')",
         )
         .bind(member)
         .bind(alex)
@@ -3762,12 +3762,13 @@ async fn a_shared_correction_cites_its_source_on_the_editing_profile() -> R {
         json!(old_src),
         "the correction points to the original document"
     );
-    let reason: String = sqlx::query_scalar("select reason from family_ancestor_revision where id = $1")
-        .bind(serde_json::from_value::<Uuid>(corrected["shared_revision"].clone())?)
-        .fetch_one(&mut *conn)
-        .await?;
-    assert_eq!(reason, "Matched synthetic certificate TR-9");
     let new_src = corrected["src"].as_str().expect("new source");
+    let reasons: Vec<Option<String>> =
+        sqlx::query_scalar("select distinct reason from family_authored_change where src_id = $1")
+            .bind(new_src)
+            .fetch_all(&mut *conn)
+            .await?;
+    assert_eq!(reasons, [Some("Matched synthetic certificate TR-9".to_owned())]);
     let source: (Uuid, String, Option<Uuid>) =
         sqlx::query_as("select profile_id, kind, document_id from src where id = $1")
             .bind(new_src)
@@ -3999,7 +4000,10 @@ async fn a_shared_correction_that_loses_the_race_gets_stale_version() -> R {
     drop(conn);
     let ancestor = sam_link.ancestor_id.expect("shared");
 
+    // The winner holds what every shared writer takes first: the household's history head, then
+    // the ancestor.
     let mut winner = a.db.pool.begin().await?;
+    family::shared::lock_history_of_profile(&mut winner, sam).await?;
     sqlx::query("select 1 from family_ancestor where id = $1 for no key update")
         .bind(ancestor)
         .execute(&mut *winner)
@@ -4053,14 +4057,9 @@ async fn a_shared_correction_that_loses_the_race_gets_stale_version() -> R {
     let (status, body) = lost?;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["detail"]["code"], "stale_version", "{body}");
-    let notes: Option<String> = sqlx::query_scalar(
-        "select r.facts->>'notes' from family_ancestor a join family_ancestor_revision r on r.id = a.revision_id \
-         where a.id = $1",
-    )
-    .bind(ancestor)
-    .fetch_one(&a.db.pool)
-    .await?;
-    assert_eq!(notes.as_deref(), Some("Sam's fictional correction"));
+    let mut conn = a.db.pool.acquire().await?;
+    let now = family::list(&mut conn, sam, true).await?.pop().expect("Sam's link");
+    assert_eq!(now.notes.as_deref(), Some("Sam's fictional correction"));
     Ok(())
 }
 
