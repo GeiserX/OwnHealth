@@ -126,9 +126,14 @@ async fn load_member_candidates(
     .await?;
     let mut visible = Vec::with_capacity(candidates.len());
     for mut candidate in candidates {
-        if ancestors::hydrate(conn, &mut candidate.member, Some(cutoff)).await?
-            && (include_sensitive || candidate.member.sensitivity.is_empty())
-        {
+        // The facts at the cutoff and the current sensitivity come from one statement: the first
+        // query's sensitivity may predate a revision written since, as in `relatives` (rules).
+        let Some(now_sensitive) =
+            ancestors::hydrate_with_current_sensitivity(conn, &mut candidate.member, Some(cutoff)).await?
+        else {
+            continue;
+        };
+        if include_sensitive || (!now_sensitive && candidate.member.sensitivity.is_empty()) {
             if let Some(source) = candidate.member.citation().filter(|id| *id != candidate.member.src_id) {
                 candidate.src_kind = sqlx::query_scalar("select kind from src where id = $1")
                     .bind(source)
@@ -1277,10 +1282,10 @@ async fn prepare_member(
         sensitivity: sensitivity.clone(),
         fhir: None,
         queued_before_dates: false,
-        // A correction of a relative read from a file keeps the deceased flag the file stated.
-        from_file: old.as_ref().is_some_and(|row| row.keeps_stated_deceased()),
+        from_file: false,
     }
-    .normalized_with_recorded_death_age(recorded_death_age)
+    // Nothing of a version the caller may not read decides the new one.
+    .normalized_correction(visible_old, recorded_death_age)
     .map_err(|_| v2::bad_input())?;
 
     if patch.get("deceased") == Some(&Value::Bool(false)) && member.deceased {

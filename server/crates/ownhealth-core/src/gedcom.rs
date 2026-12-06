@@ -810,7 +810,9 @@ pub struct Outcome {
 /// often leave the death out for old ancestors. Gramps uses the same age for "probably alive".
 const PROBABLY_DEAD_AFTER: i32 = 110;
 
-/// The member a relative of the file would be, with values `family::MemberIn` accepts.
+/// The member a relative of the file would be, with values `family::MemberIn` accepts. A file gives a
+/// birth year and an age at death, never a date, and is checked as 1.0.4 checked it, which never
+/// compared the two: a relative 1.0.4 proposed is proposed, and accepted, with the same values.
 fn member(tree: &Tree, profile_id: Uuid, who: usize, code: &str) -> MemberIn {
     let p = tree.people.get(who).cloned().unwrap_or_default();
     let this_year = Utc::now().year();
@@ -819,6 +821,7 @@ fn member(tree: &Tree, profile_id: Uuid, who: usize, code: &str) -> MemberIn {
     m.born_year = p.born_year.filter(|y| (1800..=this_year).contains(y));
     m.deceased = p.deceased || p.born_year.is_some_and(|y| this_year - y > PROBABLY_DEAD_AFTER);
     m.death_age = p.death_age.filter(|a| (0..=130).contains(a)).filter(|_| p.deceased);
+    m.queued_before_dates = true;
     m
 }
 
@@ -948,10 +951,9 @@ fn take<K: Ord>(counts: &mut BTreeMap<K, usize>, k: &K) -> bool {
     }
 }
 
-/// The member a proposal's payload describes. A proposal is checked when it is queued, and a
-/// proposal queued before 1.1 was checked without comparing its death age with the years since
-/// birth, so the payload is read under those checks: one queued now passed the stricter check
-/// already, and the years since birth only grow.
+/// The member a proposal's payload describes, read under the checks it was queued with: those of
+/// 1.0.4, which never compared a death age with the years since birth, for a proposal of any release
+/// ([`member`]).
 fn member_from(profile_id: Uuid, p: &Value) -> Result<MemberIn> {
     let bad = || Error::Review("this family proposal is not readable".into());
     let relationship = p.get("relationship").and_then(Value::as_str).ok_or_else(bad)?;

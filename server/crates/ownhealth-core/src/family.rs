@@ -467,9 +467,10 @@ pub struct MemberIn {
     /// The received FamilyMemberHistory (an import); otherwise built from the fields.
     #[serde(default)]
     pub fhir: Option<Value>,
-    /// A relative a release before 1.1 held for review, or one read from a file whose age at death
-    /// the years since its birth rule out: it is checked as 1.0.4 checked it, which never compared
-    /// an age at death with the years since birth.
+    /// A relative a release before 1.1 held for review, one read from a file whose age at death the
+    /// years since its birth rule out, or a correction that keeps every date value of the stored
+    /// version ([`MemberIn::normalized_correction`]): it is checked as 1.0.4 checked it, which never
+    /// compared an age at death with the years since birth.
     #[serde(skip)]
     pub queued_before_dates: bool,
     /// A relative read from an imported file, or a correction of one that kept the file's flag
@@ -508,6 +509,30 @@ impl MemberIn {
     /// the relationship implies, the catalog code of a picked condition kind.
     pub fn normalized(self) -> Result<MemberIn> {
         self.normalized_with_recorded_death_age(None)
+    }
+
+    /// Check a correction of `old`: the stored version as the caller sees it, `None` for a new
+    /// relative or for a version the caller may not read. Both REST and MCP corrections use it.
+    /// - A correction that keeps every date value of `old` (birth year and date, death date, age at
+    ///   death) keeps them as stored, under the checks they were stored with: a relative 1.0.4
+    ///   recorded with an age at death the years since birth rule out stays correctable, and keeps
+    ///   that age. A correction that changes one of them is checked in full.
+    /// - The deceased flag of a version read from a file stays as stated
+    ///   ([`Member::keeps_stated_deceased`]). Nothing of a version the caller may not read decides it.
+    ///
+    /// `recorded` is the stored age at death a patch without one keeps, as in
+    /// [`MemberIn::normalized_with_recorded_death_age`].
+    pub fn normalized_correction(mut self, old: Option<&Member>, recorded: Option<i32>) -> Result<MemberIn> {
+        if let Some(old) = old {
+            let born =
+                |date: &Option<String>, year: Option<i32>| date.clone().or_else(|| year.map(|y| format!("{y:04}")));
+            self.queued_before_dates |= self.born_year.is_none_or(|y| old.born_year == Some(y))
+                && born(&self.born_date, self.born_year) == born(&old.born_date, old.born_year)
+                && self.death_date == old.death_date
+                && self.death_age.or(recorded) == old.death_age;
+        }
+        self.from_file = old.is_some_and(Member::keeps_stated_deceased);
+        self.normalized_with_recorded_death_age(recorded)
     }
 
     /// A patch without an explicit death age can keep the recorded age when the dates still permit it.
@@ -571,10 +596,12 @@ impl MemberIn {
             }
         } else if let (Some((first_birth, _)), None) = (born, death) {
             let max = today.years_since(first_birth).unwrap_or(0);
-            if self.death_age.is_some_and(|a| (a as u32) > max) && !self.queued_before_dates {
-                return invalid("death_age: cannot exceed age since birth".into());
+            if !self.queued_before_dates {
+                if self.death_age.is_some_and(|a| (a as u32) > max) {
+                    return invalid("death_age: cannot exceed age since birth".into());
+                }
+                recorded = recorded.filter(|&age| (age as u32) <= max);
             }
-            recorded = recorded.filter(|&age| (age as u32) <= max);
         }
         self.death_age = self.death_age.or(recorded);
         trim_text("born_place", &mut self.born_place, MAX_PLACE_CHARS)?;
@@ -2191,5 +2218,73 @@ mod tests {
         let ok = plausible.normalized().expect("plausible explicit death_age");
         assert_eq!(ok.death_age, Some(80));
         assert!(ok.deceased);
+    }
+
+    #[test]
+    fn a_correction_keeps_stored_dates_the_years_since_birth_rule_out() {
+        let profile = Uuid::new_v4();
+        // 1.0.4 stored this from a file: born 2000, died at 80, no death date.
+        let mut old = fake_member(Uuid::new_v4(), "FTH", Some("male"));
+        (old.born_year, old.born_date, old.born_precision) =
+            (Some(2000), Some("2000".into()), Some(DatePrecision::Year));
+        (old.deceased, old.death_age) = (true, Some(80));
+        let mut same = MemberIn::new(profile, "FTH");
+        (same.born_year, same.deceased, same.notes) = (Some(2000), true, Some("Checked.".into()));
+
+        // every field sent again, as REST does
+        let mut resent = same.clone();
+        resent.death_age = Some(80);
+        let kept = resent
+            .normalized_correction(Some(&old), None)
+            .expect("the stored dates");
+        assert_eq!(
+            (kept.born_year, kept.death_age, kept.deceased),
+            (Some(2000), Some(80), true)
+        );
+        // the age left out and kept from the stored version, as MCP does
+        let kept = same
+            .clone()
+            .normalized_correction(Some(&old), Some(80))
+            .expect("the stored dates");
+        assert_eq!(kept.death_age, Some(80));
+        // a version stored with the flag checks again as stored
+        assert_eq!(
+            kept.clone().normalized().expect("stored as checked").death_age,
+            Some(80)
+        );
+
+        // a correction that changes a date field is checked in full
+        let mut moved = same.clone();
+        (moved.born_year, moved.death_age) = (Some(2001), Some(80));
+        assert!(moved.normalized_correction(Some(&old), None).is_err());
+        let mut aged = same.clone();
+        aged.death_age = Some(81);
+        assert!(aged.normalized_correction(Some(&old), None).is_err());
+        let mut dated = same.clone();
+        (dated.death_date, dated.death_age) = (Some("2020".into()), Some(80));
+        assert!(dated.normalized_correction(Some(&old), None).is_err());
+        // and so is a new relative, or one whose stored version the caller may not read
+        let mut fresh = same.clone();
+        fresh.death_age = Some(80);
+        assert!(fresh.clone().normalized_correction(None, None).is_err());
+        assert!(fresh.normalized().is_err());
+    }
+
+    #[test]
+    fn only_a_visible_stored_version_keeps_the_stated_deceased_flag() {
+        let profile = Uuid::new_v4();
+        let mut old = fake_member(Uuid::new_v4(), "FTH", Some("male"));
+        old.conditions = Json(vec![FamilyCondition {
+            kind: "mi".into(),
+            contributed_to_death: Some(true),
+            ..FamilyCondition::default()
+        }]);
+        assert!(old.keeps_stated_deceased());
+        let mut next = MemberIn::new(profile, "FTH");
+        next.conditions = old.conditions.0.clone();
+        let living = next.clone().normalized_correction(Some(&old), None).expect("valid");
+        assert!(!living.deceased);
+        let hidden = next.normalized_correction(None, None).expect("valid");
+        assert!(hidden.deceased, "a hidden version does not decide the flag");
     }
 }

@@ -2661,6 +2661,41 @@ async fn a_file_whose_dates_disagree_imports_what_1_0_4_stored() -> R {
         ("FTH".to_string(), Some(2000), Some(80), true),
         ("MTH".to_string(), Some(1940), None, false),
     ];
+    // Corrections that leave the dates as stored keep them: every field sent again (REST), then a
+    // notes-only patch that keeps the stored age (MCP). Both go through `normalized_correction`.
+    let correct_father = async |tx: &mut PgConnection| -> anyhow::Result<Option<i32>> {
+        use ownhealth_core::family::{self, LinkChange, MemberIn};
+        use ownhealth_core::provenance::{SrcIn, SrcRef};
+        let source = SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(None)
+        });
+        let mut age = None;
+        for resent in [true, false] {
+            let father = family::list(&mut *tx, alex, true)
+                .await?
+                .into_iter()
+                .find(|m| m.relationship == "FTH")
+                .expect("the imported father");
+            let mut next = MemberIn::new(alex, "FTH");
+            (next.born_year, next.born_date, next.deceased) = (father.born_year, father.born_date.clone(), true);
+            next.death_age = father.death_age.filter(|_| resent);
+            next.notes = Some(format!("Checked against the register ({resent})."));
+            let next = next.normalized_correction(Some(&father), father.death_age)?;
+            let done = family::supersede(
+                &mut *tx,
+                father.id,
+                &next,
+                &source,
+                "person",
+                "corrected",
+                LinkChange::Keep,
+            )
+            .await?;
+            age = family::get(&mut *tx, done.id).await?.and_then(|m| m.death_age);
+        }
+        Ok(age)
+    };
 
     let mut accepted = sqlx::Connection::begin(&mut *tx).await?;
     let bundle = issued_bundle(
@@ -2673,6 +2708,7 @@ async fn a_file_whose_dates_disagree_imports_what_1_0_4_stored() -> R {
     let (_, summary) = import_file(&mut accepted, &env, &fam, &bundle, "dates.json").await?;
     assert_eq!((summary.accepted, summary.queued), (2, 0), "{summary:?}");
     assert_eq!(stored(&mut accepted).await?, v1_0_4);
+    assert_eq!(correct_father(&mut accepted).await?, Some(80));
     accepted.rollback().await?;
 
     let bundle = issued_bundle(
@@ -2700,6 +2736,7 @@ async fn a_file_whose_dates_disagree_imports_what_1_0_4_stored() -> R {
         review::accept(&mut tx, item.id, reviewer, None).await?;
     }
     assert_eq!(stored(&mut tx).await?, v1_0_4);
+    assert_eq!(correct_father(&mut tx).await?, Some(80));
     Ok(())
 }
 

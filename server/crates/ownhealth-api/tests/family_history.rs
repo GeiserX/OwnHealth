@@ -1631,6 +1631,131 @@ async fn a_correction_of_an_imported_living_relative_keeps_him_living() -> R {
 }
 
 #[tokio::test]
+async fn a_correction_keeps_an_imported_death_age_the_years_since_birth_rule_out() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    // as 1.0.4 stored it from a file: born 2000, died at 80, no death date
+    let mut relative = MemberIn::new(alex, "FTH");
+    (relative.born_year, relative.deceased, relative.death_age) = (Some(2000), true, Some(80));
+    relative.queued_before_dates = true;
+    relative.from_file = true;
+    let imported = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        import_ref: Some("synthetic-register/FamilyMemberHistory/young-father".into()),
+        ..SrcIn::new("fhir_import")
+    });
+    let row = family::add(
+        &mut *a.db.pool.acquire().await?,
+        &relative,
+        &imported,
+        "import",
+        None,
+        None,
+    )
+    .await?;
+    // every recorded field sent again, with new notes
+    let recorded = json!({
+        "relationship": "FTH", "born_year": 2000, "deceased": true, "death_age": 80,
+        "notes": "Checked against the register.",
+    });
+    let (status, out) = send(
+        &a,
+        "alex",
+        "PUT",
+        &format!("/profiles/alex/family/{}", row.id),
+        Some(recorded),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let id: Uuid = out["id"].as_str().expect("the corrected version").parse()?;
+    let stored = family::get(&mut *a.db.pool.acquire().await?, id)
+        .await?
+        .expect("the corrected relative");
+    assert_eq!(
+        (
+            stored.born_year,
+            stored.death_age,
+            stored.deceased,
+            stored.notes.as_deref()
+        ),
+        (Some(2000), Some(80), true, Some("Checked against the register."))
+    );
+    // a correction that changes a date field is checked in full
+    for changed in [
+        json!({"relationship": "FTH", "born_year": 2001, "deceased": true, "death_age": 80}),
+        json!({"relationship": "FTH", "born_year": 2000, "deceased": true, "death_age": 81}),
+    ] {
+        let (status, out) = send(&a, "alex", "PUT", &format!("/profiles/alex/family/{id}"), Some(changed)).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlinking_a_hidden_relative_answers_the_same_whatever_its_hidden_conditions() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    // Sam writes on Alex and cannot read Carmen, so a relative linked to Carmen is masked
+    let cats = scope_set(["read:summary", "read:records", "read:sensitive"]);
+    set_grant(
+        &mut *a.db.pool.acquire().await?,
+        a.family.user("sam"),
+        alex,
+        "caregiver",
+        Some(&cats),
+        None,
+        None,
+    )
+    .await?;
+    let mut answers = Vec::new();
+    for hidden_contribution in [true, false] {
+        let mut mother = MemberIn::new(alex, "MTH");
+        mother.born_year = Some(1955);
+        mother.conditions = vec![FamilyCondition {
+            kind: if hidden_contribution { "mi" } else { "t2d" }.into(),
+            contributed_to_death: hidden_contribution.then_some(true),
+            ..FamilyCondition::default()
+        }];
+        mother.from_file = true;
+        let imported = SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            import_ref: Some(format!(
+                "synthetic-register/FamilyMemberHistory/mother-{hidden_contribution}"
+            )),
+            ..SrcIn::new("fhir_import")
+        });
+        let row = family::add(
+            &mut *a.db.pool.acquire().await?,
+            &mother,
+            &imported,
+            "import",
+            None,
+            Some(a.family.profile("carmen")),
+        )
+        .await?;
+        let (status, out) = send(
+            &a,
+            "sam",
+            "PUT",
+            &format!("/profiles/alex/family/{}", row.id),
+            Some(json!({
+                "relationship": "MTH", "linked_profile": null,
+                "conditions": [{"kind": "mi", "contributed_to_death": true}],
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        answers.push((out["deceased"].clone(), out["conditions"].clone()));
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "the answer must not depend on conditions the writer cannot read"
+    );
+    assert_eq!(answers[0].0, json!(true));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_moved_attachment_no_longer_blocks_promotion() -> R {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};

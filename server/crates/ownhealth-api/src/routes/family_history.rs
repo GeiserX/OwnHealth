@@ -309,12 +309,8 @@ async fn link_target(conn: &mut PgConnection, principal: &Principal, v: &Value) 
     Ok(Some(id))
 }
 
-fn member_in(
-    profile_id: Uuid,
-    body: &Map<String, Value>,
-    old: Option<&Member>,
-    stated_deceased: bool,
-) -> Result<MemberIn, ApiError> {
+/// `old` is the version corrected, only when the caller may read it.
+fn member_in(profile_id: Uuid, body: &Map<String, Value>, old: Option<&Member>) -> Result<MemberIn, ApiError> {
     let mut data: Map<String, Value> = body
         .iter()
         .filter(|(k, _)| {
@@ -357,10 +353,8 @@ fn member_in(
         }
         data.entry("notes").or_insert_with(|| json!(old.notes));
     }
-    let mut m: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| bad_input(e.to_string()))?;
-    // A correction of a relative read from a file keeps the deceased flag the file stated.
-    m.from_file = stated_deceased;
-    m.normalized().map_err(|e| bad_input(e.to_string()))
+    let m: MemberIn = serde_json::from_value(Value::Object(data)).map_err(|e| bad_input(e.to_string()))?;
+    m.normalized_correction(old, None).map_err(|e| bad_input(e.to_string()))
 }
 
 /// A profile appears at most once among one profile's current relatives.
@@ -655,7 +649,7 @@ async fn add(
     let body = body_object(body)?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
-    let member = member_in(perm.profile.id, &body, None, false)?;
+    let member = member_in(perm.profile.id, &body, None)?;
     let own = perm.own_only();
     if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
         return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
@@ -736,12 +730,8 @@ async fn update(
             return Err(shared_relative_changed());
         }
     }
-    let member = member_in(
-        perm.profile.id,
-        &body,
-        keep.then_some(&old),
-        old.keeps_stated_deceased(),
-    )?;
+    // Nothing of a version the caller may not read decides the new one.
+    let member = member_in(perm.profile.id, &body, keep.then_some(&old))?;
     let own = perm.own_only();
     if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
         return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());

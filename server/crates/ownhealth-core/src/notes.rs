@@ -381,8 +381,10 @@ async fn validate_links(
         }
     }
     if !relative_ids.is_empty() {
-        let rows: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
-            "select id, sensitivity from family_member where profile_id = $1 and status = 'current' and id = any($2)",
+        // A shared relative's sensitivity is its ancestor's, which `family_member_access` reads.
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+            "select m.id, access.sensitive from family_member m join family_member_access access on access.id = m.id \
+             where m.profile_id = $1 and m.status = 'current' and m.id = any($2)",
         )
         .bind(perm.profile.id)
         .bind(relative_ids)
@@ -390,7 +392,7 @@ async fn validate_links(
         .await?;
         let visible: HashSet<Uuid> = rows
             .into_iter()
-            .filter(|(_, sens)| sens.is_empty() || sensitive)
+            .filter(|(_, hidden)| !hidden || sensitive)
             .map(|(id, _)| id)
             .collect();
         if relative_ids.iter().any(|id| !visible.contains(id)) {
@@ -679,7 +681,7 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
     let hidden_rels: HashSet<Uuid> = if rel_ids.is_empty() {
         HashSet::new()
     } else {
-        sqlx::query_scalar("select id from family_member where id = any($1) and cardinality(sensitivity) > 0")
+        sqlx::query_scalar("select id from family_member_access where id = any($1) and sensitive")
             .bind(&rel_ids)
             .fetch_all(&mut *conn)
             .await?

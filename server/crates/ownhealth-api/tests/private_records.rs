@@ -620,6 +620,52 @@ async fn quote_visibility_uses_canonical_document_sensitivity() -> R {
 }
 
 #[tokio::test]
+async fn a_note_hides_a_shared_relative_whose_ancestor_is_sensitive() -> R {
+    use ownhealth_core::family::{MemberIn, ancestors};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let alex = a.family.profile("alex");
+    // the sensitivity of a shared relative is its ancestor's, not its own row's
+    let mut ancestor = MemberIn::new(alex, "GGRFTH");
+    ancestor.deceased = true;
+    ancestor.sensitivity = vec!["mental_health".into()];
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(None)
+    });
+    let shared = ancestors::create(
+        &mut *a.rt.pool.acquire().await?,
+        &ancestor,
+        &src,
+        "person",
+        Some(a.family.user("alex")),
+    )
+    .await?;
+    let (s, note) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note",
+            "body": "Synthetic note about a shared relative.",
+            "relative_ids": [shared.id],
+        })),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{note:?}");
+    let uri = format!("/profiles/alex/notes/{}", note["id"].as_str().expect("note id"));
+    let (s, own) = req_as(&a, "alex", Method::GET, &uri, None).await?;
+    assert_eq!(s, StatusCode::OK, "{own:?}");
+    assert_eq!(own["relative_ids"], json!([shared.id]));
+    let (s, shown) = req_as(&a, "sam", Method::GET, &uri, None).await?;
+    assert_eq!(s, StatusCode::OK, "{shown:?}");
+    assert_eq!(shown["relative_ids"], json!([]), "{shown}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn list_notes_visit_id_filter_hides_sensitive_visit() -> R {
     let a = app().await?;
     grant_caregiver_without_sensitive(&a).await?;
