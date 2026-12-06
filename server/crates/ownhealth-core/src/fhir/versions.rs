@@ -50,15 +50,24 @@ impl ImportSource {
             signer: signer.map(str::to_owned),
         };
         // A replay can add provenance for its own bundle. The old flag stays for the files and open
-        // items written before bundle provenance, and for the document kind filter.
+        // items written before bundle provenance, and for the document kind filter. A signed
+        // import also keeps provenance for committed facts after retraction clears the flags.
         let (issuer, legacy_issuer) = sqlx::query_as(
-            "update document set flags = flags ||
-               jsonb_build_object('fhir_issuer',
-                   case when $4 then coalesce(flags->'fhir_issuer', 'null'::jsonb)
-                        else coalesce(to_jsonb($3::jsonb->>'patient'), 'null'::jsonb) end,
-                   'fhir_bundles', coalesce(flags->'fhir_bundles', '{}'::jsonb) ||
-                       jsonb_build_object($2::text, coalesce(flags->'fhir_bundles'->$2, $3)))
-             where id = $1 returning flags->'fhir_bundles'->$2, flags->>'fhir_issuer'",
+            "with registered as (
+                update document set flags = flags ||
+                   jsonb_build_object('fhir_issuer',
+                       case when $4 then coalesce(flags->'fhir_issuer', 'null'::jsonb)
+                            else coalesce(to_jsonb($3::jsonb->>'patient'), 'null'::jsonb) end,
+                       'fhir_bundles', coalesce(flags->'fhir_bundles', '{}'::jsonb) ||
+                           jsonb_build_object($2::text, coalesce(flags->'fhir_bundles'->$2, $3)))
+                where id = $1
+                returning flags->'fhir_bundles'->$2 as issuer, flags->>'fhir_issuer' as legacy_issuer
+             ), signed as (
+                insert into fhir_signed_bundle_issuer (document_id, bundle_key, issuer)
+                select $1, $2, issuer from registered where $4 and issuer->>'signer' is not null
+                on conflict do nothing
+             )
+             select issuer, legacy_issuer from registered",
         )
         .bind(document_id)
         .bind(bundle_key)
@@ -81,15 +90,13 @@ impl ImportSource {
     /// Signed resources share an issuer or identical content only with the same verified signer.
     /// For old cards the stored JWS hash is the proof that an issuer applies to this reference.
     fn comparable(&self, stored: &StoredSource) -> bool {
-        match self.signer() {
-            Some(signer) => {
-                stored
-                    .issuer
-                    .as_ref()
-                    .map_or(stored.legacy_signer.as_deref(), |i| i.signer.as_deref())
-                    == Some(signer)
-            }
-            None => stored.issuer.as_ref().is_none_or(|i| i.signer.is_none()),
+        match (self.signer(), &stored.issuer) {
+            (Some(signer), Some(issuer)) => issuer.signer.as_deref() == Some(signer),
+            (Some(signer), None) => stored.bundle_key.is_none() && stored.card_signer.as_deref() == Some(signer),
+            (None, Some(issuer)) => issuer.signer.is_none(),
+            // A keyed source retracted before signer provenance was saved can still be recognized
+            // as signed by its verified JWS hash. Its original patient key cannot be recovered.
+            (None, None) => stored.bundle_key.is_none() || stored.card_signer.is_none(),
         }
     }
 
@@ -115,7 +122,7 @@ impl ImportSource {
             })
             .map_or(stored.legacy_issuer.as_deref(), |i| i.patient.as_deref());
         let stored_bundle = stored.bundle_key.as_deref().or_else(|| {
-            stored.legacy_signer.as_ref()?;
+            stored.card_signer.as_ref()?;
             stored.import_ref.split_once('/').map(|(bundle, _)| bundle)
         });
         same_document && self.bundle_key.as_deref() == stored_bundle
@@ -160,7 +167,8 @@ impl ImportSource {
             resource: Option<Value>,
         }
         let sql = format!(
-            "select {SOURCE_COLUMNS}, coalesce(ri.payload->'observation'->'fhir',
+            "select {SOURCE_COLUMNS}, d.flags->'fhir_bundles'->s.fhir_bundle_key as issuer,
+                 coalesce(ri.payload->'observation'->'fhir',
                  ri.payload->'record'->'fhir', ri.payload->'member'->'fhir', ri.payload->'resource') as resource
              from review_item ri left join document d on d.id = ri.document_id
              cross join lateral (select ri.document_id, ri.payload->'src'->>'import_ref' as import_ref,
@@ -191,13 +199,12 @@ impl ImportSource {
 
 const SOURCE_COLUMNS: &str =
     "s.document_id, s.import_ref, s.fhir_bundle_key as bundle_key, d.flags->>'fhir_issuer' as legacy_issuer,
-     d.flags->'fhir_bundles'->s.fhir_bundle_key as issuer,
      case when s.fhir_bundle_key is null then d.flags->'fhir_bundles'->split_part(s.import_ref, '/', 1)
           end as replayed_issuer,
      (select card->>'iss' from jsonb_array_elements(
          case when jsonb_typeof(d.flags->'shc') = 'array' then d.flags->'shc' else '[]'::jsonb end
-      ) card where s.fhir_bundle_key is null
-          and split_part(s.import_ref, '/', 1) = 'shc-' || left(card->>'jws', 16) limit 1) as legacy_signer";
+      ) card where coalesce(s.fhir_bundle_key, split_part(s.import_ref, '/', 1)) =
+          'shc-' || left(card->>'jws', 16) limit 1) as card_signer";
 
 #[derive(sqlx::FromRow)]
 struct StoredSource {
@@ -206,7 +213,7 @@ struct StoredSource {
     bundle_key: Option<String>,
     issuer: Option<Json<Issuer>>,
     legacy_issuer: Option<String>,
-    legacy_signer: Option<String>,
+    card_signer: Option<String>,
     replayed_issuer: Option<Json<Issuer>>,
 }
 
@@ -311,9 +318,13 @@ pub async fn resource_versions(
     let sql = format!(
         "select f.id, coalesce(coalesce(nullif(received.data->'fhir', 'null'::jsonb), upstream.fhir) = $3
                   {same_medicine}, false) as same_json,
-         {SOURCE_COLUMNS}, upstream.fhir->>'id' as resource_id,
+         {SOURCE_COLUMNS},
+         coalesce(signed.issuer, d.flags->'fhir_bundles'->s.fhir_bundle_key) as issuer,
+         upstream.fhir->>'id' as resource_id,
          cardinality(f.sensitivity) > 0 as sensitive, {category} as category
          from {table} f {upstream} join src s on s.id = upstream.src_id left join document d on d.id = s.document_id
+         left join fhir_signed_bundle_issuer signed
+            on signed.document_id = s.document_id and signed.bundle_key = s.fhir_bundle_key
          left join lateral (
             select coalesce(r.payload->'observation', r.payload->'record', r.payload->'member') as data
             from review_item r

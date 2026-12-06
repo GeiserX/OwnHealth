@@ -1,4 +1,4 @@
-- **FHIR visit re-imports.** An unchanged visit keeps manual edits when the same source sends it again. A changed visit waits for review against the current version.
+- **FHIR visit re-imports.** An unchanged visit keeps manual edits when the same source sends it again. A changed visit waits for review. Approval follows any later manual edits to that visit.
 - **SMART Health Cards.** Cards from different verified signers keep separate records, even when their patient and resource identifiers match. Replaying a card keeps the other cards' issuer information.
 - **FHIR Observation corrections.** Import and approval use the full path and panel component of each Observation to keep unrelated readings separate, including readings from older imports.
-- **FHIR retraction.** Retracting a document clears its saved bundle issuer information so the next import can register it again.
+- **FHIR retraction.** A corrected card from the same signer can still match a manually edited visit after the original card is retracted.
