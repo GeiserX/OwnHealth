@@ -483,3 +483,114 @@ async fn a_manual_timing_correction_preserves_stored_ucum_when_display_unit_diff
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_manual_rename_with_same_value_and_unit_refreshes_canonical_units() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use serde_json::json;
+    use std::str::FromStr;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let at = FixedOffset::east_opt(0)
+        .and_then(|z| z.with_ymd_and_hms(2026, 6, 3, 9, 0, 0).single())
+        .ok_or_else(|| anyhow::anyhow!("date"))?;
+
+    // Case 1: rename to an unmapped analyte (no LOINC, non-UCUM display unit) clears old canonical/UCUM units.
+    let imported = ObservationIn::from_json(json!({
+        "profile_id": fam.profile("alex"),
+        "category": "laboratory",
+        "source_kind": "clinical",
+        "printed_name": "Glucose",
+        "printed_value": "95",
+        "value_num": "95",
+        "printed_unit": "milligrams per deciliter",
+        "unit_ucum": "mg/dL",
+        "value_canonical": "5.27",
+        "unit_canonical": "mmol/L",
+        "loinc": null,
+        "alias_group": "glucose",
+        "derivation_version": "0",
+        "effective_at": "2026-06-02T09:00:00Z",
+    }))?;
+    let src = SrcRef::New(SrcIn::manual(Some(fam.user("alex"))));
+    let orig = commit_observation(&mut tx, &imported, &src, CommitOptions::new("import")).await?;
+
+    let renamed_unmapped = add_manual_observation(
+        &mut tx,
+        &ManualObservation {
+            profile_id: fam.profile("alex"),
+            user_id: fam.user("alex"),
+            name: "Custom Unmapped Biomarker",
+            value: "95",
+            unit: Some("milligrams per deciliter"),
+            effective_at: at,
+            note: None,
+            category: Some("laboratory"),
+            loinc: None,
+            value_code: None,
+            corrects: Some(orig.id),
+            reason: Some("wrong analyte name"),
+        },
+    )
+    .await?;
+
+    let saved = get_observation(&mut tx, renamed_unmapped.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("renamed unmapped row"))?;
+    assert_eq!(saved.printed_name, "Custom Unmapped Biomarker");
+    assert_ne!(saved.alias_group, "glucose");
+    assert_eq!(saved.unit_ucum, None);
+    assert_eq!(saved.value_canonical, None);
+    assert_eq!(saved.unit_canonical, None);
+
+    // Case 2: rename to another known analyte with the same value and unit recomputes canonical value for the new analyte.
+    let imported2 = ObservationIn::from_json(json!({
+        "profile_id": fam.profile("alex"),
+        "category": "laboratory",
+        "source_kind": "clinical",
+        "printed_name": "Glucose",
+        "printed_value": "95",
+        "value_num": "95",
+        "printed_unit": "mg/dL",
+        "unit_ucum": "mg/dL",
+        "value_canonical": "5.27",
+        "unit_canonical": "mmol/L",
+        "loinc": null,
+        "alias_group": "glucose",
+        "derivation_version": "0",
+        "effective_at": "2026-06-02T09:00:00Z",
+    }))?;
+    let orig2 = commit_observation(&mut tx, &imported2, &src, CommitOptions::new("import")).await?;
+
+    let renamed_known = add_manual_observation(
+        &mut tx,
+        &ManualObservation {
+            profile_id: fam.profile("alex"),
+            user_id: fam.user("alex"),
+            name: "Cholesterol",
+            value: "95",
+            unit: Some("mg/dL"),
+            effective_at: at,
+            note: None,
+            category: Some("laboratory"),
+            loinc: None,
+            value_code: None,
+            corrects: Some(orig2.id),
+            reason: Some("wrong analyte name"),
+        },
+    )
+    .await?;
+
+    let saved2 = get_observation(&mut tx, renamed_known.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("renamed known row"))?;
+    assert_eq!(saved2.printed_name, "Cholesterol");
+    assert_ne!(saved2.alias_group, "glucose");
+    assert_eq!(saved2.unit_ucum.as_deref(), Some("mg/dL"));
+    assert_eq!(saved2.unit_canonical.as_deref(), Some("mg/dL"));
+    assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
+    Ok(())
+}

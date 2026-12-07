@@ -1870,3 +1870,84 @@ async fn a_timing_only_correction_preserves_stored_ucum_when_display_unit_is_abs
     assert_eq!(saved.derivation_version, ownhealth_normalize::derivation_version());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_rename_correction_with_same_value_and_unit_refreshes_canonical_units() -> R {
+    use ownhealth_core::observations::get_observation;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    // Case 1: rename to an unmapped analyte (no LOINC, non-UCUM display unit) clears old canonical/UCUM units.
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "95",
+            "value_num": "95",
+            "printed_unit": "milligrams per deciliter",
+            "unit_ucum": "mg/dL",
+            "value_canonical": "5.27",
+            "unit_canonical": "mmol/L",
+            "loinc": null,
+            "alias_group": "glucose",
+            "derivation_version": "0",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    let queued = propose_correction(&mcp, row.id, json!({"name": "Custom Unmapped Biomarker"}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("renamed unmapped row"))?;
+
+    assert_eq!(saved.printed_name, "Custom Unmapped Biomarker");
+    assert_ne!(saved.alias_group, "glucose");
+    assert_eq!(saved.unit_ucum, None);
+    assert_eq!(saved.value_canonical, None);
+    assert_eq!(saved.unit_canonical, None);
+
+    // Case 2: rename to another known analyte with the same value and unit recomputes canonical value for the new analyte.
+    let row2 = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "95",
+            "value_num": "95",
+            "printed_unit": "mg/dL",
+            "unit_ucum": "mg/dL",
+            "value_canonical": "5.27",
+            "unit_canonical": "mmol/L",
+            "loinc": null,
+            "alias_group": "glucose",
+            "derivation_version": "0",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    let queued2 = propose_correction(&mcp, row2.id, json!({"name": "Cholesterol"}))
+        .await?
+        .ok();
+    let id2 = accept_correction(&w, queued2).await?;
+    let saved2 = get_observation(&mut *w.conn().await?, id2)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("renamed known row"))?;
+
+    assert_eq!(saved2.printed_name, "Cholesterol");
+    assert_ne!(saved2.alias_group, "glucose");
+    assert_eq!(saved2.unit_ucum.as_deref(), Some("mg/dL"));
+    assert_eq!(saved2.unit_canonical.as_deref(), Some("mg/dL"));
+    assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
+    Ok(())
+}
