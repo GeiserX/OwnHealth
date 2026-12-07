@@ -143,6 +143,7 @@ export const pt: Table = {
 	title_fam: "Família",
 	title_mcp: "MCP e acessos",
 	nodata: "Sem dados",
+	unassessed: "Não avaliado",
 	info: "Info",
 	loading: "A carregar…",
 	error: "Não foi possível carregar",

@@ -515,8 +515,6 @@ struct RederiveRow {
     sex_at_birth: Option<String>,
     birth_date: Option<NaiveDate>,
     src_kind: Option<String>,
-    /// `effective_at.date()` as psycopg gives it: in the session's time zone.
-    effective_date: NaiveDate,
 }
 
 /// `_json`: decimals as their `str`, everything else as it is.
@@ -717,10 +715,19 @@ pub fn resolve_stored_range(
         // match a band from the SAME reading that produced `picked`, and (3) `picked` succeeded.
         // Otherwise keep the stored bounds so clearing a unit or missing sex/birth date never
         // rewrites a scale or drops an H/L flag (#261).
-        if !received_bounds && let (Some(applies), Some(new_band)) = (&row_applies, &picked) {
-            let matches_stored =
-                |r: &RefRange| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == *applies;
-            if same_reading_bands.iter().any(matches_stored) {
+        if !received_bounds && let Some(new_band) = &picked {
+            let band_derived = match &row_applies {
+                Some(applies) => same_reading_bands
+                    .iter()
+                    .any(|r| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == *applies),
+                None => {
+                    same_reading_bands.len() >= 2
+                        && same_reading_bands.iter().any(|r| {
+                            (r.low, r.high) == (row.ref_low, row.ref_high) && non_empty_applies(&r.applies_to).is_none()
+                        })
+                }
+            };
+            if band_derived {
                 return Ok(ResolvedRange {
                     ref_low: new_band.low,
                     ref_high: new_band.high,
@@ -820,7 +827,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .map(|t| t.with_timezone(&Utc))
     });
     let sql = "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, \
-               p.sex_at_birth, p.birth_date, s.kind as src_kind, o.effective_at::date as effective_date \
+               p.sex_at_birth, p.birth_date, s.kind as src_kind \
                from observation o join profile p on p.id = o.profile_id left join src s on s.id = o.src_id \
                left join document d on d.id = o.document_id where o.status = 'current' and o.superseded_at is null \
                and o.category = 'laboratory' and ($1::uuid is null or o.profile_id = $1) \
@@ -843,10 +850,9 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let received_bounds = fhir_import
             || (r.supersedes.is_some()
                 && (r.ref_low.is_some() || r.ref_high.is_some())
-                && r.ref_applies.is_some()
                 && has_fhir_bounds(&mut *conn, r.id).await?);
         let sex = row.sex_at_birth.as_deref();
-        let age_then = age_at(row.birth_date, row.effective_date);
+        let age_then = age_at(row.birth_date, r.local_date());
         let resolved = resolve_stored_range(r, lang, r.printed_unit.as_deref(), sex, age_then, received_bounds)?;
         let range = resolved.range.clone();
         let received = r.accepted_by == "import" || fhir_import;

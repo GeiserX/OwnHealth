@@ -3419,3 +3419,205 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
     assert_eq!(c9_raw_after.interpretation.as_deref(), Some("H"));
     Ok(())
 }
+
+#[tokio::test]
+async fn lone_unassessed_result_stays_visible_in_system_glance_and_summary() -> R {
+    use ownhealth_core::access::all_scopes;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Creatinine", "loinc": "2160-0", "unit": "mg/dL", "value": "0.9", "date": "2026-03-02"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let mut conn = a.rt.pool.acquire().await?;
+    let pack = ownhealth_rules::load_pack()?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let ev = ownhealth_rules::engine::evaluate(&mut conn, pid, day, &pack, None, None).await?;
+    let state_body = ownhealth_rules::build_state(&mut conn, pid, day, None).await?;
+
+    // 1. System card: kidney must have newest date set and stay unassessed (not ok, not stale).
+    let kidney_sys = ev.systems.iter().find(|s| s.key == "kidney").expect("kidney system");
+    assert_eq!(
+        kidney_sys.newest,
+        Some(day),
+        "system card must keep newest date for lone unassessed result"
+    );
+    assert_eq!(
+        kidney_sys.status, "nodata",
+        "system card must stay unassessed, not ok or stale"
+    );
+
+    // 2. Glance card: kidney card must include the creatinine marker row and newest date.
+    let glance =
+        ownhealth_rules::glance::build_dashboard(&mut conn, &ev, &state_body, &pack, "en", &all_scopes()).await?;
+    let kidney_card = glance["systems"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["key"] == "kidney"))
+        .expect("kidney glance card");
+    assert_eq!(kidney_card["newest"], json!("2026-03-02"), "{kidney_card}");
+    assert_eq!(kidney_card["status"], json!("nodata"), "{kidney_card}");
+    let markers = kidney_card["markers"].as_array().expect("markers array");
+    let cr_card = markers
+        .iter()
+        .find(|m| m["alias_group"] == "creatinine")
+        .expect("creatinine must remain visible on glance card");
+    assert_eq!(cr_card["status"], json!("nodata"), "{cr_card}");
+
+    // 3. Doctor summary: creatinine must show as Unassessed, never "No data" or "In range".
+    let summary_en = ownhealth_rules::summary::build(
+        &mut conn,
+        pid,
+        &all_scopes(),
+        &ownhealth_rules::summary::Options {
+            lang: "en".into(),
+            specialty: "gp".into(),
+            sensitive_open: false,
+            as_of: day,
+        },
+    )
+    .await?;
+    let cr_sum = summary_en["markers"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|m| m["group"] == "creatinine"))
+        .expect("creatinine in gp summary");
+    assert!(
+        cr_sum.get("not_measured").is_none(),
+        "measured row must not be not_measured: {cr_sum}"
+    );
+    assert_eq!(cr_sum["status"], json!("nodata"), "{cr_sum}");
+    assert_eq!(cr_sum["status_text"], json!("Unassessed"), "{cr_sum}");
+
+    let summary_es = ownhealth_rules::summary::build(
+        &mut conn,
+        pid,
+        &all_scopes(),
+        &ownhealth_rules::summary::Options {
+            lang: "es".into(),
+            specialty: "gp".into(),
+            sensitive_open: false,
+            as_of: day,
+        },
+    )
+    .await?;
+    let cr_sum_es = summary_es["markers"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|m| m["group"] == "creatinine"))
+        .expect("creatinine in es gp summary");
+    assert_eq!(cr_sum_es["status_text"], json!("Sin evaluar"), "{cr_sum_es}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn chart_and_engine_agree_on_whitespace_printed_flag_and_group_rule() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+
+    // Earlier row belongs to pack analyte `glucose` (even though its LOINC is an ldl_c code):
+    // must NOT count as a prior comparable exact reading for `ldl_c`.
+    commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Glucose".into(),
+            printed_value: "95".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(Decimal::from(95)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            specimen: None,
+            loinc: Some("13457-7".into()),
+            alias_group: "glucose".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::from(95)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: None,
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2025-02-01T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Lone ldl_c row with whitespace-only printed_flag and no bounds/interpretation.
+    commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "LDL cholesterol".into(),
+            printed_value: "110".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: None,
+            printed_flag: Some("   ".into()),
+            value_num: Some(Decimal::from(110)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            specimen: None,
+            loinc: Some("13457-7".into()),
+            alias_group: "ldl_c".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::from(110)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: None,
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-02T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let word = ownhealth_rules::status_word(&mut conn, pid, "ldl_c", day).await?;
+    assert_eq!(
+        word, "nodata",
+        "engine must treat whitespace flag and cross-group LOINC as unassessed"
+    );
+
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    assert_eq!(
+        trend["points"][0].get("status"),
+        Some(&Value::Null),
+        "chart must agree with engine on whitespace printed_flag and group rule: {trend}"
+    );
+    Ok(())
+}
