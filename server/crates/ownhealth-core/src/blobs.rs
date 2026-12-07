@@ -674,6 +674,21 @@ pub(crate) async fn upload_holders(
 thread_local! {
     static BETWEEN_LOOKUPS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    // Signal after settle opens the path so the test can replace it without a timer.
+    static BEFORE_REVIEWED_LOCK: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+    static NO_NOCLOBBER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn persist_noclobber(tmp: tempfile::TempPath, target: &Path) -> Result<(), tempfile::PathPersistError> {
+    #[cfg(test)]
+    if NO_NOCLOBBER.with(std::cell::Cell::get) {
+        return Err(tempfile::PathPersistError {
+            error: io::Error::new(io::ErrorKind::Unsupported, "no no-clobber publication in this test"),
+            path: tmp,
+        });
+    }
+    tmp.persist_noclobber(target)
 }
 
 impl BlobStore {
@@ -843,13 +858,26 @@ impl BlobStore {
         }
         let mut tmp = tempfile::TempPath::try_from_path(tmp)?;
         loop {
-            match tmp.persist_noclobber(target) {
+            match persist_noclobber(tmp, target) {
                 Ok(()) => return Ok(true),
                 Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                     tmp = error.path;
                     if provisional || Self::adopt_existing(target)? {
                         return Ok(false);
                     }
+                }
+                Err(error)
+                    if !provisional
+                        && (error.error.kind() == io::ErrorKind::Unsupported
+                            || (cfg!(unix) && error.error.raw_os_error() == Some(libc::EPERM))) =>
+                {
+                    // Some volumes cannot publish without replacing an existing name. Only
+                    // ordinary uploads may use a plain rename, after trying to reuse the target.
+                    if Self::adopt_existing(target)? {
+                        return Ok(false);
+                    }
+                    error.path.persist(target).map_err(|error| error.error)?;
+                    return Ok(true);
                 }
                 Err(error) => return Err(error.error.into()),
             }
@@ -916,8 +944,18 @@ impl BlobStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
+        #[cfg(test)]
+        if let Some(opened) = BEFORE_REVIEWED_LOCK.with(|hook| hook.borrow_mut().take()) {
+            let _ = opened.send(());
+        }
         file.lock()?;
-        if file.metadata()?.permissions().readonly() {
+        let current = match path.metadata() {
+            Ok(current) => current,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let opened = file.metadata()?;
+        if stamp(&current) != stamp(&opened) || opened.permissions().readonly() {
             return Ok(());
         }
         let mut header = [0; HEADER];
@@ -2575,6 +2613,74 @@ mod tests {
         // and a file changed after it was checked once is caught again
         fs::write(&plain, b"%PDF-1.4 forged after the first read!!")?;
         assert!(store.get_bytes(p, &h).is_err(), "a checked file changed later");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settle_reviewed_keeps_an_upload_that_replaced_the_open_file() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = sealing_store(dir.path())?;
+        let owner = BlobOwner::Profile(Uuid::new_v4());
+        let data = b"synthetic reviewed upload";
+        let sha = store.put_bytes(owner, data)?;
+        let Some(Found::Sealed { path, .. }) = store.find(owner, &sha)? else {
+            panic!("expected a sealed file");
+        };
+        // A reviewed approval publishes its file writable and retains its header fingerprint.
+        set_mode(&path, 0o600)?;
+        let mut header = [0u8; HEADER];
+        File::open(&path)?.read_exact(&mut header)?;
+        let seal: [u8; 32] = Sha256::digest(header).into();
+        std::thread::scope(|scope| -> Result<(), BlobError> {
+            let holder = File::open(&path)?;
+            holder.lock()?;
+            let (opened, wait_for_open) = std::sync::mpsc::channel();
+            let (store, sha) = (&store, &sha);
+            let settling = scope.spawn(move || {
+                BEFORE_REVIEWED_LOCK.with(|hook| *hook.borrow_mut() = Some(opened));
+                store.settle_reviewed(owner, sha, &seal, false)
+            });
+            wait_for_open.recv().expect("settle opened the provisional file");
+            // An unlocked removal unlinks that file and an ordinary upload publishes the same bytes.
+            fs::remove_file(&path)?;
+            assert_eq!(store.put_bytes(owner, data)?, *sha);
+            drop(holder);
+            settling.join().expect("settle thread")?;
+            Ok(())
+        })?;
+        assert!(
+            store.exists(owner, &sha),
+            "settle removed the ordinary upload's new file"
+        );
+        assert_eq!(store.get_bytes(owner, &sha)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_uploads_can_land_without_no_clobber_support() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = sealing_store(dir.path())?;
+        let owner = BlobOwner::Profile(Uuid::new_v4());
+        let data = b"synthetic ordinary upload";
+        NO_NOCLOBBER.with(|flag| flag.set(true));
+        let sha = store.put_bytes(owner, data)?;
+        assert_eq!(store.get_bytes(owner, &sha)?, data);
+        let Some(Found::Sealed { path, .. }) = store.find(owner, &sha)? else {
+            panic!("expected a sealed file");
+        };
+        let sealed = fs::read(&path)?;
+        assert_eq!(store.put_bytes(owner, data)?, sha);
+        assert_eq!(fs::read(path)?, sealed, "a duplicate upload replaced the existing copy");
+
+        let tmp = store.staging_path("upload-reviewed-test")?;
+        fs::write(&tmp, b"synthetic reviewed spool")?;
+        let reviewed = dir.path().join("reviewed");
+        assert!(matches!(
+            BlobStore::land_at(&tmp, &reviewed, true),
+            Err(BlobError::Io(error)) if error.kind() == io::ErrorKind::Unsupported
+        ));
+        assert!(!reviewed.exists());
         Ok(())
     }
 

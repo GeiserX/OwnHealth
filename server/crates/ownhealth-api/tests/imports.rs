@@ -2828,18 +2828,14 @@ async fn staged_approval_commit_failure_removes_the_published_blob() -> R {
     Ok(())
 }
 
-#[tokio::test]
-async fn staged_approval_recovery_removes_the_blob_after_the_request_is_lost() -> R {
+async fn interrupt_staged_approval(a: &App) -> anyhow::Result<String> {
     use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::jobs::{JobContext, run_one};
 
-    ownhealth_core::documents::import_transfer::register_cleanup();
-    let a = app().await?;
     let owner = BlobOwner::Profile(a.family.profile("alex"));
     let pdf = glucose_pdf("LN-FILING-RECOVERY");
     let sha = transfer_digest(&pdf);
-    let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
-    let (gate, blocker) = fail_staged_approval_commit(&a).await?;
+    let queued = stage_document(a, transfer_token(a).await?, "synthetic.pdf", &pdf).await?;
+    let (gate, blocker) = fail_staged_approval_commit(a).await?;
     let accept = format!("/review/{}/accept", queued.proposal_id);
     let (_, query) = tokio::select! {
         reply = a.post("alex", &accept, Some(json!({}))) => anyhow::bail!("approval finished early: {reply:?}"),
@@ -2849,6 +2845,18 @@ async fn staged_approval_recovery_removes_the_blob_after_the_request_is_lost() -
     assert!(a.rt.blobs.is_sealed(owner, &sha)?);
     // The request was dropped at COMMIT. The independent job is all that can clean up now.
     gate.rollback().await?;
+    Ok(sha)
+}
+
+#[tokio::test]
+async fn staged_approval_recovery_removes_the_blob_after_the_request_is_lost() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::jobs::{JobContext, run_one};
+
+    ownhealth_core::documents::import_transfer::register_cleanup();
+    let a = app().await?;
+    let sha = interrupt_staged_approval(&a).await?;
+    let owner = BlobOwner::Profile(a.family.profile("alex"));
     let kind = "blobs.settle_reviewed";
     let job: i64 = sqlx::query_scalar("update job set run_after = now() where kind = $1 returning id")
         .bind(kind)
@@ -2864,6 +2872,50 @@ async fn staged_approval_recovery_removes_the_blob_after_the_request_is_lost() -
     assert_eq!(state, "done");
     assert_eq!(a.count("select count(*) from document").await?, 0);
     assert!(!a.rt.blobs.exists(owner, &sha), "recovery left the rolled-back blob");
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_approval_recovery_files_a_review_item_after_its_final_attempt() -> R {
+    use ownhealth_core::jobs::{JobContext, run_one};
+
+    ownhealth_core::documents::import_transfer::register_cleanup();
+    let a = app().await?;
+    interrupt_staged_approval(&a).await?;
+    let kind = "blobs.settle_reviewed";
+    // Valid hex with an invalid seal makes recovery fail with a retryable decryption error.
+    let job: i64 = sqlx::query_scalar(
+        "update job
+         set run_after = now(), attempts = max_attempts - 1,
+             payload = jsonb_set(payload, '{sealed}', to_jsonb('00'::text))
+         where kind = $1 returning id",
+    )
+    .bind(kind)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let ctx = JobContext::new(a.rt.pool.clone(), a.rt.settings.clone(), a.rt.blobs.clone());
+    let kinds = [kind.to_owned()];
+    assert_eq!(run_one(&ctx, "core", Some(&kinds)).await?.map(|ran| ran.id), Some(job));
+
+    let (state, attempts, max_attempts): (String, i32, i32) =
+        sqlx::query_as("select state, attempts, max_attempts from job where id = $1")
+            .bind(job)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(state, "dead");
+    assert_eq!(attempts, max_attempts);
+    let item: Option<(Option<uuid::Uuid>, Option<uuid::Uuid>)> = sqlx::query_as(
+        "select household_id, profile_id from review_item
+         where kind = 'job_failed' and status = 'open' and payload->>'job_id' = $1",
+    )
+    .bind(job.to_string())
+    .fetch_optional(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        item,
+        Some((Some(a.family.household_id), Some(a.family.profile("alex")))),
+        "the household did not get a failed-job review item"
+    );
     Ok(())
 }
 

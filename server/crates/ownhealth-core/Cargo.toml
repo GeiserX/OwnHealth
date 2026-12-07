@@ -25,6 +25,7 @@ hex.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 ipnet.workspace = true
+libc.workspace = true
 # ES256 verify for SMART Health Cards (jose.rs); the version ownhealth-auth testing already locks
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 rand.workspace = true

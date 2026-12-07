@@ -603,7 +603,7 @@ impl Publication {
         enqueue(
             conn,
             CLEANUP_JOB,
-            &json!({"owner": self.profile_id, "sealed": hex::encode(sealed)}),
+            &json!({"profile_id": self.profile_id, "sealed": hex::encode(sealed)}),
             EnqueueOptions {
                 run_after: Some(Utc::now() + chrono::Duration::minutes(1)),
                 ..EnqueueOptions::default()
@@ -622,8 +622,8 @@ impl Publication {
         if Self::spool_path(blobs, self.spool)?.try_exists()? {
             return Ok(false);
         }
-        let (held, _) = upload_holders(&mut tx, self.profile_id, &self.sha).await?;
-        self.finish(blobs, held)?;
+        let (mine, _) = upload_holders(&mut tx, self.profile_id, &self.sha).await?;
+        self.finish(blobs, mine)?;
         tx.commit().await?;
         Ok(true)
     }
@@ -637,7 +637,7 @@ impl Publication {
 pub fn register_cleanup() {
     register_handler(CLEANUP_JOB, |ctx, job| {
         Box::pin(async move {
-            let profile_id = job.uuid("owner")?;
+            let profile_id = job.uuid("profile_id")?;
             let Some(key) = lookup_profile_key(&ctx.blobs, profile_id, false).await? else {
                 // The unkeyed blob sweep takes care of deleted profiles.
                 return Ok(None);
