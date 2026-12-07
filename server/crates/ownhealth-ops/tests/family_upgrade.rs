@@ -363,3 +363,53 @@ async fn a_shared_relative_keeps_every_condition_through_the_1394_backfill() -> 
     assert_eq!(texts, ["first", "second", "third"], "{:?}", now.facts);
     Ok(())
 }
+
+/// The backfill's `oh_condition_slot` and the resolver's `condition_slot` give one string for every
+/// condition, and two different (system, code) tuples never share a slot, even when a `|`, `#` or `\`
+/// sits inside a part (#305 review round 2, finding 14).
+#[tokio::test]
+async fn the_backfill_and_the_resolver_give_each_condition_one_slot() -> anyhow::Result<()> {
+    use ownhealth_core::family::FamilyCondition;
+    use ownhealth_core::family::resolve::condition_slot;
+
+    let db = TestDb::empty().await?;
+    migrate(&db.pool, &embedded()?).await?;
+    let coded = |system: &str, code: &str| FamilyCondition {
+        kind: "cancer".into(),
+        code_system: Some(system.into()),
+        code: Some(code.into()),
+        ..FamilyCondition::default()
+    };
+    let text = |text: &str| FamilyCondition {
+        kind: "other".into(),
+        text: Some(text.into()),
+        ..FamilyCondition::default()
+    };
+    let cases = [
+        coded("a|b", "c"),
+        coded("a", "b|c"),
+        coded("x", "X#2"),
+        coded("x\\", "|y"),
+        coded("x", "\\|y"),
+        text("  Breast\u{a0}\u{2003}CANCER\t"),
+        text("Cáncer De  Mama"),
+        text("a|b#2"),
+        text("\u{3000}\u{85}"),
+        FamilyCondition { kind: "stroke".into(), ..FamilyCondition::default() },
+    ];
+    let mut c = db.pool.acquire().await?;
+    let mut slots = Vec::new();
+    for case in &cases {
+        let sql: String = sqlx::query_scalar("select oh_condition_slot($1)")
+            .bind(serde_json::to_value(case)?)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(sql, condition_slot(case), "{case:?}");
+        slots.push(sql);
+    }
+    assert_ne!(slots[0], slots[1], "(a|b, c) and (a, b|c) are different conditions");
+    assert_ne!(slots[3], slots[4], "(x\\, |y) and (x, \\|y) are different conditions");
+    assert_eq!(slots[5], "text:breast cancer");
+    assert_eq!(slots[8], "kind:other", "white space alone is no text");
+    Ok(())
+}

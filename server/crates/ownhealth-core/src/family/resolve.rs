@@ -187,30 +187,50 @@ impl<'de> Deserialize<'de> for Unit {
 /// The facts of an ancestor, one value per unit. A unit that is absent says nothing.
 pub type Facts = BTreeMap<Unit, Value>;
 
-/// The slot of a condition: its code when it has one, its normalised text otherwise. Every `#` of
-/// the code or text is doubled, so the `#n` that [`units_of`] appends to a second condition of one
-/// slot can never equal the slot of a condition whose own code ends in `#n`.
+/// The slot of a condition: its code system and code when it has a code, its normalised text
+/// otherwise, its kind when it has neither. Each part is escaped (`\` `|` `#` take a leading `\`), so
+/// the `|` between system and code and the `#n` that [`units_of`] appends to a second condition of
+/// one slot are the only bare separators: two different tuples never share a slot, and a slot never
+/// equals another slot plus a suffix. Migration 1394's `oh_condition_slot` computes the same string.
 pub fn condition_slot(c: &FamilyCondition) -> String {
-    base_slot(c).replace('#', "##")
-}
-
-fn base_slot(c: &FamilyCondition) -> String {
     match (c.code_system.as_deref(), c.code.as_deref()) {
-        (Some(system), Some(code)) if !code.is_empty() => format!("{system}|{code}"),
-        _ => match c.text.as_deref() {
-            Some(text) if !text.trim().is_empty() => {
-                let normal: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
-                format!("text:{}", normal.join(" "))
-            }
-            _ => format!("kind:{}", c.kind),
+        (Some(system), Some(code)) if !system.is_empty() && !code.is_empty() => {
+            format!("{}|{}", slot_part(system), slot_part(code))
+        }
+        _ => match c.text.as_deref().map(normal_text) {
+            Some(text) if !text.is_empty() => format!("text:{}", slot_part(&text)),
+            _ => format!("kind:{}", slot_part(&c.kind)),
         },
     }
 }
 
+/// One escaped part of a slot.
+fn slot_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '|' | '#') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Text as a slot compares it: ASCII letters lowercased, runs of Unicode white space made one space,
+/// none at either end. Both rules are exact in SQL too (`oh_condition_slot`), so an imported and a
+/// backfilled condition with one text share a slot.
+fn normal_text(text: &str) -> String {
+    text.split(char::is_whitespace)
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The units of one relative's fields, in the order a person entered them. Two conditions of one
 /// relative that fall in one slot (two cancers coded with the catalog's one code) keep both: the
-/// later ones get `#2`, `#3`. A slot holds each `#` of its code doubled ([`condition_slot`]), so the
-/// suffix is the only single `#` in a unit name.
+/// later ones get `#2`, `#3`. A slot escapes each `#` of its parts ([`condition_slot`]), so the
+/// suffix is the only bare `#` in a unit name.
 pub fn units_of(m: &MemberIn) -> Vec<(Unit, Value)> {
     let mut f = Vec::new();
     let text = |v: &Option<String>| v.as_ref().map(|s| json!(s));

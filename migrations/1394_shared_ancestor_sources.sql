@@ -451,16 +451,29 @@ alter table family_member
 
 -- One baseline change set per existing ancestor, at version 0: a `set` for each non-empty unit of
 -- its current revision, with the revision's actor, time, source and source link.
--- The slot doubles every `#` of the code or text, as `resolve::condition_slot` does, so the `#n` of a
--- second condition in one slot never equals the slot of a condition whose own code ends in `#n`.
+-- The slot of a condition, the same string as `resolve::condition_slot`: `system|code` when it has a
+-- code, `text:<text>` when it has text, `kind:<kind>` otherwise. Each part escapes `\`, `|` and `#`
+-- with a `\`, so the `|` between system and code and the `#n` of a second condition in one slot are the
+-- only bare separators. Text lowercases ASCII letters only and folds runs of Unicode white space (the
+-- set Rust's `char::is_whitespace` uses) to one space, rules SQL and Rust apply exactly alike.
+create function oh_slot_part(t text) returns text language sql immutable as $$
+  select regexp_replace(t, '([\\|#])', '\\\1', 'g')
+$$;
+create function oh_slot_text(t text) returns text language sql immutable as $$
+  select translate(
+    regexp_replace(
+      regexp_replace(t, '[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+', ' ', 'g'),
+      '^ | $', '', 'g'),
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+$$;
 create function oh_condition_slot(c jsonb) returns text language sql immutable as $$
-  select replace(case
+  select case
     when coalesce(c->>'code_system', '') <> '' and coalesce(c->>'code', '') <> ''
-      then (c->>'code_system') || '|' || (c->>'code')
-    when btrim(coalesce(c->>'text', '')) <> ''
-      then 'text:' || lower(regexp_replace(btrim(c->>'text'), '\s+', ' ', 'g'))
-    else 'kind:' || (c->>'kind')
-  end, '#', '##')
+      then oh_slot_part(c->>'code_system') || '|' || oh_slot_part(c->>'code')
+    when oh_slot_text(coalesce(c->>'text', '')) <> ''
+      then 'text:' || oh_slot_part(oh_slot_text(c->>'text'))
+    else 'kind:' || oh_slot_part(coalesce(c->>'kind', ''))
+  end
 $$;
 
 with current_revision as (
