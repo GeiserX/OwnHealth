@@ -2319,7 +2319,6 @@ export const pt: Table = {
 	shl_created: "criada em",
 	shl_who_bg: "O acesso de emergência a {name} não permite partilhar este perfil.",
 	shl_summary_closed: "Todas as ligações incluem o resumo, e o resumo de {name} está bloqueado ou fora do teu acesso, por isso não podes partilhar este perfil.",
-	err_family_promotion_owner_required: "Só a pessoa titular do perfil pode resolver este pedido de partilha.",
 	err_family_promotion_separate_detach: "Desassocia os documentos num pedido separado e depois partilha a ficha deste familiar.",
 	err_family_promotion_imported: "Um familiar de um ficheiro importado fica neste perfil e não pode ser partilhado. Pode ser adicionado de novo como familiar partilhado.",
 	err_not_sharer: "Só o titular ou um tutor deste perfil o pode partilhar.",

@@ -69,19 +69,15 @@ const SOURCES: &[(&str, Source)] = &[
     ("family_promotion_refusals", |_| {
         Box::pin(async {
             use ownhealth_api::routes::family_history::PROMOTION_SEPARATE_DETACH_MESSAGE;
-            use ownhealth_core::family::ancestors::{PROMOTION_IMPORTED_MESSAGE, PROMOTION_OWNER_REQUIRED_MESSAGE};
-            let mut owner_required = dict_words("err_family_promotion_owner_required")?;
-            let separate_detach = dict_words("err_family_promotion_separate_detach")?;
+            use ownhealth_core::family::ancestors::PROMOTION_IMPORTED_MESSAGE;
+            let mut separate_detach = dict_words("err_family_promotion_separate_detach")?;
             let imported = dict_words("err_family_promotion_imported")?;
-            assert_eq!(owner_required.len(), LANGS.len());
             assert_eq!(separate_detach.len(), LANGS.len());
             assert_eq!(imported.len(), LANGS.len());
-            assert_eq!(owner_required[0], PROMOTION_OWNER_REQUIRED_MESSAGE);
             assert_eq!(separate_detach[0], PROMOTION_SEPARATE_DETACH_MESSAGE);
             assert_eq!(imported[0], PROMOTION_IMPORTED_MESSAGE);
-            owner_required.extend(separate_detach);
-            owner_required.extend(imported);
-            Ok(owner_required)
+            separate_detach.extend(imported);
+            Ok(separate_detach)
         })
     }),
     ("gedcom_refusals", |_| {
