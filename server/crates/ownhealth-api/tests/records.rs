@@ -2105,7 +2105,8 @@ async fn titre_lower_bounds_rederive_and_second_writer_parity() -> R {
             previous: None,
         },
     )
-    .await?;
+    .await?
+    .observation;
     obs_colon.alias_group = r_titre.alias_group.clone();
     let m = ownhealth_core::dedup::match_observation(&mut conn, &obs_colon, None, true).await?;
     assert!(
@@ -3614,10 +3615,214 @@ async fn chart_and_engine_agree_on_whitespace_printed_flag_and_group_rule() -> R
 
     let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=ldl_c").await?;
     assert_eq!(status, StatusCode::OK, "{trend}");
+    let points = trend["points"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("points array"))?;
     assert_eq!(
-        trend["points"][0].get("status"),
+        points.len(),
+        1,
+        "chart must include only the March 2 LDL point: {trend}"
+    );
+    assert_eq!(points[0]["date"], "2026-03-02", "expected March 2 LDL point: {trend}");
+    assert_eq!(
+        points[0]["value"].as_f64(),
+        Some(110.0),
+        "expected LDL value 110: {trend}"
+    );
+    assert_eq!(
+        points[0].get("status"),
         Some(&Value::Null),
         "chart must agree with engine on whitespace printed_flag and group rule: {trend}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let sam_uid = a.family.user("sam");
+    let mut conn = a.rt.pool.acquire().await?;
+
+    // Earlier vital-signs glucose (exact, mg/dL, no bounds/flag) + later laboratory glucose.
+    let make = |category: &str, at: &str, val: i64| -> anyhow::Result<ObservationIn> {
+        Ok(ObservationIn {
+            profile_id: pid,
+            category: category.into(),
+            source_kind: "self_reported".into(),
+            printed_name: "Glucose".into(),
+            printed_value: val.to_string(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(Decimal::from(val)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            specimen: None,
+            loinc: Some("2345-7".into()),
+            alias_group: "glucose".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::from(val)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: None,
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339(at)?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        })
+    };
+    commit_observation(
+        &mut conn,
+        &make("vital-signs", "2026-03-01T12:00:00Z", 92)?,
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    commit_observation(
+        &mut conn,
+        &make("laboratory", "2026-03-02T12:00:00Z", 95)?,
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    sqlx::query("update profile_grant set role = 'viewer', categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(sam_uid)
+        .bind(pid)
+        .bind(&["read:labs"][..])
+        .execute(&mut *conn)
+        .await?;
+    drop(conn);
+
+    // read:labs-only caller must not infer the hidden vital-signs prior through status.
+    let (status, labs_trend) = get(&a, "sam", "/profiles/alex/trend?code=glucose").await?;
+    assert_eq!(status, StatusCode::OK, "{labs_trend}");
+    let pts = labs_trend["points"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("points array"))?;
+    assert_eq!(pts.len(), 1, "only lab point should appear: {labs_trend}");
+    assert_eq!(
+        pts[0].get("status"),
+        Some(&Value::Null),
+        "vital-signs prior must not turn lab point from unassessed to ok: {labs_trend}"
+    );
+
+    // Full-access caller sees both readings and gets ok on the second point.
+    let (status_full, full_trend) = get(&a, "alex", "/profiles/alex/trend?code=glucose").await?;
+    assert_eq!(status_full, StatusCode::OK, "{full_trend}");
+    let full_pts = full_trend["points"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("full points array"))?;
+    assert_eq!(full_pts.len(), 2, "full caller sees both points: {full_trend}");
+    assert_eq!(
+        full_pts[1]["status"], "ok",
+        "authorized prior should qualify: {full_trend}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_correction_surfaces_failed_range_check_as_warning() -> R {
+    use ownhealth_core::observations::{CommitOptions, EffectivePrecision, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    sqlx::query("update profile set sex_at_birth = null where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let orig = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic sexed marker".into(),
+            printed_value: "18".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: Some("Men: 10 - 20; Women: 15 - 25".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(18)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::from(10)),
+            ref_high: Some(Decimal::from(20)),
+            ref_applies: Some(json!({"sex": "male"})),
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_sexed_marker".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::from(18)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2025-06-15T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    drop(conn);
+
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic sexed marker",
+            "value": "19",
+            "unit": "mg/dL",
+            "effective_at": "2025-06-15",
+            "corrects": orig.id,
+            "reason": "typo"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let warnings = body["warnings"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected warnings array in {body}"))?;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["reason"] == "range_parse" && w["ok"] == false),
+        "expected range_parse warning: {body}"
+    );
+    let new_id: Uuid = body["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("id string"))?
+        .parse()?;
+    let saved = get_observation(&mut *a.rt.pool.acquire().await?, new_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved observation"))?;
+    assert_eq!(saved.ref_low, Some(Decimal::from(10)));
+    assert_eq!(saved.ref_high, Some(Decimal::from(20)));
     Ok(())
 }

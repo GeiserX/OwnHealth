@@ -1346,7 +1346,7 @@ async fn manual_observation(
     } else {
         None
     };
-    let obs = match prepare_manual_observation(
+    let prepared = match prepare_manual_observation(
         &mut tx,
         &ManualBuildIn {
             profile_id: perm.profile.id,
@@ -1367,10 +1367,12 @@ async fn manual_observation(
     )
     .await
     {
-        Ok(obs) => obs,
+        Ok(prepared) => prepared,
         Err(ownhealth_core::Error::Invalid(msg)) => return Err(bad_input(&msg).into()),
         Err(e) => return Err(e.into()),
     };
+    let obs = prepared.observation;
+    let warnings = prepared.warnings;
     let src_in = SrcIn {
         profile_id: Some(perm.profile.id),
         label: Some("manual".into()),
@@ -1484,6 +1486,9 @@ async fn manual_observation(
         "alias_group": alias_group,
         "effective_at": pydantic_datetime_utc(&row.effective_at),
     });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
     if linked {
         // the stored observation, now with this entry as one more source: nothing new was created, so
         // the id is not this request's to undo
