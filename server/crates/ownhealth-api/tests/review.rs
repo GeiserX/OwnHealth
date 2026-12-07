@@ -2169,3 +2169,101 @@ async fn staged_upload_approval_waits_for_profile_deletion_before_locking_the_it
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     Ok(())
 }
+
+/// A shared relative Alex's caregiver grant on Carmen reads only when `sensitive` is false: an
+/// ancestor written by a person, manually linked to Carmen, with a free-text condition.
+async fn carmen_relative(a: &App, sensitive: bool) -> anyhow::Result<Uuid> {
+    use ownhealth_core::family::{FamilyCondition, MemberIn, ancestors};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let mut m = MemberIn::new(a.family.profile("carmen"), "MGRMTH");
+    m.display_name = Some("Synthetic grandmother".into());
+    m.deceased = true;
+    m.conditions.push(FamilyCondition {
+        kind: "other".into(),
+        text: Some("synthetic private wording".into()),
+        ..FamilyCondition::default()
+    });
+    if sensitive {
+        m.sensitivity = vec!["mental_health".into()];
+    }
+    let mut c = a.conn().await?;
+    let user = a.family.user("alex");
+    let made = ancestors::create(&mut c, &m, &SrcRef::New(SrcIn::manual(Some(user))), "person", Some(user)).await?;
+    Ok(sqlx::query_scalar("select ancestor_id from family_member where id = $1")
+        .bind(made.id)
+        .fetch_one(&mut *c)
+        .await?)
+}
+
+/// A conflict about a shared relative shows only to who sees the relative: a reader without
+/// read:sensitive is not listed it, does not count it, gets 404 on its detail and its dismiss, and the
+/// item that does show carries no field key, which may hold a condition's own words (#305 review
+/// round 2, finding 2).
+#[tokio::test]
+async fn test_a_family_conflict_shows_only_to_who_sees_its_relative() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &["read:records", "read:summary"]).await?;
+    let mut ids = Vec::new();
+    for sensitive in [true, false] {
+        let ancestor = carmen_relative(&a, sensitive).await?;
+        let payload = json!({"ancestor_id": ancestor, "fields": ["condition:text:synthetic private wording"],
+                             "digest_seen": Uuid::new_v4()});
+        ids.push(item(&a, "carmen", ownhealth_core::family::intake::CONFLICT, Some(payload), json!({})).await?);
+    }
+    let (hidden, shown) = (ids[0], ids[1]);
+    let (s, listed) = a.get("alex", "/review?profile=carmen").await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    let text = listed.to_string();
+    assert!(text.contains(&shown.to_string()), "positive control: {listed}");
+    assert!(!text.contains(&hidden.to_string()), "{listed}");
+    assert!(!text.contains("private wording"), "a field key leaks: {listed}");
+    assert_eq!(listed["open"], json!(1), "{listed}");
+    let (s, v) = a.get("alex", &format!("/review/{hidden}")).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, v) = a.post("alex", &format!("/review/{hidden}/dismiss"), None).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(status_of(&a, hidden).await?, "open");
+    let (s, v) = a.get("alex", &format!("/review/{shown}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["payload"].get("fields").is_none(), "{v}");
+    let (s, me) = a.get("alex", "/me").await?;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(me["review_open"], json!(1), "the count holds the hidden conflict: {me}");
+    Ok(())
+}
+
+/// A caller with a grant on the profile but no right to review there gets the answer a missing item
+/// gets for a family item hidden from them, and 403 only for one they would see (#305 review round 2,
+/// finding 8).
+#[tokio::test]
+async fn test_a_hidden_family_item_answers_as_a_missing_one_whatever_the_role() -> R {
+    let a = app().await?;
+    // Sam views Alex's profile only: no review role, no read:sensitive
+    let ancestor = {
+        use ownhealth_core::family::{MemberIn, ancestors};
+        use ownhealth_core::provenance::{SrcIn, SrcRef};
+        let mut m = MemberIn::new(a.family.profile("alex"), "MGRMTH");
+        m.display_name = Some("Synthetic grandmother".into());
+        m.deceased = true;
+        m.sensitivity = vec!["mental_health".into()];
+        let mut c = a.conn().await?;
+        let user = a.family.user("alex");
+        let made = ancestors::create(&mut c, &m, &SrcRef::New(SrcIn::manual(Some(user))), "person", Some(user)).await?;
+        sqlx::query_scalar::<_, Uuid>("select ancestor_id from family_member where id = $1")
+            .bind(made.id)
+            .fetch_one(&mut *c)
+            .await?
+    };
+    let payload = json!({"ancestor_id": ancestor, "fields": [], "digest_seen": Uuid::new_v4()});
+    let hidden = item(&a, "alex", ownhealth_core::family::intake::CONFLICT, Some(payload), json!({})).await?;
+    let missing = Uuid::new_v4();
+    for path in ["", "/family-preview"] {
+        let (s, v) = a.get("sam", &format!("/review/{hidden}{path}")).await?;
+        let (s_missing, v_missing) = a.get("sam", &format!("/review/{missing}{path}")).await?;
+        assert_eq!((s, &v), (s_missing, &v_missing), "{path}");
+    }
+    let (s, v) = a.post("sam", &format!("/review/{hidden}/accept"), Some(json!({}))).await?;
+    let (s_missing, v_missing) = a.post("sam", &format!("/review/{missing}/accept"), Some(json!({}))).await?;
+    assert_eq!((s, v), (s_missing, v_missing));
+    Ok(())
+}

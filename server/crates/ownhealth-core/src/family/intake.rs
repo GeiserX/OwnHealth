@@ -1284,14 +1284,18 @@ pub fn offered(
 /// that the approval links a relative the profile unlinked ([`decision_digest`]).
 pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, chosen: Option<Uuid>) -> Result<Value> {
     let ctx = Context::load(&mut *conn, item, user).await?;
+    // every target the item offers is resolved once, the same reads whichever the reviewer picked,
+    // so a hidden target and one the item does not offer answer alike, in time too (round 2,
+    // finding 8)
+    let mut shown = BTreeMap::new();
     let mut candidates = Vec::new();
-    let mut seen = BTreeSet::new();
     for a in ctx.suggested.iter().chain(ctx.candidates.iter()).copied() {
-        if !seen.insert(a) {
+        if shown.contains_key(&a) {
             continue;
         }
-        if let Some((before, ..)) = ctx.compare(&mut *conn, a).await? {
-            candidates.push(json!({"id": a, "display_name": before.facts.get(&Unit::DisplayName)}));
+        if let Some(compared) = ctx.compare(&mut *conn, a).await? {
+            candidates.push(json!({"id": a, "display_name": compared.0.facts.get(&Unit::DisplayName)}));
+            shown.insert(a, compared);
         }
     }
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
@@ -1307,7 +1311,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
     let Some(ancestor) = target else {
         return Ok(json!({"fields": [], "candidates": candidates, "keep_digest": keep_digest}));
     };
-    let Some((before, after, inputs_before, inputs_after)) = ctx.compare(&mut *conn, ancestor).await? else {
+    let Some((before, after, inputs_before, inputs_after)) = shown.remove(&ancestor) else {
         return Ok(unavailable);
     };
     let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
@@ -1420,6 +1424,18 @@ struct Viewer {
 }
 
 impl Viewer {
+    /// The viewer behind `own`, a reader's own grant on a profile of the household.
+    async fn of(conn: &mut PgConnection, own: &crate::access::Permission) -> Result<Viewer> {
+        let (user, household) = (own.user_id(), own.profile.household_id);
+        let opens = approver_opens(&mut *conn, user, household).await?;
+        Ok(Viewer {
+            user,
+            household,
+            own: Some(own.own_only()),
+            opens,
+        })
+    }
+
     async fn load(conn: &mut PgConnection, user: Uuid, household: Uuid, profile: Option<Uuid>) -> Result<Viewer> {
         let own = match profile {
             Some(p) => {
@@ -1584,19 +1600,32 @@ async fn approver_opens(conn: &mut PgConnection, user: Uuid, household: Uuid) ->
     Ok(out)
 }
 
-/// Whether a family review item may show to `perm` at all: its file opens to the reader's own grant
-/// on the item's profile (sensitivity included) on the placement the item was made for. A file that
-/// moved, left or became sensitive hides the incoming relative it carries (#305 review, finding 1).
-/// An item with no file (a conflict) shows here; its preview checks the relative itself.
+/// Whether a family review item may show to `perm`, the one check every read, count, preview and
+/// change of a family item goes through (#305 review rounds 1 and 2, findings 1, 2 and 8). The item
+/// must name the reader's profile. A file-backed item shows only while its file shows to the
+/// reader's own grant there ([`file_shows`], sensitivity included) on the placement it was made for:
+/// a file that moved, left or became sensitive hides the relative it carries. A conflict shows only
+/// while its shared relative shows to the reader ([`Viewer::shown`]): a hidden and a missing
+/// relative hide the item alike, and neither its fields nor its count reach the reader.
 pub async fn item_opens(conn: &mut PgConnection, item: &ReviewItem, perm: &crate::access::Permission) -> Result<bool> {
-    let (Some(doc), Some(profile)) = (item.document_id, item.profile_id) else {
-        return Ok(item.kind == CONFLICT);
-    };
     let own = perm.own_only();
-    if profile != own.profile.id || !crate::documents::file_opens(&mut *conn, &own, doc).await? {
+    let Some(profile) = item.profile_id.filter(|p| *p == own.profile.id) else {
         return Ok(false);
+    };
+    if item.kind == CONFLICT {
+        let Ok((ancestor, household)) = conflict_target(item) else {
+            return Ok(false);
+        };
+        if household != own.profile.household_id {
+            return Ok(false);
+        }
+        let viewer = Viewer::of(&mut *conn, &own).await?;
+        return Ok(viewer.shown(&mut *conn, ancestor, &[], Uuid::nil()).await?.is_some());
     }
-    if crate::documents::document_is_sensitive(&mut *conn, doc).await? && !own.may_read_sensitive("read:records") {
+    let Some(doc) = item.document_id else {
+        return Ok(false);
+    };
+    if !file_shows(&mut *conn, &own, doc).await? {
         return Ok(false);
     }
     // an i32, as everywhere else: one statement bound with two integer widths on one connection
@@ -1620,20 +1649,52 @@ pub async fn item_opens(conn: &mut PgConnection, item: &ReviewItem, perm: &crate
     .await?)
 }
 
+/// Whether file `doc` shows to `own`, a reader's own grant: it opens on that grant's profile, and a
+/// file another entry made sensitive needs read:sensitive too.
+async fn file_shows(conn: &mut PgConnection, own: &crate::access::Permission, doc: Uuid) -> Result<bool> {
+    if !crate::documents::file_opens(&mut *conn, own, doc).await? {
+        return Ok(false);
+    }
+    Ok(!crate::documents::document_is_sensitive(&mut *conn, doc).await? || own.may_read_sensitive("read:records"))
+}
+
+/// Whether a relative a file import held on the local path (`fhir_unmapped` with a `family_member`
+/// projection) shows to `perm`: the same live file check as a shared-relative item, so a file made
+/// sensitive by another of its entries hides the relative it holds (#305 review round 2, finding 2).
+/// Any other item passes.
+pub async fn held_relative_opens(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    perm: &crate::access::Permission,
+) -> Result<bool> {
+    if item.kind != "fhir_unmapped" || item.payload.get("projection").and_then(Value::as_str) != Some("family_member")
+    {
+        return Ok(true);
+    }
+    let Some(doc) = item.document_id else {
+        return Ok(true);
+    };
+    let own = perm.own_only();
+    if item.profile_id.is_some_and(|p| p != own.profile.id) {
+        return Ok(false);
+    }
+    file_shows(conn, &own, doc).await
+}
+
 /// Whether `kind` is one of the shared-relative review kinds.
 pub fn is_family_kind(kind: &str) -> bool {
     matches!(kind, LINK | CHANGE | CONFLICT | ADOPT)
 }
 
-/// The payload a family review item shows: never a target, a candidate or a digest. Those name
-/// shared relatives the reader may not see; the preview lists the ones they may (#305 review,
-/// finding 1).
+/// The payload a family review item shows: never a target, a candidate, a digest or a conflict's
+/// fields. Those name shared relatives, or carry a condition's text, the reader may not see; the
+/// preview lists what they may (#305 review, finding 1; round 2, finding 2).
 pub fn public_payload(kind: &str, payload: &mut Value) {
     if !is_family_kind(kind) {
         return;
     }
     if let Some(p) = payload.as_object_mut() {
-        for key in ["suggested_ancestor_id", "candidates", "digest_seen", "ancestor_id"] {
+        for key in ["suggested_ancestor_id", "candidates", "digest_seen", "ancestor_id", "fields"] {
             p.shift_remove(key);
         }
     }
@@ -1793,16 +1854,15 @@ pub async fn accept(
     let Some(target) = target else {
         return Err(Error::Invalid("ancestor_id: choose the shared relative".into()));
     };
-    let exists: bool =
-        sqlx::query_scalar("select exists (select 1 from family_ancestor where id = $1 and household_id = $2)")
-            .bind(target)
-            .bind(ctx.obs.household)
-            .fetch_one(&mut *conn)
-            .await?;
+    ancestors::lock(&mut *conn, &[target]).await?;
+    // 5. the target shows to the reviewer before anything about it answers: a hidden target, a
+    // missing one and one the item does not offer give the same answer (round 2, finding 8)
+    let Some((before, after, inputs_before, inputs_after)) = ctx.compare(&mut *conn, target).await? else {
+        return Err(Error::Review(CLOSED.into()));
+    };
     let stale = match binding {
         Some(None) => Some("the profile now keeps this relative local"),
         Some(Some(bound)) if bound != target => Some("the file's stream now points to another shared relative"),
-        _ if !exists => Some("the shared relative is gone"),
         _ => None,
     };
     if let Some(reason) = stale {
@@ -1833,14 +1893,10 @@ pub async fn accept(
         return Err(Error::Review(reason.into()));
     }
     let seen = seen?;
-    ancestors::lock(&mut *conn, &[target]).await?;
-    // 5. the state is the one the reviewer saw: the relative, the binding, the endpoint
-    let Some((before, after, inputs_before, inputs_after)) = ctx.compare(&mut *conn, target).await? else {
-        return Err(Error::Review(CLOSED.into()));
-    };
+    // 6. the state is the one the reviewer saw: the relative, the binding, the endpoint
     let end = endpoint(&mut *conn, ctx.profile, target).await?;
     let now = decision_digest(item.id, Some(target), binding, end, Some(before.token()));
-    // 6. a choice for each field on offer
+    // 7. a choice for each field on offer
     let offered = offered(&before, &after, &inputs_before, &inputs_after, &ctx.obs);
     let choices = parse_choices(edits)?;
     if let Some(stray) = choices.keys().find(|u| !offered.contains(*u)) {
@@ -1873,7 +1929,7 @@ pub async fn accept(
     if restoring && ops.iter().all(|(_, op)| matches!(op, Op::Choose(_) | Op::Release)) {
         ops.clear();
     }
-    // 7. each "take" shows the file's value; the result passes the one approval check
+    // 8. each "take" shows the file's value; the result passes the one approval check
     let mut inputs = inputs_after.clone();
     let next_seq = inputs.authored.iter().map(|a| a.seq).max().unwrap_or(0) + 1;
     for (i, (unit, op)) in ops.iter().enumerate() {
@@ -1900,7 +1956,7 @@ pub async fn accept(
             "the file's {unit} cannot show: a newer version or a date rule wins; review the new diff"
         )));
     }
-    // 8. binding, endpoint, publication and authored changes
+    // 9. binding, endpoint, publication and authored changes
     let src_id = file_src(&mut *conn, &src_in, ctx.profile).await?;
     let member = publish(
         &mut *conn,
@@ -2124,6 +2180,10 @@ pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_
         .bind(ancestor)
         .fetch_optional(&mut *conn)
         .await?;
+        // a relative no profile shows has nobody to ask: a review item shows only on its profile
+        let Some(profile) = profile else {
+            continue;
+        };
         let fields: Vec<String> = r.conflicts.iter().map(|c| c.unit.to_string()).collect();
         out.push(
             review::create_item(
@@ -2131,7 +2191,7 @@ pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_
                 &ReviewItemIn {
                     kind: CONFLICT.into(),
                     household_id: Some(household),
-                    profile_id: profile,
+                    profile_id: Some(profile),
                     reasons: vec!["files disagree about a shared relative".into()],
                     payload: json!({"ancestor_id": ancestor, "fields": fields, "digest_seen": r.token()}),
                     ..ReviewItemIn::default()

@@ -400,6 +400,29 @@ pub async fn link_visible(conn: &mut PgConnection, member: Uuid) -> Result<bool>
     )
 }
 
+/// Whether shared row `member` shows on its profile now, and whether its ancestor is sensitive now,
+/// read in one statement so both come from one snapshot (#305 review round 2, finding 10). A current
+/// row needs its own visible link; an older version of a link (superseded, say) needs a visible
+/// link of the same profile to the same ancestor, so an endpoint the profile unlinked, or whose last
+/// file left, shows nothing, as a missing one (finding 8). A row that is not shared is (false, true).
+pub async fn endpoint_access(conn: &mut PgConnection, member: Uuid) -> Result<(bool, bool)> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "select exists (select 1 from family_link_visible v
+                        where v.profile_id = m.profile_id and v.ancestor_id = m.ancestor_id
+                          and (m.status <> 'current' or v.member_id = m.id)),
+                coalesce(s.sensitive, true)
+         from family_member m
+         join profile p on p.id = m.profile_id
+         left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
+         left join family_ancestor_sensitive s on s.ancestor_id = a.id
+         where m.id = $1 and m.ancestor_id is not null",
+    )
+    .bind(member)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.unwrap_or((false, true)))
+}
+
 /// Whether the link `member` was visible at captured history `h`: the link began at or before
 /// `h.version` (`family_member.linked_in`), and a file link had an eligible publication on its
 /// profile naming its ancestor then. An as-of read needs this and [`link_visible`] now, so a link

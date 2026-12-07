@@ -209,6 +209,9 @@ pub async fn opens_review_documents(
         (kind, _) if ownhealth_core::family::intake::is_family_kind(kind) => {
             ownhealth_core::family::intake::item_opens(conn, item, perm).await
         }
+        // a relative a file import held on the local path: the same live file check (round 2,
+        // finding 2)
+        ("fhir_unmapped", Some(_)) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         _ => Ok(true),
     }
 }
@@ -224,6 +227,7 @@ async fn opens_document_once(
     decided: &mut Opens,
 ) -> Result<bool> {
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
+        || item.kind == "fhir_unmapped"
         || ownhealth_core::family::intake::is_family_kind(&item.kind)
     {
         return opens_document(conn, item, perm).await;
@@ -291,7 +295,11 @@ pub async fn shown_per_document(
     for i in &items {
         let show = match i.profile_id {
             // the list takes a held study or a sync alert only on a profile it names
-            None => i.kind != ownhealth_imaging::import::REVIEW_KIND && i.kind != SOURCE_GAP,
+            None => {
+                i.kind != ownhealth_imaging::import::REVIEW_KIND
+                    && i.kind != SOURCE_GAP
+                    && household_item_shows(i, true)
+            }
             Some(_) => shown_on(&mut *conn, i, perm, &mut decided).await?,
         };
         if let (true, Some(doc)) = (show, i.document_id) {
@@ -347,6 +355,13 @@ pub fn shows_household_items<'a>(perms: impl IntoIterator<Item = &'a Permission>
     perms.into_iter().any(|p| p.can("review"))
 }
 
+/// Whether item `i`, which names no profile, shows to a caller who sees the household's own items
+/// (`household_items`, [`shows_household_items`]). A shared-relative item never shows without a
+/// profile: its check needs the reader's grant there ([`ownhealth_core::family::intake::item_opens`]).
+pub fn household_item_shows(i: &ReviewItem, household_items: bool) -> bool {
+    household_items && !ownhealth_core::family::intake::is_family_kind(&i.kind)
+}
+
 /// How many open items the list shows the caller, ordinary and emergency alike: the list's `open` and
 /// `review_open` on `/api/me`. `perms` are the caller's permissions on the profiles to count.
 pub async fn count_shown(conn: &mut PgConnection, household: Uuid, perms: &[&Permission]) -> Result<i64> {
@@ -389,7 +404,7 @@ pub async fn count_shown_by_kind(
         }
         for i in batch {
             let show = match i.profile_id.map(|pid| by_profile.get(&pid)) {
-                None => household_items,
+                None => household_item_shows(&i, household_items),
                 Some(Some(p)) => shown_on(&mut *conn, &i, p, &mut decided).await?,
                 Some(None) => false,
             };

@@ -205,6 +205,9 @@ impl Profile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Permission {
     pub(crate) principal_kind: PrincipalKind,
+    /// The person the permission is for: a review check that resolves a shared relative reads the
+    /// household through this person's own grants.
+    pub(crate) user_id: Uuid,
     pub profile: Profile,
     pub role: String,
     pub scopes: Scopes,
@@ -230,6 +233,11 @@ pub struct EmergencyPermission {
 }
 
 impl Permission {
+    /// The person this permission is for.
+    pub fn user_id(&self) -> Uuid {
+        self.user_id
+    }
+
     pub fn has(&self, scope: &str) -> bool {
         self.scopes.contains(scope)
     }
@@ -413,6 +421,7 @@ fn combine(
     }
     Some(Permission {
         principal_kind: principal.kind,
+        user_id,
         profile,
         role,
         scopes,

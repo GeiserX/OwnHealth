@@ -84,13 +84,18 @@ pub async fn hydrate_with_current_sensitivity(
         }
         other => other,
     };
-    // Historical facts, like current ones, need a current visible link.
-    if member.status == "current" && !shared::link_visible(&mut *conn, member.id).await? {
+    // Historical facts, like current ones, need a visible link now (an older version of a link: a
+    // visible link of its profile to its ancestor). The link and the ancestor's present sensitivity
+    // come from one statement read after the resolver, so a sensitive file that arrives, or a link
+    // that comes back, between the two reads never pairs a visible link with an ordinary answer
+    // (#305 review round 2, findings 8 and 10).
+    let (visible, sensitive_now) = shared::endpoint_access(&mut *conn, member.id).await?;
+    if !visible {
         return Ok(None);
     }
     // A read needs read:sensitive when the inputs are sensitive now or were at the read: a past
     // read must not show what a since-retracted sensitive file said (#305 review, finding 3).
-    let mut sensitive = now.sensitive;
+    let mut sensitive = now.sensitive || sensitive_now;
     match cutoff {
         Cutoff::Now => shared::hydrate(member, &now, &loaded),
         Cutoff::History(history) => {
