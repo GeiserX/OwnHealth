@@ -102,7 +102,8 @@ fn stronger<K: Ord, M: Ord + Copy>(map: &mut BTreeMap<K, M>, key: K, mode: M) {
 }
 
 fn covered<K: Ord, M: Ord + Copy>(have: &BTreeMap<K, M>, want: &BTreeMap<K, M>) -> bool {
-    want.iter().all(|(key, mode)| have.get(key).is_some_and(|held| held >= mode))
+    want.iter()
+        .all(|(key, mode)| have.get(key).is_some_and(|held| held >= mode))
 }
 
 impl LockSet {
@@ -323,8 +324,14 @@ async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap
         while let Some((&id, _)) = rows.next_if(|(_, m)| **m == mode) {
             run.push(id);
         }
-        let sql = format!("select id from {table} where id = any($1) order by id {}", mode.clause());
-        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&run).execute(&mut *conn).await?;
+        let sql = format!(
+            "select id from {table} where id = any($1) order by id {}",
+            mode.clause()
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&run)
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(())
 }
@@ -362,17 +369,17 @@ impl Held {
     }
 }
 
+/// What [`LockPlan::gather`] returns: the set and what the read learned, or None when the subject is
+/// gone.
+pub type Gathered<'a, T> = BoxFuture<'a, Result<Option<(LockSet, T)>>>;
+
 /// What a write path will touch. [`lock_planned`] calls [`LockPlan::gather`] once without locks
 /// (`held` is None) and then under the locks of the set it returned, until the set covers itself.
 pub trait LockPlan: Send {
     type Out: Send;
 
     /// The rows the path touches and what it learned reading them; None when its subject is gone.
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        held: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Self::Out)>>>;
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, Self::Out>;
 
     /// The error once the rows changed under every attempt.
     fn exhausted(&self) -> Error;
@@ -510,7 +517,11 @@ mod tests {
         assert!(!held.covers(&grown));
         held.merge(&grown);
         assert!(held.covers(&grown));
-        assert_eq!(held.documents[&id(5)], RowMode::Update, "a merge keeps the stronger mode");
+        assert_eq!(
+            held.documents[&id(5)],
+            RowMode::Update,
+            "a merge keeps the stronger mode"
+        );
     }
 
     #[test]
@@ -518,7 +529,9 @@ mod tests {
         let mut plain = LockSet::new();
         plain.profile(id(1), RowMode::Share).copy(CopyLock::Try);
         let mut granted = LockSet::new();
-        granted.profile_with_grant(id(1), RowMode::Share, id(9)).copy(CopyLock::Wait);
+        granted
+            .profile_with_grant(id(1), RowMode::Share, id(9))
+            .copy(CopyLock::Wait);
         assert!(!plain.covers(&granted));
         assert!(granted.covers(&plain));
     }

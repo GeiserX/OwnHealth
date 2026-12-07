@@ -484,8 +484,13 @@ async fn review_lock_order_document_move_and_approval_of_the_same_bytes() -> Res
     drop(conn);
     // An approval holds Alex's blob lock for these bytes while it files them.
     let (mut approval, approval_pid) = transaction(&f.db.pool).await?;
-    ownhealth_core::lock_set::lock_blob(&mut approval, f.profile(), &sha, ownhealth_core::lock_set::BlobMode::Exclusive)
-        .await?;
+    ownhealth_core::lock_set::lock_blob(
+        &mut approval,
+        f.profile(),
+        &sha,
+        ownhealth_core::lock_set::BlobMode::Exclusive,
+    )
+    .await?;
     let moving = async {
         let mut tx = f.db.pool.begin().await?;
         let moved = ownhealth_ingest_pdf::assign_document(
@@ -626,14 +631,14 @@ async fn review_lock_order_ocr_backfill_reads_pages_added_while_it_waited() -> R
 /// can still take the blob lock and finish, and the backup then runs.
 #[tokio::test]
 async fn review_lock_order_upload_removal_waits_for_a_backup_before_its_blob_lock() -> Result<()> {
-    use ownhealth_core::blobs::{BlobOwner, end_copy, hold_for_copy, remove_unheld_upload, removal_lock};
+    use ownhealth_core::blobs::{BlobOwner, end_copy, hold_for_copy, removal_lock, remove_unheld_upload};
     use ownhealth_core::lock_set::{BlobMode, lock_blob};
     let f = Fixture::new().await?;
     let profile = f.profile();
-    let sha = f
-        .jobs
-        .blobs
-        .put_bytes(BlobOwner::Profile(profile), b"synthetic upload removed while a backup waits")?;
+    let sha = f.jobs.blobs.put_bytes(
+        BlobOwner::Profile(profile),
+        b"synthetic upload removed while a backup waits",
+    )?;
     // Postgres reorders a wait queue to break a cycle only after `deadlock_timeout`, so a slow check
     // makes a cycle show as a lock timeout below.
     let slow = "set deadlock_timeout = '30s'";
@@ -736,13 +741,25 @@ async fn export_with_child(f: &Fixture, owner: Uuid, child_owner: Uuid, shas: [&
     let mut conn = f.db.pool.acquire().await?;
     let export = documents::create_document(
         &mut conn,
-        &NewDocument::upload(f.family.household_id, Some(owner), &shas[0].repeat(32), "application/zip", 0),
+        &NewDocument::upload(
+            f.family.household_id,
+            Some(owner),
+            &shas[0].repeat(32),
+            "application/zip",
+            0,
+        ),
     )
     .await?
     .id;
     let child = documents::create_document(
         &mut conn,
-        &NewDocument::upload(f.family.household_id, Some(child_owner), &shas[1].repeat(32), "text/csv", 0),
+        &NewDocument::upload(
+            f.family.household_id,
+            Some(child_owner),
+            &shas[1].repeat(32),
+            "text/csv",
+            0,
+        ),
     )
     .await?
     .id;
@@ -834,10 +851,11 @@ async fn review_lock_order_export_retraction_takes_a_child_that_became_active_wh
     let (retracted, reactivated) = tokio::join!(retract(retracting, &principal, export), reactivating);
     reactivated?;
     retracted?;
-    let statuses: Vec<(Uuid, String)> = sqlx::query_as("select id, status from document where id = any($1) order by id")
-        .bind(vec![export, child, late])
-        .fetch_all(&f.db.pool)
-        .await?;
+    let statuses: Vec<(Uuid, String)> =
+        sqlx::query_as("select id, status from document where id = any($1) order by id")
+            .bind(vec![export, child, late])
+            .fetch_all(&f.db.pool)
+            .await?;
     assert!(statuses.iter().all(|(_, status)| status == "retracted"), "{statuses:?}");
     Ok(())
 }

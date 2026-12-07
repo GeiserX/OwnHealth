@@ -8,14 +8,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use futures::future::BoxFuture;
+
 use serde_json::Value;
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::blobs::BlobOwner;
 use crate::documents::RETRACTED_WITH_DOCUMENT;
-use crate::lock_set::{BlobMode, Held, LockPlan, LockSet, MAX_LOCK_ATTEMPTS, RowMode, lock_planned, lock_profile};
+use crate::lock_set::{
+    BlobMode, Gathered, Held, LockPlan, LockSet, MAX_LOCK_ATTEMPTS, RowMode, lock_planned, lock_profile,
+};
 use crate::review::{MCP_CHANGE_KIND, ReviewItem, family_approval_profile, get_item, identity_destination};
 use crate::{Error, Result};
 
@@ -45,11 +47,7 @@ struct AssignedDocument(Uuid);
 impl LockPlan for AssignedDocument {
     type Out = Uuid;
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        _: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Uuid)>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Uuid> {
         Box::pin(async move {
             let Some(owner) = document_owner(conn, self.0).await?.flatten() else {
                 return Ok(None);
@@ -70,14 +68,19 @@ impl LockPlan for AssignedDocument {
 
 /// Lock an assigned document together with its current profile, retrying a move.
 pub async fn lock_assigned_document(conn: &mut PgConnection, id: Uuid) -> Result<Option<Uuid>> {
-    Ok(lock_planned(conn, &mut AssignedDocument(id)).await?.map(|(owner, _)| owner))
+    Ok(lock_planned(conn, &mut AssignedDocument(id))
+        .await?
+        .map(|(owner, _)| owner))
 }
 
 /// With the requested profile already locked, stabilize a document selected for that profile.
 /// Release the document lock if the owner changed.
 pub async fn lock_document_for_profile(conn: &mut PgConnection, id: Uuid, profile: Uuid) -> Result<bool> {
     let mut attempt = conn.begin().await?;
-    LockSet::new().document(id, RowMode::Share).acquire(&mut attempt).await?;
+    LockSet::new()
+        .document(id, RowMode::Share)
+        .acquire(&mut attempt)
+        .await?;
     let matched = document_owner(&mut attempt, id).await? == Some(Some(profile));
     if matched {
         attempt.commit().await?;
@@ -214,11 +217,7 @@ impl DocumentChange {
 impl LockPlan for DocumentChange {
     type Out = DocumentState;
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        _: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, DocumentState)>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, DocumentState> {
         Box::pin(async move { Ok(Some(self.read(conn).await?)) })
     }
 
@@ -250,9 +249,7 @@ async fn lock_document_change(
         destination,
         with_studies,
     };
-    let (state, _) = lock_planned(conn, &mut plan)
-        .await?
-        .ok_or_else(|| plan.exhausted())?;
+    let (state, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     Ok(state)
 }
 
@@ -361,7 +358,10 @@ impl LockedImagingImport {
     /// The removal can now lock the import's open items in the same order as a decision.
     pub async fn lock_open_items(&self, conn: &mut PgConnection) -> Result<Vec<Uuid>> {
         let mut plan = OpenImagingItems(self.id);
-        Ok(lock_planned(conn, &mut plan).await?.map(|(ids, _)| ids).unwrap_or_default())
+        Ok(lock_planned(conn, &mut plan)
+            .await?
+            .map(|(ids, _)| ids)
+            .unwrap_or_default())
     }
 }
 
@@ -372,11 +372,7 @@ struct OpenImagingItems(Uuid);
 impl LockPlan for OpenImagingItems {
     type Out = Vec<Uuid>;
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        _: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Vec<Uuid>)>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Vec<Uuid>> {
         Box::pin(async move {
             let ids: Vec<Uuid> = sqlx::query_scalar(
                 "select id from review_item where kind = 'imaging_study' and status = 'open'
@@ -394,7 +390,10 @@ impl LockPlan for OpenImagingItems {
     }
 
     fn exhausted(&self) -> Error {
-        Error::Lifecycle(format!("the open items of imaging upload {} changed repeatedly", self.0))
+        Error::Lifecycle(format!(
+            "the open items of imaging upload {} changed repeatedly",
+            self.0
+        ))
     }
 }
 
@@ -418,11 +417,7 @@ struct ImagingUpload(Uuid);
 impl LockPlan for ImagingUpload {
     type Out = ImagingImport;
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        held: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, ImagingImport)>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, ImagingImport> {
         Box::pin(async move {
             let Some(row) = imaging_import(conn, self.0).await? else {
                 return Ok(None);
@@ -489,7 +484,7 @@ impl LockPlan for OpenAgentProposal<'_> {
         &'a mut self,
         conn: &'a mut PgConnection,
         _: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<AgentProposal>)>>> {
+    ) -> Gathered<'a, Option<AgentProposal>> {
         Box::pin(async move {
             let found: Option<AgentProposal> = sqlx::query_as(
                 "select id, document_id, payload->'rows' from review_item
@@ -562,7 +557,7 @@ impl LockPlan for ReviewDecision<'_> {
         &'a mut self,
         conn: &'a mut PgConnection,
         held: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<ReviewItem>)>>> {
+    ) -> Gathered<'a, Option<ReviewItem>> {
         Box::pin(async move {
             let item = match held {
                 None => self.first.clone(),
@@ -653,11 +648,7 @@ struct BulkCandidates<'k> {
 impl LockPlan for BulkCandidates<'_> {
     type Out = Vec<ReviewItem>;
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        held: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Vec<ReviewItem>)>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, Vec<ReviewItem>> {
         Box::pin(async move {
             let items: Vec<ReviewItem> = sqlx::query_as(
                 "select * from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open'
@@ -708,7 +699,10 @@ pub async fn lock_bulk_candidates(
         min_row_conf,
         keep,
     };
-    Ok(lock_planned(conn, &mut plan).await?.map(|(items, _)| items).unwrap_or_default())
+    Ok(lock_planned(conn, &mut plan)
+        .await?
+        .map(|(items, _)| items)
+        .unwrap_or_default())
 }
 
 /// Fetch the hint for a caller that does not need a separate authorization check.
@@ -753,11 +747,7 @@ struct UploadFiles<'h> {
 impl LockPlan for UploadFiles<'_> {
     type Out = BTreeSet<Uuid>;
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        held: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, BTreeSet<Uuid>)>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, BTreeSet<Uuid>> {
         Box::pin(async move {
             let documents: Vec<Uuid> = sqlx::query_scalar(
                 "select id from document where profile_id = $1 and encode(blob_sha256, 'hex') = any($2) order by id",
@@ -766,12 +756,11 @@ impl LockPlan for UploadFiles<'_> {
             .bind(self.hashes)
             .fetch_all(&mut *conn)
             .await?;
-            let studies: Vec<Uuid> = sqlx::query_scalar(
-                "select distinct profile_id from imaging_study where report_document_id = any($1)",
-            )
-            .bind(&documents)
-            .fetch_all(&mut *conn)
-            .await?;
+            let studies: Vec<Uuid> =
+                sqlx::query_scalar("select distinct profile_id from imaging_study where report_document_id = any($1)")
+                    .bind(&documents)
+                    .fetch_all(&mut *conn)
+                    .await?;
             let mut set = LockSet::new();
             set.profile(self.owner, RowMode::Share);
             for profile in &studies {
@@ -802,9 +791,7 @@ pub async fn lock_upload_profiles(conn: &mut PgConnection, owner: Uuid, hashes: 
     let hashes: BTreeSet<String> = hashes.iter().map(|sha| sha.to_ascii_lowercase()).collect();
     let hashes: Vec<String> = hashes.into_iter().collect();
     let mut plan = UploadFiles { owner, hashes: &hashes };
-    let (locked, _) = lock_planned(conn, &mut plan)
-        .await?
-        .ok_or_else(|| plan.exhausted())?;
+    let (locked, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     if !locked.contains(&owner) {
         return Err(Error::NotFound("The upload profile is unavailable.".into()));
     }
@@ -863,11 +850,7 @@ struct RetractedStudies(Uuid);
 impl LockPlan for RetractedStudies {
     type Out = BTreeSet<Uuid>;
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        held: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, BTreeSet<Uuid>)>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, BTreeSet<Uuid>> {
         Box::pin(async move {
             let mut set = LockSet::new();
             if let Some(owner) = document_owner(conn, self.0).await?.flatten() {
@@ -921,7 +904,7 @@ impl LockPlan for ClinvarDataset {
         &'a mut self,
         conn: &'a mut PgConnection,
         held: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<DatasetRow>)>>> {
+    ) -> Gathered<'a, Option<DatasetRow>> {
         Box::pin(async move {
             let mut set = LockSet::new();
             set.profile(self.profile, RowMode::Share);
@@ -1006,11 +989,7 @@ type ItemRow = (Uuid, bool, bool, Value);
 impl LockPlan for MatchingItems<'_> {
     type Out = Vec<ItemRow>;
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        _: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Vec<ItemRow>)>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Vec<ItemRow>> {
         Box::pin(async move {
             let rows: Vec<ItemRow> = match self {
                 MatchingItems::PriorAlerts {
@@ -1067,15 +1046,24 @@ pub async fn lock_prior_clinvar_items(
         variation,
         release,
     };
-    let rows = lock_planned(conn, &mut plan).await?.map(|(rows, _)| rows).unwrap_or_default();
-    Ok(rows.into_iter().map(|(id, open, unconfirmed, _)| (id, open, unconfirmed)).collect())
+    let rows = lock_planned(conn, &mut plan)
+        .await?
+        .map(|(rows, _)| rows)
+        .unwrap_or_default();
+    Ok(rows
+        .into_iter()
+        .map(|(id, open, unconfirmed, _)| (id, open, unconfirmed))
+        .collect())
 }
 
 /// Retraction already has the exclusive writer lock for the profile of both genome documents.
 /// This lets the handover move each alert to another current dataset of that profile.
 pub async fn lock_clinvar_handover_items(conn: &mut PgConnection, document: Uuid) -> Result<Vec<(Uuid, Value)>> {
     let mut plan = MatchingItems::Handover { document };
-    let rows = lock_planned(conn, &mut plan).await?.map(|(rows, _)| rows).unwrap_or_default();
+    let rows = lock_planned(conn, &mut plan)
+        .await?
+        .map(|(rows, _)| rows)
+        .unwrap_or_default();
     Ok(rows.into_iter().map(|(id, _, _, payload)| (id, payload)).collect())
 }
 
@@ -1091,11 +1079,7 @@ struct SourceChange {
 impl LockPlan for SourceChange {
     type Out = ();
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        _: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, ())>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, ()> {
         Box::pin(async move {
             // Deleted, before or while this waited: gone.
             let Some(owner): Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from source where id = $1")
@@ -1168,16 +1152,18 @@ impl LockPlan for McpChange {
         &'a mut self,
         conn: &'a mut PgConnection,
         held: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<ReviewItem>)>>> {
+    ) -> Gathered<'a, Option<ReviewItem>> {
         Box::pin(async move {
-            let Some(item) = get_item(conn, self.id).await?.filter(|item| item.kind == MCP_CHANGE_KIND) else {
+            let Some(item) = get_item(conn, self.id)
+                .await?
+                .filter(|item| item.kind == MCP_CHANGE_KIND)
+            else {
                 return Ok(None);
             };
             let Some(profile) = item.profile_id else {
                 return Ok(None);
             };
-            if held.is_some_and(|held| !held.has_profile(profile))
-                || self.profile.is_some_and(|first| first != profile)
+            if held.is_some_and(|held| !held.has_profile(profile)) || self.profile.is_some_and(|first| first != profile)
             {
                 return Ok(None);
             }
@@ -1266,11 +1252,7 @@ struct UploadDuplicate<'d> {
 impl LockPlan for UploadDuplicate<'_> {
     type Out = Option<Uuid>;
 
-    fn gather<'a>(
-        &'a mut self,
-        conn: &'a mut PgConnection,
-        _: Option<&'a Held>,
-    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<Uuid>)>>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Option<Uuid>> {
         Box::pin(async move {
             let existing: Option<Uuid> =
                 sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2")

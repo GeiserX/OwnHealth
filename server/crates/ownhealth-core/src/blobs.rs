@@ -2459,7 +2459,10 @@ mod tests {
         });
         wait.recv_timeout(std::time::Duration::from_secs(10))
             .expect("the write kept retrying on a link that names nothing");
-        let error = writer.join().expect("the writer panicked").expect_err("a broken link holds the name");
+        let error = writer
+            .join()
+            .expect("the writer panicked")
+            .expect_err("a broken link holds the name");
         assert!(error.to_string().contains("names nothing"), "{error}");
         assert!(fs::symlink_metadata(&target)?.file_type().is_symlink());
         Ok(())

@@ -676,7 +676,9 @@ mod tests {
             .expect("the lock primitive acquires a set")
             .1;
         let profiles = acquire.find("&self.profiles").expect("lock the profiles");
-        let docs = acquire.find("\"document\", &self.documents").expect("lock the documents");
+        let docs = acquire
+            .find("\"document\", &self.documents")
+            .expect("lock the documents");
         let datasets = acquire.find("\"genome_dataset\"").expect("lock the datasets");
         assert!(profiles < docs && docs < datasets);
     }

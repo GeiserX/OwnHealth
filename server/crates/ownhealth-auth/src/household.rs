@@ -16,9 +16,9 @@ use ownhealth_core::access::{
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, removal_lock, sha256_hex_to_bytes};
 use ownhealth_core::documents::{DROP_MOVED_JOB, Moved};
-use ownhealth_core::lock_set::lock_blob_removal;
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
 use ownhealth_core::keys;
+use ownhealth_core::lock_set::lock_blob_removal;
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};

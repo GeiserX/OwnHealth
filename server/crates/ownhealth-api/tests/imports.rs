@@ -2847,7 +2847,7 @@ async fn staged_approval_prepared_after_the_proposer_lost_access_replays_a_commi
     let mut conn = a.rt.pool.acquire().await?;
     let mut prepared = Vec::new();
     for proposal in [accepted.proposal_id, refused.proposal_id] {
-        let item = ownhealth_core::review::get_item(&mut *conn, proposal)
+        let item = ownhealth_core::review::get_item(&mut conn, proposal)
             .await?
             .ok_or_else(|| anyhow::anyhow!("the proposal is gone"))?;
         prepared.push(
@@ -2863,11 +2863,22 @@ async fn staged_approval_prepared_after_the_proposer_lost_access_replays_a_commi
         .execute(&a.rt.pool)
         .await?;
     let mut prepared = prepared.into_iter();
-    let replayed = approve(&mut conn, &a.rt.blobs, &reviewer, prepared.next().expect("two preparations")).await?;
+    let replayed = approve(
+        &mut conn,
+        &a.rt.blobs,
+        &reviewer,
+        prepared.next().expect("two preparations"),
+    )
+    .await?;
     assert!(replayed.is_empty(), "{replayed:?}");
-    let error = approve(&mut conn, &a.rt.blobs, &reviewer, prepared.next().expect("two preparations"))
-        .await
-        .expect_err("the proposer lost access and nothing was approved");
+    let error = approve(
+        &mut conn,
+        &a.rt.blobs,
+        &reviewer,
+        prepared.next().expect("two preparations"),
+    )
+    .await
+    .expect_err("the proposer lost access and nothing was approved");
     assert!(
         matches!(&error, ownhealth_core::Error::Review(message) if message.contains("can no longer be approved")),
         "{error:?}"
@@ -3113,7 +3124,13 @@ async fn staged_approval_replays_when_two_verified_requests_queue_for_the_blob()
     let pdf = glucose_pdf("LN-VERIFY-REPLAY");
     let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
     let mut gate = a.rt.pool.begin().await?;
-    lock_blob(&mut gate, a.family.profile("alex"), &transfer_digest(&pdf), BlobMode::Exclusive).await?;
+    lock_blob(
+        &mut gate,
+        a.family.profile("alex"),
+        &transfer_digest(&pdf),
+        BlobMode::Exclusive,
+    )
+    .await?;
     let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *gate)
         .await?;

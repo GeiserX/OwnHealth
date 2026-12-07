@@ -235,7 +235,10 @@ impl Scan {
             .filter_map(|token| {
                 let literal = token.name("sql")?;
                 let key = ADVISORY_KEYS.iter().find(|key| literal.as_str().contains(**key))?;
-                Some((source[..literal.start()].bytes().filter(|&c| c == b'\n').count() + 1, *key))
+                Some((
+                    source[..literal.start()].bytes().filter(|&c| c == b'\n').count() + 1,
+                    *key,
+                ))
             })
             .collect()
     }
