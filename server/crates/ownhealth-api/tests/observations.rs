@@ -1445,3 +1445,106 @@ async fn every_row_shows_its_group_by_the_rule_that_reopens_it() -> R {
     assert_eq!(groups, [&json!("pulso_m@labnorte"); 2], "{own}");
     Ok(())
 }
+
+/// A merged series judges each group's points by that group's own history. A first result with no
+/// range and no lab flag stays unassessed even when another group behind the series was measured
+/// earlier, as it does in its own group's trend.
+#[tokio::test]
+async fn a_merged_series_keeps_each_groups_measurement_history_apart() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day, value, range) in [("LabA", 10, "150", true), ("LabB", 11, "60", false)] {
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("indice_h@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some("mg/dL".into());
+                o.unit_ucum = Some("mg/dL".into());
+                if range {
+                    o.printed_ref_range = Some("50 - 100".into());
+                    o.ref_low = "50".parse().ok();
+                    o.ref_high = "100".parse().ok();
+                    o.interpretation = Some("H".into());
+                } else {
+                    o.printed_ref_range = None;
+                    o.ref_low = None;
+                    o.ref_high = None;
+                    o.interpretation = None;
+                }
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, own) = get(&a, "alex", "/profiles/alex/trend?window=all&code=indice_h@labb").await?;
+    assert_eq!(s, StatusCode::OK, "{own}");
+    assert_eq!(own["points"][0]["status"], Value::Null, "{own}");
+    let (s, merged) = get(&a, "sam", "/profiles/alex/trend?window=all&code=indice_h@provider").await?;
+    assert_eq!(s, StatusCode::OK, "{merged}");
+    let points = merged["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{merged}");
+    assert_ne!(
+        points[0]["status"],
+        Value::Null,
+        "the measured group is judged: {merged}"
+    );
+    assert_eq!(points[1]["value"], json!(60.0), "{merged}");
+    assert_eq!(points[1]["status"], Value::Null, "{merged}");
+    Ok(())
+}
+
+/// Two units printed equally often: a merged series keeps the one seen first, the oldest.
+#[tokio::test]
+async fn a_tie_between_two_units_keeps_the_oldest() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day, value, unit) in [("LabA", 10, "50", "u-beta"), ("LabB", 12, "2.5", "u-alfa")] {
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("indice_t@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some(unit.into());
+                o.unit_ucum = None;
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, trend) = get(
+        &a,
+        "sam",
+        "/profiles/alex/trend?window=all&lang=en&code=indice_t@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["unit"], json!("u-beta"), "{trend}");
+    Ok(())
+}

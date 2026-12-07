@@ -170,6 +170,14 @@ impl GroupsShown {
     }
 }
 
+/// Whether text a reader typed is an alias group with a lab part (`pulso@labnorte`,
+/// `pulso@provider`), which [`groups_named`] answers, rather than a printed name that holds an `@`
+/// (`Pulse @ rest`), which is looked up by name. A group never holds a space: the normalizer writes
+/// one from slugs.
+pub fn is_group_name(text: &str) -> bool {
+    text.contains('@') && !text.chars().any(char::is_whitespace)
+}
+
 /// Whether alias group `group` names a lab: it has a lab part that is not [`NO_ISSUER_SLUG`].
 fn names_issuer(group: &str) -> bool {
     group.split_once('@').is_some_and(|(_, lab)| lab != NO_ISSUER_SLUG)
@@ -291,6 +299,20 @@ pub async fn groups_shown(
     profile_id: Uuid,
     groups: &[String],
 ) -> Result<BTreeMap<String, String>> {
+    groups_shown_at(conn, reader, profile_id, groups, None).await
+}
+
+/// [`groups_shown`] as the store stood at `as_of`: only rows recorded by then count, so every page
+/// of an answer pinned to one moment shows (and folds) its groups the same way, whatever was
+/// imported between pages. A row recorded later is not returned on those pages either. None judges
+/// by every row.
+pub async fn groups_shown_at(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    profile_id: Uuid,
+    groups: &[String],
+    as_of: Option<DateTime<Utc>>,
+) -> Result<BTreeMap<String, String>> {
     let mut out: BTreeMap<String, String> = groups.iter().map(|g| (g.clone(), g.clone())).collect();
     let with_lab: Vec<&String> = groups.iter().filter(|g| names_issuer(g)).collect();
     if with_lab.is_empty() {
@@ -298,10 +320,12 @@ pub async fn groups_shown(
     }
     let rows: Vec<(String, Option<String>, bool)> = sqlx::query_as(AssertSqlSafe(format!(
         "select distinct o.alias_group, d.doc_type, {CGM_SQL} from observation o \
-         join document d on d.id = o.document_id where o.profile_id = $1 and o.alias_group = any($2)"
+         join document d on d.id = o.document_id where o.profile_id = $1 and o.alias_group = any($2) \
+         and (cast($3 as timestamptz) is null or o.recorded_at <= cast($3 as timestamptz))"
     )))
     .bind(profile_id)
     .bind(&with_lab)
+    .bind(as_of)
     .fetch_all(conn)
     .await?;
     let mut scopes: BTreeMap<&str, Vec<&'static str>> = with_lab.iter().map(|g| (g.as_str(), Vec::new())).collect();
@@ -334,13 +358,26 @@ pub async fn shown_groups<'a>(
     profile_id: Uuid,
     groups: impl IntoIterator<Item = &'a str>,
 ) -> Result<GroupsShown> {
+    shown_groups_at(conn, reader, profile_id, groups, None).await
+}
+
+/// [`shown_groups`] as the store stood at `as_of` ([`groups_shown_at`]).
+pub async fn shown_groups_at<'a>(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    profile_id: Uuid,
+    groups: impl IntoIterator<Item = &'a str>,
+    as_of: Option<DateTime<Utc>>,
+) -> Result<GroupsShown> {
     let groups: Vec<String> = groups
         .into_iter()
         .map(str::to_owned)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    Ok(GroupsShown(groups_shown(conn, reader, profile_id, &groups).await?))
+    Ok(GroupsShown(
+        groups_shown_at(conn, reader, profile_id, &groups, as_of).await?,
+    ))
 }
 
 /// The alias groups behind group `named`, a group the reader typed (a list filter, a trend code),
@@ -387,7 +424,7 @@ pub async fn groups_named(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let seen = groups_shown(conn, &Quiet(reader), profile_id, &candidates).await?;
+    let seen = groups_shown_at(conn, &Quiet(reader), profile_id, &candidates, as_of).await?;
     Ok(Some(
         seen.into_iter().filter(|(_, s)| s == named).map(|(g, _)| g).collect(),
     ))
