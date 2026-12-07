@@ -199,6 +199,9 @@ create table family_authored_change (
   op               text not null check (op in ('set', 'clear', 'release', 'choose')),
   value            jsonb,
   chosen           jsonb,
+  -- a value a person kept or picked from sensitive support: it keeps the ancestor sensitive after
+  -- that support leaves (resolve::authored_sensitive)
+  sensitive        boolean not null default false,
   check ((op = 'set') = (value is not null)),
   check ((op = 'choose') = (chosen is not null)),
   check (unit <> 'sensitivity' or (op = 'set' and jsonb_array_length(value) > 0))
@@ -616,7 +619,7 @@ select a.id as ancestor_id,
                       or (jsonb_typeof(e.facts->'sensitivity') = 'array'
                           and jsonb_array_length(e.facts->'sensitivity') > 0)))
        or exists (select 1 from family_authored_change c
-                  where c.ancestor_id = a.id and c.unit = 'sensitivity') as sensitive
+                  where c.ancestor_id = a.id and (c.unit = 'sensitivity' or c.sensitive)) as sensitive
 from family_ancestor a;
 
 -- Sources and edges take a shared relative's availability from its visible link and its
@@ -649,7 +652,7 @@ left join family_link_visible v on v.ancestor_id = a.id and v.profile_id = p.id
 where s.profile_id is not null
 union all
 select c.src_id, s.profile_id,
-  (c.unit = 'sensitivity') or coalesce(cs.sensitive, true) as sensitive,
+  (c.unit = 'sensitivity') or c.sensitive or coalesce(cs.sensitive, true) as sensitive,
   v.member_id is null as unavailable
 from family_authored_change c
 join src s on s.id = c.src_id

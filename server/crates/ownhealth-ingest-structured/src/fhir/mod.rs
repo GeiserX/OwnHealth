@@ -811,6 +811,23 @@ async fn import_with(
         family_ns,
         family_patient,
     };
+    // the file's sensitivity before any entry routes: a relative read from it is compared with
+    // everything the file holds, not with the entries read before it (finding 12)
+    let (sensitive, unprojected) = run.scan(entries);
+    let sensitive = sensitive + labelled_bundles;
+    if sensitive > 0 || unprojected > 0 {
+        sqlx::query(
+            "update document set flags = flags
+               || case when $1 > 0 then jsonb_build_object('sensitive', $1::bigint) else '{}' end
+               || case when $2 > 0 then jsonb_build_object('unprojected', $2::bigint) else '{}' end
+             where id = $3",
+        )
+        .bind(sensitive)
+        .bind(unprojected)
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     for e in entries {
         run.one(conn, e).await?;
     }
@@ -1108,30 +1125,53 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// What entry `e` (mapped as `m`; None for a context entry) adds to the file's flags: whether it
+    /// makes the file sensitive (a security label, or a record or relative the mapper read as
+    /// sensitive), and whether a pull's bundle holds it unread (nothing read it for sensitivity). The
+    /// tally of [`Run::one`] and the scan before any entry routes ([`Run::scan`]) both count with it.
+    fn marks(&self, e: &Entry, m: Option<&Mapped>) -> (bool, bool) {
+        let labelled = !mapping::sensitivity(&e.resource).is_empty();
+        if is_context(e.rtype()) {
+            return (labelled, false);
+        }
+        let unprojected = self.pull.is_some() && matches!(m, None | Some(Mapped::Unmapped(_) | Mapped::Skip(_)));
+        (labelled || mapped_sensitive(m), unprojected)
+    }
+
+    /// The file's `sensitive` and `unprojected` counts, read from every entry before any of them is
+    /// imported: the flags [`import_with`] writes at the end, written first, so a relative routed
+    /// while other entries still wait is compared with the file's real sensitivity (#305 review round
+    /// 2, finding 12).
+    fn scan(&self, entries: &[Entry]) -> (i64, i64) {
+        let mut out = (0, 0);
+        for e in entries {
+            let m = if is_context(e.rtype()) { None } else { self.map(e) };
+            let (sensitive, unprojected) = self.marks(e, m.as_ref());
+            out.0 += i64::from(sensitive);
+            out.1 += i64::from(unprojected);
+        }
+        out
+    }
+
     async fn one(&mut self, conn: &mut PgConnection, e: &Entry) -> Result<()> {
         let r = &e.resource;
         let rtype = e.rtype();
         let pulled = self.pull.as_ref().map(|p| (p.source_id, p.sha.to_string()));
         // the stored file, a pull's bundle or an upload, holds every entry as received, whatever this
         // run does with it below
-        let labelled = !mapping::sensitivity(r).is_empty();
         if is_context(rtype) {
             self.tally.context += 1;
-            self.tally.sensitive += i64::from(labelled);
+            self.tally.sensitive += i64::from(self.marks(e, None).0);
             return Ok(()); // context for the others; kept in the stored bundle
         }
         let m = self.map(e);
-        if labelled || mapped_sensitive(m.as_ref()) {
-            self.tally.sensitive += 1;
-        }
+        let (sensitive, unprojected) = self.marks(e, m.as_ref());
+        self.tally.sensitive += i64::from(sensitive);
         let Some((source_id, sha)) = pulled else {
             self.import_one(&mut *conn, e, m, "").await?;
             return Ok(());
         };
-        if matches!(m, None | Some(Mapped::Unmapped(_) | Mapped::Skip(_))) {
-            // the bundle holds it as received, and nothing read it for sensitivity
-            self.tally.unprojected += 1;
-        }
+        self.tally.unprojected += i64::from(unprojected);
         // A pull asks the source's ledger first: a resource it sent before, in this version, in a
         // pull that still holds it, is not imported again, whatever a person did with it since. One
         // this run already grouped (twice in the bundle) waits for its summary's ledger row.

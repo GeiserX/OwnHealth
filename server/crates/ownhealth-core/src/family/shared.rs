@@ -157,6 +157,7 @@ struct AuthoredRow {
     src_profile: Option<Uuid>,
     change_set: Uuid,
     recorded_in: i64,
+    sensitive: bool,
 }
 
 const PUBLICATION_COLUMNS: &str = "e.ancestor_id, e.id, e.seq, e.profile_id, e.document_id, e.src_id, \
@@ -275,7 +276,7 @@ pub async fn load(conn: &mut PgConnection, ancestors: &[Uuid], at: At) -> Result
     }
     let authored: Vec<AuthoredRow> = sqlx::query_as(
         "select c.ancestor_id, c.seq, c.unit, c.op, c.value, c.chosen, c.src_id, s.profile_id as src_profile,
-                c.change_set, c.recorded_in
+                c.change_set, c.recorded_in, c.sensitive
          from family_authored_change c left join src s on s.id = c.src_id
          where c.ancestor_id = any($1)
            and ($2::bigint is null or (not $4 and c.recorded_in <= $2) or ($4 and c.recorded_at <= $3))
@@ -294,7 +295,12 @@ pub async fn load(conn: &mut PgConnection, ancestors: &[Uuid], at: At) -> Result
         let Some(op) = Op::from_row(&a.op, a.value.map(|v| normalized_value(&unit, v)), a.chosen.as_ref()) else {
             continue;
         };
-        entry.inputs.authored.push(AuthoredChange { seq: a.seq, unit, op });
+        entry.inputs.authored.push(AuthoredChange {
+            seq: a.seq,
+            unit,
+            op,
+            sensitive: a.sensitive,
+        });
         entry.attribution.insert(
             a.seq,
             Attribution {
@@ -457,16 +463,29 @@ pub struct ChangeSet<'a> {
 /// ancestor lock. Returns the change set id.
 pub async fn author(conn: &mut PgConnection, ancestor: Uuid, set: &ChangeSet<'_>, ops: &[(Unit, Op)]) -> Result<Uuid> {
     let change_set = Uuid::new_v4();
+    // every writer of an authored value goes through here: a value only sensitive support states
+    // is marked from the current inputs, so it keeps the ancestor sensitive (finding 3)
+    let inputs = load(&mut *conn, &[ancestor], At::Current)
+        .await?
+        .remove(&ancestor)
+        .map(|l| l.inputs)
+        .unwrap_or_default();
     for (unit, op) in ops {
-        let (value, chosen) = match op {
+        let op = match op {
+            Op::Set(v) => Op::Set(normalized_value(unit, v.clone())),
+            other => other.clone(),
+        };
+        let sensitive = resolve::authored_sensitive(&inputs, unit, &op);
+        let (value, chosen) = match &op {
             Op::Set(v) => (Some(v.clone()), None),
             Op::Choose(s) => (None, Some(s.to_json())),
             Op::Clear | Op::Release => (None, None),
         };
         sqlx::query(
             "insert into family_authored_change
-                (ancestor_id, change_set, actor_id, reason, src_id, source_member_id, review_item_id, unit, op, value, chosen)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                (ancestor_id, change_set, actor_id, reason, src_id, source_member_id, review_item_id, unit, op, value,
+                 chosen, sensitive)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(ancestor)
         .bind(change_set)
@@ -479,6 +498,7 @@ pub async fn author(conn: &mut PgConnection, ancestor: Uuid, set: &ChangeSet<'_>
         .bind(op.name())
         .bind(value)
         .bind(chosen)
+        .bind(sensitive)
         .execute(&mut *conn)
         .await?;
     }

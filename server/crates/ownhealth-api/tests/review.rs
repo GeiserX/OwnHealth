@@ -2267,3 +2267,57 @@ async fn test_a_hidden_family_item_answers_as_a_missing_one_whatever_the_role() 
     assert_eq!((s, v), (s_missing, v_missing));
     Ok(())
 }
+
+/// A relative a FHIR file holds on the local path (its patient does not match the profile) shows only
+/// while its file shows: another entry that makes the file sensitive hides it from a reader without
+/// read:sensitive, though the relative itself carries no tag (#305 review round 2, finding 2).
+#[tokio::test]
+async fn test_a_held_relative_from_a_sensitive_file_stays_closed_without_read_sensitive() -> R {
+    use ownhealth_core::documents::{NewDocument, create_document};
+    let a = app().await?;
+    alex_on_carmen(&a, &["read:summary", "read:records"]).await?;
+    let carmen = a.family.profile("carmen");
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": "synthetic-held", "entry": [
+        {"resource": {"resourceType": "Patient", "id": "subject", "name": [{"text": "Someone Unrelated"}],
+                      "birthDate": "1971-03-04"}},
+        {"resource": {"resourceType": "Condition", "id": "c1",
+            "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIV"}]},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "86406008"}]},
+            "subject": {"reference": "Patient/subject"}}},
+        {"resource": {"resourceType": "FamilyMemberHistory", "id": "r1", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Synthetic Relative", "deceasedDate": "1951",
+            "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]}}},
+    ]});
+    let data = serde_json::to_vec(&bundle)?;
+    let mut c = a.conn().await?;
+    let sha = a.rt.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(carmen), &data)?;
+    let doc = create_document(
+        &mut c,
+        &NewDocument {
+            filename: Some("relatives.json"),
+            ..NewDocument::upload(a.family.household_id, Some(carmen), &sha, "application/fhir+json", data.len() as i64)
+        },
+    )
+    .await?
+    .id;
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_structured::fhir::import_fhir(&mut c, &a.rt.blobs, doc).await?;
+    let held: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'fhir_unmapped'
+         and payload->>'projection' = 'family_member'",
+    )
+    .bind(doc)
+    .fetch_one(&mut *c)
+    .await?;
+    drop(c);
+    let (s, listed) = a.get("alex", "/review?profile=carmen").await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    assert!(!listed.to_string().contains(&held.to_string()), "{listed}");
+    assert!(!listed.to_string().contains("Synthetic Relative"), "{listed}");
+    assert_eq!(a.get("alex", &format!("/review/{held}")).await?.0, StatusCode::NOT_FOUND);
+    // positive control: with read:sensitive the held relative shows
+    alex_on_carmen(&a, &["read:summary", "read:records", "read:sensitive"]).await?;
+    let (_, listed) = a.get("alex", "/review?profile=carmen").await?;
+    assert!(listed.to_string().contains(&held.to_string()), "{listed}");
+    Ok(())
+}
