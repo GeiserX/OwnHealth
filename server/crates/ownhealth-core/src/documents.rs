@@ -874,9 +874,9 @@ pub async fn dispatch_upload_in_zone(
     _actor_user: Option<Uuid>,
     zone: Option<&str>,
 ) -> Result<Value> {
+    // Filing takes its own blob lock per document. A caller that runs beside other writers of these
+    // documents takes `review_locks::lock_upload_profiles` first, as the upload route does.
     let kinds = classify_uploads(blobs, profile_id, files).await?;
-    let hashes: Vec<&str> = files.iter().map(|f| f.sha256.as_str()).collect();
-    crate::review_locks::lock_upload_profiles(&mut *conn, profile_id, &hashes).await?;
     dispatch_classified_upload_in_zone(conn, household_id, profile_id, files, &kinds, zone).await
 }
 
