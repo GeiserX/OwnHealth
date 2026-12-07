@@ -767,6 +767,11 @@ async fn queue(
 /// when the v1.0.4 match already found a local relative of this resource on the profile: a file
 /// v1.0.4 imported then keeps importing there, and the person can adopt the relative. `member` and
 /// `src` are what the importer mapped, for review items and endpoints.
+///
+/// `patient_matched` is true when the file's patient is this profile's person: the importer's
+/// identity check said "matched", or a person placed the file on the profile. Any other file never
+/// feeds a shared ancestor: its relatives take the v1.0.4 local path, where they wait for review
+/// (#305 review, finding 2: another person's export uploaded to the wrong profile).
 pub async fn route(
     conn: &mut PgConnection,
     obs: &Observation,
@@ -774,7 +779,11 @@ pub async fn route(
     member: &MemberIn,
     src: &SrcIn,
     local_previous: bool,
+    patient_matched: bool,
 ) -> Result<Routed> {
+    if !patient_matched {
+        return Ok(Routed::Local { adopt: None });
+    }
     let binding = open_binding(&mut *conn, profile, &obs.support).await?;
     let tagged = obs.tagged.is_some() && obs.deceased && !local_previous;
     if binding.is_none() && !tagged {
@@ -942,7 +951,10 @@ async fn create(conn: &mut PgConnection, obs: &Observation, profile: Uuid, src: 
 pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: Uuid) -> Result<Vec<Routed>> {
     let rows: Vec<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {OBSERVATION_COLUMNS} from family_source_observation o
-         where o.document_id = $1 and exists (select 1 from family_publication p where p.observation_id = o.id)
+         where o.document_id = $1
+           and (exists (select 1 from family_publication p where p.observation_id = o.id)
+                or exists (select 1 from review_item r where r.kind in ('family_link', 'family_change')
+                           and r.payload->>'observation_id' = o.id::text))
          order by o.entry_locator"
     )))
     .bind(document)
@@ -964,7 +976,48 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
             label: Some("Moved file".into()),
             ..SrcIn::new("fhir_import")
         };
-        out.push(route(&mut *conn, &obs, profile, &member, &src, false).await?);
+        // a person placed this file on the profile, which stands in for the identity check
+        let routed = route(&mut *conn, &obs, profile, &member, &src, false, true).await?;
+        // No job reads the file again, so a relative the new profile has no binding for would be
+        // dropped: it asks where it goes instead, among the relatives it fed or was offered
+        // (#305 review, finding 11).
+        if matches!(routed, Routed::Local { .. }) && open_binding(&mut *conn, profile, &obs.support).await?.is_none() {
+            let before: Vec<Uuid> = sqlx::query_scalar(
+                "select distinct t.a from (
+                     select p.ancestor_id as a from family_publication p where p.observation_id = $1
+                     union all
+                     select (r.payload->>'suggested_ancestor_id')::uuid from review_item r
+                      where r.kind in ('family_link', 'family_change') and r.payload->>'observation_id' = $1::text
+                        and r.payload->>'suggested_ancestor_id' is not null
+                 ) t join family_ancestor f on f.id = t.a and f.household_id = $2 order by 1",
+            )
+            .bind(obs.id)
+            .bind(obs.household)
+            .fetch_all(&mut *conn)
+            .await?;
+            if !before.is_empty() {
+                let generation = placement(&mut *conn, obs.document, profile, None).await?;
+                if !decided(&mut *conn, obs.id, generation).await? {
+                    let suggested = before.first().copied().filter(|_| before.len() == 1);
+                    let item = queue(
+                        &mut *conn,
+                        LINK,
+                        &obs,
+                        profile,
+                        generation,
+                        suggested,
+                        &before,
+                        &member,
+                        &src,
+                        "the file moved here from another profile",
+                    )
+                    .await?;
+                    out.push(Routed::Queued(item));
+                    continue;
+                }
+            }
+        }
+        out.push(routed);
     }
     Ok(out)
 }
@@ -1056,7 +1109,8 @@ pub async fn copy_document(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Res
             label: Some("Copied file".into()),
             ..SrcIn::new("fhir_import")
         };
-        out.push(route(&mut *conn, &obs, profile, &member, &src, false).await?);
+        // a person placed this file on the profile, which stands in for the identity check
+        out.push(route(&mut *conn, &obs, profile, &member, &src, false, true).await?);
     }
     Ok(out)
 }
@@ -1223,8 +1277,11 @@ pub fn offered(
 }
 
 /// The diff a reviewer sees for an item: the fields on offer with the current and incoming values,
-/// for the suggested target or the candidate `chosen`. Each candidate carries its name only when the
-/// reviewer can read every file behind it, so the list never shows a relative they could not open.
+/// for the suggested target or the candidate `chosen`. A candidate shows only when it shows to the
+/// reviewer ([`Viewer::shown`]); a hidden target and a missing one give the same `unavailable`
+/// answer, with no id (#305 review, finding 1). `digest` is what an approval of the target sends
+/// back, `keep_digest` what keeping the relative on this profile sends back, and `relinks` tells
+/// that the approval links a relative the profile unlinked ([`decision_digest`]).
 pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, chosen: Option<Uuid>) -> Result<Value> {
     let ctx = Context::load(&mut *conn, item, user).await?;
     let mut candidates = Vec::new();
@@ -1233,19 +1290,27 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
         if !seen.insert(a) {
             continue;
         }
-        let name = match ctx.compare(&mut *conn, a).await? {
-            Some((before, ..)) => before.facts.get(&Unit::DisplayName).cloned(),
-            None => None,
-        };
-        candidates.push(json!({"id": a, "display_name": name}));
+        if let Some((before, ..)) = ctx.compare(&mut *conn, a).await? {
+            candidates.push(json!({"id": a, "display_name": before.facts.get(&Unit::DisplayName)}));
+        }
     }
+    let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
+    let keep_digest = decision_digest(item.id, None, binding, (None, false), None);
     let edits = chosen.map(|a| json!({"ancestor_id": a}));
-    let Some(ancestor) = ctx.target(edits.as_ref())? else {
-        return Ok(json!({"fields": [], "candidates": candidates}));
+    let unavailable = json!({"unavailable": true, "candidates": candidates, "keep_digest": keep_digest});
+    let target = match ctx.target(edits.as_ref()) {
+        Ok(target) => target,
+        // an id the item does not offer answers as a hidden one does
+        Err(Error::Invalid(_)) => return Ok(unavailable),
+        Err(e) => return Err(e),
+    };
+    let Some(ancestor) = target else {
+        return Ok(json!({"fields": [], "candidates": candidates, "keep_digest": keep_digest}));
     };
     let Some((before, after, inputs_before, inputs_after)) = ctx.compare(&mut *conn, ancestor).await? else {
-        return Ok(json!({"unavailable": true, "candidates": candidates}));
+        return Ok(unavailable);
     };
+    let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
     let fields: Vec<Value> = offered(&before, &after, &inputs_before, &inputs_after, &ctx.obs)
         .into_iter()
         .map(|unit| {
@@ -1257,28 +1322,23 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
             })
         })
         .collect();
-    Ok(json!({"ancestor_id": ancestor, "digest": before.token(), "fields": fields, "candidates": candidates}))
+    Ok(json!({
+        "ancestor_id": ancestor,
+        "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token())),
+        "keep_digest": keep_digest,
+        "relinks": end.1,
+        "fields": fields,
+        "candidates": candidates,
+    }))
 }
 
-/// The values a `family_conflict` item asks the reviewer to choose between, when the reviewer can
-/// read every file behind the shared relative; otherwise `unavailable`.
+/// The values a `family_conflict` item asks the reviewer to choose between, when the shared relative
+/// shows to the reviewer ([`Viewer::shown`]); otherwise `unavailable`. `digest` is what an approval
+/// sends back.
 pub async fn preview_conflict(conn: &mut PgConnection, item: &ReviewItem, user: Uuid) -> Result<Value> {
-    let ancestor = item
-        .payload
-        .get("ancestor_id")
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(|| Error::Review("the item names no shared relative".into()))?;
-    let household = item
-        .household_id
-        .ok_or_else(|| Error::Review("the item names no household".into()))?;
-    let opens = approver_opens(&mut *conn, user, household).await?;
-    let access = Access {
-        profile: Uuid::nil(),
-        keys: &[],
-        opens: Some(&opens),
-    };
-    let Some((now, _)) = readable_inputs(&mut *conn, ancestor, &access).await? else {
+    let (ancestor, household) = conflict_target(item)?;
+    let viewer = Viewer::load(&mut *conn, user, household, item.profile_id).await?;
+    let Some((now, _)) = viewer.shown(&mut *conn, ancestor, &[], Uuid::nil()).await? else {
         return Ok(json!({"unavailable": true}));
     };
     let conflicts: Vec<Value> = now
@@ -1292,7 +1352,127 @@ pub async fn preview_conflict(conn: &mut PgConnection, item: &ReviewItem, user: 
             })
         })
         .collect();
-    Ok(json!({"ancestor_id": ancestor, "display_name": now.facts.get(&Unit::DisplayName), "conflicts": conflicts}))
+    Ok(json!({
+        "ancestor_id": ancestor,
+        "display_name": now.facts.get(&Unit::DisplayName),
+        "digest": decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token())),
+        "conflicts": conflicts,
+    }))
+}
+
+fn conflict_target(item: &ReviewItem) -> Result<(Uuid, Uuid)> {
+    let ancestor = item
+        .payload
+        .get("ancestor_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| Error::Review("the item names no shared relative".into()))?;
+    let household = item
+        .household_id
+        .ok_or_else(|| Error::Review("the item names no household".into()))?;
+    Ok((ancestor, household))
+}
+
+/// The state a reviewer decided on, as one value: the item, the target, the stream's binding, the
+/// profile's endpoint for the target and whether the profile unlinked it, and the target's facts.
+/// The preview returns it and the approval recomputes it under the write locks, so a change to any
+/// of these after the preview sends the item back (#305 review, findings 6, 7, 8).
+fn decision_digest(
+    item: Uuid,
+    target: Option<Uuid>,
+    binding: Option<Option<Uuid>>,
+    endpoint: (Option<Uuid>, bool),
+    facts: Option<Uuid>,
+) -> Uuid {
+    let mut h = Sha256::new();
+    h.update(b"ownhealth family decision v1");
+    h.update(item.as_bytes());
+    let mut part = |tag: u8, id: Option<Uuid>| {
+        h.update([tag, u8::from(id.is_some())]);
+        h.update(id.unwrap_or_default().as_bytes());
+    };
+    part(1, target);
+    part(2, binding.flatten());
+    part(3, endpoint.0);
+    part(4, facts);
+    h.update([u8::from(binding.is_some()), u8::from(endpoint.1)]);
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&h.finalize()[..16]);
+    Uuid::from_bytes(b)
+}
+
+/// The digest an approval sends back: required, never the one the item was queued with.
+fn digest_sent(edits: Option<&Value>) -> Result<Uuid> {
+    edits
+        .and_then(|e| e.get("digest_seen"))
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| Error::Lifecycle(ancestors::SHARED_RELATIVE_CHANGED.into()))
+}
+
+/// Who reviews an item, and what of the household they may read: the documents they can open and
+/// their own grant on the item's profile.
+struct Viewer {
+    user: Uuid,
+    household: Uuid,
+    own: Option<crate::access::Permission>,
+    opens: BTreeSet<Uuid>,
+}
+
+impl Viewer {
+    async fn load(conn: &mut PgConnection, user: Uuid, household: Uuid, profile: Option<Uuid>) -> Result<Viewer> {
+        let own = match profile {
+            Some(p) => {
+                let principal = crate::access::Principal::session(user, household);
+                match crate::access::effective_permission(&mut *conn, &principal, p).await {
+                    Ok(perm) => Some(perm.own_only()),
+                    Err(Error::AccessDenied { .. }) => None,
+                    Err(e) => return Err(e),
+                }
+            }
+            None => None,
+        };
+        let opens = approver_opens(&mut *conn, user, household).await?;
+        Ok(Viewer {
+            user,
+            household,
+            own,
+            opens,
+        })
+    }
+
+    /// `ancestor`'s current inputs, resolved, when the shared relative shows to the reviewer: every
+    /// file behind it opens to them (or carries the version `keys` being published), its
+    /// sensitivity is within their own grant, and when a person wrote any of it, they see it through
+    /// a visible link (#305 review, finding 1). None for a hidden and a missing ancestor alike.
+    async fn shown(
+        &self,
+        conn: &mut PgConnection,
+        ancestor: Uuid,
+        keys: &[Vec<u8>],
+        profile: Uuid,
+    ) -> Result<Option<(Resolved, shared::Loaded)>> {
+        let Some(own) = &self.own else {
+            return Ok(None);
+        };
+        let access = Access {
+            profile,
+            keys,
+            opens: Some(&self.opens),
+        };
+        let Some((resolved, loaded)) = readable_inputs(&mut *conn, ancestor, &access).await? else {
+            return Ok(None);
+        };
+        if !super::gate::visible(own, true, resolved.sensitive) {
+            return Ok(None);
+        }
+        if !loaded.attribution.is_empty()
+            && !super::gate::ancestor_seen(&mut *conn, self.user, self.household, ancestor, resolved.sensitive).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some((resolved, loaded)))
+    }
 }
 
 struct Context {
@@ -1300,9 +1480,8 @@ struct Context {
     profile: Uuid,
     generation: i32,
     suggested: Option<Uuid>,
-    digest_seen: Option<Uuid>,
     candidates: Vec<Uuid>,
-    opens: BTreeSet<Uuid>,
+    viewer: Viewer,
 }
 
 impl Context {
@@ -1330,15 +1509,14 @@ impl Context {
                     .collect()
             })
             .unwrap_or_default();
-        let opens = approver_opens(&mut *conn, user, obs.household).await?;
+        let viewer = Viewer::load(&mut *conn, user, obs.household, Some(profile)).await?;
         Ok(Context {
             obs,
             profile,
             generation,
             suggested: uuid("suggested_ancestor_id"),
-            digest_seen: uuid("digest_seen"),
             candidates,
-            opens,
+            viewer,
         })
     }
 
@@ -1355,25 +1533,16 @@ impl Context {
         }
     }
 
-    /// The current and proposed resolutions over inputs the approver can read.
+    /// The current and proposed resolutions, when the target shows to the reviewer.
     async fn compare(
         &self,
         conn: &mut PgConnection,
         ancestor: Uuid,
     ) -> Result<Option<(Resolved, Resolved, resolve::Inputs, resolve::Inputs)>> {
         let keys = [self.obs.version_key.clone()];
-        let access = Access {
-            profile: self.profile,
-            keys: &keys,
-            opens: Some(&self.opens),
-        };
-        let mut now = shared::current(&mut *conn, &[ancestor]).await?;
-        let Some((before, loaded)) = now.remove(&ancestor) else {
+        let Some((before, loaded)) = self.viewer.shown(&mut *conn, ancestor, &keys, self.profile).await? else {
             return Ok(None);
         };
-        if !loaded.cited.values().all(|c| access.reads(c)) {
-            return Ok(None);
-        }
         let mut inputs = loaded.inputs.clone();
         inputs.publications.push(proposed(&mut *conn, &self.obs).await?);
         let after = resolve::resolve(&inputs);
@@ -1415,6 +1584,61 @@ async fn approver_opens(conn: &mut PgConnection, user: Uuid, household: Uuid) ->
     Ok(out)
 }
 
+/// Whether a family review item may show to `perm` at all: its file opens to the reader's own grant
+/// on the item's profile (sensitivity included) on the placement the item was made for. A file that
+/// moved, left or became sensitive hides the incoming relative it carries (#305 review, finding 1).
+/// An item with no file (a conflict) shows here; its preview checks the relative itself.
+pub async fn item_opens(conn: &mut PgConnection, item: &ReviewItem, perm: &crate::access::Permission) -> Result<bool> {
+    let (Some(doc), Some(profile)) = (item.document_id, item.profile_id) else {
+        return Ok(item.kind == CONFLICT);
+    };
+    let own = perm.own_only();
+    if profile != own.profile.id || !crate::documents::file_opens(&mut *conn, &own, doc).await? {
+        return Ok(false);
+    }
+    if crate::documents::document_is_sensitive(&mut *conn, doc).await? && !own.may_read_sensitive("read:records") {
+        return Ok(false);
+    }
+    // an i32, as everywhere else: one statement bound with two integer widths on one connection
+    // reuses the first width's prepared statement and fails
+    let Some(generation) = item
+        .payload
+        .get("generation")
+        .and_then(Value::as_i64)
+        .and_then(|g| i32::try_from(g).ok())
+    else {
+        return Ok(true);
+    };
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from family_document_placement
+                        where document_id = $1 and generation = $2 and profile_id = $3 and closed_in is null)",
+    )
+    .bind(doc)
+    .bind(generation)
+    .bind(profile)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Whether `kind` is one of the shared-relative review kinds.
+pub fn is_family_kind(kind: &str) -> bool {
+    matches!(kind, LINK | CHANGE | CONFLICT | ADOPT)
+}
+
+/// The payload a family review item shows: never a target, a candidate or a digest. Those name
+/// shared relatives the reader may not see; the preview lists the ones they may (#305 review,
+/// finding 1).
+pub fn public_payload(kind: &str, payload: &mut Value) {
+    if !is_family_kind(kind) {
+        return;
+    }
+    if let Some(p) = payload.as_object_mut() {
+        for key in ["suggested_ancestor_id", "candidates", "digest_seen", "ancestor_id"] {
+            p.shift_remove(key);
+        }
+    }
+}
+
 /// Close an item without publishing (section 6, step 2).
 async fn close_item(conn: &mut PgConnection, item: Uuid, user: Uuid, reason: &str) -> Result<()> {
     sqlx::query(
@@ -1429,12 +1653,89 @@ async fn close_item(conn: &mut PgConnection, item: Uuid, user: Uuid, reason: &st
     Ok(())
 }
 
+/// The answer to an approval whose target does not show to the reviewer, or that the item does
+/// not offer: the same for both, so it tells nothing about a relative the reviewer may not see.
+const CLOSED: &str = "the relative's other files are closed to you; leave this for someone who can open them";
+
 /// The reason an item closes when its file moved or left (section 6, step 2).
 pub const FILE_MOVED: &str = "file moved or retracted";
 
-/// Approve a `family_link` or `family_change` item (section 6). `edits` may carry `ancestor_id`
-/// (a target among the candidates), `choices` ({field: "take" | "keep" | {"value": v}}, "take" by
-/// default) or `keep_local: true`.
+/// The authored result must hold up as a person's correction of the shared relative would: a typed
+/// birth after an authored death is refused, as the family editor refuses it (#305 review,
+/// finding 16). Values the current facts already hold keep the checks they were stored with.
+fn valid_result(profile: Uuid, relationship: &str, before: &Facts, after: &Facts) -> Result<()> {
+    let mut old = super::Member::shell(profile, relationship);
+    resolve::apply_facts(&mut old, before, &[]);
+    resolve::member_in_of(profile, relationship, after, &[])
+        .normalized_correction(Some(&old), None)
+        .map(|_| ())
+}
+
+fn editor_only() -> Error {
+    Error::AccessDenied {
+        code: "forbidden".into(),
+        message: "Only an editor of this shared relative can change it.".into(),
+        allowed: Vec::new(),
+    }
+}
+
+/// Whether the approval restores what nobody holds any more: no profile sees `ancestor`, and this
+/// same version was published to it from this profile before. A restoration writes no authored
+/// change, so every retained authored choice stays (#305 review, finding 5).
+async fn restores(conn: &mut PgConnection, ancestor: Uuid, obs: &Observation, profile: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select not exists (select 1 from family_link_visible where ancestor_id = $1)
+            and exists (select 1 from family_publication
+                        where ancestor_id = $1 and profile_id = $2 and version_key = $3)",
+    )
+    .bind(ancestor)
+    .bind(profile)
+    .bind(&obs.version_key)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The state the reviewer decided on (`seen`) is the state now: otherwise the item goes back with
+/// a 409 and the client previews again.
+fn unchanged(seen: Uuid, now: Uuid) -> Result<()> {
+    if seen != now {
+        return Err(Error::Lifecycle(ancestors::SHARED_RELATIVE_CHANGED.into()));
+    }
+    Ok(())
+}
+
+/// The one check every approval of a shared relative passes, in the write transaction after the
+/// history head and the ancestor are locked (section 6, steps 5 and 7): the state the reviewer
+/// decided on is still the state now (`seen` against [`decision_digest`]), the reviewer still sees
+/// the relative, the result passes the editor's date rules, and a change to the relative comes from
+/// one of its editors. `restoring` is true when the approval restores the relative to a profile
+/// with no new authored change ([`restores`]).
+#[allow(clippy::too_many_arguments)]
+fn precondition(
+    seen: Uuid,
+    now: Uuid,
+    profile: Uuid,
+    relationship: &str,
+    before: &Resolved,
+    result: &Resolved,
+    authored: bool,
+    may_edit: bool,
+    restoring: bool,
+) -> Result<()> {
+    unchanged(seen, now)?;
+    if authored {
+        valid_result(profile, relationship, &before.facts, &result.facts)?;
+    }
+    if (authored || result.facts != before.facts) && !may_edit && !(restoring && !authored) {
+        return Err(editor_only());
+    }
+    Ok(())
+}
+
+/// Approve a `family_link` or `family_change` item (section 6). `edits` carries `digest_seen` (the
+/// preview's `digest`, or its `keep_digest` with `keep_local: true`), and may carry `ancestor_id`
+/// (a target among the candidates) and `choices` ({field: "take" | "keep" | {"value": v}}, "take"
+/// by default).
 pub async fn accept(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -1463,7 +1764,7 @@ pub async fn accept(
         return Ok(Vec::new());
     }
     // 3. the approver can open the document
-    if !ctx.opens.contains(&ctx.obs.document) {
+    if !ctx.viewer.opens.contains(&ctx.obs.document) {
         return Err(Error::AccessDenied {
             code: "forbidden".into(),
             message: "You cannot open the file this relative comes from.".into(),
@@ -1474,12 +1775,22 @@ pub async fn accept(
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let src_in: SrcIn = serde_json::from_value(item.payload.get("src").cloned().unwrap_or(Value::Null))
         .map_err(|e| Error::Invalid(e.to_string()))?;
-    if edits.and_then(|e| e.get("keep_local")) == Some(&Value::Bool(true)) {
-        return keep_local(conn, &ctx, &member_in, &src_in, user).await;
-    }
+    let seen = digest_sent(edits);
     // 4. the binding still means the suggested ancestor, which still exists
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
-    let Some(target) = ctx.target(edits)? else {
+    if edits.and_then(|e| e.get("keep_local")) == Some(&Value::Bool(true)) {
+        if seen? != decision_digest(item.id, None, binding, (None, false), None) {
+            return Err(Error::Lifecycle(ancestors::SHARED_RELATIVE_CHANGED.into()));
+        }
+        return keep_local(conn, &ctx, binding, &member_in, &src_in, user).await;
+    }
+    let target = match ctx.target(edits) {
+        Ok(target) => target,
+        // an id the item does not offer answers as a hidden one does
+        Err(Error::Invalid(_)) => return Err(Error::Review(CLOSED.into())),
+        Err(e) => return Err(e),
+    };
+    let Some(target) = target else {
         return Err(Error::Invalid("ancestor_id: choose the shared relative".into()));
     };
     let exists: bool =
@@ -1521,25 +1832,14 @@ pub async fn accept(
         }
         return Err(Error::Review(reason.into()));
     }
+    let seen = seen?;
     ancestors::lock(&mut *conn, &[target]).await?;
-    // 5. the ancestor is the one the reviewer saw
-    let seen = edits
-        .and_then(|e| e.get("digest_seen"))
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .or(if Some(target) == ctx.suggested {
-            ctx.digest_seen
-        } else {
-            None
-        });
+    // 5. the state is the one the reviewer saw: the relative, the binding, the endpoint
     let Some((before, after, inputs_before, inputs_after)) = ctx.compare(&mut *conn, target).await? else {
-        return Err(Error::Review(
-            "the relative's other files are closed to you; leave this for someone who can open them".into(),
-        ));
+        return Err(Error::Review(CLOSED.into()));
     };
-    if seen != Some(before.token()) {
-        return Err(Error::Lifecycle(ancestors::SHARED_RELATIVE_CHANGED.into()));
-    }
+    let end = endpoint(&mut *conn, ctx.profile, target).await?;
+    let now = decision_digest(item.id, Some(target), binding, end, Some(before.token()));
     // 6. a choice for each field on offer
     let offered = offered(&before, &after, &inputs_before, &inputs_after, &ctx.obs);
     let choices = parse_choices(edits)?;
@@ -1565,7 +1865,15 @@ pub async fn accept(
             Choice::Value(v) => ops.push((unit.clone(), Op::Set(shared::normalized_value(unit, v.clone())))),
         }
     }
-    // 7. each "take" shows the file's value; a change needs the right to edit the relative
+    // A restoration writes no authored change when the reviewer takes every field: the restored
+    // version resolves to the file's values by itself, and every choice a person made stays
+    // (#305 review, finding 5).
+    let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
+    let restoring = !may_edit && restores(&mut *conn, target, &ctx.obs, ctx.profile).await?;
+    if restoring && ops.iter().all(|(_, op)| matches!(op, Op::Choose(_) | Op::Release)) {
+        ops.clear();
+    }
+    // 7. each "take" shows the file's value; the result passes the one approval check
     let mut inputs = inputs_after.clone();
     let next_seq = inputs.authored.iter().map(|a| a.seq).max().unwrap_or(0) + 1;
     for (i, (unit, op)) in ops.iter().enumerate() {
@@ -1576,20 +1884,21 @@ pub async fn accept(
         });
     }
     let result = resolve::resolve(&inputs);
+    precondition(
+        seen,
+        now,
+        ctx.profile,
+        &ctx.obs.relationship,
+        &before,
+        &result,
+        !ops.is_empty(),
+        may_edit,
+        restoring,
+    )?;
     if let Some(unit) = takes.iter().find(|u| result.facts.get(*u) != ctx.obs.facts.get(*u)) {
         return Err(Error::Review(format!(
             "the file's {unit} cannot show: a newer version or a date rule wins; review the new diff"
         )));
-    }
-    if (!ops.is_empty() || result.facts != before.facts)
-        && !ancestors::can_edit(&mut *conn, target, user).await?
-        && !orphan(&mut *conn, target).await?
-    {
-        return Err(Error::AccessDenied {
-            code: "forbidden".into(),
-            message: "Only an editor of this shared relative can change it.".into(),
-            allowed: Vec::new(),
-        });
     }
     // 8. binding, endpoint, publication and authored changes
     let src_id = file_src(&mut *conn, &src_in, ctx.profile).await?;
@@ -1623,26 +1932,41 @@ pub async fn accept(
     Ok(vec![member])
 }
 
-/// Whether no profile sees `ancestor` any more (every file that fed it moved or left), so nobody holds
-/// it and the approver of a file that restores it may (section 6, step 7).
-async fn orphan(conn: &mut PgConnection, ancestor: Uuid) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("select not exists (select 1 from family_link_visible where ancestor_id = $1)")
-            .bind(ancestor)
-            .fetch_one(conn)
-            .await?,
-    )
-}
-
-/// Keep the relative on this profile: a binding to no ancestor for a stream, a local decision for a
-/// standalone observation, and the v1.0.4 local relative.
+/// Keep the relative on this profile: the stream's binding becomes "local" (a binding to a shared
+/// relative is retired first, so the next file of the stream stays here too), a standalone
+/// observation keeps its local decision, and the v1.0.4 local relative is added. `binding` is the
+/// binding the reviewer's digest was checked against, under the history head.
 async fn keep_local(
     conn: &mut PgConnection,
     ctx: &Context,
+    binding: Option<Option<Uuid>>,
     member: &MemberIn,
     src: &SrcIn,
     user: Uuid,
 ) -> Result<Vec<Uuid>> {
+    if let (
+        Some(Some(_)),
+        Support::Stream {
+            kind,
+            ns,
+            patient,
+            resource,
+        },
+    ) = (binding, &ctx.obs.support)
+    {
+        sqlx::query(
+            "update family_source_binding set retired_at = clock_timestamp()
+             where profile_id = $1 and ns_kind = $2 and ns = $3 and patient = $4 and resource = $5
+               and retired_at is null",
+        )
+        .bind(ctx.profile)
+        .bind(kind.as_str())
+        .bind(ns)
+        .bind(patient)
+        .bind(resource)
+        .execute(&mut *conn)
+        .await?;
+    }
     bind(
         &mut *conn,
         ctx.obs.household,
@@ -1661,6 +1985,9 @@ async fn keep_local(
 
 /// Share a local relative (section 5.7, adopt): add or select the ancestor, add the endpoint and
 /// supersede the local row. A relative from a file publishes its observation and binds its stream.
+/// Adopting into an existing shared relative passes the one approval check ([`precondition`]): the
+/// relative must show to the approver, and a file that would change it needs one of its editors
+/// (#305 review, finding 5).
 pub async fn adopt(
     conn: &mut PgConnection,
     local: Uuid,
@@ -1693,7 +2020,34 @@ pub async fn adopt(
     }
     let generation = placement(&mut *conn, obs.document, row.profile_id, Some(user)).await?;
     let target = match ancestor {
-        Some(a) => a,
+        Some(a) => {
+            ancestors::lock(&mut *conn, &[a]).await?;
+            let viewer = Viewer::load(&mut *conn, user, obs.household, Some(row.profile_id)).await?;
+            let keys = [obs.version_key.clone()];
+            let Some((before, loaded)) = viewer.shown(&mut *conn, a, &keys, row.profile_id).await? else {
+                return Err(Error::Review(CLOSED.into()));
+            };
+            let mut inputs = loaded.inputs.clone();
+            inputs.publications.push(proposed(&mut *conn, &obs).await?);
+            let after = resolve::resolve(&inputs);
+            let may_edit = ancestors::can_edit(&mut *conn, a, user).await?;
+            let restoring = !may_edit && restores(&mut *conn, a, &obs, row.profile_id).await?;
+            // an adopt suggestion carries no digest: it writes no authored change, and the editor
+            // check reads the relative as it is now
+            let now = before.token();
+            precondition(
+                now,
+                now,
+                row.profile_id,
+                &obs.relationship,
+                &before,
+                &after,
+                false,
+                may_edit,
+                restoring,
+            )?;
+            a
+        }
         None => {
             sqlx::query_scalar("insert into family_ancestor (household_id, created_by) values ($1, $2) returning id")
                 .bind(obs.household)
@@ -1702,7 +2056,6 @@ pub async fn adopt(
                 .await?
         }
     };
-    ancestors::lock(&mut *conn, &[target]).await?;
     crate::lifecycle::lock_current(&mut *conn, super::TABLE, local).await?;
     crate::lifecycle::mark_superseded(&mut *conn, super::TABLE, local, Some("shared")).await?;
     let member = publish(
@@ -1790,42 +2143,85 @@ pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_
     Ok(out)
 }
 
-/// Resolve a `family_conflict` item: `choices` maps each field to `{"value": v}` or `"keep"`.
+/// Resolve a `family_conflict` item: `choices` maps each field to `"keep"` or `{"value": v}`, one of
+/// the values the preview offered, and `digest_seen` is the preview's `digest` (#305 review,
+/// finding 6).
 pub async fn accept_conflict(
     conn: &mut PgConnection,
     item: &ReviewItem,
     user: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
-    let ancestor = item
-        .payload
-        .get("ancestor_id")
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(|| Error::Review("the item names no shared relative".into()))?;
+    let (ancestor, household) = conflict_target(item)?;
+    // the history head first: a conflict item may name no profile for review::accept_in to lock
+    shared::lock_history(&mut *conn, household).await?;
     ancestors::lock(&mut *conn, &[ancestor]).await?;
-    let (now, _) = shared::current(&mut *conn, &[ancestor])
-        .await?
-        .remove(&ancestor)
-        .ok_or_else(ancestors::unknown)?;
-    if !ancestors::can_edit(&mut *conn, ancestor, user).await? {
-        return Err(Error::AccessDenied {
-            code: "forbidden".into(),
-            message: "Only an editor of this shared relative can change it.".into(),
-            allowed: Vec::new(),
-        });
-    }
+    let viewer = Viewer::load(&mut *conn, user, household, item.profile_id).await?;
+    let Some((now, loaded)) = viewer.shown(&mut *conn, ancestor, &[], Uuid::nil()).await? else {
+        return Err(Error::Review(
+            "the relative's files are closed to you; leave this for someone who can open them".into(),
+        ));
+    };
+    let seen = digest_sent(edits)?;
+    let current = decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token()));
+    // a stale decision goes back before its choices are read against values it never saw
+    unchanged(seen, current)?;
     let choices = parse_choices(edits)?;
+    if let Some(stray) = choices.keys().find(|u| now.conflict(u).is_none()) {
+        return Err(Error::Invalid(format!("choices: {stray} is not on offer")));
+    }
     let mut ops = Vec::new();
     for c in &now.conflicts {
         match choices.get(&c.unit).unwrap_or(&Choice::Keep) {
-            Choice::Value(v) => ops.push((c.unit.clone(), Op::Set(shared::normalized_value(&c.unit, v.clone())))),
+            Choice::Value(v) => {
+                let v = shared::normalized_value(&c.unit, v.clone());
+                if !c
+                    .values
+                    .iter()
+                    .any(|o| shared::normalized_value(&c.unit, o.value.clone()) == v)
+                {
+                    return Err(Error::Invalid(format!(
+                        "choices: {} takes one of the values on offer",
+                        c.unit
+                    )));
+                }
+                ops.push((c.unit.clone(), Op::Set(v)));
+            }
             Choice::Keep | Choice::Take => match now.facts.get(&c.unit) {
                 Some(v) => ops.push((c.unit.clone(), Op::Set(v.clone()))),
                 None => ops.push((c.unit.clone(), Op::Clear)),
             },
         }
     }
+    let mut inputs = loaded.inputs.clone();
+    let next_seq = inputs.authored.iter().map(|a| a.seq).max().unwrap_or(0) + 1;
+    for (i, (unit, op)) in ops.iter().enumerate() {
+        inputs.authored.push(resolve::AuthoredChange {
+            seq: next_seq + i as i64,
+            unit: unit.clone(),
+            op: op.clone(),
+        });
+    }
+    let result = resolve::resolve(&inputs);
+    let relationship: String = sqlx::query_scalar(
+        "select relationship from family_member where ancestor_id = $1 order by recorded_at, id limit 1",
+    )
+    .bind(ancestor)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or_else(|| "GGRFTH".into());
+    let may_edit = ancestors::can_edit(&mut *conn, ancestor, user).await?;
+    precondition(
+        seen,
+        current,
+        item.profile_id.unwrap_or_default(),
+        &relationship,
+        &now,
+        &result,
+        !ops.is_empty(),
+        may_edit,
+        false,
+    )?;
     if !ops.is_empty() {
         shared::author(
             &mut *conn,

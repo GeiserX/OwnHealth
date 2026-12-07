@@ -805,6 +805,20 @@ pub async fn reassign_document(
     use ownhealth_ingest_structured::retract::{imports_family_members, try_lock_export_document};
 
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
+    // A move of a document with shared-relative placements closes and opens them, which writes the
+    // household's history: its head comes before the profile and document locks below (#305
+    // review, finding 9). Only a document of the caller's household takes it: another household's
+    // id waits on nothing. A document with no placements writes no history and takes no head.
+    let tracked: Option<Uuid> = sqlx::query_scalar(
+        "select d.household_id from document d
+         where d.id = $1 and exists (select 1 from family_document_placement p where p.document_id = d.id)",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(household) = tracked.filter(|h| principal.household_id == Some(*h)) {
+        ownhealth_core::family::shared::lock_history(&mut *conn, household).await?;
+    }
     let mut attempts = 0usize;
     let target = loop {
         attempts += 1;

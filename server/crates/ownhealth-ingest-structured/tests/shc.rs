@@ -1624,7 +1624,11 @@ async fn a_tagged_card_relative_is_shared_and_its_signers_next_card_waits_for_re
     assert_eq!(held.1, "family_change");
     let unchanged = ownhealth_core::family::get(&mut tx, link.id).await?.expect("the link");
     assert_eq!(unchanged.death_date.as_deref(), Some("1951"));
-    ownhealth_core::review::accept(&mut tx, held.0, fam.user("alex"), None).await?;
+    // the approval sends back the digest of the diff the reviewer saw
+    let item = ownhealth_core::review::get_item(&mut tx, held.0).await?.expect("item");
+    let preview = ownhealth_core::family::intake::preview(&mut tx, &item, fam.user("alex"), None).await?;
+    let edits = json!({"digest_seen": preview["digest"]});
+    ownhealth_core::review::accept(&mut tx, held.0, fam.user("alex"), Some(&edits)).await?;
     let rows = ownhealth_core::family::list(&mut tx, profile.id, true).await?;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].ancestor_id, Some(ancestor));

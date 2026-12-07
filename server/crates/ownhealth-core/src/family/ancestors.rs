@@ -35,8 +35,8 @@ pub fn unknown() -> Error {
 }
 
 /// Fill a shared relative with its ancestor's facts at `cutoff` (the current ones without it, or
-/// with a cutoff that has not passed yet), and tell whether the ancestor is sensitive now, read
-/// from the same snapshot as the facts. A read path must check both. None when the facts are
+/// with a cutoff that has not passed yet), and tell whether the ancestor is sensitive now or at the
+/// cutoff, read from the same snapshot as the facts; [`Member::is_sensitive`] reads the same answer. None when the facts are
 /// unavailable: the link is not visible, or the cutoff falls after the cutover to resolved history
 /// but before now, which only a history version can read
 /// (`docs/design/shared-ancestor-sources.md`, section 5.3). A member that is not shared is never
@@ -86,6 +86,9 @@ pub async fn hydrate_with_current_sensitivity(
     if member.status == "current" && !shared::link_visible(&mut *conn, member.id).await? {
         return Ok(None);
     }
+    // A read needs read:sensitive when the inputs are sensitive now or were at the read: a past
+    // read must not show what a since-retracted sensitive file said (#305 review, finding 3).
+    let mut sensitive = now.sensitive;
     match cutoff {
         Cutoff::Now => shared::hydrate(member, &now, &loaded),
         Cutoff::History(history) => {
@@ -93,7 +96,12 @@ pub async fn hydrate_with_current_sensitivity(
             let Some((then, loaded)) = past.remove(&ancestor) else {
                 return Ok(None);
             };
+            // the link must have been visible at the captured version too (finding 17)
+            if !shared::link_visible_at(&mut *conn, member.id, history).await? {
+                return Ok(None);
+            }
             shared::hydrate(member, &then, &loaded);
+            sensitive |= then.sensitive;
         }
         Cutoff::Time(t) => {
             let row: Option<(Uuid, Value, Option<String>, bool)> = sqlx::query_as(
@@ -114,7 +122,8 @@ pub async fn hydrate_with_current_sensitivity(
             apply_revision(member, revision, value, source, is_correction)?;
         }
     }
-    Ok(Some(now.sensitive))
+    member.shared_sensitive = sensitive;
+    Ok(Some(sensitive))
 }
 
 pub(super) fn apply_revision(
@@ -489,6 +498,8 @@ pub async fn link_descendant(
     }
     let ancestor = current.ancestor_id.ok_or_else(unknown)?;
     let mut tx = sqlx::Connection::begin(conn).await?;
+    // the new link takes a history version, and the history head comes before every other lock
+    shared::lock_history_of_profile(&mut tx, target).await?;
     let household = lock_profile(&mut tx, target).await?;
     lock(&mut tx, &[ancestor]).await?;
     let exists: bool = sqlx::query_scalar(

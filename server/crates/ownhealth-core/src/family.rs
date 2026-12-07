@@ -26,6 +26,7 @@ use crate::observations::{ACCEPTED_BY, Committed, SENSITIVITY};
 use crate::provenance::{SrcIn, SrcRef, ensure_src};
 
 pub mod ancestors;
+pub mod gate;
 pub mod intake;
 pub mod resolve;
 pub mod shared;
@@ -701,6 +702,12 @@ pub struct Member {
     #[sqlx(skip)]
     #[serde(skip)]
     revision_citation: RevisionCitation,
+    /// A shared relative's sensitivity as its resolved inputs give it (labels of its eligible files
+    /// and their documents, authored labels), now or at the read, whichever is sensitive. Only the
+    /// hydration sets it; [`Member::is_sensitive`] reads it.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    shared_sensitive: bool,
 }
 
 impl Member {
@@ -733,6 +740,7 @@ impl Member {
             ancestor_id: None,
             ancestor_revision: None,
             revision_citation: RevisionCitation::default(),
+            shared_sensitive: false,
         }
     }
 
@@ -741,6 +749,20 @@ impl Member {
     /// deceased flag as stated, unless the person sets it.
     pub fn keeps_stated_deceased(&self) -> bool {
         !self.deceased && self.conditions.0.iter().any(|c| c.contributed_to_death == Some(true))
+    }
+
+    /// Whether a reader needs `read:sensitive` to see this relative: its own labels, or, for a shared
+    /// relative, the sensitivity of its resolved inputs (a sensitive file behind it with no label of
+    /// its own on the relative). Every access check on a relative reads this, never the labels alone
+    /// ([`gate`]).
+    pub fn is_sensitive(&self) -> bool {
+        !self.sensitivity.is_empty() || self.shared_sensitive
+    }
+
+    /// Withhold the citation of a relative whose facts the reader may see but whose source they may
+    /// not open.
+    pub fn restrict_citation(&mut self) {
+        self.revision_citation = RevisionCitation::Restricted;
     }
 
     pub fn citation(&self) -> Option<&str> {
@@ -1376,19 +1398,10 @@ pub async fn get(conn: &mut PgConnection, member_id: Uuid) -> Result<Option<Memb
     get_at(conn, member_id, Cutoff::Now).await
 }
 
+/// Relative `member_id` with a shared relative's facts at `cutoff` ([`ancestors::hydrate_with_current_sensitivity`]):
+/// [`Member::is_sensitive`] then reads its sensitivity now and at the cutoff. Readers outside this
+/// module go through [`gate`], which also checks the caller's grant.
 pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: impl Into<Cutoff>) -> Result<Option<Member>> {
-    Ok(get_at_with_current_sensitivity(conn, member_id, cutoff)
-        .await?
-        .map(|(member, _)| member))
-}
-
-/// [`get_at`], with whether a shared relative's current revision is sensitive, read in the same
-/// statement as its facts at `cutoff`, so an access check on both sees one state of the ancestor.
-pub async fn get_at_with_current_sensitivity(
-    conn: &mut PgConnection,
-    member_id: Uuid,
-    cutoff: impl Into<Cutoff>,
-) -> Result<Option<(Member, bool)>> {
     let cutoff = cutoff.into();
     let sql = format!(
         "select {MEMBER_COLUMNS} from family_member m left join family_member_link l on l.family_member_id = m.id \
@@ -1403,21 +1416,12 @@ pub async fn get_at_with_current_sensitivity(
     };
     Ok(ancestors::hydrate_with_current_sensitivity(conn, &mut member, cutoff)
         .await?
-        .map(|now_sensitive| (member, now_sensitive)))
-}
-
-/// Whether a caller may see a relative of its profile. A shared relative (`shared`) needs the
-/// caller's own grant, because emergency access never opens one; `sensitive` is the relative's
-/// sensitivity as `family_member_access` reads it (a shared relative's is its ancestor's). The family
-/// list and a note's relative links both apply this one rule.
-pub fn relative_visible(perm: &crate::access::Permission, shared: bool, sensitive: bool) -> bool {
-    let sees =
-        |p: &crate::access::Permission| p.has("read:records") && (!sensitive || p.may_read_sensitive("read:records"));
-    if shared { sees(&perm.own_only()) } else { sees(perm) }
+        .map(|_| member))
 }
 
 /// The current relatives of a profile, oldest first. Rows with a sensitivity tag only with
-/// `include_sensitive`.
+/// `include_sensitive`. Readers outside this module go through [`gate`], which also checks the
+/// caller's grant.
 pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: bool) -> Result<Vec<Member>> {
     let sql = format!(
         "select {MEMBER_COLUMNS}
@@ -1447,7 +1451,7 @@ pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: 
             }
             shared::hydrate(&mut member, r, loaded);
         }
-        if include_sensitive || member.sensitivity.is_empty() {
+        if include_sensitive || !member.is_sensitive() {
             visible.push(member);
         }
     }
@@ -2231,6 +2235,7 @@ mod tests {
             ancestor_id: None,
             ancestor_revision: None,
             revision_citation: RevisionCitation::default(),
+            shared_sensitive: false,
         }
     }
 

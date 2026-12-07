@@ -363,6 +363,7 @@ pub async fn resolved_at(
 pub fn hydrate(member: &mut Member, resolved: &Resolved, loaded: &Loaded) {
     resolve::apply_facts(member, &resolved.facts, &resolved.condition_order);
     member.ancestor_revision = Some(resolved.token());
+    member.shared_sensitive = resolved.sensitive;
     let newest_authored = loaded
         .attribution
         .iter()
@@ -397,6 +398,26 @@ pub async fn link_visible(conn: &mut PgConnection, member: Uuid) -> Result<bool>
             .fetch_one(conn)
             .await?,
     )
+}
+
+/// Whether the link `member` was visible at captured history `h`: the link began at or before
+/// `h.version` (`family_member.linked_in`), and a file link had an eligible publication on its
+/// profile naming its ancestor then. An as-of read needs this and [`link_visible`] now, so a link
+/// that committed after the capture, or a file link restored since, never shows on an older page
+/// (#305 review, finding 17).
+pub async fn link_visible_at(conn: &mut PgConnection, member: Uuid, h: History) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (
+             select 1 from family_member m join profile p on p.id = m.profile_id
+             where m.id = $1 and m.ancestor_id is not null and m.linked_in <= $2
+               and (m.link_kind = 'manual'
+                    or exists (select 1 from family_eligible_publication_at(p.household_id, $2) e
+                               where e.profile_id = m.profile_id and e.ancestor_id = m.ancestor_id)))",
+    )
+    .bind(member)
+    .bind(h.version)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Who wrote a change set, and why.

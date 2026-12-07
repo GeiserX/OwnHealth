@@ -535,6 +535,9 @@ pub async fn pull(
         .bind(format!("source.pull:{}", source.id))
         .execute(&mut *tx)
         .await?;
+    // the history head before the source and profile locks: the import may publish shared
+    // relatives (#305 review, finding 9)
+    ownhealth_core::family::shared::lock_history(&mut tx, source.household_id).await?;
     let unchanged: Option<bool> = sqlx::query_scalar(
         "select enabled and reconsent_needed_at is null and profile_id = $2            and oauth_grant_id is not distinct from $3 and config->>'patient' = $4            and config#>>'{endpoints,issuer}' = $5 as unchanged from source where id = $1 for share",
     )

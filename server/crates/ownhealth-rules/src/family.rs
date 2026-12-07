@@ -24,6 +24,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::Result;
 use ownhealth_core::access::{Permission, Principal, effective_permission};
 use ownhealth_core::canonical::canonical_json;
+use ownhealth_core::family::gate as family_gate;
 use ownhealth_core::family::{Catalog, FamilyCondition};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -554,20 +555,16 @@ pub(crate) async fn relatives(
         let src = if shared {
             // The facts at the cutoff and the current sensitivity come from one statement, so a
             // revision written between two reads cannot pair old facts with a stale sensitivity.
-            let Some((row, now_sensitive)) =
-                ownhealth_core::family::get_at_with_current_sensitivity(conn, id, Some(day_end(as_of))).await?
-            else {
+            // The gate fills the facts at the cutoff and checks the caller's own grant against
+            // their sensitivity now and at the cutoff.
+            let Some(own) = own_permission.as_ref() else {
+                continue;
+            };
+            let Some(row) = family_gate::relative(conn, own, id, Some(day_end(as_of))).await? else {
                 continue;
             };
             // Historical facts remain available through current links only.
-            if row.status != "current" {
-                continue;
-            }
-            if !own_permission.as_ref().is_some_and(|own| {
-                own.has("read:records")
-                    && ((row.sensitivity.is_empty() && !now_sensitive)
-                        || (sensitive && own.may_read_sensitive("read:records")))
-            }) {
+            if row.status != "current" || (row.is_sensitive() && !sensitive) {
                 continue;
             }
             let src = row.citation().map(str::to_owned);

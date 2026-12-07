@@ -742,7 +742,10 @@ async fn deleting_the_first_accepter_keeps_each_versions_first_rank() -> anyhow:
         .bind(v2)
         .fetch_one(&mut *tx)
         .await?;
-    ownhealth_core::review::accept(&mut tx, item, editor, None).await?;
+    let queued = ownhealth_core::review::get_item(&mut tx, item).await?.expect("item");
+    let preview = intake::preview(&mut tx, &queued, editor, None).await?;
+    let edits = json!({"digest_seen": preview["digest"]});
+    ownhealth_core::review::accept(&mut tx, item, editor, Some(&edits)).await?;
     assert_eq!(death(&mut tx).await?.as_deref(), Some("1952"));
     let (_, copy) = upload(&mut tx, lucia, "1", "1951").await?;
     assert_eq!((copy.accepted, copy.queued), (1, 0), "{copy:?}");
@@ -1083,5 +1086,20 @@ async fn unmarked_external_sub_year_range_is_not_imported_as_exact_age_zero() ->
         back[0].conditions[0].onset_approx,
         "unmarked external inclusive onsetRange [0 mo, 12 mo] must remain approximate"
     );
+    Ok(())
+}
+
+/// The mutant job's proof that a run reached the database: it does the setup every family test
+/// does and reads one row. `scripts/family-mutants.sh` counts a mutant as caught only when this
+/// test passed in the same run, so a database that is down never counts as a kill.
+#[tokio::test]
+async fn mutant_canary_database_answers() -> anyhow::Result<()> {
+    ownhealth_ingest_structured::register();
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    ownhealth_core::family::intake::install_sql_mutants(&mut tx).await?;
+    ownhealth_core::demo::create_rivera_family(&mut tx, "Canary synthetic household").await?;
+    let one: i32 = sqlx::query_scalar("select 1").fetch_one(&mut *tx).await?;
+    assert_eq!(one, 1);
     Ok(())
 }

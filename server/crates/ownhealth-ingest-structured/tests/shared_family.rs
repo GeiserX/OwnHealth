@@ -293,7 +293,8 @@ async fn versions_wait_for_review_and_keep_their_first_rank() -> R {
         "facts change only after approval"
     );
 
-    // a person's edit after the item was queued: the digest it carries is stale
+    // a person's edit after the reviewer's preview: the digest the reviewer saw is stale
+    let seen = intake::preview(&mut tx, &item, user, None).await?;
     let current = the_shared(&mut tx, alex).await?;
     let mut edit = family::MemberIn::new(alex, "GGRFTH");
     edit.display_name = current.display_name.clone();
@@ -302,7 +303,8 @@ async fn versions_wait_for_review_and_keep_their_first_rank() -> R {
     edit.notes = Some("Checked against a fictional register".into());
     ancestors::correct(&mut tx, &current, &edit, user).await?;
     let mut stale = sqlx::Connection::begin(&mut *tx).await?;
-    let refused = review::accept(&mut stale, item.id, user, None).await;
+    let old = json!({"digest_seen": seen["digest"]});
+    let refused = review::accept(&mut stale, item.id, user, Some(&old)).await;
     assert!(matches!(refused, Err(Error::Lifecycle(_))), "{refused:?}");
     stale.rollback().await?;
     approve(&mut tx, &item, user, json!({})).await?;
@@ -417,7 +419,9 @@ async fn a_stale_target_never_makes_a_second_ancestor() -> R {
     let first = one_item(&mut tx, d1, intake::LINK).await?;
     let second = one_item(&mut tx, d2, intake::LINK).await?;
     // keep the second local: the stream now stays on Alex's profile
-    let kept = review::accept(&mut tx, second.id, user, Some(&json!({"keep_local": true}))).await?;
+    let keep = intake::preview(&mut tx, &second, user, None).await?["keep_digest"].clone();
+    let edits = json!({"keep_local": true, "digest_seen": keep});
+    let kept = review::accept(&mut tx, second.id, user, Some(&edits)).await?;
     assert_eq!(kept.len(), 1);
     let local = family::get(&mut tx, kept[0]).await?.expect("local relative");
     assert_eq!((local.profile_id, local.ancestor_id), (alex, None));
@@ -643,5 +647,379 @@ async fn long_identifiers_never_break_an_untagged_import() -> R {
         count(&mut tx, "select count(*) from family_source_observation").await?,
         1
     );
+    Ok(())
+}
+
+/// Finding 2 of the #305 review: Sam's own export uploaded to Alex's profile is not Alex's file. Its
+/// tagged relative must not become a shared ancestor on Alex's tree; it waits for review on the
+/// local path, as in v1.0.4.
+#[tokio::test]
+async fn another_persons_file_never_feeds_a_shared_ancestor() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut file = bundle(&mut tx, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
+    file["id"] = json!(Uuid::new_v4().to_string());
+    let data = serde_json::to_vec(&file)?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &data, "relatives.json", JSON).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    assert_eq!(count(&mut tx, "select count(*) from family_ancestor").await?, 0);
+    assert!(shared_rows(&mut tx, fam.profile("alex")).await?.is_empty());
+    assert!(
+        open_items(&mut tx, doc).await?.is_empty(),
+        "no shared-relative review item"
+    );
+    let held = review::list_items(
+        &mut tx,
+        &ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        },
+    )
+    .await?;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].kind, "fhir_unmapped");
+    Ok(())
+}
+
+/// The mutant job's proof that a run reached the database: it does the setup every family test
+/// does and reads one row. `scripts/family-mutants.sh` counts a mutant as caught only when this
+/// test passed in the same run, so a database that is down never counts as a kill.
+#[tokio::test]
+async fn mutant_canary_database_answers() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    intake::install_sql_mutants(&mut tx).await?;
+    family(&mut tx).await?;
+    let one: i32 = sqlx::query_scalar("select 1").fetch_one(&mut *tx).await?;
+    assert_eq!(one, 1);
+    Ok(())
+}
+
+/// An approval run in a savepoint that is rolled back: the error it returned, or None when it
+/// passed.
+async fn try_accept(conn: &mut PgConnection, item: Uuid, user: Uuid, edits: Value) -> anyhow::Result<Option<Error>> {
+    let mut savepoint = sqlx::Connection::begin(&mut *conn).await?;
+    let out = review::accept(&mut savepoint, item, user, Some(&edits)).await;
+    savepoint.rollback().await?;
+    Ok(out.err())
+}
+
+/// Move `doc` to `to` the way a SMART Health Card moves: no re-import, its observations route again.
+async fn move_file(conn: &mut PgConnection, doc: Uuid, to: Uuid) -> R {
+    let household: Uuid = sqlx::query_scalar("select household_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *conn)
+        .await?;
+    shared::lock_history(&mut *conn, household).await?;
+    intake::close(&mut *conn, doc, "moved").await?;
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(to)
+        .bind(doc)
+        .execute(&mut *conn)
+        .await?;
+    intake::reroute_document(&mut *conn, doc, to).await?;
+    Ok(())
+}
+
+/// The kinds of the open family items of `doc` on `profile`.
+async fn asked_on(conn: &mut PgConnection, doc: Uuid, profile: Uuid) -> anyhow::Result<Vec<String>> {
+    Ok(open_items(conn, doc)
+        .await?
+        .into_iter()
+        .filter(|i| i.profile_id == Some(profile))
+        .map(|i| i.kind)
+        .collect())
+}
+
+/// Finding 7 of the #305 review: an approval previewed before the profile unlinked the relative
+/// does not link it again. A fresh preview says the approval links it again, and approving that is
+/// the current decision.
+#[tokio::test]
+async fn an_unlink_after_the_preview_sends_the_approval_back() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    let v1 = Rel {
+        version: Some("1"),
+        ..TOMAS
+    };
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v1]).await?;
+    let row = the_shared(&mut tx, alex).await?;
+    // Lucía holds the relative too, so Alex stays its editor after the unlink
+    let (lucia_doc, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[v1]).await?;
+    let link = one_item(&mut tx, lucia_doc, intake::LINK).await?;
+    approve(&mut tx, &link, user, json!({})).await?;
+    let v2 = Rel {
+        version: Some("2"),
+        died: "1952",
+        ..TOMAS
+    };
+    let (d2, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v2]).await?;
+    let item = one_item(&mut tx, d2, intake::CHANGE).await?;
+    let seen = intake::preview(&mut tx, &item, user, None).await?;
+    assert_eq!(seen["relinks"], json!(false), "{seen}");
+
+    family::retract(&mut tx, row.id, "synthetic unlink").await?;
+    assert!(shared_rows(&mut tx, alex).await?.is_empty());
+    let refused = try_accept(&mut tx, item.id, user, json!({"digest_seen": seen["digest"]})).await?;
+    assert!(matches!(refused, Some(Error::Lifecycle(_))), "{refused:?}");
+
+    let fresh = intake::preview(&mut tx, &item, user, None).await?;
+    assert_eq!(fresh["relinks"], json!(true), "{fresh}");
+    let edits = json!({"digest_seen": fresh["digest"]});
+    review::accept(&mut tx, item.id, user, Some(&edits)).await?;
+    assert_eq!(the_shared(&mut tx, alex).await?.death_date.as_deref(), Some("1952"));
+    Ok(())
+}
+
+/// Finding 8 of the #305 review: keeping a new version of a bound stream on the profile retires
+/// the stream's binding to the shared relative, so the next file of the stream stays local too. A
+/// keep decision with no digest of the binding it was made on is sent back.
+#[tokio::test]
+async fn keeping_a_bound_stream_local_keeps_its_next_file_local() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    let v1 = Rel {
+        version: Some("1"),
+        ..TOMAS
+    };
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v1]).await?;
+    let v2 = Rel {
+        version: Some("2"),
+        died: "1952",
+        ..TOMAS
+    };
+    let (d2, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v2]).await?;
+    let item = one_item(&mut tx, d2, intake::CHANGE).await?;
+    let keep = intake::preview(&mut tx, &item, user, None).await?["keep_digest"].clone();
+    let refused = try_accept(&mut tx, item.id, user, json!({"keep_local": true})).await?;
+    assert!(matches!(refused, Some(Error::Lifecycle(_))), "{refused:?}");
+
+    let kept = review::accept(
+        &mut tx,
+        item.id,
+        user,
+        Some(&json!({"keep_local": true, "digest_seen": keep})),
+    )
+    .await?;
+    assert_eq!(kept.len(), 1);
+    let bound: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "select ancestor_id from family_source_binding where profile_id = $1 and retired_at is null",
+    )
+    .bind(alex)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(bound, vec![None], "the stream now stays on the profile");
+
+    let v3 = Rel {
+        version: Some("3"),
+        died: "1953",
+        ..TOMAS
+    };
+    let (d3, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v3]).await?;
+    assert!(
+        open_items(&mut tx, d3).await?.is_empty(),
+        "the next file asks nothing about the shared relative"
+    );
+    assert_eq!(count(&mut tx, "select count(*) from family_publication").await?, 1);
+    Ok(())
+}
+
+/// Finding 6 of the #305 review: a conflict's approval names one of the values its preview
+/// offered and sends the preview's digest. A value nobody offered, an approval with no digest, and
+/// one made before a file changed the values are refused.
+#[tokio::test]
+async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let user = fam.user("alex");
+    // Alex's file makes the relative (1951); two more streams each give another death year, and the
+    // reviewer takes each one, so the last one taken decides
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let mut docs = Vec::new();
+    for (slug, patient, died) in [
+        ("lucia", "synthetic-lucia", "1950"),
+        ("alex", "synthetic-alex-b", "1949"),
+    ] {
+        let (doc, _) = upload(&mut tx, &env, &fam, slug, Some(patient), &[Rel { died, ..TOMAS }]).await?;
+        let item = one_item(&mut tx, doc, intake::LINK).await?;
+        approve(&mut tx, &item, user, json!({"choices": {"death": "take"}})).await?;
+        docs.push(doc);
+    }
+    // the file that decided leaves: 1951 and 1950 disagree and nobody chose between them
+    retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
+    let id: Uuid = sqlx::query_scalar("select id from review_item where kind = 'family_conflict' and status = 'open'")
+        .fetch_one(&mut *tx)
+        .await?;
+    let item = review::get_item(&mut tx, id).await?.expect("conflict");
+    let preview = intake::preview_conflict(&mut tx, &item, user).await?;
+    assert_eq!(preview["conflicts"][0]["field"], json!("death"), "{preview}");
+    let offered = preview["conflicts"][0]["values"][1].clone();
+    let choose = |value: Value| json!({"digest_seen": preview["digest"], "choices": {"death": {"value": value}}});
+
+    let stray = try_accept(&mut tx, id, user, choose(json!({"date": "1900"}))).await?;
+    assert!(matches!(stray, Some(Error::Invalid(_))), "{stray:?}");
+    let blind = try_accept(&mut tx, id, user, json!({"choices": {"death": {"value": offered}}})).await?;
+    assert!(matches!(blind, Some(Error::Lifecycle(_))), "{blind:?}");
+    assert!(try_accept(&mut tx, id, user, choose(offered.clone())).await?.is_none());
+
+    // a file event after the preview: Lucía's file leaves and her value is no longer on offer
+    retract_document_facts(&mut tx, docs[0], "synthetic withdrawal").await?;
+    let stale = try_accept(&mut tx, id, user, choose(offered)).await?;
+    assert!(matches!(stale, Some(Error::Lifecycle(_))), "{stale:?}");
+    Ok(())
+}
+
+/// Finding 16 of the #305 review: a value typed in review holds up as a person's correction of
+/// the shared relative would. A death typed before the authored birth is refused, as the family
+/// editor refuses it; a death after it is kept.
+#[tokio::test]
+async fn a_typed_value_passes_the_editors_date_rules() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    let v1 = Rel {
+        version: Some("1"),
+        ..TOMAS
+    };
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v1]).await?;
+    let current = the_shared(&mut tx, alex).await?;
+    let mut edit = family::MemberIn::new(alex, "GGRFTH");
+    edit.display_name = current.display_name.clone();
+    edit.deceased = true;
+    edit.born_date = Some("1900".into());
+    edit.death_date = Some("1951".into());
+    ancestors::correct(&mut tx, &current, &edit, user).await?;
+    let v2 = Rel {
+        version: Some("2"),
+        died: "1952",
+        ..TOMAS
+    };
+    let (d2, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v2]).await?;
+    let item = one_item(&mut tx, d2, intake::CHANGE).await?;
+    let digest = intake::preview(&mut tx, &item, user, None).await?["digest"].clone();
+    let typed = |date: &str| json!({"digest_seen": digest, "choices": {"death": {"value": {"date": date}}}});
+
+    let refused = try_accept(&mut tx, item.id, user, typed("1890")).await?;
+    assert!(matches!(refused, Some(Error::Invalid(_))), "{refused:?}");
+    review::accept(&mut tx, item.id, user, Some(&typed("1950"))).await?;
+    let row = the_shared(&mut tx, alex).await?;
+    assert_eq!(
+        (row.born_date.as_deref(), row.death_date.as_deref()),
+        (Some("1900"), Some("1950"))
+    );
+    Ok(())
+}
+
+/// Finding 5 of the #305 review: accepting an "adopt?" suggestion that would change a shared
+/// relative needs one of its editors, as any change does. The editor's acceptance still adopts.
+#[tokio::test]
+async fn adopting_into_a_shared_relative_needs_its_editor() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (lucia, alex, sam) = (fam.profile("lucia"), fam.user("alex"), fam.user("sam"));
+    // Sam types the relative in on Lucía's profile, so Sam is its editor; Alex, another guardian
+    // of Lucía, sees it and is not
+    let mut typed = family::MemberIn::new(lucia, "GGRFTH");
+    typed.display_name = Some("Tomás Ortega".into());
+    typed.deceased = true;
+    typed.death_date = Some("1951".into());
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(lucia),
+        ..SrcIn::new("manual")
+    });
+    ancestors::create(&mut tx, &typed, &src, "person", Some(sam)).await?;
+    let ancestor = the_shared(&mut tx, lucia).await?.ancestor_id;
+    assert!(!ancestors::can_edit(&mut tx, ancestor.expect("shared"), alex).await?);
+
+    // an untagged file with a note only it has: a local relative and an "adopt?" suggestion
+    let noted = Rel {
+        tag: None,
+        notes: Some("a note only this file has"),
+        ..TOMAS
+    };
+    let (doc, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[noted]).await?;
+    let adopt = one_item(&mut tx, doc, intake::ADOPT).await?;
+    let refused = try_accept(&mut tx, adopt.id, alex, json!({})).await?;
+    assert!(matches!(refused, Some(Error::AccessDenied { .. })), "{refused:?}");
+    assert_eq!(
+        the_shared(&mut tx, lucia).await?.notes,
+        None,
+        "nothing changed for the other profiles"
+    );
+
+    review::accept(&mut tx, adopt.id, sam, None).await?;
+    let row = the_shared(&mut tx, lucia).await?;
+    assert_eq!(
+        (row.ancestor_id, row.notes.as_deref()),
+        (ancestor, Some("a note only this file has"))
+    );
+    Ok(())
+}
+
+/// Finding 11 of the #305 review: a file moved with no re-import (a SMART Health Card) before
+/// anyone decided on its queued shared relative asks again on the new profile. A file whose
+/// untagged relative the profile shared asks the new profile too, instead of dropping it.
+#[tokio::test]
+async fn a_moved_file_asks_again_about_its_shared_relatives() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, sam, user) = (fam.profile("alex"), fam.profile("sam"), fam.user("alex"));
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+
+    // queued on Lucía and never decided
+    let differs = Rel { died: "1950", ..TOMAS };
+    let (queued, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[differs]).await?;
+    one_item(&mut tx, queued, intake::LINK).await?;
+    move_file(&mut tx, queued, sam).await?;
+    assert_eq!(asked_on(&mut tx, queued, sam).await?, [intake::LINK]);
+
+    // an untagged relative Alex adopted into the shared relative
+    let plain = Rel { tag: None, ..TOMAS };
+    let (adopted, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex-b"), &[plain]).await?;
+    let adopt = one_item(&mut tx, adopted, intake::ADOPT).await?;
+    review::accept(&mut tx, adopt.id, user, None).await?;
+    assert_eq!(shared_rows(&mut tx, alex).await?.len(), 1);
+    move_file(&mut tx, adopted, sam).await?;
+    assert_eq!(asked_on(&mut tx, adopted, sam).await?, [intake::LINK]);
+    Ok(())
+}
+
+/// Finding 5 of the #305 review: a shared relative nobody holds any more takes no change from
+/// someone who is not its editor. Another profile's file that would change it waits; only a
+/// restoration of the same version from the same profile needs no editor.
+#[tokio::test]
+async fn a_dormant_relative_takes_no_change_from_a_non_editor() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (sam, alex) = (fam.profile("sam"), fam.user("alex"));
+    let (first, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
+    let ancestor = the_shared(&mut tx, sam).await?.ancestor_id.expect("shared");
+    retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
+    assert!(shared_rows(&mut tx, sam).await?.is_empty(), "nobody holds the relative");
+    assert!(!ancestors::can_edit(&mut tx, ancestor, alex).await?);
+
+    let noted = Rel {
+        notes: Some("Another file's note"),
+        ..TOMAS
+    };
+    let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[noted]).await?;
+    let item = one_item(&mut tx, doc, intake::LINK).await?;
+    let digest = intake::preview(&mut tx, &item, alex, None).await?["digest"].clone();
+    assert!(digest.is_string(), "the relative shows to Alex");
+    let refused = try_accept(&mut tx, item.id, alex, json!({"digest_seen": digest})).await?;
+    assert!(matches!(refused, Some(Error::AccessDenied { .. })), "{refused:?}");
     Ok(())
 }

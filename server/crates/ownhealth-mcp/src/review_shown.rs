@@ -204,6 +204,11 @@ pub async fn opens_review_documents(
             crate::tools::change::review_documents_open(conn, &perm, item, &change, allow_detach_receipt).await
         }
         ("fhir_unmapped_summary", Some(doc)) => ownhealth_core::documents::file_opens(conn, perm, doc).await,
+        // a shared-relative item carries what its file says: it shows only while that file opens to
+        // the reader's own grant where the item was made (#305 review, finding 1)
+        (kind, _) if ownhealth_core::family::intake::is_family_kind(kind) => {
+            ownhealth_core::family::intake::item_opens(conn, item, perm).await
+        }
         _ => Ok(true),
     }
 }
@@ -218,7 +223,9 @@ async fn opens_document_once(
     perm: &Permission,
     decided: &mut Opens,
 ) -> Result<bool> {
-    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
+    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
+        || ownhealth_core::family::intake::is_family_kind(&item.kind)
+    {
         return opens_document(conn, item, perm).await;
     }
     let Some(doc) = item.document_id.filter(|_| item.kind == "fhir_unmapped_summary") else {

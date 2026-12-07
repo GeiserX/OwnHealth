@@ -1076,6 +1076,9 @@ pub async fn pull_with(
         .bind(format!("source.pull:{}", source.id))
         .execute(&mut *tx)
         .await?;
+    // the history head before the source and profile locks: the import may publish shared
+    // relatives (#305 review, finding 9)
+    ownhealth_core::family::shared::lock_history(&mut tx, source.household_id).await?;
     if let Some(stop) = changed(&mut tx, source, &patient).await? {
         tx.rollback().await?;
         return Err(JobError::permanent(stop));

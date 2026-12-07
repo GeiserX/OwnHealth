@@ -1311,6 +1311,10 @@ pub async fn assign_document(
     user_id: Uuid,
     skip_item: Option<Uuid>,
 ) -> Result<Option<i64>> {
+    // The household's history head first when the document has shared-relative placements: the
+    // move closes and opens them. A caller that locked profiles or the document holds the head
+    // already, as the assign route and the review accept do (#305 review, finding 9).
+    ownhealth_core::family::intake::lock_for_document_event(&mut *conn, document_id).await?;
     // Take the CGM or Garmin export lock before the document row. A caller that locked the row
     // already holds the export lock, as the assign route does.
     ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
