@@ -167,6 +167,13 @@ pub async fn list_sources(conn: &mut PgConnection, household_id: Uuid) -> Result
         .await?)
 }
 
+/// Lock a source for a change in the caller's transaction: its current profile and `destination`
+/// in profile order, as profile deletion takes them, then the source row. Take it before writing any
+/// row the source owns, such as its secret. False when the source is gone.
+pub async fn lock_source_for_change(conn: &mut PgConnection, id: Uuid, destination: Option<Uuid>) -> Result<bool> {
+    crate::review_locks::lock_source_for_review(conn, id, destination, false).await
+}
+
 pub async fn update_source(conn: &mut PgConnection, id: Uuid, p: &SourcePatch) -> Result<Source> {
     if p.poll_seconds.is_some_and(|ps| ps.is_some_and(|s| s < 60)) {
         return Err(Error::Invalid("poll_seconds must be at least 60".into()));

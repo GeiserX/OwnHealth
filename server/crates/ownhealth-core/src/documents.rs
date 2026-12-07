@@ -900,7 +900,14 @@ pub async fn dispatch_upload_in_zone(
     _actor_user: Option<Uuid>,
     zone: Option<&str>,
 ) -> Result<Value> {
-    let mut kinds: Vec<(&StoredFile, UploadKind)> = Vec::new();
+    let kinds = classify_uploads(blobs, profile_id, files).await?;
+    dispatch_classified_upload_in_zone(conn, household_id, profile_id, files, &kinds, zone).await
+}
+
+/// The kind of each stored file, in order. It reads the files and no database rows, so a caller can
+/// classify before it takes any lock.
+pub async fn classify_uploads(blobs: &BlobStore, profile_id: Uuid, files: &[StoredFile]) -> Result<Vec<UploadKind>> {
+    let mut kinds = Vec::with_capacity(files.len());
     for f in files {
         let (store, owner, sha, name) = (
             blobs.clone(),
@@ -913,8 +920,22 @@ pub async fn dispatch_upload_in_zone(
         let kind = tokio::task::spawn_blocking(move || sniff_reader(&name, store.open_seek(owner, &sha)?))
             .await
             .map_err(std::io::Error::other)??;
-        kinds.push((f, kind));
+        kinds.push(kind);
     }
+    Ok(kinds)
+}
+
+/// [`dispatch_upload_in_zone`] for files [`classify_uploads`] already classified; `kinds` follows
+/// `files`.
+pub async fn dispatch_classified_upload_in_zone(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    profile_id: Uuid,
+    files: &[StoredFile],
+    kinds: &[UploadKind],
+    zone: Option<&str>,
+) -> Result<Value> {
+    let kinds: Vec<(&StoredFile, UploadKind)> = files.iter().zip(kinds.iter().copied()).collect();
     dispatch_classified_uploads(conn, household_id, profile_id, &kinds, zone, IntakePolicy::Ordinary).await
 }
 
@@ -934,38 +955,24 @@ async fn dispatch_classified_uploads(
 ) -> Result<Value> {
     let reviewed = matches!(policy, IntakePolicy::Reviewed { .. });
     let has_facts = kinds.iter().any(|(_, k)| *k == "genome_facts");
-    let mut items = Vec::new();
+    // Refuse in the caller's order, before any row is written.
     for (f, kind) in kinds {
+        refusal(f, kind, has_facts)?;
+    }
+    // Write in the order of the files' hashes and answer in the caller's order. Two uploads that share
+    // files then create and reactivate their documents in one order, and never wait for each other in
+    // a cycle.
+    let mut order: Vec<usize> = (0..kinds.len()).collect();
+    order.sort_by(|&a, &b| kinds[a].0.sha256.cmp(&kinds[b].0.sha256));
+    let mut items = vec![Value::Null; kinds.len()];
+    for at in order {
+        let (f, kind) = &kinds[at];
         let mut item = Map::new();
         item.insert("filename".into(), json!(f.filename));
         item.insert("kind".into(), json!(kind));
         item.insert("sha256".into(), json!(f.sha256));
         match *kind {
-            "unknown" => {
-                return Err(Error::Upload(format!(
-                    "{}: not a PDF, image, Apple Health export, FHIR bundle or genome facts file",
-                    f.filename
-                )));
-            }
-            "zip_directory_limit" => {
-                return Err(Error::Upload(format!(
-                    "{}: this ZIP holds too many files to import",
-                    f.filename
-                )));
-            }
-            "broken_zip" => {
-                return Err(Error::Upload(format!(
-                    "{}: this ZIP could not be read; it may be incomplete",
-                    f.filename
-                )));
-            }
             "vcf" | "tbi" => {
-                if !has_facts {
-                    return Err(Error::Upload(format!(
-                        "{}: upload it together with its genome-facts.json",
-                        f.filename
-                    )));
-                }
                 item.insert("attached_to".into(), json!("genome_facts"));
             }
             "pdf" | "image" => {
@@ -1084,9 +1091,23 @@ async fn dispatch_classified_uploads(
                 item.insert("job_id".into(), job_id_json(id));
             }
         }
-        items.push(Value::Object(item));
+        items[at] = Value::Object(item);
     }
     Ok(json!({ "items": items }))
+}
+
+/// Why an upload with `kind` among its files cannot be imported, if it cannot.
+fn refusal(f: &StoredFile, kind: UploadKind, has_facts: bool) -> Result<()> {
+    let why = match kind {
+        "unknown" => "not a PDF, image, Apple Health export, FHIR bundle or genome facts file",
+        "zip_directory_limit" => "this ZIP holds too many files to import",
+        "broken_zip" => "this ZIP could not be read; it may be incomplete",
+        "vcf" | "tbi" if !has_facts => "upload it together with its genome-facts.json",
+        "vcf" | "tbi" | "pdf" | "image" => return Ok(()),
+        _ if job_kind(kind).is_none() => "no importer",
+        _ => return Ok(()),
+    };
+    Err(Error::Upload(format!("{}: {why}", f.filename)))
 }
 
 /// Keep extracted candidates in review even on retries, OCR passes and moves.
@@ -1714,8 +1735,8 @@ mod tests {
     #[test]
     fn upload_sniff_keeps_the_blocking_task_error_typed() {
         let function = include_str!("documents.rs")
-            .split_once("pub async fn dispatch_upload_in_zone(")
-            .expect("the upload dispatch function exists")
+            .split_once("pub async fn classify_uploads(")
+            .expect("the upload classification function exists")
             .1
             .split_once("kinds.push")
             .expect("the dispatch function queues the sniff result")

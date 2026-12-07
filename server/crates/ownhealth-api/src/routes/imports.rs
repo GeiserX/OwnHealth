@@ -31,7 +31,7 @@ use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::import_transfer::review_details;
-use ownhealth_core::documents::{StoredFile, dispatch_upload_in_zone};
+use ownhealth_core::documents::{StoredFile, classify_uploads, dispatch_classified_upload_in_zone};
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
@@ -204,18 +204,19 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     }
     drop(files);
     use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
+    // Read the files before any profile lock, and once for every attempt below.
+    let kinds = classify_uploads(&rt.blobs, perm.profile.id, &stored).await?;
     let hashes: Vec<&str> = stored.iter().map(|file| file.sha256.as_str()).collect();
     let mut result = None;
     for _ in 0..MAX_REASSIGN_RETRIES {
         let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
         let locked = lock_upload_profiles(&mut attempt, perm.profile.id, &hashes).await?;
-        let result_for_attempt = match dispatch_upload_in_zone(
+        let result_for_attempt = match dispatch_classified_upload_in_zone(
             &mut attempt,
-            &rt.blobs,
             perm.profile.household_id,
             perm.profile.id,
             &stored,
-            principal.user_id,
+            &kinds,
             zone.as_deref(),
         )
         .await

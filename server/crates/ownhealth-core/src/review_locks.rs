@@ -187,6 +187,21 @@ pub async fn lock_files_owner(conn: &mut PgConnection, id: Uuid) -> Result<Optio
         .map(|owner| BlobOwner::of_document(owner, id)))
 }
 
+/// With the document locked, lock its open `pending_document` item and return the item's payload as
+/// it is now, or None when the document or the item no longer waits for OCR. A PDF or OCR import adds
+/// pages to the same open item under this row lock (`ingest_pdf::add_pending_pages`).
+pub async fn lock_pending_pages(conn: &mut PgConnection, document: Uuid, item: Uuid) -> Result<Option<Value>> {
+    Ok(sqlx::query_scalar(
+        "select r.payload from document d join review_item r on r.document_id = d.id
+         where d.id = $1 and r.id = $2 and d.status = 'active'
+         and d.ocr_state in ('off', 'not_needed') and r.status = 'open' for update of r",
+    )
+    .bind(document)
+    .bind(item)
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// Retraction can also change studies that still link to the report after it moved profiles.
 pub async fn lock_document_for_retraction(conn: &mut PgConnection, id: Uuid) -> Result<()> {
     lock_document_change(conn, id, None, true).await.map(|_| ())
@@ -491,7 +506,10 @@ pub async fn lock_existing_profiles(conn: &mut PgConnection, profiles: &BTreeSet
     Ok(locked)
 }
 
-/// Fence deletion of the upload owner and the profiles of any studies it may restore.
+/// Fence deletion of the upload owner and the profiles of any studies it may restore. Then lock the
+/// owner's copies of the files and the documents it holds for them, as filing a document takes them
+/// (the file, then the document), in one order. Creating, reactivating and restoring the documents
+/// then waits for nothing another upload of the same files holds while it waits for this one.
 pub async fn lock_upload_profiles(conn: &mut PgConnection, owner: Uuid, hashes: &[&str]) -> Result<BTreeSet<Uuid>> {
     let profiles: Vec<Uuid> = sqlx::query_scalar(
         "select distinct s.profile_id from document d join imaging_study s on s.report_document_id = d.id
@@ -507,6 +525,19 @@ pub async fn lock_upload_profiles(conn: &mut PgConnection, owner: Uuid, hashes: 
     if !locked.contains(&owner) {
         return Err(Error::NotFound("The upload profile is unavailable.".into()));
     }
+    let hashes: BTreeSet<String> = hashes.iter().map(|sha| sha.to_ascii_lowercase()).collect();
+    for sha in &hashes {
+        lock_blob(conn, owner, sha, true).await?;
+    }
+    let hashes: Vec<String> = hashes.into_iter().collect();
+    sqlx::query(
+        "select id from document where profile_id = $1 and encode(blob_sha256, 'hex') = any($2)
+         order by id for no key update",
+    )
+    .bind(owner)
+    .bind(&hashes)
+    .execute(&mut *conn)
+    .await?;
     Ok(locked)
 }
 
@@ -566,7 +597,7 @@ pub(crate) async fn lock_retracted_study_profiles(conn: &mut PgConnection, docum
 }
 
 /// Lock a dataset for comparison. Keep both the dataset profile and the current document owner
-/// alive before taking either row lock.
+/// alive before taking either row lock. None when the dataset is gone or its genome file retracted.
 pub async fn lock_clinvar_dataset(
     conn: &mut PgConnection,
     dataset: Uuid,
@@ -615,7 +646,10 @@ pub async fn lock_clinvar_dataset(
         attempt.commit().await?;
         return Ok(dataset);
     }
-    Ok(None)
+    // Still current, only moving: fail so the job runs again, rather than report it no longer current.
+    Err(Error::Lifecycle(format!(
+        "the genome file of dataset {dataset} changed profiles repeatedly"
+    )))
 }
 
 /// Lock existing alerts after the comparison has locked its profile, document and dataset.
@@ -652,7 +686,9 @@ pub async fn lock_clinvar_handover_items(conn: &mut PgConnection, document: Uuid
     .await?)
 }
 
-/// Keep a source's current and proposed owners alive before taking its row lock.
+/// Keep a source's current and proposed owners alive before taking its row lock. A key-share lock is
+/// enough to hold off profile deletion, and it lets the profile's ordinary writers go on: a disconnect
+/// holds these locks through the vendor's revocation request.
 pub(crate) async fn lock_source_for_review(
     conn: &mut PgConnection,
     id: Uuid,
@@ -670,7 +706,7 @@ pub(crate) async fn lock_source_for_review(
         let mut attempt = conn.begin().await?;
         let mut owner_exists = true;
         for profile in sorted_profiles([owner, destination]) {
-            let exists = lock_profile_for_share(&mut attempt, profile).await?;
+            let exists = lock_profile_for_key_share(&mut attempt, profile).await?;
             if Some(profile) == owner {
                 owner_exists = exists;
             }
@@ -682,9 +718,17 @@ pub(crate) async fn lock_source_for_review(
                 "select profile_id from source where id = $1 for no key update"
             };
             let current: Option<Option<Uuid>> = sqlx::query_scalar(sql).bind(id).fetch_optional(&mut *attempt).await?;
-            if current == Some(owner) {
-                attempt.commit().await?;
-                return Ok(true);
+            match current {
+                // Deleted while this waited: gone, as on the first read.
+                None => {
+                    attempt.rollback().await?;
+                    return Ok(false);
+                }
+                Some(current) if current == owner => {
+                    attempt.commit().await?;
+                    return Ok(true);
+                }
+                Some(_) => {}
             }
         }
         attempt.rollback().await?;

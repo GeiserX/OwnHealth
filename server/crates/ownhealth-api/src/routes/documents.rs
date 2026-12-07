@@ -933,7 +933,7 @@ async fn may_retract_study(conn: &mut PgConnection, principal: &Principal, profi
 /// retracted with it comes back where the caller may change its profile ([`may_change_study`], the
 /// grant its retraction needs). A study on another profile stays retracted, and the upload goes
 /// through.
-pub(crate) async fn restore_studies(
+pub async fn restore_studies(
     conn: &mut PgConnection,
     principal: &Principal,
     document_id: Uuid,
