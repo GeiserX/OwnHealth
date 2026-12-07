@@ -902,7 +902,20 @@ impl BlobStore {
                     }
                     match self.adopt_existing(target) {
                         Ok(true) => break Ok(false),
-                        Ok(false) => {}
+                        // The name went away or now holds another file: try again. A link that
+                        // names nothing keeps the name taken, so stop instead of trying forever.
+                        Ok(false) => match fs::symlink_metadata(target) {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                break Err(io::Error::other(format!(
+                                    "a link that names nothing holds {}",
+                                    target.display()
+                                ))
+                                .into());
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => break Err(error.into()),
+                        },
                         Err(error) => break Err(error.into()),
                     }
                 }
@@ -2426,6 +2439,30 @@ mod tests {
         assert_eq!(store.get_bytes(owner(), &h1.to_uppercase()).expect("get"), data);
         assert_eq!(fs::read_dir(dir.path().join("tmp")).expect("tmp").count(), 0);
         assert_eq!(hex::encode(sha256_hex_to_bytes(&h1).expect("bytes")), h1);
+    }
+
+    /// A link that names nothing at a blob's name is reported, not retried forever.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_at_the_name_stops_the_write() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = BlobStore::new(dir.path())?;
+        let data = b"synthetic lab report behind a broken link";
+        let target = store.path(&hex::encode(Sha256::digest(data)))?;
+        fs::create_dir_all(target.parent().expect("a blob path has a shard directory"))?;
+        std::os::unix::fs::symlink(dir.path().join("gone"), &target)?;
+        let (done, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let result = store.put_bytes(owner(), data).map(|_| ());
+            let _ = done.send(());
+            result
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the write kept retrying on a link that names nothing");
+        let error = writer.join().expect("the writer panicked").expect_err("a broken link holds the name");
+        assert!(error.to_string().contains("names nothing"), "{error}");
+        assert!(fs::symlink_metadata(&target)?.file_type().is_symlink());
+        Ok(())
     }
 
     #[test]
