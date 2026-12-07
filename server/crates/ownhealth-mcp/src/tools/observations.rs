@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use ownhealth_core::access::Permission;
-use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_behind, groups_shown};
+use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_named, groups_shown};
 use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
 use ownhealth_core::pyjson::{py_date, py_num};
 use ownhealth_core::records::list_records;
@@ -464,22 +464,25 @@ async fn resolve(
                 .await?;
         groups.extend(found);
     } else if let Some(query) = query {
-        // a group shown with its lab hidden (`name@provider`) asks for the groups behind it
+        // a group that names a lab, or hides one (`name@provider`), stands for the groups behind it
+        // the token may read: a lab it may not see matches nothing, as a lab that does not exist
         let perm = call.perm()?.clone();
-        let behind = groups_behind(&mut *call.conn, &perm, pid, query.trim())
-            .await?
-            .unwrap_or_default();
-        if behind.is_empty() {
+        let visible = |category: &str, sensitive: bool| {
+            let scope = category_scope(obs_category(category));
+            perm.has(scope) && (!sensitive || perm.may_read_sensitive(scope))
+        };
+        let named = groups_named(&mut *call.conn, &perm, pid, query.trim(), call.as_of.at_utc(), visible).await?;
+        if let Some(named) = &named {
+            method = "name_match";
+            groups.extend(named.iter().cloned());
+        } else {
             method = "normalizer";
             let lang = call.lang.clone();
             if let Some(g) = call.svc.resolve_analyte(&mut *call.conn, query, &lang).await? {
                 groups.insert(g);
             }
-        } else {
-            method = "name_match";
-            groups.extend(behind);
         }
-        if groups.is_empty() {
+        if groups.is_empty() && named.is_none() {
             method = "name_match";
             let like = format!("%{}%", query.replace('%', r"\%").replace('_', r"\_"));
             let found: Vec<String> = sqlx::query_scalar(

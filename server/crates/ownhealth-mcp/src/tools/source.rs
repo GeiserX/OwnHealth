@@ -406,7 +406,9 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                     "method".into(),
                     json!(engine.filter(|e| !e.is_empty()).unwrap_or_else(|| "text_layer".into())),
                 );
-                extraction.insert("parser".into(), json!(format!("{extractor} {version}")));
+                // a vendor template is named after its lab: it shows with the document's scope only
+                let parser = issuer::parser_shown(resolved.issuer.as_ref(), &perm, &extractor, &version);
+                extraction.insert("parser".into(), json!(parser));
             }
         }
         if let Some(cand) = uuid_of(src.get("candidate_row_id")) {

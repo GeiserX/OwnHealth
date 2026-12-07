@@ -2393,6 +2393,54 @@ async fn empty_document_text_search_audits_emergency_access() -> R {
     Ok(())
 }
 
+/// Opening a group whose lab is hidden (`name@provider`) looks at the groups behind it without
+/// reading them: a lab group the answer leaves out records no emergency use.
+#[tokio::test]
+async fn opening_a_hidden_lab_group_records_only_what_it_shows() -> R {
+    let mut b = setup().await?;
+    let report = lab_document(&b).await?;
+    let row = |category: &str, group: &str, value: &str| {
+        ObservationIn::from_json(json!({
+            "profile_id": b.alex_id(),
+            "category": category,
+            "printed_name": "Pulso X",
+            "printed_value": value,
+            "printed_unit": "/min",
+            "value_num": value,
+            "alias_group": group,
+            "unit_ucum": "/min",
+            "derivation_version": "test",
+            "effective_at": "2025-09-14T08:00:00+00:00",
+            "sensitivity": [],
+        }))
+    };
+    let mut tx = b.env.pool().begin().await?;
+    let src = SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))));
+    let mut from_report = row("laboratory", "pulso_x@labnorte", "70")?;
+    from_report.document_id = Some(report);
+    commit_observation(&mut tx, &from_report, &src, CommitOptions::new("person")).await?;
+    let typed = row("vital-signs", "pulso_x@provider", "64")?;
+    commit_observation(&mut tx, &typed, &src, CommitOptions::new("person")).await?;
+    tx.commit().await?;
+    b.grant_sam("viewer", &["read:vitals"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let before = b.uses(id).await?;
+    let r = sam
+        .get("/api/profiles/alex/observations?category=vital-signs&alias_group=pulso_x@provider")
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let values: Vec<&str> = r.json["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["printed"]["value"].as_str())
+        .collect();
+    assert_eq!(values, ["64"], "{:?}", r.json);
+    assert_eq!(b.uses(id).await?, before, "a lab group left out recorded emergency use");
+    Ok(())
+}
+
 async fn seed_labs(b: &Bg) -> R {
     let mut tx = b.env.pool().begin().await?;
     let src = SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))));

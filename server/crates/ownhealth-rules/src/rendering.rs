@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use ownhealth_core::access::Scopes;
+use ownhealth_core::issuer;
 use ownhealth_core::text::untrusted;
 use ownhealth_core::{Error, Result};
 use rust_decimal::Decimal;
@@ -413,11 +414,17 @@ pub fn render_with(
             }));
         }
     }
+    // a pending or corrected row of an unmapped group (`name@labnorte`) names the lab of its report.
+    // With no report at hand its lab shows only to a reader of lab reports (issuer::group_shown); an
+    // answer rendered with no scopes (an MCP token's, trimmed later) hides it.
+    let no_scopes = Scopes::new();
+    let lab_reader = scopes.unwrap_or(&no_scopes);
+    let group_name = |g: &str| pack.name(&issuer::group_shown(None, lab_reader, g), lang);
     let mut pending = Vec::new();
     if labs_ok {
         for p in list(body, "pending") {
             pending.push(json!({
-                "name": pack.name(s(p, "group").unwrap_or_default(), lang),
+                "name": group_name(s(p, "group").unwrap_or_default()),
                 "date": when(s(p, "date"))?,
                 "src": p.get("src"),
             }));
@@ -428,7 +435,7 @@ pub fn render_with(
         for c in list(body, "corrections") {
             let fact = format!(
                 "{} {} {}",
-                pack.name(s(c, "group").unwrap_or_default(), lang),
+                group_name(s(c, "group").unwrap_or_default()),
                 c.get("value").map(text).unwrap_or_else(|| "None".into()),
                 s(c, "unit").unwrap_or_default()
             );
