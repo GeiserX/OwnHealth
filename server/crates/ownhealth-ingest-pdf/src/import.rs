@@ -1397,6 +1397,9 @@ pub async fn assign_document(
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
+    // a person placed the file here: that decision stands in for the identity check of its
+    // relatives' shared route on the new profile (#305 review round 2, finding 7)
+    ownhealth_core::family::intake::mark_placed(&mut *conn, document_id, profile_id).await?;
     if kind == "import.pdf" {
         // no job reads a card's bundle again: its relatives route on the new profile now
         ownhealth_core::family::intake::reroute_document(&mut *conn, document_id, profile_id).await?;

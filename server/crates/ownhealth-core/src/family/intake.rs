@@ -163,6 +163,50 @@ pub struct Observation {
     pub replay: bool,
 }
 
+impl Observation {
+    /// The local relative this observation is on `profile`, with every field it carries, conditions
+    /// included: the one candidate a moved or copied file queues and a keep-local decision adds
+    /// (#305 review round 2, finding 7). The frozen facts keep one unit per condition, in the
+    /// resolver's order.
+    pub fn local_member(&self, profile: Uuid) -> MemberIn {
+        let order: Vec<Unit> = self
+            .facts
+            .keys()
+            .filter(|u| matches!(u, Unit::Condition(_)))
+            .cloned()
+            .collect();
+        let mut member = resolve::member_in_of(profile, &self.relationship, &self.facts, &order);
+        member.deceased = self.deceased;
+        member
+    }
+}
+
+/// Record that a person placed `document` on `profile` (a move or an identity decision): the
+/// person stands in for the importer's identity check on the shared route of that profile (design
+/// section 6, step 0), so a moved file's relatives are asked about or published there instead of
+/// waiting in local review for an identity the person already decided (#305 review round 2,
+/// finding 7). A later move overwrites it.
+pub async fn mark_placed(conn: &mut PgConnection, document: Uuid, profile: Uuid) -> Result<()> {
+    sqlx::query("update document set flags = flags || jsonb_build_object('placed_on', $2::text) where id = $1")
+        .bind(document)
+        .bind(profile)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Whether a person placed `document` on `profile` ([`mark_placed`]).
+pub async fn placed_on(conn: &mut PgConnection, document: Uuid, profile: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(flags->>'placed_on' = $2::text, false) from document where id = $1",
+    )
+    .bind(document)
+    .bind(profile)
+    .fetch_optional(conn)
+    .await?
+    .unwrap_or(false))
+}
+
 #[derive(sqlx::FromRow)]
 struct ObservationRow {
     id: Uuid,
@@ -349,23 +393,21 @@ pub async fn tracked(conn: &mut PgConnection, document: Uuid) -> Result<bool> {
     )
 }
 
-/// Lock the history head of `document`'s household when the document has placements, before a
-/// move or a retraction locks anything else. Returns whether it holds placements.
+/// Lock the history head of `document`'s household before a move or a retraction locks anything
+/// else. Every document takes it, placements or not: a first family import can commit placements
+/// between a check and the locks that follow it, and the move would then find them holding the
+/// profile and the document, with the head still to take (#305 review round 2, finding 6). Returns
+/// whether the document holds placements.
 pub async fn lock_for_document_event(conn: &mut PgConnection, document: Uuid) -> Result<bool> {
-    let household: Option<Uuid> = sqlx::query_scalar(
-        "select d.household_id from document d
-         where d.id = $1 and exists (select 1 from family_document_placement p where p.document_id = d.id)",
-    )
-    .bind(document)
-    .fetch_optional(&mut *conn)
-    .await?;
-    match household {
-        Some(h) => {
-            shared::lock_history(conn, h).await?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+    let household: Option<Uuid> = sqlx::query_scalar("select household_id from document where id = $1")
+        .bind(document)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(h) = household else {
+        return Ok(false);
+    };
+    shared::lock_history(&mut *conn, h).await?;
+    tracked(conn, document).await
 }
 
 // --------------------------------------------------------------------- routing ----
@@ -537,8 +579,14 @@ async fn bind(
     .bind(resource)
     .bind(ancestor)
     .bind(actor)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    // the stream's open binding is the one this decision means, or the decision is stale: a binding
+    // another decision wrote meanwhile is never silently kept under this one's publication (#305
+    // review round 2, finding 4)
+    if open_binding(&mut *conn, profile, support).await? != Some(ancestor) {
+        return Err(Error::Lifecycle(ancestors::SHARED_RELATIVE_CHANGED.into()));
+    }
     Ok(())
 }
 
@@ -973,8 +1021,7 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
             .fetch_one(&mut *conn)
             .await?;
         let obs = row.into_observation(true)?;
-        let mut member = resolve::member_in_of(profile, &obs.relationship, &obs.facts, &[]);
-        member.deceased = obs.deceased;
+        let member = obs.local_member(profile);
         let src = SrcIn {
             profile_id: Some(profile),
             document_id: Some(document),
@@ -984,10 +1031,21 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
         };
         // a person placed this file on the profile, which stands in for the identity check
         let routed = route(&mut *conn, &obs, profile, &member, &src, false, true).await?;
-        // No job reads the file again, so a relative the new profile has no binding for would be
-        // dropped: it asks where it goes instead, among the relatives it fed or was offered
-        // (#305 review, finding 11).
-        if matches!(routed, Routed::Local { .. }) && open_binding(&mut *conn, profile, &obs.support).await?.is_none() {
+        let binding = open_binding(&mut *conn, profile, &obs.support).await?;
+        // No job reads the file again: every outcome is settled here (#305 review round 2,
+        // finding 7). A stream the new profile keeps local adds the relative there, as a file of
+        // that stream would.
+        if matches!(routed, Routed::Local { .. }) && binding == Some(None) {
+            let generation = placement(&mut *conn, obs.document, profile, None).await?;
+            if !decided(&mut *conn, obs.id, generation).await? {
+                super::add(&mut *conn, &member, &SrcRef::New(src), "import", None, None).await?;
+                out.push(Routed::Local { adopt: None });
+                continue;
+            }
+        }
+        // A relative the new profile has no binding for would be dropped: it asks where it goes
+        // instead, among the relatives it fed or was offered (#305 review, finding 11).
+        if matches!(routed, Routed::Local { .. }) && binding.is_none() {
             let before: Vec<Uuid> = sqlx::query_scalar(
                 "select distinct t.a from (
                      select p.ancestor_id as a from family_publication p where p.observation_id = $1
@@ -995,6 +1053,10 @@ pub async fn reroute_document(conn: &mut PgConnection, document: Uuid, profile: 
                      select (r.payload->>'suggested_ancestor_id')::uuid from review_item r
                       where r.kind in ('family_link', 'family_change') and r.payload->>'observation_id' = $1::text
                         and r.payload->>'suggested_ancestor_id' is not null
+                     union all
+                     select c::uuid from review_item r, jsonb_array_elements_text(r.payload->'candidates') c
+                      where r.kind in ('family_link', 'family_change') and r.payload->>'observation_id' = $1::text
+                        and jsonb_typeof(r.payload->'candidates') = 'array'
                  ) t join family_ancestor f on f.id = t.a and f.household_id = $2 order by 1",
             )
             .bind(obs.id)
@@ -1106,8 +1168,7 @@ pub async fn copy_document(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Res
             continue;
         };
         let obs = copy.into_observation(false)?;
-        let mut member = resolve::member_in_of(profile, &obs.relationship, &obs.facts, &[]);
-        member.deceased = obs.deceased;
+        let member = obs.local_member(profile);
         let src = SrcIn {
             profile_id: Some(profile),
             document_id: Some(to),
@@ -1318,6 +1379,20 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
         return Ok(json!({"fields": [], "candidates": candidates, "keep_digest": keep_digest}));
     };
     let Some((before, after, inputs_before, inputs_after)) = shown.remove(&ancestor) else {
+        // a relative nobody holds, restored by the same version from this profile: its retained
+        // facts stay out of the preview until the restored link shows them (finding 5)
+        if let Some((before, _)) = restoration(&mut *conn, &ctx, ancestor).await? {
+            let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
+            return Ok(json!({
+                "ancestor_id": ancestor,
+                "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token())),
+                "keep_digest": keep_digest,
+                "relinks": end.1,
+                "restores": true,
+                "fields": [],
+                "candidates": candidates,
+            }));
+        }
         return Ok(unavailable);
     };
     let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
@@ -1866,6 +1941,26 @@ async fn restores(conn: &mut PgConnection, ancestor: Uuid, obs: &Observation, pr
     .await?)
 }
 
+/// A restoration the reviewer may approve without seeing the relative (#305 review round 2,
+/// finding 5): nobody holds `ancestor` any more, this same version was published to it from this
+/// profile before ([`restores`]), and the reviewer opens the file that brings it back. Its
+/// authored history, which hides it from a reviewer with no visible link ([`Viewer::shown`]),
+/// stays whole: the approval writes no authored change, and the preview shows no retained fact,
+/// which the restored link then shows to whoever it authorizes. Returns the relative now and with
+/// the file restored.
+async fn restoration(conn: &mut PgConnection, ctx: &Context, ancestor: Uuid) -> Result<Option<(Resolved, Resolved)>> {
+    if !ctx.viewer.opens.contains(&ctx.obs.document) || !restores(&mut *conn, ancestor, &ctx.obs, ctx.profile).await? {
+        return Ok(None);
+    }
+    let mut now = shared::current(&mut *conn, &[ancestor]).await?;
+    let Some((before, loaded)) = now.remove(&ancestor) else {
+        return Ok(None);
+    };
+    let mut inputs = loaded.inputs;
+    inputs.publications.push(proposed(&mut *conn, &ctx.obs).await?);
+    Ok(Some((before, resolve::resolve(&inputs))))
+}
+
 /// The state the reviewer decided on (`seen`) is the state now: otherwise the item goes back with
 /// a 409 and the client previews again.
 fn unchanged(seen: Uuid, now: Uuid) -> Result<()> {
@@ -1970,9 +2065,14 @@ pub async fn accept(
     ancestors::lock(&mut *conn, &[target]).await?;
     // 5. the target shows to the reviewer before anything about it answers: a hidden target, a
     // missing one and one the item does not offer give the same answer (round 2, finding 8)
-    let Some((before, after, inputs_before, inputs_after)) = ctx.compare(&mut *conn, target).await? else {
-        return Err(Error::Review(CLOSED.into()));
+    let compared = ctx.compare(&mut *conn, target).await?;
+    let blind = match compared {
+        Some(_) => None,
+        None => restoration(&mut *conn, &ctx, target).await?,
     };
+    if compared.is_none() && blind.is_none() {
+        return Err(Error::Review(CLOSED.into()));
+    }
     let stale = match binding {
         Some(None) => Some("the profile now keeps this relative local"),
         Some(Some(bound)) if bound != target => Some("the file's stream now points to another shared relative"),
@@ -2006,6 +2106,44 @@ pub async fn accept(
         return Err(Error::Review(reason.into()));
     }
     let seen = seen?;
+    if let Some((before, after)) = blind {
+        // a restoration the reviewer approves without seeing the relative: no field is on offer,
+        // and every authored choice stays (finding 5)
+        if !parse_choices(edits)?.is_empty() {
+            return Err(Error::Invalid("choices: a restoration offers no field".into()));
+        }
+        let end = endpoint(&mut *conn, ctx.profile, target).await?;
+        let now = decision_digest(item.id, Some(target), binding, end, Some(before.token()));
+        let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
+        precondition(
+            seen,
+            now,
+            ctx.profile,
+            &ctx.obs.relationship,
+            &before,
+            &after,
+            false,
+            may_edit,
+            true,
+        )?;
+        let src_id = file_src(&mut *conn, &src_in, ctx.profile).await?;
+        let member = publish(
+            &mut *conn,
+            &ctx.obs,
+            ctx.profile,
+            ctx.generation,
+            target,
+            &src_id,
+            Some(user),
+            Some(item.id),
+            "person",
+        )
+        .await?;
+        return Ok(vec![member]);
+    }
+    let Some((before, after, inputs_before, inputs_after)) = compared else {
+        return Err(Error::Review(CLOSED.into()));
+    };
     // 6. the state is the one the reviewer saw: the relative, the binding, the endpoint
     let end = endpoint(&mut *conn, ctx.profile, target).await?;
     let now = decision_digest(item.id, Some(target), binding, end, Some(before.token()));
@@ -2149,107 +2287,101 @@ async fn keep_local(
     Ok(vec![committed.id])
 }
 
-/// Share a local relative (section 5.7, adopt): add or select the ancestor, add the endpoint and
-/// supersede the local row. A relative from a file publishes its observation and binds its stream.
-/// Adopting into an existing shared relative passes the one approval check ([`precondition`]): the
-/// relative must show to the approver, and a file that would change it needs one of its editors
-/// (#305 review, finding 5).
-pub async fn adopt(
+/// Accept a `family_adopt` suggestion: share a local relative from a file with the shared relative
+/// the item suggests (section 5.7, adopt). The supersession of the local row, the endpoint, the
+/// publication and the stream's binding follow the same contract as a link approval (#305 review
+/// round 2, finding 4): `edits.digest_seen` is the `digest` of the item's preview, which names the
+/// relative as the reviewer saw it, the stream's binding and the profile's endpoint, including an
+/// unlink (`relinks`), so a change meanwhile sends the item back with a 409 and an adoption that
+/// would bring back an unlinked relative is one the reviewer saw and chose. The relative must show
+/// to the approver, and a file that would change it, or change who may read it, needs one of its
+/// editors ([`precondition`]).
+pub async fn accept_adopt(
     conn: &mut PgConnection,
-    local: Uuid,
-    ancestor: Option<Uuid>,
-    observation_id: Option<Uuid>,
+    item: &ReviewItem,
     user: Uuid,
-) -> Result<Uuid> {
+    edits: Option<&Value>,
+) -> Result<Vec<Uuid>> {
+    let local = item
+        .payload
+        .get("member_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| Error::Review("the item names no relative".into()))?;
+    let ctx = Context::load(&mut *conn, item, user).await?;
     let row = super::get(&mut *conn, local).await?.ok_or_else(ancestors::unknown)?;
-    if row.ancestor_id.is_some() || row.status != "current" {
+    if row.ancestor_id.is_some() || row.status != "current" || row.profile_id != ctx.profile {
         return Err(Error::Lifecycle("only a current local relative can be shared".into()));
     }
     if !row.deceased {
         return Err(Error::Invalid("only a deceased relative can be shared".into()));
     }
-    let obs = match observation_id {
-        Some(id) => Some(observation(&mut *conn, id).await?.ok_or_else(ancestors::unknown)?),
-        None => None,
-    };
-    let Some(obs) = obs else {
-        // a manual relative becomes an authored baseline (promotion)
-        return Err(Error::Invalid("a relative typed in is shared with promote".into()));
-    };
+    // the history head is held (review::accept_in); then the document, then the ancestor
     let doc: Option<(String, Option<Uuid>)> =
         sqlx::query_as("select status, profile_id from document where id = $1 for no key update")
-            .bind(obs.document)
+            .bind(ctx.obs.document)
             .fetch_optional(&mut *conn)
             .await?;
-    if doc != Some(("active".into(), Some(row.profile_id))) {
+    if doc != Some(("active".into(), Some(ctx.profile))) {
         return Err(Error::Review(FILE_MOVED.into()));
     }
-    let generation = placement(&mut *conn, obs.document, row.profile_id, Some(user)).await?;
-    let target = match ancestor {
-        Some(a) => {
-            ancestors::lock(&mut *conn, &[a]).await?;
-            let viewer = Viewer::load(&mut *conn, user, obs.household, Some(row.profile_id)).await?;
-            let keys = [obs.version_key.clone()];
-            let Some((before, loaded)) = viewer.shown(&mut *conn, a, &keys, row.profile_id).await? else {
-                return Err(Error::Review(CLOSED.into()));
-            };
-            let mut inputs = loaded.inputs.clone();
-            inputs.publications.push(proposed(&mut *conn, &obs).await?);
-            let after = resolve::resolve(&inputs);
-            let may_edit = ancestors::can_edit(&mut *conn, a, user).await?;
-            let restoring = !may_edit && restores(&mut *conn, a, &obs, row.profile_id).await?;
-            // an adopt suggestion carries no digest: it writes no authored change, and the editor
-            // check reads the relative as it is now
-            let now = before.token();
-            precondition(
-                now,
-                now,
-                row.profile_id,
-                &obs.relationship,
-                &before,
-                &after,
-                false,
-                may_edit,
-                restoring,
-            )?;
-            a
-        }
-        None => {
-            sqlx::query_scalar("insert into family_ancestor (household_id, created_by) values ($1, $2) returning id")
-                .bind(obs.household)
-                .bind(user)
-                .fetch_one(&mut *conn)
-                .await?
-        }
+    if !ctx.viewer.opens.contains(&ctx.obs.document) {
+        return Err(Error::AccessDenied {
+            code: "forbidden".into(),
+            message: "You cannot open the file this relative comes from.".into(),
+            allowed: Vec::new(),
+        });
+    }
+    let Some(target) = ctx.suggested else {
+        return Err(Error::Review("the item names no shared relative".into()));
     };
+    ancestors::lock(&mut *conn, &[target]).await?;
+    let Some((before, after, _, _)) = ctx.compare(&mut *conn, target).await? else {
+        return Err(Error::Review(CLOSED.into()));
+    };
+    let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
+    match binding {
+        Some(None) => return Err(Error::Review("the profile now keeps this relative local".into())),
+        Some(Some(bound)) if bound != target => {
+            return Err(Error::Review(
+                "the file's stream now points to another shared relative".into(),
+            ));
+        }
+        _ => {}
+    }
+    let end = endpoint(&mut *conn, ctx.profile, target).await?;
+    let now = decision_digest(item.id, Some(target), binding, end, Some(before.token()));
+    let seen = digest_sent(edits)?;
+    let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
+    let restoring = !may_edit && restores(&mut *conn, target, &ctx.obs, ctx.profile).await?;
+    // an adoption writes no authored change: the file's values resolve as they would on a link
+    precondition(
+        seen,
+        now,
+        ctx.profile,
+        &ctx.obs.relationship,
+        &before,
+        &after,
+        false,
+        may_edit,
+        restoring,
+    )?;
+    let generation = placement(&mut *conn, ctx.obs.document, ctx.profile, Some(user)).await?;
     crate::lifecycle::lock_current(&mut *conn, super::TABLE, local).await?;
     crate::lifecycle::mark_superseded(&mut *conn, super::TABLE, local, Some("shared")).await?;
     let member = publish(
         &mut *conn,
-        &obs,
-        row.profile_id,
+        &ctx.obs,
+        ctx.profile,
         generation,
         target,
         &row.src_id,
         Some(user),
-        None,
+        Some(item.id),
         "person",
     )
     .await?;
-    Ok(member)
-}
-
-/// Accept a `family_adopt` suggestion.
-pub async fn accept_adopt(conn: &mut PgConnection, item: &ReviewItem, user: Uuid) -> Result<Vec<Uuid>> {
-    let uuid = |k: &str| {
-        item.payload
-            .get(k)
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-    };
-    let local = uuid("member_id").ok_or_else(|| Error::Review("the item names no relative".into()))?;
-    let ancestor = uuid("suggested_ancestor_id");
-    Ok(vec![adopt(conn, local, ancestor, uuid("observation_id"), user).await?])
+    Ok(vec![member])
 }
 
 /// The observation a local relative from a file was read from, if the importer stored one.
@@ -2425,7 +2557,7 @@ pub fn accept_adopt_boxed<'c>(
     conn: &'c mut PgConnection,
     item: &'c ReviewItem,
     user: Uuid,
-    _edits: Option<&'c Value>,
+    edits: Option<&'c Value>,
 ) -> futures::future::BoxFuture<'c, Result<Vec<Uuid>>> {
-    Box::pin(accept_adopt(conn, item, user))
+    Box::pin(accept_adopt(conn, item, user, edits))
 }

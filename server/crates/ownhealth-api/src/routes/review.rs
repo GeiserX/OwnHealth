@@ -429,7 +429,7 @@ async fn family_preview(
     let item = check(&mut tx, &caller.0, found, ReviewAccess::Change).await?;
     let user = caller.0.user_id.unwrap_or_default();
     let preview = match item.kind.as_str() {
-        intake::LINK | intake::CHANGE => intake::preview(&mut tx, &item, user, chosen).await?,
+        intake::LINK | intake::CHANGE | intake::ADOPT => intake::preview(&mut tx, &item, user, chosen).await?,
         intake::CONFLICT => intake::preview_conflict(&mut tx, &item, user).await?,
         _ => return Err(no_item()),
     };
@@ -537,8 +537,9 @@ async fn accept(
             let mut missing_doc_owner = false;
             let mut grant_locked = false;
             for pid in profiles {
-                let profile_exists = if Some(pid) == doc_owner_hint && family_import {
-                    // Moving a FHIR document can retract family members on the source profile.
+                let profile_exists = if (Some(pid) == doc_owner_hint || Some(pid) == destination) && family_import {
+                    // Moving a FHIR document can retract family members on the source profile, and
+                    // add a shared relative's endpoint on the destination (round 2, finding 6).
                     ownhealth_core::access::lock_profile_for_update(&mut sp, pid).await?
                 } else {
                     ownhealth_core::access::lock_profile_for_share(&mut sp, pid).await?

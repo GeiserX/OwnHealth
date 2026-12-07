@@ -643,8 +643,15 @@ pub async fn accept_with(
 }
 
 /// Returns the profile id to lock `FOR NO KEY UPDATE` before locking `review_item` for family
-/// approvals (GEDCOM `family_proposal` and FHIR `FamilyMemberHistory`), matching `delete_profile`.
+/// approvals (GEDCOM `family_proposal`, FHIR `FamilyMemberHistory`, and the shared-relative kinds,
+/// whose keep-local and endpoint writes need that mode), matching `delete_profile`. The profile is
+/// taken in that mode before the document: a shared lock upgraded after the document is locked
+/// waits on a bulk review of the same file that holds its own shared lock and waits on the
+/// document (#305 review round 2, finding 6).
 pub fn family_approval_profile(item: &ReviewItem) -> Option<Uuid> {
+    if crate::family::intake::is_family_kind(&item.kind) {
+        return item.profile_id;
+    }
     let is_family = item.kind == crate::gedcom::KIND
         || (item.kind == "fhir_unmapped"
             && item.payload.get("projection").and_then(Value::as_str) == Some("family_member"));
