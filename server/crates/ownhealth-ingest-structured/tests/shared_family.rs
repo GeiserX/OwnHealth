@@ -1096,3 +1096,142 @@ async fn a_note_drops_a_relative_whose_last_file_left() -> R {
     );
     Ok(())
 }
+
+/// Alex's own grant on Carmen's profile: a caregiver's, with read:records and no read:sensitive.
+async fn caregiver(conn: &mut PgConnection, fam: &Family) -> anyhow::Result<ownhealth_core::access::Permission> {
+    use ownhealth_core::access::{Principal, effective_permission};
+    Ok(effective_permission(conn, &Principal::session(fam.user("alex"), fam.household_id), fam.profile("carmen")).await?)
+}
+
+/// A file of `slug`'s that a sensitive diagnosis next to the relatives makes sensitive: the
+/// relatives carry no tag of their own.
+async fn sensitive_upload(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &Family,
+    slug: &str,
+    patient: &str,
+    rels: &[Rel<'_>],
+) -> anyhow::Result<(Uuid, ImportSummary)> {
+    let mut file = bundle(conn, fam, slug, Some(patient), rels).await?;
+    file["id"] = json!(Uuid::new_v4().to_string());
+    if let Some(entries) = file["entry"].as_array_mut() {
+        entries.push(json!({"fullUrl": format!("{BASE}/Condition/c1"), "resource": {
+            "resourceType": "Condition", "id": "c1",
+            "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIV"}]},
+            "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "86406008"}]},
+            "subject": {"reference": "Patient/subject"}}}));
+    }
+    let data = serde_json::to_vec(&file)?;
+    let doc = store_doc(conn, &env.blobs, fam, slug, &data, "relatives.json", JSON).await?;
+    let summary = import_fhir(conn, &env.blobs, doc).await?;
+    Ok((doc, summary))
+}
+
+/// An endpoint the profile unlinked answers as an unknown relative to a lookup, never as an older
+/// version of a known one: an MCP correction of it gets "unknown record", not "stale version" (#305
+/// review round 2, finding 8).
+#[tokio::test]
+async fn an_unlinked_endpoint_answers_as_an_unknown_relative() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let carmen = fam.profile("carmen");
+    upload(&mut tx, &env, &fam, "carmen", Some("synthetic-carmen"), &[TOMAS]).await?;
+    let endpoint = the_shared(&mut tx, carmen).await?.id;
+    let perm = caregiver(&mut tx, &fam).await?;
+    let before = family::gate::relative(&mut tx, &perm, endpoint, family::Cutoff::Now).await?;
+    assert!(before.is_some(), "positive control: the linked relative shows");
+    family::retract(&mut tx, endpoint, "unlinked in a synthetic test").await?;
+    let unlinked = family::gate::relative(&mut tx, &perm, endpoint, family::Cutoff::Now).await?;
+    let unknown = family::gate::relative(&mut tx, &perm, Uuid::new_v4(), family::Cutoff::Now).await?;
+    assert_eq!(unlinked.map(|m| m.id), unknown.map(|m| m.id), "an unlinked endpoint shows as a missing one");
+    Ok(())
+}
+
+/// An as-of read takes the link's visibility and the ancestor's present sensitivity from one snapshot:
+/// a sensitive file whose approval brings a dormant link back between the resolver's read and the
+/// link check never lets an ordinary reader see the captured facts (#305 review round 2, finding 10).
+#[tokio::test]
+async fn a_link_that_comes_back_sensitive_mid_read_stays_hidden() -> R {
+    use ownhealth_core::access::{Principal, effective_permission, set_grant};
+    let env = Env::new().await?;
+    let pool = env.db.pool.clone();
+    let mut c = pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, owner) = (fam.profile("alex"), fam.user("alex"));
+    // Sam reads Alex's records as a caregiver: no read:sensitive
+    set_grant(&mut c, fam.user("sam"), alex, "caregiver", None, Some(owner), None).await?;
+    let reader = effective_permission(&mut c, &Principal::session(fam.user("sam"), fam.household_id), alex).await?;
+    let (first, _) = upload(&mut c, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let endpoint = the_shared(&mut c, alex).await?.id;
+    let captured = shared::capture(&mut c, fam.household_id).await?;
+    retract_document_facts(&mut c, first, "synthetic withdrawal").await?;
+    // the same relative again, in a file another entry makes sensitive: it waits for review
+    let (second, _) = sensitive_upload(&mut c, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    let queued: Vec<ReviewItem> = open_items(&mut c, second)
+        .await?
+        .into_iter()
+        .filter(|i| intake::is_family_kind(&i.kind))
+        .collect();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(shared_rows(&mut c, alex).await?.is_empty(), "the link is dormant before the read");
+
+    let pause = ownhealth_core::testing::arm("family.hydrate.resolved", endpoint);
+    let mut conn = pool.acquire().await?;
+    let read = tokio::spawn(async move {
+        family::gate::relative(&mut conn, &reader, endpoint, family::Cutoff::History(captured)).await
+    });
+    pause.arrived.notified().await;
+    // between the resolver's read and the link check, the owner approves the sensitive file
+    let mut tx = pool.begin().await?;
+    approve(&mut tx, &queued[0], owner, json!({})).await?;
+    tx.commit().await?;
+    pause.resume.notify_one();
+    let shown = read.await??;
+    ownhealth_core::testing::disarm("family.hydrate.resolved", endpoint);
+    assert_eq!(
+        shared::endpoint_access(&mut c, endpoint).await?,
+        (true, true),
+        "positive control: the link is back, and sensitive"
+    );
+    assert!(shown.is_none(), "{shown:?}");
+    Ok(())
+}
+
+/// A file another entry makes sensitive changes who may read the shared relative on every profile
+/// that links it, even when the relative's facts are the same: it never publishes by itself, a
+/// non-editor cannot approve it, and an editor's approval makes the relative sensitive (#305 review
+/// round 2, finding 12). The sensitive entry comes after the relative in the file, so the file's
+/// sensitivity must be known before its relatives route.
+#[tokio::test]
+async fn a_file_that_makes_a_shared_relative_sensitive_needs_its_editor() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (lucia, alex, sam) = (fam.profile("lucia"), fam.user("alex"), fam.user("sam"));
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    approve(&mut tx, &one_item(&mut tx, linked, intake::LINK).await?, alex, json!({})).await?;
+    let endpoint = the_shared(&mut tx, lucia).await?;
+    let ancestor = endpoint.ancestor_id.expect("shared");
+    assert!(!ancestors::can_edit(&mut tx, ancestor, sam).await?, "Sam is no editor");
+    assert_eq!(shared::endpoint_access(&mut tx, endpoint.id).await?, (true, false));
+
+    // the same version again on Lucía, in a file a sensitive diagnosis makes sensitive
+    let (doc, summary) = sensitive_upload(&mut tx, &env, &fam, "lucia", "synthetic-lucia", &[TOMAS]).await?;
+    assert_eq!(summary.queued, 1, "the relative waits for review: {summary:?}");
+    assert_eq!(
+        shared::endpoint_access(&mut tx, endpoint.id).await?,
+        (true, false),
+        "ordinary readers keep the relative until an editor decides"
+    );
+    let item = one_item(&mut tx, doc, intake::CHANGE).await?;
+    let digest = intake::preview(&mut tx, &item, sam, None).await?["digest"].clone();
+    let refused = try_accept(&mut tx, item.id, sam, json!({"digest_seen": digest})).await?;
+    assert!(matches!(refused, Some(Error::AccessDenied { .. })), "{refused:?}");
+    approve(&mut tx, &item, alex, json!({})).await?;
+    assert_eq!(shared::endpoint_access(&mut tx, endpoint.id).await?, (true, true));
+    Ok(())
+}

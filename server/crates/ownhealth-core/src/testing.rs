@@ -21,6 +21,44 @@ pub(crate) fn note_keyring_wait(lock: &Path) {
     }
 }
 
+/// A pause point a test arms for one key (a row id): a call that reaches [`checkpoint`] with that
+/// key signals `arrived` and waits for `resume`, so the test can commit another transaction between
+/// two statements of the call. Unarmed keys pass straight through, so tests running alongside are
+/// never paused.
+#[derive(Default)]
+pub struct Checkpoint {
+    pub arrived: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+static CHECKPOINTS: LazyLock<Mutex<HashMap<(&'static str, uuid::Uuid), std::sync::Arc<Checkpoint>>>> =
+    LazyLock::new(Mutex::default);
+
+/// Arm pause point `name` for `key`; [`disarm`] removes it.
+pub fn arm(name: &'static str, key: uuid::Uuid) -> std::sync::Arc<Checkpoint> {
+    let cp = std::sync::Arc::new(Checkpoint::default());
+    if let Ok(mut all) = CHECKPOINTS.lock() {
+        all.insert((name, key), cp.clone());
+    }
+    cp
+}
+
+/// Remove pause point `name` for `key`.
+pub fn disarm(name: &'static str, key: uuid::Uuid) {
+    if let Ok(mut all) = CHECKPOINTS.lock() {
+        all.remove(&(name, key));
+    }
+}
+
+/// Called by production code at pause point `name` for `key`: waits there while a test holds it.
+pub(crate) async fn checkpoint(name: &'static str, key: uuid::Uuid) {
+    let armed = CHECKPOINTS.lock().ok().and_then(|all| all.get(&(name, key)).cloned());
+    if let Some(cp) = armed {
+        cp.arrived.notify_one();
+        cp.resume.notified().await;
+    }
+}
+
 /// How many calls so far began to wait for the keyring lock file `lock`: a test that holds the lock
 /// learns when another call is blocked on it, without a timer.
 pub fn keyring_waits(lock: &Path) -> usize {

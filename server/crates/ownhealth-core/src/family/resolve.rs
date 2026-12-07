@@ -416,12 +416,42 @@ impl Op {
     }
 }
 
-/// One row of `family_authored_change`, as the resolver needs it.
+/// One row of `family_authored_change`, as the resolver needs it. `sensitive` marks a value a
+/// person kept or picked from sensitive support ([`authored_sensitive`]): the ancestor stays
+/// sensitive while the row exists, as an authored sensitivity tag keeps it (#305 review round 2,
+/// finding 3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthoredChange {
     pub seq: i64,
     pub unit: Unit,
     pub op: Op,
+    pub sensitive: bool,
+}
+
+/// Whether `op` on `unit` carries a value only sensitive support holds, or held when a person kept
+/// it: a `set` of a value an eligible publication of a sensitive file (or with sensitivity tags)
+/// states for the unit, or that an earlier sensitive authored change set. Such a value keeps the
+/// ancestor sensitive after that file leaves, so a review that keeps or pins a protected value never
+/// makes it public (#305 review round 2, finding 3).
+pub fn authored_sensitive(inputs: &Inputs, unit: &Unit, op: &Op) -> bool {
+    let Op::Set(value) = op else {
+        return false;
+    };
+    let protected = |p: &EligiblePublication| {
+        p.document_sensitive
+            || p.facts
+                .get(&Unit::Sensitivity)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+    };
+    inputs
+        .publications
+        .iter()
+        .any(|p| protected(p) && p.facts.get(unit) == Some(value))
+        || inputs
+            .authored
+            .iter()
+            .any(|a| a.sensitive && a.unit == *unit && a.op == *op)
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -741,6 +771,8 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
         sensitive |= p.document_sensitive || !own.is_empty();
         tags.extend(own.into_iter().map(str::to_string));
     }
+    // a value a person kept from sensitive support keeps the ancestor sensitive (finding 3)
+    sensitive |= authored.iter().any(|a| a.sensitive);
     let mut tag_seq = None;
     for a in &authored {
         if a.unit == Unit::Sensitivity
@@ -934,6 +966,7 @@ mod tests {
             seq: 1,
             unit: Unit::DisplayName,
             op: Op::Set(json!("Rosa Vidal")),
+            sensitive: false,
         };
         let r = resolve(&Inputs {
             publications: pubs.clone(),
@@ -945,6 +978,7 @@ mod tests {
             seq: 2,
             unit: Unit::DisplayName,
             op: Op::Choose(stream("2")),
+            sensitive: false,
         };
         let r = resolve(&Inputs {
             publications: pubs.clone(),
@@ -961,6 +995,7 @@ mod tests {
             seq: 3,
             unit: Unit::DisplayName,
             op: Op::Clear,
+            sensitive: false,
         };
         let r = resolve(&Inputs {
             publications: pubs.clone(),
@@ -975,6 +1010,7 @@ mod tests {
             seq: 4,
             unit: Unit::DisplayName,
             op: Op::Release,
+            sensitive: false,
         };
         let r = resolve(&Inputs {
             publications: pubs,
@@ -996,6 +1032,7 @@ mod tests {
                 seq: 1,
                 unit: Unit::Born,
                 op: Op::Set(born("1931")),
+                sensitive: false,
             }],
         });
         assert_eq!(r.facts.get(&Unit::Born), Some(&born("1931")));
@@ -1059,11 +1096,13 @@ mod tests {
                 seq: 2,
                 unit: Unit::Notes,
                 op: Op::Set(json!("n")),
+                sensitive: false,
             },
             AuthoredChange {
                 seq: 1,
                 unit: Unit::Notes,
                 op: Op::Set(json!("m")),
+                sensitive: false,
             },
         ];
         let a = resolve(&Inputs {

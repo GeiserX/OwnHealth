@@ -403,8 +403,10 @@ impl Access<'_> {
     }
 }
 
-/// The effect of a resolution a person sees: facts, conflict values and withheld values.
-type Effect = (Facts, Vec<(Unit, Vec<Value>)>, Vec<(Unit, Value)>);
+/// The effect of a resolution a person sees: facts, conflict values, withheld values, and whether
+/// the relative is sensitive, which decides who may read it on every profile that links it (#305
+/// review round 2, finding 12).
+type Effect = (Facts, Vec<(Unit, Vec<Value>)>, Vec<(Unit, Value)>, bool);
 
 fn effect(r: &Resolved) -> Effect {
     let conflicts = r
@@ -413,11 +415,15 @@ fn effect(r: &Resolved) -> Effect {
         .map(|c| (c.unit.clone(), c.values.iter().map(|v| v.value.clone()).collect()))
         .collect();
     let withheld = r.withheld.iter().map(|w| (w.unit.clone(), w.value.clone())).collect();
-    (r.facts.clone(), conflicts, withheld)
+    (r.facts.clone(), conflicts, withheld, r.sensitive)
 }
 
-/// A proposed publication as the resolver sees it, with the rank it would commit with.
+/// A proposed publication as the resolver sees it, with the rank it would commit with and the
+/// sensitivity of its file. An import writes the file's sensitivity before any of its relatives
+/// routes (`fhir::import_with`), so the file is read whole here, other entries included (#305 review
+/// round 2, finding 12).
 async fn proposed(conn: &mut PgConnection, obs: &Observation) -> Result<EligiblePublication> {
+    let document_sensitive = crate::documents::document_is_sensitive(&mut *conn, obs.document).await?;
     let rank: Option<i64> = sqlx::query_scalar(
         "select version_rank from family_accepted_version where household_id = $1 and version_key = $2",
     )
@@ -430,7 +436,7 @@ async fn proposed(conn: &mut PgConnection, obs: &Observation) -> Result<Eligible
         support: obs.support.clone(),
         // a new version commits after every rank the household holds
         version_rank: rank.unwrap_or(i64::MAX),
-        document_sensitive: false,
+        document_sensitive,
         facts: obs.facts.clone(),
     })
 }
@@ -1724,12 +1730,116 @@ pub const FILE_MOVED: &str = "file moved or retracted";
 /// The authored result must hold up as a person's correction of the shared relative would: a typed
 /// birth after an authored death is refused, as the family editor refuses it (#305 review,
 /// finding 16). Values the current facts already hold keep the checks they were stored with.
-fn valid_result(profile: Uuid, relationship: &str, before: &Facts, after: &Facts) -> Result<()> {
+fn valid_member(profile: Uuid, relationship: &str, before: &Resolved, after: &Resolved) -> Result<MemberIn> {
     let mut old = super::Member::shell(profile, relationship);
-    resolve::apply_facts(&mut old, before, &[]);
-    resolve::member_in_of(profile, relationship, after, &[])
-        .normalized_correction(Some(&old), None)
-        .map(|_| ())
+    resolve::apply_facts(&mut old, &before.facts, &before.condition_order);
+    resolve::member_in_of(profile, relationship, &after.facts, &after.condition_order).normalized_correction(Some(&old), None)
+}
+
+/// A born value as a person types it: the keys [`resolve::units_of`] writes, of their own types.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BornValue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    precision: Option<super::DatePrecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    year: Option<i32>,
+}
+
+/// A death value as a person types it.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeathValue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    precision: Option<super::DatePrecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    age: Option<i32>,
+}
+
+/// A value a reviewer typed for `unit`, decoded strictly into the unit's own form: a condition with
+/// only a condition's fields, a date with a string date and integer year or age, text as text. A
+/// value of any other shape is refused, never read in part (#305 review round 2, finding 11).
+fn typed_value(unit: &Unit, v: &Value) -> Result<Value> {
+    fn strict<T: serde::de::DeserializeOwned + serde::Serialize>(unit: &Unit, v: &Value) -> Result<Value> {
+        let decoded: T = serde_json::from_value(v.clone())
+            .map_err(|e| Error::Invalid(format!("choices: {unit} takes a value of its own form: {e}")))?;
+        serde_json::to_value(decoded).map_err(|e| Error::Invalid(format!("choices: {unit}: {e}")))
+    }
+    let value = match unit {
+        Unit::Condition(_) => strict::<super::FamilyCondition>(unit, v)?,
+        Unit::Born => strict::<BornValue>(unit, v)?,
+        Unit::Death => strict::<DeathValue>(unit, v)?,
+        Unit::Sensitivity => strict::<Vec<String>>(unit, v)?,
+        _ => strict::<String>(unit, v)?,
+    };
+    Ok(shared::normalized_value(unit, value))
+}
+
+/// `ops` as authored changes after the last of `inputs`, each marked as [`shared::author`] will
+/// mark it ([`resolve::authored_sensitive`]).
+fn with_authored(inputs: &resolve::Inputs, ops: &[(Unit, Op)]) -> resolve::Inputs {
+    let mut out = inputs.clone();
+    let next_seq = inputs.authored.iter().map(|a| a.seq).max().unwrap_or(0) + 1;
+    for (i, (unit, op)) in ops.iter().enumerate() {
+        out.authored.push(resolve::AuthoredChange {
+            seq: next_seq + i as i64,
+            unit: unit.clone(),
+            op: op.clone(),
+            sensitive: resolve::authored_sensitive(inputs, unit, op),
+        });
+    }
+    out
+}
+
+/// The one path from a reviewer's choices to the operations an approval stores (#305 review round
+/// 2, finding 11): when any value was typed (`typed`), the result of `ops` over `inputs` is
+/// validated as the whole relative the family editor would save, every condition included, and each
+/// typed value is stored as that validation wrote it. Returns the operations to store and their
+/// result. A typed value validation cannot hold is refused.
+fn validated_ops(
+    profile: Uuid,
+    relationship: &str,
+    before: &Resolved,
+    inputs: &resolve::Inputs,
+    ops: Vec<(Unit, Op)>,
+    typed: &BTreeSet<Unit>,
+) -> Result<(Vec<(Unit, Op)>, Resolved)> {
+    let first = resolve::resolve(&with_authored(inputs, &ops));
+    if typed.is_empty() {
+        return Ok((ops, first));
+    }
+    let member = valid_member(profile, relationship, before, &first)?;
+    let mut canonical: BTreeMap<Unit, Value> = resolve::units_of(&member)
+        .into_iter()
+        .filter(|(u, _)| !matches!(u, Unit::Condition(_)))
+        .collect();
+    // the member's conditions, in the order they were read from the result (resolve::apply_facts)
+    let shown = first.condition_order.iter().filter(|u| {
+        first
+            .facts
+            .get(*u)
+            .is_some_and(|v| serde_json::from_value::<super::FamilyCondition>(v.clone()).is_ok())
+    });
+    for (unit, c) in shown.zip(member.conditions.iter()) {
+        let v = serde_json::to_value(c).map_err(|e| Error::Invalid(format!("conditions: {e}")))?;
+        canonical.insert(unit.clone(), v);
+    }
+    let ops = ops
+        .into_iter()
+        .map(|(unit, op)| match op {
+            Op::Set(_) if typed.contains(&unit) => match canonical.get(&unit) {
+                Some(v) => Ok((unit, Op::Set(shared::normalized_value(&unit, v.clone())))),
+                None => Err(Error::Invalid(format!("choices: {unit} cannot hold that value"))),
+            },
+            other => Ok((unit, other)),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let result = resolve::resolve(&with_authored(inputs, &ops));
+    Ok((ops, result))
 }
 
 fn editor_only() -> Error {
@@ -1785,9 +1895,12 @@ fn precondition(
 ) -> Result<()> {
     unchanged(seen, now)?;
     if authored {
-        valid_result(profile, relationship, &before.facts, &result.facts)?;
+        valid_member(profile, relationship, before, result)?;
     }
-    if (authored || result.facts != before.facts) && !may_edit && !(restoring && !authored) {
+    // who may read the relative is part of what changes: a file that makes it sensitive hides it
+    // from ordinary readers on every profile that links it (finding 12)
+    let changes = authored || result.facts != before.facts || result.sensitive != before.sensitive;
+    if changes && !may_edit && !(restoring && !authored) {
         return Err(editor_only());
     }
     Ok(())
@@ -1904,6 +2017,7 @@ pub async fn accept(
     }
     let mut ops: Vec<(Unit, Op)> = Vec::new();
     let mut takes: Vec<Unit> = Vec::new();
+    let mut typed = BTreeSet::new();
     for unit in &offered {
         match choices.get(unit).unwrap_or(&Choice::Take) {
             Choice::Take => {
@@ -1918,7 +2032,10 @@ pub async fn accept(
                 Some(v) => ops.push((unit.clone(), Op::Set(v.clone()))),
                 None => ops.push((unit.clone(), Op::Clear)),
             },
-            Choice::Value(v) => ops.push((unit.clone(), Op::Set(shared::normalized_value(unit, v.clone())))),
+            Choice::Value(v) => {
+                ops.push((unit.clone(), Op::Set(typed_value(unit, v)?)));
+                typed.insert(unit.clone());
+            }
         }
     }
     // A restoration writes no authored change when the reviewer takes every field: the restored
@@ -1929,17 +2046,10 @@ pub async fn accept(
     if restoring && ops.iter().all(|(_, op)| matches!(op, Op::Choose(_) | Op::Release)) {
         ops.clear();
     }
-    // 8. each "take" shows the file's value; the result passes the one approval check
-    let mut inputs = inputs_after.clone();
-    let next_seq = inputs.authored.iter().map(|a| a.seq).max().unwrap_or(0) + 1;
-    for (i, (unit, op)) in ops.iter().enumerate() {
-        inputs.authored.push(resolve::AuthoredChange {
-            seq: next_seq + i as i64,
-            unit: unit.clone(),
-            op: op.clone(),
-        });
-    }
-    let result = resolve::resolve(&inputs);
+    // 8. each "take" shows the file's value; the result passes the one approval check, and what is
+    // stored is what that check validated
+    unchanged(seen, now)?;
+    let (ops, result) = validated_ops(ctx.profile, &ctx.obs.relationship, &before, &inputs_after, ops, &typed)?;
     precondition(
         seen,
         now,
@@ -2231,10 +2341,11 @@ pub async fn accept_conflict(
         return Err(Error::Invalid(format!("choices: {stray} is not on offer")));
     }
     let mut ops = Vec::new();
+    let mut typed = BTreeSet::new();
     for c in &now.conflicts {
         match choices.get(&c.unit).unwrap_or(&Choice::Keep) {
             Choice::Value(v) => {
-                let v = shared::normalized_value(&c.unit, v.clone());
+                let v = typed_value(&c.unit, v)?;
                 if !c
                     .values
                     .iter()
@@ -2246,6 +2357,7 @@ pub async fn accept_conflict(
                     )));
                 }
                 ops.push((c.unit.clone(), Op::Set(v)));
+                typed.insert(c.unit.clone());
             }
             Choice::Keep | Choice::Take => match now.facts.get(&c.unit) {
                 Some(v) => ops.push((c.unit.clone(), Op::Set(v.clone()))),
@@ -2253,16 +2365,6 @@ pub async fn accept_conflict(
             },
         }
     }
-    let mut inputs = loaded.inputs.clone();
-    let next_seq = inputs.authored.iter().map(|a| a.seq).max().unwrap_or(0) + 1;
-    for (i, (unit, op)) in ops.iter().enumerate() {
-        inputs.authored.push(resolve::AuthoredChange {
-            seq: next_seq + i as i64,
-            unit: unit.clone(),
-            op: op.clone(),
-        });
-    }
-    let result = resolve::resolve(&inputs);
     let relationship: String = sqlx::query_scalar(
         "select relationship from family_member where ancestor_id = $1 order by recorded_at, id limit 1",
     )
@@ -2270,11 +2372,13 @@ pub async fn accept_conflict(
     .fetch_optional(&mut *conn)
     .await?
     .unwrap_or_else(|| "GGRFTH".into());
+    let profile = item.profile_id.unwrap_or_default();
+    let (ops, result) = validated_ops(profile, &relationship, &now, &loaded.inputs, ops, &typed)?;
     let may_edit = ancestors::can_edit(&mut *conn, ancestor, user).await?;
     precondition(
         seen,
         current,
-        item.profile_id.unwrap_or_default(),
+        profile,
         &relationship,
         &now,
         &result,

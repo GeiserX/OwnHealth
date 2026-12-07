@@ -89,6 +89,8 @@ pub async fn hydrate_with_current_sensitivity(
     // come from one statement read after the resolver, so a sensitive file that arrives, or a link
     // that comes back, between the two reads never pairs a visible link with an ordinary answer
     // (#305 review round 2, findings 8 and 10).
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::checkpoint("family.hydrate.resolved", member.id).await;
     let (visible, sensitive_now) = shared::endpoint_access(&mut *conn, member.id).await?;
     if !visible {
         return Ok(None);
