@@ -475,11 +475,7 @@ fn timing(value: Option<&Value>, old: Option<&Observation>) -> ToolResult<(DateT
         return Err(v2::bad_input().into());
     }
     let old = old.ok_or_else(v2::bad_input)?;
-    Ok((
-        old.effective_at_with_offset()
-            .unwrap_or_else(|| old.effective_at.fixed_offset()),
-        old.precision(),
-    ))
+    Ok((old.preserved_effective_at(), old.precision()))
 }
 
 fn validate_observation_entry(
