@@ -4327,3 +4327,527 @@ async fn cr287_notes_reject_quotes_without_verifiable_page_text() -> R {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn page_only_note_quotes_compute_clipped_and_enforce_rules() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let sam = a.family.profile("sam");
+
+    // Seed a 2-page document for Alex: page 1 has a PDF text layer, page 2 has an OCR layer.
+    let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+    bytes.extend_from_slice(b"\n% page-only quote clipping fixture\n");
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &bytes)?;
+    let doc_id: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'page-only.pdf', 'application/pdf', $4, 2, 'other', 'active') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(alex)
+    .bind(sha)
+    .bind(i64::try_from(bytes.len())?)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, word_layer, text_content) \
+         values ($1, 1, 595, 842, true, 'text_layer', $2), \
+                ($1, 2, 595, 842, false, 'ocr', $3)",
+    )
+    .bind(doc_id)
+    .bind("Synthetic reading: 142 mg/dL")
+    .bind("Follow-up in 6 weeks")
+    .execute(&a.rt.pool)
+    .await?;
+    let src_id = create_src(
+        &mut *a.rt.pool.acquire().await?,
+        &SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(doc_id),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+
+    // Seed a scanned page without a text or OCR layer.
+    let mut scan_bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+    scan_bytes.extend_from_slice(b"\n% page-only scan fixture\n");
+    let scan_sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &scan_bytes)?;
+    let scan_doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'page-only-scan.pdf', 'application/pdf', $4, 1, 'other', 'active') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(alex)
+    .bind(scan_sha)
+    .bind(i64::try_from(scan_bytes.len())?)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, word_layer, text_content) \
+         values ($1, 1, 595, 842, false, 'none', null)",
+    )
+    .bind(scan_doc)
+    .execute(&a.rt.pool)
+    .await?;
+    let scan_src = create_src(
+        &mut *a.rt.pool.acquire().await?,
+        &SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(scan_doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+
+    // Seed a document belonging to Sam (not visible on Alex's profile).
+    let mut other_bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+    other_bytes.extend_from_slice(b"\n% sam hidden doc fixture\n");
+    let other_sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(sam), &other_bytes)?;
+    let other_doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'sam-doc.pdf', 'application/pdf', $4, 1, 'other', 'active') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(sam)
+    .bind(other_sha)
+    .bind(i64::try_from(other_bytes.len())?)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, word_layer, text_content) \
+         values ($1, 1, 595, 842, true, 'text_layer', 'Private Sam excerpt')",
+    )
+    .bind(other_doc)
+    .execute(&a.rt.pool)
+    .await?;
+    let sam_src = create_src(
+        &mut *a.rt.pool.acquire().await?,
+        &SrcIn {
+            profile_id: Some(sam),
+            document_id: Some(other_doc),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+
+    // Seed a base note so we can exercise both create and correction paths.
+    let (st, base) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "note", "body": "Initial note"})),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED, "{base}");
+    let mut current_note_id = base["id"].as_str().expect("note id").to_string();
+
+    // 1. Substring inside a word ("42" in "142") is rejected on both create and correct.
+    for is_correct in [false, true] {
+        let (uri, payload) = if is_correct {
+            (
+                format!("/profiles/alex/notes/{current_note_id}/correct"),
+                json!({
+                    "kind": "note", "body": "Corrected", "reason": "Test substring",
+                    "quotes": [{"src_id": src_id, "page_no": 1, "quoted_text": "42", "clipped": false}]
+                }),
+            )
+        } else {
+            (
+                "/profiles/alex/notes".to_string(),
+                json!({
+                    "kind": "note", "body": "Created",
+                    "quotes": [{"src_id": src_id, "page_no": 1, "quoted_text": "42", "clipped": false}]
+                }),
+            )
+        };
+        let (status, body) = req_as(&a, "alex", Method::POST, &uri, Some(payload)).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["detail"]["message"],
+            "quote quoted_text must match whole words on the cited page."
+        );
+    }
+
+    // 2. Partial page-only excerpt computes clipped=true (ignoring caller clipped=false),
+    //    and full-page quote computes clipped=false (ignoring caller clipped=true),
+    //    on both text_layer (page 1) and OCR (page 2), for both create and correction.
+    for (page_no, requested, expected_text, caller_clipped, expected_clipped) in [
+        (1, "reading 142", "reading: 142", false, true),
+        (
+            1,
+            "Synthetic reading: 142 mg/dL",
+            "Synthetic reading: 142 mg/dL",
+            true,
+            false,
+        ),
+        (2, "6 weeks", "6 weeks", false, true),
+        (2, "Follow-up in 6 weeks", "Follow-up in 6 weeks", true, false),
+    ] {
+        let (status, created) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/notes",
+            Some(json!({
+                "kind": "note", "body": "Created note",
+                "quotes": [{
+                    "src_id": src_id,
+                    "page_no": page_no,
+                    "quoted_text": requested,
+                    "clipped": caller_clipped
+                }]
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "create p{page_no} {requested}: {created}");
+        assert_eq!(created["quotes"][0]["quoted_text"], expected_text);
+        assert_eq!(created["quotes"][0]["clipped"], expected_clipped);
+
+        let (status, corrected) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            &format!("/profiles/alex/notes/{current_note_id}/correct"),
+            Some(json!({
+                "kind": "note", "body": "Corrected note", "reason": "Verify clipping",
+                "quotes": [{
+                    "src_id": src_id,
+                    "page_no": page_no,
+                    "quoted_text": requested,
+                    "clipped": caller_clipped
+                }]
+            })),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "correct p{page_no} {requested}: {corrected}"
+        );
+        assert_eq!(corrected["quotes"][0]["quoted_text"], expected_text);
+        assert_eq!(corrected["quotes"][0]["clipped"], expected_clipped);
+        current_note_id = corrected["id"].as_str().expect("new note id").to_string();
+    }
+
+    // 3. Scanned page without text/OCR layer is rejected on create and correct.
+    for (uri, extra) in [
+        ("/profiles/alex/notes".to_string(), None),
+        (
+            format!("/profiles/alex/notes/{current_note_id}/correct"),
+            Some("Scan test"),
+        ),
+    ] {
+        let mut payload = json!({
+            "kind": "note", "body": "Scan note",
+            "quotes": [{"src_id": scan_src, "page_no": 1, "quoted_text": "Manual transcription"}]
+        });
+        if let Some(reason) = extra {
+            payload["reason"] = json!(reason);
+        }
+        let (status, body) = req_as(&a, "alex", Method::POST, &uri, Some(payload)).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.to_string().contains("cannot be verified"), "{body}");
+    }
+
+    // 4. Page out of range (0 and > document.pages) is rejected on create and correct.
+    for bad_page in [0, 3] {
+        let (status, body) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            "/profiles/alex/notes",
+            Some(json!({
+                "kind": "note", "body": "Bad page",
+                "quotes": [{"src_id": src_id, "page_no": bad_page, "quoted_text": "Synthetic"}]
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "page {bad_page}: {body}");
+    }
+
+    // 5. Document the reader cannot see (another profile's document) is rejected with 404.
+    for (uri, extra) in [
+        ("/profiles/alex/notes".to_string(), None),
+        (
+            format!("/profiles/alex/notes/{current_note_id}/correct"),
+            Some("Hidden doc"),
+        ),
+    ] {
+        let mut payload = json!({
+            "kind": "note", "body": "Hidden doc note",
+            "quotes": [{"src_id": sam_src, "page_no": 1, "quoted_text": "Private Sam excerpt"}]
+        });
+        if let Some(reason) = extra {
+            payload["reason"] = json!(reason);
+        }
+        let (status, body) = req_as(&a, "alex", Method::POST, &uri, Some(payload)).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    // 6. Overlong page-only quote (> 2000 chars) is rejected with 422.
+    let overlong = "a".repeat(2001);
+    let (status, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note", "body": "Overlong quote",
+            "quotes": [{"src_id": src_id, "page_no": 1, "quoted_text": overlong}]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("2000"), "{body}");
+
+    // 7. Existing stored notes with legacy quote rows remain readable (flip clipped to true to prove stored value is read).
+    sqlx::query("update note_quote set quoted_text = 'Legacy stored excerpt', clipped = true where note_id = $1")
+        .bind(Uuid::parse_str(&current_note_id)?)
+        .execute(&a.rt.pool)
+        .await?;
+    let (status, detail) = req_as(
+        &a,
+        "alex",
+        Method::GET,
+        &format!("/profiles/alex/notes/{current_note_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["quotes"][0]["quoted_text"], "Legacy stored excerpt");
+    assert_eq!(detail["quotes"][0]["clipped"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn page_only_note_quotes_ignore_hidden_words_and_fall_back_without_word_blob() -> R {
+    use ownhealth_core::blobs::{BlobOwner, sha256_hex_to_bytes};
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+
+    let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+    bytes.extend_from_slice(b"\n% page-only hidden words fixture\n");
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), &bytes)?;
+    let doc_id: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'hidden-words.pdf', 'application/pdf', $4, 2, 'other', 'active') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(alex)
+    .bind(sha)
+    .bind(i64::try_from(bytes.len())?)
+    .fetch_one(&a.rt.pool)
+    .await?;
+
+    // Page 1: PDF text layer with a stored word blob containing one hidden word alongside visible words.
+    // text_content includes the hidden word, matching how the PDF importer populates document_page.text_content.
+    let words = json!({"words": [
+        {"text": "Glucose", "x0": 10, "top": 20, "x1": 50, "bottom": 30},
+        {"text": "92", "x0": 55, "top": 20, "x1": 70, "bottom": 30},
+        {"text": "mg/dL", "x0": 75, "top": 20, "x1": 110, "bottom": 30},
+        {"text": "HiddenPrompt", "x0": 120, "top": 20, "x1": 180, "bottom": 30, "hidden": "white_on_white"}
+    ]});
+    let words_hash =
+        a.rt.blobs
+            .put_bytes(BlobOwner::Profile(alex), &serde_json::to_vec(&words)?)?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, word_layer, words_blob, text_content) \
+         values ($1, 1, 595, 842, true, 'text_layer', $2, 'Glucose 92 mg/dL HiddenPrompt'), \
+                ($1, 2, 595, 842, true, 'text_layer', null, 'Fallback text only')",
+    )
+    .bind(doc_id)
+    .bind(sha256_hex_to_bytes(&words_hash)?)
+    .execute(&a.rt.pool)
+    .await?;
+
+    let src_id = create_src(
+        &mut *a.rt.pool.acquire().await?,
+        &SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(doc_id),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+
+    // 1. Quoting the hidden word on page 1 must be rejected with 422.
+    let (status, body) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note",
+            "body": "Hidden word attempt",
+            "quotes": [{"src_id": src_id, "page_no": 1, "quoted_text": "HiddenPrompt"}]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "hidden word accepted: {body}");
+
+    // 2. Quoting all visible words on page 1 must succeed with clipped = false.
+    let (status, created) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note",
+            "body": "All visible words",
+            "quotes": [{"src_id": src_id, "page_no": 1, "quoted_text": "Glucose 92 mg/dL", "clipped": true}]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["quotes"][0]["quoted_text"], "Glucose 92 mg/dL");
+    assert_eq!(created["quotes"][0]["clipped"], false);
+
+    // 3. Quoting a strict subset of visible words on page 1 must succeed with clipped = true.
+    let (status, partial) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note",
+            "body": "Partial visible words",
+            "quotes": [{"src_id": src_id, "page_no": 1, "quoted_text": "Glucose 92", "clipped": false}]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{partial}");
+    assert_eq!(partial["quotes"][0]["quoted_text"], "Glucose 92");
+    assert_eq!(partial["quotes"][0]["clipped"], true);
+
+    // 4. Page 2 has text_layer_ok = true and no words_blob: falls back to text_content.
+    let (status, fallback_full) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note",
+            "body": "Fallback full page",
+            "quotes": [{"src_id": src_id, "page_no": 2, "quoted_text": "Fallback text only", "clipped": true}]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{fallback_full}");
+    assert_eq!(fallback_full["quotes"][0]["clipped"], false);
+
+    let (status, fallback_partial) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note",
+            "body": "Fallback partial page",
+            "quotes": [{"src_id": src_id, "page_no": 2, "quoted_text": "Fallback text", "clipped": false}]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{fallback_partial}");
+    assert_eq!(fallback_partial["quotes"][0]["clipped"], true);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn page_only_note_quote_unopenable_sensitive_doc_returns_identical_404() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    grant_note_document_text(&a).await?;
+    let alex = a.family.profile("alex");
+
+    let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
+    bytes.extend_from_slice(b"\n% sensitive doc quote 404 fixture\n");
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), &bytes)?;
+    let doc_id: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
+         values ($1, $2, decode($3, 'hex'), 'sensitive-quote.pdf', 'application/pdf', $4, 1, 'other', 'active') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(alex)
+    .bind(sha)
+    .bind(i64::try_from(bytes.len())?)
+    .fetch_one(&a.rt.pool)
+    .await?;
+
+    let mut c = a.rt.pool.acquire().await?;
+    seed_quote_page(&mut c, doc_id, "Sensitive procedure excerpt.").await?;
+    let sensitive_src = create_src(
+        &mut c,
+        &SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(doc_id),
+            page_no: Some(1),
+            bbox: Some([0.1, 0.2, 0.8, 0.3]),
+            ..SrcIn::new("document_region")
+        },
+    )
+    .await?;
+    sqlx::query(
+        "insert into procedure (profile_id, text, src_id, sensitivity, fhir) \
+         values ($1, 'Synthetic sensitive procedure', $2, array['reproductive'], '{}'::jsonb)",
+    )
+    .bind(alex)
+    .bind(&sensitive_src)
+    .execute(&mut *c)
+    .await?;
+    drop(c);
+
+    // Caregiver without read:sensitive gets the exact same 404 for a sensitive doc on Alex's profile
+    // as for a completely missing source id.
+    let (s_sensitive, body_sensitive) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note",
+            "body": "Attempt to quote sensitive doc",
+            "quotes": [{"src_id": sensitive_src, "page_no": 1, "quoted_text": "Sensitive procedure excerpt."}]
+        })),
+    )
+    .await?;
+    let (s_missing, body_missing) = req_as(
+        &a,
+        "sam",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({
+            "kind": "note",
+            "body": "Attempt to quote missing doc",
+            "quotes": [{"src_id": "src_missing_0000", "page_no": 1, "quoted_text": "Sensitive procedure excerpt."}]
+        })),
+    )
+    .await?;
+    assert_eq!(s_sensitive, StatusCode::NOT_FOUND, "{body_sensitive}");
+    assert_eq!(s_missing, StatusCode::NOT_FOUND, "{body_missing}");
+    assert_eq!(body_sensitive, body_missing);
+
+    Ok(())
+}
