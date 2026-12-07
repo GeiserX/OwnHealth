@@ -31,8 +31,10 @@ pub struct Checkpoint {
     pub resume: tokio::sync::Notify,
 }
 
-static CHECKPOINTS: LazyLock<Mutex<HashMap<(&'static str, uuid::Uuid), std::sync::Arc<Checkpoint>>>> =
-    LazyLock::new(Mutex::default);
+/// The armed pause points, by (name, key).
+type Checkpoints = HashMap<(&'static str, uuid::Uuid), std::sync::Arc<Checkpoint>>;
+
+static CHECKPOINTS: LazyLock<Mutex<Checkpoints>> = LazyLock::new(Mutex::default);
 
 /// Arm pause point `name` for `key`; [`disarm`] removes it.
 pub fn arm(name: &'static str, key: uuid::Uuid) -> std::sync::Arc<Checkpoint> {
