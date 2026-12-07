@@ -4,6 +4,7 @@
 //! (document extraction, manual entry, demo seed). Keys come out in the order the Python builders
 //! wrote them; Postgres jsonb reorders them anyway.
 
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 
@@ -75,6 +76,15 @@ pub fn system_url(code_system: Option<&str>) -> Option<String> {
 
 /// `status` is the row status (`provisional` gives `preliminary`, anything else `final`).
 pub fn observation(o: &ObservationIn, status: &str, precision: EffectivePrecision) -> Value {
+    observation_with_date(o, status, precision, None)
+}
+
+pub fn observation_with_date(
+    o: &ObservationIn,
+    status: &str,
+    precision: EffectivePrecision,
+    effective_date: Option<NaiveDate>,
+) -> Value {
     let unit = o.printed_unit.as_deref();
     let mut value: Vec<(&str, Value)> = Vec::new();
     if o.value_num.is_some() {
@@ -118,7 +128,7 @@ pub fn observation(o: &ObservationIn, status: &str, precision: EffectivePrecisio
     ]);
     let empty_ref = reference.as_object().is_none_or(Map::is_empty);
     let effective = match precision {
-        EffectivePrecision::Date => py_date(&o.effective_at.date_naive()),
+        EffectivePrecision::Date => py_date(&effective_date.unwrap_or_else(|| o.effective_at.date_naive())),
         EffectivePrecision::Exact | EffectivePrecision::Unspecified => py_isoformat(&o.effective_at),
     };
     let mut pairs: Vec<(&str, Value)> = vec![
