@@ -740,21 +740,36 @@ pub async fn restore_studies(conn: &mut PgConnection, document_id: Uuid, profile
 
 /// Insert a document or return the existing one for the same profile and bytes.
 pub async fn create_document(conn: &mut PgConnection, d: &NewDocument<'_>) -> Result<DocumentRef> {
-    store_document(conn, d, true).await
+    store_document(conn, d, true, false).await
+}
+
+/// Create a document after its profile has already been locked against deletion.
+/// Imaging imports keep a key-share lock through Orthanc I/O and report filing.
+pub async fn create_document_on_locked_profile(conn: &mut PgConnection, d: &NewDocument<'_>) -> Result<DocumentRef> {
+    store_document(conn, d, true, true).await
 }
 
 /// Store a file approved before it had a document. A document that appeared in the meantime
 /// keeps its current lifecycle, even if the file has the same hash.
 pub async fn create_document_without_reactivation(conn: &mut PgConnection, d: &NewDocument<'_>) -> Result<DocumentRef> {
-    store_document(conn, d, false).await
+    store_document(conn, d, false, false).await
 }
 
-async fn store_document(conn: &mut PgConnection, d: &NewDocument<'_>, reactivate: bool) -> Result<DocumentRef> {
+async fn store_document(
+    conn: &mut PgConnection,
+    d: &NewDocument<'_>,
+    reactivate: bool,
+    profile_locked: bool,
+) -> Result<DocumentRef> {
     let sha = sha256_hex_to_bytes(d.blob_sha256)?;
     let mut tx = conn.begin().await?;
     let conn = &mut *tx;
     if let Some(p) = d.profile_id {
-        crate::review_locks::lock_blob_for_upload(conn, p, d.blob_sha256).await?;
+        if profile_locked {
+            lock_blob(conn, p, d.blob_sha256, true).await?;
+        } else {
+            crate::review_locks::lock_blob_for_upload(conn, p, d.blob_sha256).await?;
+        }
     }
     let row: Option<(Uuid, String)> = sqlx::query_as(
         "select id, status from document where coalesce(profile_id, household_id) = coalesce($1, $2) and blob_sha256 = $3",

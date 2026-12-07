@@ -2,6 +2,7 @@
 //!
 //! | Order | Lock |
 //! | --- | --- |
+//! | 0 | Orthanc study advisory lock by StudyInstanceUID, first on paths that take it |
 //! | 1 | Profiles in ascending UUID order, in the strongest mode needed |
 //! | 2 | Export advisory locks, when needed, before the document |
 //! | 3 | Document rows. Uploads take the shared blob advisory lock before looking up a duplicate |
@@ -23,7 +24,7 @@ use serde_json::Value;
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use crate::access::{lock_profile_for_share, lock_profile_for_update};
+use crate::access::{lock_profile_for_key_share, lock_profile_for_share, lock_profile_for_update};
 use crate::blobs::BlobOwner;
 use crate::documents::{RETRACTED_WITH_DOCUMENT, lock_blob, lock_exports};
 use crate::review::{MCP_CHANGE_KIND, ReviewItem, family_approval_profile, get_item, identity_destination};
@@ -309,9 +310,9 @@ pub async fn lock_imaging_import(conn: &mut PgConnection, id: Uuid) -> Result<Op
     Ok(None)
 }
 
-/// Keep an upload and its profile alive while an importer writes a study or its review item.
+/// Keep the upload and profile alive during Orthanc I/O while allowing non-key profile updates.
 pub async fn lock_imaging_import_for_job(conn: &mut PgConnection, id: Uuid, profile: Uuid) -> Result<bool> {
-    if !lock_profile_for_share(conn, profile).await? {
+    if !lock_profile_for_key_share(conn, profile).await? {
         return Ok(false);
     }
     Ok(

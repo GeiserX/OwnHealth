@@ -43,7 +43,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use futures::future::BoxFuture;
 use ownhealth_core::blobs::{BlobOwner, BlobReader, BlobStore};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{NewDocument, create_document_on_locked_profile};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue};
 use ownhealth_core::orthanc::lock_study;
 use ownhealth_core::provenance::{SrcIn, create_src};
@@ -1289,7 +1289,7 @@ async fn record_report(
 ) -> Result<Uuid, JobError> {
     let size = i64::try_from(size).unwrap_or(i64::MAX);
     let name = report_name(study);
-    let r = create_document(
+    let r = create_document_on_locked_profile(
         &mut *conn,
         &NewDocument {
             filename: Some(&name),
