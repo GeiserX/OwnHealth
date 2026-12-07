@@ -1047,3 +1047,52 @@ async fn a_dormant_relative_takes_no_change_from_a_non_editor() -> R {
     assert!(matches!(refused, Some(Error::AccessDenied { .. })), "{refused:?}");
     Ok(())
 }
+
+/// A note keeps a relative's handle only while the relative is available: once its last file leaves,
+/// an existing note drops the handle and a new note cannot reference it, the same as a missing id
+/// (#305 review round 2, finding 9).
+#[tokio::test]
+async fn a_note_drops_a_relative_whose_last_file_left() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::notes::{NoteIn, add_note, get_note};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let relative = the_shared(&mut tx, alex).await?.id;
+    let perm = effective_permission(&mut tx, &Principal::session(fam.user("alex"), fam.household_id), alex).await?;
+    let note = |relative_ids: Vec<Uuid>| NoteIn {
+        profile_id: alex,
+        kind: "note".into(),
+        title: None,
+        body: "A synthetic note about a relative".into(),
+        author_kind: "person".into(),
+        author_id: None,
+        lang: None,
+        attach_to: None,
+        visit_id: None,
+        relative_ids,
+        effective_at: None,
+        sensitivity: Vec::new(),
+        quotes: Vec::new(),
+    };
+    let src = SrcRef::New(SrcIn::manual(Some(fam.user("alex"))));
+    let written = add_note(&mut tx, &env.blobs, &perm, &note(vec![relative]), &src, None, false).await?;
+    assert_eq!(written.note.relative_ids, [relative]);
+
+    retract_document_facts(&mut tx, doc, "synthetic withdrawal").await?;
+    let read = get_note(&mut tx, &perm, written.note.id, false).await?.expect("the note");
+    assert!(read.note.relative_ids.is_empty(), "{:?}", read.note.relative_ids);
+    let missing = add_note(&mut tx, &env.blobs, &perm, &note(vec![Uuid::new_v4()]), &src, None, false).await;
+    let dormant = add_note(&mut tx, &env.blobs, &perm, &note(vec![relative]), &src, None, false).await;
+    assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+    assert_eq!(
+        dormant.as_ref().map_err(ToString::to_string).err(),
+        missing.as_ref().map_err(ToString::to_string).err(),
+        "a dormant relative answers as a missing one"
+    );
+    Ok(())
+}
