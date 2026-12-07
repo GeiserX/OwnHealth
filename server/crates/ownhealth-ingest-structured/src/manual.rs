@@ -196,7 +196,25 @@ pub fn future(effective_at: DateTime<FixedOffset>, now: DateTime<Utc>) -> Option
 /// Build an `ObservationIn` for a hand-entered observation using one authoritative decimal parse,
 /// anchored manual range grammar, and direct `normalize::derive` (never re-parsing manual numbers
 /// through lab-report separator heuristics). Shared by both the HTTP route and `add_manual_observation`.
-pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualBuildIn<'_>) -> Result<ObservationIn> {
+/// Prepared manual observation and any non-blocking range warnings (e.g. a failed `range_parse`
+/// check when stored bounds were kept because a band could not be re-selected).
+#[derive(Debug, Clone)]
+pub struct PreparedManualObservation {
+    pub observation: ObservationIn,
+    pub warnings: Vec<ownhealth_core::acceptance::Check>,
+}
+
+/// Committed manual observation and any non-blocking range warnings from preparation.
+#[derive(Debug, Clone)]
+pub struct ManualCommit {
+    pub committed: Committed,
+    pub warnings: Vec<ownhealth_core::acceptance::Check>,
+}
+
+pub async fn prepare_manual_observation(
+    conn: &mut PgConnection,
+    input: &ManualBuildIn<'_>,
+) -> Result<PreparedManualObservation> {
     if let Some(why) = future(input.effective_at, Utc::now()) {
         return Err(Error::Invalid(why.into()));
     }
@@ -261,7 +279,8 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
             .unwrap_or_default();
 
     // Corrections without an explicit range keep the previous printed range and stored numeric bounds.
-    let (effective_range, printed_range, stored_low, stored_high, stored_applies) = if let Some(rt) = ref_text {
+    let (effective_range, printed_range, stored_low, stored_high, stored_applies, warnings) = if let Some(rt) = ref_text
+    {
         let Some(parsed_r) = normalize::parse_manual_range(rt) else {
             return Err(Error::Invalid("Reference range could not be understood.".into()));
         };
@@ -277,7 +296,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         }
         let lo = parsed_r.low;
         let hi = parsed_r.high;
-        (Some(parsed_r), Some(rt.to_string()), lo, hi, None)
+        (Some(parsed_r), Some(rt.to_string()), lo, hi, None, Vec::new())
     } else if input.ref_low.is_some() || input.ref_high.is_some() {
         let printed = match (input.ref_low, input.ref_high) {
             (Some(lo), Some(hi)) => format!("{lo} - {hi}"),
@@ -294,22 +313,24 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
             high_inclusive: true,
             text_code: None,
         };
-        (Some(r), Some(printed), input.ref_low, input.ref_high, None)
+        (Some(r), Some(printed), input.ref_low, input.ref_high, None, Vec::new())
     } else if let Some(prev) = input.previous {
         let pr = prev.printed_ref_range.clone();
         let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
         let received_bounds = normalize::has_fhir_bounds(&mut *conn, prev.id).await?;
         let age = normalize::age_at(birth_date, input.effective_at.date_naive());
         let resolved = normalize::resolve_stored_range(prev, range_lang, unit, sex.as_deref(), age, received_bounds)?;
+        let warnings = resolved.check.into_iter().filter(|c| !c.ok).collect();
         (
             resolved.range,
             pr,
             resolved.ref_low,
             resolved.ref_high,
             resolved.ref_applies,
+            warnings,
         )
     } else {
-        (None, None, None, None, None)
+        (None, None, None, None, None, Vec::new())
     };
 
     let (printed_value, value_num, value_cmp, text_code, value_text) = match &parsed_value {
@@ -414,11 +435,22 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         obs.printed_ref_range = None;
     }
 
-    Ok(obs)
+    Ok(PreparedManualObservation {
+        observation: obs,
+        warnings,
+    })
 }
 
 /// Commit one typed value. `corrects` names the observation this one replaces (with `reason`).
 pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservation<'_>) -> Result<Committed> {
+    Ok(add_manual_observation_with_warnings(conn, m).await?.committed)
+}
+
+/// Commit one typed value and return any non-blocking range warnings produced during preparation.
+pub async fn add_manual_observation_with_warnings(
+    conn: &mut PgConnection,
+    m: &ManualObservation<'_>,
+) -> Result<ManualCommit> {
     let previous = if let Some(id) = m.corrects {
         Some(
             get_observation_for_profile(&mut *conn, m.profile_id, id)
@@ -428,7 +460,7 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
     } else {
         None
     };
-    let obs = prepare_manual_observation(
+    let prepared = prepare_manual_observation(
         conn,
         &ManualBuildIn {
             profile_id: m.profile_id,
@@ -448,6 +480,8 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
         },
     )
     .await?;
+    let obs = prepared.observation;
+    let warnings = prepared.warnings;
     let src = SrcRef::New(SrcIn {
         profile_id: Some(m.profile_id),
         label: Some("manual".into()), // a code: the UI says "entered by hand" in its language
@@ -493,7 +527,7 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
         .execute(conn)
         .await?;
     }
-    Ok(committed)
+    Ok(ManualCommit { committed, warnings })
 }
 
 #[cfg(test)]

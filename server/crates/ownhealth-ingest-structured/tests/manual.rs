@@ -605,7 +605,7 @@ async fn correcting_an_exact_observation_keeps_precision_and_offset() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
-    let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T00:30:00+01:00")?;
+    let at = chrono::DateTime::parse_from_rfc3339("2025-06-15T00:30:00+01:00")?;
     let orig = commit_observation(
         &mut tx,
         &ObservationIn {
@@ -671,6 +671,100 @@ async fn correcting_an_exact_observation_keeps_precision_and_offset() -> R {
         .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
     assert_eq!(saved.precision(), EffectivePrecision::Exact);
     assert_eq!(saved.effective_offset_minutes, Some(60));
-    assert_eq!(saved.effective_date, chrono::NaiveDate::from_ymd_opt(2026, 12, 7));
+    assert_eq!(saved.effective_date, chrono::NaiveDate::from_ymd_opt(2025, 6, 15));
+    Ok(())
+}
+
+#[tokio::test]
+async fn structured_correction_surfaces_failed_range_check_without_rejecting() -> R {
+    use ownhealth_core::observations::{
+        CommitOptions, EffectivePrecision, ObservationIn, commit_observation, get_observation,
+    };
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::add_manual_observation_with_warnings;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let pid = fam.profile("alex");
+    sqlx::query("update profile set sex_at_birth = null where id = $1")
+        .bind(pid)
+        .execute(&mut *tx)
+        .await?;
+
+    let at = chrono::DateTime::parse_from_rfc3339("2025-06-15T12:00:00Z")?;
+    let orig = commit_observation(
+        &mut tx,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic sexed marker".into(),
+            printed_value: "18".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: Some("Men: 10 - 20; Women: 15 - 25".into()),
+            printed_flag: None,
+            value_num: Some(rust_decimal::Decimal::from(18)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(rust_decimal::Decimal::from(10)),
+            ref_high: Some(rust_decimal::Decimal::from(20)),
+            ref_applies: Some(serde_json::json!({"sex": "male"})),
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_sexed_marker".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(rust_decimal::Decimal::from(18)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "v".into(),
+            effective_at: at,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(fam.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+
+    let res = add_manual_observation_with_warnings(
+        &mut tx,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: fam.user("alex"),
+            name: "Synthetic sexed marker",
+            value: "19",
+            unit: Some("mg/dL"),
+            effective_at: at,
+            note: None,
+            category: Some("laboratory"),
+            loinc: None,
+            value_code: None,
+            corrects: Some(orig.id),
+            reason: Some("typo"),
+        },
+    )
+    .await?;
+    assert!(
+        res.warnings
+            .iter()
+            .any(|c| !c.ok && c.reason.as_deref() == Some("range_parse")),
+        "expected non-blocking range_parse warning: {:?}",
+        res.warnings
+    );
+    let saved = get_observation(&mut tx, res.committed.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved row"))?;
+    assert_eq!(saved.ref_low, Some(rust_decimal::Decimal::from(10)));
+    assert_eq!(saved.ref_high, Some(rust_decimal::Decimal::from(20)));
+    assert_eq!(saved.ref_applies, Some(serde_json::json!({"sex": "male"})));
     Ok(())
 }
