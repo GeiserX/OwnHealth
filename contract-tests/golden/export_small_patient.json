@@ -7,6 +7,14 @@
   "birthDate": "date",
   "gender": "string",
   "id": "uuid",
+  "meta": {
+    "tag": {
+      "[]": {
+        "code": "string",
+        "system": "string"
+      }
+    }
+  },
   "name": {
     "[]": {
       "text": "string"

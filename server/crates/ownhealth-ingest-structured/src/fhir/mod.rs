@@ -1613,6 +1613,23 @@ impl Run<'_> {
     }
 }
 
+/// The tag OwnHealth's profile export puts on the Patient it writes for the exported profile
+/// (`ownhealth-ops` export, code `profile`): a file whose only Patient carries it is that export.
+pub const EXPORT_TAG: &str = "urn:ownhealth:export";
+
+/// Whether `patient` is the Patient of an OwnHealth profile export ([`EXPORT_TAG`]).
+fn exported_patient(patient: &Value) -> bool {
+    patient
+        .pointer("/meta/tag")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter().any(|t| {
+                t.get("system").and_then(Value::as_str) == Some(EXPORT_TAG)
+                    && t.get("code").and_then(Value::as_str) == Some("profile")
+            })
+        })
+}
+
 impl Run<'_> {
     /// Whose family history the relative `e` is, from its own `patient.reference` (#305 review round
     /// 2, finding 1): the bundle's identity holds only for a relative of the Patient it was read
@@ -1649,9 +1666,11 @@ impl Run<'_> {
                 bundle: true,
             };
         }
-        // A reference that names no resource in the bundle (an export that kept its source's
-        // Patient reference) falls back to the bundle's only Patient, like no reference at all; a
-        // reference to another resource, or with several Patients to pick from, is held.
+        // No reference falls back to the bundle's only Patient. A reference that names nothing in
+        // the bundle may name a person the file left out: it is held, unless the file is OwnHealth's
+        // own export of its only Patient's profile ([`EXPORT_TAG`]), whose relatives are all that
+        // profile's (#305 review round 3, finding 3). A reference to another resource, or none
+        // with several Patients to pick from, is held.
         let sole = || {
             (self.patients.len() == 1)
                 .then(|| self.patients.first().copied())
@@ -1659,7 +1678,8 @@ impl Run<'_> {
         };
         let subject = match reference.map(|r| self.index.resolve(Some(r))) {
             Some(Some(p)) => Some(p).filter(|p| p.get("resourceType").and_then(Value::as_str) == Some("Patient")),
-            Some(None) | None => sole(),
+            Some(None) => sole().filter(|p| exported_patient(p)),
+            None => sole(),
         };
         let Some(subject) = subject else {
             return held("missing");

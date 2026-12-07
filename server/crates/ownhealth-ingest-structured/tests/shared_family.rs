@@ -1390,6 +1390,57 @@ async fn a_relative_follows_its_own_patient_not_the_bundles() -> R {
     Ok(())
 }
 
+/// A relative whose `patient.reference` names a Patient the file left out is held for review, even
+/// when the file's only Patient is the profile's: the relative may be that other person's. Only
+/// OwnHealth's own export of the profile, whose Patient carries the export mark, binds it to that
+/// Patient (#305 review round 3, finding 3).
+#[tokio::test]
+async fn a_relative_of_a_patient_the_file_left_out_waits_for_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let mut foreign = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    foreign["entry"][1]["resource"]["patient"]["reference"] = json!("Patient/bruno");
+
+    let (doc, summary) = upload_file(&mut tx, &env, &fam, "alex", foreign.clone()).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    assert!(
+        shared_rows(&mut tx, alex).await?.is_empty(),
+        "the relative never shows on the profile"
+    );
+    assert_eq!(count(&mut tx, "select count(*) from family_publication").await?, 0);
+    let held = review::list_items(
+        &mut tx,
+        &ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        held.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(),
+        ["fhir_unmapped"]
+    );
+
+    // control: the same kind of file as OwnHealth's export of the profile binds the relative to
+    // its Patient (another relative, so the held one is no duplicate)
+    let again = Rel {
+        id: "tomas-export",
+        tag: Some("tomas-export"),
+        ..TOMAS
+    };
+    let mut exported = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[again]).await?;
+    exported["entry"][1]["resource"]["patient"]["reference"] = json!("Patient/bruno");
+    exported["entry"][0]["resource"]["meta"] =
+        json!({"tag": [{"system": ownhealth_ingest_structured::fhir::EXPORT_TAG, "code": "profile"}]});
+    let (_, summary) = upload_file(&mut tx, &env, &fam, "alex", exported).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    assert_eq!(shared_rows(&mut tx, alex).await?.len(), 1);
+    Ok(())
+}
+
 /// A family approval takes its profile in the mode its writes need before it locks the file: while
 /// another transaction holds the profile `FOR SHARE` (a bulk review of the same file does), the
 /// approval waits holding nothing of the file, so the other transaction can still lock the

@@ -386,6 +386,11 @@ pub async fn export_profile<W: Write + Seek>(
     if let Some(c) = country.as_deref().filter(|c| !c.is_empty()) {
         patient.insert("address".into(), json!([{"country": c}]));
     }
+    // the mark an import reads to know the file is this export of this profile
+    patient.insert(
+        "meta".into(),
+        json!({"tag": [{"system": ownhealth_ingest_structured::fhir::EXPORT_TAG, "code": "profile"}]}),
+    );
     w.line("fhir/Patient.ndjson", &Value::Object(patient))?;
     let patient_ref = json!({"reference": format!("Patient/{pid}")});
     let (fhir_tables, raw_tables) = tables(conn).await?;
@@ -511,6 +516,12 @@ pub async fn export_profile<W: Write + Seek>(
                 cites.entry(s).or_default().push(format!("{rtype}/{rid}"));
             }
             res.insert("meta".into(), Value::Object(meta));
+            // a relative is the exported profile's: it names the Patient above, never the Patient
+            // of the file it came from, which the export does not carry (#305 review round 3,
+            // finding 3)
+            if table == family::TABLE {
+                res.insert("patient".into(), patient_ref.clone());
+            }
             if !res.contains_key("subject") && !res.contains_key("patient") {
                 let field = if PATIENT_FIELD.contains(&rtype.as_str()) {
                     "patient"

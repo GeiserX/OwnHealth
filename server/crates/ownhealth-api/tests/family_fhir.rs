@@ -398,6 +398,12 @@ async fn a_legacy_family_snapshot_exports_the_condition_name_and_detail() -> any
     assert_eq!(updated["condition"][0]["onsetString"], "~61");
     let external = rows.iter().find(|r| r["id"] == "external-relative").expect("external");
     assert_eq!(external["condition"], imported["condition"]);
+    // the relative names the exported Patient, not the one of the file it came from
+    assert_eq!(
+        external["patient"]["reference"],
+        format!("Patient/{alex}"),
+        "{external}"
+    );
     assert!(
         external["meta"]["tag"]
             .as_array()
