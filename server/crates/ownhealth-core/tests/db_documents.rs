@@ -161,7 +161,7 @@ async fn remove_released_upload(c: &mut sqlx::PgConnection, blobs: &BlobStore, p
 #[tokio::test]
 async fn removing_a_released_upload_waits_for_an_upload_of_the_same_bytes() -> R {
     use ownhealth_core::blobs::BlobOwner;
-    use ownhealth_core::documents::{NewDocument, create_document, lock_blob};
+    use ownhealth_core::documents::{NewDocument, create_document};
     use sqlx::Connection;
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
@@ -170,10 +170,9 @@ async fn removing_a_released_upload_waits_for_an_upload_of_the_same_bytes() -> R
     let f = family(&mut c).await?;
     let (hh, alex) = (f.household_id, f.profile("alex"));
     let sha = blobs.put_bytes(BlobOwner::Profile(alex), b"%PDF synthetic LabNorte report")?;
-    // A second upload of the bytes holds the blob lock while it files its document.
+    // A second upload of the bytes files its document; filing holds the blob lock until it commits.
     let mut u = db.pool.acquire().await?;
     let mut upload = u.begin().await?;
-    lock_blob(&mut upload, alex, &sha, true).await?;
     create_document(
         &mut upload,
         &NewDocument::upload(hh, Some(alex), &sha, "application/pdf", 30),
