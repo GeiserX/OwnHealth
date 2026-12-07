@@ -9,7 +9,7 @@ use ownhealth_core::records::{
     self, RecordIn, RecordOptions, add_record, editable_fields, get_record_for_profile, prepare_record_patch,
     retract_record, supersede_record_with_decision,
 };
-use ownhealth_core::review::{ChangeDraft, McpChange};
+use ownhealth_core::review::{ChangeCheck, ChangeDraft, McpChange};
 use ownhealth_ingest_structured::manual;
 use ownhealth_normalize::{
     RowIn, SMOKING, SMOKING_LOINC, normalize_correction, normalize_row, parse_value, report_provider,
@@ -56,7 +56,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
         },
         prepare: |conn, ctx, mut draft| {
             Box::pin(async move {
-                let (candidate, before) = prepare(conn, ctx, &draft).await?;
+                let (candidate, before, checks) = prepare(conn, ctx, &draft).await?;
                 let sources = procedure_sources(&draft, candidate.old.as_ref());
                 let sensitive = candidate.sensitive
                     || change::sources_require_sensitive_review(conn, ctx.permission, &sources).await?;
@@ -74,7 +74,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         category: candidate.scope.into(),
                         sensitive,
                         manage: false,
-                        checks: Vec::new(),
+                        checks,
                         previous_fields: before,
                         next_fields: None,
                         required_documents: Vec::new(),
@@ -371,7 +371,7 @@ async fn prepare(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
-) -> ToolResult<(Authorized, Map<String, Value>)> {
+) -> ToolResult<(Authorized, Map<String, Value>, Vec<ChangeCheck>)> {
     let auth = authorize(conn, ctx, draft).await?;
     check_version(ctx, draft, auth.old.as_ref())?;
     let before = match &auth.old {
@@ -387,20 +387,22 @@ async fn prepare(
         Some(Target::Observation(row)) if auth.scope == category_scope(&row.category) => observation_previous(row),
         _ => Map::new(),
     };
+    let mut checks = Vec::new();
     match &draft.fields {
         Some(fields) if draft.record_kind == "observation" => {
             let old = match &auth.old {
                 Some(Target::Observation(row)) => Some(row.as_ref()),
                 _ => None,
             };
-            observation_input(conn, ctx, draft, fields, old).await?;
+            let (_, _, obs_checks) = observation_input(conn, ctx, draft, fields, old).await?;
+            checks = obs_checks;
         }
         Some(fields) => {
             clinical_input(ctx, draft, fields, auth.old.as_ref())?;
         }
         None => {}
     }
-    Ok((auth, before))
+    Ok((auth, before, checks))
 }
 
 fn check_version(ctx: &ChangeContext<'_>, draft: &ChangeDraft, old: Option<&Target>) -> ToolResult<()> {
@@ -508,13 +510,24 @@ fn smoking_code_matches(value: &str, code: &str) -> bool {
     !SMOKING.iter().any(|(_, known)| value.eq_ignore_ascii_case(known)) || value.eq_ignore_ascii_case(status)
 }
 
+fn range_change_checks(checks: &[ownhealth_core::acceptance::Check]) -> Vec<ChangeCheck> {
+    checks
+        .iter()
+        .filter(|c| !c.ok && c.reason.as_deref() == Some("range_parse"))
+        .map(|c| ChangeCheck {
+            code: c.reason.clone().unwrap_or_else(|| c.name.clone()),
+            severity: "warning".into(),
+        })
+        .collect()
+}
+
 async fn observation_input(
     conn: &mut PgConnection,
     ctx: &ChangeContext<'_>,
     draft: &ChangeDraft,
     fields: &Map<String, Value>,
     old: Option<&Observation>,
-) -> ToolResult<(ObservationIn, EffectivePrecision)> {
+) -> ToolResult<(ObservationIn, EffectivePrecision, Vec<ChangeCheck>)> {
     let (at, precision) = timing(fields.get("timing"), old)?;
     let category = observation_category(draft, old)?;
     let mut merged = old.map_or_else(Map::new, observation_previous);
@@ -624,6 +637,12 @@ async fn observation_input(
         document_id: old.and_then(|row| row.document_id),
     };
     let corrected_value = parsed.filter(|_| value_changed || requested_code.is_some_and(ordinal_code));
+    let effective_local_date = if fields.get("timing").is_some() {
+        at.date_naive()
+    } else {
+        old.map_or_else(|| at.date_naive(), Observation::local_date)
+    };
+    let mut checks = Vec::new();
     let mut obs = match old {
         Some(old)
             if !value_changed
@@ -634,8 +653,10 @@ async fn observation_input(
         {
             let mut observation = old.correction_input(at);
             // A different local date can select a different age-specific reference range.
-            if at.date_naive() != old.local_date() && old.printed_ref_range.is_some() {
-                let judged = normalize_correction(conn, &inputs, old, None).await?.observation;
+            if effective_local_date != old.local_date() && old.printed_ref_range.is_some() {
+                let normalized = normalize_correction(conn, &inputs, old, None).await?;
+                checks = range_change_checks(&normalized.checks);
+                let judged = normalized.observation;
                 observation.ref_low = judged.ref_low;
                 observation.ref_high = judged.ref_high;
                 observation.ref_applies = judged.ref_applies;
@@ -644,9 +665,9 @@ async fn observation_input(
             observation
         }
         Some(old) => {
-            normalize_correction(conn, &inputs, old, corrected_value)
-                .await?
-                .observation
+            let normalized = normalize_correction(conn, &inputs, old, corrected_value).await?;
+            checks = range_change_checks(&normalized.checks);
+            normalized.observation
         }
         None => normalize_row(conn, &inputs).await?.observation,
     };
@@ -666,7 +687,7 @@ async fn observation_input(
         obs.unit_canonical = None;
         obs.interpretation = None;
     }
-    Ok((obs, precision))
+    Ok((obs, precision, checks))
 }
 
 fn proposal_source(ctx: &ReviewContext<'_>) -> SrcIn {
@@ -733,7 +754,7 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
                 Some(Target::Observation(row)) => Some(row.as_ref()),
                 _ => None,
             };
-            let (obs, precision) = observation_input(conn, proposer, draft, fields, old).await?;
+            let (obs, precision, _) = observation_input(conn, proposer, draft, fields, old).await?;
             let reviewer_id = ctx.reviewer.user_id.ok_or_else(v2::scope_missing)?;
             let src = SrcRef::New(source.clone());
             let saved = if let Some(old) = old {

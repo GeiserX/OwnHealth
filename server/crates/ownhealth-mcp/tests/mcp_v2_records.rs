@@ -1682,5 +1682,121 @@ async fn correcting_a_date_only_observation_without_timing_keeps_local_date() ->
         .ok_or_else(|| anyhow::anyhow!("corrected date row"))?;
     assert_eq!(saved.precision(), EffectivePrecision::Date);
     assert_eq!(saved.effective_date, chrono::NaiveDate::from_ymd_opt(2026, 12, 7));
+    assert_eq!(saved.effective_at, at.with_timezone(&chrono::Utc));
+    Ok(())
+}
+
+#[tokio::test]
+async fn propose_correction_surfaces_failed_range_parse_check() -> R {
+    use ownhealth_core::observations::{
+        CommitOptions, EffectivePrecision, ObservationIn, commit_observation, get_observation,
+    };
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    let mut conn = w.conn().await?;
+    sqlx::query("update profile set sex_at_birth = null where id = $1")
+        .bind(pid)
+        .execute(&mut *conn)
+        .await?;
+    let at = chrono::DateTime::parse_from_rfc3339("2025-06-15T12:00:00Z")?;
+    let orig = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic sexed marker".into(),
+            printed_value: "18".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: Some("Men: 10 - 20; Women: 15 - 25".into()),
+            printed_flag: None,
+            value_num: Some(18.into()),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(10.into()),
+            ref_high: Some(20.into()),
+            ref_applies: Some(json!({"sex": "male"})),
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_sexed_marker".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(18.into()),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "v".into(),
+            effective_at: at,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    drop(conn);
+
+    // Path 1: date-only correction (existing value unchanged).
+    let queued_date = propose_correction(&mcp, orig.id, json!({"timing": {"date": "2025-06-16"}}))
+        .await?
+        .ok();
+    let date_proposal_id: Uuid = queued_date["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("date proposal_id"))?
+        .parse()?;
+    let date_payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(date_proposal_id)
+        .fetch_one(&mut *w.conn().await?)
+        .await?;
+    let date_checks = date_payload["checks"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("checks array: {date_payload}"))?;
+    assert!(
+        date_checks
+            .iter()
+            .any(|c| c["code"] == "range_parse" && c["severity"] == "warning"),
+        "date-only correction must surface range_parse warning: {date_payload}"
+    );
+
+    // Path 2: value + date correction.
+    let queued_val = propose_correction(&mcp, orig.id, json!({"value": "19", "timing": {"date": "2025-06-17"}}))
+        .await?
+        .ok();
+    let val_proposal_id: Uuid = queued_val["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("val proposal_id"))?
+        .parse()?;
+    let val_payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(val_proposal_id)
+        .fetch_one(&mut *w.conn().await?)
+        .await?;
+    let val_checks = val_payload["checks"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("checks array: {val_payload}"))?;
+    assert!(
+        val_checks
+            .iter()
+            .any(|c| c["code"] == "range_parse" && c["severity"] == "warning"),
+        "value correction must surface range_parse warning: {val_payload}"
+    );
+
+    // Approving keeps stored bounds unchanged.
+    let saved_id = accept_correction(&w, queued_val).await?;
+    let saved = get_observation(&mut *w.conn().await?, saved_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved"))?;
+    assert_eq!(saved.ref_low, Some(10.into()));
+    assert_eq!(saved.ref_high, Some(20.into()));
+    assert_eq!(saved.ref_applies, Some(json!({"sex": "male"})));
     Ok(())
 }
