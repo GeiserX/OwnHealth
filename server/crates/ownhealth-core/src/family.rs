@@ -1178,11 +1178,15 @@ pub async fn supersede(
 
 /// A new version of a relative keeps the profile documents attached to the version it replaces,
 /// whether it stays local (a correction) or becomes this profile's link to a shared ancestor (a
-/// promotion). The links stay on this profile's rows, so no other profile sees them.
+/// promotion). The links stay on this profile's rows, so no other profile sees them. A document
+/// since moved to another profile stays behind: its old link no longer shows anywhere.
 async fn carry_documents(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
     sqlx::query(
         "insert into family_member_document (family_member_id, document_id)
-         select $2, document_id from family_member_document where family_member_id = $1",
+         select $2, l.document_id from family_member_document l
+         join family_member m on m.id = l.family_member_id
+         join document d on d.id = l.document_id and d.profile_id = m.profile_id
+         where l.family_member_id = $1",
     )
     .bind(from)
     .bind(to)
@@ -1205,6 +1209,20 @@ pub async fn attached_documents(conn: &mut PgConnection, member_id: Uuid, ids: &
     .bind(ids)
     .fetch_all(conn)
     .await?)
+}
+
+/// The documents among `ids` that a detach on member `member_id` removes as this link's own profile
+/// documents: attached to it and openable by the caller. Any other id is taken as shared evidence,
+/// so a hidden attached document is refused exactly like one that is not attached or does not exist.
+pub async fn own_attached_documents(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    member_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    let attached = attached_documents(&mut *conn, member_id, ids).await?;
+    let open = crate::documents::files_open(conn, perm, &attached).await?;
+    Ok(attached.into_iter().filter(|id| open.contains(id)).collect())
 }
 
 /// Withdraw a relative (entered in error, removed by a person). Reason required; nothing is deleted.

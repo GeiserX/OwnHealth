@@ -2344,6 +2344,64 @@ async fn a_caregiver_promotion_keeps_a_hidden_document_without_revealing_it() ->
     assert!(shared.ancestor_id.is_some());
     let kept = family::attached_documents(&mut *w.conn().await?, shared.id, &[w.doc_id]).await?;
     assert_eq!(kept, vec![w.doc_id], "the hidden document stays on the owner's link");
+
+    // Detaching the hidden document answers like detaching an id that does not exist.
+    let view = family_view(&sam, json!({"profile": "alex", "id": shared.id})).await?;
+    let link = &view["data"]["items"][0];
+    let mut answers = Vec::new();
+    for id in [w.doc_id, Uuid::new_v4()] {
+        let detach = member_change("correct", Some(link), json!({"detach_document_ids": [id]}));
+        answers.push(sam.call("propose_change", detach).await?.err());
+    }
+    assert_eq!(answers[0]["code"], "unknown", "{}", answers[0]);
+    assert_eq!(answers[0], answers[1]);
+    Ok(())
+}
+
+/// A database error while resolving a detached profile document is reported as an error, never
+/// taken for an unknown document.
+#[tokio::test]
+async fn a_database_error_resolving_a_detached_document_is_not_an_unknown_record() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let add = proposal(
+        &agent,
+        member_change(
+            "add",
+            None,
+            json!({"relationship": "GGRFTH", "deceased": true, "attach_document_ids": [w.doc_id]}),
+        ),
+    )
+    .await?;
+    let ids = review(&w, &owner, add)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let local = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
+    let promotion = member_change(
+        "correct",
+        Some(&local["data"]["items"][0]),
+        json!({"ancestor_record": true}),
+    );
+    let promoted = proposal(&agent, promotion).await?;
+    let ids = review(&w, &owner, promoted)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let current = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
+    let shared = current["data"]["items"][0].clone();
+    let handle = shared["fields"]["documents"][0]["id"].clone();
+    assert!(handle.is_string(), "{shared}");
+
+    // Break the column the file permission check reads, so resolving the document fails.
+    sqlx::query("alter table document rename column doc_type to doc_type_unavailable")
+        .execute(&w.db.pool)
+        .await?;
+    let detach = member_change("correct", Some(&shared), json!({"detach_document_ids": [handle]}));
+    let answer = agent.call("propose_change", detach).await;
+    if let Ok(res) = &answer {
+        assert!(res.is_error, "{answer:?}");
+        assert_ne!(res.sc["code"], "unknown", "{answer:?}");
+    }
     Ok(())
 }
 

@@ -942,7 +942,7 @@ async fn document_ids(
         for handle in handles {
             // a shared link can hold its own profile documents, kept from a promotion
             if let (Some(_), Some(member)) = (detach_from, member)
-                && let Ok(id) = profile_document(&mut *conn, perm, &handle).await
+                && let Some(id) = openable_profile_document(&mut *conn, perm, &handle).await?
                 && !family::attached_documents(&mut *conn, member, &[id]).await?.is_empty()
             {
                 ids.push(id);
@@ -972,18 +972,29 @@ async fn document_ids(
 
 /// The profile document a handle (or, in full identity mode, a UUID) names, when the caller can open it.
 async fn profile_document(conn: &mut PgConnection, perm: &Permission, handle: &str) -> ToolResult<Uuid> {
+    openable_profile_document(conn, perm, handle)
+        .await?
+        .ok_or_else(|| unknown_record().into())
+}
+
+/// [`profile_document`] that answers None for a handle naming no document the caller can open, and
+/// fails only on an error reading the database.
+async fn openable_profile_document(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    handle: &str,
+) -> ToolResult<Option<Uuid>> {
     if let Ok(id) = Uuid::parse_str(handle) {
-        if !ownhealth_core::documents::file_opens(&mut *conn, perm, id).await? {
-            return Err(unknown_record().into());
-        }
-        return Ok(id);
+        return Ok(ownhealth_core::documents::file_opens(&mut *conn, perm, id)
+            .await?
+            .then_some(id));
     }
     let prefix = handle
         .rsplit('_')
         .next()
         .filter(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_hexdigit()));
     let Some(prefix) = prefix.filter(|_| handle.starts_with("doc_")) else {
-        return Err(unknown_record().into());
+        return Ok(None);
     };
     let rows: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
         "select id, collected_at from document where profile_id = $1
@@ -999,10 +1010,10 @@ async fn profile_document(conn: &mut PgConnection, perm: &Permission, handle: &s
             && ownhealth_core::documents::file_opens(&mut *conn, perm, id).await?
             && found.replace(id).is_some()
         {
-            return Err(unknown_record().into());
+            return Ok(None);
         }
     }
-    found.ok_or_else(|| unknown_record().into())
+    Ok(found)
 }
 
 fn optional_field<T: DeserializeOwned>(patch: &Map<String, Value>, key: &str, old: Option<T>) -> ToolResult<Option<T>> {
@@ -1593,7 +1604,7 @@ async fn apply_member(
                 .ok_or_else(unknown_record)?;
             let actor = ctx.proposer.principal.user_id.ok_or_else(unknown_record)?;
             // a detach names shared evidence or one of this link's own profile documents
-            let private = family::attached_documents(conn, id, &candidate.detach).await?;
+            let private = family::own_attached_documents(conn, ctx.proposer.permission, id, &candidate.detach).await?;
             family::change_documents(conn, id, &[], &private, true).await?;
             let evidence: Vec<Uuid> = candidate
                 .detach

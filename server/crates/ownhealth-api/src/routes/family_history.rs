@@ -772,13 +772,12 @@ async fn update(
             })?;
         // A detach names shared evidence or one of this link's own profile documents.
         let mut detach = document_ids(&body, "detach_document_ids")?;
-        let private = family::attached_documents(&mut tx, old.id, &detach).await?;
+        let private = if own.has("read:records") {
+            family::own_attached_documents(&mut tx, &own, old.id, &detach).await?
+        } else {
+            Vec::new()
+        };
         if !private.is_empty() {
-            for &id in &private {
-                if !own.has("read:records") || !ownhealth_core::documents::file_opens(&mut tx, &own, id).await? {
-                    return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "No such document."));
-                }
-            }
             detach.retain(|id| !private.contains(id));
             family::change_documents(&mut tx, old.id, &[], &private, true).await?;
         }
