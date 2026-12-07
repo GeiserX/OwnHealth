@@ -2621,6 +2621,7 @@ export const ca: Table = {
 	i2_fs_unnamed: "un familiar que no pots obrir",
 	i2_fs_unavailable: "Hi ha fitxers d'aquest familiar que no pots obrir, així que no es mostren els valors.",
 	i2_fs_relinks: "Aquest perfil va desvincular aquest familiar. En aprovar, es torna a vincular.",
+	i2_fs_restores: "Aquest fitxer recupera un familiar que ara no té ningú. Les seves dades desades es veuen quan torna el vincle.",
 	i2_fs_no_fields: "No canvia res en el familiar compartit.",
 	i2_fs_age: "{n} anys",
 	i2_fs_f_display_name: "Nom",

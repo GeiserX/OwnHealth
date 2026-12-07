@@ -52,6 +52,45 @@ export function acceptEdits(p: FamilyPreview, choices: Record<string, FieldChoic
 	return edits;
 }
 
+/** The approval of an adopt item: the digest of the preview the reviewer saw and its target. An
+ * adoption writes no field choice; the digest names the relative, the stream's binding and the
+ * profile's link, so a change meanwhile sends the item back. Nothing without a digest. */
+export function adoptEdits(p: FamilyPreview | null): Record<string, unknown> | null {
+	return p?.digest && p.ancestor_id ? { digest_seen: p.digest, ancestor_id: p.ancestor_id } : null;
+}
+
+/** Whether the reviewer picks the target: several candidates, or a sole one when the item has no
+ * suggestion the reviewer can see, so a valid target is never stranded behind a missing picker. */
+export function showsTargetPicker(p: FamilyPreview | null): boolean {
+	const n = p?.candidates?.length ?? 0;
+	return n > 1 || (n === 1 && !p?.ancestor_id);
+}
+
+/** What the reviewer reads before approving, in order: the warning that the approval brings back a
+ * relative the profile unlinked comes first and whatever the fields are, then the note that the
+ * approval restores a relative nobody holds (its details show after), or that no field changes. */
+export function previewNotices(p: FamilyPreview | null): string[] {
+	if (!p || p.unavailable || !p.ancestor_id) return [];
+	const out: string[] = [];
+	if (p.relinks) out.push('i2_fs_relinks');
+	if (p.restores) out.push('i2_fs_restores');
+	else if (!(p.fields ?? []).length) out.push('i2_fs_no_fields');
+	return out;
+}
+
+/** An approval whose state changed meanwhile comes back with 409: the item stays, so its preview is
+ * requested again on the same row before the error goes up to the page. */
+export function reloadOnStale(fn: () => Promise<unknown>, reload: () => unknown): () => Promise<unknown> {
+	return async () => {
+		try {
+			return await fn();
+		} catch (e) {
+			if ((e as { status?: number } | null)?.status === 409) reload();
+			throw e;
+		}
+	};
+}
+
 /** Keep the file's relative on this profile only: the stream stays local from now on. The digest
  * names the binding the reviewer saw, so a binding changed meanwhile sends the item back. */
 export function keepLocalEdits(p: FamilyPreview | null): Record<string, unknown> | null {

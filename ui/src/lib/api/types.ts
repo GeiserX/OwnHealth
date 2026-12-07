@@ -123,6 +123,8 @@ export interface FamilyPreview {
 	digest?: Uuid;
 	keep_digest?: Uuid;
 	relinks?: boolean;
+	/** The approval restores a relative nobody holds; its retained details stay out of the preview. */
+	restores?: boolean;
 	display_name?: string | null;
 	unavailable?: boolean;
 	fields?: { field: string; current: unknown; incoming: unknown; after: unknown }[];
