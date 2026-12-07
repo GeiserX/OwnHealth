@@ -2319,7 +2319,6 @@ export const ca: Table = {
 	shl_created: "creat el",
 	shl_who_bg: "L'accés d'emergència a {name} no permet compartir aquest perfil.",
 	shl_summary_closed: "Tot enllaç inclou el resum, i el resum de {name} està bloquejat o fora del teu accés, així que no pots compartir aquest perfil.",
-	err_family_promotion_owner_required: "Només la persona titular del perfil pot resoldre aquesta sol·licitud per compartir el familiar.",
 	err_family_promotion_separate_detach: "Desvincula els documents en una sol·licitud separada i després comparteix aquest familiar.",
 	err_family_promotion_imported: "Un familiar d'un fitxer importat es queda en aquest perfil i no es pot compartir. Es pot tornar a afegir com a familiar compartit nou.",
 	err_not_sharer: "Només el titular o un tutor d'aquest perfil el pot compartir.",

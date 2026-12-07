@@ -2319,7 +2319,6 @@ export const fr: Table = {
 	shl_created: "créé le",
 	shl_who_bg: "L'accès d'urgence à {name} ne permet pas de partager ce profil.",
 	shl_summary_closed: "Chaque lien contient le résumé, et le résumé de {name} est verrouillé ou hors de votre accès : vous ne pouvez donc pas partager ce profil.",
-	err_family_promotion_owner_required: "Seule la personne titulaire du profil peut résoudre cette demande de partage.",
 	err_family_promotion_separate_detach: "Dissociez les documents dans une demande distincte, puis partagez la fiche de ce proche.",
 	err_family_promotion_imported: "Un proche issu d’un fichier importé reste sur ce profil et ne peut pas être partagé. Il peut être ajouté à nouveau comme proche partagé.",
 	err_not_sharer: "Seul le titulaire ou un tuteur de ce profil peut le partager.",

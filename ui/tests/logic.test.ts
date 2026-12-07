@@ -268,13 +268,6 @@ const KEYS = new Set([
 ]);
 const has = (k: string) => KEYS.has(k);
 
-test('restricted family promotion uses the translated owner message and keeps the invalid code', () => {
-	const message = 'Only the profile owner can resolve this promotion request.';
-	const key = 'err_family_promotion_owner_required';
-	assert.equal(errKey('invalid', message, (k) => k === key), key);
-	assert.equal(errKey('invalid', 'Expected document IDs.', (k) => k === key), null);
-});
-
 test('refusing to share an imported relative uses the translated message', () => {
 	const message = 'A relative from an imported file stays on this profile and cannot be shared. It can be added again as a new shared relative.';
 	const key = 'err_family_promotion_imported';

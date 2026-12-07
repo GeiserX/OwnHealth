@@ -2319,7 +2319,6 @@ export const de: Table = {
 	shl_created: "erstellt am",
 	shl_who_bg: "Der Notfallzugriff auf {name} umfasst nicht das Teilen dieses Profils.",
 	shl_summary_closed: "Jeder Link enthält die Zusammenfassung, und die Zusammenfassung von {name} ist gesperrt oder außerhalb deines Zugriffs, daher kannst du dieses Profil nicht teilen.",
-	err_family_promotion_owner_required: "Nur die Person, der das Profil gehört, kann diese Anfrage zur Freigabe klären.",
 	err_family_promotion_separate_detach: "Entferne die Dokumentverknüpfungen in einer separaten Anfrage und gib dann den Angehörigen frei.",
 	err_family_promotion_imported: "Ein Angehöriger aus einer importierten Datei bleibt in diesem Profil und kann nicht geteilt werden. Er kann erneut als neuer geteilter Angehöriger angelegt werden.",
 	err_not_sharer: "Nur der Inhaber oder ein Vormund dieses Profils kann es teilen.",

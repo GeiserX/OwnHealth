@@ -16,7 +16,6 @@ use crate::provenance::{SrcIn, SrcRef, ensure_src};
 pub const FHIR_TAG: &str = "urn:ownhealth:shared-ancestor";
 /// The shared record moved on after the caller read it (`Error::Lifecycle`).
 pub const SHARED_RELATIVE_CHANGED: &str = "the shared relative has changed";
-pub const PROMOTION_OWNER_REQUIRED_MESSAGE: &str = "Only the profile owner can resolve this promotion request.";
 /// A later import of the same file must still find the relative it imported on its profile, so an
 /// imported relative is never made shared.
 pub const PROMOTION_IMPORTED_MESSAGE: &str = "A relative from an imported file stays on this profile and cannot be shared. It can be added again as a new shared relative.";

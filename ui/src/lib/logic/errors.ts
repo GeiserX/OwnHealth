@@ -5,7 +5,6 @@
 // Common causes, matched on the message after its 'XxxError: ' prefix. Order matters: first match wins.
 const PATTERNS: [RegExp, string][] = [
 	[/^pdf_password:/i, 'ir_pdf_password'],
-	[/^Only the profile owner can resolve this promotion request\.$/, 'err_family_promotion_owner_required'],
 	[/^Detach the documents in a separate request, then make this relative shared\.$/, 'err_family_promotion_separate_detach'],
 	[/^A relative from an imported file stays on this profile and cannot be shared\. It can be added again as a new shared relative\.$/, 'err_family_promotion_imported'],
 	// a C-CDA file the import refused (slice 20): saved as UTF-16, a body with no coded sections, then
