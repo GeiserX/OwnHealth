@@ -4,7 +4,7 @@
 //! truth layer and never change; the derived fields (loinc, unit_ucum, value_canonical,
 //! interpretation) come from the normalizer (lane A) and carry `derivation_version`.
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -297,20 +297,15 @@ impl Observation {
     }
 
     /// Reconstruct `effective_at` so re-committing this row with `self.precision()` keeps its
-    /// exact instant, UTC offset, and local `effective_date` unchanged.
+    /// exact instant and UTC offset unchanged. For `EffectivePrecision::Date` rows whose local
+    /// `effective_date` differs from `effective_at.date_naive()`, callers should also pass
+    /// `self.effective_date` via `CommitOptions::effective_date` to keep both instant and date.
     pub fn preserved_effective_at(&self) -> DateTime<FixedOffset> {
         match self.precision() {
             EffectivePrecision::Exact => self
                 .effective_at_with_offset()
                 .unwrap_or_else(|| self.effective_at.fixed_offset()),
-            EffectivePrecision::Date => match self.effective_date {
-                Some(date) if self.effective_at.date_naive() != date => {
-                    let noon = NaiveTime::from_hms_opt(12, 0, 0).unwrap_or(NaiveTime::MIN);
-                    Utc.from_utc_datetime(&date.and_time(noon)).fixed_offset()
-                }
-                _ => self.effective_at.fixed_offset(),
-            },
-            EffectivePrecision::Unspecified => self.effective_at.fixed_offset(),
+            EffectivePrecision::Date | EffectivePrecision::Unspecified => self.effective_at.fixed_offset(),
         }
     }
 
@@ -328,6 +323,9 @@ pub struct CommitOptions<'a> {
     pub reviewed_by: Option<Uuid>,
     pub supersedes: Option<Uuid>,
     pub effective_precision: EffectivePrecision,
+    /// Optional explicit local calendar date for `EffectivePrecision::Date` rows whose stored
+    /// `effective_at` instant falls on a different UTC calendar date.
+    pub effective_date: Option<NaiveDate>,
 }
 
 impl<'a> CommitOptions<'a> {
@@ -338,6 +336,7 @@ impl<'a> CommitOptions<'a> {
             reviewed_by: None,
             supersedes: None,
             effective_precision: EffectivePrecision::Unspecified,
+            effective_date: None,
         }
     }
 }
@@ -360,7 +359,10 @@ pub async fn commit_observation(
         return Err(Error::Invalid(format!("status: unknown value {:?}", opts.status)));
     }
     let (effective_date, effective_offset_minutes) = match opts.effective_precision {
-        EffectivePrecision::Date => (Some(obs.effective_at.date_naive()), None),
+        EffectivePrecision::Date => (
+            Some(opts.effective_date.unwrap_or_else(|| obs.effective_at.date_naive())),
+            None,
+        ),
         EffectivePrecision::Exact => {
             let offset_secs = obs.effective_at.offset().local_minus_utc();
             if offset_secs % 60 != 0 {
@@ -386,10 +388,9 @@ pub async fn commit_observation(
         other => other.clone(),
     };
     let src_id = ensure_src(&mut *conn, &src, Some(obs.profile_id)).await?;
-    let resource = obs
-        .fhir
-        .clone()
-        .unwrap_or_else(|| crate::fhir::observation(obs, opts.status, opts.effective_precision));
+    let resource = obs.fhir.clone().unwrap_or_else(|| {
+        crate::fhir::observation_with_date(obs, opts.status, opts.effective_precision, effective_date)
+    });
     let id: Uuid = sqlx::query_scalar(
         "insert into observation (profile_id, category, source_kind, printed_name, printed_value, printed_unit, \
          printed_ref_range, printed_flag, value_num, value_cmp, value_text, value_code, method, ref_low, ref_high, \
@@ -544,16 +545,23 @@ pub async fn correct_observation(
     replacement.source_kind.clone_from(&previous.source_kind);
     replacement.sensitivity.clone_from(&previous.sensitivity);
 
+    let preserved_date = (precision == EffectivePrecision::Date
+        && replacement.effective_at == previous.effective_at.fixed_offset())
+    .then_some(previous.effective_date)
+    .flatten();
     let mut tx = sqlx::Connection::begin(conn).await?;
-    let saved = supersede_observation_with_precision(
+    let saved = supersede_observation_with_options(
         &mut tx,
         previous.id,
         &replacement,
         source,
-        "person",
         reason,
-        Some(reviewer),
-        precision,
+        &CommitOptions {
+            reviewed_by: Some(reviewer),
+            effective_precision: precision,
+            effective_date: preserved_date,
+            ..CommitOptions::new("person")
+        },
     )
     .await?;
     if previous.document_id.is_some() || !matches!(previous.source_kind.as_str(), "self_reported" | "agent_written") {

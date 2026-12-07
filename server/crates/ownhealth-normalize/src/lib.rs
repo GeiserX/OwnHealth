@@ -586,16 +586,23 @@ async fn derive_measurement(
     }
     let ucum = resolve::effective_unit(&res.alias_group, printed_ucum.as_deref(), c);
     let quantitative = c.is_none_or(|c| matches!(c.scale.as_str(), "Qn" | "SemiQn"));
+    let titre_result = x.value.is_none() && x.printed_value.is_some_and(|v| parse_titre(v).is_some());
     if let Some(c) = c
         && quantitative
-        && x.value.is_some()
+        && (x.value.is_some() || titre_result)
     {
-        if res.reasons.iter().any(|r| r == "unit_dimension_mismatch") || ucum.is_none() {
+        let bad_unit = res.reasons.iter().any(|r| r == "unit_dimension_mismatch")
+            || if x.value.is_some() {
+                ucum.is_none()
+            } else {
+                non_empty(x.printed_unit).is_some() && printed_ucum.is_none()
+            };
+        if bad_unit {
             let what = match non_empty(x.printed_unit) {
                 Some(pu) => format!(
                     "unit {} ({})",
                     py_repr(pu),
-                    units::dims_name(units::dims_of(ucum.as_deref()))
+                    units::dims_name(units::dims_of(printed_ucum.as_deref().or(ucum.as_deref())))
                 ),
                 None => "no unit".into(),
             };
@@ -608,7 +615,6 @@ async fn derive_measurement(
             checks.push(ok("unit_dimension"));
         }
     }
-    let titre_result = x.value.is_none() && x.printed_value.is_some_and(|v| parse_titre(v).is_some());
     if let Some(c) = c {
         // PDF reports may print a dilution as part of an ordinal or nominal result.
         let pdf_text = pdf && matches!(c.scale.as_str(), "Ord" | "Nom");
