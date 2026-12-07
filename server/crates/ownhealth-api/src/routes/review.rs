@@ -798,20 +798,14 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     }
     let doc = changeable_document(&mut tx, principal, document_id, "review", "review on this profile").await?;
     let own = doc.perm.own_only();
-    let items = review::bulk_candidates(&mut tx, document_id, min_row_conf).await?;
+    let items = review::lock_bulk_candidates(&mut tx, document_id, profile_id, min_row_conf, |item| {
+        visible(item, &own)
+    })
+    .await?;
     let mut accepted = Vec::new();
-    for hint in items {
-        if !visible(&hint, &own) {
-            continue;
-        }
-        let Some(item) = review::lock_bulk_candidate(&mut tx, hint, document_id, profile_id, min_row_conf).await?
-        else {
-            continue;
-        };
-        if visible(&item, &own) {
-            review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), None).await?;
-            accepted.push(item.id);
-        }
+    for item in items {
+        review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), None).await?;
+        accepted.push(item.id);
     }
     let mut a = AuditEvent::new(principal.actor_kind(), "ui", "review_bulk_accept");
     a.actor_id = principal.user_id;

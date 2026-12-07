@@ -793,15 +793,36 @@ pub async fn bulk_accept(
         return Ok(Vec::new());
     };
     let mut ids = Vec::new();
-    for hint in bulk_candidates(&mut *conn, document_id, min_row_conf).await? {
-        let Some(item) = lock_bulk_candidate(conn, hint, document_id, profile_id, min_row_conf).await? else {
-            continue;
-        };
+    for item in lock_bulk_candidates(&mut *conn, document_id, profile_id, min_row_conf, |_| true).await? {
         accept(&mut *conn, item.id, user_id, None).await?;
         ids.push(item.id);
     }
     decision.commit().await?;
     Ok(ids)
+}
+
+/// Lock and recheck every eligible candidate that `keep` admits, before any of them is decided. An
+/// accept takes locks of its own (a FHIR bundle's version lock, say); a single decision on a later
+/// candidate that waits for one of those must not hold a candidate lock bulk still needs.
+pub async fn lock_bulk_candidates(
+    conn: &mut PgConnection,
+    document: Uuid,
+    profile: Uuid,
+    min_row_conf: f64,
+    keep: impl Fn(&ReviewItem) -> bool,
+) -> Result<Vec<ReviewItem>> {
+    let mut locked = Vec::new();
+    for hint in bulk_candidates(&mut *conn, document, min_row_conf).await? {
+        if !keep(&hint) {
+            continue;
+        }
+        if let Some(item) = lock_bulk_candidate(&mut *conn, hint, document, profile, min_row_conf).await?
+            && keep(&item)
+        {
+            locked.push(item);
+        }
+    }
+    Ok(locked)
 }
 
 /// Hints for the open, high-confidence candidates that may be eligible for bulk review.

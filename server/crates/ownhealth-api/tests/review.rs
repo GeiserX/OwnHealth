@@ -469,6 +469,67 @@ async fn bulk_approval_retries_when_the_document_moves_to_another_profile() -> R
     Ok(())
 }
 
+/// Bulk approval locks every eligible candidate before it decides the first. A single decision that
+/// holds a later candidate then waits for nothing bulk holds: an accept takes locks of its own (a FHIR
+/// bundle's version lock), and holding those while waiting for the later candidate closes a cycle.
+#[tokio::test]
+async fn bulk_approval_locks_every_candidate_before_deciding_any() -> R {
+    use ownhealth_core::acceptance::Check;
+    use ownhealth_core::review::{self, CandidateIn};
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let (doc, boxes) = lab_document(&mut tx, &a, "alex").await?;
+    let run = review::create_extraction_run(&mut tx, doc, "rules:test", "1", b"x", None, None).await?;
+    let mut queued = Vec::new();
+    for value in ["97", "98"] {
+        let r = review::submit_candidate(
+            &mut tx,
+            run,
+            &CandidateIn {
+                page_no: 1,
+                bbox: boxes[0],
+                cells: json!({}),
+                row_conf: 0.5,
+                observation: lane_i::obs(a.family.profile("alex"), value, json!({})),
+                checks: vec![Check::pass("loinc")],
+            },
+            "rules_text",
+            "matched",
+            0.95,
+            false,
+        )
+        .await?;
+        queued.push(r.review_item_id);
+    }
+    tx.commit().await?;
+    // A single decision holds the later candidate.
+    let mut single = a.rt.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from review_item where id = $1 for update")
+        .bind(queued[1])
+        .fetch_one(&mut *single)
+        .await?;
+    let approve = a.post("alex", "/review/bulk-accept", Some(json!({"document_id": doc})));
+    let check = async {
+        wait_for_review_lock(&a.rt.pool, holder, None).await?;
+        let decided: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks l join pg_stat_activity w on w.pid = l.pid \
+             where $1 = any(pg_blocking_pids(w.pid)) and l.locktype = 'relation' \
+             and l.relation = 'review_item'::regclass and l.mode = 'RowExclusiveLock')",
+        )
+        .bind(holder)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        single.commit().await?;
+        Ok::<_, anyhow::Error>(decided)
+    };
+    let (result, decided) = tokio::join!(approve, check);
+    assert!(!decided?, "bulk decided a candidate while it waited for another");
+    let (status, answer) = result?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, json!({"accepted": queued}));
+    Ok(())
+}
+
 /// Carmen's connection to her hospital.
 async fn carmen_source(a: &App) -> anyhow::Result<Uuid> {
     let fam = &a.family;
@@ -2800,12 +2861,19 @@ async fn review_lock_order_agent_accept_exhausted_retries_returns_conflict() -> 
         for (index, next) in documents[1..].iter().enumerate() {
             let (tx, holder) = held.take().expect("the current document is locked");
             wait_for_review_lock(&a.rt.pool, holder, None).await?;
+            // Acceptance must not hold the proposal while it waits for the document. A bounded
+            // update fails the test if it does, instead of waiting on a cycle PostgreSQL cannot see.
+            let mut refresh = a.rt.pool.begin().await?;
+            sqlx::query("set local lock_timeout = '2s'")
+                .execute(&mut *refresh)
+                .await?;
             sqlx::query("update review_item set document_id = $2, payload = $3 where id = $1")
                 .bind(item)
                 .bind(next)
                 .bind(grounded_proposal(profile, *next))
-                .execute(&a.rt.pool)
+                .execute(&mut *refresh)
                 .await?;
+            refresh.commit().await?;
             if index < 2 {
                 held = Some(lock(*next).await?);
             }
