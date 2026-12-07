@@ -113,8 +113,9 @@ jobs:
 
   # Positive controls for shared relatives from files (docs/design/shared-ancestor-sources.md 10.6):
   # OWNHEALTH_MUTANT swaps in one broken part (the resolver reads it, the tests replace the
-  # eligibility view), and the job passes only if the family tests catch every mutant. The same
-  # tests pass with no mutant in the server job above.
+  # eligibility view). The job passes only if both family test targets pass with no mutant and, for
+  # every mutant, one of the tests named for it in scripts/family-mutants.sh fails while the database
+  # canary passes in both targets. A build or database failure catches nothing.
   family-model-mutants:
     runs-on: ubuntu-latest
     services:
@@ -151,27 +152,9 @@ jobs:
         working-directory: .
         run: bash scripts/fetch-pdfium.sh linux-x64
       - run: mkdir -p static
-      - name: Every mutant turns a family test red
+      - name: Every mutant turns a named family test red
         shell: bash
-        run: |
-          run() {
-            cargo test --locked -p ownhealth-ingest-structured --test shared_family --no-fail-fast "$@" &&
-              cargo test --locked -p ownhealth-api --test family_fhir --no-fail-fast "$@"
-          }
-          run --no-run
-          survived=()
-          for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10; do
-            # with a mutant, the first target that goes red is enough
-            if OWNHEALTH_MUTANT=$m run > "/tmp/$m.log" 2>&1; then
-              survived+=("$m")
-            else
-              echo "$m caught by: $(grep -E '^test .* FAILED$' "/tmp/$m.log" | awk '{print $2}' | sort -u | tr '\n' ' ')"
-            fi
-          done
-          if (( ${#survived[@]} )); then
-            echo "::error::Mutants no family test caught: ${survived[*]}"
-            exit 1
-          fi
+        run: bash ../scripts/family-mutants.sh
 
   # The OCR engine (v0.2): the `ocr` feature links ONNX Runtime, so it gets its own lints, and the
   # real engine runs on the pinned models (scripts/fetch-ocr-models.sh, cached by their sums): the
