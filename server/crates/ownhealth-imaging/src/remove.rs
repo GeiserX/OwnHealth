@@ -19,6 +19,8 @@
 //! then any review items (in id order when removing several). A close reads the other
 //! held items under the upload lock to decide if any still wait.
 
+use std::collections::HashSet;
+
 use futures::future::BoxFuture;
 use ownhealth_auth::household::{held_by, still_referenced};
 use ownhealth_core::blobs::{BlobOwner, removal_lock, sha256_hex_to_bytes};
@@ -68,10 +70,10 @@ async fn remove_except(
     close_open: bool,
     own_job: Option<i64>,
 ) -> Result<Removal> {
-    let expected_open = if close_open {
-        open_items(&mut *conn, import_id).await?
+    let expected_open: HashSet<Uuid> = if close_open {
+        open_items(&mut *conn, import_id).await?.into_iter().collect()
     } else {
-        Vec::new()
+        HashSet::new()
     };
     let Some(upload) = lock_imaging_import(conn, import_id).await? else {
         return Ok(Removal::Gone);

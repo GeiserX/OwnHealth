@@ -1317,6 +1317,11 @@ pub async fn assign_document(
     if doc.profile_id == Some(profile_id) {
         return Ok(None);
     }
+    // Take the destination's blob lock before the owner changes and before looking for a copy there.
+    // An approval of the same bytes holds this lock while it files them, so it either commits first
+    // and this move sees its document, or waits for this move and finds the moved one.
+    let sha = hex::encode(&doc.blob_sha256);
+    ownhealth_core::documents::lock_blob(&mut *conn, profile_id, &sha, true).await?;
     let clash: Option<i32> =
         sqlx::query_scalar("select 1 from document where profile_id = $1 and blob_sha256 = $2 and id <> $3")
             .bind(profile_id)

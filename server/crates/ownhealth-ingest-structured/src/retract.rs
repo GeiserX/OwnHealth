@@ -37,6 +37,17 @@ pub fn retract_document_facts<'c>(
         lock_export_of(&mut *conn, document_id).await?;
         let mut observations: Vec<Value> = Vec::new();
         let mut records = Map::new();
+        // A child can sit on another profile once it moved. Lock each child's profile and row first,
+        // as profile deletion does, before the update below takes the child rows.
+        let active: Vec<Uuid> = sqlx::query_scalar(
+            "select id from document where flags->>'parent_document' = $1 and status = 'active' order by id",
+        )
+        .bind(document_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for child in active {
+            lock_export_of(&mut *conn, child).await?;
+        }
         let children: Vec<Uuid> = sqlx::query_scalar(
             "update document set status = 'retracted', status_reason = $2 where flags->>'parent_document' = $1 \
              and status = 'active' returning id",

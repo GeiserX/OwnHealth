@@ -299,11 +299,52 @@ async fn review_lock_order_source_delete_and_profile_delete() -> Result<()> {
     Ok(())
 }
 
+/// A source's locks keep its profile alive without holding off the profile's ordinary writers. A
+/// disconnect holds them through the vendor's revocation request.
+#[tokio::test]
+async fn review_lock_order_a_locked_source_lets_profile_writers_go_on() -> Result<()> {
+    let f = Fixture::new().await?;
+    let mut conn = f.db.pool.acquire().await?;
+    let source = create_source(
+        &mut conn,
+        &NewSource {
+            profile_id: Some(f.profile()),
+            ..NewSource::new(f.family.household_id, "folder", "Scans")
+        },
+    )
+    .await?;
+    let (mut held, _) = transaction(&f.db.pool).await?;
+    assert!(ownhealth_core::sources::lock_source_for_change(&mut held, source, None).await?);
+    let (mut writer, _) = transaction(&f.db.pool).await?;
+    sqlx::query("select id from profile where id = $1 for no key update nowait")
+        .bind(f.profile())
+        .execute(&mut *writer)
+        .await
+        .context("a profile writer waited for a source lock")?;
+    writer.rollback().await?;
+    let deleting = sqlx::query("select id from profile where id = $1 for update nowait")
+        .bind(f.profile())
+        .execute(&mut *conn)
+        .await;
+    assert!(deleting.is_err(), "profile deletion did not wait for the source lock");
+    held.rollback().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn review_lock_order_study_restore_and_profile_delete() -> Result<()> {
     let f = Fixture::new().await?;
-    let document = f.document().await?;
+    // The report is uploaded again on Sam's profile. Its study is on Alex's profile, which is
+    // being deleted with the study row already locked.
+    let sam = f.family.profile("sam");
+    let sha = "ef".repeat(32);
     let mut conn = f.db.pool.acquire().await?;
+    let document = documents::create_document(
+        &mut conn,
+        &NewDocument::upload(f.family.household_id, Some(sam), &sha, "application/pdf", 0),
+    )
+    .await?
+    .id;
     let src = create_src(
         &mut conn,
         &SrcIn {
@@ -318,19 +359,262 @@ async fn review_lock_order_study_restore_and_profile_delete() -> Result<()> {
     )
     .bind(f.profile()).bind(document).bind(documents::RETRACTED_WITH_DOCUMENT).bind(&src)
     .fetch_one(&mut *conn).await?;
+    drop(conn);
     let (mut tx, pid) = f.deleting().await?;
     sqlx::query("select id from imaging_study where id = $1 for update")
         .bind(study)
         .execute(&mut *tx)
         .await?;
+    let principal = Principal::session(f.family.user("alex"), f.family.household_id);
+    // The upload route: lock the profiles its reports link, then restore under those locks.
     let restore = async {
         let mut tx = f.db.pool.begin().await?;
-        let profiles = documents::retracted_study_profiles(&mut tx, document).await?;
+        let locked = ownhealth_core::review_locks::lock_upload_profiles(&mut tx, sam, &[sha.as_str()]).await?;
+        let complete = ownhealth_api::routes::documents::restore_studies(&mut tx, &principal, document, &locked)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         tx.commit().await?;
-        Ok::<_, anyhow::Error>(profiles)
+        Ok::<_, anyhow::Error>((locked, complete))
     };
     let (restored, deleted) = tokio::join!(restore, delete_after_wait(&f, tx, pid));
     deleted.with_context(|| format!("study restore returned {restored:?}"))?;
-    assert!(restored?.is_empty());
+    let (locked, complete) = restored?;
+    assert!(complete);
+    assert!(!locked.contains(&f.profile()), "{locked:?}");
+    let restored: i64 = sqlx::query_scalar("select count(*) from imaging_study where status <> 'retracted'")
+        .fetch_one(&f.db.pool)
+        .await?;
+    assert_eq!(restored, 0);
+    Ok(())
+}
+
+/// An upload locks the documents it holds for its files, in one order, before it files or restores
+/// any. A retraction of one of them waits for the upload. A second upload of the same reports could
+/// otherwise reactivate the retracted one and wait for another the first upload reactivated, while
+/// the first waits for it to restore its studies.
+#[tokio::test]
+async fn review_lock_order_upload_locks_its_documents_before_filing() -> Result<()> {
+    use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
+    let f = Fixture::new().await?;
+    let (active, retracted) = ("a1".repeat(32), "b2".repeat(32));
+    let mut conn = f.db.pool.acquire().await?;
+    let mut ids = Vec::new();
+    for sha in [&active, &retracted] {
+        let upload = NewDocument::upload(f.family.household_id, Some(f.profile()), sha, "application/pdf", 0);
+        ids.push(documents::create_document(&mut conn, &upload).await?.id);
+    }
+    sqlx::query("update document set status = 'retracted', status_reason = 'Wrong file' where id = $1")
+        .bind(ids[1])
+        .execute(&mut *conn)
+        .await?;
+    drop(conn);
+    // The multipart order is not the hash order; the answer keeps the multipart order.
+    let stored: Vec<StoredFile> = [&retracted, &active]
+        .into_iter()
+        .map(|sha| StoredFile {
+            filename: format!("{}.pdf", &sha[..2]),
+            sha256: sha.clone(),
+            size: 0,
+        })
+        .collect();
+    let hashes: Vec<&str> = stored.iter().map(|file| file.sha256.as_str()).collect();
+    let principal = Principal::session(f.family.user("alex"), f.family.household_id);
+    let (mut upload, upload_pid) = transaction(&f.db.pool).await?;
+    let locked = ownhealth_core::review_locks::lock_upload_profiles(&mut upload, f.profile(), &hashes).await?;
+    let filed = dispatch_classified_upload_in_zone(
+        &mut upload,
+        f.family.household_id,
+        f.profile(),
+        &stored,
+        &["pdf", "pdf"],
+        None,
+    )
+    .await?;
+    let order: Vec<&str> = filed["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["sha256"].as_str())
+        .collect();
+    assert_eq!(order, hashes);
+    let retraction = async {
+        let (mut tx, _) = transaction(&f.db.pool).await?;
+        ownhealth_api::routes::documents::retract_document(&mut tx, &principal, ids[0], "Wrong file")
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let restore = async {
+        wait_for_lock(&f.db.pool, upload_pid)
+            .await
+            .context("the retraction did not wait for the upload")?;
+        for document in [ids[1], ids[0]] {
+            let complete =
+                ownhealth_api::routes::documents::restore_studies(&mut upload, &principal, document, &locked)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            anyhow::ensure!(complete);
+        }
+        upload.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (retracted, restored) = tokio::join!(retraction, restore);
+    restored?;
+    retracted?;
+    let statuses: Vec<String> =
+        sqlx::query_scalar("select status from document where id = any($1) order by id = $2 desc")
+            .bind(&ids)
+            .bind(ids[0])
+            .fetch_all(&f.db.pool)
+            .await?;
+    assert_eq!(statuses, ["retracted", "active"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_lock_order_document_move_and_approval_of_the_same_bytes() -> Result<()> {
+    let f = Fixture::new().await?;
+    let sam = f.family.profile("sam");
+    let sha = "cd".repeat(32);
+    let upload = |profile| NewDocument::upload(f.family.household_id, Some(profile), &sha, "application/pdf", 0);
+    let mut conn = f.db.pool.acquire().await?;
+    let document = documents::create_document(&mut conn, &upload(sam)).await?.id;
+    drop(conn);
+    // An approval holds Alex's blob lock for these bytes while it files them.
+    let (mut approval, approval_pid) = transaction(&f.db.pool).await?;
+    documents::lock_blob(&mut approval, f.profile(), &sha, false).await?;
+    let moving = async {
+        let mut tx = f.db.pool.begin().await?;
+        let moved = ownhealth_ingest_pdf::assign_document(
+            &mut tx,
+            &f.jobs.blobs,
+            document,
+            f.profile(),
+            f.family.user("alex"),
+            None,
+        )
+        .await;
+        if moved.is_ok() {
+            tx.commit().await?;
+        }
+        Ok::<_, anyhow::Error>(moved)
+    };
+    let approving = async {
+        wait_for_lock(&f.db.pool, approval_pid).await?;
+        // The move waits for the lock. The approval's document for the same bytes goes in now.
+        let filed = documents::create_document(&mut approval, &upload(f.profile()))
+            .await?
+            .id;
+        approval.commit().await?;
+        Ok::<_, anyhow::Error>(filed)
+    };
+    let (moved, approved) = tokio::join!(moving, approving);
+    let filed = approved.with_context(|| format!("move returned {moved:?}"))?;
+    let error = moved?.expect_err("the move found no copy of the bytes on the destination");
+    assert!(
+        matches!(&error, ownhealth_core::Error::Review(message) if message.contains("already holds")),
+        "{error:?}"
+    );
+    let owners: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as("select id, profile_id from document order by id")
+        .fetch_all(&f.db.pool)
+        .await?;
+    let mut expected = vec![(document, Some(sam)), (filed, Some(f.profile()))];
+    expected.sort();
+    assert_eq!(owners, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_lock_order_export_retraction_and_deletion_of_a_moved_child() -> Result<()> {
+    let f = Fixture::new().await?;
+    let sam = f.family.profile("sam");
+    let mut conn = f.db.pool.acquire().await?;
+    let export = documents::create_document(
+        &mut conn,
+        &NewDocument::upload(f.family.household_id, Some(sam), &"a1".repeat(32), "application/zip", 0),
+    )
+    .await?
+    .id;
+    // An ECG of the export keeps its parent link after it moved to Alex's profile.
+    let ecg = documents::create_document(
+        &mut conn,
+        &NewDocument::upload(
+            f.family.household_id,
+            Some(f.profile()),
+            &"a2".repeat(32),
+            "text/csv",
+            0,
+        ),
+    )
+    .await?
+    .id;
+    sqlx::query("update document set flags = flags || jsonb_build_object('parent_document', $1::text) where id = $2")
+        .bind(export.to_string())
+        .bind(ecg)
+        .execute(&mut *conn)
+        .await?;
+    drop(conn);
+    let (tx, pid) = f.deleting().await?;
+    let principal = Principal::session(f.family.user("alex"), f.family.household_id);
+    let (retracting, _) = transaction(&f.db.pool).await?;
+    let (retracted, deleted) = tokio::join!(retract(retracting, &principal, export), delete_after_wait(&f, tx, pid));
+    deleted.with_context(|| format!("export retraction returned {retracted:?}"))?;
+    retracted?;
+    let status: String = sqlx::query_scalar("select status from document where id = $1")
+        .bind(export)
+        .fetch_one(&f.db.pool)
+        .await?;
+    assert_eq!(status, "retracted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_lock_order_ocr_backfill_reads_pages_added_while_it_waited() -> Result<()> {
+    let f = Fixture::new().await?;
+    let document = f.document().await?;
+    let mut conn = f.db.pool.acquire().await?;
+    let item = create_item(
+        &mut conn,
+        &ReviewItemIn {
+            kind: "pending_document".into(),
+            profile_id: Some(f.profile()),
+            document_id: Some(document),
+            payload: json!({"why": "no_text_layer", "pages": [1]}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    drop(conn);
+    // Another import holds the document while it adds page 2 to the open item.
+    let (mut adding, pid) = transaction(&f.db.pool).await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(document)
+        .execute(&mut *adding)
+        .await?;
+    sqlx::query("update review_item set payload = jsonb_set(payload, '{pages}', '[1, 2]') where id = $1")
+        .bind(item)
+        .execute(&mut *adding)
+        .await?;
+    let add = async {
+        wait_for_lock(&f.db.pool, pid).await?;
+        adding.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (backfill, added) = tokio::join!(ownhealth_ocr::job::backfill(&f.db.pool), add);
+    added.with_context(|| format!("OCR backfill returned {backfill:?}"))?;
+    assert_eq!(backfill?, 1);
+    let pages: Value = sqlx::query_scalar("select payload->'pages' from job where kind = 'ocr'")
+        .fetch_one(&f.db.pool)
+        .await?;
+    let status: String = sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&f.db.pool)
+        .await?;
+    assert!(
+        pages == json!([1, 2]) || status == "open",
+        "the item was dismissed with page 2 never queued: pages {pages}, item {status}"
+    );
+    assert_eq!(pages, json!([1, 2]));
     Ok(())
 }
