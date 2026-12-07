@@ -4200,22 +4200,29 @@ async fn lucia_link(a: &App) -> anyhow::Result<Value> {
 
 /// A FHIR file of a shared relative on `profile`: Tomás, tagged, who died in `died`.
 async fn upload_tomas(a: &App, profile: Uuid, version: &str, died: &str) -> anyhow::Result<Uuid> {
+    let tomas = json!({"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas", "resource": {
+        "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+        "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
+        "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+        "meta": {"versionId": version, "tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}});
+    upload_relatives(a, profile, vec![tomas]).await
+}
+
+/// A FHIR file on `profile` with its Patient and the `relatives` entries.
+async fn upload_relatives(a: &App, profile: Uuid, relatives: Vec<Value>) -> anyhow::Result<Uuid> {
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::documents::{NewDocument, create_document};
     let mut c = a.db.pool.acquire().await?;
     let person = ownhealth_core::access::get_profile(&mut c, profile)
         .await?
         .expect("profile");
-    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": Uuid::new_v4().to_string(), "entry": [
+    let mut entry = vec![json!(
         {"resource": {"resourceType": "Patient", "id": "subject", "name": [{"text": person.display_name}],
             "birthDate": person.birth_date,
-            "identifier": [{"system": "urn:synthetic-register", "value": "synthetic-preview"}]}},
-        {"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas", "resource": {
-            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
-            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
-            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
-            "meta": {"versionId": version, "tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}}
-    ]});
+            "identifier": [{"system": "urn:synthetic-register", "value": "synthetic-preview"}]}})];
+    entry.extend(relatives);
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": Uuid::new_v4().to_string(),
+        "entry": entry});
     let bytes = serde_json::to_vec(&bundle)?;
     let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
     let doc = create_document(
@@ -4459,6 +4466,74 @@ async fn a_file_move_waits_for_the_history_head_before_its_other_locks() -> R {
     holder.rollback().await?;
     let (status, body) = mover.await??;
     assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+/// Round 3 of the #305 review, finding 4: a move that found its file untracked and took no history
+/// head starts over with the head first when a first family import adds the file's placements
+/// before the move holds its locks. It lets go of the profiles and the file and waits on the head
+/// holding none of them, as a retraction does.
+#[tokio::test]
+async fn a_file_tracked_while_its_move_locks_puts_the_head_first() -> R {
+    use ownhealth_core::testing::{arm, disarm};
+    const POINT: &str = "family.document_event.untracked";
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    // a family file with no relative yet: no placement, so the move takes no head
+    let doc = upload_relatives(&a, alex, Vec::new()).await?;
+    let mut c = a.db.pool.acquire().await?;
+    assert!(
+        !family::intake::tracked(&mut c, doc).await?,
+        "positive control: the file starts untracked"
+    );
+    let secret = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+
+    let point = arm(POINT, doc);
+    let rt = a.rt.clone();
+    let uri = format!("/documents/{doc}/assign");
+    let mover =
+        tokio::spawn(
+            async move { send_with_secret(rt, secret, "POST", &uri, Some(json!({"profile": "lucia"}))).await },
+        );
+    point.arrived.notified().await;
+    disarm(POINT, doc);
+    // the first family import commits the file's placement meanwhile
+    sqlx::query(
+        "insert into family_document_placement (document_id, generation, household_id, profile_id, opened_in)
+         select id, 1, household_id, profile_id, 1 from document where id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *c)
+    .await?;
+    // a family write holds the head
+    let mut holder = a.db.pool.begin().await?;
+    ownhealth_core::family::shared::lock_history(&mut holder, a.family.household_id).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    point.resume.notify_one();
+    wait_for_any_lock_wait(&a.db.pool, pid).await?;
+    // the move waits on the head and holds nothing a family write would wait for
+    for (table, id) in [("profile", alex), ("profile", lucia), ("document", doc)] {
+        let mut probe = a.db.pool.begin().await?;
+        let free = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select 1 from {table} where id = $1 for update nowait"
+        )))
+        .bind(id)
+        .execute(&mut *probe)
+        .await;
+        assert!(free.is_ok(), "{table} {id} is locked: {free:?}");
+        probe.rollback().await?;
+    }
+    holder.rollback().await?;
+    let (status, body) = mover.await??;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(owner, Some(lucia));
     Ok(())
 }
 
