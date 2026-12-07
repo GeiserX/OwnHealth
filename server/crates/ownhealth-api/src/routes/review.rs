@@ -30,7 +30,7 @@ use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document,
-    opens_review_documents, shows_household_items, visible,
+    household_item_shows, opens_review_documents, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -92,9 +92,13 @@ fn item_out(item: &ReviewItem) -> R<Value> {
     {
         src.shift_remove("fhir_bundle_key");
     }
-    // a shared-relative item never names a target: the preview lists the ones the reader sees
+    // a shared-relative item never names a target: the preview lists the ones the reader sees, and
+    // what an approval wrote shows only in that approval's own answer (round 2, finding 2)
     if let Some(payload) = out.get_mut("payload") {
         intake::public_payload(&item.kind, payload);
+    }
+    if intake::is_family_kind(&item.kind) {
+        out.insert("result_ids".into(), Value::Null);
     }
     // v0.2: the documents the proposing token read before the proposal; only on items that have them,
     // so the 0.2.0 item shape is unchanged everywhere else
@@ -170,15 +174,22 @@ fn cannot_review(perm: &Permission) -> Fail {
 }
 
 async fn review_permission(conn: &mut PgConnection, principal: &Principal, profile_id: Uuid) -> R<Permission> {
-    let perm = match effective_permission(conn, principal, profile_id).await {
-        Ok(p) => p,
-        Err(Error::AccessDenied { .. }) => return Err(no_item()),
-        Err(e) => return Err(e.into()),
-    };
+    let perm = profile_permission(conn, principal, profile_id).await?;
     if !perm.can("review") {
         return Err(cannot_review(&perm));
     }
     Ok(perm)
+}
+
+/// The caller's permission on `profile_id`, with no role check: an item checks what it shows first,
+/// so a hidden item answers as a missing one whatever the caller's role (#305 review round 2,
+/// finding 8).
+async fn profile_permission(conn: &mut PgConnection, principal: &Principal, profile_id: Uuid) -> R<Permission> {
+    match effective_permission(conn, principal, profile_id).await {
+        Ok(p) => Ok(p),
+        Err(Error::AccessDenied { .. }) => Err(no_item()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -199,16 +210,20 @@ async fn check(
     let Some(profile_id) = item.profile_id else {
         if item.kind == ownhealth_imaging::import::REVIEW_KIND
             || item.household_id != principal.household_id
-            || !shows_household_items(&accessible_profiles(&mut *conn, principal).await?)
+            || !household_item_shows(&item, shows_household_items(&accessible_profiles(&mut *conn, principal).await?))
         {
             return Err(no_item());
         }
         return Ok(item);
     };
-    let perm = review_permission(conn, principal, profile_id).await?;
+    // what the item shows comes before the role: a hidden item and a missing one answer alike
+    let perm = profile_permission(conn, principal, profile_id).await?;
     let allow_detach_receipt = !matches!(access, ReviewAccess::Change);
     if !visible(&item, &perm) || !opens_review_documents(conn, &item, &perm, allow_detach_receipt).await? {
         return Err(no_item());
+    }
+    if !perm.can("review") {
+        return Err(cannot_review(&perm));
     }
     let own = perm.own_only();
     if !matches!(access, ReviewAccess::Read) {
@@ -314,7 +329,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                 break;
             }
             let show = match i.profile_id {
-                None => shows_household_items(counted.iter().copied()),
+                None => household_item_shows(&i, shows_household_items(counted.iter().copied())),
                 Some(pid) => match by_profile.get(&pid) {
                     Some(p) => visible(&i, p) && opens_document(&mut tx, &i, p).await?,
                     None => false,
@@ -451,8 +466,13 @@ async fn accept(
     };
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
-    // the history head before every profile and document lock below (#305 review, finding 9)
+    // the history head before every profile and document lock below (#305 review, finding 9), and
+    // the caller's right to the item before the head: a hidden item answers as a missing one, with
+    // no wait behind another writer (round 2, finding 8). The check runs again under the locks.
     if let Some(item) = &found {
+        if intake::is_family_kind(&item.kind) {
+            check(&mut tx, principal, Some(item.clone()), ReviewAccess::Accept).await?;
+        }
         review::lock_family_history(&mut tx, item).await?;
     }
     let mut found = if let Some(item) = &found
