@@ -687,10 +687,30 @@ fn family_history_profile(item: &ReviewItem) -> Option<Uuid> {
     })
 }
 
-/// Lock the household history head an accept of `item` may write, before any profile, document or
-/// item lock (section 5.7). A conflict item may name no profile; it locks its household's head.
-/// The REST accept route and [`accept`] both take it first (#305 review, finding 9).
-pub async fn lock_family_history(conn: &mut PgConnection, item: &ReviewItem) -> Result<()> {
+/// Proof that the caller of an accept may act on its item. [`lock_family_history`] takes one, so
+/// nobody waits on a household's history head before that check has run: a caller without access
+/// gets their answer at once, as for an unknown id, and learns nothing from the wait (#305 review
+/// round 3, finding 1). The REST accept route makes it from its caller check, for every kind.
+#[must_use]
+pub struct Cleared<'a>(&'a ReviewItem);
+
+impl<'a> Cleared<'a> {
+    /// The proof for `item`, made by a caller check that has just passed for it, and nowhere else.
+    pub fn checked(item: &'a ReviewItem) -> Self {
+        Cleared(item)
+    }
+}
+
+/// Lock the household history head an accept of the cleared item may write, before any profile,
+/// document or item lock (section 5.7). A conflict item may name no profile; it locks its
+/// household's head. The REST accept route and [`accept`] both take it first (#305 review,
+/// finding 9).
+pub async fn lock_family_history(conn: &mut PgConnection, cleared: &Cleared<'_>) -> Result<()> {
+    lock_history_for(conn, cleared.0).await
+}
+
+/// [`lock_family_history`] for the callers of [`accept`], which check the caller before they call.
+async fn lock_history_for(conn: &mut PgConnection, item: &ReviewItem) -> Result<()> {
     if let Some(profile_id) = family_history_profile(item) {
         crate::family::shared::lock_history_of_profile(conn, profile_id).await?;
     } else if item.kind == crate::family::intake::CONFLICT
@@ -709,7 +729,7 @@ async fn accept_in(
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
     if let Some(existing) = get_item(&mut *conn, item_id).await? {
-        lock_family_history(&mut *conn, &existing).await?;
+        lock_history_for(&mut *conn, &existing).await?;
         if let Some(profile_id) = family_approval_profile(&existing) {
             if !crate::access::lock_profile_for_update(&mut *conn, profile_id).await? {
                 return Err(Error::Review(format!("review item {item_id} not found")));

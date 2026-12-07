@@ -4461,3 +4461,68 @@ async fn a_file_move_waits_for_the_history_head_before_its_other_locks() -> R {
     assert_eq!(status, StatusCode::OK, "{body}");
     Ok(())
 }
+
+/// Round 3 of the #305 review, finding 1: an accept checks its caller before it waits on the
+/// household's history head, for every kind that takes the head. A caller from another household
+/// gets the answer an unknown id gets, at once, while a family write holds the head.
+#[tokio::test]
+async fn an_accept_checks_its_caller_before_the_history_head_whatever_the_kind() -> R {
+    use ownhealth_core::documents::import_transfer;
+    use ownhealth_core::review::{self, ReviewItemIn};
+    use std::time::Duration;
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut c = a.db.pool.acquire().await?;
+    let other = create_rivera_family(&mut c, &format!("Other {}", ownhealth_core::ids::token_hex(3))).await?;
+    let outsider = create_session(&mut c, other.user("alex"), None, None, "passkey").await?;
+    let member = json!({"projection": "family_member"});
+    let kinds = [
+        ("fhir_unmapped", member, None),
+        (ownhealth_core::gedcom::KIND, json!({}), None),
+        ("agent_proposal", json!({}), None),
+        (review::MCP_CHANGE_KIND, json!({}), None),
+        (review::MCP_CHANGE_KIND, json!({}), Some(import_transfer::REF_TABLE)),
+        ("document_identity", json!({}), None),
+    ];
+    let mut items = Vec::new();
+    for (kind, payload, ref_table) in kinds {
+        let item = ReviewItemIn {
+            kind: kind.into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(alex),
+            payload,
+            ref_table: ref_table.map(Into::into),
+            ..ReviewItemIn::default()
+        };
+        items.push((kind, review::create_item(&mut c, &item).await?));
+    }
+    drop(c);
+
+    let mut holder = a.db.pool.begin().await?;
+    ownhealth_core::family::shared::lock_history(&mut holder, a.family.household_id).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    let accept = |secret: String, id: Uuid| {
+        let rt = a.rt.clone();
+        async move { send_with_secret(rt, secret, "POST", &format!("/review/{id}/accept"), Some(json!({}))).await }
+    };
+    let at_once = Duration::from_secs(3);
+    let missing = tokio::time::timeout(at_once, accept(outsider.clone(), Uuid::new_v4())).await??;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND, "{}", missing.1);
+    for (kind, id) in &items {
+        let got = tokio::time::timeout(at_once, accept(outsider.clone(), *id))
+            .await
+            .map_err(|_| anyhow::anyhow!("{kind}: the outsider waited on the history head"))??;
+        assert_eq!(got, missing, "{kind}");
+    }
+    // positive control: Alex, who may accept the first item, waits on the head
+    let mut c = a.rt.pool.acquire().await?;
+    let owner = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    drop(c);
+    let waiter = tokio::spawn(accept(owner, items[0].1));
+    wait_for_any_lock_wait(&a.db.pool, pid).await?;
+    holder.rollback().await?;
+    tokio::time::timeout(Duration::from_secs(10), waiter).await???;
+    Ok(())
+}

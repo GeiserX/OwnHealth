@@ -253,6 +253,35 @@ async fn check(
     Ok(item)
 }
 
+/// Whether `item` asks to approve a staged upload, which `import_transfer::approve` checks itself.
+fn is_transfer(item: &ReviewItem) -> bool {
+    item.kind == review::MCP_CHANGE_KIND
+        && item.ref_table.as_deref() == Some(ownhealth_core::documents::import_transfer::REF_TABLE)
+}
+
+/// The caller's right to accept `item`, checked before its household history head is locked, for
+/// every kind: a caller without it gets the answer an unknown id gets (or the role's 403 the route
+/// gives anyway) at once, never after a wait behind another writer that would tell the item exists
+/// (#305 review round 3, finding 1). The history lock takes the proof this returns, so no kind
+/// reaches the head unchecked. Every check runs again under the locks.
+async fn clear<'a>(conn: &mut PgConnection, principal: &Principal, item: &'a ReviewItem) -> R<review::Cleared<'a>> {
+    if is_transfer(item) {
+        // what `import_transfer::approve` asks, read without its locks: anyone it refuses gets a 404
+        let profile_id = item.profile_id.ok_or_else(no_item)?;
+        let perm = profile_permission(conn, principal, profile_id).await?.own_only();
+        if principal.token_id.is_some()
+            || !perm.can("review")
+            || !perm.can("import")
+            || !review::shows_mcp_change(item, &perm)
+        {
+            return Err(no_item());
+        }
+    } else {
+        check(conn, principal, Some(item.clone()), ReviewAccess::Accept).await?;
+    }
+    Ok(review::Cleared::checked(item))
+}
+
 /// The document a decision reads rows from, when the caller may change it: `action` on its profile and
 /// the document's scope on the caller's own grant, since emergency access only reads. A single accept
 /// and a bulk accept both check it, so neither takes a row from a document the other refuses.
@@ -480,13 +509,10 @@ async fn accept(
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
     // the history head before every profile and document lock below (#305 review, finding 9), and
-    // the caller's right to the item before the head: a hidden item answers as a missing one, with
-    // no wait behind another writer (round 2, finding 8). The check runs again under the locks.
+    // the caller's right to the item before the head, whatever its kind (round 3, finding 1)
     if let Some(item) = &found {
-        if intake::is_family_kind(&item.kind) {
-            check(&mut tx, principal, Some(item.clone()), ReviewAccess::Accept).await?;
-        }
-        review::lock_family_history(&mut tx, item).await?;
+        let cleared = clear(&mut tx, principal, item).await?;
+        review::lock_family_history(&mut tx, &cleared).await?;
     }
     let mut found = if let Some(item) = &found
         && item.kind == "agent_proposal"
@@ -610,10 +636,7 @@ async fn accept(
     }
     use ownhealth_core::documents::import_transfer;
     let is_mcp_change = found.as_ref().is_some_and(|item| item.kind == review::MCP_CHANGE_KIND);
-    let is_transfer = is_mcp_change
-        && found
-            .as_ref()
-            .is_some_and(|item| item.ref_table.as_deref() == Some(import_transfer::REF_TABLE));
+    let is_transfer = found.as_ref().is_some_and(is_transfer);
     // Lock the profile (in the mode the mutation needs) and then the proposal row before running
     // the approval-specific document check, so overlapping approvals read the committed status and
     // preserve the detach receipt without deadlocking against profile deletion.
