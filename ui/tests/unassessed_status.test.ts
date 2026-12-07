@@ -32,6 +32,8 @@ test('StatusChip, overview, biomarkers, and DrugCheckCard route marker status th
 	assert.match(bio, /<StatusChip status=\{statusOf\.get\(g\.latest\.alias_group\)!\} hasData=\{true\} \/>/);
 	assert.match(bio, /<StatusChip status=\{marker\.status\} hasData=\{true\} \/>/);
 	assert.match(bio, /statusLabelKey\(m\.status,\s*true\)/);
+	// a measured latest value with no card marker, no status and no flag still reads Unassessed
+	assert.match(bio, /\{:else if last\.value != null\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/);
 
 	const drug = read('../src/lib/components/DrugCheckCard.svelte');
 	assert.match(drug, /<StatusChip status=\{l\.status\} hasData=\{l\.value != null\} \/>/);
