@@ -103,7 +103,7 @@ Full documentation: [geiserx.github.io/OwnHealth](https://geiserx.github.io/OwnH
 
 ## Support this project
 
-**Disclosure.** The links below are affiliate links. The maintainer may earn a commission if you sign up or buy through them, at no extra cost to you.
+**Disclosure.** The provider offers below use affiliate links. The maintainer may earn a commission if you sign up or buy through them, at no extra cost to you.
 
 - [10% off Dante Labs 30× whole-genome sequencing kits](https://dantelabs.com?via=owngenome) on your first order with `OWNGENOME` or `SERGIO`.
 - [20% off your first Hostinger VPS plan](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) with code `ZETQINFOOMAB`.
