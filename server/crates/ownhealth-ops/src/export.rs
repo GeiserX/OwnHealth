@@ -45,8 +45,11 @@ pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// break-glass contacts, requests and the owner's notices (v1.0: access control), and tables that only
 /// repeat the profile. MCP receipts and staged import transfers are tied to an access token.
 /// Staged bytes enter the profile record only through document intake. The profile archive
-/// includes cycle records in every lifecycle state.
-const SKIP_RAW: [&str; 16] = [
+/// includes cycle records in every lifecycle state. The shared-relative routing state (which stay of a
+/// file fed which household ancestor, and which ancestor a stream means) is household bookkeeping:
+/// it names other people and files that moved to other profiles, and nothing reads it back; the
+/// profile's relatives leave through the family files below (#305).
+const SKIP_RAW: [&str; 19] = [
     "imaging_import",
     "profile",
     "break_glass_contact",
@@ -63,6 +66,9 @@ const SKIP_RAW: [&str; 16] = [
     "shl",
     "source",
     "source_item",
+    "family_document_placement",
+    "family_publication",
+    "family_source_binding",
 ];
 /// These name the person `patient`, not `subject`.
 const PATIENT_FIELD: [&str; 3] = ["AllergyIntolerance", "FamilyMemberHistory", "Immunization"];
