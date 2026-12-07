@@ -5,6 +5,26 @@
 
 mod common;
 
+// Every assertion in this file carries the marker `scripts/family-mutants.sh` looks for: a mutant
+// counts as caught only when a named test fails on one of its assertions, never when its setup
+// returns an error (`?`) or panics elsewhere (#305 review round 2, finding 15).
+macro_rules! assert {
+    ($cond:expr $(,)?) => {
+        ::std::assert!($cond, "MUTANT-CAUGHT: {}", stringify!($cond))
+    };
+    ($cond:expr, $($arg:tt)+) => {
+        ::std::assert!($cond, "MUTANT-CAUGHT: {}", format_args!($($arg)+))
+    };
+}
+macro_rules! assert_eq {
+    ($a:expr, $b:expr $(,)?) => {
+        ::std::assert_eq!($a, $b, "MUTANT-CAUGHT")
+    };
+    ($a:expr, $b:expr, $($arg:tt)+) => {
+        ::std::assert_eq!($a, $b, "MUTANT-CAUGHT: {}", format_args!($($arg)+))
+    };
+}
+
 use common::{Env, JSON, R, family, store_doc};
 use ownhealth_core::Error;
 use ownhealth_core::demo::Family;
@@ -98,6 +118,10 @@ async fn upload(
     patient: Option<&str>,
     rels: &[Rel<'_>],
 ) -> anyhow::Result<(Uuid, ImportSummary)> {
+    // the negative control of the mutant gate: a broken fixture, which must never count as a kill
+    if std::env::var("OWNHEALTH_MUTANT").as_deref() == Ok("MF") {
+        anyhow::bail!("fixture mutant MF: the upload helper refuses");
+    }
     // a fresh Bundle.id makes every upload its own document, even with the same relatives
     let mut file = bundle(conn, fam, slug, patient, rels).await?;
     file["id"] = json!(Uuid::new_v4().to_string());

@@ -680,6 +680,16 @@ async fn a_held_fhir_update_of_a_shared_relative_is_refused() -> anyhow::Result<
 /// approves, and then a copy of version 1. After Sam's profile goes, Lucía still sees version 2.
 #[tokio::test]
 async fn deleting_the_first_accepter_keeps_each_versions_first_rank() -> anyhow::Result<()> {
+    // This test's assertions carry the marker `scripts/family-mutants.sh` requires (finding 15 of
+    // the #305 round-2 review): a setup error is never a kill.
+    macro_rules! assert_eq {
+        ($a:expr, $b:expr $(,)?) => {
+            ::std::assert_eq!($a, $b, "MUTANT-CAUGHT")
+        };
+        ($a:expr, $b:expr, $($arg:tt)+) => {
+            ::std::assert_eq!($a, $b, "MUTANT-CAUGHT: {}", format_args!($($arg)+))
+        };
+    }
     use ownhealth_core::blobs::BlobOwner;
     use ownhealth_core::family::intake;
     use serde_json::json;
