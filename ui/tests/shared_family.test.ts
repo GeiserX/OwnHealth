@@ -9,13 +9,16 @@ import { LANGS } from '../src/lib/i18n/langs.ts';
 import {
 	FAMILY_KINDS,
 	acceptEdits,
+	approvable,
+	conflictEdits,
 	defaultChoices,
 	defaultConflictChoices,
 	familyTitle,
 	fieldKey,
 	fieldValue,
 	isFamilyKind,
-	keepLocalEdits
+	keepLocalEdits,
+	latestOnly
 } from '../src/lib/logic/sharedFamily.ts';
 import type { FamilyPreview } from '../src/lib/api/types.ts';
 
@@ -59,8 +62,34 @@ test('an approval sends the choices, the digest seen and the chosen target', () 
 	assert.deepEqual(acceptEdits(preview, choices), { choices: { death: 'keep', notes: 'take' }, digest_seen: 'd1', ancestor_id: 'a1' });
 	// control: a preview with no target sends no ancestor_id, so the server refuses instead of guessing
 	assert.deepEqual(acceptEdits({ fields: [] }, {}), { choices: {} });
-	assert.deepEqual(keepLocalEdits(), { keep_local: true });
 	assert.deepEqual(defaultConflictChoices({ conflicts: [{ field: 'death', current: null, values: [1, 2] }] }), { death: 'keep' });
+});
+
+test('keep local and a conflict send the digest the reviewer saw, and nothing without one', () => {
+	assert.deepEqual(keepLocalEdits({ keep_digest: 'k1', unavailable: true }), { keep_local: true, digest_seen: 'k1' });
+	assert.equal(keepLocalEdits({ fields: [] }), null);
+	assert.equal(keepLocalEdits(null), null);
+	const conflict: FamilyPreview = { digest: 'c1', conflicts: [{ field: 'death', current: null, values: [1, 2] }] };
+	assert.deepEqual(conflictEdits(conflict, { death: { value: 2 } }), { choices: { death: { value: 2 } }, digest_seen: 'c1' });
+	assert.equal(conflictEdits({ conflicts: [] }, {}), null);
+});
+
+// #305 review, finding 15: preview A, select B, accept while B's preview loads; or A's reply lands
+// after B's. The approval must never send A's target and digest under B.
+test('an approval acts only on the newest preview of the selected target', () => {
+	const a: FamilyPreview = { ancestor_id: 'a', digest: 'da', fields: [] };
+	const b: FamilyPreview = { ancestor_id: 'b', digest: 'db', fields: [] };
+	assert.equal(approvable(a, undefined, false), a, 'the suggestion, loaded');
+	assert.equal(approvable(a, 'b', false), null, 'B selected, A shown');
+	assert.equal(approvable(a, 'b', true), null, 'B on its way');
+	assert.equal(approvable(b, 'b', true), null, 'a newer request is on its way');
+	assert.equal(approvable(b, 'b', false), b);
+	assert.equal(approvable({ ...b, unavailable: true }, 'b', false), null);
+	const requests = latestOnly();
+	const first = requests.start();
+	const second = requests.start();
+	assert.ok(!first(), 'the older reply is discarded');
+	assert.ok(second());
 });
 
 test('a family item names the relative the file names, and other kinds are not family kinds', () => {

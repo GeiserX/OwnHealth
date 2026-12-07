@@ -2621,6 +2621,7 @@ export const fr: Table = {
 	i2_fs_choose: "Choisis le proche partagé",
 	i2_fs_unnamed: "un proche que tu ne peux pas ouvrir",
 	i2_fs_unavailable: "Certains fichiers de ce proche ne te sont pas ouverts, donc les valeurs ne sont pas affichées.",
+	i2_fs_relinks: "Ce profil a délié ce proche. L'approuver le relie à nouveau.",
 	i2_fs_no_fields: "Rien ne change sur le proche partagé.",
 	i2_fs_age: "{n} ans",
 	i2_fs_f_display_name: "Nom",
