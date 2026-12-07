@@ -66,6 +66,7 @@ pub fn normalized_flag(interpretation: Option<&str>, printed_flag: Option<&str>)
 /// Whether the profile has a non-sensitive exact numeric reading in `group` (using the same
 /// `effective_group` rule as `load_points`) strictly before `(effective_at, recorded_at, id)` with
 /// the same `comparable_unit`. Matches `evaluate`'s `has_prior_exact` rule.
+#[allow(clippy::too_many_arguments)]
 pub async fn has_prior_comparable_exact(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -74,6 +75,7 @@ pub async fn has_prior_comparable_exact(
     recorded_at: DateTime<Utc>,
     id: Uuid,
     target_unit: Option<&str>,
+    allowed_categories: &[&str],
 ) -> Result<bool> {
     let pack = crate::load_pack()?;
     let codes: Vec<String> = pack
@@ -86,6 +88,7 @@ pub async fn has_prior_comparable_exact(
     let sql = format!(
         "select o.alias_group, o.loinc from observation o \
          where o.profile_id = $1 and {} \
+           and o.category = any($9) \
            and cardinality(o.sensitivity) = 0 \
            and (o.alias_group = $3 or o.loinc = any($4)) \
            and o.value_num is not null and o.value_cmp is null \
@@ -103,6 +106,7 @@ pub async fn has_prior_comparable_exact(
         .bind(recorded_at)
         .bind(id)
         .bind(target_unit)
+        .bind(allowed_categories)
         .fetch_all(&mut *conn)
         .await?;
     Ok(rows

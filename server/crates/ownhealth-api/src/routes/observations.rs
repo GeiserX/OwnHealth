@@ -1018,6 +1018,7 @@ async fn trend(
                 r.recorded_at,
                 r.id,
                 p_unit,
+                &cats,
             )
             .await?;
         }
