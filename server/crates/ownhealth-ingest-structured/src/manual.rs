@@ -298,8 +298,9 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
     } else if let Some(prev) = input.previous {
         let pr = prev.printed_ref_range.clone();
         let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
+        let received_bounds = normalize::has_fhir_bounds(&mut *conn, prev.id).await?;
         let age = normalize::age_at(birth_date, input.effective_at.date_naive());
-        let resolved = normalize::resolve_stored_range(prev, range_lang, unit, sex.as_deref(), age)?;
+        let resolved = normalize::resolve_stored_range(prev, range_lang, unit, sex.as_deref(), age, received_bounds)?;
         (
             resolved.range,
             pr,

@@ -1288,5 +1288,278 @@ async fn titre_on_shipped_titr_code_is_accepted_without_review() -> R {
             out.checks
         );
     }
+    assert_eq!(
+        ownhealth_normalize::tables::loinc_codes()
+            .get("5371-0")
+            .map(|c| c.scale.as_str()),
+        Some("Qn"),
+        "LOINC 5371-0 scale must be Qn"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repick_missing_sex_keeps_stored_bounds_and_surfaces_check() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation, get_observation};
+    use ownhealth_normalize::{RowIn, normalize_correction};
+
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let pid = f.profile("alex");
+    let doc_id = document(&mut tx, &f, b'9').await?;
+    sqlx::query("update document set language = 'es' where id = $1")
+        .bind(doc_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let committed = commit_observation(
+        &mut tx,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Leucocitos".into(),
+            printed_value: "2000".into(),
+            printed_unit: Some("/uL".into()),
+            printed_ref_range: Some("Hombres: <1.234\nMujeres: <2.234".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(2000)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: Some(Decimal::from(1234)),
+            ref_applies: Some(json!({"sex": "male"})),
+            specimen: None,
+            loinc: Some("6690-2".into()),
+            alias_group: "wbc".into(),
+            unit_ucum: Some("/uL".into()),
+            value_canonical: Some(Decimal::from(2)),
+            unit_canonical: Some("10*3/uL".into()),
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: when(),
+            document_id: Some(doc_id),
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(f.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    sqlx::query("update profile set sex_at_birth = null where id = $1")
+        .bind(pid)
+        .execute(&mut *tx)
+        .await?;
+
+    let changed = rederive(&mut tx, Some(pid), None).await?;
+    assert_eq!(changed, 0, "rederive must keep stored bounds and H when sex is unknown");
+    let after = get_observation(&mut tx, committed.id).await?.expect("row");
+    assert_eq!(after.ref_high, Some(Decimal::from(1234)));
+    assert_eq!(after.ref_applies, Some(json!({"sex": "male"})));
+    assert_eq!(after.interpretation.as_deref(), Some("H"));
+
+    let corrected = normalize_correction(
+        &mut tx,
+        &RowIn {
+            profile_id: pid,
+            printed_name: "Leucocitos",
+            printed_value: "2000",
+            printed_unit: Some("/uL"),
+            printed_range: after.printed_ref_range.as_deref(),
+            printed_flag: None,
+            effective_at: when(),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: after.loinc.as_deref(),
+            method: None,
+            document_id: Some(doc_id),
+        },
+        &after,
+        None,
+    )
+    .await?;
+    assert_eq!(corrected.observation.ref_high, Some(Decimal::from(1234)));
+    assert_eq!(corrected.observation.ref_applies, Some(json!({"sex": "male"})));
+    assert_eq!(corrected.observation.interpretation.as_deref(), Some("H"));
+    assert!(
+        corrected
+            .checks
+            .iter()
+            .any(|c| !c.ok && c.name == "range" && c.reason.as_deref() == Some("range_parse")),
+        "correction path must surface the failing range_parse check: {:?}",
+        corrected.checks
+    );
+
+    // Also verify a new band with low >= high keeps stored bounds and H and surfaces range_parse.
+    sqlx::query("update profile set birth_date = date '2006-03-03' where id = $1")
+        .bind(pid)
+        .execute(&mut *tx)
+        .await?;
+    let inverted = commit_observation(
+        &mut tx,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic inverted".into(),
+            printed_value: "60".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Children: 20 - 50; Adults: 80 - 30".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(60)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::from(20)),
+            ref_high: Some(Decimal::from(50)),
+            ref_applies: Some(json!({"age_max": 17})),
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_inverted".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-03T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(f.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let changed2 = rederive(&mut tx, Some(pid), None).await?;
+    assert_eq!(
+        changed2, 0,
+        "rederive must keep stored bounds and H when new band has low >= high"
+    );
+    let inv_after = get_observation(&mut tx, inverted.id).await?.expect("inverted row");
+    assert_eq!(inv_after.ref_low, Some(Decimal::from(20)));
+    assert_eq!(inv_after.ref_high, Some(Decimal::from(50)));
+    assert_eq!(inv_after.ref_applies, Some(json!({"age_max": 17})));
+    assert_eq!(inv_after.interpretation.as_deref(), Some("H"));
+
+    let inv_corr = normalize_correction(
+        &mut tx,
+        &RowIn {
+            profile_id: pid,
+            printed_name: "Synthetic inverted",
+            printed_value: "60",
+            printed_unit: None,
+            printed_range: inv_after.printed_ref_range.as_deref(),
+            printed_flag: None,
+            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-03T12:00:00Z")?,
+            lang: "en",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: None,
+        },
+        &inv_after,
+        None,
+    )
+    .await?;
+    assert_eq!(inv_corr.observation.ref_low, Some(Decimal::from(20)));
+    assert_eq!(inv_corr.observation.ref_high, Some(Decimal::from(50)));
+    assert_eq!(inv_corr.observation.ref_applies, Some(json!({"age_max": 17})));
+    assert_eq!(inv_corr.observation.interpretation.as_deref(), Some("H"));
+    assert!(
+        inv_corr
+            .checks
+            .iter()
+            .any(|c| !c.ok && c.name == "range" && c.reason.as_deref() == Some("range_parse")),
+        "correction path must surface failing range_parse check for inverted band: {:?}",
+        inv_corr.checks
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rederive_band_only_change_records_ref_columns_in_diff() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let pid = f.profile("alex");
+    sqlx::query("update profile set birth_date = date '2006-03-03' where id = $1")
+        .bind(pid)
+        .execute(&mut *tx)
+        .await?;
+
+    // Value 40 is N in both <18 (20-50) and >=18 (30-80), so only ref_low/ref_high/ref_applies change.
+    let committed = commit_observation(
+        &mut tx,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic banddiff".into(),
+            printed_value: "40".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Children: 20 - 50; Adults: 30 - 80".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(40)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::from(20)),
+            ref_high: Some(Decimal::from(50)),
+            ref_applies: Some(json!({"age_max": 17})),
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_banddiff".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-03T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(f.user("alex")))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    let changed = rederive(&mut tx, Some(pid), None).await?;
+    assert_eq!(changed, 1);
+
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "select payload from review_item where kind = 'rederive_diff' and profile_id = $1 order by created_at desc limit 1",
+    )
+    .bind(pid)
+    .fetch_one(&mut *tx)
+    .await?;
+    let row_diff = payload["rows"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["old"] == committed.id.to_string()))
+        .expect("diff row for band-only rewrite");
+    let ch = &row_diff["changed"];
+    assert_eq!(ch["ref_low"], json!(["20", "30"]), "{payload}");
+    assert_eq!(ch["ref_high"], json!(["50", "80"]), "{payload}");
+    assert_eq!(
+        ch["ref_applies"],
+        json!([{"age_max": 17}, {"age_min": 18}]),
+        "{payload}"
+    );
     Ok(())
 }

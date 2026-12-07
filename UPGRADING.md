@@ -42,6 +42,10 @@ If the restore stops with an error, the app stays down. Fix what the error names
 
 If the `wearables` profile is on, or was on before, `down -v` also deletes the Open Wearables database: it lives in the same `ownhealth-pg` volume, and no backup holds it. After the restore, connect each vendor again as the restore steps under [Wearables](deploy/README.md#wearables) say.
 
+## Re-deriving age and sex reference bands
+
+`normalize.rederive` may now re-pick age- or sex-banded reference limits from `printed_ref_range` when a profile's demographic details or an observation's date match a different band, saving the new `ref_low`, `ref_high`, and `ref_applies` as a new superseded observation version and recording those fields in the `rederive_diff` review item. Received FHIR bounds (`fhir_import`) and hand-typed bounds are never rewritten, and if no band matches (for example when sex or birth date is unknown), the stored bounds and flag are kept.
+
 ## Private records migrations
 
 When you upgrade to a version that includes migrations `1320_private_records` and `1390_detached_source_metadata`, the admin service extends notes and adds care directives, cycle records and document quotes. It clears labels, page coordinates and extraction metadata from document-region sources whose documents are already gone. It also deletes quotes whose documents are gone.
