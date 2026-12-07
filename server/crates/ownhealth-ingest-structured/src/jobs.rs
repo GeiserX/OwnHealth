@@ -30,6 +30,9 @@ pub(crate) fn blob_job_profile_id(payload: &Value) -> Option<Uuid> {
         .flatten()
 }
 
+/// The sanctioned C-CDA and FHIR job helper for locking a document and fetching its metadata.
+/// Follow the order in [`ownhealth_core::review_locks`].
+///
 /// Lock the document's profile (`FOR NO KEY UPDATE`) before locking the document (`FOR UPDATE`),
 /// starting each retry savepoint before the tentative profile lock so a reassignment rollback
 /// releases both locks. Fails with a clear error after `MAX_REASSIGN_RETRIES` reassignments.

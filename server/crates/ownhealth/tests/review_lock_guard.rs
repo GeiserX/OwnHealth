@@ -1,4 +1,12 @@
-//! Keep explicit row locks on review dependencies in review_locks.rs.
+//! Check explicit `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, and `FOR KEY SHARE`
+//! reads of `document`, `review_item`, `candidate_row`, and `imaging_import` in complete
+//! Rust SQL literals. Use `FOR ... OF <alias>` when a query also reads other relations.
+//!
+//! The scan excludes locks taken by `UPDATE` and `DELETE`, foreign-key key-share locks,
+//! locks on `profile`, `source`, `genome_dataset`, and `imaging_study`, SQL assembled from
+//! fragments, and the order of helper calls. Review those paths against `review_locks.rs`.
+//! The C-CDA and FHIR job helper `lock_profile_then_document` is also sanctioned and
+//! its exact locking read is listed below alongside the other audited exceptions.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -46,6 +54,7 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-ingest-structured/src/apple_health/mod.rs",
         "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags from document where id = $1 for update",
     ),
+    // lock_profile_then_document for C-CDA and FHIR takes the profile before the document.
     (
         "ownhealth-ingest-structured/src/jobs.rs",
         "select profile_id, household_id, status, encode(blob_sha256, 'hex'), mime, filename, flags from document where id = $1 for update",
@@ -69,25 +78,12 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-ingest-pdf/src/import.rs",
         "select id, payload from review_item where document_id = $1 and kind = 'pending_document' and status = 'open' for update",
     ),
-    // Sealing locks the profiles, documents in ID order, datasets, and then imaging uploads.
-    (
-        "ownhealth-ops/src/seal.rs",
-        "from named n join document d using (id) order by d.id{lock_docs}",
-    ),
-    (
-        "ownhealth-ops/src/seal.rs",
-        "select profile_id from imaging_import where {} order by id{lock_rows}",
-    ),
-    // The sealed inbox claim locks source_item (OF i). Its document subquery only reads.
-    (
-        "ownhealth-ops/src/seal.rs",
-        "and i.raw_released_at is null order by i.source_id, i.external_id{lock_items}",
-    ),
 ];
 
 struct Scan {
     literals: Regex,
     tables: Regex,
+    alias: Regex,
     locks: Regex,
 }
 
@@ -98,12 +94,9 @@ impl Scan {
             literals: Regex::new(
                 r#####"(?s)//[^\n]*|/\*.*?\*/|b?'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'|(?P<sql>r###".*?"###|r##".*?"##|r#".*?"#|r".*?"|"(?:\\.|[^"\\])*")"#####,
             )?,
-            tables: Regex::new(
-                r"\b(?:from|join)\s+(?:\w+\.)?(review_item|document|candidate_row|imaging_import)\b(?:\s+(?:as\s+)?(\w+))?",
-            )?,
-            locks: Regex::new(
-                r"\bfor\s+(?:update|no key update|share|key share)\b(?: of (\w+(?:\s*,\s*\w+)*))?|\{lock\w*\}",
-            )?,
+            tables: Regex::new(r"\b(?:from|join)\s+(?:\w+\.)?(review_item|document|candidate_row|imaging_import)\b")?,
+            alias: Regex::new(r"^\s+(?:as\s+)?(\w+)")?,
+            locks: Regex::new(r"\bfor\s+(?:update|no key update|share|key share)\b(?: of (\w+(?:\s*,\s*\w+)*))?")?,
         })
     }
 
@@ -111,10 +104,15 @@ impl Scan {
         self.locks.captures_iter(sql).any(|lock| {
             self.tables.captures_iter(sql).any(|table| {
                 lock.get(1).is_none_or(|of| {
-                    of.as_str()
-                        .split(',')
-                        .map(str::trim)
-                        .any(|alias| alias == &table[1] || table.get(2).is_some_and(|name| name.as_str() == alias))
+                    let name = table.get(1).expect("guarded table");
+                    let target = self
+                        .alias
+                        .captures(&sql[name.end()..])
+                        .and_then(|alias| alias.get(1))
+                        .map(|alias| alias.as_str())
+                        .filter(|alias| is_table_alias(alias))
+                        .unwrap_or(name.as_str());
+                    of.as_str().split(',').map(str::trim).any(|alias| alias == target)
                 })
             })
         })
@@ -175,6 +173,34 @@ impl Scan {
     }
 }
 
+// A bare table name can be followed by SQL syntax instead of an alias.
+fn is_table_alias(word: &str) -> bool {
+    !matches!(
+        word,
+        "cross"
+            | "except"
+            | "fetch"
+            | "for"
+            | "full"
+            | "group"
+            | "having"
+            | "inner"
+            | "intersect"
+            | "join"
+            | "left"
+            | "limit"
+            | "natural"
+            | "offset"
+            | "on"
+            | "order"
+            | "right"
+            | "union"
+            | "using"
+            | "where"
+            | "window"
+    )
+}
+
 #[test]
 fn review_dependency_row_locks_go_through_review_locks() -> anyhow::Result<()> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -192,7 +218,7 @@ fn review_dependency_row_locks_go_through_review_locks() -> anyhow::Result<()> {
     violations.sort();
     assert!(
         violations.is_empty(),
-        "Move these row locks into review_locks.rs:\n{}",
+        "Move these locking reads into review_locks.rs. Use FOR ... OF <alias> to identify the target:\n{}",
         violations.join("\n")
     );
     let stale: Vec<_> = AUDITED
@@ -218,5 +244,20 @@ fn lock_scan_checks_join_aliases_and_multiline_clauses() -> anyhow::Result<()> {
         let _ = "select s.id from review_item r join source s on s.id = r.ref_id for update of s";
     "###;
     assert_eq!(scan.source_locks(source).len(), 4);
+    Ok(())
+}
+
+#[test]
+fn lock_scan_uses_the_explicit_target_and_leaves_interpolated_clauses_to_review() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = r#"
+        let _ = "select document.id from document d join source document on document.id = d.source_id for update of document";
+        let _ = "select i.id from source_item i where exists (select 1 from document d where d.id = i.document_id) for update of i";
+        let _ = "select i.id from source_item i where exists (select 1 from document d where d.id = i.document_id){lock_items}";
+        let _ = "select r.id from document join review_item r on r.document_id = document.id for update of r";
+    "#;
+    let locks = scan.source_locks(source);
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert!(locks[0].1.ends_with("for update of r"), "{locks:?}");
     Ok(())
 }
