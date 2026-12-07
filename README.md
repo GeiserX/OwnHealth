@@ -101,19 +101,16 @@ Full documentation: [geiserx.github.io/OwnHealth](https://geiserx.github.io/OwnH
 
 [OwnGenome](https://github.com/GeiserX/OwnGenome) produces the genome findings OwnHealth shows. It turns a whole genome or a consumer chip into drug-response, carrier and risk findings; OwnHealth ingests them and joins them with your medications and labs.
 
-## Support this project
+## Useful tools & discounts
 
-Some links below are referral links — using them supports this project at no extra cost to you.
+If you are adding genome data to OwnHealth or keeping off-site backups of your records, these pair well with it:
 
-- [10% off Dante Labs 30× whole-genome sequencing kits](https://dantelabs.com?via=owngenome) on your first order with `OWNGENOME` or `SERGIO`.
-- [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB): up to 20% off your first 12+ month plan.
-- [Railway](https://railway.com?referralCode=QfZlHJ): $20 credit when you upgrade to a paid plan.
+- **[Dante Labs](https://dantelabs.com?via=owngenome)** — 30X whole-genome sequencing kits (FASTQ, BAM and VCF) for the genome side of your records; **10% off** with code `OWNGENOME` or `SERGIO`.
+- **[pCloud](https://partner.pcloud.com/r/159820)** — off-site storage for an encrypted backup of your health files (encrypt them locally first).
+- **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
+- More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
 
-[CashPilot](https://github.com/GeiserX/CashPilot) is a self-hosted dashboard for passive-income apps. Earnings depend on your country, internet provider, and hardware. Its referral links also support the project.
-
-See the [GeiserX referral directory](https://geiserx.github.io/referrals/).
-
-A GitHub star helps others find the project. You can also support it through [GitHub Sponsors](https://github.com/sponsors/geiserx) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep this project maintained. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
 
 ## License
 

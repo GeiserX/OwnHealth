@@ -895,7 +895,7 @@ export const pt: Table = {
 	st_grant_new: "Nova permissão",
 	st_grant_add: "Conceder",
 	st_data: "Dados do perfil",
-	st_project_support: "Apoiar o OwnHealth",
+	st_project_support: "Ferramentas e descontos",
 	st_export: "Exportar tudo",
 	st_export_d: "Um zip: FHIR R4 NDJSON e todos os ficheiros originais.",
 	st_export_btn: "Exportar (zip)",
