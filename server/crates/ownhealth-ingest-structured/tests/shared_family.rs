@@ -592,3 +592,56 @@ async fn an_old_history_token_never_admits_a_late_commit() -> R {
     }
     Ok(())
 }
+
+/// Text of `n` bytes with no repeats a compressor could fold.
+fn unrepeated(n: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let mut out = String::new();
+    let mut h = Sha256::digest(b"synthetic");
+    while out.len() < n {
+        h = Sha256::digest(h);
+        out.push_str(&hex::encode(h));
+    }
+    out.truncate(n);
+    out
+}
+
+/// An ordinary untagged bundle whose Patient identifier and Bundle.id hold several kilobytes still
+/// imports its relative on the v1.0.4 local path: no stream or locator too long for an index makes
+/// the observation's insert fail and roll the import back (#305 review, finding 13).
+#[tokio::test]
+async fn long_identifiers_never_break_an_untagged_import() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let untagged = Rel { tag: None, ..TOMAS };
+    let long_patient = unrepeated(6000);
+    let mut file = bundle(&mut tx, &fam, "alex", Some(&long_patient), &[untagged]).await?;
+    file["id"] = json!(unrepeated(6000));
+    let data = serde_json::to_vec(&file)?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &data, "relatives.json", JSON).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    let local: Vec<Member> = family::list(&mut tx, alex, true)
+        .await?
+        .into_iter()
+        .filter(|m| m.ancestor_id.is_none())
+        .collect();
+    assert_eq!(local.len(), 1, "{local:?}");
+    let standalone: bool = sqlx::query_scalar(
+        "select ns is null and standalone_id is not null from family_source_observation where document_id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(standalone, "a stream with an over-long part stands alone");
+    // a replay finds its observation again
+    let again = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((again.accepted, again.queued), (1, 0), "{again:?}");
+    assert_eq!(
+        count(&mut tx, "select count(*) from family_source_observation").await?,
+        1
+    );
+    Ok(())
+}

@@ -187,8 +187,14 @@ impl<'de> Deserialize<'de> for Unit {
 /// The facts of an ancestor, one value per unit. A unit that is absent says nothing.
 pub type Facts = BTreeMap<Unit, Value>;
 
-/// The slot of a condition: its code when it has one, its normalised text otherwise.
+/// The slot of a condition: its code when it has one, its normalised text otherwise. Every `#` of
+/// the code or text is doubled, so the `#n` that [`units_of`] appends to a second condition of one
+/// slot can never equal the slot of a condition whose own code ends in `#n`.
 pub fn condition_slot(c: &FamilyCondition) -> String {
+    base_slot(c).replace('#', "##")
+}
+
+fn base_slot(c: &FamilyCondition) -> String {
     match (c.code_system.as_deref(), c.code.as_deref()) {
         (Some(system), Some(code)) if !code.is_empty() => format!("{system}|{code}"),
         _ => match c.text.as_deref() {
@@ -203,7 +209,8 @@ pub fn condition_slot(c: &FamilyCondition) -> String {
 
 /// The units of one relative's fields, in the order a person entered them. Two conditions of one
 /// relative that fall in one slot (two cancers coded with the catalog's one code) keep both: the
-/// later ones get `#2`, `#3`.
+/// later ones get `#2`, `#3`. A slot holds each `#` of its code doubled ([`condition_slot`]), so the
+/// suffix is the only single `#` in a unit name.
 pub fn units_of(m: &MemberIn) -> Vec<(Unit, Value)> {
     let mut f = Vec::new();
     let text = |v: &Option<String>| v.as_ref().map(|s| json!(s));
@@ -1070,5 +1077,29 @@ mod tests {
         let f = facts_of(&m);
         assert!(f.contains_key(&Unit::Condition("snomed|363346000".into())));
         assert!(f.contains_key(&Unit::Condition("snomed|363346000#2".into())));
+    }
+
+    /// Two conditions coded X and a third whose own code is the literal `X#2` are three units: the
+    /// second X's slot never equals the third's (#305 review, finding 12).
+    #[test]
+    fn a_code_that_ends_in_a_slot_suffix_keeps_its_own_unit() {
+        let mut m = MemberIn::new(Uuid::nil(), "GRMTH");
+        for (text, code) in [("first", "X"), ("second", "X"), ("third", "X#2")] {
+            m.conditions.push(FamilyCondition {
+                kind: "cancer".into(),
+                text: Some(text.into()),
+                code_system: Some("synthetic".into()),
+                code: Some(code.into()),
+                ..FamilyCondition::default()
+            });
+        }
+        let f = facts_of(&m);
+        let conditions: Vec<&Unit> = f.keys().filter(|u| matches!(u, Unit::Condition(_))).collect();
+        assert_eq!(conditions.len(), 3, "{conditions:?}");
+        let texts: BTreeSet<String> = f
+            .values()
+            .filter_map(|v| v.get("text").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(texts, ["first", "second", "third"].map(String::from).into());
     }
 }

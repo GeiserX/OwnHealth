@@ -75,7 +75,14 @@ pub fn content_sha256(resource: &Value) -> [u8; 32] {
     Sha256::digest(resolve::canonical(&r).as_bytes()).into()
 }
 
-/// The code of the resource's shared-ancestor tag, if it carries one.
+/// The longest stream part or tag code a lookup index holds, in bytes. A B-tree entry must fit in
+/// about a third of a page (2,704 bytes), and an index holds three parts with the household and the
+/// version key. A longer value would make the observation's insert fail and roll back the whole
+/// import, so a stream with a longer part stands alone and a longer tag is no tag (#305 review,
+/// finding 13). An OwnHealth export's tag is an ancestor id, far below this.
+pub const MAX_INDEXED_BYTES: usize = 512;
+
+/// The code of the resource's shared-ancestor tag, if it carries one that an index can hold.
 pub fn tag_code(resource: &Value) -> Option<String> {
     resource
         .pointer("/meta/tag")
@@ -83,8 +90,9 @@ pub fn tag_code(resource: &Value) -> Option<String> {
         .iter()
         .find(|t| t.get("system").and_then(Value::as_str) == Some(ancestors::FHIR_TAG))
         .and_then(|t| t.get("code").and_then(Value::as_str))
-        .filter(|c| !c.trim().is_empty())
-        .map(|c| c.trim().to_string())
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && c.len() <= MAX_INDEXED_BYTES)
+        .map(str::to_string)
 }
 
 /// The identity of one resource across files and versions (section 5.5).
@@ -97,9 +105,14 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// All four parts, or none: a missing part leaves the observation standalone.
+    /// All four parts, or none: a missing part, or one longer than [`MAX_INDEXED_BYTES`], leaves the
+    /// observation standalone.
     pub fn new(kind: NsKind, ns: Option<&str>, patient: Option<&str>, resource: Option<&str>) -> Option<Stream> {
-        let part = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let part = |s: Option<&str>| {
+            s.map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= MAX_INDEXED_BYTES)
+                .map(str::to_string)
+        };
         Some(Stream {
             kind,
             ns: part(ns)?,
@@ -225,6 +238,8 @@ pub async fn store(conn: &mut PgConnection, r: &Receipt<'_>) -> Result<Observati
     let key = version_key(r.household, &support, source_version, &content);
     let facts = shared::normalized_facts(&resolve::facts_of(r.member));
     let stream = r.stream.as_ref();
+    // the locator is unique per document: a file's own long Bundle.id must not overflow that index
+    let locator = indexable_locator(&r.locator);
     let inserted: Option<ObservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into family_source_observation
             (household_id, document_id, entry_locator, ns_kind, ns, patient, resource, source_version, standalone_id,
@@ -235,7 +250,7 @@ pub async fn store(conn: &mut PgConnection, r: &Receipt<'_>) -> Result<Observati
     )))
     .bind(r.household)
     .bind(r.document)
-    .bind(&r.locator)
+    .bind(&locator)
     .bind(stream.map(|s| s.kind.as_str()))
     .bind(stream.map(|s| s.ns.as_str()))
     .bind(stream.map(|s| match &support {
@@ -261,10 +276,20 @@ pub async fn store(conn: &mut PgConnection, r: &Receipt<'_>) -> Result<Observati
         "select {OBSERVATION_COLUMNS} from family_source_observation where document_id = $1 and entry_locator = $2"
     )))
     .bind(r.document)
-    .bind(&r.locator)
+    .bind(&locator)
     .fetch_one(&mut *conn)
     .await?;
     row.into_observation(true)
+}
+
+/// `locator` as the observation stores it: as is, or its sha256 when it is longer than an index
+/// entry may be. The same entry always gets the same locator, so a replay still finds its row.
+fn indexable_locator(locator: &str) -> String {
+    if locator.len() <= MAX_INDEXED_BYTES {
+        locator.to_string()
+    } else {
+        format!("sha256:{}", hex::encode(Sha256::digest(locator.as_bytes())))
+    }
 }
 
 // ------------------------------------------------------------------ placements ----
