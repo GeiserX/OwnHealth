@@ -44,7 +44,7 @@ If the `wearables` profile is on, or was on before, `down -v` also deletes the O
 
 ## Re-deriving age and sex reference bands
 
-`normalize.rederive` may now re-pick age- or sex-banded reference limits from `printed_ref_range` when a profile's demographic details or an observation's date match a different band, saving the new `ref_low`, `ref_high`, and `ref_applies` as a new version that supersedes the row and recording those fields in the `rederive_diff` review item. Received FHIR bounds (`fhir_import`) and hand-typed bounds are never rewritten, and if no band matches (for example when sex or birth date is unknown), the stored bounds and flag are kept.
+`normalize.rederive` may now re-pick age- or sex-banded reference limits from `printed_ref_range` when a profile's demographic details or an observation's date match a different band, saving the new `ref_low`, `ref_high`, and `ref_applies` as a new version that supersedes the row and recording those fields in the `rederive_diff` review item. Received FHIR bounds (`fhir_import`) and hand-typed bounds are never rewritten. If no band matches (for example when sex or birth date is unknown, or when a numeric result meets a band with no numbers), the stored numeric bounds are kept and the value is judged against them. Rederive still derives `interpretation` again from the bounds it keeps, so it can differ from the flag the source sent: a received FHIR result of `18` with bounds `10–20` and flag `H` becomes `N`. The flag as received stays unchanged in `printed_flag`.
 
 ## Private records migrations
 
