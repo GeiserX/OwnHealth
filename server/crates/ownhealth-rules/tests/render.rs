@@ -236,3 +236,32 @@ fn si_and_conventional_targets() {
         None
     );
 }
+
+/// A pending or corrected result of an unmapped group (`name@labnorte`) names the lab of its report.
+/// It shows only to a reader of lab reports; an answer rendered with no scopes (an MCP token's)
+/// hides it, as a token without read:labs may read the status.
+#[tokio::test]
+async fn a_pending_or_corrected_group_names_its_lab_only_to_a_lab_reader() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let mut body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
+    body["pending"] = json!([{"group": "indice_q@labnorte", "date": "2025-09-01", "src": "src_pending"}]);
+    body["corrections"] = json!([{
+        "group": "indice_q@labnorte", "value": "5", "unit": "mg/dL", "date": "2025-09-01",
+        "status": "retracted", "reason": null, "on": "2025-09-02", "src": "src_corrected",
+    }]);
+    let mcp = render(&body, "en", "as_reported", "full", None)?;
+    let shown = json!([mcp["data"]["pending"], mcp["data"]["corrections"]]).to_string();
+    assert!(!shown.contains("labnorte"), "{shown}");
+    assert!(shown.contains("indice_q@provider"), "{shown}");
+    let labs = render(
+        &body,
+        "en",
+        "as_reported",
+        "full",
+        Some(&scope_set(["read:summary", "read:labs"])),
+    )?;
+    let shown = json!([labs["data"]["pending"], labs["data"]["corrections"]]).to_string();
+    assert_eq!(shown.matches("indice_q@labnorte").count(), 2, "{shown}");
+    Ok(())
+}

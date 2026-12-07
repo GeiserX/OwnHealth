@@ -44,8 +44,17 @@ async fn vital_from_lab_report(w: &World) -> anyhow::Result<String> {
     .category("vital-signs")
     .doc(doc)
     .printed("report_key", json!("labnorte:2026-09-14:ab12cd34"));
+    // read by the lab's vendor template, which is named after the lab
+    let run: Uuid = sqlx::query_scalar(
+        "insert into extraction_run (document_id, engine, extractor, extractor_version, config_hash, status) \
+         values ($1, 'text_layer', 'template:labnorte-es', '1', '\\x00', 'done') returning id",
+    )
+    .bind(doc)
+    .fetch_one(&mut *c)
+    .await?;
     let mut src = region(alex, doc, [10.0, 20.0, 30.0, 40.0]);
     src.label = Some("LabNorte · 2026-09-14 · p1".into());
+    src.extraction_run_id = Some(run);
     let id = add_obs(&mut c, alex, o, Some(src)).await?;
     w.fakes
         .set_page_words(vec!["LabNorte".into(), "Informe".into(), "Frecuencia".into()]);
@@ -109,6 +118,7 @@ async fn a_vitals_token_never_learns_which_lab_issued_a_report() -> R {
     assert_eq!(by("search_draws")["data"]["results"][0]["draw_id"], json!(draw));
     let source = by("source")["data"].clone();
     assert_eq!(source["document"]["provider"], Value::Null, "{source}");
+    assert_eq!(source["extraction"]["parser"], json!("template"), "{source}");
     assert_eq!(source["text"], Value::Null, "{source}");
     assert!(
         by("source")["withheld"]["by_scope"].to_string().contains("labs"),
@@ -139,6 +149,12 @@ async fn a_lab_token_still_sees_the_lab() -> R {
             .unwrap_or_default();
         assert!(names_lab(&answer), "{name} hides the lab from a lab reader: {answer}");
     }
+    let source = got[3].1["data"].clone();
+    assert_eq!(
+        source["extraction"]["parser"],
+        json!("template:labnorte-es 1"),
+        "{source}"
+    );
     let row = got[0].1["data"]["results"][0].clone();
     assert_eq!(row["lab"]["text"], json!("LabNorte"), "{row}");
     assert_eq!(row["group"], json!("frecuencia_cardiaca@labnorte"), "{row}");
@@ -290,7 +306,7 @@ async fn a_lab_group_with_no_report_fails_closed() -> R {
 struct Asked(std::cell::Cell<usize>);
 
 impl Reader for Asked {
-    fn shows(&self, _: &str) -> bool {
+    fn may(&self, _: &str) -> bool {
         self.0.set(self.0.get() + 1);
         false
     }
@@ -308,5 +324,110 @@ async fn a_group_already_hidden_asks_the_reader_nothing() -> R {
     let shown = groups_shown(&mut c, &asked, w.pid("alex"), std::slice::from_ref(&group)).await?;
     assert_eq!(shown.get(&group), Some(&group));
     assert_eq!(asked.0.get(), 0, "the reader was asked about a group that names no lab");
+    Ok(())
+}
+
+/// A reader who may read lab reports and nothing else, counting the reads recorded for it.
+struct LabsOnly(std::cell::Cell<usize>);
+
+impl Reader for LabsOnly {
+    fn may(&self, scope: &str) -> bool {
+        scope == "read:labs"
+    }
+
+    fn record(&self, _: &str) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+/// A group read from a lab report and from a discharge letter shows its lab only to a reader of both.
+/// A reader of lab reports alone sees it hidden, and the lab scope it holds counts no read: nothing
+/// it opens was shown.
+#[tokio::test]
+async fn a_group_that_stays_hidden_records_no_read() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(alex)
+        .fetch_one(&mut *c)
+        .await?;
+    for (doc_type, day) in [("lab_report", "2026-09-10"), ("discharge", "2026-09-12")] {
+        let doc: Uuid = sqlx::query_scalar(
+            "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, pages) \
+             values ($1, $2, $3, 'application/pdf', 1, $4, 1) returning id",
+        )
+        .bind(household)
+        .bind(alex)
+        .bind(format!("synthetic {doc_type}").into_bytes())
+        .bind(doc_type)
+        .fetch_one(&mut *c)
+        .await?;
+        let o = obs("Pulso", "64", Some("/min"), "pulso@labnorte", None, day)
+            .category("vital-signs")
+            .doc(doc);
+        add_obs(&mut c, alex, o, Some(region(alex, doc, [10.0, 20.0, 30.0, 40.0]))).await?;
+    }
+    let reader = LabsOnly(std::cell::Cell::new(0));
+    let group = "pulso@labnorte".to_string();
+    let shown = groups_shown(&mut c, &reader, alex, std::slice::from_ref(&group)).await?;
+    assert_eq!(shown.get(&group).map(String::as_str), Some("pulso@provider"));
+    assert_eq!(reader.0.get(), 0, "a hidden group recorded a read");
+    Ok(())
+}
+
+/// A token that may not see a lab cannot test lab names. A group that names a lab it may not see, or
+/// a hidden group whose only results it may not read, resolves as a group that does not exist, in a
+/// search and in a trend.
+#[tokio::test]
+async fn a_vitals_token_cannot_confirm_a_lab_by_naming_its_group() -> R {
+    let w = world().await?;
+    heart_rate_from(&w, "LabNorte", 10).await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(alex)
+        .fetch_one(&mut *c)
+        .await?;
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, 'lab_report', 'LabNorte', 1) returning id",
+    )
+    .bind(household)
+    .bind(alex)
+    .bind(b"synthetic LabNorte lab-only report".to_vec())
+    .fetch_one(&mut *c)
+    .await?;
+    let o = obs("Secreto", "5", Some("mg/dL"), "secreto@labnorte", None, "2026-09-11").doc(doc);
+    add_obs(&mut c, alex, o, Some(region(alex, doc, [10.0, 20.0, 30.0, 40.0]))).await?;
+    let vitals = w.tok_scopes(scopes(&["read:vitals"])).await?;
+    let client = w.connect(&vitals).await?;
+    for (real, made_up) in [
+        ("frecuencia_cardiaca@labnorte", "frecuencia_cardiaca@labsur"),
+        ("secreto@labnorte", "secreto@labsur"),
+        ("secreto@provider", "nada@provider"),
+    ] {
+        for (tool, key) in [("search_observations", "query"), ("get_trend", "code")] {
+            let args = |code: &str| {
+                let mut a = json!({"profile": "alex"});
+                a[key] = json!(code);
+                if tool == "get_trend" {
+                    a["window"] = json!("all");
+                }
+                a
+            };
+            let got_real = client.call(tool, args(real)).await?;
+            let got_made = client.call(tool, args(made_up)).await?;
+            let part = |r: &ToolRes| {
+                let v = &r.sc;
+                json!({"error": r.is_error, "data": v["data"], "withheld": v["withheld"], "limitations": v["limitations"], "code": v["code"]})
+            };
+            assert_eq!(
+                part(&got_real).to_string().replace(real, made_up),
+                part(&got_made).to_string(),
+                "{tool} {real} answers apart from {made_up}"
+            );
+        }
+    }
     Ok(())
 }

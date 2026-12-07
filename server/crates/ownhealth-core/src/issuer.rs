@@ -8,17 +8,22 @@
 //! - the provider name of a document ([`DocIssuer::shown`]);
 //! - the issuer part of a source label ([`src_label_shown`], [`src_labels`]): a document region,
 //!   `"LabNorte · 2026-09-14 · p2"`, or a FHIR import, `"Hospital Norte · Observation · 2026-09-14"`;
-//! - the lab part of an unmapped alias group, `name@labnorte` ([`group_shown`], [`groups_shown`]).
+//! - the lab part of an unmapped alias group, `name@labnorte` ([`group_shown`], [`groups_shown`]),
+//!   also when a reader names a group ([`groups_named`]);
+//! - the vendor template that read a value, named after its lab ([`parser_shown`]).
 //!
 //! A label or group that names an issuer and has no document to judge it by is hidden unless the
 //! reader may read lab reports: it fails closed. `tests/issuer_surfaces.rs` lists every place that
 //! emits a source label, a provider or an alias group, so a new one cannot skip this module.
 //!
 //! A shown issuer is a read through the document's scope, so a [`Permission`] records it
-//! (`record_read`) when that scope came from emergency access.
+//! (`record_read`) when that scope came from emergency access. An issuer that stays hidden records
+//! nothing.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use chrono::{DateTime, Utc};
 
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
@@ -40,25 +45,48 @@ const NO_DOCUMENT_SCOPE: &str = "read:labs";
 /// usable name gets (`normalize::resolve::unmapped_group`).
 pub const NO_ISSUER_SLUG: &str = "provider";
 
-/// Who reads: whether they may see what a scope opens. A [`Permission`] records the read, so an
-/// issuer shown through emergency access counts as a use of it.
+/// Who reads: whether they may see what a scope opens. Asking ([`Reader::may`]) records nothing; a
+/// [`Permission`] records a read ([`Reader::record`]) only for what is shown, so an issuer shown
+/// through emergency access counts as a use of it and one that stays hidden does not.
 pub trait Reader {
-    fn shows(&self, scope: &str) -> bool;
-}
+    /// Whether the reader holds `scope`. Asking is not a read.
+    fn may(&self, scope: &str) -> bool;
 
-impl Reader for Permission {
+    /// Count a read through `scope`: something it opens was shown.
+    fn record(&self, _scope: &str) {}
+
+    /// Whether the reader may see what `scope` opens, counting the read when they may.
     fn shows(&self, scope: &str) -> bool {
-        let ok = self.has(scope);
+        let ok = self.may(scope);
         if ok {
-            self.record_read(&[scope]);
+            self.record(scope);
         }
         ok
     }
 }
 
+impl Reader for Permission {
+    fn may(&self, scope: &str) -> bool {
+        self.has(scope)
+    }
+
+    fn record(&self, scope: &str) {
+        self.record_read(&[scope]);
+    }
+}
+
 impl Reader for Scopes {
-    fn shows(&self, scope: &str) -> bool {
+    fn may(&self, scope: &str) -> bool {
         self.contains(scope)
+    }
+}
+
+/// A reader asked without counting a read: for a check whose answer shows no issuer.
+struct Quiet<'a, R: ?Sized>(&'a R);
+
+impl<R: Reader + ?Sized> Reader for Quiet<'_, R> {
+    fn may(&self, scope: &str) -> bool {
+        self.0.may(scope)
     }
 }
 
@@ -162,7 +190,7 @@ pub async fn src_labels(
     let docs: Vec<Uuid> = rows
         .iter()
         .filter_map(|r| r.3)
-        .collect::<std::collections::BTreeSet<_>>()
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     let issuers = document_issuers(conn, &docs).await?;
@@ -284,42 +312,78 @@ pub async fn groups_shown(
         }
         needs.sort_unstable();
         needs.dedup();
-        if !needs.iter().all(|s| reader.shows(s)) {
+        // every scope is asked first: a group that stays hidden records no read
+        if needs.iter().all(|s| reader.may(s)) {
+            needs.iter().for_each(|s| reader.record(s));
+        } else {
             out.insert(group.to_string(), group_without_issuer(group));
         }
     }
     Ok(out)
 }
 
-/// The alias groups of profile `profile_id` that `reader` sees as `shown`, a group whose lab part is
-/// hidden (`name@provider`): every `name@<lab>` group [`groups_shown`] turns into it. A reader can
-/// then open the series it was shown without learning which lab, or how many, stand behind it. A
-/// group that names a lab, or none, is not looked up: None.
-pub async fn groups_behind(
+/// The alias groups behind group `named`, a group the reader typed (a list filter, a trend code),
+/// chosen so the answer tells the reader nothing about an issuer they may not see:
+/// - `name@provider`, a group whose lab part is hidden: every `name@<lab>` group the reader sees as
+///   `name@provider` ([`groups_shown`]), and `name@provider` itself. The reader opens the series it
+///   was shown without learning which lab, or how many, stand behind it.
+/// - `name@<lab>`: that group only when the reader sees it with its lab. A lab the reader may not see
+///   reads as a group that does not exist, so guessing lab names confirms nothing.
+/// - a group with no lab part: None, the caller looks it up as usual.
+///
+/// Only a group with at least one row the reader may read is kept: `visible(category, sensitive)`
+/// says which rows (current ones, or as known at `as_of`). Nothing is recorded: the check shows no
+/// issuer, and each row shown later records its own read.
+pub async fn groups_named(
     conn: &mut PgConnection,
     reader: &impl Reader,
     profile_id: Uuid,
-    shown: &str,
+    named: &str,
+    as_of: Option<DateTime<Utc>>,
+    visible: impl Fn(&str, bool) -> bool,
 ) -> Result<Option<Vec<String>>> {
-    let Some(name) = shown.strip_suffix(&format!("@{NO_ISSUER_SLUG}")) else {
-        return Ok(None);
+    // a LIKE pattern: the name is matched as written
+    let like = |s: &str| s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let pattern = match named.strip_suffix(&format!("@{NO_ISSUER_SLUG}")) {
+        Some(name) => format!("{}@%", like(name)),
+        None if names_issuer(named) => like(named),
+        None => return Ok(None),
     };
-    let like = format!(
-        "{}@%",
-        name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-    );
-    let candidates: Vec<String> = sqlx::query_scalar(
-        "select distinct alias_group from observation where profile_id = $1 and alias_group like $2",
-    )
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+        "select distinct alias_group, category, sensitivity <> '{{}}' from observation \
+         where profile_id = $1 and alias_group like $2 and {}",
+        crate::lifecycle::visible_sql("", "$3")
+    )))
     .bind(profile_id)
-    .bind(like)
+    .bind(pattern)
+    .bind(as_of)
     .fetch_all(&mut *conn)
     .await?;
-    let seen = groups_shown(conn, reader, profile_id, &candidates).await?;
+    let candidates: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, category, sensitive)| visible(category, *sensitive))
+        .map(|(group, _, _)| group)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let seen = groups_shown(conn, &Quiet(reader), profile_id, &candidates).await?;
     Ok(Some(
-        seen.into_iter().filter(|(_, s)| s == shown).map(|(g, _)| g).collect(),
+        seen.into_iter().filter(|(_, s)| s == named).map(|(g, _)| g).collect(),
     ))
 }
+
+/// The extractor that read a value (`extraction_run.extractor` and its version), as `reader` may see
+/// it. A vendor template is named after its lab (`template:es/labnorte`), so its id and version show
+/// only with the scope of the document it read; otherwise it reads `template`.
+pub fn parser_shown(issuer: Option<&DocIssuer>, reader: &impl Reader, extractor: &str, version: &str) -> String {
+    if extractor.starts_with(TEMPLATE_EXTRACTOR) && !reader.shows(issuer.map_or(NO_DOCUMENT_SCOPE, DocIssuer::scope)) {
+        return "template".into();
+    }
+    format!("{extractor} {version}")
+}
+
+/// The prefix of a vendor template's extractor name (`ingest_pdf::templates`).
+const TEMPLATE_EXTRACTOR: &str = "template:";
 
 #[cfg(test)]
 mod tests {
@@ -370,6 +434,26 @@ mod tests {
             "FHIR import · Observation · 2026-09-14"
         );
         assert_eq!(src_label_shown(None, &vitals, "manual", "manual"), "manual");
+    }
+
+    #[test]
+    fn a_template_names_its_lab_only_with_the_documents_scope() {
+        let lab = DocIssuer::new(Some("LabNorte".into()), Some("lab_report"), false);
+        let vitals: Scopes = ["read:vitals".to_string()].into_iter().collect();
+        let labs: Scopes = ["read:labs".to_string()].into_iter().collect();
+        assert_eq!(
+            parser_shown(Some(&lab), &vitals, "template:labnorte-es", "1"),
+            "template"
+        );
+        assert_eq!(parser_shown(None, &vitals, "template:labnorte-es", "1"), "template");
+        assert_eq!(
+            parser_shown(Some(&lab), &labs, "template:labnorte-es", "1"),
+            "template:labnorte-es 1"
+        );
+        assert_eq!(
+            parser_shown(Some(&lab), &vitals, "rules:generic-table", "3"),
+            "rules:generic-table 3"
+        );
     }
 
     #[test]
