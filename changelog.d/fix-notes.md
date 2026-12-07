@@ -1,0 +1,1 @@
+- **Page-only note quotes.** Creating or correcting a note with a page-only document quote now computes `clipped` on the server from whether the matched excerpt is shorter than the cited page text, instead of trusting the caller's value.
