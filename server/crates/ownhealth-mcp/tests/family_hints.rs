@@ -104,9 +104,19 @@ async fn the_family_section_names_a_hint_by_rule_and_relationship_the_same_for_e
         let env = r.ok();
         let fam = &env["data"]["family"];
         assert_eq!(fam["hints"], json!([{"rule": "lab.ldl_fh", "rel": "MTH"}]), "{env}");
-        assert_eq!(fam["family_hash12"].as_str().map(str::len), Some(12), "{fam}");
+        // the hash is 12 lowercase hex digits, so it cannot hold a name, a URL or a record id; it
+        // changes by date, so the substring checks below leave it out (it may contain "247" by chance)
+        let hash = fam["family_hash12"].as_str().unwrap_or_default();
+        assert!(
+            hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{fam}"
+        );
+        let mut rest = fam.clone();
+        if let Some(o) = rest.as_object_mut() {
+            o.shift_remove("family_hash12");
+        }
         for leak in ["http", "Carmen", "carmen", "247", src.as_str()] {
-            assert!(!fam.to_string().contains(leak), "{leak} in {fam}");
+            assert!(!rest.to_string().contains(leak), "{leak} in {fam}");
         }
         assert!(
             r.text.contains("family.hints:\n- rule=lab.ldl_fh rel=MTH"),
