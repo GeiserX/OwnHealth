@@ -429,9 +429,9 @@ impl DerivedIdentity {
 /// `value_canonical`, `unit_canonical`, `derivation_version`) onto `target` as one set.
 /// `explicit_loinc` wins over the derived LOINC when non-empty; `clear_units` clears
 /// unit/canonical fields for text results. When `previous` is supplied and value, printed unit,
-/// and resolved LOINC are unchanged (and `previous` has stored UCUM/canonical values), keep
-/// `previous`'s stored `unit_ucum`, `value_canonical`, and `unit_canonical` instead of
-/// overwriting them with a re-parse of the display unit.
+/// printed name, derived alias group, and resolved LOINC are unchanged (and `previous` has stored
+/// UCUM/canonical values), keep `previous`'s stored `unit_ucum`, `value_canonical`, and
+/// `unit_canonical` instead of overwriting them with a re-parse of the display unit.
 pub fn apply_derived_identity(
     target: &mut ObservationIn,
     identity: &DerivedIdentity,
@@ -456,8 +456,10 @@ pub fn apply_derived_identity(
                 && (prev.value_num.is_some() || prev.printed_value == target.printed_value);
             let unit_unchanged = prev.printed_unit.as_deref().filter(|u| !u.is_empty())
                 == target.printed_unit.as_deref().filter(|u| !u.is_empty());
-            let loinc_unchanged = prev.loinc == target.loinc;
-            has_stored_units && value_unchanged && unit_unchanged && loinc_unchanged
+            let analyte_unchanged = prev.loinc == target.loinc
+                && prev.printed_name == target.printed_name
+                && prev.alias_group == target.alias_group;
+            has_stored_units && value_unchanged && unit_unchanged && analyte_unchanged
         });
     if clear_units {
         target.unit_ucum = None;
@@ -771,5 +773,110 @@ mod tests {
         // half even at the twelfth digit
         assert_eq!(s(frac(1_000_000_000_005, 10)), Some("100000000000".into()));
         assert_eq!(s(frac(1_000_000_000_015, 10)), Some("100000000002".into()));
+    }
+
+    #[test]
+    fn apply_derived_identity_refreshes_units_when_name_or_alias_group_changes() {
+        let now = chrono::Utc::now();
+        let prev = Observation {
+            id: Uuid::new_v4(),
+            profile_id: Uuid::new_v4(),
+            category: "laboratory".into(),
+            document_id: None,
+            candidate_row_id: None,
+            source_kind: "clinical".into(),
+            printed_name: "Glucose".into(),
+            printed_value: "95".into(),
+            printed_unit: Some("milligrams per deciliter".into()),
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(Decimal::new(95, 0)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "glucose".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::new(527, 2)),
+            unit_canonical: Some("mmol/L".into()),
+            interpretation: None,
+            derivation_version: "0".into(),
+            effective_at: now,
+            effective_precision: "day".into(),
+            effective_date: None,
+            effective_offset_minutes: None,
+            effective_dedup_key: "k".into(),
+            recorded_at: now,
+            src_id: "src".into(),
+            report_key: None,
+            accepted_by: "user".into(),
+            reviewed_by: None,
+            reviewed_at: None,
+            status: "active".into(),
+            status_reason: None,
+            supersedes: None,
+            superseded_at: None,
+            sensitivity: Vec::new(),
+            fhir: serde_json::Value::Null,
+        };
+
+        // 1. Renamed observation (no LOINC): must refresh/clear units instead of keeping old analyte values.
+        let mut renamed = prev.correction_input(now.into());
+        renamed.printed_name = "Custom Unmapped Biomarker".into();
+        let new_identity = DerivedIdentity {
+            loinc: None,
+            alias_group: "unmapped:custom_unmapped_biomarker".into(),
+            method: None,
+            specimen: None,
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            derivation_version: derivation_version(),
+        };
+        apply_derived_identity(&mut renamed, &new_identity, None, false, Some(&prev));
+        assert_eq!(renamed.alias_group, "unmapped:custom_unmapped_biomarker");
+        assert_eq!(renamed.unit_ucum, None);
+        assert_eq!(renamed.value_canonical, None);
+        assert_eq!(renamed.unit_canonical, None);
+
+        // 2. Same printed_name, same value/unit, no LOINC, but alias_group changed: must refresh units.
+        let mut regrouped = prev.correction_input(now.into());
+        let regrouped_identity = DerivedIdentity {
+            loinc: None,
+            alias_group: "cholesterol_total".into(),
+            method: None,
+            specimen: None,
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(Decimal::new(246, 2)),
+            unit_canonical: Some("mmol/L".into()),
+            derivation_version: derivation_version(),
+        };
+        apply_derived_identity(&mut regrouped, &regrouped_identity, None, false, Some(&prev));
+        assert_eq!(regrouped.alias_group, "cholesterol_total");
+        assert_eq!(regrouped.unit_ucum.as_deref(), Some("mg/dL"));
+        assert_eq!(regrouped.value_canonical, Some(Decimal::new(246, 2)));
+        assert_eq!(regrouped.unit_canonical.as_deref(), Some("mmol/L"));
+
+        // 3. Same printed_name, same alias_group, same LOINC, same value/unit (timing-only): preserves stored units.
+        let mut timing_only = prev.correction_input(now.into());
+        let same_identity = DerivedIdentity {
+            loinc: None,
+            alias_group: "glucose".into(),
+            method: None,
+            specimen: None,
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            derivation_version: derivation_version(),
+        };
+        apply_derived_identity(&mut timing_only, &same_identity, None, false, Some(&prev));
+        assert_eq!(timing_only.unit_ucum.as_deref(), Some("mg/dL"));
+        assert_eq!(timing_only.value_canonical, Some(Decimal::new(527, 2)));
+        assert_eq!(timing_only.unit_canonical.as_deref(), Some("mmol/L"));
     }
 }
