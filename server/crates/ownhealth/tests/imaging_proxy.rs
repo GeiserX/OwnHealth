@@ -1929,10 +1929,11 @@ async fn until_a_lock_wait(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     anyhow::bail!("nothing waited on a lock")
 }
 
-/// Slice 43: an upload of a report that finds it active does not bring it back; when a retraction of
-/// it commits while that upload runs, the study it retracted stays retracted with it.
+/// Slice 43: an upload of a report whose retraction is in flight waits for it, as it locks the
+/// report before filing it. It then finds the report retracted and brings it back with its study, as
+/// a later upload does. A study never comes back while its report stays retracted.
 #[tokio::test]
-async fn a_report_uploaded_while_its_retraction_commits_brings_no_study_back() -> R {
+async fn a_report_uploaded_while_its_retraction_commits_comes_back_with_its_study() -> R {
     let w = World::new().await?;
     let cookie = w.session("alex").await?;
     let pdf = b"%PDF-1.4 synthetic report e3".to_vec();
@@ -1971,15 +1972,12 @@ async fn a_report_uploaded_while_its_retraction_commits_brings_no_study_back() -
         .bind(report)
         .fetch_one(&w.db.pool)
         .await?;
-    assert_eq!(doc, "retracted");
+    assert_eq!(doc, "active", "the upload did not wait for the retraction");
     let study: String = sqlx::query_scalar("select status from imaging_study where study_instance_uid = $1")
         .bind(ALEX_CT)
         .fetch_one(&w.db.pool)
         .await?;
-    assert_eq!(
-        study, "retracted",
-        "a study came back while its report stayed retracted"
-    );
+    assert_ne!(study, "retracted", "the report came back without its study");
     Ok(())
 }
 
