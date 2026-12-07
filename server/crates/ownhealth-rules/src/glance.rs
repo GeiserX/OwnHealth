@@ -192,7 +192,15 @@ fn band(m: &Marker) -> Value {
     json!([to_f64(&low), to_f64(&high)])
 }
 
-fn marker_row(m: &Marker, spec: &Map<String, Value>, pack: &Pack, lang: &str, sources: &HashMap<i16, String>) -> Value {
+/// What a marker row shows of the world around it: wearable source names, and source labels as the
+/// reader may see them ([`ownhealth_core::issuer::src_labels`]).
+struct Around<'a> {
+    sources: &'a HashMap<i16, String>,
+    labels: &'a HashMap<String, Option<String>>,
+}
+
+fn marker_row(m: &Marker, spec: &Map<String, Value>, pack: &Pack, lang: &str, around: &Around<'_>) -> Value {
+    let sources = around.sources;
     let (value, unit) = value_of(m, spec, lang);
     if m.source == "wearables" {
         let Some(w) = &m.wearable else { return Value::Null };
@@ -254,7 +262,7 @@ fn marker_row(m: &Marker, spec: &Map<String, Value>, pack: &Pack, lang: &str, so
         "stale": m.stale,
         "date": iso(p.date),
         "src": p.src,
-        "src_label": p.src_label,
+        "src_label": around.labels.get(&p.src).cloned().flatten(),
         "spark": points.iter().map(|x| f(*x)).collect::<Vec<_>>(),
         "band": band(m),
         "rule": m.rule,
@@ -292,6 +300,22 @@ pub async fn build_dashboard(
         HashMap::new()
     };
     let empty = Map::new();
+    let shown_srcs: Vec<String> = if labs_ok {
+        ev.markers
+            .iter()
+            .filter_map(Marker::latest)
+            .map(|p| p.src.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let labels = ownhealth_core::issuer::src_labels(&mut *conn, scopes, &shown_srcs).await?;
+    let around = Around {
+        sources: &sources,
+        labels: &labels,
+    };
 
     let mut systems = Vec::new();
     for (s, def) in ev.systems.iter().zip(&pack.systems) {
@@ -301,7 +325,7 @@ pub async fn build_dashboard(
             for (spec, &mi) in def.markers.iter().zip(&s.markers) {
                 let m = &ev.markers[mi];
                 if m.status != "nodata" && rows.len() < max_markers {
-                    rows.push(marker_row(m, spec.as_object().unwrap_or(&empty), pack, lang, &sources));
+                    rows.push(marker_row(m, spec.as_object().unwrap_or(&empty), pack, lang, &around));
                 }
             }
         }

@@ -1458,6 +1458,13 @@ async fn manual_observation(
         .execute(&mut *tx)
         .await?;
     }
+    // a linked or corrected row may come from a lab report: its group names the report's lab, which
+    // shows only with the report's own scope
+    let docs: Vec<Uuid> = row.document_id.into_iter().collect();
+    let issuers = ownhealth_core::issuer::document_issuers(&mut tx, &docs).await?;
+    let alias_group =
+        ownhealth_core::issuer::group_shown(row.document_id.and_then(|d| issuers.get(&d)), &perm, &row.alias_group)
+            .into_owned();
     audit(
         &mut tx,
         &caller.0,
@@ -1476,7 +1483,7 @@ async fn manual_observation(
         "printed_name": row.printed_name,
         "printed_value": row.printed_value,
         "printed_unit": row.printed_unit,
-        "alias_group": row.alias_group,
+        "alias_group": alias_group,
         "effective_at": pydantic_datetime_utc(&row.effective_at),
     });
     if linked {

@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use ownhealth_core::access::Permission;
-use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_shown};
+use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_behind, groups_shown};
 use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
 use ownhealth_core::pyjson::{py_date, py_num};
 use ownhealth_core::records::list_records;
@@ -336,6 +336,13 @@ fn range_of(r: &Observation) -> Value {
     Value::Object(m)
 }
 
+/// The alias group of row `r` as `perm` may see it: the lab part of an unmapped group comes from
+/// the row's document ([`issuer::group_shown`]).
+fn shown_group<'a>(r: &'a Observation, docs: &HashMap<Uuid, DocInfo>, perm: &Permission) -> Cow<'a, str> {
+    let issuer = r.document_id.and_then(|d| docs.get(&d)).map(|d| &d.issuer);
+    issuer::group_shown(issuer, perm, &r.alias_group)
+}
+
 pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_>) -> Map<String, Value> {
     let (full, units) = (view.full, view.units);
     let origin = origin_of(r);
@@ -361,9 +368,7 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
     let lab = doc
         .and_then(|d| d.issuer.shown(view.perm))
         .map_or(Value::Null, |p| wrap(Some(p), "pdf_text_layer"));
-    let group = doc.map_or(Cow::Borrowed(r.alias_group.as_str()), |d| {
-        d.issuer.group(view.perm, &r.alias_group)
-    });
+    let group = shown_group(r, docs, view.perm);
     let draw_id = match r.report_key.as_deref().filter(|k| !k.is_empty()) {
         Some(k) => json!(draw_handle(view.secret, k)),
         None => r
@@ -459,10 +464,20 @@ async fn resolve(
                 .await?;
         groups.extend(found);
     } else if let Some(query) = query {
-        method = "normalizer";
-        let lang = call.lang.clone();
-        if let Some(g) = call.svc.resolve_analyte(&mut *call.conn, query, &lang).await? {
-            groups.insert(g);
+        // a group shown with its lab hidden (`name@provider`) asks for the groups behind it
+        let perm = call.perm()?.clone();
+        let behind = groups_behind(&mut *call.conn, &perm, pid, query.trim())
+            .await?
+            .unwrap_or_default();
+        if behind.is_empty() {
+            method = "normalizer";
+            let lang = call.lang.clone();
+            if let Some(g) = call.svc.resolve_analyte(&mut *call.conn, query, &lang).await? {
+                groups.insert(g);
+            }
+        } else {
+            method = "name_match";
+            groups.extend(behind);
         }
         if groups.is_empty() {
             method = "name_match";
@@ -493,7 +508,9 @@ async fn resolve(
     let perm = call.perm()?.clone();
     let shown = groups_shown(&mut *call.conn, &perm, pid, &list).await?;
     let mut resolved = Map::new();
-    resolved.insert("alias_groups".into(), json!(shown.into_values().collect::<Vec<_>>()));
+    // two groups whose labs are hidden read the same: list it once, or the answer counts the labs
+    let shown: BTreeSet<String> = shown.into_values().collect();
+    resolved.insert("alias_groups".into(), json!(shown));
     resolved.insert(
         "codes".into(),
         json!(codes.iter().map(|c| format!("LOINC:{c}")).collect::<Vec<_>>()),
@@ -725,9 +742,11 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     let doc_ids: Vec<Option<Uuid>> = rows.iter().map(|r| r.document_id).collect();
     let docs = documents(call, &doc_ids).await?;
     if !full {
-        // newest first: keep the first row of each group
+        // newest first: keep the first row of each group as the reader sees it, so two labs it may not
+        // see stay one result
+        let perm = call.perm()?.clone();
         let mut seen: HashSet<String> = HashSet::new();
-        rows.retain(|r| seen.insert(r.alias_group.clone()));
+        rows.retain(|r| seen.insert(shown_group(r, &docs, &perm).into_owned()));
     }
     // the lab name comes from the report: only a reader who may open that report sees it
     let view = RowView {

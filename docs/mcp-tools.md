@@ -142,7 +142,7 @@ Input: `query` or `loinc`, `category`, `from`, `to`, `flagged_only`, `group_by`,
 }
 ```
 
-`draw_id` is opaque: results of one draw share it, and it carries nothing about the lab. `lab`, and the lab part of an unmapped `group` (`name@lab`), show only to a token that holds the scope of the report itself (`read:labs` for a lab report), whatever the category of the value.
+`draw_id` is opaque: results of one draw share it, and it carries nothing about the lab. `lab`, and the lab part of an unmapped `group` (`name@lab`), show only to a token that holds the scope of the report itself (`read:labs` for a lab report), whatever the category of the value. A hidden lab part reads `provider` (`name@provider`); results of several hidden labs share that one group, and `query` or `get_trend`'s `code` set to it returns them all as one series.
 
 ### get_trend
 
@@ -299,7 +299,7 @@ Input: `profile`, `state` (`unparsed`, `needs_review` or `any`), `cursor`. Scope
 
 One page of a document, so the agent can read the values no parser extracted. `words` holds the page's words as lines, each line led by its box (`x0 top x1 bottom`, PDF points from the top-left corner), all in one `untrusted_text` block whose origin is `pdf_text_layer` or `ocr`. Words hidden on the printed page (white on white, off the page) are left out and counted in `limitations`. With `include: ["image"]` the answer also carries the page as a PNG image block (150 dpi, at most 1600 px a side), only for a token in `full` identity mode, because pixels cannot be redacted.
 
-A page that is still waiting for extraction may hold anything, so it needs every read category, the agents genome switch and an adult profile; otherwise it is refused with `page_withheld`, as is a page of a sensitive document without `read:sensitive`. A document on a profile the token cannot read answers `unknown`. 300 pages a day per token (`page_cap`, changeable per token). The image does not count against the daily byte budget; the page cap does that job.
+A page belongs to its document, whose header names the issuer, so it first needs the scope of the document itself: `read:labs` for a lab report, `read:records` for a document with no type. The same rule applies to the page text of `get_source` and to grounding a `propose` on a page. A page that is still waiting for extraction may hold anything, so it also needs every read category, the agents genome switch and an adult profile; otherwise it is refused with `page_withheld`, as is a page of a sensitive document without `read:sensitive`. A document on a profile the token cannot read answers `unknown`. 300 pages a day per token (`page_cap`, changeable per token). The image does not count against the daily byte budget; the page cap does that job.
 
 Input: `doc_id`, `page`, `include` (`words`, `image`; default `words`). Scopes: `read:documents_text` and `write:propose`.
 
@@ -351,7 +351,7 @@ A refused call is a tool error (`isError: true`) with a `code`, a one-line `mess
 | `genome_lookup_cap` | Over 200 `lookup_variant` calls today |
 | `propose_cap` | Over 50 proposals today, or over 200 rows in one call |
 | `page_cap` | Over 300 `get_document_page` calls today |
-| `page_withheld` | The page is withheld from this token: a sensitive document, or a page still waiting for extraction that the token cannot fully read |
+| `page_withheld` | The page is withheld from this token: the token lacks the document's own scope, the document is sensitive, or the page is still waiting for extraction and the token cannot fully read it |
 | `unknown` | No document or source with that id is available to this token |
 
 Limits reset at midnight in the install's timezone and can be changed per token in the app.

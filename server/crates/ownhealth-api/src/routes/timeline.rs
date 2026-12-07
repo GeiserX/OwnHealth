@@ -18,7 +18,7 @@
 //! `end: null` and `end_unknown: true`. `as_of` is the displayed day (default: the server's today).
 //! A medicine row is named after its latest course started by that day. Medication events after it are planned.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -26,8 +26,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::NaiveDate;
 use ownhealth_core::Runtime;
+use ownhealth_core::access::Permission;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::documents::{record_document_sql, scope_for, sensitive_document_sql};
+use ownhealth_core::issuer::{self, document_issuers};
 use ownhealth_core::pyjson::py_date;
 use serde_json::{Value, json};
 use sqlx::postgres::PgRow;
@@ -492,7 +494,6 @@ fn event(
     title: String,
     detail: Option<String>,
     src: Option<String>,
-    label: Option<String>,
     provider: Option<String>,
 ) -> Option<Event> {
     let date = py_date(&day?);
@@ -505,7 +506,8 @@ fn event(
         "country": null, // not recorded per fact in v0.1
         "flags": [],
         "src": src,
-        "src_label": label,
+        // filled from the source as the reader may see it ([`shown_labels`])
+        "src_label": null,
         "provider": provider,
     });
     Some(Event {
@@ -529,22 +531,37 @@ async fn rows(conn: &mut PgConnection, sql: &str, pid: Uuid) -> R<Vec<PgRow>> {
     Ok(sqlx::query(AssertSqlSafe(sql)).bind(pid).fetch_all(conn).await?)
 }
 
-async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Vec<Option<Event>>> {
-    // One event per draw: report_key when the importer set it, else the document, else the day.
+async fn labs(conn: &mut PgConnection, perm: &Permission, pid: Uuid, sens: bool, t: &Words) -> R<Vec<Option<Event>>> {
+    // One event per draw: report_key when the importer set it, else the document, else the day. The
+    // draw's lab is its report's issuer, shown only with the report's own scope.
     let sql = format!(
         "select min(o.effective_at)::date as day, count(*) as n, \
          count(*) filter (where o.interpretation in ('L', 'H', 'LL', 'HH', 'A')) as flagged, \
-         min(d.provider_name) as provider, min(o.src_id) as src, min(s.label) as label \
-         from observation o left join document d on d.id = o.document_id join src s on s.id = o.src_id \
+         (array_agg(o.document_id order by o.document_id) filter (where o.document_id is not null))[1] as doc, \
+         min(o.src_id) as src \
+         from observation o \
          where o.profile_id = $1 and o.category = 'laboratory' and {} \
          group by coalesce(o.report_key, o.document_id::text, o.effective_at::date::text)",
         live("o", sens)
     );
+    let found = rows(conn, &sql, pid).await?;
+    let docs: Vec<Uuid> = found
+        .iter()
+        .map(|r| r.try_get::<Option<Uuid>, _>("doc"))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let issuers = document_issuers(conn, &docs).await?;
     let mut out = Vec::new();
-    for r in rows(conn, &sql, pid).await? {
+    for r in found {
         let n: i64 = r.try_get("n")?;
         let flagged: i64 = r.try_get("flagged")?;
-        let provider = text(&r, "provider")?;
+        let doc: Option<Uuid> = r.try_get("doc")?;
+        let provider = doc
+            .and_then(|d| issuers.get(&d))
+            .and_then(|i| i.shown(perm))
+            .map(String::from);
         let flagged_text = match flagged {
             0 => None,
             1 => Some(t.flagged1.to_string()),
@@ -562,15 +579,16 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
             title,
             Some(detail),
             text(&r, "src")?,
-            text(&r, "label")?,
             provider,
         ));
     }
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn records(
     conn: &mut PgConnection,
+    perm: &Permission,
     pid: Uuid,
     sens: bool,
     t: &Words,
@@ -581,7 +599,7 @@ async fn records(
     let mut out = Vec::new();
     if want.contains("medication") {
         let sql = format!(
-            "select m.name, m.strength, m.started, m.stopped, m.reason_text, m.dose_text, m.src_id, s.label \
+            "select m.name, m.strength, m.started, m.stopped, m.reason_text, m.dose_text, m.src_id \
              from medication_statement m join src s on s.id = m.src_id where m.profile_id = $1 and {}",
             live("m", sens)
         );
@@ -592,7 +610,7 @@ async fn records(
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let (src, label) = (text(&r, "src_id")?, text(&r, "label")?);
+            let src = text(&r, "src_id")?;
             let started = day(&r, "started")?;
             let stopped = day(&r, "stopped")?;
             let start_title = if started.is_some_and(|d| d > today) {
@@ -611,7 +629,6 @@ async fn records(
                 start_title.replace("{name}", &name),
                 text(&r, "dose_text")?,
                 src.clone(),
-                label.clone(),
                 None,
             ));
             out.push(event(
@@ -620,7 +637,6 @@ async fn records(
                 end_title.replace("{name}", &name),
                 t.word(text(&r, "reason_text")?),
                 src,
-                label,
                 None,
             ));
         }
@@ -629,7 +645,7 @@ async fn records(
         let sql = format!(
             "select c.text, c.code_system, c.code, coalesce(c.onset, c.effective_at::date) as day, \
              c.recorded_at::date as recorded_day, \
-             c.verification_status, c.clinical_status, c.abatement, c.src_id, s.label, s.doctor_confirmed from condition c \
+             c.verification_status, c.clinical_status, c.abatement, c.src_id, s.doctor_confirmed from condition c \
              join src s on s.id = c.src_id where c.profile_id = $1 and {}",
             live("c", sens)
         );
@@ -661,7 +677,6 @@ async fn records(
                 text(&r, "text")?.unwrap_or_default(),
                 Some(detail),
                 text(&r, "src_id")?,
-                text(&r, "label")?,
                 None,
             ));
         }
@@ -669,7 +684,7 @@ async fn records(
     if want.contains("vaccine") {
         let sql = format!(
             "select i.vaccine, coalesce(i.occurred, i.effective_at::date) as day, i.dose_number, i.lot, \
-             i.src_id, s.label from immunization i join src s on s.id = i.src_id where i.profile_id = $1 and {}",
+             i.src_id from immunization i join src s on s.id = i.src_id where i.profile_id = $1 and {}",
             live("i", sens)
         );
         for r in rows(conn, &sql, pid).await? {
@@ -682,7 +697,6 @@ async fn records(
                 text(&r, "vaccine")?.unwrap_or_default(),
                 Some(detail),
                 text(&r, "src_id")?,
-                text(&r, "label")?,
                 None,
             ));
         }
@@ -690,7 +704,7 @@ async fn records(
     if want.contains("visit") {
         let sql = format!(
             "select e.class, e.provider_name, e.reason_text, coalesce(e.period_start, e.effective_at)::date as day, \
-             e.src_id, s.label from encounter e join src s on s.id = e.src_id where e.profile_id = $1 and {}",
+             e.src_id from encounter e join src s on s.id = e.src_id where e.profile_id = $1 and {}",
             live("e", sens)
         );
         for r in rows(conn, &sql, pid).await? {
@@ -702,14 +716,13 @@ async fn records(
                 title,
                 provider.clone(),
                 text(&r, "src_id")?,
-                text(&r, "label")?,
                 provider,
             ));
         }
     }
     if want.contains("procedure") {
         let sql = format!(
-            "select p.text, p.code_system, p.code, coalesce(p.performed, p.effective_at::date) as day, p.src_id, s.label \
+            "select p.text, p.code_system, p.code, coalesce(p.performed, p.effective_at::date) as day, p.src_id \
              from procedure p join src s on s.id = p.src_id where p.profile_id = $1 and {}",
             live("p", sens)
         );
@@ -720,13 +733,12 @@ async fn records(
                 text(&r, "text")?.unwrap_or_default(),
                 coded(&r)?,
                 text(&r, "src_id")?,
-                text(&r, "label")?,
                 None,
             ));
         }
     }
     if want.contains("document") {
-        out.extend(documents(conn, pid, sens, t).await?);
+        out.extend(documents(conn, perm, pid, sens, t).await?);
     }
     if want.contains("imaging") {
         out.extend(imaging(conn, pid, sens, t, viewer).await?);
@@ -763,7 +775,7 @@ async fn imaging(
         "select i.id, i.study_instance_uid, i.orthanc_id, i.modality, i.description, i.study_date, \
          coalesce(i.study_date, r.day, i.recorded_at::date) as day, \
          (i.fhir->>'numberOfSeries')::int as series, (i.fhir->>'numberOfInstances')::int as instances, \
-         r.id as report, i.src_id, s.label \
+         r.id as report, i.src_id \
          from imaging_study i join src s on s.id = i.src_id \
          left join lateral (select d.id, coalesce(d.collected_at, d.reported_at)::date as day from document d \
            where d.id = i.report_document_id and d.profile_id = i.profile_id and {}) r on true \
@@ -778,15 +790,7 @@ async fn imaging(
             .filter(|d| !d.is_empty())
             .or_else(|| modality.clone())
             .unwrap_or_else(|| t.imaging.to_string());
-        let Some(mut e) = event(
-            day(&r, "day")?,
-            "imaging",
-            title,
-            modality,
-            text(&r, "src_id")?,
-            text(&r, "label")?,
-            None,
-        ) else {
+        let Some(mut e) = event(day(&r, "day")?, "imaging", title, modality, text(&r, "src_id")?, None) else {
             continue;
         };
         let id: Uuid = r.try_get("id")?;
@@ -816,35 +820,47 @@ async fn imaging(
 /// they were collected, else reported. A document with neither date has no place on the timeline
 /// (the day it was uploaded is not a day anything happened). A document with a sensitive fact is
 /// sensitive. A document has no `src`: it is its own source.
-async fn documents(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Vec<Option<Event>>> {
+async fn documents(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    pid: Uuid,
+    sens: bool,
+    t: &Words,
+) -> R<Vec<Option<Event>>> {
     let sql = format!(
-        "select d.id, d.doc_type, d.filename, d.provider_name, coalesce(d.collected_at, d.reported_at)::date as day \
+        "select d.id, d.doc_type, d.filename, coalesce(d.collected_at, d.reported_at)::date as day \
          from document d where d.profile_id = $1 and {shown} \
          and d.doc_type is distinct from 'lab_report' and d.doc_type is distinct from 'genomics' \
          order by d.id",
         shown = shown_document_sql(sens),
     );
+    let found = rows(conn, &sql, pid).await?;
+    let ids: Vec<Uuid> = found
+        .iter()
+        .map(|r| r.try_get::<Uuid, _>("id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    // the provider is the document's issuer, shown only with the document's own scope
+    let issuers = document_issuers(conn, &ids).await?;
     let mut out = Vec::new();
-    for r in rows(conn, &sql, pid).await? {
+    for r in found {
         let doc_type = text(&r, "doc_type")?;
         let title = t
             .doc_types
             .iter()
             .find(|(k, _)| Some(*k) == doc_type.as_deref())
             .map_or(t.document, |(_, w)| *w);
-        let provider = text(&r, "provider_name")?.filter(|p| !p.is_empty());
+        let id: Uuid = r.try_get("id")?;
+        let provider = issuers.get(&id).and_then(|i| i.shown(perm)).map(String::from);
         let Some(mut e) = event(
             day(&r, "day")?,
             "document",
             title.to_string(),
             provider.clone(),
             None,
-            None,
             provider,
         ) else {
             continue;
         };
-        let id: Uuid = r.try_get("id")?;
         let filename = text(&r, "filename")?.filter(|f| !f.is_empty()).map_or(
             Value::Null,
             |f| json!({"trust": "untrusted_text", "origin": "filename", "text": f}),
@@ -870,17 +886,18 @@ struct Segment {
     end_unknown: bool,
     label: String,
     src: Option<String>,
-    src_label: Option<String>,
 }
 
 impl Segment {
-    fn json(&self) -> Value {
+    /// The segment with its source label as the reader may see it (`labels`, [`shown_labels`]).
+    fn json(&self, labels: &HashMap<String, Option<String>>) -> Value {
+        let src_label = self.src.as_ref().and_then(|s| labels.get(s)).cloned().flatten();
         let mut segment = json!({
             "date": py_date(&self.date),
             "end": self.end.as_ref().map(py_date),
             "label": self.label,
             "src": self.src,
-            "src_label": self.src_label,
+            "src_label": src_label,
         });
         if self.end_unknown {
             segment["end_unknown"] = json!(true);
@@ -914,12 +931,12 @@ async fn spans(
     want: &BTreeSet<&str>,
     window: (Option<NaiveDate>, Option<NaiveDate>),
     today: NaiveDate,
-) -> R<Vec<Value>> {
+) -> R<Vec<Span>> {
     let mut out: Vec<Span> = Vec::new();
     if want.contains("diagnosis") {
         let sql = format!(
-            "select c.text, coalesce(c.onset, c.effective_at::date) as day, c.abatement, c.clinical_status, c.src_id, \
-             s.label from condition c join src s on s.id = c.src_id where c.profile_id = $1 and {} \
+            "select c.text, coalesce(c.onset, c.effective_at::date) as day, c.abatement, c.clinical_status, c.src_id \
+             from condition c join src s on s.id = c.src_id where c.profile_id = $1 and {} \
              and c.verification_status not in ('refuted', 'entered-in-error')",
             live("c", sens)
         );
@@ -939,7 +956,6 @@ async fn spans(
                     end_unknown: false,
                     label,
                     src: text(&r, "src_id")?,
-                    src_label: text(&r, "label")?,
                 }],
             });
         }
@@ -947,7 +963,7 @@ async fn spans(
     if want.contains("medication") {
         let sql = format!(
             "select lower(trim(coalesce(nullif(trim(m.ingredient), ''), m.name))) as key, m.name, m.strength, \
-             m.started, m.stopped, m.med_status, m.src_id, s.label from medication_statement m \
+             m.started, m.stopped, m.med_status, m.src_id from medication_statement m \
              join src s on s.id = m.src_id where m.profile_id = $1 and m.started is not null and {} \
              order by m.started, m.name, m.src_id",
             live("m", sens)
@@ -971,7 +987,6 @@ async fn spans(
                 end_unknown,
                 label,
                 src: text(&r, "src_id")?,
-                src_label: text(&r, "label")?,
             };
             // the window applies before naming, so a course it removes never names the row
             if !seg.within(window.0, window.1) {
@@ -1010,20 +1025,42 @@ async fn spans(
             &b.segments[0].src,
         ))
     });
-    Ok(out
-        .iter()
-        .map(|s| {
-            json!({
-                "type": s.kind,
-                "label": s.label,
-                "segments": s.segments.iter().map(Segment::json).collect::<Vec<_>>(),
-            })
+    Ok(out)
+}
+
+impl Span {
+    fn json(&self, labels: &HashMap<String, Option<String>>) -> Value {
+        json!({
+            "type": self.kind,
+            "label": self.label,
+            "segments": self.segments.iter().map(|g| g.json(labels)).collect::<Vec<_>>(),
         })
-        .collect())
+    }
+}
+
+/// The labels of the sources events and bars cite, as `perm` may see them: every `src_label` of the
+/// answer comes from here ([`issuer::src_labels`]).
+async fn shown_labels(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    items: &[Event],
+    spans: &[Span],
+) -> R<HashMap<String, Option<String>>> {
+    let ids: BTreeSet<String> = items
+        .iter()
+        .filter_map(|e| e.json["src"].as_str().map(str::to_owned))
+        .chain(
+            spans
+                .iter()
+                .flat_map(|s| s.segments.iter().filter_map(|g| g.src.clone())),
+        )
+        .collect();
+    let ids: Vec<String> = ids.into_iter().collect();
+    Ok(issuer::src_labels(conn, perm, &ids).await?)
 }
 
 async fn genome(conn: &mut PgConnection, pid: Uuid, t: &Words) -> R<Vec<Option<Event>>> {
-    let sql = "select g.imported_at::date as day, g.assay, g.build, g.owngenome_version, g.src_id, s.label \
+    let sql = "select g.imported_at::date as day, g.assay, g.build, g.owngenome_version, g.src_id \
                from genome_dataset g join src s on s.id = g.src_id where g.profile_id = $1 and g.status = 'current' \
                and not exists (select 1 from document d where d.id = g.document_id and d.status = 'retracted')";
     let mut out = Vec::new();
@@ -1042,7 +1079,6 @@ async fn genome(conn: &mut PgConnection, pid: Uuid, t: &Words) -> R<Vec<Option<E
             t.genome.to_string(),
             Some(format!("{version} · {assay} · {build}")),
             text(&r, "src_id")?,
-            text(&r, "label")?,
             Some("OwnGenome".into()),
         ));
     }
@@ -1109,14 +1145,14 @@ async fn timeline(
 
     let mut events: Vec<Option<Event>> = Vec::new();
     if want.contains("lab") {
-        events.extend(labs(&mut tx, pid, perm.may_read_sensitive("read:labs"), t).await?);
+        events.extend(labs(&mut tx, &perm, pid, perm.may_read_sensitive("read:labs"), t).await?);
     }
     // the viewer opens with the reader's own read:records only (imaging_proxy.rs viewer_permission)
     let viewer = perm
         .own_scopes
         .contains("read:records")
         .then_some(perm.profile.slug.as_str());
-    events.extend(records(&mut tx, pid, sens, t, &want, viewer, today).await?);
+    events.extend(records(&mut tx, &perm, pid, sens, t, &want, viewer, today).await?);
     if want.contains("genome") {
         events.extend(genome(&mut tx, pid, t).await?);
     }
@@ -1136,6 +1172,12 @@ async fn timeline(
             .then(a.tie.cmp(&b.tie))
     });
     let spans = spans(&mut tx, pid, sens, &want, (from_day, to_day), today).await?;
+    let labels = shown_labels(&mut tx, &perm, &items, &spans).await?;
+    for e in &mut items {
+        let shown = e.json["src"].as_str().and_then(|s| labels.get(s)).cloned().flatten();
+        e.json["src_label"] = json!(shown);
+    }
+    let spans: Vec<Value> = spans.iter().map(|s| s.json(&labels)).collect();
 
     let mut a = AuditEvent::new(principal.actor_kind(), "ui", "read");
     a.actor_id = principal.user_id;
