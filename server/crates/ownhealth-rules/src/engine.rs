@@ -375,6 +375,15 @@ impl Evaluation {
 
 // ------------------------------------------------------------------ loading ----
 
+/// The last reading an evaluation may see, in the order points are loaded: a chart point judged as
+/// of itself, so a later reading of the same day never lends it its status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cutoff {
+    pub effective_at: DateTime<Utc>,
+    pub recorded_at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
 async fn load_points(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -382,12 +391,21 @@ async fn load_points(
     known_at: Option<DateTime<Utc>>,
     group: Option<&str>,
     pack: &Pack,
+    through: Option<Cutoff>,
 ) -> Result<(HashMap<String, Vec<Point>>, i64)> {
     let mut where_ = vec![
         "o.profile_id = $1".to_string(),
         visible_sql("o", "$2"),
         "o.effective_at < $3".to_string(),
     ];
+    let cut = if group.is_some() { 6 } else { 4 };
+    if through.is_some() {
+        where_.push(format!(
+            "(o.effective_at, o.recorded_at, o.id) <= (${cut}, ${}, ${})",
+            cut + 1,
+            cut + 2
+        ));
+    }
     let mut codes: Vec<String> = Vec::new();
     if let Some(g) = group {
         codes = pack
@@ -414,6 +432,9 @@ async fn load_points(
         .bind(day_end(as_of));
     if let Some(g) = group {
         q = q.bind(vec![g.to_string()]).bind(codes);
+    }
+    if let Some(c) = through {
+        q = q.bind(c.effective_at).bind(c.recorded_at).bind(c.id);
     }
     let rows = q.fetch_all(&mut *conn).await?;
     let mut series: HashMap<String, Vec<Point>> = HashMap::new();
@@ -921,12 +942,25 @@ pub async fn evaluate(
     known_at: Option<DateTime<Utc>>,
     only_group: Option<&str>,
 ) -> Result<Evaluation> {
+    evaluate_through(conn, profile_id, as_of, pack, known_at, only_group, None).await
+}
+
+/// [`evaluate`] seeing only the readings up to and including `through`, when given.
+pub async fn evaluate_through(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    pack: &Pack,
+    known_at: Option<DateTime<Utc>>,
+    only_group: Option<&str>,
+    through: Option<Cutoff>,
+) -> Result<Evaluation> {
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("profile {profile_id} not found")))?;
     let minor = profile.is_minor(as_of, majority(&mut *conn, profile.household_id).await?);
     let age = profile.age_on(as_of);
-    let (series, sensitive) = load_points(&mut *conn, profile_id, as_of, known_at, only_group, pack).await?;
+    let (series, sensitive) = load_points(&mut *conn, profile_id, as_of, known_at, only_group, pack, through).await?;
 
     let mut flags: Vec<Map<String, Value>> = Vec::new();
     let mut stale: Vec<Map<String, Value>> = Vec::new();

@@ -211,8 +211,16 @@ fn shown(r: &Observation, units: &str) -> ApiResult<(Option<f64>, Option<String>
 
 /// Lane E's status word for this marker as of the point's day: the UI colours points with it and
 /// never computes one itself.
-async fn status(conn: &mut PgConnection, profile_id: Uuid, group: &str, day: NaiveDate) -> ApiResult<Value> {
-    Ok(json!(ownhealth_rules::status_word(conn, profile_id, group, day).await?))
+/// The status of chart point `r` as of itself: the engine sees the readings up to and including it.
+async fn status(conn: &mut PgConnection, profile_id: Uuid, r: &Observation, day: NaiveDate) -> ApiResult<Value> {
+    let through = ownhealth_rules::engine::Cutoff {
+        effective_at: r.effective_at,
+        recorded_at: r.recorded_at,
+        id: r.id,
+    };
+    Ok(json!(
+        ownhealth_rules::status_word_through(conn, profile_id, &r.alias_group, day, through).await?
+    ))
 }
 
 /// What an answer shows of the issuers of the rows it returns ([`issuer`]): each row's source label
@@ -894,8 +902,6 @@ async fn trend(
     let mut drawn: Vec<&Observation> = Vec::new();
     let mut skipped = 0usize;
     let mut converted: BTreeSet<String> = BTreeSet::new();
-    // a merged series (`name@provider`) draws several groups: each point takes its own group's status
-    let mut statuses: HashMap<(NaiveDate, &str), Value> = HashMap::new();
     // each drawn point's method and lab: a change is judged only between equal keys
     let mut previous_key: Option<MethodKey> = None;
     let mut point_keys = Vec::new();
@@ -1024,10 +1030,12 @@ async fn trend(
         }
         let unassessed =
             ownhealth_rules::is_point_unassessed(has_prior_exact, has_ref_bounds, has_flag, r.value_cmp.is_some());
-        let status_key = (day, r.alias_group.as_str());
-        if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(status_key) {
-            slot.insert(status(&mut tx, profile_id, &r.alias_group, day).await?);
-        }
+        // each point's status is judged as of the point itself, never with a later reading of its day
+        let point_status = if unassessed {
+            Value::Null
+        } else {
+            status(&mut tx, profile_id, r, day).await?
+        };
         let lab = r.document_id.and_then(|d| labs.get(&d)).and_then(DocIssuer::raw);
         let key = method_key(r.method.as_deref(), r.loinc.as_deref(), lab);
         let method_change = previous_key.as_ref().is_some_and(|k| *k != key);
@@ -1058,7 +1066,7 @@ async fn trend(
             "method_change": method_change,
             "src": r.src_id,
             "src_label": Value::Null,
-            "status": if unassessed { Value::Null } else { statuses.get(&status_key).cloned().unwrap_or(Value::Null) },
+            "status": point_status,
         });
         let mut point = point;
         if let Some(cmp) = &r.value_cmp {
