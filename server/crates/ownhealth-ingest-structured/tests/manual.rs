@@ -594,3 +594,83 @@ async fn a_manual_rename_with_same_value_and_unit_refreshes_canonical_units() ->
     assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
     Ok(())
 }
+
+#[tokio::test]
+async fn correcting_an_exact_observation_keeps_precision_and_offset() -> R {
+    use ownhealth_core::observations::{
+        CommitOptions, EffectivePrecision, ObservationIn, commit_observation, get_observation,
+    };
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T00:30:00+01:00")?;
+    let orig = commit_observation(
+        &mut tx,
+        &ObservationIn {
+            profile_id: fam.profile("alex"),
+            category: "laboratory".into(),
+            source_kind: "self_reported".into(),
+            printed_name: "Synthetic exact marker".into(),
+            printed_value: "5.0".into(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(rust_decimal::Decimal::new(50, 1)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_exact_marker".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(rust_decimal::Decimal::new(50, 1)),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: None,
+            derivation_version: "v".into(),
+            effective_at: at,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(fam.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Exact,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+
+    let corrected = add_manual_observation(
+        &mut tx,
+        &ManualObservation {
+            profile_id: fam.profile("alex"),
+            user_id: fam.user("alex"),
+            name: "Synthetic exact marker",
+            value: "5.2",
+            unit: Some("mg/dL"),
+            effective_at: at,
+            note: None,
+            category: Some("laboratory"),
+            loinc: None,
+            value_code: None,
+            corrects: Some(orig.id),
+            reason: Some("typo"),
+        },
+    )
+    .await?;
+    let saved = get_observation(&mut tx, corrected.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+    assert_eq!(saved.precision(), EffectivePrecision::Exact);
+    assert_eq!(saved.effective_offset_minutes, Some(60));
+    assert_eq!(saved.effective_date, chrono::NaiveDate::from_ymd_opt(2026, 12, 7));
+    Ok(())
+}

@@ -4,7 +4,7 @@
 //! truth layer and never change; the derived fields (loinc, unit_ucum, value_canonical,
 //! interpretation) come from the normalizer (lane A) and carry `derivation_version`.
 
-use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -294,6 +294,24 @@ impl Observation {
         let mins = i32::from(self.effective_offset_minutes?);
         let offset = FixedOffset::east_opt(mins.checked_mul(60)?)?;
         Some(self.effective_at.with_timezone(&offset))
+    }
+
+    /// Reconstruct `effective_at` so re-committing this row with `self.precision()` keeps its
+    /// exact instant, UTC offset, and local `effective_date` unchanged.
+    pub fn preserved_effective_at(&self) -> DateTime<FixedOffset> {
+        match self.precision() {
+            EffectivePrecision::Exact => self
+                .effective_at_with_offset()
+                .unwrap_or_else(|| self.effective_at.fixed_offset()),
+            EffectivePrecision::Date => match self.effective_date {
+                Some(date) if self.effective_at.date_naive() != date => {
+                    let noon = NaiveTime::from_hms_opt(12, 0, 0).unwrap_or(NaiveTime::MIN);
+                    Utc.from_utc_datetime(&date.and_time(noon)).fixed_offset()
+                }
+                _ => self.effective_at.fixed_offset(),
+            },
+            EffectivePrecision::Unspecified => self.effective_at.fixed_offset(),
+        }
     }
 
     /// Distinct deduplication key separating date-only, exact-time, and unspecified records.

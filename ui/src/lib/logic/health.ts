@@ -1,3 +1,5 @@
+import type { Status } from '../api/types.ts';
+
 // Pure helpers for the health-data screens (drug check, wearables), so node --test can run them.
 
 /** Whether a withheld list names this scope. The API sends 'genome' or 'read:genome'; both count. */
@@ -16,4 +18,19 @@ export function sliceStats(vals: (number | null)[]): { avg: number | null; days:
 	const nums = vals.filter((v): v is number => v != null);
 	const avg = nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
 	return { avg, days: nums.length, coverage: vals.length ? Math.round((nums.length / vals.length) * 100) : 0 };
+}
+
+const STATUS_KEY: Record<string, string> = {
+	ok: 'ok',
+	watch: 'watch',
+	out: 'out',
+	stale: 'stale',
+	nodata: 'nodata',
+	info: 'info',
+};
+
+/** i18n key for a health status chip or screen-reader label: `nodata` with measured data reads `unassessed`, never "No data". */
+export function statusLabelKey(status: Status | 'info', hasData = false): string {
+	if (status === 'nodata' && hasData) return 'unassessed';
+	return STATUS_KEY[status] ?? status;
 }

@@ -16,6 +16,7 @@
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
+	import { statusLabelKey } from '#lib/logic/health';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { buildBars, changeMarkLabel, labsOf, layoutEventLabels, layoutMarks, measKey, niceStep } from '#lib/logic/axis';
 	import { calcUnit, forGroup, rowsForCard } from '#lib/logic/calc';
@@ -272,7 +273,7 @@
 								{fmtObsVal(g.latest)}{#if g.latest.value != null && (g.latest.unit ?? g.latest.printed.unit)} <span class="muted" style="font-weight:400">{unitLabel(g.latest.unit ?? g.latest.printed.unit)}</span>{:else if g.latest.value == null && g.latest.printed.unit} <span class="muted" style="font-weight:400">{unitLabel(g.latest.printed.unit)}</span>{/if}
 							</td>
 							<td>
-								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} />
+								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} hasData={true} />
 								{:else if g.latest.interpretation}<span class="flag" style={ABN.has(g.latest.interpretation) ? `color:${C.out};border-color:${C.out}` : g.latest.interpretation === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{g.latest.interpretation}</span>
 								{:else}<span class="dim">—</span>{/if}
 							</td>
@@ -320,7 +321,7 @@
 				<div class="card" style="padding:12px 14px 6px">
 					<div style="display:flex;align-items:center;gap:6px 16px;margin-bottom:4px;flex-wrap:wrap">
 						<div class="kv"><span class="big num">{fmtPtVal(last)}</span>{#if last.unit}<span class="muted">{unitLabel(last.unit)}</span>{/if}</div>
-						{#if marker}<StatusChip status={marker.status} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{/if}
+						{#if marker}<StatusChip status={marker.status} hasData={true} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{/if}
 						<span class="muted" style="font-size:12px"><span class="num" style="white-space:nowrap">{last.date}</span> · <SourceChip label={last.src_label ?? last.src} src={last.src} onopen={openSource} /></span>
 						{#if (trends.data?.length ?? 0) > 1}
 							<div class="seg" role="group" aria-label={t('h1_th_value')} style="margin-left:auto">
@@ -565,7 +566,7 @@
 						{#each related as m (m.alias_group)}
 							<div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-top:1px solid #1c2632">
 								<a style="flex:1;color:inherit" href="/biomarkers?code={encodeURIComponent(m.alias_group)}">{m.name}</a>
-								<span class="num" style="color:{m.status === 'ok' ? 'inherit' : C[m.status]};font-weight:600">{numText(m.value)} {unitLabel(m.unit)}<span class="sr-only"> · {t(m.status)}</span></span>
+								<span class="num" style="color:{m.status === 'ok' ? 'inherit' : C[m.status]};font-weight:600">{numText(m.value)} {unitLabel(m.unit)}<span class="sr-only"> · {t(statusLabelKey(m.status, true))}</span></span>
 								{#if m.spark.length}<Sparkline values={m.spark} status={m.status} w={60} h={20} />{/if}
 							</div>
 						{/each}

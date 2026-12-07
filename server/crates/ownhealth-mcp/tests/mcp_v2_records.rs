@@ -1984,3 +1984,68 @@ async fn a_date_only_correction_repicks_an_age_banded_numeric_range() -> R {
     assert_eq!(saved.interpretation.as_deref(), Some("N"));
     Ok(())
 }
+
+#[tokio::test]
+async fn correcting_a_date_only_observation_without_timing_keeps_local_date() -> R {
+    use ownhealth_core::observations::{
+        CommitOptions, EffectivePrecision, ObservationIn, commit_observation, get_observation,
+    };
+    use ownhealth_core::provenance::SrcRef;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T00:30:00+01:00")?;
+    let mut conn = w.conn().await?;
+    let orig = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: w.pid("alex"),
+            category: "laboratory".into(),
+            source_kind: "self_reported".into(),
+            printed_name: "Synthetic date marker".into(),
+            printed_value: "60".into(),
+            printed_unit: None,
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(60.into()),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_date_marker".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: None,
+            derivation_version: "v".into(),
+            effective_at: at,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    drop(conn);
+
+    // Correct value only (no timing field): must keep Date precision and 2026-12-07 (not UTC 2026-12-06).
+    let queued = propose_correction(&mcp, orig.id, json!({"value": "61"})).await?.ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected date row"))?;
+    assert_eq!(saved.precision(), EffectivePrecision::Date);
+    assert_eq!(saved.effective_date, chrono::NaiveDate::from_ymd_opt(2026, 12, 7));
+    Ok(())
+}

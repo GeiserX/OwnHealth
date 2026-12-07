@@ -1808,3 +1808,109 @@ async fn rederive_computes_age_from_local_date_not_utc_date() -> R {
     assert_eq!(after.interpretation.as_deref(), Some("N"));
     Ok(())
 }
+
+#[tokio::test]
+async fn rederive_twice_keeps_precision_offset_and_local_date() -> R {
+    use ownhealth_core::observations::{EffectivePrecision, get_observation};
+
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let pid = f.profile("alex");
+    sqlx::query("update profile set birth_date = '2008-12-07' where id = $1")
+        .bind(pid)
+        .execute(&mut *tx)
+        .await?;
+
+    let expected_date = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).expect("date");
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T00:30:00+01:00")?;
+    let make_obs = |name: &str, group: &str| ObservationIn {
+        profile_id: pid,
+        category: "laboratory".into(),
+        source_kind: "clinical".into(),
+        printed_name: name.into(),
+        printed_value: "60".into(),
+        printed_unit: None,
+        printed_ref_range: Some("Children: 20 - 50; Adults: 30 - 80".into()),
+        printed_flag: None,
+        value_num: Some(Decimal::from(60)),
+        value_cmp: None,
+        value_text: None,
+        value_code: None,
+        method: None,
+        ref_low: Some(Decimal::from(30)),
+        ref_high: Some(Decimal::from(80)),
+        ref_applies: Some(json!({"age_min": 18})),
+        specimen: None,
+        loinc: None,
+        alias_group: group.into(),
+        unit_ucum: None,
+        value_canonical: None,
+        unit_canonical: None,
+        // Stale flag gives pass 1 a reason to supersede both rows.
+        interpretation: Some("H".into()),
+        derivation_version: derivation_version(),
+        effective_at: at,
+        document_id: None,
+        candidate_row_id: None,
+        report_key: None,
+        sensitivity: Vec::new(),
+        fhir: None,
+    };
+
+    let exact_orig = commit_observation(
+        &mut tx,
+        &make_obs("Synthetic tz exact", "synthetic_tz_exact"),
+        &SrcRef::New(SrcIn::manual(Some(f.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Exact,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    let date_orig = commit_observation(
+        &mut tx,
+        &make_obs("Synthetic tz date", "synthetic_tz_date"),
+        &SrcRef::New(SrcIn::manual(Some(f.user("alex")))),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+
+    let changed1 = rederive(&mut tx, Some(pid), None).await?;
+    assert_eq!(changed1, 2, "pass 1 should supersede both stale-flag rows");
+
+    let exact_v2_id: uuid::Uuid = sqlx::query_scalar("select id from observation where supersedes = $1")
+        .bind(exact_orig.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let date_v2_id: uuid::Uuid = sqlx::query_scalar("select id from observation where supersedes = $1")
+        .bind(date_orig.id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let exact_v2 = get_observation(&mut tx, exact_v2_id).await?.expect("exact v2");
+    assert_eq!(exact_v2.precision(), EffectivePrecision::Exact);
+    assert_eq!(exact_v2.effective_date, Some(expected_date));
+    assert_eq!(exact_v2.effective_offset_minutes, Some(60));
+    assert_eq!(exact_v2.ref_low, Some(Decimal::from(30)));
+    assert_eq!(exact_v2.ref_high, Some(Decimal::from(80)));
+    assert_eq!(exact_v2.ref_applies, Some(json!({"age_min": 18})));
+    assert_eq!(exact_v2.interpretation.as_deref(), Some("N"));
+
+    let date_v2 = get_observation(&mut tx, date_v2_id).await?.expect("date v2");
+    assert_eq!(date_v2.precision(), EffectivePrecision::Date);
+    assert_eq!(date_v2.effective_date, Some(expected_date));
+    assert_eq!(date_v2.effective_offset_minutes, None);
+    assert_eq!(date_v2.ref_low, Some(Decimal::from(30)));
+    assert_eq!(date_v2.ref_high, Some(Decimal::from(80)));
+    assert_eq!(date_v2.ref_applies, Some(json!({"age_min": 18})));
+    assert_eq!(date_v2.interpretation.as_deref(), Some("N"));
+
+    // Pass 2 must be a no-op with identical bounds, flag, and date metadata.
+    let changed2 = rederive(&mut tx, Some(pid), None).await?;
+    assert_eq!(changed2, 0, "second rederive must keep local date and make no changes");
+    Ok(())
+}
