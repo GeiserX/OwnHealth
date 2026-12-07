@@ -357,7 +357,7 @@ lab: r.try_get("lab")?,
 .map(|(g, at, src)| json!({"group": g, "date": iso(at.date_naive()), "src": src}))
 "group": g, "value": value, "unit": unit, "date": iso(at.date_naive()), "status": status,
 -- series keys: only pack markers and pack rules emit a group, so an unmapped group keys a series nothing emits
-let mut group: String = r.try_get("alias_group")?;
+let alias_group: String = r.try_get("alias_group")?;
 s.insert("group".into(), json!(key));
 found.insert("group".into(), json!(key));
 f.insert("group".into(), json!(key));
