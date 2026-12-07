@@ -107,7 +107,9 @@ async fn the_family_section_names_a_hint_by_rule_and_relationship_the_same_for_e
         assert_eq!(fam["family_hash12"].as_str().map(str::len), Some(12), "{fam}");
         // the hash is checked above; it is hex that changes by date, so it may contain "247" by chance
         let mut rest = fam.clone();
-        rest.as_object_mut().unwrap().remove("family_hash12");
+        if let Some(o) = rest.as_object_mut() {
+            o.shift_remove("family_hash12");
+        }
         for leak in ["http", "Carmen", "carmen", "247", src.as_str()] {
             assert!(!rest.to_string().contains(leak), "{leak} in {fam}");
         }
