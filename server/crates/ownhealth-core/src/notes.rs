@@ -94,6 +94,8 @@ pub struct NoteQuoteIn {
     #[serde(default = "default_quote_origin")]
     pub origin: String,
     pub quoted_text: String,
+    /// Accepted for wire compatibility; ignored on write and computed by the server
+    /// from whether the matched excerpt is a strict subset of the cited bbox or page.
     #[serde(default)]
     pub clipped: bool,
 }
@@ -507,31 +509,22 @@ async fn resolve_quote_documents(
         };
         let ocr_layer = matches!(word_layer.as_str(), "ocr" | "paperless_ocr");
         let has_layer = word_layer != "none" && (text_layer_ok || ocr_layer);
-        let (text, clipped) = if let Some(bbox) = q.bbox {
+        let owner = BlobOwner::Profile(own.profile.id);
+        let (source_text, not_found_msg) = if let Some(bbox) = q.bbox {
             let Some(hash) = words_blob.filter(|_| has_layer) else {
                 return Err(Error::Invalid("quote bbox needs a stored word layer.".into()));
             };
-            let owner = BlobOwner::Profile(own.profile.id);
-            let mut words = read_words(blobs, owner, &hash)?;
             // Source boxes round to hundredths of a point, while OCR words keep full precision.
             let tolerance_pt = if ocr_layer { 0.01 } else { 0.0 };
-            words.retain(|word| {
-                let [left, top, right, bottom] = word.bbox.map(|point| point as f32);
-                word.hidden.is_none()
-                    && left >= bbox[0] - tolerance_pt
-                    && top >= bbox[1] - tolerance_pt
-                    && right <= bbox[2] + tolerance_pt
-                    && bottom <= bbox[3] + tolerance_pt
-            });
-            let region = lines(&words)
-                .into_iter()
-                .map(|(text, _)| text)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let region_words: Vec<_> = region.split_whitespace().collect();
-            let selected = matching_quote_words(&region_words, &q.quoted_text)
-                .ok_or_else(|| Error::Invalid("quote quoted_text does not appear inside the cited bbox.".into()))?;
-            (selected.join(" "), selected.len() < region_words.len())
+            (
+                visible_words_text(blobs, owner, &hash, Some((bbox, tolerance_pt)))?,
+                "quote quoted_text does not appear inside the cited bbox.",
+            )
+        } else if let Some(hash) = words_blob.filter(|_| has_layer) {
+            (
+                visible_words_text(blobs, owner, &hash, None)?,
+                "quote quoted_text must match whole words on the cited page.",
+            )
         } else {
             let Some(stored) = text_content.filter(|_| has_layer) else {
                 return Err(Error::Invalid(format!(
@@ -539,11 +532,10 @@ async fn resolve_quote_documents(
                     q.page_no
                 )));
             };
-            let page_words: Vec<_> = stored.split_whitespace().collect();
-            let selected = matching_quote_words(&page_words, &q.quoted_text)
-                .ok_or_else(|| Error::Invalid("quote quoted_text must match whole words on the cited page.".into()))?;
-            (selected.join(" "), q.clipped)
+            (stored, "quote quoted_text must match whole words on the cited page.")
         };
+        let source_words: Vec<_> = source_text.split_whitespace().collect();
+        let (text, clipped) = resolve_quote_excerpt(&source_words, &q.quoted_text, not_found_msg)?;
         total_quote_chars += validate_quote_length(&text)?;
         resolved.push(ResolvedQuote {
             document_id: doc_id,
@@ -555,8 +547,47 @@ async fn resolve_quote_documents(
     Ok(resolved)
 }
 
+/// Read visible words from a stored word layer, optionally filtered to a bounding box,
+/// and return them joined in reading order.
+fn visible_words_text(
+    blobs: &BlobStore,
+    owner: BlobOwner,
+    hash: &[u8],
+    bbox_filter: Option<([f32; 4], f32)>,
+) -> Result<String> {
+    let mut words = read_words(blobs, owner, hash)?;
+    words.retain(|word| {
+        if word.hidden.is_some() {
+            return false;
+        }
+        let Some((bbox, tolerance_pt)) = bbox_filter else {
+            return true;
+        };
+        let [left, top, right, bottom] = word.bbox.map(|point| point as f32);
+        left >= bbox[0] - tolerance_pt
+            && top >= bbox[1] - tolerance_pt
+            && right <= bbox[2] + tolerance_pt
+            && bottom <= bbox[3] + tolerance_pt
+    });
+    Ok(lines(&words)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// Validate a requested quote against the words of its cited bbox or page,
+/// returning the canonical source text and whether it is a strict excerpt (`clipped`).
+fn resolve_quote_excerpt(source_words: &[&str], requested: &str, not_found_msg: &str) -> Result<(String, bool)> {
+    let selected = matching_quote_words(source_words, requested).ok_or_else(|| Error::Invalid(not_found_msg.into()))?;
+    Ok((selected.join(" "), selected.len() < source_words.len()))
+}
+
 fn matching_quote_words<'a>(words: &'a [&str], quote: &str) -> Option<&'a [&'a str]> {
     let requested: Vec<_> = quote.split_whitespace().collect();
+    if requested.is_empty() {
+        return None;
+    }
     words.windows(requested.len()).find(|window| {
         window
             .iter()
@@ -1334,5 +1365,22 @@ mod tests {
             all.contains("status in ('current', 'superseded', 'retracted')"),
             "{all}"
         );
+    }
+
+    #[test]
+    fn resolve_quote_excerpt_computes_clipped_and_rejects_partial_words() {
+        let page = ["Synthetic", "reading:", "142", "mg/dL"];
+
+        let (text, clipped) = resolve_quote_excerpt(&page, "reading 142", "no match").expect("partial excerpt matches");
+        assert_eq!(text, "reading: 142");
+        assert!(clipped);
+
+        let (text, clipped) = resolve_quote_excerpt(&page, "Synthetic reading: 142 mg/dL", "no match")
+            .expect("full page excerpt matches");
+        assert_eq!(text, "Synthetic reading: 142 mg/dL");
+        assert!(!clipped);
+
+        assert!(resolve_quote_excerpt(&page, "42", "no match").is_err());
+        assert!(resolve_quote_excerpt(&page, "   ", "no match").is_err());
     }
 }
