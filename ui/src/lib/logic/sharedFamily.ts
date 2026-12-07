@@ -52,8 +52,36 @@ export function acceptEdits(p: FamilyPreview, choices: Record<string, FieldChoic
 	return edits;
 }
 
-/** Keep the file's relative on this profile only: the stream stays local from now on. */
-export const keepLocalEdits = (): Record<string, unknown> => ({ keep_local: true });
+/** Keep the file's relative on this profile only: the stream stays local from now on. The digest
+ * names the binding the reviewer saw, so a binding changed meanwhile sends the item back. */
+export function keepLocalEdits(p: FamilyPreview | null): Record<string, unknown> | null {
+	return p?.keep_digest ? { keep_local: true, digest_seen: p.keep_digest } : null;
+}
+
+/** The approval of a conflict: the choices and the digest of the values the reviewer saw. */
+export function conflictEdits(p: FamilyPreview, choices: Record<string, FieldChoice>): Record<string, unknown> | null {
+	return p.digest ? { choices, digest_seen: p.digest } : null;
+}
+
+/** The preview an approval may act on: none while a newer preview loads, and none when the preview
+ * is for another target than the one selected (`selected` undefined means the item's suggestion). */
+export function approvable(p: FamilyPreview | null, selected: string | undefined, pending: boolean): FamilyPreview | null {
+	if (pending || !p || p.unavailable) return null;
+	if (selected !== undefined && p.ancestor_id !== selected) return null;
+	return p;
+}
+
+/** Previews arrive out of order: only the newest request may set what the page shows. */
+export function latestOnly() {
+	let seq = 0;
+	return {
+		/** A new request; the returned check says whether it is still the newest. */
+		start(): () => boolean {
+			const mine = ++seq;
+			return () => mine === seq;
+		}
+	};
+}
 
 /** The line a family item shows in the list: the relative's name from the file, or the item kind. */
 export function familyTitle(kind: FamilyKind, payload: Record<string, unknown>, preview: FamilyPreview | null, word: Word): string {

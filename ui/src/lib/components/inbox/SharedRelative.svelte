@@ -2,18 +2,23 @@
 	// A review item about a relative shared across the household (#305). A link or a change shows the
 	// fields the file would change, each with take or keep; accept sends the choices with the digest the
 	// reviewer saw, so a change made meanwhile sends the item back instead of overwriting it. A conflict
-	// asks for one value per field. An adopt asks whether a profile's relative is the shared one.
+	// asks for one value per field, with its digest too. An adopt asks whether a profile's relative is
+	// the shared one. Only the newest preview shows, and accept waits until the preview of the selected
+	// target has arrived, so it never sends another target's digest.
 	import { tf } from '#lib/components/pages1/util.svelte';
 	import { acceptReview, dismissReview, getFamilyPreview, rejectReview } from '#lib/api/core';
 	import type { FamilyPreview, ReviewItem } from '#lib/api/types';
 	import { t } from '#lib/i18n/index.svelte';
 	import {
 		acceptEdits,
+		approvable,
+		conflictEdits,
 		defaultChoices,
 		defaultConflictChoices,
 		fieldKey,
 		fieldValue,
 		keepLocalEdits,
+		latestOnly,
 		type FieldChoice
 	} from '#lib/logic/sharedFamily';
 
@@ -31,16 +36,24 @@
 	const kind = $derived(item.kind);
 	let preview = $state<FamilyPreview | null>(null);
 	let failed = $state(false);
+	let pending = $state(false);
 	let target = $state<string | undefined>(undefined);
 	let choices = $state<Record<string, FieldChoice>>({});
+	const requests = latestOnly();
 
 	async function load(ancestor?: string) {
+		const newest = requests.start();
 		failed = false;
+		pending = true;
 		try {
-			preview = await getFamilyPreview(item.id, ancestor);
-			choices = kind === 'family_conflict' ? defaultConflictChoices(preview) : defaultChoices(preview);
+			const next = await getFamilyPreview(item.id, ancestor);
+			if (!newest()) return;
+			preview = next;
+			choices = kind === 'family_conflict' ? defaultConflictChoices(next) : defaultChoices(next);
 		} catch {
-			failed = true;
+			if (newest()) failed = true;
+		} finally {
+			if (newest()) pending = false;
 		}
 	}
 	$effect(() => {
@@ -48,8 +61,19 @@
 	});
 	const unavailable = $derived(failed || !!preview?.unavailable);
 	const candidates = $derived(preview?.candidates ?? []);
-	const accept = () => onact(() => acceptReview(item.id, preview ? acceptEdits(preview, choices) : undefined));
-	const acceptConflict = () => onact(() => acceptReview(item.id, { choices }));
+	// the preview of the selected target, once it has arrived; nothing to approve before that
+	const ready = $derived(approvable(preview, target, pending));
+	const keep = $derived(pending ? null : keepLocalEdits(preview));
+	const accept = () => {
+		if (ready) onact(() => acceptReview(item.id, acceptEdits(ready, choices)));
+	};
+	const acceptConflict = () => {
+		const edits = ready && conflictEdits(ready, choices);
+		if (edits) onact(() => acceptReview(item.id, edits));
+	};
+	const keepLocal = () => {
+		if (keep) onact(() => acceptReview(item.id, keep));
+	};
 	const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 </script>
 
@@ -63,8 +87,8 @@
 	{:else if kind === 'family_conflict'}
 		{#if unavailable}
 			<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_fs_unavailable')}</div>
-		{:else if preview}
-			{#each preview.conflicts ?? [] as c (c.field)}
+		{:else if ready}
+			{#each ready.conflicts ?? [] as c (c.field)}
 				<fieldset>
 					<legend>{t(fieldKey(c.field))}</legend>
 					<label><input type="radio" name="{item.id}-{c.field}" checked={choices[c.field] === 'keep'} disabled={busy} onchange={() => (choices[c.field] = 'keep')} /> {t('i2_fs_current')} · {fieldValue(c.field, c.current, word)}</label>
@@ -75,7 +99,7 @@
 			{/each}
 		{/if}
 		<div class="acts">
-			{#if !unavailable && preview}<button class="btn sm ok" disabled={busy} onclick={acceptConflict}>{t('i2_accept')}</button>{/if}
+			{#if !unavailable && preview}<button class="btn sm ok" disabled={busy || !ready} onclick={acceptConflict}>{t('i2_accept')}</button>{/if}
 			<button class="btn sm" disabled={busy} onclick={() => onact(() => dismissReview(item.id))}>{t('i2_dismiss')}</button>
 		</div>
 	{:else}
@@ -94,13 +118,16 @@
 			<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_fs_unavailable')}</div>
 		{:else if preview && !preview.ancestor_id}
 			<div class="dim" style="font-size:11.5px">{t('i2_fs_choose')}</div>
-		{:else if preview && !(preview.fields ?? []).length}
+		{:else if !ready}
+			<!-- the selected target's preview is on its way -->
+		{:else if !(ready.fields ?? []).length}
 			<div class="dim" style="font-size:11.5px">{t('i2_fs_no_fields')}</div>
-		{:else if preview}
+		{:else}
+			{#if ready.relinks}<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_fs_relinks')}</div>{/if}
 			<table class="t fs">
 				<thead><tr><th></th><th>{t('i2_fs_current')}</th><th>{t('i2_fs_incoming')}</th><th></th></tr></thead>
 				<tbody>
-					{#each preview.fields ?? [] as f (f.field)}
+					{#each ready.fields ?? [] as f (f.field)}
 						<tr>
 							<td>{t(fieldKey(f.field))}</td>
 							<td class="dim">{fieldValue(f.field, f.current, word)}</td>
@@ -115,8 +142,8 @@
 			</table>
 		{/if}
 		<div class="acts">
-			{#if !unavailable && preview?.ancestor_id}<button class="btn sm ok" disabled={busy} onclick={accept}>{t('i2_accept')}</button>{/if}
-			<button class="btn sm" disabled={busy} onclick={() => onact(() => acceptReview(item.id, keepLocalEdits()))}>{t('i2_fs_keep_local')}</button>
+			{#if !unavailable && preview?.ancestor_id}<button class="btn sm ok" disabled={busy || !ready} onclick={accept}>{t('i2_accept')}</button>{/if}
+			<button class="btn sm" disabled={busy || !keep} onclick={keepLocal}>{t('i2_fs_keep_local')}</button>
 			<button class="btn sm no" disabled={busy} onclick={() => onact(() => rejectReview(item.id, 'rejected in review'))}>{t('i2_reject')}</button>
 		</div>
 	{/if}

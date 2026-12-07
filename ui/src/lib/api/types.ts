@@ -121,6 +121,8 @@ export interface McpChangeReview extends Record<string, unknown> {
 export interface FamilyPreview {
 	ancestor_id?: Uuid;
 	digest?: Uuid;
+	keep_digest?: Uuid;
+	relinks?: boolean;
 	display_name?: string | null;
 	unavailable?: boolean;
 	fields?: { field: string; current: unknown; incoming: unknown; after: unknown }[];

@@ -2620,6 +2620,7 @@ export const pt: Table = {
 	i2_fs_choose: "Escolhe o familiar partilhado",
 	i2_fs_unnamed: "um familiar que não podes abrir",
 	i2_fs_unavailable: "Há ficheiros deste familiar que não podes abrir, por isso os valores não são mostrados.",
+	i2_fs_relinks: "Este perfil desligou este familiar. Ao aprovar, volta a ficar ligado.",
 	i2_fs_no_fields: "Nada muda no familiar partilhado.",
 	i2_fs_age: "{n} anos",
 	i2_fs_f_display_name: "Nome",
