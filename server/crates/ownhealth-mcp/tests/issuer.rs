@@ -586,3 +586,211 @@ async fn the_status_names_a_pending_rows_lab_as_every_read_of_the_group_does() -
     assert!(pending(&got).contains("indice_r@labsur"), "{got}");
     Ok(())
 }
+
+/// A draw holds the rows of one report and only those: two rows sharing a report key are one draw,
+/// a row of another report is another, and no draw id names the lab.
+#[tokio::test]
+async fn a_draw_holds_the_rows_of_its_report() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(alex)
+        .fetch_one(&mut *c)
+        .await?;
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, 'lab_report', 'LabNorte', 1) returning id",
+    )
+    .bind(household)
+    .bind(alex)
+    .bind(b"synthetic LabNorte draws".to_vec())
+    .fetch_one(&mut *c)
+    .await?;
+    let mut srcs = Vec::new();
+    for (value, day, key, x) in [
+        ("62", "2026-09-14", "labnorte:2026-09-14:k1", 10.0),
+        ("64", "2026-09-14", "labnorte:2026-09-14:k1", 50.0),
+        ("70", "2026-09-15", "labnorte:2026-09-15:k2", 90.0),
+    ] {
+        let o = obs(
+            "Frecuencia cardiaca",
+            value,
+            Some("/min"),
+            "frecuencia_cardiaca@labnorte",
+            None,
+            day,
+        )
+        .category("vital-signs")
+        .doc(doc)
+        .printed("report_key", json!(key));
+        srcs.push(add_obs(&mut c, alex, o, Some(region(alex, doc, [x, 20.0, x + 10.0, 40.0]))).await?);
+    }
+    let vitals = w.tok_scopes(scopes(&["read:vitals"])).await?;
+    let got = w
+        .connect(&vitals)
+        .await?
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Frecuencia cardiaca", "group_by": "draw", "detail": "full"}),
+        )
+        .await?
+        .ok();
+    assert!(!names_lab(&got), "{got}");
+    let draws = got["data"]["results"].as_array().cloned().unwrap_or_default();
+    assert_eq!(draws.len(), 2, "{got}");
+    let mut members: Vec<Vec<String>> = draws
+        .iter()
+        .map(|d| {
+            let mut s: Vec<String> = d["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["src"].as_str().map(String::from))
+                .collect();
+            s.sort();
+            s
+        })
+        .collect();
+    members.sort_by_key(Vec::len);
+    let mut first = vec![srcs[0].clone(), srcs[1].clone()];
+    first.sort();
+    assert_eq!(members, [vec![srcs[2].clone()], first], "{got}");
+    assert_ne!(draws[0]["draw_id"], draws[1]["draw_id"], "{got}");
+    Ok(())
+}
+
+/// A printed name that holds an `@` (`Pulse @ rest`) is a name, not a group with a lab part: it
+/// finds its rows by name, in a search and a trend.
+#[tokio::test]
+async fn a_printed_name_with_an_at_sign_still_resolves() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    let o = obs("Pulse @ rest", "58", Some("/min"), "pulse_rest", None, "2026-09-14").category("vital-signs");
+    add_obs(&mut c, alex, o, Some(manual(alex))).await?;
+    let vitals = w.tok_scopes(scopes(&["read:vitals"])).await?;
+    let cl = w.connect(&vitals).await?;
+    let search = cl
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Pulse @ rest"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(search["data"]["results"].as_array().map_or(0, Vec::len), 1, "{search}");
+    let trend = cl
+        .call(
+            "get_trend",
+            json!({"profile": "alex", "code": "Pulse @ rest", "window": "all"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(trend["data"]["points"].as_array().map_or(0, Vec::len), 1, "{trend}");
+    // a group that names a lab the token may not see still reads as one that does not exist
+    let o = obs("Pulso", "64", Some("/min"), "pulso@labnorte", None, "2026-09-14").category("vital-signs");
+    add_obs(&mut c, alex, o, Some(manual(alex))).await?;
+    let hidden = cl
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "pulso@labnorte"}),
+        )
+        .await?
+        .ok();
+    assert_eq!(hidden["data"]["results"], json!([]), "{hidden}");
+    Ok(())
+}
+
+/// A document of `doc_type` from `provider`: its id.
+async fn doc_of(w: &World, doc_type: &str, provider: &str, tag: &str) -> anyhow::Result<Uuid> {
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(alex)
+        .fetch_one(&mut *c)
+        .await?;
+    Ok(sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, $4, $5, 1) returning id",
+    )
+    .bind(household)
+    .bind(alex)
+    .bind(format!("synthetic {doc_type} {provider} {tag}").into_bytes())
+    .bind(doc_type)
+    .bind(provider)
+    .fetch_one(&mut *c)
+    .await?)
+}
+
+/// Every page of an answer judges its groups as the store stood at the answer's pin. A row imported
+/// between pages that would hide a group's lab must not fold that group into another one on the next
+/// page: the offset would then skip a result nobody saw.
+#[tokio::test]
+async fn an_import_between_pages_never_skips_a_result() -> R {
+    const LOINC: &str = "99990-1";
+    const FILLERS: usize = 120;
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let lab_a = doc_of(&w, "lab_report", "LabA", "a").await?;
+    let lab_b = doc_of(&w, "other", "LabB", "b").await?;
+    let mut c = w.conn().await?;
+    let mut expected = Vec::new();
+    // the newest two: one group the token sees with its lab, one whose lab it may not see
+    for (group, day, doc) in [("x_pag@laba", "2026-09-20", lab_a), ("x_pag@labb", "2026-09-19", lab_b)] {
+        let o = obs("Pag X", "5", Some("mg/dL"), group, Some(LOINC), day)
+            .category("vital-signs")
+            .doc(doc);
+        expected.push(add_obs(&mut c, alex, o, Some(region(alex, doc, [10.0, 20.0, 30.0, 40.0]))).await?);
+    }
+    for i in 0..FILLERS {
+        let o = obs(
+            &format!("Relleno {i}"),
+            "5",
+            Some("mg/dL"),
+            &format!("relleno_{i:03}"),
+            Some(LOINC),
+            &format!("2025-{:02}-{:02}", 1 + i % 12, 1 + i % 28),
+        )
+        .category("vital-signs");
+        expected.push(add_obs(&mut c, alex, o, None).await?);
+    }
+    let token = w.tok_scopes(scopes(&["read:vitals", "read:labs"])).await?;
+    let cl = w.connect(&token).await?;
+    let args = json!({"profile": "alex", "loinc": LOINC});
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let mut a = args.clone();
+        if let Some(cur) = &cursor {
+            a["cursor"] = json!(cur);
+        }
+        let env = cl.call("search_observations", a).await?.ok();
+        pages += 1;
+        seen.extend(
+            env["data"]["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["src"].as_str().map(String::from)),
+        );
+        if pages == 1 {
+            // a later report of the same lab, of a kind the token may not open
+            let late = doc_of(&w, "other", "LabA", "late").await?;
+            let o = obs("Pag X", "6", Some("mg/dL"), "x_pag@laba", Some(LOINC), "2024-01-01")
+                .category("vital-signs")
+                .doc(late);
+            add_obs(&mut c, alex, o, Some(region(alex, late, [10.0, 20.0, 30.0, 40.0]))).await?;
+        }
+        cursor = env["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 50, "{env}");
+    }
+    assert!(pages >= 2, "the answer fits one page, so nothing is paged: {pages}");
+    seen.sort();
+    expected.sort();
+    assert_eq!(seen, expected, "every row once, none skipped");
+    Ok(())
+}

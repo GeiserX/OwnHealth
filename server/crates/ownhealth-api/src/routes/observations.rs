@@ -5,7 +5,7 @@
 //! with the normalizer and fall back to the printed value when a unit does not convert. No status
 //! words are computed here: those come from lane E.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -755,7 +755,7 @@ fn formula(species: &str) -> &str {
 
 /// What a numeric row's unit is, to tell which rows may share an axis: its UCUM unit, or with none
 /// the unit as printed, so two printed units the normalizer could not read never count as one.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum UnitId {
     Ucum(String),
     Printed(Option<String>),
@@ -781,15 +781,20 @@ impl UnitId {
 /// The unit most of the numeric rows `rows` were printed in; on a tie the one seen first (the oldest,
 /// as get_trend breaks it).
 fn most_common_unit(rows: &[Observation]) -> Option<UnitId> {
-    let units: Vec<UnitId> = rows.iter().filter(|r| r.value_num.is_some()).map(UnitId::of).collect();
-    let mut best: Option<(&UnitId, usize)> = None;
-    for u in &units {
-        let n = units.iter().filter(|&x| x == u).count();
-        if best.is_none_or(|(_, bn)| n > bn) {
-            best = Some((u, n));
-        }
+    // each unit's count and the place it was first seen, counted in one pass
+    let mut counts: HashMap<UnitId, (usize, usize)> = HashMap::new();
+    for (i, u) in rows
+        .iter()
+        .filter(|r| r.value_num.is_some())
+        .map(UnitId::of)
+        .enumerate()
+    {
+        counts.entry(u).or_insert((0, i)).0 += 1;
     }
-    best.map(|(u, _)| u.clone())
+    counts
+        .into_iter()
+        .max_by(|(_, (an, af)), (_, (bn, bf))| an.cmp(bn).then(bf.cmp(af)))
+        .map(|(u, _)| u)
 }
 
 /// Python's `round(x, 1)` for a float.
@@ -896,6 +901,9 @@ async fn trend(
     let mut point_keys = Vec::new();
     // every result in the chart's unit with its key, the ones before the window first
     let mut series = Vec::new();
+    // Only exact measurements make a later point judgeable, and only in their own group: a merged
+    // series judges each point as that group's own trend does. Measurements before the window count.
+    let mut measured: HashSet<&str> = HashSet::new();
     for r in before_window.iter().filter(|r| in_unit(r)) {
         let Some(num) = r.value_num.filter(|_| r.value_cmp.is_none()) else {
             continue;
@@ -909,10 +917,9 @@ async fn trend(
         let lab = r.document_id.and_then(|d| labs_before.get(&d)).and_then(DocIssuer::raw);
         if let Some(v) = value {
             series.push((method_key(r.method.as_deref(), r.loinc.as_deref(), lab), v));
+            measured.insert(r.alias_group.as_str());
         }
     }
-    // Only exact measurements make a later point judgeable. Measurements before the window count.
-    let mut measured_before = !series.is_empty();
     for r in &rows {
         let Some(num) = r.value_num else {
             if r.value_text.is_some() || !r.printed_value.trim().is_empty() {
@@ -971,9 +978,11 @@ async fn trend(
         let day = day_of(r);
         // a first value with no printed range and no lab flag, or an undecidable comparator with no flag,
         // has nothing to be judged as in-range
-        let unassessed =
-            (!measured_before && r.ref_low.is_none() && r.ref_high.is_none() && r.interpretation.is_none())
-                || (r.value_cmp.is_some() && r.interpretation.is_none());
+        let unassessed = (!measured.contains(r.alias_group.as_str())
+            && r.ref_low.is_none()
+            && r.ref_high.is_none()
+            && r.interpretation.is_none())
+            || (r.value_cmp.is_some() && r.interpretation.is_none());
         let status_key = (day, r.alias_group.as_str());
         if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(status_key) {
             slot.insert(status(&mut tx, profile_id, &r.alias_group, day).await?);
@@ -983,7 +992,7 @@ async fn trend(
         let method_change = previous_key.as_ref().is_some_and(|k| *k != key);
         if r.value_cmp.is_none() {
             series.push((key.clone(), value));
-            measured_before = true;
+            measured.insert(r.alias_group.as_str());
         }
         previous_key = Some(key.clone());
         let printed: Vec<&str> = [Some(r.printed_value.as_str()), r.printed_unit.as_deref()]

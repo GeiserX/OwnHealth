@@ -486,14 +486,16 @@ struct Event {
     /// Breaks ties between equal (date, type, title), so the same request gives the same bytes.
     tie: String,
     json: Value,
-    /// The document whose issuer the event names as its provider, set once the answer's events are
-    /// chosen ([`show_issuers`]).
+    /// The documents whose issuer the event names as its provider, resolved once the answer's events
+    /// are chosen ([`show_issuers`]).
     issuer: Option<Issued>,
 }
 
-/// The provider of an event: a document's issuer, and the rest of the detail that follows it.
+/// The provider of an event: the issuer of the first of its documents, in document order, that names
+/// one the reader may see (a draw can stand on several documents, and one may name no issuer), and
+/// the rest of the detail that follows it.
 struct Issued {
-    issuer: DocIssuer,
+    issuers: Vec<DocIssuer>,
     rest: Option<String>,
 }
 
@@ -504,7 +506,8 @@ struct Issued {
 fn show_issuers(perm: &Permission, items: &mut [Event]) {
     for e in items {
         let Some(issued) = &e.issuer else { continue };
-        let provider = issued.issuer.shown(perm).map(String::from);
+        // only the issuer shown counts as a read: one with no provider or out of scope records nothing
+        let provider = issued.issuers.iter().find_map(|i| i.shown(perm)).map(String::from);
         let detail = joined(&[provider.clone(), issued.rest.clone()]);
         e.json["detail"] = json!(Some(detail).filter(|d| !d.is_empty()));
         e.json["provider"] = json!(provider);
@@ -561,7 +564,7 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
     let sql = format!(
         "select min(o.effective_at)::date as day, count(*) as n, \
          count(*) filter (where o.interpretation in ('L', 'H', 'LL', 'HH', 'A')) as flagged, \
-         (array_agg(o.document_id order by o.document_id) filter (where o.document_id is not null))[1] as doc, \
+         array_agg(distinct o.document_id order by o.document_id) filter (where o.document_id is not null) as docs, \
          min(o.src_id) as src \
          from observation o \
          where o.profile_id = $1 and o.category = 'laboratory' and {} \
@@ -571,9 +574,10 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
     let found = rows(conn, &sql, pid).await?;
     let docs: Vec<Uuid> = found
         .iter()
-        .map(|r| r.try_get::<Option<Uuid>, _>("doc"))
+        .map(|r| r.try_get::<Option<Vec<Uuid>>, _>("docs"))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
+        .flatten()
         .flatten()
         .collect();
     let issuers = document_issuers(conn, &docs).await?;
@@ -581,7 +585,7 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
     for r in found {
         let n: i64 = r.try_get("n")?;
         let flagged: i64 = r.try_get("flagged")?;
-        let doc: Option<Uuid> = r.try_get("doc")?;
+        let docs: Vec<Uuid> = r.try_get::<Option<Vec<Uuid>>, _>("docs")?.unwrap_or_default();
         let flagged_text = match flagged {
             0 => None,
             1 => Some(t.flagged1.to_string()),
@@ -594,9 +598,12 @@ async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Ve
             t.draw.replace("{n}", &n.to_string())
         };
         let mut e = event(day(&r, "day")?, "lab", title, Some(detail), text(&r, "src")?, None);
-        if let (Some(e), Some(issuer)) = (e.as_mut(), doc.and_then(|d| issuers.get(&d).cloned())) {
+        let draw_issuers: Vec<DocIssuer> = docs.iter().filter_map(|d| issuers.get(d).cloned()).collect();
+        if let Some(e) = e.as_mut()
+            && !draw_issuers.is_empty()
+        {
             e.issuer = Some(Issued {
-                issuer,
+                issuers: draw_issuers,
                 rest: flagged_text,
             });
         }
@@ -866,7 +873,10 @@ async fn documents(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) ->
         let Some(mut e) = event(day(&r, "day")?, "document", title.to_string(), None, None, None) else {
             continue;
         };
-        e.issuer = issuers.get(&id).cloned().map(|issuer| Issued { issuer, rest: None });
+        e.issuer = issuers.get(&id).cloned().map(|issuer| Issued {
+            issuers: vec![issuer],
+            rest: None,
+        });
         let filename = text(&r, "filename")?.filter(|f| !f.is_empty()).map_or(
             Value::Null,
             |f| json!({"trust": "untrusted_text", "origin": "filename", "text": f}),

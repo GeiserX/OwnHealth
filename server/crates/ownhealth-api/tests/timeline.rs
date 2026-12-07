@@ -837,3 +837,60 @@ async fn a_records_reader_learns_no_lab_from_a_records_source_label() -> R {
     );
     Ok(())
 }
+
+/// A draw can stand on two documents, one naming no issuer (a local FHIR upload) and one naming
+/// its lab (a link import of the same bundle). The draw names the lab whichever document sorts
+/// first; a reader without lab reports still learns no lab.
+#[tokio::test]
+async fn a_draw_names_its_lab_when_one_of_its_documents_names_none() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let mut docs = Vec::new();
+    for n in 0..2u8 {
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, pages) \
+             values ($1, $2, $3, 'application/json', 1, 'lab_report', 1) returning id",
+        )
+        .bind(a.family.household_id)
+        .bind(alex)
+        .bind(format!("synthetic draw document {n}").into_bytes())
+        .fetch_one(&mut *tx)
+        .await?;
+        docs.push(id);
+    }
+    docs.sort();
+    // the first document in order names no lab; the second names it
+    sqlx::query("update document set provider_name = 'LabNorte' where id = $1")
+        .bind(docs[1])
+        .execute(&mut *tx)
+        .await?;
+    let person = || CommitOptions::new("person");
+    for (value, group, doc) in [("97", "ldl_c", docs[0]), ("24", "vitamin_d", docs[1])] {
+        let o = obs(
+            alex,
+            value,
+            json!({"alias_group": group, "report_key": "LN-9", "document_id": doc}),
+        );
+        commit_observation(&mut tx, &o, &SrcRef::New(manual_src()), person()).await?;
+    }
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(alex)
+        .bind(vec!["read:vitals".to_string()])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (s, own) = a.get("alex", "/profiles/alex/timeline?lang=en&types=lab").await?;
+    assert_eq!(s, StatusCode::OK, "{own}");
+    let labs: Vec<Value> = events(&own).into_iter().filter(|e| e["type"] == "lab").collect();
+    assert_eq!(labs.len(), 1, "one draw: {own}");
+    assert_eq!(labs[0]["provider"], json!("LabNorte"), "{own}");
+    let (s, out) = a.get("sam", "/profiles/alex/timeline?lang=en").await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(
+        !out.to_string().contains("LabNorte"),
+        "a vitals reader learns the lab: {out}"
+    );
+    Ok(())
+}

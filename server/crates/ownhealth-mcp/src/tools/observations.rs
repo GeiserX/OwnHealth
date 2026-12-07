@@ -11,7 +11,7 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use ownhealth_core::access::Permission;
 use ownhealth_core::issuer::{
-    self, DocIssuer, GroupsShown, document_issuers, groups_named, groups_shown, shown_groups,
+    self, DocIssuer, GroupsShown, document_issuers, groups_named, groups_shown_at, is_group_name, shown_groups_at,
 };
 use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
 use ownhealth_core::pyjson::{py_date, py_num};
@@ -467,7 +467,12 @@ async fn resolve(
             let scope = category_scope(obs_category(category));
             perm.has(scope) && (!sensitive || perm.may_read_sensitive(scope))
         };
-        let named = groups_named(&mut *call.conn, &perm, pid, query.trim(), call.as_of.at_utc(), visible).await?;
+        // a printed name that holds an `@` (`Pulse @ rest`) is no group: it is looked up by name
+        let named = if is_group_name(query.trim()) {
+            groups_named(&mut *call.conn, &perm, pid, query.trim(), call.as_of.at_utc(), visible).await?
+        } else {
+            None
+        };
         if let Some(named) = &named {
             method = "name_match";
             groups.extend(named.iter().cloned());
@@ -505,7 +510,7 @@ async fn resolve(
     codes.sort();
     // the lab part of an unmapped group shows only with the scope of every report behind it
     let perm = call.perm()?.clone();
-    let shown = groups_shown(&mut *call.conn, &perm, pid, &list).await?;
+    let shown = groups_shown_at(&mut *call.conn, &perm, pid, &list, call.as_of.at_utc()).await?;
     let mut resolved = Map::new();
     // two groups whose labs are hidden read the same: list it once, or the answer counts the labs
     let shown: BTreeSet<String> = shown.into_values().collect();
@@ -743,7 +748,17 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     // a row shows its group as a reply that names the group does, so the name it shows opens it again
     let perm = call.perm()?.clone();
     let pid = call.profile_id()?;
-    let groups = shown_groups(&mut *call.conn, &perm, pid, rows.iter().map(|r| r.alias_group.as_str())).await?;
+    // judged as the store stood at the answer's pin, as the rows are: a later import between pages
+    // never folds two results into one and shifts the next page
+    let as_of = call.as_of.at_utc();
+    let groups = shown_groups_at(
+        &mut *call.conn,
+        &perm,
+        pid,
+        rows.iter().map(|r| r.alias_group.as_str()),
+        as_of,
+    )
+    .await?;
     if !full {
         // newest first: keep the first row of each group as the reader sees it, so two labs it may not
         // see stay one result
@@ -1438,7 +1453,9 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             Some(g) => {
                 // the lab part of an unmapped group shows only with the scope of every report behind it
                 let perm = call.perm()?.clone();
-                let shown = groups_shown(&mut *call.conn, &perm, perm.profile.id, std::slice::from_ref(g)).await?;
+                let as_of = call.as_of.at_utc();
+                let shown =
+                    groups_shown_at(&mut *call.conn, &perm, perm.profile.id, std::slice::from_ref(g), as_of).await?;
                 json!(shown.get(g).cloned().unwrap_or_else(|| issuer::group_without_issuer(g)))
             }
             None => Value::Null,
