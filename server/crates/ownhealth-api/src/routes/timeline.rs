@@ -29,7 +29,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::Permission;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::documents::{record_document_sql, scope_for, sensitive_document_sql};
-use ownhealth_core::issuer::{self, document_issuers};
+use ownhealth_core::issuer::{self, DocIssuer, document_issuers};
 use ownhealth_core::pyjson::py_date;
 use serde_json::{Value, json};
 use sqlx::postgres::PgRow;
@@ -486,6 +486,29 @@ struct Event {
     /// Breaks ties between equal (date, type, title), so the same request gives the same bytes.
     tie: String,
     json: Value,
+    /// The document whose issuer the event names as its provider, set once the answer's events are
+    /// chosen ([`show_issuers`]).
+    issuer: Option<Issued>,
+}
+
+/// The provider of an event: a document's issuer, and the rest of the detail that follows it.
+struct Issued {
+    issuer: DocIssuer,
+    rest: Option<String>,
+}
+
+/// The provider of every event that names a document's issuer, as `perm` may see it, and the detail
+/// that leads with it. Only the events the answer returns come here, after the from/to window and the
+/// reports folded into their studies: a shown issuer counts as a read of its document's scope, and
+/// through emergency access as a use of it, so an event left out must record nothing.
+fn show_issuers(perm: &Permission, items: &mut [Event]) {
+    for e in items {
+        let Some(issued) = &e.issuer else { continue };
+        let provider = issued.issuer.shown(perm).map(String::from);
+        let detail = joined(&[provider.clone(), issued.rest.clone()]);
+        e.json["detail"] = json!(Some(detail).filter(|d| !d.is_empty()));
+        e.json["provider"] = json!(provider);
+    }
 }
 
 fn event(
@@ -516,6 +539,7 @@ fn event(
         title,
         tie,
         json,
+        issuer: None,
     })
 }
 
@@ -531,9 +555,9 @@ async fn rows(conn: &mut PgConnection, sql: &str, pid: Uuid) -> R<Vec<PgRow>> {
     Ok(sqlx::query(AssertSqlSafe(sql)).bind(pid).fetch_all(conn).await?)
 }
 
-async fn labs(conn: &mut PgConnection, perm: &Permission, pid: Uuid, sens: bool, t: &Words) -> R<Vec<Option<Event>>> {
+async fn labs(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Vec<Option<Event>>> {
     // One event per draw: report_key when the importer set it, else the document, else the day. The
-    // draw's lab is its report's issuer, shown only with the report's own scope.
+    // draw's lab is its report's issuer, shown only with the report's own scope ([`show_issuers`]).
     let sql = format!(
         "select min(o.effective_at)::date as day, count(*) as n, \
          count(*) filter (where o.interpretation in ('L', 'H', 'LL', 'HH', 'A')) as flagged, \
@@ -558,29 +582,25 @@ async fn labs(conn: &mut PgConnection, perm: &Permission, pid: Uuid, sens: bool,
         let n: i64 = r.try_get("n")?;
         let flagged: i64 = r.try_get("flagged")?;
         let doc: Option<Uuid> = r.try_get("doc")?;
-        let provider = doc
-            .and_then(|d| issuers.get(&d))
-            .and_then(|i| i.shown(perm))
-            .map(String::from);
         let flagged_text = match flagged {
             0 => None,
             1 => Some(t.flagged1.to_string()),
             n => Some(t.flagged.replace("{n}", &n.to_string())),
         };
-        let detail = joined(&[provider.clone(), flagged_text]);
+        let detail = joined(std::slice::from_ref(&flagged_text));
         let title = if n == 1 {
             t.draw1.to_string()
         } else {
             t.draw.replace("{n}", &n.to_string())
         };
-        out.push(event(
-            day(&r, "day")?,
-            "lab",
-            title,
-            Some(detail),
-            text(&r, "src")?,
-            provider,
-        ));
+        let mut e = event(day(&r, "day")?, "lab", title, Some(detail), text(&r, "src")?, None);
+        if let (Some(e), Some(issuer)) = (e.as_mut(), doc.and_then(|d| issuers.get(&d).cloned())) {
+            e.issuer = Some(Issued {
+                issuer,
+                rest: flagged_text,
+            });
+        }
+        out.push(e);
     }
     Ok(out)
 }
@@ -588,7 +608,6 @@ async fn labs(conn: &mut PgConnection, perm: &Permission, pid: Uuid, sens: bool,
 #[allow(clippy::too_many_arguments)]
 async fn records(
     conn: &mut PgConnection,
-    perm: &Permission,
     pid: Uuid,
     sens: bool,
     t: &Words,
@@ -738,7 +757,7 @@ async fn records(
         }
     }
     if want.contains("document") {
-        out.extend(documents(conn, perm, pid, sens, t).await?);
+        out.extend(documents(conn, pid, sens, t).await?);
     }
     if want.contains("imaging") {
         out.extend(imaging(conn, pid, sens, t, viewer).await?);
@@ -820,13 +839,7 @@ async fn imaging(
 /// they were collected, else reported. A document with neither date has no place on the timeline
 /// (the day it was uploaded is not a day anything happened). A document with a sensitive fact is
 /// sensitive. A document has no `src`: it is its own source.
-async fn documents(
-    conn: &mut PgConnection,
-    perm: &Permission,
-    pid: Uuid,
-    sens: bool,
-    t: &Words,
-) -> R<Vec<Option<Event>>> {
+async fn documents(conn: &mut PgConnection, pid: Uuid, sens: bool, t: &Words) -> R<Vec<Option<Event>>> {
     let sql = format!(
         "select d.id, d.doc_type, d.filename, coalesce(d.collected_at, d.reported_at)::date as day \
          from document d where d.profile_id = $1 and {shown} \
@@ -839,7 +852,7 @@ async fn documents(
         .iter()
         .map(|r| r.try_get::<Uuid, _>("id"))
         .collect::<Result<Vec<_>, _>>()?;
-    // the provider is the document's issuer, shown only with the document's own scope
+    // the provider is the document's issuer, shown only with the document's own scope ([`show_issuers`])
     let issuers = document_issuers(conn, &ids).await?;
     let mut out = Vec::new();
     for r in found {
@@ -850,17 +863,10 @@ async fn documents(
             .find(|(k, _)| Some(*k) == doc_type.as_deref())
             .map_or(t.document, |(_, w)| *w);
         let id: Uuid = r.try_get("id")?;
-        let provider = issuers.get(&id).and_then(|i| i.shown(perm)).map(String::from);
-        let Some(mut e) = event(
-            day(&r, "day")?,
-            "document",
-            title.to_string(),
-            provider.clone(),
-            None,
-            provider,
-        ) else {
+        let Some(mut e) = event(day(&r, "day")?, "document", title.to_string(), None, None, None) else {
             continue;
         };
+        e.issuer = issuers.get(&id).cloned().map(|issuer| Issued { issuer, rest: None });
         let filename = text(&r, "filename")?.filter(|f| !f.is_empty()).map_or(
             Value::Null,
             |f| json!({"trust": "untrusted_text", "origin": "filename", "text": f}),
@@ -1145,14 +1151,14 @@ async fn timeline(
 
     let mut events: Vec<Option<Event>> = Vec::new();
     if want.contains("lab") {
-        events.extend(labs(&mut tx, &perm, pid, perm.may_read_sensitive("read:labs"), t).await?);
+        events.extend(labs(&mut tx, pid, perm.may_read_sensitive("read:labs"), t).await?);
     }
     // the viewer opens with the reader's own read:records only (imaging_proxy.rs viewer_permission)
     let viewer = perm
         .own_scopes
         .contains("read:records")
         .then_some(perm.profile.slug.as_str());
-    events.extend(records(&mut tx, &perm, pid, sens, t, &want, viewer, today).await?);
+    events.extend(records(&mut tx, pid, sens, t, &want, viewer, today).await?);
     if want.contains("genome") {
         events.extend(genome(&mut tx, pid, t).await?);
     }
@@ -1165,6 +1171,7 @@ async fn timeline(
         .filter(|e| from.as_ref().is_none_or(|f| &e.date >= f) && to.as_ref().is_none_or(|t| &e.date <= t))
         .collect();
     fold_reports(&mut items);
+    show_issuers(&perm, &mut items);
     // newest first, as Python's sort(reverse=True); the src breaks the remaining ties
     items.sort_by(|a, b| {
         (&b.date, b.kind, &b.title)

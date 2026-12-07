@@ -24,6 +24,7 @@ use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
 use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::issuer::GroupsShown;
 use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
 use ownhealth_core::records::{RecordIn, RecordOptions, active_medications, add_record};
@@ -1188,7 +1189,14 @@ impl Services for Fakes {
         })
     }
 
-    fn render(&self, body: &Value, lang: &str, _units: &str, _identity_mode: &str) -> Result<Value> {
+    fn render(
+        &self,
+        body: &Value,
+        lang: &str,
+        _units: &str,
+        _identity_mode: &str,
+        _groups: &GroupsShown,
+    ) -> Result<Value> {
         match self.state_mode() {
             StateMode::ManyFlags | StateMode::Noted => {
                 let mut b = body.clone();
@@ -1436,8 +1444,15 @@ impl Services for RealWords {
     ) -> BoxFuture<'a, Result<Value>> {
         Lanes.build_state(conn, profile_id, as_of)
     }
-    fn render(&self, body: &Value, lang: &str, units: &str, identity_mode: &str) -> Result<Value> {
-        Lanes.render(body, lang, units, identity_mode)
+    fn render(
+        &self,
+        body: &Value,
+        lang: &str,
+        units: &str,
+        identity_mode: &str,
+        groups: &GroupsShown,
+    ) -> Result<Value> {
+        Lanes.render(body, lang, units, identity_mode, groups)
     }
     fn check_drug<'a>(
         &'a self,

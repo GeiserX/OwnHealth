@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 pub use ownhealth_core::canonical::{canonical_json, state_hash};
 pub use pack::{Pack, PackError, cpic_snapshot, load_pack};
+pub use rendering::groups_of;
 
 pub const STATUS_WORDS: [&str; 5] = ["ok", "watch", "out", "stale", "nodata"];
 pub const STATE_SCHEMA: &str = "ownhealth.state/v1";
@@ -248,8 +249,23 @@ pub async fn build_state(
 /// Localized text, unit preference and redaction, applied after hashing (never changes the hash).
 /// `identity_mode`: full | pseudonymous | minimal. With `scopes`, sections the scopes do not cover
 /// are left out and named in `withheld.by_scope`.
+///
+/// A group the body names (a pending or corrected row's) hides its lab part; [`render_shown`] shows it.
 pub fn render(body: &Value, lang: &str, units: &str, identity_mode: &str, scopes: Option<&Scopes>) -> Result<Value> {
     rendering::render_with(&*load_pack()?, body, lang, units, identity_mode, scopes)
+}
+
+/// [`render`], with the groups the body names shown as `groups` says: the reader's own view of them
+/// ([`groups_of`]), so a lab reader keeps the lab of a pending or corrected row.
+pub fn render_shown(
+    body: &Value,
+    lang: &str,
+    units: &str,
+    identity_mode: &str,
+    scopes: Option<&Scopes>,
+    groups: &ownhealth_core::issuer::GroupsShown,
+) -> Result<Value> {
+    rendering::render_shown(&*load_pack()?, body, lang, units, identity_mode, scopes, groups)
 }
 
 /// ok | watch | out | stale | nodata

@@ -371,6 +371,9 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
         );
     }
     if let (Some(r), Some("observation")) = (row.as_ref(), fact_table) {
+        // the group's lab part by the rule every read of the group uses, so the name shown opens it
+        let group = r.get("alias_group").and_then(Value::as_str);
+        let groups = issuer::shown_groups(&mut *call.conn, &perm, perm.profile.id, group).await?;
         data.insert(
             "derived".into(),
             json!({
@@ -379,7 +382,7 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                 "canonical": integral(r.get("value_canonical")),
                 "canonical_unit": r.get("unit_canonical").cloned().unwrap_or(Value::Null),
                 "alias_group": match r.get("alias_group") {
-                    Some(Value::String(group)) => json!(issuer::group_shown(resolved.issuer.as_ref(), &perm, group)),
+                    Some(Value::String(group)) => json!(groups.group_shown(group)),
                     group => group.cloned().unwrap_or(Value::Null),
                 },
             }),

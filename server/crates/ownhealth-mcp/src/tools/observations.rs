@@ -4,14 +4,15 @@
 //! `code` the LOINC. Anything printed (the analyte name as the lab wrote it, a text result, an
 //! unparsed unit, the lab's name) is untrusted text and goes out wrapped.
 
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use ownhealth_core::access::Permission;
-use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_named, groups_shown};
+use ownhealth_core::issuer::{
+    self, DocIssuer, GroupsShown, document_issuers, groups_named, groups_shown, shown_groups,
+};
 use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
 use ownhealth_core::pyjson::{py_date, py_num};
 use ownhealth_core::records::list_records;
@@ -272,10 +273,12 @@ pub fn draw_handle(secret: &str, report_key: &str) -> String {
     format!("draw_{}", hex::encode(&mac.finalize().into_bytes()[..8]))
 }
 
-/// What one row shows of where it came from: `perm` decides the lab and the lab part of the group
-/// ([`issuer`]), `secret` keys the draw id ([`draw_handle`]).
+/// What one row shows of where it came from: `perm` decides the lab ([`issuer`]), `groups` the lab
+/// part of the group by the rule that also reopens it ([`issuer::shown_groups`]), `secret` keys the
+/// draw id ([`draw_handle`]).
 pub struct RowView<'a> {
     pub perm: &'a Permission,
+    pub groups: &'a GroupsShown,
     pub secret: &'a str,
     pub full: bool,
     pub units: &'a str,
@@ -336,13 +339,6 @@ fn range_of(r: &Observation) -> Value {
     Value::Object(m)
 }
 
-/// The alias group of row `r` as `perm` may see it: the lab part of an unmapped group comes from
-/// the row's document ([`issuer::group_shown`]).
-fn shown_group<'a>(r: &'a Observation, docs: &HashMap<Uuid, DocInfo>, perm: &Permission) -> Cow<'a, str> {
-    let issuer = r.document_id.and_then(|d| docs.get(&d)).map(|d| &d.issuer);
-    issuer::group_shown(issuer, perm, &r.alias_group)
-}
-
 pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_>) -> Map<String, Value> {
     let (full, units) = (view.full, view.units);
     let origin = origin_of(r);
@@ -368,7 +364,7 @@ pub fn obs_row(r: &Observation, docs: &HashMap<Uuid, DocInfo>, view: &RowView<'_
     let lab = doc
         .and_then(|d| d.issuer.shown(view.perm))
         .map_or(Value::Null, |p| wrap(Some(p), "pdf_text_layer"));
-    let group = shown_group(r, docs, view.perm);
+    let group = view.groups.group_shown(&r.alias_group);
     let draw_id = match r.report_key.as_deref().filter(|k| !k.is_empty()) {
         Some(k) => json!(draw_handle(view.secret, k)),
         None => r
@@ -744,16 +740,20 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
     let doc_ids: Vec<Option<Uuid>> = rows.iter().map(|r| r.document_id).collect();
     let docs = documents(call, &doc_ids).await?;
+    // a row shows its group as a reply that names the group does, so the name it shows opens it again
+    let perm = call.perm()?.clone();
+    let pid = call.profile_id()?;
+    let groups = shown_groups(&mut *call.conn, &perm, pid, rows.iter().map(|r| r.alias_group.as_str())).await?;
     if !full {
         // newest first: keep the first row of each group as the reader sees it, so two labs it may not
         // see stay one result
-        let perm = call.perm()?.clone();
         let mut seen: HashSet<String> = HashSet::new();
-        rows.retain(|r| seen.insert(shown_group(r, &docs, &perm).into_owned()));
+        rows.retain(|r| seen.insert(groups.group_shown(&r.alias_group).into_owned()));
     }
     // the lab name comes from the report: only a reader who may open that report sees it
     let view = RowView {
         perm: call.perm()?,
+        groups: &groups,
         secret: &call.rt.settings.secret_key,
         full,
         units: &call.units,
@@ -1289,6 +1289,8 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             }
         };
         let empty_docs = HashMap::new();
+        // a point shows no group: none is decided, so none records a read
+        let no_groups = GroupsShown::default();
         // a point from another method or lab than the one before it says so
         let ids: Vec<Option<Uuid>> = rows.iter().map(|r| r.document_id).collect();
         let docs = documents(call, &ids).await?;
@@ -1302,6 +1304,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         let switched = |i: usize| i > 0 && keys[i] != keys[i - 1];
         let view = RowView {
             perm: call.perm()?,
+            groups: &no_groups,
             secret: &call.rt.settings.secret_key,
             full: false,
             units: &call.units,

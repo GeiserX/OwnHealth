@@ -6,6 +6,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate};
 use futures::future::BoxFuture;
 use ownhealth_core::access::Scopes;
 use ownhealth_core::blobs::BlobStore;
+use ownhealth_core::issuer::GroupsShown;
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
 use serde_json::Value;
@@ -70,7 +71,10 @@ pub trait Services: Send + Sync {
         profile_id: Uuid,
         as_of: NaiveDate,
     ) -> BoxFuture<'a, Result<Value>>;
-    fn render(&self, body: &Value, lang: &str, units: &str, identity_mode: &str) -> Result<Value>;
+    /// The state body rendered for an agent: every section stays (the tool trims by scope), and the
+    /// groups the body names show as `groups` says ([`ownhealth_rules::groups_of`]).
+    fn render(&self, body: &Value, lang: &str, units: &str, identity_mode: &str, groups: &GroupsShown)
+    -> Result<Value>;
     fn check_drug<'a>(
         &'a self,
         conn: &'a mut PgConnection,
@@ -155,8 +159,15 @@ impl Services for Lanes {
         Box::pin(ownhealth_rules::build_state(conn, profile_id, as_of, None))
     }
 
-    fn render(&self, body: &Value, lang: &str, units: &str, identity_mode: &str) -> Result<Value> {
-        ownhealth_rules::render(body, lang, units, identity_mode, None)
+    fn render(
+        &self,
+        body: &Value,
+        lang: &str,
+        units: &str,
+        identity_mode: &str,
+        groups: &GroupsShown,
+    ) -> Result<Value> {
+        ownhealth_rules::render_shown(body, lang, units, identity_mode, None, groups)
     }
 
     fn check_drug<'a>(

@@ -431,3 +431,158 @@ async fn a_vitals_token_cannot_confirm_a_lab_by_naming_its_group() -> R {
     }
     Ok(())
 }
+
+/// A document of `doc_type` from `provider` whose only fact is a heart rate in group `group` on
+/// 2026-09-`day`, cited by a region labelled after the provider.
+async fn pulse_from(w: &World, doc_type: &str, provider: &str, group: &str, day: u32) -> anyhow::Result<String> {
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(alex)
+        .fetch_one(&mut *c)
+        .await?;
+    let date = format!("2026-09-{day:02}");
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, $4, $5, 1) returning id",
+    )
+    .bind(household)
+    .bind(alex)
+    .bind(format!("synthetic {doc_type} {provider} {day}").into_bytes())
+    .bind(doc_type)
+    .bind(provider)
+    .fetch_one(&mut *c)
+    .await?;
+    let o = obs("Pulso M", "62", Some("/min"), group, None, &date)
+        .category("vital-signs")
+        .doc(doc);
+    let mut src = region(alex, doc, [10.0, 20.0, 30.0, 40.0]);
+    src.label = Some(format!("{provider} · {date} · p1"));
+    add_obs(&mut c, alex, o, Some(src)).await
+}
+
+/// One group can stand on reports of different kinds: `pulso_m@labnorte` on a lab report and on a
+/// discharge letter. A token that may read the letter but not lab reports sees the group's lab hidden
+/// on every row, by the rule that also opens a group by name: each name it is shown opens the series
+/// again, and no row names a lab the rest of the answer hides.
+#[tokio::test]
+async fn every_row_shows_its_group_by_the_rule_that_reopens_it() -> R {
+    let w = world().await?;
+    pulse_from(&w, "lab_report", "LabNorte", "pulso_m@labnorte", 10).await?;
+    pulse_from(&w, "discharge", "Hospital Norte", "pulso_m@labnorte", 11).await?;
+    let token = w.tok_scopes(scopes(&["read:vitals", "read:records"])).await?;
+    let c = w.connect(&token).await?;
+    let got = c
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Pulso M", "detail": "full"}),
+        )
+        .await?
+        .ok();
+    let results = got["data"]["results"].as_array().cloned().unwrap_or_default();
+    assert_eq!(results.len(), 2, "{got}");
+    assert!(!names_lab(&got), "{got}");
+    for row in &results {
+        let group = row["group"].as_str().unwrap_or_default();
+        let trend = c
+            .call("get_trend", json!({"profile": "alex", "code": group, "window": "all"}))
+            .await?
+            .ok();
+        assert_eq!(
+            trend["data"]["points"].as_array().map_or(0, Vec::len),
+            2,
+            "{group} does not open: {trend}"
+        );
+        let again = c
+            .call(
+                "search_observations",
+                json!({"profile": "alex", "query": group, "detail": "full"}),
+            )
+            .await?
+            .ok();
+        assert_eq!(
+            again["data"]["results"].as_array().map_or(0, Vec::len),
+            2,
+            "{group} does not open: {again}"
+        );
+    }
+    // a token with every scope sees the lab on both rows
+    let all = w.tok().await?;
+    let got = w
+        .connect(&all)
+        .await?
+        .call(
+            "search_observations",
+            json!({"profile": "alex", "query": "Pulso M", "detail": "full"}),
+        )
+        .await?
+        .ok();
+    let groups: Vec<&Value> = got["data"]["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| &r["group"])
+        .collect();
+    assert_eq!(groups, [&json!("pulso_m@labnorte"); 2], "{got}");
+    Ok(())
+}
+
+/// get_health_status names the lab of a pending row's group as every other read of the group does: to
+/// a token that may read every report behind the group. A token that may read lab reports sees the
+/// lab of a group read from a lab report, and not the lab of one read from a discharge letter.
+#[tokio::test]
+async fn the_status_names_a_pending_rows_lab_as_every_read_of_the_group_does() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(alex)
+        .fetch_one(&mut *c)
+        .await?;
+    let day = (chrono::Utc::now().date_naive() - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    for (doc_type, provider, group) in [
+        ("lab_report", "LabNorte", "indice_q@labnorte"),
+        ("discharge", "LabSur", "indice_r@labsur"),
+    ] {
+        let doc: Uuid = sqlx::query_scalar(
+            "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+             values ($1, $2, $3, 'application/pdf', 1, $4, $5, 1) returning id",
+        )
+        .bind(household)
+        .bind(alex)
+        .bind(format!("synthetic {provider} pending report").into_bytes())
+        .bind(doc_type)
+        .bind(provider)
+        .fetch_one(&mut *c)
+        .await?;
+        let o = obs("Indice", "5", Some("mg/dL"), group, None, &day).doc(doc);
+        let mut provisional = ownhealth_core::observations::CommitOptions::new("person");
+        provisional.status = "provisional";
+        let src = ownhealth_core::provenance::SrcRef::New(region(alex, doc, [10.0, 20.0, 30.0, 40.0]));
+        ownhealth_core::observations::commit_observation(&mut c, &o.model(alex)?, &src, provisional).await?;
+    }
+    let pending = |status: &Value| status["data"]["pending"].to_string();
+    let labs = w.tok_scopes(scopes(&["read:summary", "read:labs"])).await?;
+    let got = w
+        .connect_real(&labs)
+        .await?
+        .call("get_health_status", json!({"profile": "alex"}))
+        .await?
+        .ok();
+    assert!(pending(&got).contains("indice_q@labnorte"), "{got}");
+    assert!(pending(&got).contains("indice_r@provider"), "{got}");
+    assert!(!got.to_string().to_lowercase().contains("labsur"), "{got}");
+    let both = w
+        .tok_scopes(scopes(&["read:summary", "read:labs", "read:records"]))
+        .await?;
+    let got = w
+        .connect_real(&both)
+        .await?
+        .call("get_health_status", json!({"profile": "alex"}))
+        .await?
+        .ok();
+    assert!(pending(&got).contains("indice_r@labsur"), "{got}");
+    Ok(())
+}

@@ -5,7 +5,6 @@
 //! with the normalizer and fall back to the printed value when a unit does not convert. No status
 //! words are computed here: those come from lane E.
 
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use axum::extract::{Path, Query, State};
@@ -17,7 +16,7 @@ use ownhealth_core::Error;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
-use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_named, groups_shown, src_labels};
+use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_named, groups_shown, shown_groups, src_labels};
 use ownhealth_core::lifecycle;
 use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
 use ownhealth_core::pyjson::decimal_to_f64;
@@ -216,48 +215,54 @@ async fn status(conn: &mut PgConnection, profile_id: Uuid, group: &str, day: Nai
     Ok(json!(ownhealth_rules::status_word(conn, profile_id, group, day).await?))
 }
 
-/// Source labels and each row's document issuer ([`issuer`]). A label's issuer and a row's lab show
-/// only to a reader with the scope of the document they come from, even on a row of another category
-/// that stays linked to it (a lab result corrected into a vital sign); the trend still compares the
-/// raw issuers to mark a change of lab.
-async fn labels(
-    conn: &mut PgConnection,
-    perm: &Permission,
-    rows: &[Observation],
-) -> ApiResult<(HashMap<String, Value>, HashMap<Uuid, DocIssuer>)> {
-    let src_ids: Vec<String> = rows
-        .iter()
-        .map(|r| r.src_id.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let docs: Vec<Uuid> = rows
-        .iter()
+/// What an answer shows of the issuers of the rows it returns ([`issuer`]): each row's source label
+/// and lab. A label's issuer and a row's lab show only to a reader with the scope of the document they
+/// come from, even on a row of another category that stays linked to it (a lab result corrected into
+/// a vital sign). A shown issuer counts as a read of that scope, and through emergency access as a use
+/// of it, so this is built once, from the rows the answer returns, never from rows it leaves out.
+struct Shown {
+    src: HashMap<String, Value>,
+    labs: HashMap<Uuid, DocIssuer>,
+}
+
+impl Shown {
+    async fn of(conn: &mut PgConnection, perm: &Permission, rows: &[&Observation]) -> ApiResult<Self> {
+        let src_ids: Vec<String> = rows
+            .iter()
+            .map(|r| r.src_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let labs = document_issuers(&mut *conn, &docs_of(rows.iter().copied())).await?;
+        let src = src_labels(&mut *conn, perm, &src_ids)
+            .await?
+            .into_iter()
+            .map(|(id, label)| (id, json!(label)))
+            .collect();
+        Ok(Shown { src, labs })
+    }
+
+    /// The source label of row `r`.
+    fn src_label(&self, r: &Observation) -> Value {
+        self.src.get(&r.src_id).cloned().unwrap_or(Value::Null)
+    }
+
+    /// The lab of row `r` as `perm` may see it.
+    fn lab(&self, perm: &Permission, r: &Observation) -> Value {
+        r.document_id
+            .and_then(|d| self.labs.get(&d))
+            .and_then(|i| i.shown(perm))
+            .map_or(Value::Null, |l| json!(l))
+    }
+}
+
+/// The documents rows were read from, once each.
+fn docs_of<'a>(rows: impl IntoIterator<Item = &'a Observation>) -> Vec<Uuid> {
+    rows.into_iter()
         .filter_map(|r| r.document_id)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect();
-    let labs = document_issuers(&mut *conn, &docs).await?;
-    let src = src_labels(&mut *conn, perm, &src_ids)
-        .await?
-        .into_iter()
-        .map(|(id, label)| (id, json!(label)))
-        .collect();
-    Ok((src, labs))
-}
-
-/// The lab of row `r` as `perm` may see it ([`labels`]).
-fn lab_shown(labs: &HashMap<Uuid, DocIssuer>, perm: &Permission, r: &Observation) -> Value {
-    r.document_id
-        .and_then(|d| labs.get(&d))
-        .and_then(|i| i.shown(perm))
-        .map_or(Value::Null, |l| json!(l))
-}
-
-/// The alias group of row `r` as `perm` may see it: the lab part of an unmapped group comes from
-/// the row's document ([`issuer`]).
-fn group_shown<'a>(labs: &HashMap<Uuid, DocIssuer>, perm: &Permission, r: &'a Observation) -> Cow<'a, str> {
-    issuer::group_shown(r.document_id.and_then(|d| labs.get(&d)), perm, &r.alias_group)
+        .collect()
 }
 
 fn allowed(perm: &Permission, category: Option<&str>) -> Result<Vec<&'static str>, Failure> {
@@ -410,7 +415,16 @@ async fn observations(
         let fq = tables::fold(text_q);
         rows.retain(|r| groups.contains(&r.alias_group) || tables::fold(&r.printed_name).contains(&fq));
     }
-    let (src, labs) = labels(&mut tx, &perm, &rows).await?;
+    let returned: Vec<&Observation> = rows.iter().collect();
+    let issuers = Shown::of(&mut tx, &perm, &returned).await?;
+    // a row shows its group as a reply that names the group does, so the name it shows opens it again
+    let groups = shown_groups(
+        &mut tx,
+        &perm,
+        perm.profile.id,
+        rows.iter().map(|r| r.alias_group.as_str()),
+    )
+    .await?;
     let mut items = Vec::with_capacity(rows.len());
     for r in &rows {
         let (value, unit) = shown(r, units)?;
@@ -419,7 +433,7 @@ async fn observations(
         let mut item = json!({
             "id": r.id,
             "src": r.src_id,
-            "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
+            "src_label": issuers.src_label(r),
             "name": name,
             "printed": {
                 "name": r.printed_name,
@@ -431,11 +445,11 @@ async fn observations(
             "value": value,
             "unit": unit,
             "loinc": r.loinc,
-            "alias_group": group_shown(&labs, &perm, r),
+            "alias_group": groups.group_shown(&r.alias_group),
             "interpretation": r.interpretation,
             "method": r.method,
             "date": day_of(r).format("%Y-%m-%d").to_string(),
-            "lab": lab_shown(&labs, &perm, r),
+            "lab": issuers.lab(&perm, r),
             "accepted_by": r.accepted_by,
             "status": r.status,
         });
@@ -739,22 +753,43 @@ fn formula(species: &str) -> &str {
     }
 }
 
+/// What a numeric row's unit is, to tell which rows may share an axis: its UCUM unit, or with none
+/// the unit as printed, so two printed units the normalizer could not read never count as one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum UnitId {
+    Ucum(String),
+    Printed(Option<String>),
+}
+
+impl UnitId {
+    fn of(r: &Observation) -> Self {
+        match non_empty(r.unit_ucum.as_deref()) {
+            Some(u) => UnitId::Ucum(u.to_string()),
+            None => UnitId::Printed(non_empty(r.printed_unit.as_deref().map(str::trim)).map(String::from)),
+        }
+    }
+
+    /// The UCUM unit values in it convert from, if it is one.
+    fn ucum(&self) -> Option<String> {
+        match self {
+            UnitId::Ucum(u) => Some(u.clone()),
+            UnitId::Printed(_) => None,
+        }
+    }
+}
+
 /// The unit most of the numeric rows `rows` were printed in; on a tie the one seen first (the oldest,
 /// as get_trend breaks it).
-fn most_common_unit(rows: &[Observation]) -> Option<String> {
-    let units: Vec<&Option<String>> = rows
-        .iter()
-        .filter(|r| r.value_num.is_some())
-        .map(|r| &r.unit_ucum)
-        .collect();
-    let mut best: Option<(&Option<String>, usize)> = None;
-    for &u in &units {
-        let n = units.iter().filter(|&&x| x == u).count();
+fn most_common_unit(rows: &[Observation]) -> Option<UnitId> {
+    let units: Vec<UnitId> = rows.iter().filter(|r| r.value_num.is_some()).map(UnitId::of).collect();
+    let mut best: Option<(&UnitId, usize)> = None;
+    for u in &units {
+        let n = units.iter().filter(|&x| x == u).count();
         if best.is_none_or(|(_, bn)| n > bn) {
             best = Some((u, n));
         }
     }
-    best.and_then(|(u, _)| u.clone())
+    best.map(|(u, _)| u.clone())
 }
 
 /// Python's `round(x, 1)` for a float.
@@ -821,16 +856,12 @@ async fn trend(
     let (before_window, rows): (Vec<Observation>, Vec<Observation>) = rows
         .into_iter()
         .partition(|r| since.is_some_and(|s| r.effective_at < s));
-    let printed_ucums: BTreeSet<Option<String>> = rows
-        .iter()
-        .filter(|r| r.value_num.is_some())
-        .map(|r| r.unit_ucum.clone())
-        .collect();
+    let printed_units: BTreeSet<UnitId> = rows.iter().filter(|r| r.value_num.is_some()).map(UnitId::of).collect();
     let has_group = normalize::group_units(&group).is_some();
     let target: Option<String> = if units == "as_reported" {
-        if printed_ucums.len() == 1 {
-            printed_ucums.iter().next().cloned().flatten()
-        } else if has_group {
+        if printed_units.len() == 1 {
+            printed_units.iter().next().and_then(UnitId::ucum)
+        } else if has_group && printed_units.iter().any(|u| u.ucum().is_some()) {
             group_unit(&group, "canonical")
         } else {
             None
@@ -840,21 +871,26 @@ async fn trend(
     };
     // a series printed in several units with none to convert to keeps its most common unit, as
     // get_trend does: the other points are skipped, never drawn on the same axis
-    let only_unit: Option<Option<String>> =
-        (target.is_none() && printed_ucums.len() > 1).then(|| most_common_unit(&rows));
+    let only_unit: Option<UnitId> = (target.is_none() && printed_units.len() > 1)
+        .then(|| most_common_unit(&rows))
+        .flatten();
     let target = match &only_unit {
-        Some(u) => u.clone(),
+        Some(u) => u.ucum(),
         None => target,
     };
-    let in_unit = |r: &Observation| only_unit.as_ref().is_none_or(|u| *u == r.unit_ucum);
+    let in_unit = |r: &Observation| only_unit.as_ref().is_none_or(|u| *u == UnitId::of(r));
     let target_set = non_empty(target.as_deref());
-    let (src, labs) = labels(&mut tx, &perm, &rows).await?;
-    let before_docs: Vec<Uuid> = before_window.iter().filter_map(|r| r.document_id).collect();
-    let labs_before = document_issuers(&mut tx, &before_docs).await?;
+    // the raw issuers mark a change of lab and never leave the server; what a point shows of its
+    // issuer is resolved once the points are chosen ([`Shown`])
+    let labs = document_issuers(&mut tx, &docs_of(&rows)).await?;
+    let labs_before = document_issuers(&mut tx, &docs_of(&before_window)).await?;
     let mut points: Vec<Map<String, Value>> = Vec::new();
+    // the row each point was drawn from, in step with `points`
+    let mut drawn: Vec<&Observation> = Vec::new();
     let mut skipped = 0usize;
     let mut converted: BTreeSet<String> = BTreeSet::new();
-    let mut statuses: HashMap<NaiveDate, Value> = HashMap::new();
+    // a merged series (`name@provider`) draws several groups: each point takes its own group's status
+    let mut statuses: HashMap<(NaiveDate, &str), Value> = HashMap::new();
     // each drawn point's method and lab: a change is judged only between equal keys
     let mut previous_key: Option<MethodKey> = None;
     let mut point_keys = Vec::new();
@@ -892,10 +928,10 @@ async fn trend(
                     "flag": r.interpretation,
                     "method": r.method,
                     "loinc": r.loinc,
-                    "lab": lab_shown(&labs, &perm, r),
+                    "lab": Value::Null,
                     "method_change": false,
                     "src": r.src_id,
-                    "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
+                    "src_label": Value::Null,
                     "status": Value::Null,
                 });
                 if let Some(cmp) = &r.value_cmp {
@@ -903,6 +939,7 @@ async fn trend(
                 }
                 if let Value::Object(m) = point {
                     points.push(m);
+                    drawn.push(r);
                     point_keys.push(None);
                 }
             }
@@ -937,8 +974,9 @@ async fn trend(
         let unassessed =
             (!measured_before && r.ref_low.is_none() && r.ref_high.is_none() && r.interpretation.is_none())
                 || (r.value_cmp.is_some() && r.interpretation.is_none());
-        if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(day) {
-            slot.insert(status(&mut tx, profile_id, &group, day).await?);
+        let status_key = (day, r.alias_group.as_str());
+        if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(status_key) {
+            slot.insert(status(&mut tx, profile_id, &r.alias_group, day).await?);
         }
         let lab = r.document_id.and_then(|d| labs.get(&d)).and_then(DocIssuer::raw);
         let key = method_key(r.method.as_deref(), r.loinc.as_deref(), lab);
@@ -964,11 +1002,11 @@ async fn trend(
             "flag": r.interpretation,
             "method": r.method,
             "loinc": r.loinc,
-            "lab": lab_shown(&labs, &perm, r),
+            "lab": Value::Null,
             "method_change": method_change,
             "src": r.src_id,
-            "src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
-            "status": if unassessed { Value::Null } else { statuses.get(&day).cloned().unwrap_or(Value::Null) },
+            "src_label": Value::Null,
+            "status": if unassessed { Value::Null } else { statuses.get(&status_key).cloned().unwrap_or(Value::Null) },
         });
         let mut point = point;
         if let Some(cmp) = &r.value_cmp {
@@ -976,8 +1014,15 @@ async fn trend(
         }
         if let Value::Object(m) = point {
             points.push(m);
+            drawn.push(r);
             point_keys.push(Some(key));
         }
+    }
+    // only now are the points chosen: a row left out (another unit, no value) shows no issuer
+    let issuers = Shown::of(&mut tx, &perm, &drawn).await?;
+    for (point, r) in points.iter_mut().zip(&drawn) {
+        point.insert("lab".into(), issuers.lab(&perm, r));
+        point.insert("src_label".into(), issuers.src_label(r));
     }
     let codes: Vec<String> = rows
         .iter()
@@ -1036,7 +1081,12 @@ async fn trend(
     if ranges.len() > 1 {
         limitations.push(w.ranges.into());
     }
-    let target_pretty = || target.as_deref().map(pretty_unit).unwrap_or_else(|| "None".into());
+    // the unit the chart is drawn in: one it converts to, else the printed unit it kept
+    let target_pretty = || match (&target, &only_unit) {
+        (Some(t), _) => pretty_unit(t),
+        (None, Some(UnitId::Printed(Some(p)))) => p.clone(),
+        _ => "None".into(),
+    };
     for u in &converted {
         let m = tables::molar().get(&group).filter(|m| m.g_per_mol.is_some());
         let mass = m.map(|m| py_float(m.g_per_mol_text.parse::<f64>().unwrap_or(f64::NAN)));
