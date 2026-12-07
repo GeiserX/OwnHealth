@@ -115,8 +115,10 @@ pub async fn fill(
     Ok(sees(perm, member))
 }
 
-/// Of relatives `ids`, the ones `perm` may not see (or that do not exist), read in one statement.
-/// With `current_on_profile`, a relative must also be a current row of the caller's profile.
+/// Of relatives `ids`, the ones `perm` may not see (or that do not exist), read in one statement
+/// from `family_member_access`: a relative of another profile, a shared row whose link is not
+/// visible (its last file left, or its ancestor is gone), or one too sensitive for `perm` is hidden.
+/// With `current_on_profile`, a relative must also be a current row.
 pub async fn hidden_among(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -126,7 +128,8 @@ pub async fn hidden_among(
     let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
         "select m.id, m.ancestor_id is not null, access.sensitive from family_member m \
          join family_member_access access on access.id = m.id \
-         where m.id = any($1) and (not $3 or (m.profile_id = $2 and m.status = 'current'))",
+         where m.id = any($1) and m.profile_id = $2 and not access.unavailable \
+           and (not $3 or m.status = 'current')",
     )
     .bind(ids)
     .bind(perm.profile.id)
