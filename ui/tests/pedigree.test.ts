@@ -591,6 +591,33 @@ test('a failed edge read after a member save does not stop the new link create',
 	assert.equal(session.confirmedParentOf, 'B');
 });
 
+test('when the edge read after a member save and the new link create both fail, the read failure is reported', async () => {
+	const session = { edgeId: null as string | null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null as string | null };
+	const created: string[] = [];
+	const listed: (PedigreeEdge[] | null)[] = [];
+	await assert.rejects(
+		saveMemberAndParentLink(session, { id: 'm1' }, '{"n":"v1"}', 'B', {
+			createMember: async () => ({ id: 'unused' }),
+			updateMember: async () => ({ id: 'm2' }),
+			listEdges: async () => { throw new Error('edge read failed'); },
+			createEdge: async (from_id: string, to_id: string | null) => {
+				created.push(`${from_id}->${to_id}`);
+				throw new Error('link create failed');
+			},
+			updateEdge: async () => { throw new Error('unexpected update'); },
+			deleteEdge: async () => { throw new Error('unexpected delete'); },
+			onEdgesListed: (fresh) => { listed.push(fresh); }
+		}),
+		/edge read failed/
+	);
+	// the create was still tried, and the stale link choices were still dropped
+	assert.deepEqual(created, ['m2->B']);
+	assert.deepEqual(listed, [null]);
+	assert.equal(session.edgeId, null);
+	assert.equal(session.confirmedParentOf, '');
+	assert.equal(session.committedMemberKey, '{"n":"v1"}');
+});
+
 test('two member saves whose edge reads and new-link writes all fail offer no link id that would not resolve', async () => {
 	// Rivera grandfather m1 links to child B. Each member save gives his edge a new id.
 	const edgesByMember: Record<string, PedigreeEdge[]> = {

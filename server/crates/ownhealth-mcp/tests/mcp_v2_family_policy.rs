@@ -2848,3 +2848,75 @@ async fn a_shared_relative_made_sensitive_during_a_paged_read_is_left_out() -> R
     );
     Ok(())
 }
+
+/// A wearable file whose provider cannot be named stays out of every MCP read, the family view
+/// included: a local or a shared relative lists only its other files, and a proposal cannot name it.
+#[tokio::test]
+async fn a_wearable_file_with_no_known_provider_stays_out_of_the_family_view() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let bytes = b"Synthetic wearable export";
+    let sha = w.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
+    let upload = NewDocument::upload(
+        w.family.household_id,
+        Some(w.pid("alex")),
+        &sha,
+        "text/plain",
+        bytes.len() as i64,
+    );
+    let wearable = create_document(&mut *w.conn().await?, &upload).await?.id;
+    // a wearable file with no provider flag and no samples: the MCP document gate withholds it
+    sqlx::query("update document set doc_type = 'wearables', flags = '{}' where id = $1")
+        .bind(wearable)
+        .execute(&w.db.pool)
+        .await?;
+
+    let mut members = Vec::new();
+    for relationship in ["GGRFTH", "GGRMTH"] {
+        let add = member_change(
+            "add",
+            None,
+            json!({"relationship": relationship, "deceased": true, "attach_document_ids": [w.doc_id]}),
+        );
+        let add = proposal(&agent, add).await?;
+        let ids = review(&w, &owner, add)
+            .await?
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        members.push(ids[0]);
+    }
+    let local = family_view(&agent, json!({"profile": "alex", "id": members[1]})).await?;
+    let promotion = member_change(
+        "correct",
+        Some(&local["data"]["items"][0]),
+        json!({"ancestor_record": true}),
+    );
+    let promoted = proposal(&agent, promotion).await?;
+    members[1] = review(&w, &owner, promoted)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?[0];
+
+    for (member, shared) in [(members[0], false), (members[1], true)] {
+        sqlx::query("insert into family_member_document values ($1, $2)")
+            .bind(member)
+            .bind(wearable)
+            .execute(&w.db.pool)
+            .await?;
+        let view = family_view(&agent, json!({"profile": "alex", "id": member})).await?;
+        let fields = &view["data"]["items"][0]["fields"];
+        assert_eq!(fields.get("shared").is_some(), shared, "{view}");
+        assert_eq!(fields["documents"].as_array().map(Vec::len), Some(1), "{view}");
+    }
+
+    let probe = member_change(
+        "add",
+        None,
+        json!({"relationship": "GGRFTH", "deceased": true, "attach_document_ids": [wearable]}),
+    );
+    let refused = agent.call("propose_change", probe).await?.err();
+    assert_eq!(refused["code"], "unknown", "{refused}");
+    Ok(())
+}
