@@ -322,11 +322,26 @@ pub async fn build_dashboard(
         let allowed = if def.source == "labs" { labs_ok } else { wear_ok };
         let mut rows = Vec::new();
         if allowed {
-            for (spec, &mi) in def.markers.iter().zip(&s.markers) {
-                let m = &ev.markers[mi];
-                if m.has_data() && rows.len() < max_markers {
-                    rows.push(marker_row(m, spec.as_object().unwrap_or(&empty), pack, lang, &around));
-                }
+            // Assessed markers take the card's slots first; an unassessed reading (a lone or censored
+            // value, `nodata` with a value) fills only the slots left, so it never hides an assessed
+            // result the card's status counts. The rows keep the pack's marker order.
+            let measured: Vec<(usize, &Value, &Marker)> = def
+                .markers
+                .iter()
+                .zip(&s.markers)
+                .enumerate()
+                .map(|(pos, (spec, &mi))| (pos, spec, &ev.markers[mi]))
+                .filter(|(_, _, m)| m.has_data())
+                .collect();
+            let mut chosen: Vec<&(usize, &Value, &Marker)> = measured
+                .iter()
+                .filter(|(_, _, m)| m.status != "nodata")
+                .chain(measured.iter().filter(|(_, _, m)| m.status == "nodata"))
+                .take(max_markers)
+                .collect();
+            chosen.sort_by_key(|(pos, _, _)| *pos);
+            for (_, spec, m) in chosen {
+                rows.push(marker_row(m, spec.as_object().unwrap_or(&empty), pack, lang, &around));
             }
         }
         let name = langs::lookup(lang, |l| def.names.get(l).filter(|v| truthy(v))).map_or_else(|| s.key.clone(), text);
