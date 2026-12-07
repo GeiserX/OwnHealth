@@ -2622,6 +2622,7 @@ export const it: Table = {
 	i2_fs_unnamed: "un familiare che non puoi aprire",
 	i2_fs_unavailable: "Alcuni file di questo familiare non puoi aprirli, quindi i valori non sono mostrati.",
 	i2_fs_relinks: "Questo profilo ha scollegato questo familiare. Approvando, viene ricollegato.",
+	i2_fs_restores: "Questo file ripristina un familiare che ora nessuno ha. I suoi dati salvati si vedono quando il collegamento torna.",
 	i2_fs_no_fields: "Non cambia nulla nel familiare condiviso.",
 	i2_fs_age: "{n} anni",
 	i2_fs_f_display_name: "Nome",

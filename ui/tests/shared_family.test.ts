@@ -9,6 +9,7 @@ import { LANGS } from '../src/lib/i18n/langs.ts';
 import {
 	FAMILY_KINDS,
 	acceptEdits,
+	adoptEdits,
 	approvable,
 	conflictEdits,
 	defaultChoices,
@@ -18,7 +19,10 @@ import {
 	fieldValue,
 	isFamilyKind,
 	keepLocalEdits,
-	latestOnly
+	latestOnly,
+	previewNotices,
+	reloadOnStale,
+	showsTargetPicker
 } from '../src/lib/logic/sharedFamily.ts';
 import type { FamilyPreview } from '../src/lib/api/types.ts';
 
@@ -97,4 +101,47 @@ test('a family item names the relative the file names, and other kinds are not f
 	assert.equal(familyTitle('family_adopt', {}, null, word), en.i2_kind_family_adopt);
 	assert.ok(isFamilyKind('family_conflict'));
 	assert.ok(!isFamilyKind('family_proposal'));
+});
+
+// #305 review round 2, finding 4: an adoption sends the digest of the preview the reviewer saw, never
+// a bare accept.
+test('an adoption sends the digest and target of its preview, and nothing without one', () => {
+	assert.deepEqual(adoptEdits({ ancestor_id: 'a', digest: 'd', fields: [] }), { digest_seen: 'd', ancestor_id: 'a' });
+	assert.equal(adoptEdits({ unavailable: true, candidates: [] }), null);
+	assert.equal(adoptEdits({ ancestor_id: 'a', fields: [] }), null);
+	assert.equal(adoptEdits(null), null);
+});
+
+// #305 review round 2, finding 13: a sole visible candidate with no visible suggestion still gets a
+// picker; a relink warning shows before approval even when no field changes; a stale approval asks
+// for the preview again.
+test('a sole candidate without a visible suggestion gets a picker', () => {
+	const one = [{ id: 'b', display_name: null }];
+	assert.equal(showsTargetPicker({ unavailable: true, candidates: one }), true);
+	assert.equal(showsTargetPicker({ candidates: one, fields: [] }), true);
+	// control: a suggestion the reviewer sees needs no picker for one candidate, two always get one
+	assert.equal(showsTargetPicker({ ancestor_id: 'b', candidates: one, fields: [] }), false);
+	assert.equal(showsTargetPicker({ ancestor_id: 'b', candidates: [...one, { id: 'c', display_name: null }] }), true);
+	assert.equal(showsTargetPicker(null), false);
+});
+
+test('a relink warning shows before approval, with or without fields', () => {
+	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', relinks: true, fields: [] }), ['i2_fs_relinks', 'i2_fs_no_fields']);
+	const field = { field: 'notes', current: null, incoming: 'x', after: 'x' };
+	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', relinks: true, fields: [field] }), ['i2_fs_relinks']);
+	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', fields: [field] }), []);
+	assert.deepEqual(previewNotices({ unavailable: true, relinks: true }), []);
+	// a restoration shows no field and says so, instead of "nothing changes"
+	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', restores: true, fields: [] }), ['i2_fs_restores']);
+});
+
+test('a stale approval asks for the preview again and still reports the error', async () => {
+	let reloads = 0;
+	const stale = Object.assign(new Error('changed'), { status: 409 });
+	await assert.rejects(reloadOnStale(() => Promise.reject(stale), () => reloads++)(), /changed/);
+	assert.equal(reloads, 1);
+	// control: another failure and a success ask for nothing
+	await assert.rejects(reloadOnStale(() => Promise.reject(Object.assign(new Error('no'), { status: 403 })), () => reloads++)());
+	assert.equal(await reloadOnStale(() => Promise.resolve('ok'), () => reloads++)(), 'ok');
+	assert.equal(reloads, 1);
 });
