@@ -29,8 +29,8 @@ use ownhealth_core::family::intake;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
-    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, imaging_review_profiles, opens_document,
-    household_item_shows, opens_review_documents, shows_household_items, visible,
+    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
+    opens_document, opens_review_documents, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -192,6 +192,11 @@ async fn profile_permission(conn: &mut PgConnection, principal: &Principal, prof
     }
 }
 
+/// Whether `item` shows to `perm`: its own content, then the files behind it.
+async fn shows(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission, allow_detach_receipt: bool) -> R<bool> {
+    Ok(visible(item, perm) && opens_review_documents(conn, item, perm, allow_detach_receipt).await?)
+}
+
 #[derive(Clone, Copy)]
 enum ReviewAccess {
     Read,
@@ -210,20 +215,28 @@ async fn check(
     let Some(profile_id) = item.profile_id else {
         if item.kind == ownhealth_imaging::import::REVIEW_KIND
             || item.household_id != principal.household_id
-            || !household_item_shows(&item, shows_household_items(&accessible_profiles(&mut *conn, principal).await?))
+            || !household_item_shows(
+                &item,
+                shows_household_items(&accessible_profiles(&mut *conn, principal).await?),
+            )
         {
             return Err(no_item());
         }
         return Ok(item);
     };
-    // what the item shows comes before the role: a hidden item and a missing one answer alike
+    // a shared-relative item checks what it shows before the role: a hidden one and a missing one
+    // answer alike (#305 review round 2, finding 8); other kinds keep the role's 403 first
     let perm = profile_permission(conn, principal, profile_id).await?;
     let allow_detach_receipt = !matches!(access, ReviewAccess::Change);
-    if !visible(&item, &perm) || !opens_review_documents(conn, &item, &perm, allow_detach_receipt).await? {
+    let family = intake::is_family_kind(&item.kind);
+    if family && !perm.can("review") && !shows(conn, &item, &perm, allow_detach_receipt).await? {
         return Err(no_item());
     }
     if !perm.can("review") {
         return Err(cannot_review(&perm));
+    }
+    if !shows(conn, &item, &perm, allow_detach_receipt).await? {
+        return Err(no_item());
     }
     let own = perm.own_only();
     if !matches!(access, ReviewAccess::Read) {
