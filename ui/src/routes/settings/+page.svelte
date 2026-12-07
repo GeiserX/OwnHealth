@@ -477,8 +477,17 @@
 	</div>
 </div>
 
+<footer class="settings-footer">
+	<a href="https://geiserx.github.io/OwnHealth/support/" target="_blank" rel="noopener noreferrer">{t('st_project_support')}</a>
+</footer>
 
 <style>
+	.settings-footer {
+		margin-block: 16px;
+	}
+	.settings-footer a {
+		color: var(--muted);
+	}
 	.rc {
 		display: grid;
 		gap: 8px;
