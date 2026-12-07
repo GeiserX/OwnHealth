@@ -328,6 +328,19 @@ async fn a_queued_visit_correction_follows_a_later_manual_edit() -> R {
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].payload["supersedes"], json!(saved));
 
+    let (reexport, skipped) = import(
+        &mut tx,
+        &env,
+        &fam,
+        ISSUER,
+        "newer-change",
+        encounter("2026-05-12T11:00:00+02:00")?,
+    )
+    .await?;
+    assert_eq!(skipped.reasons.get("duplicate"), Some(&1), "{skipped:?}");
+    assert!(held_visits(&mut tx, reexport).await?.is_empty());
+    assert_eq!(held_visits(&mut tx, doc).await?[0].payload, held[0].payload);
+
     let latest = edit_visit_end(&mut tx, profile, user, saved, "2026-05-12T07:55:00Z").await?;
     let item = held[0].id;
 
@@ -367,5 +380,74 @@ async fn a_queued_visit_correction_follows_a_later_manual_edit() -> R {
     assert_eq!(current[0]["id"], json!(approved));
     assert_eq!(current[0]["supersedes"], json!(latest));
     assert_eq!(current[0]["period_end"], "2026-05-12T08:00:00+00:00");
+    Ok(())
+}
+
+#[tokio::test]
+async fn visit_approval_follows_a_manual_edit_that_commits_while_it_waits() -> R {
+    use std::time::Duration;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let user = fam.user("alex");
+    let saved = manually_edited_visit(&mut tx, &env, &fam).await?;
+    let (doc, _) = import(
+        &mut tx,
+        &env,
+        &fam,
+        ISSUER,
+        "changed",
+        encounter("2026-05-12T10:00:00+02:00")?,
+    )
+    .await?;
+    let held = held_visits(&mut tx, doc).await?.remove(0);
+    assert_eq!(held.payload["supersedes"], json!(saved));
+    tx.commit().await?;
+
+    let mut edit = env.tx().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *edit)
+        .await?;
+    let latest = edit_visit_end(&mut edit, profile, user, saved, "2026-05-12T07:55:00Z").await?;
+    let mut approve = env.tx().await?;
+    let reviewer: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *approve)
+        .await?;
+    let (approved, ()) = tokio::try_join!(
+        async {
+            let ids = review::accept(&mut approve, held.id, user, None).await?;
+            approve.commit().await?;
+            Ok::<_, anyhow::Error>(ids)
+        },
+        async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists (select from pg_stat_activity where pid = $1
+                         and query like 'with recursive lineage%' and $2 = any(pg_blocking_pids(pid)))",
+                    )
+                    .bind(reviewer)
+                    .bind(blocker)
+                    .fetch_one(&env.db.pool)
+                    .await?;
+                    if waiting {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await??;
+            edit.commit().await?;
+            Ok(())
+        }
+    )?;
+
+    let mut tx = env.tx().await?;
+    let visits = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert_eq!(visits.len(), 1);
+    assert_eq!(visits[0]["id"], json!(approved[0]));
+    assert_eq!(visits[0]["supersedes"], json!(latest));
     Ok(())
 }

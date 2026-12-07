@@ -90,7 +90,9 @@ impl ImportSource {
     /// Signed resources share an issuer or identical content only with the same verified signer.
     /// For old cards the stored JWS hash is the proof that an issuer applies to this reference.
     fn comparable(&self, stored: &StoredSource) -> bool {
-        match (self.signer(), &stored.issuer) {
+        // A replayed legacy card keeps the original unsigned matching rules.
+        let registered = stored.issuer.as_ref().filter(|_| stored.bundle_key.is_some());
+        match (self.signer(), registered) {
             (Some(signer), Some(issuer)) => issuer.signer.as_deref() == Some(signer),
             (Some(signer), None) => stored.bundle_key.is_none() && stored.card_signer.as_deref() == Some(signer),
             (None, Some(issuer)) => issuer.signer.is_none(),
@@ -114,22 +116,13 @@ impl ImportSource {
         let stored_patient = stored
             .issuer
             .as_ref()
-            .or_else(|| {
-                stored
-                    .replayed_issuer
-                    .as_ref()
-                    .filter(|i| i.signer.as_deref() == self.signer())
-            })
+            .filter(|i| stored.bundle_key.is_some() || i.signer.as_deref() == self.signer())
             .map_or(stored.legacy_issuer.as_deref(), |i| i.patient.as_deref());
-        let stored_bundle = stored.bundle_key.as_deref().or_else(|| {
-            stored.card_signer.as_ref()?;
-            stored.import_ref.split_once('/').map(|(bundle, _)| bundle)
-        });
-        same_document && self.bundle_key.as_deref() == stored_bundle
+        same_document && self.bundle_key == stored.issuer_bundle_key
             || patient.is_some_and(|p| stored_patient == Some(p))
     }
 
-    fn matches_reference(&self, stored: &StoredSource, tail: &str, resource: &Value, stored_id: Option<&str>) -> bool {
+    fn matches_reference(&self, stored: &StoredSource, tail: &str, resource: &Value) -> bool {
         let Some(previous) = reference_bundle(&stored.import_ref, tail) else {
             return false;
         };
@@ -140,7 +133,10 @@ impl ImportSource {
             return true;
         }
         // A legacy suffix can land inside a resource id that contains "/Observation/".
-        if resource["id"].as_str().is_some_and(|id| Some(id) != stored_id) {
+        if resource["id"]
+            .as_str()
+            .is_some_and(|id| Some(id) != stored.resource_id.as_deref())
+        {
             return false;
         }
         // An ordinary export can rename its Bundle. Path-qualified Observation references
@@ -167,12 +163,13 @@ impl ImportSource {
             resource: Option<Value>,
         }
         let sql = format!(
-            "select {SOURCE_COLUMNS}, d.flags->'fhir_bundles'->s.fhir_bundle_key as issuer,
-                 coalesce(ri.payload->'observation'->'fhir',
-                 ri.payload->'record'->'fhir', ri.payload->'member'->'fhir', ri.payload->'resource') as resource
+            "select {SOURCE_COLUMNS}, upstream.fhir as resource
              from review_item ri left join document d on d.id = ri.document_id
              cross join lateral (select ri.document_id, ri.payload->'src'->>'import_ref' as import_ref,
                  ri.payload->'src'->>'fhir_bundle_key' as fhir_bundle_key) s
+             cross join lateral (select coalesce(ri.payload->'observation'->'fhir',
+                 ri.payload->'record'->'fhir', ri.payload->'member'->'fhir', ri.payload->'resource') as fhir) upstream
+             {SOURCE_ISSUER_JOINS}
              where ri.profile_id = $1 and ri.status = 'open'
                 and ri.kind in ('candidate_row', 'fhir_unmapped') and s.import_ref like $2
                 and (not $3 or ri.document_id = $4)"
@@ -186,8 +183,7 @@ impl ImportSource {
             .await?;
         Ok(pending.iter().any(|item| {
             let source = &item.source;
-            let stored_id = item.resource.as_ref().and_then(|resource| resource["id"].as_str());
-            self.matches_reference(source, tail, resource, stored_id)
+            self.matches_reference(source, tail, resource)
                 && self.comparable(source)
                 && (self.same_issuer(source)
                     || self.signer().is_some()
@@ -197,24 +193,36 @@ impl ImportSource {
     }
 }
 
+// Read IDs as text for both open and committed resources. Numeric IDs can share a citation
+// with their string form.
 const SOURCE_COLUMNS: &str =
     "s.document_id, s.import_ref, s.fhir_bundle_key as bundle_key, d.flags->>'fhir_issuer' as legacy_issuer,
-     case when s.fhir_bundle_key is null then d.flags->'fhir_bundles'->split_part(s.import_ref, '/', 1)
-          end as replayed_issuer,
-     (select card->>'iss' from jsonb_array_elements(
+     upstream.fhir->>'id' as resource_id, source_bundle.key as issuer_bundle_key, verified_card.signer as card_signer,
+     coalesce(signed.issuer, d.flags->'fhir_bundles'->source_bundle.key) as issuer";
+
+// A legacy citation supplies the bundle key only when the stored verified JWS hash confirms it.
+// The signed issuer survives retraction even when the document's import flags are cleared.
+const SOURCE_ISSUER_JOINS: &str = "left join lateral (
+     select 'shc-' || left(card->>'jws', 16) as bundle_key, card->>'iss' as signer
+     from jsonb_array_elements(
          case when jsonb_typeof(d.flags->'shc') = 'array' then d.flags->'shc' else '[]'::jsonb end
-      ) card where coalesce(s.fhir_bundle_key, split_part(s.import_ref, '/', 1)) =
-          'shc-' || left(card->>'jws', 16) limit 1) as card_signer";
+     ) card where coalesce(s.fhir_bundle_key, split_part(s.import_ref, '/', 1)) =
+          'shc-' || left(card->>'jws', 16) limit 1
+ ) verified_card on true
+ cross join lateral (select coalesce(s.fhir_bundle_key, verified_card.bundle_key) as key) source_bundle
+ left join fhir_signed_bundle_issuer signed
+    on signed.document_id = s.document_id and signed.bundle_key = source_bundle.key";
 
 #[derive(sqlx::FromRow)]
 struct StoredSource {
     document_id: Option<Uuid>,
     import_ref: String,
     bundle_key: Option<String>,
+    issuer_bundle_key: Option<String>,
     issuer: Option<Json<Issuer>>,
     legacy_issuer: Option<String>,
     card_signer: Option<String>,
-    replayed_issuer: Option<Json<Issuer>>,
+    resource_id: Option<String>,
 }
 
 fn reference_bundle<'a>(reference: &'a str, tail: &str) -> Option<&'a str> {
@@ -262,7 +270,6 @@ pub struct ResourceVersion {
     pub same_issuer: bool,
     #[sqlx(flatten)]
     source: StoredSource,
-    resource_id: Option<String>,
     sensitive: bool,
     category: Option<String>,
 }
@@ -319,12 +326,9 @@ pub async fn resource_versions(
         "select f.id, coalesce(coalesce(nullif(received.data->'fhir', 'null'::jsonb), upstream.fhir) = $3
                   {same_medicine}, false) as same_json,
          {SOURCE_COLUMNS},
-         coalesce(signed.issuer, d.flags->'fhir_bundles'->s.fhir_bundle_key) as issuer,
-         upstream.fhir->>'id' as resource_id,
          cardinality(f.sensitivity) > 0 as sensitive, {category} as category
          from {table} f {upstream} join src s on s.id = upstream.src_id left join document d on d.id = s.document_id
-         left join fhir_signed_bundle_issuer signed
-            on signed.document_id = s.document_id and signed.bundle_key = s.fhir_bundle_key
+         {SOURCE_ISSUER_JOINS}
          left join lateral (
             select coalesce(r.payload->'observation', r.payload->'record', r.payload->'member') as data
             from review_item r
@@ -347,13 +351,7 @@ pub async fn resource_versions(
     let mut candidates = query.fetch_all(conn).await?;
     candidates.retain_mut(|candidate| {
         let stored = &candidate.source;
-        if !incoming.matches_reference(
-            stored,
-            identity.tail,
-            identity.resource,
-            candidate.resource_id.as_deref(),
-        ) || !incoming.comparable(stored)
-        {
+        if !incoming.matches_reference(stored, identity.tail, identity.resource) || !incoming.comparable(stored) {
             return false;
         }
         candidate.same_issuer = incoming.same_issuer(stored);

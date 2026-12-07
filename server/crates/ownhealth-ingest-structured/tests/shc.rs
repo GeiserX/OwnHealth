@@ -1470,6 +1470,10 @@ async fn legacy_card_file(conn: &mut sqlx::PgConnection, doc: uuid::Uuid, last: 
         .bind(issuer)
         .execute(&mut *conn)
         .await?;
+    sqlx::query("delete from fhir_signed_bundle_issuer where document_id = $1")
+        .bind(doc)
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("update src set fhir_bundle_key = null where document_id = $1")
         .bind(doc)
         .execute(&mut *conn)
@@ -1921,6 +1925,15 @@ async fn signed_cards_match_only_their_own_signer_and_unsigned_files_stay_separa
 
 #[tokio::test]
 async fn a_fresh_signed_card_matches_a_manual_visit_after_retraction() -> R {
+    signed_card_matches_manual_visit_after_retraction(false).await
+}
+
+#[tokio::test]
+async fn a_replayed_legacy_card_matches_a_manual_visit_after_retraction() -> R {
+    signed_card_matches_manual_visit_after_retraction(true).await
+}
+
+async fn signed_card_matches_manual_visit_after_retraction(legacy: bool) -> R {
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_core::records::{RecordIn, list_records, supersede_record};
     use ownhealth_core::review;
@@ -1955,16 +1968,25 @@ async fn a_fresh_signed_card_matches_a_manual_visit_after_retraction() -> R {
             digits(&card(&key, &payload_of(ISS, issued, None, visit_bundle(end))))
         )
     };
-    let first = import_text(
-        &mut tx,
-        &env,
-        &profile,
-        port,
-        &signed(day(-30), "2026-05-12T08:00:00Z"),
-        None,
-    )
-    .await?;
+    let original_end = "2026-05-12T08:00:00Z";
+    let original_card = signed(day(-30), original_end);
+    let first = import_text(&mut tx, &env, &profile, port, &original_card, None).await?;
     assert_eq!((first.summary.accepted, first.summary.queued), (1, 0));
+    if legacy {
+        legacy_card_file(&mut tx, first.document_id, &visit_bundle(original_end)).await?;
+        let replay = import_text(&mut tx, &env, &profile, port, &original_card, None).await?;
+        assert_eq!(replay.document_id, first.document_id);
+        assert_eq!((replay.summary.accepted, replay.summary.queued), (0, 0));
+        let recovered: bool = sqlx::query_scalar(
+            "select exists (select from src s join fhir_signed_bundle_issuer i on i.document_id = s.document_id
+             where s.document_id = $1 and s.fhir_bundle_key is null and i.issuer->>'signer' = $2)",
+        )
+        .bind(first.document_id)
+        .bind(ISS)
+        .fetch_one(&mut *tx)
+        .await?;
+        assert!(recovered);
+    }
     let mut original = list_records(&mut tx, "visit", profile.id, None, true).await?.remove(0);
     let id = serde_json::from_value(original["id"].clone())?;
     original.shift_remove("fhir");
@@ -1991,9 +2013,9 @@ async fn a_fresh_signed_card_matches_a_manual_visit_after_retraction() -> R {
     assert_eq!(current.len(), 1);
     assert_eq!(current[0]["id"], json!(manual));
 
-    // Identical unsigned content must still count as a separate visit after retraction.
+    // An unsigned import still uses the legacy duplicate rule for an unkeyed source.
     let mut unsigned_import = tx.begin().await?;
-    let unsigned = serde_json::to_vec(&visit_bundle("2026-05-12T08:00:00Z"))?;
+    let unsigned = serde_json::to_vec(&visit_bundle(original_end))?;
     let doc = common::store_doc(
         &mut unsigned_import,
         &env.blobs,
@@ -2008,8 +2030,20 @@ async fn a_fresh_signed_card_matches_a_manual_visit_after_retraction() -> R {
         ownhealth_ingest_structured::fhir::import_fhir(&mut unsigned_import, &env.blobs, doc).await?;
     unsigned_import.rollback().await?;
 
-    let fixed_end = "2026-05-12T09:00:00Z";
-    let correction = import_text(&mut tx, &env, &profile, port, &signed(day(-20), fixed_end), None).await?;
+    let correction_card = signed(day(-20), "2026-05-12T09:00:00Z");
+    if legacy {
+        // Without the verified hash, the citation alone cannot link the legacy visit to this signer.
+        let mut unverified = tx.begin().await?;
+        sqlx::query("update document set flags = flags - 'shc' where id = $1")
+            .bind(first.document_id)
+            .execute(&mut *unverified)
+            .await?;
+        let separate = import_text(&mut unverified, &env, &profile, port, &correction_card, None).await?;
+        assert_eq!((separate.summary.accepted, separate.summary.queued), (1, 0));
+        unverified.rollback().await?;
+    }
+
+    let correction = import_text(&mut tx, &env, &profile, port, &correction_card, None).await?;
     assert_ne!(correction.document_id, first.document_id);
     let current = list_records(&mut tx, "visit", profile.id, None, true).await?;
     assert_eq!(current.len(), 1, "a fresh card made a duplicate visit");
@@ -2030,7 +2064,14 @@ async fn a_fresh_signed_card_matches_a_manual_visit_after_retraction() -> R {
     assert_eq!(current.len(), 1);
     assert_eq!(current[0]["id"], json!(approved));
     assert_eq!(current[0]["supersedes"], json!(manual));
-    assert_eq!((unsigned_summary.accepted, unsigned_summary.queued), (1, 0));
+    assert_eq!(
+        (
+            unsigned_summary.accepted,
+            unsigned_summary.queued,
+            unsigned_summary.reasons.get("duplicate")
+        ),
+        if legacy { (0, 0, Some(&1)) } else { (1, 0, None) }
+    );
     assert!(!has_fhir_bundle_flags(&mut tx, first.document_id).await?);
     Ok(())
 }

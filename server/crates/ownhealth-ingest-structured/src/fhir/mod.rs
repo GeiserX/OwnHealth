@@ -1562,36 +1562,44 @@ async fn visit_correction_target(
     )
     .await?;
 
-    // Lock the destination row so a concurrent edit cannot branch the lineage at approval.
-    let targets: Vec<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
-        "with recursive lineage(id, status) as (
-            select id, status from encounter where id = $1 and profile_id = $2
-            union all
-            select e.id, e.status from lineage l
-            join encounter e on e.supersedes = l.id and e.profile_id = $2
-            join src s on s.id = e.src_id and s.kind = 'manual'
-            where l.status = 'superseded'
-         )
-         select e.id, cardinality(e.sensitivity) > 0, s.document_id
-         from lineage l join encounter e on e.id = l.id join src s on s.id = e.src_id
-         where e.status in ('current', 'provisional') for update of e",
-    )
-    .bind(saved)
-    .bind(profile)
-    .fetch_all(&mut *conn)
-    .await?;
-    let [(target, sensitive, source)] = targets.as_slice() else {
-        return Err(conflict());
+    // Filter the lineage's snapshot status so the lock returns the target even if its status
+    // changed while we waited. A fresh snapshot can then see a newly committed manual successor.
+    let (target, sensitive, source) = loop {
+        let targets: Vec<(Uuid, bool, Option<Uuid>, String)> = sqlx::query_as(
+            "with recursive lineage(id, status) as (
+                select id, status from encounter where id = $1 and profile_id = $2
+                union all
+                select e.id, e.status from lineage l
+                join encounter e on e.supersedes = l.id and e.profile_id = $2
+                join src s on s.id = e.src_id and s.kind = 'manual'
+                where l.status = 'superseded'
+             )
+             select e.id, cardinality(e.sensitivity) > 0, s.document_id, e.status
+             from lineage l join encounter e on e.id = l.id join src s on s.id = e.src_id
+             where l.status in ('current', 'provisional') for update of e",
+        )
+        .bind(saved)
+        .bind(profile)
+        .fetch_all(&mut *conn)
+        .await?;
+        let [(target, sensitive, source, status)] = targets.as_slice() else {
+            return Err(conflict());
+        };
+        match status.as_str() {
+            "superseded" => continue,
+            "current" | "provisional" => break (*target, *sensitive, *source),
+            _ => return Err(conflict()),
+        }
     };
-    if !permission.has("read:records") || *sensitive && !permission.may_read_sensitive("read:records") {
+    if !permission.has("read:records") || sensitive && !permission.may_read_sensitive("read:records") {
         return Err(conflict());
     }
     if let Some(source) = source
-        && !ownhealth_core::documents::file_opens(conn, &permission, *source).await?
+        && !ownhealth_core::documents::file_opens(conn, &permission, source).await?
     {
         return Err(conflict());
     }
-    Ok(*target)
+    Ok(target)
 }
 
 /// A held record becomes a record (a correction when it changed upstream). A resource we do not
