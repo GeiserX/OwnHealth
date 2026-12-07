@@ -421,22 +421,7 @@ async fn review_lock_order_upload_locks_its_documents_before_filing() -> Result<
     let principal = Principal::session(f.family.user("alex"), f.family.household_id);
     let (mut upload, upload_pid) = transaction(&f.db.pool).await?;
     let locked = ownhealth_core::review_locks::lock_upload_profiles(&mut upload, f.profile(), &hashes).await?;
-    let filed = dispatch_classified_upload_in_zone(
-        &mut upload,
-        f.family.household_id,
-        f.profile(),
-        &stored,
-        &["pdf", "pdf"],
-        None,
-    )
-    .await?;
-    let order: Vec<&str> = filed["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item["sha256"].as_str())
-        .collect();
-    assert_eq!(order, hashes);
+    // The retraction starts as soon as the upload holds its locks, before dispatch writes anything.
     let retraction = async {
         let (mut tx, _) = transaction(&f.db.pool).await?;
         ownhealth_api::routes::documents::retract_document(&mut tx, &principal, ids[0], "Wrong file")
@@ -448,7 +433,23 @@ async fn review_lock_order_upload_locks_its_documents_before_filing() -> Result<
     let restore = async {
         wait_for_lock(&f.db.pool, upload_pid)
             .await
-            .context("the retraction did not wait for the upload")?;
+            .context("the retraction did not wait for the upload's document locks")?;
+        let filed = dispatch_classified_upload_in_zone(
+            &mut upload,
+            f.family.household_id,
+            f.profile(),
+            &stored,
+            &["pdf", "pdf"],
+            None,
+        )
+        .await?;
+        let order: Vec<&str> = filed["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["sha256"].as_str())
+            .collect();
+        anyhow::ensure!(order == hashes, "answered in {order:?}");
         for document in [ids[1], ids[0]] {
             let complete =
                 ownhealth_api::routes::documents::restore_studies(&mut upload, &principal, document, &locked)
@@ -617,5 +618,265 @@ async fn review_lock_order_ocr_backfill_reads_pages_added_while_it_waited() -> R
         "the item was dismissed with page 2 never queued: pages {pages}, item {status}"
     );
     assert_eq!(pages, json!([1, 2]));
+    Ok(())
+}
+
+/// A removal of an upload's bytes takes the copy lock before the blob lock, as every removal does. A
+/// removal that waits behind a backup holds no blob lock, so another removal that holds the copy lock
+/// can still take the blob lock and finish, and the backup then runs.
+#[tokio::test]
+async fn review_lock_order_upload_removal_waits_for_a_backup_before_its_blob_lock() -> Result<()> {
+    use ownhealth_core::blobs::{BlobOwner, end_copy, hold_for_copy, remove_unheld_upload, removal_lock};
+    use ownhealth_core::lock_set::{BlobMode, lock_blob};
+    let f = Fixture::new().await?;
+    let profile = f.profile();
+    let sha = f
+        .jobs
+        .blobs
+        .put_bytes(BlobOwner::Profile(profile), b"synthetic upload removed while a backup waits")?;
+    // Postgres reorders a wait queue to break a cycle only after `deadlock_timeout`, so a slow check
+    // makes a cycle show as a lock timeout below.
+    let slow = "set deadlock_timeout = '30s'";
+    let (mut first, first_pid) = transaction(&f.db.pool).await?;
+    sqlx::query(slow).execute(&mut *first).await?;
+    removal_lock(&mut first, true).await?;
+    let mut backup = f.db.pool.acquire().await?;
+    sqlx::query(slow).execute(&mut *backup).await?;
+    let backup_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *backup)
+        .await?;
+    let (mut second, _) = transaction(&f.db.pool).await?;
+    sqlx::query(slow).execute(&mut *second).await?;
+    let copying = async {
+        hold_for_copy(&mut backup).await?;
+        end_copy(&mut backup).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let removing = async {
+        // The backup queues behind the first removal before the second removal starts.
+        wait_for_lock(&f.db.pool, first_pid).await?;
+        remove_unheld_upload(&mut second, &f.jobs.blobs, profile, &sha).await?;
+        second.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let finishing = async {
+        wait_for_lock(&f.db.pool, backup_pid)
+            .await
+            .context("the second removal did not queue behind the backup")?;
+        sqlx::query("set local lock_timeout = '2s'")
+            .execute(&mut *first)
+            .await?;
+        let locked = lock_blob(&mut first, profile, &sha, BlobMode::Exclusive).await;
+        first.rollback().await?;
+        locked.context("the first removal waited for a blob lock held by a removal that waits for it")
+    };
+    let (copied, removed, finished) = tokio::join!(copying, removing, finishing);
+    finished?;
+    copied?;
+    removed?;
+    Ok(())
+}
+
+/// An upload holds its blob lock exclusively from the start, so a move of a document with the same
+/// bytes onto the upload's profile waits for it and then finds the uploaded copy.
+#[tokio::test]
+async fn review_lock_order_document_move_waits_for_an_upload_of_the_same_bytes() -> Result<()> {
+    let f = Fixture::new().await?;
+    let sam = f.family.profile("sam");
+    let sha = "ce".repeat(32);
+    let upload = |profile| NewDocument::upload(f.family.household_id, Some(profile), &sha, "application/pdf", 0);
+    let mut conn = f.db.pool.acquire().await?;
+    let document = documents::create_document(&mut conn, &upload(sam)).await?.id;
+    drop(conn);
+    let (mut uploading, upload_pid) = transaction(&f.db.pool).await?;
+    ownhealth_core::review_locks::lock_upload_profiles(&mut uploading, f.profile(), &[&sha]).await?;
+    let moving = async {
+        let mut tx = f.db.pool.begin().await?;
+        let moved = ownhealth_ingest_pdf::assign_document(
+            &mut tx,
+            &f.jobs.blobs,
+            document,
+            f.profile(),
+            f.family.user("alex"),
+            None,
+        )
+        .await;
+        if moved.is_ok() {
+            tx.commit().await?;
+        }
+        Ok::<_, anyhow::Error>(moved)
+    };
+    let filing = async {
+        wait_for_lock(&f.db.pool, upload_pid)
+            .await
+            .context("the move did not wait for the upload")?;
+        let filed = documents::create_document(&mut uploading, &upload(f.profile()))
+            .await?
+            .id;
+        uploading.commit().await?;
+        Ok::<_, anyhow::Error>(filed)
+    };
+    let (moved, filed) = tokio::join!(moving, filing);
+    let filed = filed.with_context(|| format!("move returned {moved:?}"))?;
+    let error = moved?.expect_err("the move found no copy of the bytes on the destination");
+    assert!(
+        matches!(&error, ownhealth_core::Error::Review(message) if message.contains("already holds")),
+        "{error:?}"
+    );
+    let owners: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as("select id, profile_id from document order by id")
+        .fetch_all(&f.db.pool)
+        .await?;
+    let mut expected = vec![(document, Some(sam)), (filed, Some(f.profile()))];
+    expected.sort();
+    assert_eq!(owners, expected);
+    Ok(())
+}
+
+async fn export_with_child(f: &Fixture, owner: Uuid, child_owner: Uuid, shas: [&str; 2]) -> Result<(Uuid, Uuid)> {
+    let mut conn = f.db.pool.acquire().await?;
+    let export = documents::create_document(
+        &mut conn,
+        &NewDocument::upload(f.family.household_id, Some(owner), &shas[0].repeat(32), "application/zip", 0),
+    )
+    .await?
+    .id;
+    let child = documents::create_document(
+        &mut conn,
+        &NewDocument::upload(f.family.household_id, Some(child_owner), &shas[1].repeat(32), "text/csv", 0),
+    )
+    .await?
+    .id;
+    sqlx::query("update document set flags = flags || jsonb_build_object('parent_document', $1::text) where id = $2")
+        .bind(export.to_string())
+        .bind(child)
+        .execute(&mut *conn)
+        .await?;
+    Ok((export, child))
+}
+
+async fn gate_row(f: &Fixture, document: Uuid) -> Result<(Transaction<'static, Postgres>, i32)> {
+    let (mut gate, pid) = transaction(&f.db.pool).await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(document)
+        .execute(&mut *gate)
+        .await?;
+    Ok((gate, pid))
+}
+
+/// Two exports, each with an ECG that moved to the other's profile, retracted at the same time.
+/// Each retraction locks both profiles and both export keys before any document, so neither holds
+/// one profile's locks while it waits for the other's.
+#[tokio::test]
+async fn review_lock_order_crossed_export_retractions() -> Result<()> {
+    let f = Fixture::new().await?;
+    let (alex, sam) = (f.profile(), f.family.profile("sam"));
+    let (first, first_child) = export_with_child(&f, alex, sam, ["c1", "c3"]).await?;
+    let (second, second_child) = export_with_child(&f, sam, alex, ["c2", "c4"]).await?;
+    // The gate holds the second retraction at the second export's row.
+    let (gate, gate_pid) = gate_row(&f, second).await?;
+    let (second_tx, second_pid) = transaction(&f.db.pool).await?;
+    let (first_tx, _) = transaction(&f.db.pool).await?;
+    let alex_user = Principal::session(f.family.user("alex"), f.family.household_id);
+    let sam_user = Principal::session(f.family.user("sam"), f.family.household_id);
+    let first_run = async {
+        wait_for_lock(&f.db.pool, gate_pid).await?;
+        retract(first_tx, &alex_user, first).await
+    };
+    let opening = async {
+        wait_for_lock(&f.db.pool, gate_pid).await?;
+        wait_for_lock(&f.db.pool, second_pid)
+            .await
+            .context("the first retraction did not wait for the second")?;
+        gate.rollback().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (second_done, first_done, opened) = tokio::join!(retract(second_tx, &sam_user, second), first_run, opening);
+    opened?;
+    second_done.context("second retraction")?;
+    first_done.context("first retraction")?;
+    let statuses: Vec<String> = sqlx::query_scalar("select status from document where id = any($1)")
+        .bind(vec![first, first_child, second, second_child])
+        .fetch_all(&f.db.pool)
+        .await?;
+    assert_eq!(statuses, ["retracted"; 4]);
+    Ok(())
+}
+
+/// A child that becomes active while the retraction waits for its locks is found when the
+/// retraction reads the export's children again under those locks. The retraction then locks it
+/// and its profile too and retracts it, instead of changing a row it never locked.
+#[tokio::test]
+async fn review_lock_order_export_retraction_takes_a_child_that_became_active_while_it_waited() -> Result<()> {
+    let f = Fixture::new().await?;
+    let (alex, sam) = (f.profile(), f.family.profile("sam"));
+    let (export, child) = export_with_child(&f, sam, sam, ["d1", "d2"]).await?;
+    let (_, late) = export_with_child(&f, alex, alex, ["d3", "d4"]).await?;
+    sqlx::query(
+        "update document set status = 'retracted', status_reason = 'Wrong file',
+         flags = flags || jsonb_build_object('parent_document', $1::text) where id = $2",
+    )
+    .bind(export.to_string())
+    .bind(late)
+    .execute(&f.db.pool)
+    .await?;
+    let (mut gate, gate_pid) = gate_row(&f, child).await?;
+    let (retracting, _) = transaction(&f.db.pool).await?;
+    let principal = Principal::session(f.family.user("sam"), f.family.household_id);
+    let reactivating = async {
+        wait_for_lock(&f.db.pool, gate_pid).await?;
+        sqlx::query("update document set status = 'active', status_reason = null where id = $1")
+            .bind(late)
+            .execute(&mut *gate)
+            .await?;
+        gate.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (retracted, reactivated) = tokio::join!(retract(retracting, &principal, export), reactivating);
+    reactivated?;
+    retracted?;
+    let statuses: Vec<(Uuid, String)> = sqlx::query_as("select id, status from document where id = any($1) order by id")
+        .bind(vec![export, child, late])
+        .fetch_all(&f.db.pool)
+        .await?;
+    assert!(statuses.iter().all(|(_, status)| status == "retracted"), "{statuses:?}");
+    Ok(())
+}
+
+/// Files of one upload queue their imports in the order they were sent, not in hash order: a newer
+/// version of a sample sent after an older one imports last.
+#[tokio::test]
+async fn review_lock_order_upload_queues_imports_in_request_order() -> Result<()> {
+    use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
+    let f = Fixture::new().await?;
+    // The first file sorts after the second by hash.
+    let sent = ["f1".repeat(32), "0a".repeat(32)];
+    let stored: Vec<StoredFile> = sent
+        .iter()
+        .map(|sha| StoredFile {
+            filename: format!("{}.pdf", &sha[..2]),
+            sha256: sha.clone(),
+            size: 0,
+        })
+        .collect();
+    let hashes: Vec<&str> = sent.iter().map(String::as_str).collect();
+    let mut tx = f.db.pool.begin().await?;
+    ownhealth_core::review_locks::lock_upload_profiles(&mut tx, f.profile(), &hashes).await?;
+    dispatch_classified_upload_in_zone(
+        &mut tx,
+        f.family.household_id,
+        f.profile(),
+        &stored,
+        &["pdf", "pdf"],
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    let queued: Vec<String> = sqlx::query_scalar(
+        "select encode(d.blob_sha256, 'hex') from job j join document d on d.id = (j.payload->>'document_id')::uuid
+         where j.kind = 'import.pdf' order by j.id",
+    )
+    .fetch_all(&f.db.pool)
+    .await?;
+    assert_eq!(queued, sent);
     Ok(())
 }

@@ -2828,6 +2828,59 @@ async fn staged_approval_replays_a_committed_approval_after_a_disk_error() -> R 
     staged_approval_replays_a_committed_approval(false).await
 }
 
+/// A preparation that finds the proposer's access already gone leaves the refusal to the locked
+/// proposal. An approval that committed meanwhile makes this request its replay. Without one, the
+/// refusal still stands.
+#[tokio::test]
+async fn staged_approval_prepared_after_the_proposer_lost_access_replays_a_committed_approval() -> R {
+    use ownhealth_core::documents::import_transfer::{approve, prepare_approval};
+
+    let a = app().await?;
+    let token = new_transfer_token(&a).await?;
+    let accepted = stage_document(&a, token.id, "synthetic-a.pdf", &glucose_pdf("LN-PREPARE-REPLAY")).await?;
+    let refused = stage_document(&a, token.id, "synthetic-b.pdf", &glucose_pdf("LN-PREPARE-REFUSED")).await?;
+    sqlx::query("update api_token set revoked_at = now() where id = $1")
+        .bind(token.id)
+        .execute(&a.rt.pool)
+        .await?;
+    let reviewer = ownhealth_core::access::Principal::session(a.family.user("alex"), a.family.household_id);
+    let mut conn = a.rt.pool.acquire().await?;
+    let mut prepared = Vec::new();
+    for proposal in [accepted.proposal_id, refused.proposal_id] {
+        let item = ownhealth_core::review::get_item(&mut *conn, proposal)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the proposal is gone"))?;
+        prepared.push(
+            prepare_approval(&mut conn, &a.rt.blobs, &reviewer, &item, None)
+                .await
+                .map_err(|error| anyhow::anyhow!("refused before the proposal was locked: {error:?}"))?,
+        );
+    }
+    // What a committed approval from another request leaves behind.
+    sqlx::query("update review_item set status = 'accepted', decided_by = $2, decided_at = now() where id = $1")
+        .bind(accepted.proposal_id)
+        .bind(a.family.user("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    let mut prepared = prepared.into_iter();
+    let replayed = approve(&mut conn, &a.rt.blobs, &reviewer, prepared.next().expect("two preparations")).await?;
+    assert!(replayed.is_empty(), "{replayed:?}");
+    let error = approve(&mut conn, &a.rt.blobs, &reviewer, prepared.next().expect("two preparations"))
+        .await
+        .expect_err("the proposer lost access and nothing was approved");
+    assert!(
+        matches!(&error, ownhealth_core::Error::Review(message) if message.contains("can no longer be approved")),
+        "{error:?}"
+    );
+    assert_eq!(
+        a.count("select count(*) from audit_event where action = 'mcp_change_accept_replay'")
+            .await?,
+        1
+    );
+    assert_eq!(a.count("select count(*) from document").await?, 0);
+    Ok(())
+}
+
 async fn fail_staged_approval_commit(a: &App) -> anyhow::Result<(sqlx::Transaction<'_, sqlx::Postgres>, i32)> {
     sqlx::raw_sql(
         "create function fail_approval_commit() returns trigger language plpgsql as $$
