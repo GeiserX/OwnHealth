@@ -143,6 +143,7 @@ export const ca: Table = {
 	title_fam: "Família",
 	title_mcp: "MCP i accessos",
 	nodata: "Sense dades",
+	unassessed: "Sense avaluar",
 	info: "Info",
 	loading: "S'està carregant…",
 	error: "No s'ha pogut carregar",

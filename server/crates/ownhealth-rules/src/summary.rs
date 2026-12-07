@@ -306,6 +306,7 @@ fn markers(
     ev: &crate::engine::Evaluation,
     spec: &Specialty,
     flags: &[(String, i64)],
+    l: &Map<String, Value>,
     lang: &str,
 ) -> Vec<Value> {
     let sex = ev.profile.sex_at_birth.as_deref();
@@ -314,8 +315,12 @@ fn markers(
         .map(|group| {
             let marker = ev.marker(group);
             let status = marker.map_or("nodata", |m| m.status);
-            let status_text = pack.text(&format!("status.{status}"), lang, &[]).unwrap_or_default();
             let points = ev.series.get(group).map_or(&[][..], Vec::as_slice);
+            let status_text = if status == "nodata" && !points.is_empty() {
+                label(l, "unassessed")
+            } else {
+                pack.text(&format!("status.{status}"), lang, &[]).unwrap_or_default()
+            };
             let rank = flags.iter().filter(|(g, _)| g == group).map(|(_, r)| *r).min();
             let mut row = json!({
                 "group": group,
@@ -913,7 +918,7 @@ pub async fn read_for(
     }
 
     let markers = if labs_ok {
-        markers(&pack, &ev, spec, &flag_groups, lang)
+        markers(&pack, &ev, spec, &flag_groups, &l, lang)
     } else {
         Vec::new()
     };

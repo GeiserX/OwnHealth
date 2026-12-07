@@ -324,7 +324,7 @@ pub async fn build_dashboard(
         if allowed {
             for (spec, &mi) in def.markers.iter().zip(&s.markers) {
                 let m = &ev.markers[mi];
-                if m.status != "nodata" && rows.len() < max_markers {
+                if m.has_data() && rows.len() < max_markers {
                     rows.push(marker_row(m, spec.as_object().unwrap_or(&empty), pack, lang, &around));
                 }
             }

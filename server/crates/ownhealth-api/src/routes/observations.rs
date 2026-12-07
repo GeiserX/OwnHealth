@@ -1006,8 +1006,8 @@ async fn trend(
         let day = day_of(r);
         // Share the exact same unassessed policy and prior-exact definition with ownhealth-rules.
         let has_ref_bounds = r.ref_low.is_some() || r.ref_high.is_some();
-        let has_flag = r.interpretation.as_deref().is_some_and(|s| !s.is_empty())
-            || r.printed_flag.as_deref().is_some_and(|s| !s.is_empty());
+        let has_flag =
+            ownhealth_rules::normalized_flag(r.interpretation.as_deref(), r.printed_flag.as_deref()).is_some();
         let mut has_prior_exact = prior_exact.contains(&(r.alias_group.as_str(), p_unit_owned.clone()));
         if !has_prior_exact && !has_ref_bounds && !has_flag && r.value_cmp.is_none() {
             has_prior_exact = ownhealth_rules::has_prior_comparable_exact(
