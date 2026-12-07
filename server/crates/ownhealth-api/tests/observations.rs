@@ -505,8 +505,10 @@ async fn a_vitals_reader_learns_no_lab_from_labels_groups_or_sources() -> R {
             own.to_string().contains("LabNorte"),
             "{uri} hides the lab from its owner: {own}"
         );
-        let (s, other) = get(&a, "sam", uri).await?;
-        assert_eq!(s, StatusCode::OK, "{uri}: {other}");
+        // sam knows the group only as it is shown to sam: with the lab hidden
+        let theirs = uri.replace("@labnorte", "@provider");
+        let (s, other) = get(&a, "sam", &theirs).await?;
+        assert_eq!(s, StatusCode::OK, "{theirs}: {other}");
         if other.to_string().to_lowercase().contains("labnorte") {
             leaks.push((uri.as_str(), other));
         }
@@ -542,6 +544,22 @@ async fn cited_vital(
     label: &str,
     group: &str,
     day: u32,
+) -> anyhow::Result<ownhealth_core::observations::Committed> {
+    cited_row(c, a, doc_type, provider, kind, label, group, day, |_| {}).await
+}
+
+/// [`cited_vital`], with `edit` applied to the row before it is stored.
+#[allow(clippy::too_many_arguments)]
+async fn cited_row(
+    c: &mut PgConnection,
+    a: &App,
+    doc_type: Option<&str>,
+    provider: &str,
+    kind: &str,
+    label: &str,
+    group: &str,
+    day: u32,
+    edit: impl FnOnce(&mut ownhealth_core::observations::ObservationIn),
 ) -> anyhow::Result<ownhealth_core::observations::Committed> {
     let alex = a.family.profile("alex");
     let doc: uuid::Uuid = sqlx::query_scalar(
@@ -582,6 +600,7 @@ async fn cited_vital(
     obs.category = "vital-signs".into();
     obs.document_id = Some(doc);
     obs.alias_group = group.into();
+    edit(&mut obs);
     let mut src = SrcIn::new(kind);
     src.profile_id = Some(alex);
     src.document_id = Some(doc);
@@ -708,6 +727,145 @@ async fn a_vitals_reader_opens_a_group_whose_lab_is_hidden() -> R {
     .await?;
     assert_eq!(s, StatusCode::OK, "{owner}");
     assert_eq!(owner["items"], json!([]), "{owner}");
+    Ok(())
+}
+
+/// A reader who may not see a lab cannot test lab names. A group that names a lab the reader may not
+/// see, or a hidden group whose only results the reader may not read, answers as a group that does
+/// not exist: the list is empty and the trend is not found, for a real lab and a made-up one alike.
+#[tokio::test]
+async fn a_vitals_reader_cannot_confirm_a_lab_by_naming_its_group() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let label = "LabNorte · 2026-03-10 · p1";
+    let lab = Some("lab_report");
+    cited_vital(
+        &mut tx,
+        &a,
+        lab,
+        "LabNorte",
+        "document_region",
+        label,
+        "frecuencia_x@labnorte",
+        10,
+    )
+    .await?;
+    cited_row(
+        &mut tx,
+        &a,
+        lab,
+        "LabNorte",
+        "document_region",
+        label,
+        "secreto_x@labnorte",
+        11,
+        |o| {
+            o.category = "laboratory".into();
+        },
+    )
+    .await?;
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    // (what names a real hidden group, the same with a made-up lab or name)
+    for (path, real, made_up) in [
+        (
+            "/profiles/alex/observations?alias_group=",
+            "frecuencia_x@labnorte",
+            "frecuencia_x@labsur",
+        ),
+        (
+            "/profiles/alex/trend?window=all&code=",
+            "frecuencia_x@labnorte",
+            "frecuencia_x@labsur",
+        ),
+        (
+            "/profiles/alex/trend?window=all&code=",
+            "secreto_x@labnorte",
+            "secreto_x@labsur",
+        ),
+        (
+            "/profiles/alex/trend?window=all&code=",
+            "secreto_x@provider",
+            "nada_x@provider",
+        ),
+        (
+            "/profiles/alex/observations?alias_group=",
+            "secreto_x@provider",
+            "nada_x@provider",
+        ),
+    ] {
+        let (s_real, got_real) = get(&a, "sam", &format!("{path}{real}")).await?;
+        let (s_made, got_made) = get(&a, "sam", &format!("{path}{made_up}")).await?;
+        assert_eq!(
+            (s_real, got_real.to_string().replace(real, made_up)),
+            (s_made, got_made.to_string()),
+            "{path}{real} answers apart from {made_up}"
+        );
+    }
+    // a reader of lab reports still opens the group by its lab
+    let (s, trend) = get(&a, "alex", "/profiles/alex/trend?window=all&code=frecuencia_x@labnorte").await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["points"].as_array().map_or(0, Vec::len), 1, "{trend}");
+    let (s, list) = get(&a, "alex", "/profiles/alex/observations?alias_group=secreto_x@labnorte").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().map_or(0, Vec::len), 1, "{list}");
+    Ok(())
+}
+
+/// Two labs the reader may not see print one unmapped vital sign in different units. The merged
+/// series has no unit to convert to, so it keeps the most common unit and says it skipped the other,
+/// as get_trend does, instead of drawing both on one axis.
+#[tokio::test]
+async fn a_merged_series_in_two_units_keeps_the_most_common_one() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day, value, unit) in [
+        ("LabA", 10, "50", "mg/dL"),
+        ("LabA", 11, "52", "mg/dL"),
+        ("LabB", 12, "2.5", "mmol/L"),
+    ] {
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("indice_q@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some(unit.into());
+                o.unit_ucum = Some(unit.into());
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, trend) = get(
+        &a,
+        "sam",
+        "/profiles/alex/trend?window=all&lang=en&code=indice_q@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["unit"], json!("mg/dL"), "{trend}");
+    let points = trend["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{trend}");
+    assert!(points.iter().all(|p| p["unit"] == json!("mg/dL")), "{trend}");
+    assert!(
+        trend["limitations"].as_array().is_some_and(|l| l
+            .iter()
+            .any(|x| x.as_str().is_some_and(|x| x.contains("does not convert to mg/dL")))),
+        "{trend}"
+    );
     Ok(())
 }
 

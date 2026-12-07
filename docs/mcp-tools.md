@@ -142,7 +142,7 @@ Input: `query` or `loinc`, `category`, `from`, `to`, `flagged_only`, `group_by`,
 }
 ```
 
-`draw_id` is opaque: results of one draw share it, and it carries nothing about the lab. `lab`, and the lab part of an unmapped `group` (`name@lab`), show only to a token that holds the scope of the report itself (`read:labs` for a lab report), whatever the category of the value. A hidden lab part reads `provider` (`name@provider`); results of several hidden labs share that one group, and `query` or `get_trend`'s `code` set to it returns them all as one series.
+`draw_id` is opaque: results of one draw share it, and it carries nothing about the lab. `lab`, and the lab part of an unmapped `group` (`name@lab`), show only to a token that holds the scope of the report itself (`read:labs` for a lab report), whatever the category of the value. A hidden lab part reads `provider` (`name@provider`); results of several hidden labs share that one group, and `query` or `get_trend`'s `code` set to it returns them all as one series. A `query` or `code` that names a lab the token may not see (`name@labnorte`) resolves to no group, as a lab that does not exist. In `get_source`, `extraction.parser` reads `template` when the token may not see the lab whose template read the value.
 
 ### get_trend
 

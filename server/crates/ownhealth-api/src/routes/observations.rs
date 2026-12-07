@@ -17,13 +17,14 @@ use ownhealth_core::Error;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
-use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_behind, groups_shown, src_labels};
+use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_named, groups_shown, src_labels};
+use ownhealth_core::lifecycle;
 use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
 use ownhealth_core::pyjson::decimal_to_f64;
 use ownhealth_core::records::list_records;
 use ownhealth_normalize::{self as normalize, AliasIn, ResolveQuery, tables};
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
@@ -291,6 +292,11 @@ fn category_scope(category: &str) -> &'static str {
         .map_or("read:labs", |(_, scope)| *scope)
 }
 
+/// Whether `perm` reads a row of `category` among categories `cats`, sensitive or not.
+fn readable(perm: &Permission, cats: &[&str], category: &str, sensitive: bool) -> bool {
+    cats.contains(&category) && (!sensitive || perm.may_read_sensitive(category_scope(category)))
+}
+
 fn reads_sensitive(perm: &Permission, cats: &[&str]) -> bool {
     cats.iter().any(|c| perm.may_read_sensitive(category_scope(c)))
 }
@@ -367,9 +373,15 @@ async fn observations(
     }
     let loinc = non_empty(param(&q, "loinc").map(|l| l.strip_prefix("LOINC:").unwrap_or(l)));
     let asked_group = non_empty(param(&q, "alias_group"));
-    // a group shown with its lab hidden (`name@provider`) asks for the groups behind it
+    // a group that names a lab, or hides one (`name@provider`), stands for the groups behind it the
+    // reader may see: a lab they may not see matches nothing
     let behind = match asked_group {
-        Some(g) => groups_behind(&mut tx, &perm, perm.profile.id, g).await?,
+        Some(g) => {
+            groups_named(&mut tx, &perm, perm.profile.id, g, None, |c, s| {
+                readable(&perm, &cats, c, s)
+            })
+            .await?
+        }
         None => None,
     };
     let query = ObservationQuery {
@@ -390,8 +402,7 @@ async fn observations(
     let mut rows: Vec<Observation> = list_observations(&mut tx, perm.profile.id, &query)
         .await?
         .into_iter()
-        .filter(|r| cats.contains(&r.category.as_str()))
-        .filter(|r| r.sensitivity.is_empty() || perm.may_read_sensitive(category_scope(&r.category)))
+        .filter(|r| readable(&perm, &cats, &r.category, !r.sensitivity.is_empty()))
         .filter(|r| behind.as_ref().is_none_or(|b| b.contains(&r.alias_group)))
         .collect();
     if let Some(text_q) = text_q {
@@ -439,11 +450,15 @@ async fn observations(
     Ok(Json(json!({ "items": items })))
 }
 
+/// The alias group a trend code names. A group only the profile's own results know is found through
+/// a row the reader may read (`visible(category, sensitive)`), so a code answers alike whether or not
+/// results the reader may not see hold it.
 async fn group_for_code(
     conn: &mut PgConnection,
     profile_id: Uuid,
     code: &str,
     household_id: Uuid,
+    visible: impl Fn(&str, bool) -> bool,
 ) -> ApiResult<Option<String>> {
     let c = code.strip_prefix("LOINC:").unwrap_or(code);
     if let Some(lc) = tables::loinc_codes().get(c) {
@@ -452,15 +467,20 @@ async fn group_for_code(
     if tables::groups().contains_key(code) {
         return Ok(Some(code.to_string()));
     }
-    let seen: Option<String> = sqlx::query_scalar(
-        "select alias_group from observation where profile_id = $1 and (loinc = $2 or alias_group = $3) limit 1",
-    )
+    let seen: Vec<(String, String, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+        "select alias_group, category, sensitivity <> '{{}}' from observation \
+         where profile_id = $1 and (loinc = $2 or alias_group = $3) and {} order by alias_group",
+        lifecycle::visible_sql("", "null")
+    )))
     .bind(profile_id)
     .bind(c)
     .bind(code)
-    .fetch_optional(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
-    if let Some(seen) = seen.filter(|s| !s.is_empty()) {
+    if let Some((seen, _, _)) = seen
+        .into_iter()
+        .find(|(g, category, sensitive)| !g.is_empty() && visible(category, *sensitive))
+    {
         return Ok(Some(seen));
     }
     let res = normalize::resolve_analyte(
@@ -719,6 +739,24 @@ fn formula(species: &str) -> &str {
     }
 }
 
+/// The unit most of the numeric rows `rows` were printed in; on a tie the one seen first (the oldest,
+/// as get_trend breaks it).
+fn most_common_unit(rows: &[Observation]) -> Option<String> {
+    let units: Vec<&Option<String>> = rows
+        .iter()
+        .filter(|r| r.value_num.is_some())
+        .map(|r| &r.unit_ucum)
+        .collect();
+    let mut best: Option<(&Option<String>, usize)> = None;
+    for &u in &units {
+        let n = units.iter().filter(|&&x| x == u).count();
+        if best.is_none_or(|(_, bn)| n > bn) {
+            best = Some((u, n));
+        }
+    }
+    best.and_then(|(u, _)| u.clone())
+}
+
 /// Python's `round(x, 1)` for a float.
 fn round1(x: f64) -> f64 {
     format!("{x:.1}").parse().unwrap_or(x)
@@ -743,13 +781,13 @@ async fn trend(
         perm.record_read(&[category_scope(category)]);
     }
     let profile_id = perm.profile.id;
-    // a group shown with its lab hidden (`name@provider`) draws every group behind it as one series
-    let behind = groups_behind(&mut tx, &perm, profile_id, code)
-        .await?
-        .filter(|b| !b.is_empty());
+    let visible = |c: &str, s: bool| readable(&perm, &cats, c, s);
+    // a group shown with its lab hidden (`name@provider`) draws every group behind it as one series;
+    // a group that names a lab the reader may not see is not found, as a lab that does not exist
+    let behind = groups_named(&mut tx, &perm, profile_id, code, None, visible).await?;
     let found = match &behind {
         Some(b) => b.first().cloned(),
-        None => group_for_code(&mut tx, profile_id, code, perm.profile.household_id).await?,
+        None => group_for_code(&mut tx, profile_id, code, perm.profile.household_id, visible).await?,
     };
     let Some(group) = found else {
         return Err(ApiError::new(
@@ -791,7 +829,7 @@ async fn trend(
     let has_group = normalize::group_units(&group).is_some();
     let target: Option<String> = if units == "as_reported" {
         if printed_ucums.len() == 1 {
-            printed_ucums.into_iter().next().flatten()
+            printed_ucums.iter().next().cloned().flatten()
         } else if has_group {
             group_unit(&group, "canonical")
         } else {
@@ -800,6 +838,15 @@ async fn trend(
     } else {
         group_unit(&group, units)
     };
+    // a series printed in several units with none to convert to keeps its most common unit, as
+    // get_trend does: the other points are skipped, never drawn on the same axis
+    let only_unit: Option<Option<String>> =
+        (target.is_none() && printed_ucums.len() > 1).then(|| most_common_unit(&rows));
+    let target = match &only_unit {
+        Some(u) => u.clone(),
+        None => target,
+    };
+    let in_unit = |r: &Observation| only_unit.as_ref().is_none_or(|u| *u == r.unit_ucum);
     let target_set = non_empty(target.as_deref());
     let (src, labs) = labels(&mut tx, &perm, &rows).await?;
     let before_docs: Vec<Uuid> = before_window.iter().filter_map(|r| r.document_id).collect();
@@ -813,7 +860,7 @@ async fn trend(
     let mut point_keys = Vec::new();
     // every result in the chart's unit with its key, the ones before the window first
     let mut series = Vec::new();
-    for r in &before_window {
+    for r in before_window.iter().filter(|r| in_unit(r)) {
         let Some(num) = r.value_num.filter(|_| r.value_cmp.is_none()) else {
             continue;
         };
@@ -861,6 +908,10 @@ async fn trend(
             }
             continue;
         };
+        if !in_unit(r) {
+            skipped += 1;
+            continue;
+        }
         let ucum = r.unit_ucum.as_deref();
         let (value, lo, hi) = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => {
@@ -1140,7 +1191,10 @@ async fn trend(
         });
     let unit = match target_set {
         Some(t) => json!(pretty_unit(t)),
-        None => rows.first().map_or(json!(""), |r| json!(r.printed_unit)),
+        None => rows
+            .iter()
+            .find(|r| in_unit(r))
+            .map_or(json!(""), |r| json!(r.printed_unit)),
     };
     Ok(Json(json!({
         "name": name,
