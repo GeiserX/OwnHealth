@@ -197,14 +197,14 @@ pub async fn mark_placed(conn: &mut PgConnection, document: Uuid, profile: Uuid)
 
 /// Whether a person placed `document` on `profile` ([`mark_placed`]).
 pub async fn placed_on(conn: &mut PgConnection, document: Uuid, profile: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "select coalesce(flags->>'placed_on' = $2::text, false) from document where id = $1",
+    Ok(
+        sqlx::query_scalar("select coalesce(flags->>'placed_on' = $2::text, false) from document where id = $1")
+            .bind(document)
+            .bind(profile)
+            .fetch_optional(conn)
+            .await?
+            .unwrap_or(false),
     )
-    .bind(document)
-    .bind(profile)
-    .fetch_optional(conn)
-    .await?
-    .unwrap_or(false))
 }
 
 #[derive(sqlx::FromRow)]
@@ -393,21 +393,30 @@ pub async fn tracked(conn: &mut PgConnection, document: Uuid) -> Result<bool> {
     )
 }
 
-/// Lock the history head of `document`'s household before a move or a retraction locks anything
-/// else. Every document takes it, placements or not: a first family import can commit placements
-/// between a check and the locks that follow it, and the move would then find them holding the
-/// profile and the document, with the head still to take (#305 review round 2, finding 6). Returns
-/// whether the document holds placements.
+/// Lock the history head of `document`'s household when the document has placements, before a
+/// move or a retraction locks anything else. Returns whether it holds placements. A first family
+/// import can commit placements after this check: a caller that took no head checks [`tracked`]
+/// again once it holds the profile, and starts over with the head first when the answer changed
+/// (#305 review round 2, finding 6).
 pub async fn lock_for_document_event(conn: &mut PgConnection, document: Uuid) -> Result<bool> {
-    let household: Option<Uuid> = sqlx::query_scalar("select household_id from document where id = $1")
-        .bind(document)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let Some(h) = household else {
-        return Ok(false);
-    };
-    shared::lock_history(&mut *conn, h).await?;
-    tracked(conn, document).await
+    let household: Option<Uuid> = sqlx::query_scalar(
+        "select d.household_id from document d
+         where d.id = $1 and exists (select 1 from family_document_placement p where p.document_id = d.id)",
+    )
+    .bind(document)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match household {
+        Some(h) => {
+            shared::lock_history(conn, h).await?;
+            Ok(true)
+        }
+        None => {
+            #[cfg(any(test, feature = "testing"))]
+            crate::testing::checkpoint("family.document_event.untracked", document).await;
+            Ok(false)
+        }
+    }
 }
 
 // --------------------------------------------------------------------- routing ----
@@ -1748,8 +1757,7 @@ pub async fn held_relative_opens(
     item: &ReviewItem,
     perm: &crate::access::Permission,
 ) -> Result<bool> {
-    if item.kind != "fhir_unmapped" || item.payload.get("projection").and_then(Value::as_str) != Some("family_member")
-    {
+    if item.kind != "fhir_unmapped" || item.payload.get("projection").and_then(Value::as_str) != Some("family_member") {
         return Ok(true);
     }
     let Some(doc) = item.document_id else {
@@ -1775,7 +1783,13 @@ pub fn public_payload(kind: &str, payload: &mut Value) {
         return;
     }
     if let Some(p) = payload.as_object_mut() {
-        for key in ["suggested_ancestor_id", "candidates", "digest_seen", "ancestor_id", "fields"] {
+        for key in [
+            "suggested_ancestor_id",
+            "candidates",
+            "digest_seen",
+            "ancestor_id",
+            "fields",
+        ] {
             p.shift_remove(key);
         }
     }
@@ -1808,7 +1822,8 @@ pub const FILE_MOVED: &str = "file moved or retracted";
 fn valid_member(profile: Uuid, relationship: &str, before: &Resolved, after: &Resolved) -> Result<MemberIn> {
     let mut old = super::Member::shell(profile, relationship);
     resolve::apply_facts(&mut old, &before.facts, &before.condition_order);
-    resolve::member_in_of(profile, relationship, &after.facts, &after.condition_order).normalized_correction(Some(&old), None)
+    resolve::member_in_of(profile, relationship, &after.facts, &after.condition_order)
+        .normalized_correction(Some(&old), None)
 }
 
 /// A born value as a person types it: the keys [`resolve::units_of`] writes, of their own types.
@@ -1907,7 +1922,10 @@ fn validated_ops(
         .into_iter()
         .map(|(unit, op)| match op {
             Op::Set(_) if typed.contains(&unit) => match canonical.get(&unit) {
-                Some(v) => Ok((unit, Op::Set(shared::normalized_value(&unit, v.clone())))),
+                Some(v) => {
+                    let v = shared::normalized_value(&unit, v.clone());
+                    Ok((unit, Op::Set(v)))
+                }
                 None => Err(Error::Invalid(format!("choices: {unit} cannot hold that value"))),
             },
             other => Ok((unit, other)),

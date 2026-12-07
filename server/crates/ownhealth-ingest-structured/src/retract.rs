@@ -294,7 +294,7 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
         let mut sp = conn.begin().await?;
         let hint = export_document(&mut sp, document_id, false).await?;
         // a document that fed shared relatives moves or leaves under the history head, taken first
-        ownhealth_core::family::intake::lock_for_document_event(&mut sp, document_id).await?;
+        let head = ownhealth_core::family::intake::lock_for_document_event(&mut sp, document_id).await?;
         if let Some(hint) = &hint
             && let Some(owner) = hint.profile_id
         {
@@ -307,6 +307,12 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
         }
         lock_export_snapshot(&mut sp, hint.as_ref()).await?;
         if export_document(&mut sp, document_id, true).await? == hint {
+            // a first family import may have added placements before this held the profile: then
+            // the head comes first, so start over (#305 review round 2, finding 6)
+            if !head && ownhealth_core::family::intake::tracked(&mut sp, document_id).await? {
+                sp.rollback().await?;
+                continue;
+            }
             sp.commit().await?;
             return Ok(());
         }
