@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::fhir::received_ucum;
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
-use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation_with_precision};
+use ownhealth_core::observations::{CommitOptions, Observation, ObservationIn, supersede_observation_with_options};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -604,6 +604,11 @@ fn non_empty_applies(v: &Value) -> Option<Value> {
     v.as_object().is_some_and(|o| !o.is_empty()).then(|| v.clone())
 }
 
+fn needs_unknown_demographic(applies: &Value, sex: Option<&str>, age: Option<i32>) -> bool {
+    (applies.get("sex").is_some() && sex.is_none())
+        || ((applies.get("age_min").is_some() || applies.get("age_max").is_some()) && age.is_none())
+}
+
 fn find_matching_band(
     text: &str,
     lang: &str,
@@ -717,9 +722,12 @@ pub fn resolve_stored_range(
         // rewrites a scale or drops an H/L flag (#261).
         if !received_bounds && let Some(new_band) = &picked {
             let band_derived = match &row_applies {
-                Some(applies) => same_reading_bands
-                    .iter()
-                    .any(|r| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == *applies),
+                Some(applies) => {
+                    !needs_unknown_demographic(applies, sex, age)
+                        && same_reading_bands
+                            .iter()
+                            .any(|r| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == *applies)
+                }
                 None => {
                     same_reading_bands.len() >= 2
                         && same_reading_bands.iter().any(|r| {
@@ -728,10 +736,15 @@ pub fn resolve_stored_range(
                 }
             };
             if band_derived {
+                let keeps_stored = new_band.low.is_none() && new_band.high.is_none();
                 return Ok(ResolvedRange {
-                    ref_low: new_band.low,
-                    ref_high: new_band.high,
-                    ref_applies: non_empty_applies(&new_band.applies_to),
+                    ref_low: if keeps_stored { row.ref_low } else { new_band.low },
+                    ref_high: if keeps_stored { row.ref_high } else { new_band.high },
+                    ref_applies: if keeps_stored {
+                        row_applies.clone()
+                    } else {
+                        non_empty_applies(&new_band.applies_to)
+                    },
                     range: Some(new_band.clone()),
                     check,
                 });
@@ -743,6 +756,19 @@ pub fn resolve_stored_range(
             ref_low: row.ref_low,
             ref_high: row.ref_high,
             ref_applies: row_applies,
+            check,
+        });
+    }
+
+    if let Some(applies) = &row_applies
+        && (picked.is_none() || needs_unknown_demographic(applies, sex, age))
+    {
+        let stored_band = same_reading_bands.iter().find(|r| r.applies_to == *applies).cloned();
+        return Ok(ResolvedRange {
+            ref_low: None,
+            ref_high: None,
+            ref_applies: row_applies,
+            range: stored_band,
             check,
         });
     }
@@ -929,15 +955,18 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             sensitivity: r.sensitivity.clone(),
             fhir: if received { Some(r.fhir.clone()) } else { None },
         };
-        let committed = supersede_observation_with_precision(
+        let committed = supersede_observation_with_options(
             &mut *conn,
             r.id,
             &new,
             &SrcRef::Id(r.src_id.clone()),
-            &r.accepted_by,
             &format!("rederive {version}"),
-            r.reviewed_by,
-            r.precision(),
+            &CommitOptions {
+                reviewed_by: r.reviewed_by,
+                effective_precision: r.precision(),
+                effective_date: r.effective_date,
+                ..CommitOptions::new(&r.accepted_by)
+            },
         )
         .await?;
         changes
