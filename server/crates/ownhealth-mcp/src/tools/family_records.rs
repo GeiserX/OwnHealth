@@ -17,7 +17,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::change::{AppliedChange, ChangeContext, ChangeDomain, PreparedChange, ReviewContext};
-use super::{Answer, Call, Keyset, ToolResult, ToolSpec, observations::doc_handle, source};
+use super::{Answer, Call, Keyset, ToolResult, ToolSpec, observations::doc_handle, records, source};
 use crate::envelope::ToolError;
 use crate::gate::{self, Withheld};
 use crate::v2_contract as v2;
@@ -529,15 +529,11 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                                     .collect();
                             let own = perm.own_only();
                             if own.has("read:records") {
-                                docs.extend(profile_documents(
-                                    family::visible_documents(&mut *call.conn, &own, id).await?,
-                                ));
+                                docs.extend(profile_documents(agent_documents(&mut *call.conn, &own, id).await?));
                             }
                             docs
                         }
-                        None => {
-                            profile_documents(family::visible_documents(&mut *call.conn, &perm, id).await?).collect()
-                        }
+                        None => profile_documents(agent_documents(&mut *call.conn, &perm, id).await?).collect(),
                     }
                 } else {
                     Vec::new()
@@ -970,7 +966,24 @@ async fn document_ids(
     Ok(ids)
 }
 
-/// The profile document a handle (or, in full identity mode, a UUID) names, when the caller can open it.
+/// A member's profile documents an agent may see: the caller's file grant and, as for every document
+/// MCP shows, the provider policy ([`records::document_visible`]).
+async fn agent_documents(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    member: Uuid,
+) -> ToolResult<Vec<family::FamilyDocument>> {
+    let mut shown = Vec::new();
+    for doc in family::visible_documents(&mut *conn, perm, member).await? {
+        if records::document_visible(&mut *conn, perm, doc.id).await? {
+            shown.push(doc);
+        }
+    }
+    Ok(shown)
+}
+
+/// The profile document a handle (or, in full identity mode, a UUID) names, when the caller can open it
+/// and MCP may show it ([`records::document_visible`]).
 async fn profile_document(conn: &mut PgConnection, perm: &Permission, handle: &str) -> ToolResult<Uuid> {
     openable_profile_document(conn, perm, handle)
         .await?
@@ -985,9 +998,7 @@ async fn openable_profile_document(
     handle: &str,
 ) -> ToolResult<Option<Uuid>> {
     if let Ok(id) = Uuid::parse_str(handle) {
-        return Ok(ownhealth_core::documents::file_opens(&mut *conn, perm, id)
-            .await?
-            .then_some(id));
+        return Ok(records::document_visible(&mut *conn, perm, id).await?.then_some(id));
     }
     let prefix = handle
         .rsplit('_')
@@ -1007,7 +1018,7 @@ async fn openable_profile_document(
     let mut found = None;
     for (id, collected_at) in rows {
         if (doc_handle(id, collected_at) == handle || doc_handle(id, None) == handle)
-            && ownhealth_core::documents::file_opens(&mut *conn, perm, id).await?
+            && records::document_visible(&mut *conn, perm, id).await?
             && found.replace(id).is_some()
         {
             return Ok(None);

@@ -589,13 +589,20 @@ export async function saveMemberAndParentLink<M extends { id: string }>(
 	} else if (wantParentOf) {
 		// the member save just gave the existing links new ids: hand them back before the create can fail.
 		// Best effort: a failed read must not stop the create the caller asked for. It is still reported
-		// (as null), so the caller stops offering link ids that a second member save would leave unresolvable.
+		// (as null), so the caller stops offering link ids that a second member save would leave unresolvable,
+		// and it is the error the save ends with when the create fails too.
+		let readFailure: { error: unknown } | undefined;
 		if (memberUpdated) {
-			const fresh = await ops.listEdges().catch(() => null);
+			const fresh = await ops.listEdges().catch((error: unknown) => {
+				readFailure = { error };
+				return null;
+			});
 			ops.onEdgesListed?.(fresh, saved.id);
 		}
 		const toId = wantParentOf === '__self__' ? null : wantParentOf;
-		const created = await ops.createEdge(saved.id, toId);
+		const created = await ops.createEdge(saved.id, toId).catch((error: unknown) => {
+			throw readFailure ? readFailure.error : error;
+		});
 		session.edgeId = created.id;
 		session.edgeNeedsSuccessor = false;
 		session.confirmedParentOf = wantParentOf;
