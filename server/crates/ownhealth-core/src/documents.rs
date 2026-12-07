@@ -900,34 +900,6 @@ pub async fn dispatch_upload_in_zone(
     _actor_user: Option<Uuid>,
     zone: Option<&str>,
 ) -> Result<Value> {
-    dispatch_upload_with_policy(
-        conn,
-        blobs,
-        household_id,
-        profile_id,
-        files,
-        zone,
-        IntakePolicy::Ordinary,
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum IntakePolicy {
-    Ordinary,
-    Reviewed { existing: Option<Uuid> },
-}
-
-pub(super) async fn dispatch_upload_with_policy(
-    conn: &mut PgConnection,
-    blobs: &BlobStore,
-    household_id: Uuid,
-    profile_id: Uuid,
-    files: &[StoredFile],
-    zone: Option<&str>,
-    policy: IntakePolicy,
-) -> Result<Value> {
-    let reviewed = matches!(policy, IntakePolicy::Reviewed { .. });
     let mut kinds: Vec<(&StoredFile, UploadKind)> = Vec::new();
     for f in files {
         let (store, owner, sha, name) = (
@@ -943,9 +915,27 @@ pub(super) async fn dispatch_upload_with_policy(
             .map_err(std::io::Error::other)??;
         kinds.push((f, kind));
     }
+    dispatch_classified_uploads(conn, household_id, profile_id, &kinds, zone, IntakePolicy::Ordinary).await
+}
+
+#[derive(Clone, Copy)]
+enum IntakePolicy {
+    Ordinary,
+    Reviewed { existing: Option<Uuid> },
+}
+
+async fn dispatch_classified_uploads(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    profile_id: Uuid,
+    kinds: &[(&StoredFile, UploadKind)],
+    zone: Option<&str>,
+    policy: IntakePolicy,
+) -> Result<Value> {
+    let reviewed = matches!(policy, IntakePolicy::Reviewed { .. });
     let has_facts = kinds.iter().any(|(_, k)| *k == "genome_facts");
     let mut items = Vec::new();
-    for (f, kind) in &kinds {
+    for (f, kind) in kinds {
         let mut item = Map::new();
         item.insert("filename".into(), json!(f.filename));
         item.insert("kind".into(), json!(kind));

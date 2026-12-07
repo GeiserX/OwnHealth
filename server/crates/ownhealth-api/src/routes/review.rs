@@ -417,13 +417,26 @@ async fn accept(
     use ownhealth_core::documents::import_transfer;
     let mut conn = rt.pool.acquire().await?;
     let found = review::get_item(&mut conn, item_id).await?;
-    let prepared = if let Some(item) = found.as_ref().filter(|item| {
+    if let Some(item) = found.as_ref().filter(|item| {
         item.kind == review::MCP_CHANGE_KIND && item.ref_table.as_deref() == Some(import_transfer::REF_TABLE)
     }) {
-        Some(import_transfer::prepare_approval(&mut conn, &rt.blobs, principal, item, edits.as_ref()).await)
-    } else {
-        None
-    };
+        let result =
+            match import_transfer::prepare_approval(&mut conn, &rt.blobs, principal, item, edits.as_ref()).await {
+                Ok(prepared) => import_transfer::approve(&mut conn, &rt.blobs, principal, prepared).await,
+                Err(error) => Err(error),
+            };
+        let created = match result {
+            Ok(ids) => ids,
+            Err(Error::NotFound(_)) => return Err(no_item()),
+            Err(error) => {
+                audit_mcp_change_conflict(&mut conn, principal, item).await?;
+                return Err(error.into());
+            }
+        };
+        return Ok(Json(
+            json!({"id": item_id, "status": "accepted", "result_ids": created}),
+        ));
+    }
     let mut tx = conn.begin().await?;
     let mut found = match found {
         Some(item) if item.kind == "agent_proposal" => {
@@ -539,30 +552,18 @@ async fn accept(
         }
     }
     let is_mcp_change = found.as_ref().is_some_and(|item| item.kind == review::MCP_CHANGE_KIND);
-    let is_transfer = prepared.is_some();
     // Hold the profile through the approval checks. The MCP handler takes its document
     // dependencies before locking the proposal row.
-    let found = if is_mcp_change && !is_transfer {
+    let found = if is_mcp_change {
         review_locks::lock_mcp_change_profile(&mut tx, item_id).await?
     } else {
         found
     };
-    let item = if is_transfer {
-        found.ok_or_else(no_item)?
-    } else {
-        check(&mut tx, principal, found, ReviewAccess::Accept).await?
-    };
+    let item = check(&mut tx, principal, found, ReviewAccess::Accept).await?;
     if item.kind == review::MCP_CHANGE_KIND {
         let mut apply = (*tx).begin().await?;
-        let result = match prepared {
-            Some(Ok(prepared)) => import_transfer::approve(&mut apply, &rt.blobs, principal, prepared)
-                .await
-                .map_err(ownhealth_mcp::tools::Fail::Core),
-            Some(Err(error)) => Err(ownhealth_mcp::tools::Fail::Core(error)),
-            None => {
-                ownhealth_mcp::tools::change::accept_queued(&mut apply, &rt, principal, item_id, edits.as_ref()).await
-            }
-        };
+        let result =
+            ownhealth_mcp::tools::change::accept_queued(&mut apply, &rt, principal, item_id, edits.as_ref()).await;
         let created = match result {
             Ok(ids) => {
                 apply.commit().await?;
@@ -570,15 +571,7 @@ async fn accept(
             }
             Err(error) => {
                 apply.rollback().await?;
-                if is_transfer && matches!(error, ownhealth_mcp::tools::Fail::Core(Error::NotFound(_))) {
-                    return Err(no_item());
-                }
-                let mut event = review_audit(principal, "mcp_change_accept_conflict");
-                event.profile_id = item.profile_id;
-                event.resource_type = Some("proposal".into());
-                event.resource_ids = Some(vec![item_id.to_string()]);
-                event.result_kind = Some("denied".into());
-                write_audit(&mut tx, &event).await?;
+                audit_mcp_change_conflict(&mut tx, principal, &item).await?;
                 tx.commit().await?;
                 return Err(change_error(error));
             }
@@ -621,6 +614,16 @@ async fn accept(
     Ok(Json(
         json!({"id": item_id, "status": "accepted", "result_ids": created}),
     ))
+}
+
+async fn audit_mcp_change_conflict(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem) -> R<()> {
+    let mut event = review_audit(principal, "mcp_change_accept_conflict");
+    event.profile_id = item.profile_id;
+    event.resource_type = Some("proposal".into());
+    event.resource_ids = Some(vec![item.id.to_string()]);
+    event.result_kind = Some("denied".into());
+    write_audit(conn, &event).await?;
+    Ok(())
 }
 
 fn change_error(error: ownhealth_mcp::tools::Fail) -> Fail {

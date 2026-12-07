@@ -1260,6 +1260,7 @@ async fn drop_moved_job(ctx: JobContext, job: Job) -> HandlerResult {
 }
 
 pub fn register() {
+    ownhealth_core::documents::import_transfer::register_cleanup();
     register_handler(UNLINK_JOB, |ctx, job| Box::pin(unlink_job(ctx, job)));
     register_handler(DROP_MOVED_JOB, |ctx, job| Box::pin(drop_moved_job(ctx, job)));
 }

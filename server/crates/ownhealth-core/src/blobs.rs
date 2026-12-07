@@ -397,6 +397,18 @@ fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn make_read_only(file: &File) -> io::Result<()> {
+    let mut permissions = file.metadata()?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o440);
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)
+}
+
 #[cfg(test)]
 thread_local! {
     // Tests on this thread see every hard link fail, as on a filesystem without them.
@@ -633,13 +645,7 @@ pub async fn remove_unheld_upload(
     sha: &str,
 ) -> crate::Result<()> {
     removal_lock(conn, true).await?;
-    let hash = sha256_hex_to_bytes(sha)?;
-    let (mine, held): (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(holders_query()))
-        .bind(hash)
-        .bind(sha)
-        .bind(profile.to_string())
-        .fetch_one(&mut *conn)
-        .await?;
+    let (mine, held) = upload_holders(conn, profile, sha).await?;
     let owner = BlobOwner::Profile(profile);
     if !held {
         blobs.delete(owner, sha)?;
@@ -647,6 +653,20 @@ pub async fn remove_unheld_upload(
         blobs.drop_sealed(owner, sha)?;
     }
     Ok(())
+}
+
+pub(crate) async fn upload_holders(
+    conn: &mut sqlx::PgConnection,
+    profile: Uuid,
+    sha: &str,
+) -> crate::Result<(bool, bool)> {
+    let hash = sha256_hex_to_bytes(sha)?;
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(holders_query()))
+        .bind(hash)
+        .bind(sha)
+        .bind(profile.to_string())
+        .fetch_one(conn)
+        .await?)
 }
 
 // Run after the sealed lookup and before the plain lookup, in this test thread only.
@@ -814,25 +834,103 @@ impl BlobStore {
         Ok(self.root.join("tmp").join(name))
     }
 
-    fn land_at(tmp: &Path, target: &Path) -> Result<(), BlobError> {
-        if target.exists() {
-            fs::remove_file(tmp)?;
-        } else {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+    fn land_at(tmp: &Path, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if !provisional {
+            set_mode(tmp, 0o440)?;
+        }
+        let mut tmp = tempfile::TempPath::try_from_path(tmp)?;
+        loop {
+            match tmp.persist_noclobber(target) {
+                Ok(()) => return Ok(true),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    tmp = error.path;
+                    if provisional || Self::adopt_existing(target)? {
+                        return Ok(false);
+                    }
+                }
+                Err(error) => return Err(error.error.into()),
             }
-            fs::rename(tmp, target)?;
-            set_mode(target, 0o440)?;
+        }
+    }
+
+    /// A normal upload can reuse a reviewed file before its decision commits. Mark the file
+    /// read-only under its file lock so rollback cleanup will leave the adopted copy in place.
+    fn adopt_existing(path: &Path) -> io::Result<bool> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if file.metadata()?.permissions().readonly() {
+            return Ok(true);
+        }
+        file.lock()?;
+        let meta = match path.metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if stamp(&meta) != stamp(&file.metadata()?) {
+            return Ok(false);
+        }
+        make_read_only(&file)?;
+        Ok(true)
+    }
+
+    fn land(&self, tmp: &Path, h: &str) -> Result<(), BlobError> {
+        BlobStore::land_at(tmp, &self.path(h)?, false).map(|_| ())
+    }
+
+    fn land_sealed(&self, tmp: &Path, slot: Slot, dek: &Dek, sha: &[u8; 32]) -> Result<(), BlobError> {
+        BlobStore::land_at(tmp, &self.sealed_path(slot, &dek.address(sha)), false).map(|_| ())
+    }
+
+    /// Publish a spool already sealed and synced for this slot. Only its name changes.
+    /// The approval holds the blob lock. A writable target is still subject to rollback cleanup.
+    pub(crate) fn land_reviewed(&self, tmp: &Path, slot: Slot, dek: &Dek, sha: &[u8; 32]) -> Result<(), BlobError> {
+        let target = self.sealed_path(slot, &dek.address(sha));
+        if !BlobStore::land_at(tmp, &target, true)? {
+            // A duplicate already owns this address. Check its binding before using it.
+            SealedReader::open(File::open(target)?, dek, slot.id(), sha)?;
         }
         Ok(())
     }
 
-    fn land(&self, tmp: &Path, h: &str) -> Result<(), BlobError> {
-        BlobStore::land_at(tmp, &self.path(h)?)
-    }
-
-    fn land_sealed(&self, tmp: &Path, slot: Slot, dek: &Dek, sha: &[u8; 32]) -> Result<(), BlobError> {
-        BlobStore::land_at(tmp, &self.sealed_path(slot, &dek.address(sha)))
+    /// Finish or remove the exact provisional copy that the approval attempted to publish.
+    /// A concurrent ordinary writer can adopt it independently of the database lock.
+    pub(crate) fn settle_reviewed(
+        &self,
+        owner: BlobOwner,
+        sha: &str,
+        seal: &[u8; 32],
+        keep: bool,
+    ) -> Result<(), BlobError> {
+        let Some(Found::Sealed { path, .. }) = self.find(owner, sha)? else {
+            return Ok(());
+        };
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        file.lock()?;
+        if file.metadata()?.permissions().readonly() {
+            return Ok(());
+        }
+        let mut header = [0; HEADER];
+        file.read_exact(&mut header)?;
+        let fingerprint: [u8; 32] = Sha256::digest(header).into();
+        if &fingerprint == seal {
+            if keep {
+                make_read_only(&file)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stream into the store for `owner`. Returns (sha256 hex of the plaintext, size). Same bytes
