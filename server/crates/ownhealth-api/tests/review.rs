@@ -502,10 +502,17 @@ async fn bulk_approval_locks_every_candidate_before_deciding_any() -> R {
         queued.push(r.review_item_id);
     }
     tx.commit().await?;
-    // A single decision holds the later candidate.
+    // Both candidates were made in one transaction, so their times tie and their random ids decide.
+    // Bulk locks candidates by id and answers in queue order; read both orders from the database.
+    let queue: Vec<Uuid> = sqlx::query_scalar("select id from review_item where id = any($1) order by created_at, id")
+        .bind(&queued)
+        .fetch_all(&a.rt.pool)
+        .await?;
+    let last_locked = *queued.iter().max().expect("two candidates");
+    // A single decision holds the candidate bulk locks last.
     let mut single = a.rt.pool.begin().await?;
     let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from review_item where id = $1 for update")
-        .bind(queued[1])
+        .bind(last_locked)
         .fetch_one(&mut *single)
         .await?;
     let approve = a.post("alex", "/review/bulk-accept", Some(json!({"document_id": doc})));
@@ -526,7 +533,7 @@ async fn bulk_approval_locks_every_candidate_before_deciding_any() -> R {
     assert!(!decided?, "bulk decided a candidate while it waited for another");
     let (status, answer) = result?;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(answer, json!({"accepted": queued}));
+    assert_eq!(answer, json!({"accepted": queue}));
     Ok(())
 }
 
