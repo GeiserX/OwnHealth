@@ -17,7 +17,7 @@ use ownhealth_core::Error;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
-use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_shown};
+use ownhealth_core::issuer::{self, DocIssuer, document_issuers, groups_behind, groups_shown, src_labels};
 use ownhealth_core::observations::{Observation, ObservationQuery, list_observations};
 use ownhealth_core::pyjson::decimal_to_f64;
 use ownhealth_core::records::list_records;
@@ -230,31 +230,17 @@ async fn labels(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let found: Vec<(String, Option<String>, String, Option<Uuid>)> = if src_ids.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_as("select id, label, kind, document_id from src where id = any($1)")
-            .bind(&src_ids)
-            .fetch_all(&mut *conn)
-            .await?
-    };
     let docs: Vec<Uuid> = rows
         .iter()
         .filter_map(|r| r.document_id)
-        .chain(found.iter().filter_map(|(_, _, _, d)| *d))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     let labs = document_issuers(&mut *conn, &docs).await?;
-    let src = found
+    let src = src_labels(&mut *conn, perm, &src_ids)
+        .await?
         .into_iter()
-        .map(|(id, label, kind, document)| {
-            let label = match (label, document.and_then(|d| labs.get(&d))) {
-                (Some(l), Some(issuer)) if kind == "document_region" => Some(issuer.label(perm, &l).into_owned()),
-                (l, _) => l,
-            };
-            (id, json!(label))
-        })
+        .map(|(id, label)| (id, json!(label)))
         .collect();
     Ok((src, labs))
 }
@@ -270,10 +256,7 @@ fn lab_shown(labs: &HashMap<Uuid, DocIssuer>, perm: &Permission, r: &Observation
 /// The alias group of row `r` as `perm` may see it: the lab part of an unmapped group comes from
 /// the row's document ([`issuer`]).
 fn group_shown<'a>(labs: &HashMap<Uuid, DocIssuer>, perm: &Permission, r: &'a Observation) -> Cow<'a, str> {
-    match r.document_id.and_then(|d| labs.get(&d)) {
-        Some(issuer) => issuer.group(perm, &r.alias_group),
-        None => Cow::Borrowed(&r.alias_group),
-    }
+    issuer::group_shown(r.document_id.and_then(|d| labs.get(&d)), perm, &r.alias_group)
 }
 
 fn allowed(perm: &Permission, category: Option<&str>) -> Result<Vec<&'static str>, Failure> {
@@ -383,8 +366,18 @@ async fn observations(
         perm.record_read(&[category_scope(category)]);
     }
     let loinc = non_empty(param(&q, "loinc").map(|l| l.strip_prefix("LOINC:").unwrap_or(l)));
+    let asked_group = non_empty(param(&q, "alias_group"));
+    // a group shown with its lab hidden (`name@provider`) asks for the groups behind it
+    let behind = match asked_group {
+        Some(g) => groups_behind(&mut tx, &perm, perm.profile.id, g).await?,
+        None => None,
+    };
     let query = ObservationQuery {
-        alias_group: non_empty(param(&q, "alias_group")).map(String::from),
+        alias_group: if behind.is_some() {
+            None
+        } else {
+            asked_group.map(String::from)
+        },
         loinc: loinc.map(|l| vec![l.to_string()]).unwrap_or_default(),
         category: non_empty(category).map(String::from),
         since: from.map(|d| Utc.from_utc_datetime(&d.and_time(NaiveTime::MIN))),
@@ -399,6 +392,7 @@ async fn observations(
         .into_iter()
         .filter(|r| cats.contains(&r.category.as_str()))
         .filter(|r| r.sensitivity.is_empty() || perm.may_read_sensitive(category_scope(&r.category)))
+        .filter(|r| behind.as_ref().is_none_or(|b| b.contains(&r.alias_group)))
         .collect();
     if let Some(text_q) = text_q {
         let groups = query_groups(&mut tx, text_q, perm.profile.household_id).await?;
@@ -749,7 +743,15 @@ async fn trend(
         perm.record_read(&[category_scope(category)]);
     }
     let profile_id = perm.profile.id;
-    let Some(group) = group_for_code(&mut tx, profile_id, code, perm.profile.household_id).await? else {
+    // a group shown with its lab hidden (`name@provider`) draws every group behind it as one series
+    let behind = groups_behind(&mut tx, &perm, profile_id, code)
+        .await?
+        .filter(|b| !b.is_empty());
+    let found = match &behind {
+        Some(b) => b.first().cloned(),
+        None => group_for_code(&mut tx, profile_id, code, perm.profile.household_id).await?,
+    };
+    let Some(group) = found else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "unknown",
@@ -761,13 +763,14 @@ async fn trend(
     let start = window_start(window, today)?;
     let since = start.map(|d| Utc.from_utc_datetime(&d.and_time(NaiveTime::MIN)));
     let query = ObservationQuery {
-        alias_group: Some(group.clone()),
+        alias_group: if behind.is_some() { None } else { Some(group.clone()) },
         exclude_sensitive: !reads_sensitive(&perm, &cats),
         ..Default::default()
     };
     let mut rows: Vec<Observation> = list_observations(&mut tx, profile_id, &query)
         .await?
         .into_iter()
+        .filter(|r| behind.as_ref().is_none_or(|b| b.contains(&r.alias_group)))
         .filter(|r| cats.contains(&r.category.as_str()))
         .filter(|r| r.sensitivity.is_empty() || perm.may_read_sensitive(category_scope(&r.category)))
         // a value dated after today is not drawn, as get_trend leaves out what is after as_of
