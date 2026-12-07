@@ -5,11 +5,13 @@
 use std::collections::BTreeSet;
 
 use ownhealth_core::access::Scopes;
-use ownhealth_core::issuer;
+use ownhealth_core::issuer::{self, GroupsShown, Reader};
 use ownhealth_core::text::untrusted;
 use ownhealth_core::{Error, Result};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
 
 use crate::engine::{parse_date, rcv_percent};
 use crate::num;
@@ -115,7 +117,34 @@ fn has_items(body: &Value, key: &str) -> bool {
     body.get(key).is_some_and(truthy)
 }
 
-/// `render_state(body, lang=, units=, identity_mode=, scopes=)` with the pack given.
+/// The groups of the state body's pending and corrected rows. An unmapped one names the lab of its
+/// report (`name@labnorte`).
+fn named_groups(body: &Value) -> impl Iterator<Item = &str> {
+    ["pending", "corrections"]
+        .into_iter()
+        .flat_map(|key| list(body, key))
+        .filter_map(|m| s(m, "group"))
+}
+
+/// The groups the state body names (its pending and corrected rows) as `reader` may see them, by the
+/// rule every read of a group uses ([`issuer::shown_groups`]), for [`render_shown`]. Only when the
+/// answer shows those rows, which a rendering with `scopes` does only with read:labs: a shown lab
+/// records a read.
+pub async fn groups_of(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    profile_id: Uuid,
+    body: &Value,
+    scopes: Option<&Scopes>,
+) -> Result<GroupsShown> {
+    if scopes.is_some_and(|sc| !sc.contains(domain_scope("labs"))) {
+        return Ok(GroupsShown::default());
+    }
+    issuer::shown_groups(conn, reader, profile_id, named_groups(body)).await
+}
+
+/// `render_state(body, lang=, units=, identity_mode=, scopes=)` with the pack given. Every group the
+/// body names hides its lab part; [`render_shown`] shows it as a reader may see it.
 pub fn render_with(
     pack: &Pack,
     body: &Value,
@@ -123,6 +152,19 @@ pub fn render_with(
     units: &str,
     identity_mode: &str,
     scopes: Option<&Scopes>,
+) -> Result<Value> {
+    render_shown(pack, body, lang, units, identity_mode, scopes, &GroupsShown::default())
+}
+
+/// [`render_with`], with the groups the body names shown as `groups` says ([`groups_of`]).
+pub fn render_shown(
+    pack: &Pack,
+    body: &Value,
+    lang: &str,
+    units: &str,
+    identity_mode: &str,
+    scopes: Option<&Scopes>,
+    groups: &GroupsShown,
 ) -> Result<Value> {
     let lang = ownhealth_core::langs::lang_or_default(lang);
     let as_of = body
@@ -414,12 +456,9 @@ pub fn render_with(
             }));
         }
     }
-    // a pending or corrected row of an unmapped group (`name@labnorte`) names the lab of its report.
-    // With no report at hand its lab shows only to a reader of lab reports (issuer::group_shown); an
-    // answer rendered with no scopes (an MCP token's, trimmed later) hides it.
-    let no_scopes = Scopes::new();
-    let lab_reader = scopes.unwrap_or(&no_scopes);
-    let group_name = |g: &str| pack.name(&issuer::group_shown(None, lab_reader, g), lang);
+    // a pending or corrected row of an unmapped group (`name@labnorte`) names the lab of its report,
+    // shown as the caller's reader may see it, by the rule that also reopens the group (groups_of)
+    let group_name = |g: &str| pack.name(&groups.group_shown(g), lang);
     let mut pending = Vec::new();
     if labs_ok {
         for p in list(body, "pending") {

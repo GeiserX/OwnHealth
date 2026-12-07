@@ -1458,13 +1458,11 @@ async fn manual_observation(
         .execute(&mut *tx)
         .await?;
     }
-    // a linked or corrected row may come from a lab report: its group names the report's lab, which
-    // shows only with the report's own scope
-    let docs: Vec<Uuid> = row.document_id.into_iter().collect();
-    let issuers = ownhealth_core::issuer::document_issuers(&mut tx, &docs).await?;
-    let alias_group =
-        ownhealth_core::issuer::group_shown(row.document_id.and_then(|d| issuers.get(&d)), &perm, &row.alias_group)
-            .into_owned();
+    // a linked or corrected row may come from a lab report: its group names the report's lab, shown by
+    // the rule every read of the group uses
+    let groups =
+        ownhealth_core::issuer::shown_groups(&mut tx, &perm, perm.profile.id, [row.alias_group.as_str()]).await?;
+    let alias_group = groups.group_shown(&row.alias_group).into_owned();
     audit(
         &mut tx,
         &caller.0,

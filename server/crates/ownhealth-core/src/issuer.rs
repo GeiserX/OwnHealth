@@ -8,8 +8,9 @@
 //! - the provider name of a document ([`DocIssuer::shown`]);
 //! - the issuer part of a source label ([`src_label_shown`], [`src_labels`]): a document region,
 //!   `"LabNorte · 2026-09-14 · p2"`, or a FHIR import, `"Hospital Norte · Observation · 2026-09-14"`;
-//! - the lab part of an unmapped alias group, `name@labnorte` ([`group_shown`], [`groups_shown`]),
-//!   also when a reader names a group ([`groups_named`]);
+//! - the lab part of an unmapped alias group, `name@labnorte` ([`groups_shown`], [`GroupsShown`]),
+//!   also when a reader names a group ([`groups_named`]). One rule decides it for a whole group, on
+//!   a row and in a reply that names groups alike, so every name a reader is shown opens again;
 //! - the vendor template that read a value, named after its lab ([`parser_shown`]).
 //!
 //! A label or group that names an issuer and has no document to judge it by is hidden unless the
@@ -126,11 +127,6 @@ impl DocIssuer {
     pub fn label<'a>(&self, reader: &impl Reader, label: &'a str) -> Cow<'a, str> {
         src_label_shown(Some(self), reader, "document_region", label)
     }
-
-    /// An alias group of a row read from this document as `reader` may see it ([`group_shown`]).
-    pub fn group<'a>(&self, reader: &impl Reader, group: &'a str) -> Cow<'a, str> {
-        group_shown(Some(self), reader, group)
-    }
 }
 
 /// Label `label` of a source of kind `kind`, read from the document `issuer` belongs to, as `reader`
@@ -156,14 +152,21 @@ pub fn src_label_shown<'a>(
     }
 }
 
-/// Alias group `group` of a row read from the document `issuer` belongs to, as `reader` may see it.
-/// A group with no lab part, or whose lab part is already hidden, is returned as is; with no
-/// document, the lab part shows only to a reader of lab reports.
-pub fn group_shown<'a>(issuer: Option<&DocIssuer>, reader: &impl Reader, group: &'a str) -> Cow<'a, str> {
-    if !names_issuer(group) || reader.shows(issuer.map_or(NO_DOCUMENT_SCOPE, DocIssuer::scope)) {
-        Cow::Borrowed(group)
-    } else {
-        Cow::Owned(group_without_issuer(group))
+/// Alias groups as one reader may see them, decided by [`groups_shown`]: the one rule for the lab
+/// part of a group, wherever the group is shown. A row shows its group through
+/// [`GroupsShown::group_shown`], so the name on a row is the name that reopens it ([`groups_named`]).
+/// A group the map was not built for fails closed: its lab part is hidden.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupsShown(BTreeMap<String, String>);
+
+impl GroupsShown {
+    /// Alias group `group` as the reader may see it.
+    pub fn group_shown<'a>(&'a self, group: &'a str) -> Cow<'a, str> {
+        match self.0.get(group) {
+            Some(shown) => Cow::Borrowed(shown.as_str()),
+            None if names_issuer(group) => Cow::Owned(group_without_issuer(group)),
+            None => Cow::Borrowed(group),
+        }
     }
 }
 
@@ -277,10 +280,11 @@ pub fn group_without_issuer(group: &str) -> String {
     }
 }
 
-/// Alias groups of profile `profile_id` as `reader` may see them, for an answer that names groups
-/// rather than rows (how a query resolved). The lab part of a group shows only when the reader
-/// may see the issuer of every document a row of the group was read from; a group no document
-/// stands behind shows it only to a reader of lab reports ([`group_shown`]).
+/// Alias groups of profile `profile_id` as `reader` may see them, by group: the one rule for the
+/// lab part of a group, on a row ([`shown_groups`]), in an answer that names groups and when a
+/// reader names one ([`groups_named`]). The lab part of a group shows only when the reader may see
+/// the issuer of every document a row of the group was read from; a group no document stands
+/// behind shows it only to a reader of lab reports.
 pub async fn groups_shown(
     conn: &mut PgConnection,
     reader: &impl Reader,
@@ -320,6 +324,23 @@ pub async fn groups_shown(
         }
     }
     Ok(out)
+}
+
+/// [`groups_shown`] for the groups of the rows an answer returns, so each row shows its group by the
+/// same rule as a reply that names the group. Call it on those rows only: a shown lab records a read.
+pub async fn shown_groups<'a>(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    profile_id: Uuid,
+    groups: impl IntoIterator<Item = &'a str>,
+) -> Result<GroupsShown> {
+    let groups: Vec<String> = groups
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(GroupsShown(groups_shown(conn, reader, profile_id, &groups).await?))
 }
 
 /// The alias groups behind group `named`, a group the reader typed (a list filter, a trend code),
@@ -421,9 +442,6 @@ mod tests {
     fn an_issuer_with_no_document_shows_only_to_a_lab_reader() {
         let vitals: Scopes = ["read:vitals".to_string()].into_iter().collect();
         let labs: Scopes = ["read:labs".to_string()].into_iter().collect();
-        assert_eq!(group_shown(None, &vitals, "pulso@labnorte"), "pulso@provider");
-        assert_eq!(group_shown(None, &labs, "pulso@labnorte"), "pulso@labnorte");
-        assert_eq!(group_shown(None, &vitals, "pulso@provider"), "pulso@provider");
         assert_eq!(
             src_label_shown(
                 None,
@@ -432,6 +450,10 @@ mod tests {
                 "Hospital Norte · Observation · 2026-09-14"
             ),
             "FHIR import · Observation · 2026-09-14"
+        );
+        assert_eq!(
+            src_label_shown(None, &labs, "fhir_import", "Hospital Norte · Observation · 2026-09-14"),
+            "Hospital Norte · Observation · 2026-09-14"
         );
         assert_eq!(src_label_shown(None, &vitals, "manual", "manual"), "manual");
     }
@@ -457,6 +479,16 @@ mod tests {
     }
 
     #[test]
+    fn a_group_the_map_was_not_built_for_hides_its_lab() {
+        let none = GroupsShown::default();
+        assert_eq!(none.group_shown("pulso@labnorte"), "pulso@provider");
+        assert_eq!(none.group_shown("pulso@provider"), "pulso@provider");
+        assert_eq!(none.group_shown("ldl_c"), "ldl_c");
+        let shown = GroupsShown([("pulso@labnorte".to_string(), "pulso@labnorte".to_string())].into());
+        assert_eq!(shown.group_shown("pulso@labnorte"), "pulso@labnorte");
+    }
+
+    #[test]
     fn a_group_without_its_issuer_keeps_the_name() {
         assert_eq!(group_without_issuer("ferritina@labnorte"), "ferritina@provider");
         assert_eq!(group_without_issuer("ldl_c"), "ldl_c");
@@ -477,7 +509,5 @@ mod tests {
             lab.label(&labs, "LabNorte · 2026-09-14 · p1"),
             "LabNorte · 2026-09-14 · p1"
         );
-        assert_eq!(lab.group(&vitals, "pulso@labnorte"), "pulso@provider");
-        assert_eq!(lab.group(&labs, "pulso@labnorte"), "pulso@labnorte");
     }
 }

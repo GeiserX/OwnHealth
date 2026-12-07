@@ -95,6 +95,8 @@ pub async fn status(rt: &Runtime, principal: &Principal, p: &str, q: &StatusPara
         .require(&mut tx, p, Some("read:summary"), None)
         .await?;
     let body = ownhealth_rules::build_state(&mut tx, perm.profile.id, q.as_of.unwrap_or_else(today_utc), None).await?;
+    let scopes = perm.read_scopes();
+    let groups = ownhealth_rules::groups_of(&mut tx, &perm, perm.profile.id, &body, Some(scopes)).await?;
     audit(
         &mut tx,
         principal,
@@ -104,12 +106,13 @@ pub async fn status(rt: &Runtime, principal: &Principal, p: &str, q: &StatusPara
     )
     .await?;
     tx.commit().await?;
-    Ok(ownhealth_rules::render(
+    Ok(ownhealth_rules::render_shown(
         &body,
         q.lang.as_deref().unwrap_or(&principal.lang),
         q.units.as_deref().unwrap_or(&principal.units),
         q.identity_mode.as_deref().unwrap_or(&principal.identity_mode),
-        Some(perm.read_scopes()),
+        Some(scopes),
+        &groups,
     )?)
 }
 
