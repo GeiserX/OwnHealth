@@ -2513,6 +2513,12 @@ async fn reviewed_transfer_rejects_checksum_kind_and_expiry_before_queueing() ->
     Ok(())
 }
 
+fn transfer_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 async fn stage_document(
     a: &App,
     token: uuid::Uuid,
@@ -2520,12 +2526,7 @@ async fn stage_document(
     bytes: &[u8],
 ) -> anyhow::Result<ownhealth_core::documents::import_transfer::QueuedImport> {
     use ownhealth_core::documents::import_transfer::{BeginImport, ImportKind, TransferAccess, append, begin, queue};
-    use sha2::{Digest, Sha256};
-
-    let sha = Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let sha = transfer_digest(bytes);
     let mut tx = a.rt.pool.begin().await?;
     let access = TransferAccess::for_token(&mut tx, token, a.family.profile("alex")).await?;
     let staged = begin(
@@ -2545,6 +2546,131 @@ async fn stage_document(
     let queued = queue(&mut tx, &a.rt.blobs, &access, staged.upload_id).await?;
     tx.commit().await?;
     Ok(queued)
+}
+
+async fn transfer_lock_waiter(pool: &sqlx::PgPool, blocker: i32) -> anyhow::Result<(i32, String)> {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if let Some(waiter) = sqlx::query_as(
+                "select pid, query from pg_stat_activity where datname = current_database()
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(pool)
+            .await?
+            {
+                return Ok::<_, sqlx::Error>(waiter);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await?
+    .map_err(Into::into)
+}
+
+/// Hold approval at a known query, then see whether the second decision can commit first.
+async fn staged_approval_race(
+    a: &App,
+    proposal: uuid::Uuid,
+    gate: sqlx::Transaction<'_, sqlx::Postgres>,
+    approval_query: &str,
+    decision: &str,
+    expected_approval: StatusCode,
+) -> R {
+    let mut gate = gate;
+    let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    let accept = format!("/review/{proposal}/accept");
+    let approving = a.post("alex", &accept, Some(json!({})));
+    let competing = async {
+        let (approval_pid, query) = transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
+        anyhow::ensure!(query.starts_with(approval_query), "approval waited at {query}");
+        let deciding = a.post("alex", decision, Some(json!({"reason": "Duplicate upload"})));
+        tokio::pin!(deciding);
+        let (reply, blocked_at) = tokio::select! {
+            reply = &mut deciding => (Some(reply), None),
+            blocked = transfer_lock_waiter(&a.rt.pool, approval_pid) => (None, Some(blocked?.1)),
+        };
+        gate.rollback().await?;
+        let reply = match reply {
+            Some(reply) => reply,
+            None => deciding.await,
+        }?;
+        Ok::<_, anyhow::Error>((reply, blocked_at))
+    };
+    let (approved, competing) = tokio::join!(approving, competing);
+    let ((status, decision), blocked_at) = competing?;
+    let (approval_status, approval) = approved?;
+    assert!(
+        blocked_at.is_none(),
+        "review waited for approval at {blocked_at:?}. Review: {status} {decision}. Approval: {approval_status} {approval}"
+    );
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(approval_status, expected_approval, "{approval}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_approval_allows_another_review_decision_during_verification() -> R {
+    use ownhealth_core::review::{ReviewItemIn, create_item};
+
+    let a = app().await?;
+    let pdf = glucose_pdf("LN-VERIFY-RACE");
+    let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
+    let mut setup = a.rt.pool.begin().await?;
+    let other = create_item(
+        &mut setup,
+        &ReviewItemIn {
+            household_id: Some(a.family.household_id),
+            profile_id: Some(a.family.profile("alex")),
+            kind: "job_failed".into(),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    setup.commit().await?;
+
+    // Pause the real streaming query after approval has done its initial permission checks.
+    let mut gate = a.rt.pool.begin().await?;
+    sqlx::query("lock table import_transfer_chunk in access exclusive mode")
+        .execute(&mut *gate)
+        .await?;
+    staged_approval_race(
+        &a,
+        queued.proposal_id,
+        gate,
+        "select byte_offset, ciphertext",
+        &format!("/review/{other}/dismiss"),
+        StatusCode::OK,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn staged_approval_loses_cleanly_to_a_concurrent_rejection() -> R {
+    use ownhealth_core::documents::lock_blob;
+
+    let a = app().await?;
+    let pdf = glucose_pdf("LN-REJECT-RACE");
+    let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
+    let mut gate = a.rt.pool.begin().await?;
+    let sha = transfer_digest(&pdf);
+    lock_blob(&mut gate, a.family.profile("alex"), &sha, false).await?;
+    // Hold approval after verification but before it can lock the proposal.
+    staged_approval_race(
+        &a,
+        queued.proposal_id,
+        gate,
+        "select pg_advisory_xact_lock",
+        &format!("/review/{}/reject", queued.proposal_id),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert_eq!(a.count("select count(*) from import_transfer_chunk").await?, 0);
+    assert_eq!(a.count("select count(*) from document").await?, 0);
+    assert_eq!(a.count("select count(*) from job where kind = 'import.pdf'").await?, 0);
+    Ok(())
 }
 
 #[tokio::test]

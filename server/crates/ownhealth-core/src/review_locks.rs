@@ -5,10 +5,10 @@
 //! | 0 | Orthanc study advisory lock by StudyInstanceUID, first on paths that take it |
 //! | 1 | Profiles in ascending UUID order, in the strongest mode needed |
 //! | 2 | Export advisory locks, when needed, before the document |
-//! | 3 | Document rows. Uploads take the shared blob advisory lock before looking up a duplicate |
+//! | 3 | Document rows. Uploads take the blob advisory lock before looking up a duplicate |
 //! | 4 | Imaging zip advisory lock, then its `imaging_import` row, or the `candidate_row` |
 //! | 5 | Dependent rows for the operation: `genome_dataset`, `source`, or `imaging_study` |
-//! | 6 | Review items |
+//! | 6 | Review items, then the staged transfer if the decision changes one |
 //!
 //! A move that locks grants takes them before locking the document.
 //! Profile deletion locks the profile exclusively before any dependent rows. Its FK-driven
@@ -732,6 +732,18 @@ pub async fn lock_mcp_change_documents(
 
 /// Finish locking a queued decision after taking any document locks the decision needs.
 pub async fn lock_mcp_change_after_dependencies(conn: &mut PgConnection, hint: &ReviewItem) -> Result<ReviewItem> {
+    lock_mcp_change_item(conn, hint, false).await
+}
+
+/// Allow acceptance to replay if another reviewer completed the same transfer during verification.
+pub(crate) async fn lock_mcp_import_after_dependencies(
+    conn: &mut PgConnection,
+    hint: &ReviewItem,
+) -> Result<ReviewItem> {
+    lock_mcp_change_item(conn, hint, true).await
+}
+
+async fn lock_mcp_change_item(conn: &mut PgConnection, hint: &ReviewItem, allow_replay: bool) -> Result<ReviewItem> {
     let item: ReviewItem = sqlx::query_as("select * from review_item where id = $1 and kind = $2 for update")
         .bind(hint.id)
         .bind(MCP_CHANGE_KIND)
@@ -739,7 +751,7 @@ pub async fn lock_mcp_change_after_dependencies(conn: &mut PgConnection, hint: &
         .await?
         .ok_or_else(|| Error::NotFound("No such proposal.".into()))?;
     if item.profile_id != hint.profile_id
-        || item.status != hint.status
+        || item.proposed_by_token != hint.proposed_by_token
         || item.document_id != hint.document_id
         || item.ref_table != hint.ref_table
         || item.ref_id != hint.ref_id
@@ -747,17 +759,22 @@ pub async fn lock_mcp_change_after_dependencies(conn: &mut PgConnection, hint: &
     {
         return Err(Error::Lifecycle(SOURCE_CHANGED.into()));
     }
+    let replay = allow_replay && hint.status == "open" && item.status == "accepted";
+    if !replay && item.status != hint.status {
+        return Err(Error::Review("This proposal is no longer open.".into()));
+    }
     Ok(item)
 }
 
-/// Look for a duplicate after the profile, then lock the matching blob and document in order.
+/// With the profile held, lock the blob before checking for a duplicate. The exclusive
+/// lock keeps another upload from creating a duplicate between this check and dispatch.
 pub(crate) async fn lock_upload_duplicate(
     conn: &mut PgConnection,
     profile: Uuid,
     digest: &[u8],
     sha: &str,
 ) -> Result<Option<Uuid>> {
-    lock_blob_for_upload(conn, profile, sha).await?;
+    lock_blob(conn, profile, sha, false).await?;
     Ok(
         sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2 for update")
             .bind(profile)
