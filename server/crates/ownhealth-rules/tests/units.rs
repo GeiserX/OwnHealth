@@ -43,7 +43,6 @@ fn pt(day: &str, value: &str, canonical: Option<&str>) -> Point {
         method: None,
         lab: None,
         src: "src_x".into(),
-        src_label: None,
         src_kind: "document_region".into(),
         derivation: "test".into(),
     }

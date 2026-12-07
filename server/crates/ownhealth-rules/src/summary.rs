@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 
 use chrono::NaiveDate;
 use ownhealth_core::access::{Principal, Scopes};
-use ownhealth_core::issuer::DocIssuer;
+use ownhealth_core::issuer::{DocIssuer, src_label_shown};
 use ownhealth_core::records::list_records;
 use ownhealth_core::{Error, Result};
 use ownhealth_genome::{FindingsQuery, Gate};
@@ -518,15 +518,9 @@ async fn sources(
     let rows = rows
         .into_iter()
         .map(|(id, kind, lbl, page, provider, collected, created, doc_type, cgm)| {
-            let Some(cgm) = cgm else {
-                return (id, kind, lbl, page, provider, collected, created);
-            };
-            let issuer = DocIssuer::new(provider, doc_type.as_deref(), cgm);
-            let lbl = match lbl {
-                Some(x) if kind == "document_region" => Some(issuer.label(scopes, &x).into_owned()),
-                other => other,
-            };
-            let provider = issuer.shown(scopes).map(String::from);
+            let issuer = cgm.map(|cgm| DocIssuer::new(provider, doc_type.as_deref(), cgm));
+            let lbl = lbl.map(|x| src_label_shown(issuer.as_ref(), scopes, &kind, &x).into_owned());
+            let provider = issuer.as_ref().and_then(|i| i.shown(scopes)).map(String::from);
             (id, kind, lbl, page, provider, collected, created)
         });
     let mut out: Vec<(std::cmp::Reverse<NaiveDate>, String, i32, String, String)> = rows
@@ -1086,7 +1080,6 @@ mod tests {
             method: None,
             lab: None,
             src: "src_x".into(),
-            src_label: None,
             src_kind: "lab".into(),
             derivation: "printed".into(),
         };
@@ -1126,7 +1119,6 @@ mod tests {
             method: None,
             lab: None,
             src: "src_x".into(),
-            src_label: None,
             src_kind: "lab".into(),
             derivation: "printed".into(),
         };
@@ -1258,7 +1250,6 @@ mod tests {
             method: None,
             lab: None,
             src: "src_1".into(),
-            src_label: None,
             src_kind: "manual".into(),
             derivation: String::new(),
         };

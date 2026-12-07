@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use ownhealth_core::Error;
 use ownhealth_core::access::{self, Permission, Principal, effective_permission};
 use ownhealth_core::documents::{document_is_sensitive, file_opens};
+use ownhealth_core::issuer;
 use ownhealth_core::provenance::{FACT_TABLES, ResolvedSrc, resolve_src};
 use ownhealth_core::pyjson::{py_date, row_to_json};
 use ownhealth_core::text::untrusted;
@@ -377,9 +378,9 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                 "ucum": r.get("unit_ucum").cloned().unwrap_or(Value::Null),
                 "canonical": integral(r.get("value_canonical")),
                 "canonical_unit": r.get("unit_canonical").cloned().unwrap_or(Value::Null),
-                "alias_group": match (r.get("alias_group"), &resolved.issuer) {
-                    (Some(Value::String(group)), Some(issuer)) => json!(issuer.group(&perm, group)),
-                    (group, _) => group.cloned().unwrap_or(Value::Null),
+                "alias_group": match r.get("alias_group") {
+                    Some(Value::String(group)) => json!(issuer::group_shown(resolved.issuer.as_ref(), &perm, group)),
+                    group => group.cloned().unwrap_or(Value::Null),
                 },
             }),
         );

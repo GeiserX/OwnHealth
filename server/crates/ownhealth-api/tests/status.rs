@@ -253,3 +253,68 @@ async fn a_lang_outside_the_registry_is_refused_and_an_empty_one_reads_the_defau
     }
     Ok(())
 }
+
+/// A lab value imported over FHIR names the connection it came from in its source label. The
+/// connection is the import's issuer, so a lab reader without the import's own scope (`read:records`
+/// for an untyped import) sees the dashboard's lab markers with a label that names no connection.
+#[tokio::test]
+async fn a_lab_reader_learns_no_fhir_connection_from_the_dashboard() -> R {
+    let e = env().await?;
+    let alex = e.s.pid("alex");
+    let label = "Hospital Norte portal · Observation · 2026-09-14";
+    let doc: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, provider_name) \
+         select household_id, id, $2, 'application/fhir+json', 1, 'Hospital Norte portal' from profile where id = $1 \
+         returning id",
+    )
+    .bind(alex)
+    .bind(b"synthetic FHIR bundle".to_vec())
+    .fetch_one(e.s.pool())
+    .await?;
+    sqlx::query(
+        "update src set kind = 'fhir_import', document_id = $2, page_no = null, bbox = null, label = $3 \
+         where id in (select src_id from observation where profile_id = $1 and category = 'laboratory')",
+    )
+    .bind(alex)
+    .bind(doc)
+    .bind(label)
+    .execute(e.s.pool())
+    .await?;
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(e.s.user("sam"))
+        .bind(alex)
+        .bind(vec!["read:summary".to_string(), "read:labs".to_string()])
+        .execute(e.s.pool())
+        .await?;
+    let q = status::StatusParams {
+        as_of: Some(common::as_of()),
+        ..Default::default()
+    };
+    let labels = |d: &Value| -> Vec<Value> {
+        d["systems"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|c| c["markers"].as_array().cloned().unwrap_or_default())
+            .map(|m| m["src_label"].clone())
+            .filter(|l| !l.is_null())
+            .collect()
+    };
+    let alex_p = e.session("alex").await?;
+    let own = status::dashboard(&e.rt, &alex_p, "alex", &q)
+        .await
+        .map_err(|_| anyhow::anyhow!("dashboard refused"))?;
+    assert!(labels(&own).contains(&Value::from(label)), "{own}");
+    let sam = e.session("sam").await?;
+    let d = status::dashboard(&e.rt, &sam, "alex", &q)
+        .await
+        .map_err(|_| anyhow::anyhow!("dashboard refused"))?;
+    let shown = labels(&d);
+    assert!(!shown.is_empty(), "{d}");
+    assert!(
+        shown.iter().all(|l| l == "FHIR import · Observation · 2026-09-14"),
+        "{shown:?}"
+    );
+    assert!(!d.to_string().contains("Hospital Norte"), "{d}");
+    Ok(())
+}

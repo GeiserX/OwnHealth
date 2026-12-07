@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::ids::{is_src_id, new_src_id};
-use crate::issuer::{DocIssuer, Reader, document_issuers};
+use crate::issuer::{DocIssuer, Reader, document_issuers, src_label_shown};
 use crate::pyjson::{py_date, row_to_json};
 
 pub const SRC_KINDS: [&str; 9] = [
@@ -273,19 +273,17 @@ pub struct ResolvedSrc {
 
 impl ResolvedSrc {
     /// Leave out the issuer `reader` may not see: the document's provider name and the issuer
-    /// part of a document-region label ([`crate::issuer`]).
+    /// part of the source label ([`crate::issuer::src_label_shown`]).
     pub fn hide_issuer(&mut self, reader: &impl Reader) {
-        let Some(issuer) = &self.issuer else { return };
+        let issuer = self.issuer.as_ref();
         if let Some(doc) = self.document.as_mut()
-            && issuer.raw().is_some()
-            && issuer.shown(reader).is_none()
+            && issuer.is_none_or(|i| i.raw().is_some() && i.shown(reader).is_none())
         {
             doc.insert("provider_name".into(), Value::Null);
         }
-        if self.src.get("kind").and_then(Value::as_str) == Some("document_region")
-            && let Some(Value::String(label)) = self.src.get("label")
-        {
-            let shown = issuer.label(reader, label).into_owned();
+        let kind = self.src.get("kind").and_then(Value::as_str).unwrap_or_default();
+        if let Some(Value::String(label)) = self.src.get("label") {
+            let shown = src_label_shown(issuer, reader, kind, label).into_owned();
             self.src.insert("label".into(), Value::String(shown));
         }
     }

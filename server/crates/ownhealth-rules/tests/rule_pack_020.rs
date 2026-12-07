@@ -44,7 +44,6 @@ fn pt(day: &str, value: &str, lab: Option<&str>, method: Option<&str>) -> Point 
         method: method.map(str::to_string),
         lab: lab.map(str::to_string),
         src: format!("src_{day}"),
-        src_label: None,
         src_kind: "document_region".into(),
         derivation: "test".into(),
     }

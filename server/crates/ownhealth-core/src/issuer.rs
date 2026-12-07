@@ -6,10 +6,13 @@
 //!
 //! Every surface that shows an issuer goes through this module:
 //! - the provider name of a document ([`DocIssuer::shown`]);
-//! - the issuer part of a document-region label, `"LabNorte · 2026-09-14 · p2"`
-//!   ([`DocIssuer::label`], [`label_without_issuer`]);
-//! - the lab part of an unmapped alias group, `name@labnorte` ([`DocIssuer::group`],
-//!   [`groups_shown`]).
+//! - the issuer part of a source label ([`src_label_shown`], [`src_labels`]): a document region,
+//!   `"LabNorte · 2026-09-14 · p2"`, or a FHIR import, `"Hospital Norte · Observation · 2026-09-14"`;
+//! - the lab part of an unmapped alias group, `name@labnorte` ([`group_shown`], [`groups_shown`]).
+//!
+//! A label or group that names an issuer and has no document to judge it by is hidden unless the
+//! reader may read lab reports: it fails closed. `tests/issuer_surfaces.rs` lists every place that
+//! emits a source label, a provider or an alias group, so a new one cannot skip this module.
 //!
 //! A shown issuer is a read through the document's scope, so a [`Permission`] records it
 //! (`record_read`) when that scope came from emergency access.
@@ -26,6 +29,12 @@ use crate::error::Result;
 
 /// What a region label says in place of an issuer: the label of a report that names none.
 pub const NO_ISSUER: &str = "Lab report";
+
+/// What a FHIR import label says in place of the connection that sent it.
+pub const NO_FHIR_ISSUER: &str = "FHIR import";
+
+/// The scope that shows an issuer with no document to judge it by.
+const NO_DOCUMENT_SCOPE: &str = "read:labs";
 
 /// What the lab part of an unmapped alias group says when it is hidden: the slug a lab with no
 /// usable name gets (`normalize::resolve::unmapped_group`).
@@ -85,25 +94,86 @@ impl DocIssuer {
         reader.shows(self.scope).then_some(provider)
     }
 
-    /// A document-region label of this document as `reader` may see it. The label was written when
-    /// the value was read, so it is judged by its own text, not by today's provider name.
+    /// A document-region label of this document as `reader` may see it ([`src_label_shown`]).
     pub fn label<'a>(&self, reader: &impl Reader, label: &'a str) -> Cow<'a, str> {
-        let neutral = label_without_issuer(label);
-        if neutral == label || reader.shows(self.scope) {
-            Cow::Borrowed(label)
-        } else {
-            Cow::Owned(neutral)
-        }
+        src_label_shown(Some(self), reader, "document_region", label)
     }
 
-    /// An alias group of a row read from this document as `reader` may see it.
+    /// An alias group of a row read from this document as `reader` may see it ([`group_shown`]).
     pub fn group<'a>(&self, reader: &impl Reader, group: &'a str) -> Cow<'a, str> {
-        if !group.contains('@') || reader.shows(self.scope) {
-            Cow::Borrowed(group)
-        } else {
-            Cow::Owned(group_without_issuer(group))
-        }
+        group_shown(Some(self), reader, group)
     }
+}
+
+/// Label `label` of a source of kind `kind`, read from the document `issuer` belongs to, as `reader`
+/// may see it. The label was written when the source was made, so it is judged by its own text, not
+/// by today's provider name. A kind whose label names no issuer is returned as is; with no document,
+/// an issuer shows only to a reader of lab reports.
+pub fn src_label_shown<'a>(
+    issuer: Option<&DocIssuer>,
+    reader: &impl Reader,
+    kind: &str,
+    label: &'a str,
+) -> Cow<'a, str> {
+    let neutral = match kind {
+        "document_region" => label_without_issuer(label),
+        "fhir_import" => fhir_label_without_issuer(label),
+        _ => return Cow::Borrowed(label),
+    };
+    let scope = issuer.map_or(NO_DOCUMENT_SCOPE, DocIssuer::scope);
+    if neutral == label || reader.shows(scope) {
+        Cow::Borrowed(label)
+    } else {
+        Cow::Owned(neutral)
+    }
+}
+
+/// Alias group `group` of a row read from the document `issuer` belongs to, as `reader` may see it.
+/// A group with no lab part, or whose lab part is already hidden, is returned as is; with no
+/// document, the lab part shows only to a reader of lab reports.
+pub fn group_shown<'a>(issuer: Option<&DocIssuer>, reader: &impl Reader, group: &'a str) -> Cow<'a, str> {
+    if !names_issuer(group) || reader.shows(issuer.map_or(NO_DOCUMENT_SCOPE, DocIssuer::scope)) {
+        Cow::Borrowed(group)
+    } else {
+        Cow::Owned(group_without_issuer(group))
+    }
+}
+
+/// Whether alias group `group` names a lab: it has a lab part that is not [`NO_ISSUER_SLUG`].
+fn names_issuer(group: &str) -> bool {
+    group.split_once('@').is_some_and(|(_, lab)| lab != NO_ISSUER_SLUG)
+}
+
+/// The labels of sources `src_ids` as `reader` may see them ([`src_label_shown`]), by source id.
+/// Unknown ids are left out; a source with no label maps to None.
+pub async fn src_labels(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    src_ids: &[String],
+) -> Result<HashMap<String, Option<String>>> {
+    if src_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String, Option<String>, Option<Uuid>)> =
+        sqlx::query_as("select id, kind, label, document_id from src where id = any($1)")
+            .bind(src_ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    let docs: Vec<Uuid> = rows
+        .iter()
+        .filter_map(|r| r.3)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let issuers = document_issuers(conn, &docs).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, label, document)| {
+            let issuer = document.and_then(|d| issuers.get(&d));
+            let shown = label.map(|l| src_label_shown(issuer, reader, &kind, &l).into_owned());
+            (id, shown)
+        })
+        .collect())
 }
 
 /// The issuers of documents `ids`. Unknown ids are left out.
@@ -149,6 +219,27 @@ pub fn label_without_issuer(label: &str) -> String {
     tail.join(" · ")
 }
 
+/// A FHIR import label (`"<connection> · <resource type> · <day>"`, written by the FHIR importer)
+/// with its connection replaced by [`NO_FHIR_ISSUER`]: `"FHIR import · Observation · 2026-09-14"`.
+/// Only the resource type and day at the label's end are kept, so a connection name that holds the
+/// separator itself never shows.
+pub fn fhir_label_without_issuer(label: &str) -> String {
+    let mut parts = label.rsplit(" · ");
+    let mut tail = Vec::new();
+    if let Some(day) = parts.next().filter(|d| is_date(d) || *d == "no date") {
+        tail.push(day);
+        if let Some(rtype) = parts
+            .next()
+            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            tail.push(rtype);
+        }
+    }
+    tail.push(NO_FHIR_ISSUER);
+    tail.reverse();
+    tail.join(" · ")
+}
+
 /// An alias group with its lab part hidden: `name@labnorte` -> `name@provider`. A group without a
 /// lab part is returned as is.
 pub fn group_without_issuer(group: &str) -> String {
@@ -160,7 +251,8 @@ pub fn group_without_issuer(group: &str) -> String {
 
 /// Alias groups of profile `profile_id` as `reader` may see them, for an answer that names groups
 /// rather than rows (how a query resolved). The lab part of a group shows only when the reader
-/// may see the issuer of every document a row of the group was read from.
+/// may see the issuer of every document a row of the group was read from; a group no document
+/// stands behind shows it only to a reader of lab reports ([`group_shown`]).
 pub async fn groups_shown(
     conn: &mut PgConnection,
     reader: &impl Reader,
@@ -168,7 +260,7 @@ pub async fn groups_shown(
     groups: &[String],
 ) -> Result<BTreeMap<String, String>> {
     let mut out: BTreeMap<String, String> = groups.iter().map(|g| (g.clone(), g.clone())).collect();
-    let with_lab: Vec<&String> = groups.iter().filter(|g| g.contains('@')).collect();
+    let with_lab: Vec<&String> = groups.iter().filter(|g| names_issuer(g)).collect();
     if with_lab.is_empty() {
         return Ok(out);
     }
@@ -180,12 +272,53 @@ pub async fn groups_shown(
     .bind(&with_lab)
     .fetch_all(conn)
     .await?;
-    for (group, doc_type, cgm) in rows {
-        if !reader.shows(scope_for(doc_type.as_deref(), cgm)) {
-            out.insert(group.clone(), group_without_issuer(&group));
+    let mut scopes: BTreeMap<&str, Vec<&'static str>> = with_lab.iter().map(|g| (g.as_str(), Vec::new())).collect();
+    for (group, doc_type, cgm) in &rows {
+        if let Some(s) = scopes.get_mut(group.as_str()) {
+            s.push(scope_for(doc_type.as_deref(), *cgm));
+        }
+    }
+    for (group, mut needs) in scopes {
+        if needs.is_empty() {
+            needs.push(NO_DOCUMENT_SCOPE);
+        }
+        needs.sort_unstable();
+        needs.dedup();
+        if !needs.iter().all(|s| reader.shows(s)) {
+            out.insert(group.to_string(), group_without_issuer(group));
         }
     }
     Ok(out)
+}
+
+/// The alias groups of profile `profile_id` that `reader` sees as `shown`, a group whose lab part is
+/// hidden (`name@provider`): every `name@<lab>` group [`groups_shown`] turns into it. A reader can
+/// then open the series it was shown without learning which lab, or how many, stand behind it. A
+/// group that names a lab, or none, is not looked up: None.
+pub async fn groups_behind(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    profile_id: Uuid,
+    shown: &str,
+) -> Result<Option<Vec<String>>> {
+    let Some(name) = shown.strip_suffix(&format!("@{NO_ISSUER_SLUG}")) else {
+        return Ok(None);
+    };
+    let like = format!(
+        "{}@%",
+        name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    );
+    let candidates: Vec<String> = sqlx::query_scalar(
+        "select distinct alias_group from observation where profile_id = $1 and alias_group like $2",
+    )
+    .bind(profile_id)
+    .bind(like)
+    .fetch_all(&mut *conn)
+    .await?;
+    let seen = groups_shown(conn, reader, profile_id, &candidates).await?;
+    Ok(Some(
+        seen.into_iter().filter(|(_, s)| s == shown).map(|(g, _)| g).collect(),
+    ))
 }
 
 #[cfg(test)]
@@ -205,6 +338,38 @@ mod tests {
         );
         assert_eq!(label_without_issuer("LabNorte"), "Lab report");
         assert_eq!(label_without_issuer("LabNorte · 2026-09-14"), "Lab report");
+    }
+
+    #[test]
+    fn a_fhir_label_without_its_connection_keeps_the_type_and_day() {
+        assert_eq!(
+            fhir_label_without_issuer("Hospital Norte · Observation · 2026-09-14"),
+            "FHIR import · Observation · 2026-09-14"
+        );
+        assert_eq!(
+            fhir_label_without_issuer("Portal · Norte · Condition · no date"),
+            "FHIR import · Condition · no date"
+        );
+        assert_eq!(fhir_label_without_issuer("Hospital Norte"), "FHIR import");
+    }
+
+    #[test]
+    fn an_issuer_with_no_document_shows_only_to_a_lab_reader() {
+        let vitals: Scopes = ["read:vitals".to_string()].into_iter().collect();
+        let labs: Scopes = ["read:labs".to_string()].into_iter().collect();
+        assert_eq!(group_shown(None, &vitals, "pulso@labnorte"), "pulso@provider");
+        assert_eq!(group_shown(None, &labs, "pulso@labnorte"), "pulso@labnorte");
+        assert_eq!(group_shown(None, &vitals, "pulso@provider"), "pulso@provider");
+        assert_eq!(
+            src_label_shown(
+                None,
+                &vitals,
+                "fhir_import",
+                "Hospital Norte · Observation · 2026-09-14"
+            ),
+            "FHIR import · Observation · 2026-09-14"
+        );
+        assert_eq!(src_label_shown(None, &vitals, "manual", "manual"), "manual");
     }
 
     #[test]

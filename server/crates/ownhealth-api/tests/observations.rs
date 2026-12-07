@@ -530,6 +530,229 @@ async fn a_vitals_reader_learns_no_lab_from_labels_groups_or_sources() -> R {
     Ok(())
 }
 
+/// A vital sign of alex's read from one document: a `doc_type` document from `provider`, cited by a
+/// source of `kind` labelled `label`, the row in alias group `group` on 2026-03-`day`.
+#[allow(clippy::too_many_arguments)]
+async fn cited_vital(
+    c: &mut PgConnection,
+    a: &App,
+    doc_type: Option<&str>,
+    provider: &str,
+    kind: &str,
+    label: &str,
+    group: &str,
+    day: u32,
+) -> anyhow::Result<ownhealth_core::observations::Committed> {
+    let alex = a.family.profile("alex");
+    let doc: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, $4, $5, 1) returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(alex)
+    .bind(format!("synthetic {provider} {group} {day}").into_bytes())
+    .bind(doc_type)
+    .bind(provider)
+    .fetch_one(&mut *c)
+    .await?;
+    let n = normalize_row(
+        c,
+        &RowIn {
+            profile_id: alex,
+            printed_name: "Frecuencia cardiaca",
+            printed_value: "62",
+            printed_unit: Some("/min"),
+            printed_range: None,
+            printed_flag: None,
+            effective_at: Utc
+                .with_ymd_and_hms(2026, 3, day, 8, 0, 0)
+                .single()
+                .ok_or_else(|| anyhow::anyhow!("date"))?
+                .fixed_offset(),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: Some(doc),
+        },
+    )
+    .await?;
+    let mut obs = n.observation;
+    obs.category = "vital-signs".into();
+    obs.document_id = Some(doc);
+    obs.alias_group = group.into();
+    let mut src = SrcIn::new(kind);
+    src.profile_id = Some(alex);
+    src.document_id = Some(doc);
+    if kind == "document_region" {
+        src.page_no = Some(1);
+        src.bbox = Some([10.0, 20.0, 30.0, 40.0]);
+    } else {
+        src.import_ref = Some(format!("bundle-{day}/Observation/hr-{day}"));
+    }
+    src.label = Some(label.into());
+    src.actor_kind = "system".into();
+    Ok(commit_observation(c, &obs, &SrcRef::New(src), CommitOptions::new("person")).await?)
+}
+
+/// Sam's grant on alex's profile.
+async fn grant_sam(c: &mut PgConnection, a: &App, role: &str, categories: &[&str]) -> R {
+    sqlx::query("update profile_grant set role = $3, categories = $4 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(role)
+        .bind(categories.iter().map(|c| c.to_string()).collect::<Vec<_>>())
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// A FHIR import names the connection it came from in its source label. The connection is the
+/// issuer of the import, so a reader without the import's scope sees the resource type and day only.
+#[tokio::test]
+async fn a_vitals_reader_learns_no_connection_from_a_fhir_import_label() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let label = "Hospital Norte portal · Observation · 2026-03-10";
+    let committed = cited_vital(
+        &mut tx,
+        &a,
+        None,
+        "Hospital Norte portal",
+        "fhir_import",
+        label,
+        "heart_rate",
+        10,
+    )
+    .await?;
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let paths = [
+        "/profiles/alex/observations?category=vital-signs".to_string(),
+        format!("/sources/{}", committed.src_id),
+    ];
+    for uri in &paths {
+        let (s, own) = get(&a, "alex", uri).await?;
+        assert_eq!(s, StatusCode::OK, "{uri}: {own}");
+        assert!(
+            own.to_string().contains(label),
+            "{uri} hides the label from its owner: {own}"
+        );
+        let (s, other) = get(&a, "sam", uri).await?;
+        assert_eq!(s, StatusCode::OK, "{uri}: {other}");
+        assert!(
+            !other.to_string().contains("Hospital Norte"),
+            "{uri} names the connection: {other}"
+        );
+    }
+    let neutral = json!("FHIR import · Observation · 2026-03-10");
+    let (_, list) = get(&a, "sam", &paths[0]).await?;
+    assert_eq!(list["items"][0]["src_label"], neutral, "{list}");
+    let (_, source) = get(&a, "sam", &paths[1]).await?;
+    assert_eq!(source["label"], neutral, "{source}");
+    Ok(())
+}
+
+/// A reader shown `name@provider` for a lab it may not see can open that series: the list and the
+/// trend take the shown group and answer with every group behind it, as one series that names no lab.
+#[tokio::test]
+async fn a_vitals_reader_opens_a_group_whose_lab_is_hidden() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day) in [("LabNorte", 10), ("LabSur", 12)] {
+        let slug = provider.to_lowercase();
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("frecuencia_cardiaca@{slug}");
+        cited_vital(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, list) = get(
+        &a,
+        "sam",
+        "/profiles/alex/observations?alias_group=frecuencia_cardiaca@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().map_or(0, Vec::len), 2, "{list}");
+    let (s, trend) = get(
+        &a,
+        "sam",
+        "/profiles/alex/trend?code=frecuencia_cardiaca@provider&window=all",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["points"].as_array().map_or(0, Vec::len), 2, "{trend}");
+    assert_eq!(trend["alias_group"], json!("frecuencia_cardiaca@provider"), "{trend}");
+    for answer in [&list, &trend] {
+        let text = answer.to_string().to_lowercase();
+        assert!(!text.contains("labnorte") && !text.contains("labsur"), "{answer}");
+    }
+    // a reader of lab reports names the lab itself: `@provider` finds no group of a named lab
+    let (s, owner) = get(
+        &a,
+        "alex",
+        "/profiles/alex/observations?alias_group=frecuencia_cardiaca@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{owner}");
+    assert_eq!(owner["items"], json!([]), "{owner}");
+    Ok(())
+}
+
+/// A caregiver who corrects a vital sign read from a lab report gets the corrected row back. Its
+/// unmapped group takes the lab's slug from the report, so the answer hides it as every read does.
+#[tokio::test]
+async fn a_vitals_writer_learns_no_lab_from_a_correction() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let committed = cited_vital(
+        &mut tx,
+        &a,
+        Some("lab_report"),
+        "LabNorte",
+        "document_region",
+        "LabNorte · 2026-03-10 · p1",
+        "frecuencia_cardiaca@labnorte",
+        10,
+    )
+    .await?;
+    grant_sam(&mut tx, &a, "caregiver", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let body = json!({
+        "name": "Indice sintetico Q",
+        "value": "61",
+        "unit": "/min",
+        "effective_at": "2026-03-10T08:00:00+00:00",
+        "category": "vital-signs",
+        "corrects": committed.id,
+        "reason": "typo",
+    });
+    let (s, out) = post(&a, "sam", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{out}");
+    let group = out["alias_group"].as_str().unwrap_or_default();
+    assert!(group.ends_with("@provider"), "{out}");
+    assert!(!out.to_string().to_lowercase().contains("labnorte"), "{out}");
+    // the row itself keeps the report's slug: only the answer hides it
+    let stored: String = sqlx::query_scalar("select alias_group from observation where id = $1::uuid")
+        .bind(out["id"].as_str().unwrap_or_default())
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(stored.ends_with("@labnorte"), "{stored}");
+    Ok(())
+}
+
 /// Inside one lab the last change is judged against the RCV and the person's usual level; a switch
 /// to another lab is not judged, and the answer says why.
 #[tokio::test]
