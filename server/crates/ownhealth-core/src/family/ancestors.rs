@@ -553,22 +553,30 @@ pub async fn link_descendant(
     {
         return Err(unknown());
     }
-    let existing: Option<String> = sqlx::query_scalar(
-        "select relationship from family_member where profile_id = $1 and ancestor_id = $2 and status = 'current'",
+    let existing: Option<(Uuid, String, bool)> = sqlx::query_as(
+        "select m.id, m.relationship,
+                exists (select 1 from family_link_visible v where v.member_id = m.id)
+         from family_member m where m.profile_id = $1 and m.ancestor_id = $2 and m.status = 'current'",
     )
     .bind(target)
     .bind(ancestor)
     .fetch_optional(&mut *tx)
     .await?;
-    match existing.as_deref() {
-        Some(existing) if existing != relationship => {
+    let link = MemberIn::new(target, relationship);
+    match existing {
+        Some((_, existing, _)) if existing != relationship => {
             return Err(Error::Lifecycle(
                 "This descendant already has a different relationship.".into(),
             ));
         }
-        Some(_) => {}
+        Some((_, _, true)) => {}
+        // a file endpoint no file supports any more shows nothing: a person's link makes it a
+        // manual one, which shows whatever the files do (#305 review round 2, finding 5)
+        Some((dormant, _, false)) => {
+            crate::lifecycle::mark_superseded(&mut tx, super::TABLE, dormant, Some("linked")).await?;
+            add_version(&mut tx, &link, src, "person", Some(dormant), None, Some(ancestor)).await?;
+        }
         None => {
-            let link = MemberIn::new(target, relationship);
             add_version(&mut tx, &link, src, "person", None, None, Some(ancestor)).await?;
         }
     }

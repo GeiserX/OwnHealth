@@ -724,22 +724,27 @@ async fn import_with(
         index
     });
 
+    // the Patient the bundle's identity is read from: the Composition's subject, else the first one
+    let mut identity_patient = None;
+    if let Some(c) = entries.iter().find(|e| e.rtype() == "Composition") {
+        identity_patient = run_index.resolve(
+            c.resource
+                .get("subject")
+                .and_then(|s| s.get("reference"))
+                .and_then(Value::as_str),
+        );
+    }
+    let identity_patient =
+        identity_patient.or_else(|| entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource));
     let identity = match identity {
         Some(i) => i.to_string(),
-        None => {
-            let mut patient = None;
-            if let Some(c) = entries.iter().find(|e| e.rtype() == "Composition") {
-                patient = run_index.resolve(
-                    c.resource
-                        .get("subject")
-                        .and_then(|s| s.get("reference"))
-                        .and_then(Value::as_str),
-                );
-            }
-            let patient = patient.or_else(|| entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource));
-            mapping::match_patient(patient, &profile.display_name, profile.birth_date).to_string()
-        }
+        None => mapping::match_patient(identity_patient, &profile.display_name, profile.birth_date).to_string(),
     };
+    let patients: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e.rtype() == "Patient")
+        .map(|e| &e.resource)
+        .collect();
 
     let mut report_keys: HashMap<String, String> = HashMap::new();
     for e in entries.iter().filter(|e| e.rtype() == "DiagnosticReport") {
@@ -779,6 +784,9 @@ async fn import_with(
     .execute(&mut *conn)
     .await?;
     lock_versions(&mut *conn, profile.id).await?;
+    // a file a person moved here: the move stands in for the identity check of its relatives'
+    // shared route (finding 7); a pull never is
+    let placed = pull.is_none() && family::intake::placed_on(&mut *conn, document_id, profile.id).await?;
     let mut run = Run {
         profile,
         document_id,
@@ -795,6 +803,9 @@ async fn import_with(
         tally: Tally::default(),
         family_ns,
         family_patient,
+        identity_patient,
+        patients,
+        placed,
     };
     // the file's sensitivity before any entry routes: a relative read from it is compared with
     // everything the file holds, not with the entries read before it (finding 12)
@@ -863,7 +874,11 @@ fn is_ndjson(mime: &str, filename: Option<&str>) -> bool {
 
 /// The bundle's Patient identifier, `system|value`, for the streams of its relatives.
 fn patient_identifier(entries: &[Entry]) -> Option<String> {
-    let patient = entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource)?;
+    identifier_of(entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource)?)
+}
+
+/// A Patient's first identifier, `system|value`.
+fn identifier_of(patient: &Value) -> Option<String> {
     py::list(Some(patient), "identifier").iter().find_map(|ident| {
         let value = py::get_truthy(Some(ident), "value")?;
         let system = py::get_truthy(Some(ident), "system")
@@ -939,6 +954,22 @@ struct Run<'a> {
     tally: Tally,
     family_ns: FamilyNs,
     family_patient: Option<String>,
+    /// The Patient the bundle's `identity` was read from, and every Patient of the bundle: a
+    /// relative's own subject is checked against them ([`Run::family_subject`]).
+    identity_patient: Option<&'a Value>,
+    patients: Vec<&'a Value>,
+    /// A person placed the file on this profile ([`family::intake::mark_placed`]).
+    placed: bool,
+}
+
+/// Whose family history a relative is ([`Run::family_subject`]): the identity of its own subject
+/// against the profile, and the patient key its stream lives under.
+struct FamilySubject {
+    identity: String,
+    patient: Option<String>,
+    /// The subject is the Patient the bundle's identity was read from (or the file names none): a
+    /// person's placement of the file vouches for it, and for no other Patient.
+    bundle: bool,
 }
 
 impl Run<'_> {
@@ -1569,10 +1600,81 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
-    /// The source stream of a relative (section 5.5), or None when a part is missing.
-    fn family_stream(&self, e: &Entry) -> Option<family::intake::Stream> {
+    /// Whose family history the relative `e` is, from its own `patient.reference` (#305 review round
+    /// 2, finding 1): the bundle's identity holds only for a relative of the Patient it was read
+    /// from. A relative of another Patient in the bundle is checked against the profile on its own,
+    /// and its stream lives under that Patient's identifier. A reference to no Patient of the bundle,
+    /// or none when the bundle has several, is held (`missing`); a pull's relative of another
+    /// patient than the granted one is a `mismatch`. A file with no Patient keeps the bundle's.
+    fn family_subject(&self, e: &Entry) -> FamilySubject {
+        let held = |identity: &str| FamilySubject {
+            identity: identity.into(),
+            patient: None,
+            bundle: false,
+        };
+        let reference = e
+            .resource
+            .get("patient")
+            .and_then(|p| p.get("reference"))
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty());
+        let granted = match &self.family_ns {
+            FamilyNs::Connector { patient: Some(g), .. } => Some(g.as_str()),
+            _ => None,
+        };
+        let id_of = |r: &str| r.trim_end_matches('/').rsplit('/').next().map(str::to_string);
+        if let (Some(g), Some(r)) = (granted, reference)
+            && id_of(r).as_deref() != Some(g)
+        {
+            return held("mismatch");
+        }
+        if self.patients.is_empty() {
+            return FamilySubject {
+                identity: self.identity.into(),
+                patient: self.family_patient.clone(),
+                bundle: true,
+            };
+        }
+        let subject = match reference {
+            Some(r) => self
+                .index
+                .resolve(Some(r))
+                .filter(|p| p.get("resourceType").and_then(Value::as_str) == Some("Patient")),
+            None if self.patients.len() == 1 => self.patients.first().copied(),
+            None => None,
+        };
+        let Some(subject) = subject else {
+            return held("missing");
+        };
+        let bundle = self.identity_patient.is_some_and(|p| std::ptr::eq(p, subject));
+        let identity = if bundle {
+            self.identity.to_string()
+        } else {
+            mapping::match_patient(Some(subject), &self.profile.display_name, self.profile.birth_date).to_string()
+        };
+        let subject_id = py::get_truthy(Some(subject), "id").map(|id| py::py_str(Some(id)));
+        let patient = match &self.family_ns {
+            FamilyNs::File | FamilyNs::Signer(_) => identifier_of(subject),
+            FamilyNs::Connector { patient: Some(g), .. } => {
+                if subject_id.as_deref() != Some(g.as_str()) {
+                    return held("mismatch");
+                }
+                Some(g.clone())
+            }
+            FamilyNs::Connector { patient: None, .. } => subject_id,
+            FamilyNs::Ccda { .. } => self.family_patient.clone(),
+        };
+        FamilySubject {
+            identity,
+            patient,
+            bundle,
+        }
+    }
+
+    /// The source stream of a relative (section 5.5) under its subject's patient key, or None when a
+    /// part is missing.
+    fn family_stream(&self, e: &Entry, patient: Option<&str>) -> Option<family::intake::Stream> {
         use family::resolve::NsKind;
-        let patient = self.family_patient.as_deref();
         if let FamilyNs::Ccda { .. } = &self.family_ns {
             let (root, extension) = e
                 .full_url
@@ -1610,6 +1712,8 @@ impl Run<'_> {
         let (skip, previous) = self
             .dedupe(&mut *conn, family::TABLE, tail, &e.resource, None, &mut checks)
             .await?;
+        // the relative's own subject decides its identity and its stream, never the bundle's alone
+        let subject = self.family_subject(e);
         // every relative read from a file is frozen as an observation, on the local path too
         let obs = family::intake::store(
             &mut *conn,
@@ -1617,7 +1721,7 @@ impl Run<'_> {
                 household: self.profile.household_id,
                 document: self.document_id,
                 locator: format!("{}{}", self.bundle_key, e.pointer),
-                stream: self.family_stream(e),
+                stream: self.family_stream(e, subject.patient.as_deref()),
                 resource: &e.resource,
                 member,
             },
@@ -1635,7 +1739,7 @@ impl Run<'_> {
                 member,
                 &src,
                 skip || previous.is_some(),
-                self.identity == "matched",
+                subject.identity == "matched" || (self.placed && subject.bundle),
             )
             .await?
         };
@@ -1665,7 +1769,7 @@ impl Run<'_> {
             "structured_partial"
         };
         let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
-        let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
+        let decision = auto_accept(1.0, &checks, allowance, &subject.identity, DEFAULT_THRESHOLD);
         if decision.auto {
             let added = family::add(&mut *conn, member, &SrcRef::New(src), "import", None, None).await?;
             if let Some(ancestor) = adopt {
@@ -1680,7 +1784,7 @@ impl Run<'_> {
             "src": serde_json::to_value(&src)?,
             "supersedes": previous.map(|p| p.to_string()),
             "checks": serde_json::to_value(&checks)?,
-            "identity": self.identity,
+            "identity": subject.identity,
             "why_not": decision.why_not,
             "resource_type": e.rtype(),
             "json_pointer": e.pointer,

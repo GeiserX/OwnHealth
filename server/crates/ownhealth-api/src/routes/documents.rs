@@ -806,16 +806,14 @@ pub async fn reassign_document(
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
     // A move of a document with shared-relative placements closes and opens them, which writes the
     // household's history: its head comes before the profile and document locks below (#305
-    // review, finding 9). Only a document of the caller's household takes it: another household's
-    // id waits on nothing. A document with no placements writes no history and takes no head.
-    let tracked: Option<Uuid> = sqlx::query_scalar(
-        "select d.household_id from document d
-         where d.id = $1 and exists (select 1 from family_document_placement p where p.document_id = d.id)",
-    )
-    .bind(document_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some(household) = tracked.filter(|h| principal.household_id == Some(*h)) {
+    // review, finding 9). Every document of the caller's household takes it, placements or not: a
+    // first family import may commit placements while this move waits for its locks (round 2,
+    // finding 6). Another household's id waits on nothing.
+    let household: Option<Uuid> = sqlx::query_scalar("select household_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(household) = household.filter(|h| principal.household_id == Some(*h)) {
         ownhealth_core::family::shared::lock_history(&mut *conn, household).await?;
     }
     let mut attempts = 0usize;
@@ -860,9 +858,18 @@ pub async fn reassign_document(
         let target_hint = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
         let target_id = target_hint.profile.id;
 
+        // a file that imports relatives may add an endpoint on the destination: it takes the
+        // destination in the mode that write needs, never a shared lock it would upgrade later
+        let lock_target = async |conn: &mut PgConnection| {
+            if family_import {
+                ownhealth_core::access::lock_own_permission_for_update(conn, principal, target_id).await
+            } else {
+                lock_own_permission(conn, principal, target_id).await
+            }
+        };
         let mut sp = conn.begin().await?;
         let earlier_target = if target_id < source_id {
-            Some(lock_own_permission(&mut sp, principal, target_id).await?)
+            Some(lock_target(&mut sp).await?)
         } else {
             None
         };
@@ -880,7 +887,7 @@ pub async fn reassign_document(
         let target_perm = match earlier_target {
             Some(perm) => perm,
             None if target_id == source_id => source_perm.clone(),
-            None => lock_own_permission(&mut sp, principal, target_id).await?,
+            None => lock_target(&mut sp).await?,
         };
         if !target_perm.can("import") {
             return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
