@@ -2930,3 +2930,38 @@ async fn direct_observation_with_legacy_source(
     assert_eq!(original.status, if same_observation { "superseded" } else { "current" });
     Ok(())
 }
+
+#[tokio::test]
+async fn a_pending_observation_matches_a_numeric_id_reexported_as_text() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut observation = ips_resource("alex-rivera-hba1c")?;
+    observation["id"] = json!(42);
+    let mut bundle = issued_bundle(&mut tx, &fam, "urn:synthetic-numeric-id", &[&observation]).await?;
+    bundle["id"] = json!("original");
+    let (_, first) = import_file(&mut tx, &env, &fam, &bundle, "original.json").await?;
+    assert_eq!((first.accepted, first.queued), (1, 0), "{first:?}");
+    let original = obs(&mut tx, fam.profile("alex")).await?.remove(0).id;
+
+    bundle["id"] = json!("changed");
+    observation["valueQuantity"]["value"] = json!(6.4);
+    bundle["entry"][1]["resource"] = observation.clone();
+    let (doc, changed) = import_file(&mut tx, &env, &fam, &bundle, "changed.json").await?;
+    assert_eq!((changed.accepted, changed.queued), (0, 1), "{changed:?}");
+    let held = items(&mut tx, doc, Some("candidate_row")).await?.remove(0);
+    assert_eq!(held.payload["supersedes"], json!(original));
+    assert_eq!(held.payload["observation"]["fhir"]["id"], json!(42));
+
+    bundle["id"] = json!("reexport");
+    observation["id"] = json!("42");
+    observation["valueQuantity"]["value"] = json!(6.5);
+    bundle["entry"][1]["resource"] = observation;
+    let (doc, reexport) = import_file(&mut tx, &env, &fam, &bundle, "reexport.json").await?;
+    assert_eq!(reexport.reasons.get("duplicate"), Some(&1), "{reexport:?}");
+    assert!(items(&mut tx, doc, Some("candidate_row")).await?.is_empty());
+    let earlier = review::get_item(&mut tx, held.id).await?.expect("the first correction");
+    assert_eq!(earlier.status, "open");
+    assert_eq!(earlier.payload, held.payload);
+    Ok(())
+}
