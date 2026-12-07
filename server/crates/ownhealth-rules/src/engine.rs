@@ -23,12 +23,69 @@ use crate::pack::{Pack, PackError, System, int, text, truthy};
 
 pub const FLAGGED: [&str; 5] = ["H", "HH", "L", "LL", "A"];
 
+/// The unit in which an exact numeric measurement compares to others in its series: its canonical
+/// unit when converted, else its printed unit. Shared by `engine::evaluate` and the REST trend
+/// chart so both agree on whether an earlier exact reading is comparable to a later one.
+pub fn comparable_unit<'a>(
+    has_canonical: bool,
+    canonical_unit: Option<&'a str>,
+    printed_unit: Option<&'a str>,
+) -> Option<&'a str> {
+    if has_canonical { canonical_unit } else { printed_unit }
+}
+
 /// Whether a lab reading lacks enough context to be assessed as in-range: either it is a first
-/// reading with no earlier exact numeric measurement, no reference bounds, and no flag, or it is a
-/// censored reading (`<`, `<=`, `>`, `>=`) with no flag. Shared by `engine::evaluate` and the REST
-/// trend chart so both agree on every point.
+/// reading with no earlier comparable exact numeric measurement, no reference bounds, and no flag,
+/// or it is a censored reading (`<`, `<=`, `>`, `>=`) with no flag. Shared by `engine::evaluate`
+/// and the REST trend chart so both agree on every point.
 pub fn is_point_unassessed(has_prior_exact: bool, has_ref_bounds: bool, has_flag: bool, has_comparator: bool) -> bool {
     (!has_prior_exact && !has_ref_bounds && !has_flag) || (has_comparator && !has_flag)
+}
+
+/// Whether the profile has a non-sensitive exact numeric reading in `group` (by `alias_group` or
+/// pack LOINC code) strictly before `(effective_at, recorded_at, id)` with the same
+/// `comparable_unit`. Matches `evaluate`'s `has_prior_exact` rule.
+pub async fn has_prior_comparable_exact(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    group: &str,
+    effective_at: DateTime<Utc>,
+    recorded_at: DateTime<Utc>,
+    id: Uuid,
+    target_unit: Option<&str>,
+) -> Result<bool> {
+    let pack = crate::load_pack()?;
+    let codes: Vec<String> = pack
+        .analytes
+        .get(group)
+        .and_then(|a| a.get("loinc"))
+        .and_then(Value::as_array)
+        .map(|c| c.iter().map(text).collect())
+        .unwrap_or_default();
+    let sql = format!(
+        "select exists ( \
+             select 1 from observation o \
+             where o.profile_id = $1 and {} \
+               and cardinality(o.sensitivity) = 0 \
+               and (o.alias_group = $3 or o.loinc = any($4)) \
+               and o.value_num is not null and o.value_cmp is null \
+               and (o.effective_at, o.recorded_at, o.id) < ($5, $6, $7) \
+               and (case when o.value_canonical is not null then o.unit_canonical else o.printed_unit end) \
+                   is not distinct from $8 \
+         )",
+        visible_sql("o", "$2")
+    );
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(None::<DateTime<Utc>>)
+        .bind(group)
+        .bind(&codes)
+        .bind(effective_at)
+        .bind(recorded_at)
+        .bind(id)
+        .bind(target_unit)
+        .fetch_one(&mut *conn)
+        .await?)
 }
 
 pub fn status_rank(s: &str) -> u8 {
@@ -112,11 +169,11 @@ impl Point {
 
     /// The unit `comparable()` is in: two points compare only when these match.
     pub fn comparable_unit(&self) -> Option<&str> {
-        if self.canonical.is_some() {
-            self.canonical_unit.as_deref()
-        } else {
-            self.unit.as_deref()
-        }
+        comparable_unit(
+            self.canonical.is_some(),
+            self.canonical_unit.as_deref(),
+            self.unit.as_deref(),
+        )
     }
 
     pub fn method_key(&self) -> MethodKey {
@@ -927,7 +984,7 @@ pub async fn evaluate(
             };
             let has_prior_exact = m.points[..m.points.len() - 1]
                 .iter()
-                .any(|q| q.value.is_some() && q.comparator.is_none());
+                .any(|q| q.comparable().is_some() && q.comparable_unit() == p.comparable_unit());
             m.status = if is_point_unassessed(
                 has_prior_exact,
                 p.ref_low.is_some() || p.ref_high.is_some(),

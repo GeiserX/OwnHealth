@@ -901,13 +901,29 @@ async fn trend(
     let mut point_keys = Vec::new();
     // every result in the chart's unit with its key, the ones before the window first
     let mut series = Vec::new();
-    // Only exact measurements make a later point judgeable, and only in their own group: a merged
-    // series judges each point as that group's own trend does. Measurements before the window count.
-    let mut measured: HashSet<&str> = HashSet::new();
-    for r in before_window.iter().filter(|r| in_unit(r)) {
+    // Prior non-sensitive exact measurements by group and comparable unit, matching engine::evaluate.
+    // Only a point's own group counts: a merged series judges each point as that group's own trend
+    // does. Measurements before the window count, in any unit the engine would compare.
+    let mut prior_exact: HashSet<(&str, Option<String>)> = HashSet::new();
+    for r in &before_window {
         let Some(num) = r.value_num.filter(|_| r.value_cmp.is_none()) else {
             continue;
         };
+        if r.sensitivity.is_empty() {
+            prior_exact.insert((
+                r.alias_group.as_str(),
+                ownhealth_rules::comparable_unit(
+                    r.value_canonical.is_some(),
+                    r.unit_canonical.as_deref(),
+                    r.printed_unit.as_deref(),
+                )
+                .map(str::to_string),
+            ));
+        }
+        // the series draws only the chart's unit
+        if !in_unit(r) {
+            continue;
+        }
         let ucum = r.unit_ucum.as_deref();
         let value = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => normalize::convert(num, u, t, &group).ok().flatten(),
@@ -917,7 +933,6 @@ async fn trend(
         let lab = r.document_id.and_then(|d| labs_before.get(&d)).and_then(DocIssuer::raw);
         if let Some(v) = value {
             series.push((method_key(r.method.as_deref(), r.loinc.as_deref(), lab), v));
-            measured.insert(r.alias_group.as_str());
         }
     }
     for r in &rows {
@@ -952,7 +967,17 @@ async fn trend(
             }
             continue;
         };
+        let p_unit = ownhealth_rules::comparable_unit(
+            r.value_canonical.is_some(),
+            r.unit_canonical.as_deref(),
+            r.printed_unit.as_deref(),
+        );
+        let p_unit_owned = p_unit.map(str::to_string);
         if !in_unit(r) {
+            // a result in another unit is not drawn, yet still makes a later point judgeable
+            if r.sensitivity.is_empty() && r.value_cmp.is_none() {
+                prior_exact.insert((r.alias_group.as_str(), p_unit_owned));
+            }
             skipped += 1;
             continue;
         }
@@ -972,20 +997,32 @@ async fn trend(
             _ => (None, None, None),
         };
         let Some(value) = value else {
+            if r.sensitivity.is_empty() && r.value_cmp.is_none() {
+                prior_exact.insert((r.alias_group.as_str(), p_unit_owned));
+            }
             skipped += 1;
             continue;
         };
         let day = day_of(r);
-        // Share the exact same unassessed policy with ownhealth-rules so chart and engine agree. Only
-        // exact measurements of the point's own group make it judgeable, as that group's own trend does.
+        // Share the exact same unassessed policy and prior-exact definition with ownhealth-rules.
+        let has_ref_bounds = r.ref_low.is_some() || r.ref_high.is_some();
         let has_flag = r.interpretation.as_deref().is_some_and(|s| !s.is_empty())
             || r.printed_flag.as_deref().is_some_and(|s| !s.is_empty());
-        let unassessed = ownhealth_rules::is_point_unassessed(
-            measured.contains(r.alias_group.as_str()),
-            r.ref_low.is_some() || r.ref_high.is_some(),
-            has_flag,
-            r.value_cmp.is_some(),
-        );
+        let mut has_prior_exact = prior_exact.contains(&(r.alias_group.as_str(), p_unit_owned.clone()));
+        if !has_prior_exact && !has_ref_bounds && !has_flag && r.value_cmp.is_none() {
+            has_prior_exact = ownhealth_rules::has_prior_comparable_exact(
+                &mut tx,
+                profile_id,
+                &r.alias_group,
+                r.effective_at,
+                r.recorded_at,
+                r.id,
+                p_unit,
+            )
+            .await?;
+        }
+        let unassessed =
+            ownhealth_rules::is_point_unassessed(has_prior_exact, has_ref_bounds, has_flag, r.value_cmp.is_some());
         let status_key = (day, r.alias_group.as_str());
         if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(status_key) {
             slot.insert(status(&mut tx, profile_id, &r.alias_group, day).await?);
@@ -995,7 +1032,9 @@ async fn trend(
         let method_change = previous_key.as_ref().is_some_and(|k| *k != key);
         if r.value_cmp.is_none() {
             series.push((key.clone(), value));
-            measured.insert(r.alias_group.as_str());
+            if r.sensitivity.is_empty() {
+                prior_exact.insert((r.alias_group.as_str(), p_unit_owned));
+            }
         }
         previous_key = Some(key.clone());
         let printed: Vec<&str> = [Some(r.printed_value.as_str()), r.printed_unit.as_deref()]
