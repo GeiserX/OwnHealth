@@ -2502,10 +2502,13 @@ async fn retracting_the_last_descendant_retires_ancestor_evidence() -> R {
     let path = format!("/profiles/alex/family/{member}");
     assert_eq!(send(&a, "alex", "DELETE", &path, None).await?.0, StatusCode::OK);
     assert_evidence_retired(&a, doc, &sha).await?;
-    let historical = family::get(&mut *a.db.pool.acquire().await?, member.parse()?)
-        .await?
-        .expect("historical member");
-    assert_eq!(historical.status, "retracted");
+    // an unlinked endpoint reads as unknown through every family read (#305 review round 2,
+    // finding 8), so its row is checked directly
+    let status: String = sqlx::query_scalar("select status from family_member where id = $1")
+        .bind(member.parse::<Uuid>()?)
+        .fetch_one(&a.db.pool)
+        .await?;
+    assert_eq!(status, "retracted");
     Ok(())
 }
 

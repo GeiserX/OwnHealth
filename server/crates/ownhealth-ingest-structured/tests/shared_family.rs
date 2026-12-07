@@ -32,7 +32,7 @@ use ownhealth_core::family::{self, Member, ancestors, intake, resolve, shared};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_ingest_structured::fhir::import_fhir;
-use ownhealth_ingest_structured::retract::retract_document_facts;
+use ownhealth_ingest_structured::retract::{lock_export_of, retract_document_facts};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -1085,9 +1085,20 @@ async fn a_note_drops_a_relative_whose_last_file_left() -> R {
     assert_eq!(written.note.relative_ids, [relative]);
 
     retract_document_facts(&mut tx, doc, "synthetic withdrawal").await?;
-    let read = get_note(&mut tx, &perm, written.note.id, false).await?.expect("the note");
+    let read = get_note(&mut tx, &perm, written.note.id, false)
+        .await?
+        .expect("the note");
     assert!(read.note.relative_ids.is_empty(), "{:?}", read.note.relative_ids);
-    let missing = add_note(&mut tx, &env.blobs, &perm, &note(vec![Uuid::new_v4()]), &src, None, false).await;
+    let missing = add_note(
+        &mut tx,
+        &env.blobs,
+        &perm,
+        &note(vec![Uuid::new_v4()]),
+        &src,
+        None,
+        false,
+    )
+    .await;
     let dormant = add_note(&mut tx, &env.blobs, &perm, &note(vec![relative]), &src, None, false).await;
     assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
     assert_eq!(
@@ -1101,7 +1112,12 @@ async fn a_note_drops_a_relative_whose_last_file_left() -> R {
 /// Alex's own grant on Carmen's profile: a caregiver's, with read:records and no read:sensitive.
 async fn caregiver(conn: &mut PgConnection, fam: &Family) -> anyhow::Result<ownhealth_core::access::Permission> {
     use ownhealth_core::access::{Principal, effective_permission};
-    Ok(effective_permission(conn, &Principal::session(fam.user("alex"), fam.household_id), fam.profile("carmen")).await?)
+    Ok(effective_permission(
+        conn,
+        &Principal::session(fam.user("alex"), fam.household_id),
+        fam.profile("carmen"),
+    )
+    .await?)
 }
 
 /// A file of `slug`'s that a sensitive diagnosis next to the relatives makes sensitive: the
@@ -1147,7 +1163,11 @@ async fn an_unlinked_endpoint_answers_as_an_unknown_relative() -> R {
     family::retract(&mut tx, endpoint, "unlinked in a synthetic test").await?;
     let unlinked = family::gate::relative(&mut tx, &perm, endpoint, family::Cutoff::Now).await?;
     let unknown = family::gate::relative(&mut tx, &perm, Uuid::new_v4(), family::Cutoff::Now).await?;
-    assert_eq!(unlinked.map(|m| m.id), unknown.map(|m| m.id), "an unlinked endpoint shows as a missing one");
+    assert_eq!(
+        unlinked.map(|m| m.id),
+        unknown.map(|m| m.id),
+        "an unlinked endpoint shows as a missing one"
+    );
     Ok(())
 }
 
@@ -1177,7 +1197,10 @@ async fn a_link_that_comes_back_sensitive_mid_read_stays_hidden() -> R {
         .filter(|i| intake::is_family_kind(&i.kind))
         .collect();
     assert_eq!(queued.len(), 1, "{queued:?}");
-    assert!(shared_rows(&mut c, alex).await?.is_empty(), "the link is dormant before the read");
+    assert!(
+        shared_rows(&mut c, alex).await?.is_empty(),
+        "the link is dormant before the read"
+    );
 
     let pause = ownhealth_core::testing::arm("family.hydrate.resolved", endpoint);
     let mut conn = pool.acquire().await?;
@@ -1212,9 +1235,13 @@ async fn a_file_that_makes_a_shared_relative_sensitive_needs_its_editor() -> R {
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
     let (lucia, alex, sam) = (fam.profile("lucia"), fam.user("alex"), fam.user("sam"));
+    // Sam, a guardian of Lucía, reads Alex's records too, so every file behind the relative opens
+    // to Sam: Sam sees the relative and is no editor of it
+    ownhealth_core::access::set_grant(&mut tx, sam, fam.profile("alex"), "caregiver", None, Some(alex), None).await?;
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
-    approve(&mut tx, &one_item(&mut tx, linked, intake::LINK).await?, alex, json!({})).await?;
+    let link = one_item(&mut tx, linked, intake::LINK).await?;
+    approve(&mut tx, &link, alex, json!({})).await?;
     let endpoint = the_shared(&mut tx, lucia).await?;
     let ancestor = endpoint.ancestor_id.expect("shared");
     assert!(!ancestors::can_edit(&mut tx, ancestor, sam).await?, "Sam is no editor");
@@ -1249,7 +1276,8 @@ async fn an_adoption_never_brings_back_an_unlink_it_never_saw() -> R {
     let (lucia, alex) = (fam.profile("lucia"), fam.user("alex"));
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
-    approve(&mut tx, &one_item(&mut tx, linked, intake::LINK).await?, alex, json!({})).await?;
+    let link = one_item(&mut tx, linked, intake::LINK).await?;
+    approve(&mut tx, &link, alex, json!({})).await?;
     let endpoint = the_shared(&mut tx, lucia).await?.id;
 
     // an untagged file of the same person on Lucía: a local relative and an "adopt?" suggestion
@@ -1268,7 +1296,10 @@ async fn an_adoption_never_brings_back_an_unlink_it_never_saw() -> R {
     );
     assert!(shared_rows(&mut tx, lucia).await?.is_empty(), "the unlink holds");
     let none = try_accept(&mut tx, adopt.id, alex, json!({})).await?;
-    assert!(matches!(&none, Some(Error::Lifecycle(_))), "an adoption sends a digest: {none:?}");
+    assert!(
+        matches!(&none, Some(Error::Lifecycle(_))),
+        "an adoption sends a digest: {none:?}"
+    );
 
     // a fresh preview says the adoption brings the relative back; approving it is that decision
     let fresh = intake::preview(&mut tx, &adopt, alex, None).await?;
@@ -1307,20 +1338,38 @@ async fn a_relative_follows_its_own_patient_not_the_bundles() -> R {
     let other = json!({"resource": {
         "resourceType": "Patient", "id": "other", "name": [{"text": "Bruno Synthetic"}],
         "birthDate": "1960-02-02", "identifier": [{"system": REGISTER, "value": "synthetic-other"}]}});
-    let theirs = |mut f: Value| {
-        let entries = f["entry"].as_array_mut().expect("entries");
-        entries.push(other.clone());
-        entries[1]["resource"]["patient"]["reference"] = json!("Patient/other");
-        f
+    // the other person's own great-grandfather, in a file with the profile's Patient first
+    let bruno_side = Rel {
+        id: "theirs",
+        tag: Some("theirs"),
+        ..TOMAS
     };
+    let mut theirs = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[bruno_side]).await?;
+    let entries = theirs["entry"].as_array_mut().expect("entries");
+    entries.push(other.clone());
+    entries[1]["resource"]["patient"]["reference"] = json!("Patient/other");
 
     // the other person's relative: held, nothing shared
-    let (doc, summary) = upload_file(&mut tx, &env, &fam, "alex", theirs(file.clone())).await?;
+    let (doc, summary) = upload_file(&mut tx, &env, &fam, "alex", theirs).await?;
     assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
-    assert!(shared_rows(&mut tx, alex).await?.is_empty(), "another person's relative never shows");
+    assert!(
+        shared_rows(&mut tx, alex).await?.is_empty(),
+        "another person's relative never shows"
+    );
     assert_eq!(count(&mut tx, "select count(*) from family_publication").await?, 0);
-    let held = open_items(&mut tx, doc).await?;
-    assert_eq!(held.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(), ["fhir_unmapped"]);
+    let held = review::list_items(
+        &mut tx,
+        &ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        held.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(),
+        ["fhir_unmapped"]
+    );
 
     // control: the profile's own relative in the same kind of file publishes
     let (own, plain) = upload_file(&mut tx, &env, &fam, "alex", file.clone()).await?;
@@ -1374,12 +1423,11 @@ async fn a_family_approval_waits_for_its_profile_before_the_file() -> R {
     });
     let mut waiting = false;
     for _ in 0..200 {
-        let event: Option<String> =
-            sqlx::query_scalar("select wait_event_type from pg_stat_activity where pid = $1")
-                .bind(a_pid)
-                .fetch_optional(&mut *c)
-                .await?
-                .flatten();
+        let event: Option<String> = sqlx::query_scalar("select wait_event_type from pg_stat_activity where pid = $1")
+            .bind(a_pid)
+            .fetch_optional(&mut *c)
+            .await?
+            .flatten();
         if event.as_deref() == Some("Lock") {
             waiting = true;
             break;
@@ -1391,7 +1439,10 @@ async fn a_family_approval_waits_for_its_profile_before_the_file() -> R {
         .bind(doc)
         .execute(&mut *b)
         .await;
-    assert!(doc_lock.is_ok(), "the waiting approval holds no lock on the file: {doc_lock:?}");
+    assert!(
+        doc_lock.is_ok(),
+        "the waiting approval holds no lock on the file: {doc_lock:?}"
+    );
     b.rollback().await?;
     let accepted = approval.await??;
     assert!(accepted.is_ok(), "{accepted:?}");
@@ -1399,8 +1450,81 @@ async fn a_family_approval_waits_for_its_profile_before_the_file() -> R {
     Ok(())
 }
 
+/// A retraction that found its file untracked and took no history head starts over with the head
+/// first when a first family import adds the file's placements before the retraction holds the
+/// profile: it never goes on to write the file's history with the head taken late (#305 review
+/// round 2, finding 6).
+#[tokio::test]
+async fn a_file_tracked_while_its_retraction_locks_puts_the_head_first() -> R {
+    use ownhealth_core::testing::{arm, disarm};
+    const POINT: &str = "family.document_event.untracked";
+    let env = Env::new().await?;
+    let pool = env.db.pool.clone();
+    let mut c = pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    // a family file with no relative yet: no placement, so no head
+    let (doc, _) = upload(&mut c, &env, &fam, "alex", Some("synthetic-alex"), &[]).await?;
+    assert!(
+        !intake::tracked(&mut c, doc).await?,
+        "positive control: the file starts untracked"
+    );
+
+    let point = arm(POINT, doc);
+    let mut a = pool.acquire().await?;
+    let a_pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *a).await?;
+    let retraction = tokio::spawn(async move {
+        let mut tx = sqlx::Connection::begin(&mut *a).await?;
+        lock_export_of(&mut tx, doc).await?;
+        tx.rollback().await?;
+        anyhow::Ok(())
+    });
+    point.arrived.notified().await;
+    disarm(POINT, doc);
+    // the first family import commits the file's placement meanwhile
+    sqlx::query(
+        "insert into family_document_placement (document_id, generation, household_id, profile_id, opened_in)
+         select id, 1, household_id, profile_id, 1 from document where id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *c)
+    .await?;
+    // a family write holds the head
+    let mut b = pool.begin().await?;
+    shared::lock_history(&mut b, fam.household_id).await?;
+    point.resume.notify_one();
+    let mut waiting = false;
+    for _ in 0..200 {
+        if retraction.is_finished() {
+            break;
+        }
+        let event: Option<String> = sqlx::query_scalar("select wait_event_type from pg_stat_activity where pid = $1")
+            .bind(a_pid)
+            .fetch_optional(&mut *c)
+            .await?
+            .flatten();
+        if event.as_deref() == Some("Lock") {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    b.rollback().await?;
+    retraction.await??;
+    assert!(
+        waiting,
+        "the retraction waits for the history head once the file is tracked"
+    );
+    Ok(())
+}
+
 /// `bundle` with a condition on each relative.
-async fn with_condition(conn: &mut PgConnection, fam: &Family, slug: &str, patient: &str, rels: &[Rel<'_>]) -> anyhow::Result<Value> {
+async fn with_condition(
+    conn: &mut PgConnection,
+    fam: &Family,
+    slug: &str,
+    patient: &str,
+    rels: &[Rel<'_>],
+) -> anyhow::Result<Value> {
     let mut file = bundle(conn, fam, slug, Some(patient), rels).await?;
     for entry in file["entry"].as_array_mut().expect("entries").iter_mut().skip(1) {
         entry["resource"]["condition"] = json!([{"code": {"coding": [{"system": "http://snomed.info/sct",
@@ -1435,19 +1559,38 @@ async fn a_moved_file_brings_every_field_of_its_relative() -> R {
     let differs = Rel { died: "1950", ..TOMAS };
     let (kept, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-alex"), &[differs]).await?;
     let item = one_item(&mut tx, kept, intake::LINK).await?;
-    let keep = intake::preview(&mut tx, &item, user, None).await?["keep_digest"].clone();
-    review::accept(&mut tx, item.id, user, Some(&json!({"keep_local": true, "digest_seen": keep}))).await?;
+    let keep = intake::preview(&mut tx, &item, fam.user("sam"), None).await?["keep_digest"].clone();
+    review::accept(
+        &mut tx,
+        item.id,
+        fam.user("sam"),
+        Some(&json!({"keep_local": true, "digest_seen": keep})),
+    )
+    .await?;
     let before = local_rows(&mut tx, sam).await?.len();
     move_file(&mut tx, moved, sam).await?;
     let rows = local_rows(&mut tx, sam).await?;
-    assert_eq!(rows.len(), before + 1, "the moved file's relative stays on Sam, local: {rows:?}");
-    assert!(rows.iter().any(|m| m.death_date.as_deref() == Some("1951") && m.conditions.0.len() == 1));
+    assert_eq!(
+        rows.len(),
+        before + 1,
+        "the moved file's relative stays on Sam, local: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|m| m.death_date.as_deref() == Some("1951") && m.conditions.0.len() == 1)
+    );
 
     // Lucía has no binding: she is asked, and keeping it local keeps its condition
     move_file(&mut tx, second, lucia).await?;
     let asked = one_item(&mut tx, second, intake::LINK).await?;
     let keep = intake::preview(&mut tx, &asked, user, None).await?["keep_digest"].clone();
-    review::accept(&mut tx, asked.id, user, Some(&json!({"keep_local": true, "digest_seen": keep}))).await?;
+    review::accept(
+        &mut tx,
+        asked.id,
+        user,
+        Some(&json!({"keep_local": true, "digest_seen": keep})),
+    )
+    .await?;
     let rows = local_rows(&mut tx, lucia).await?;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].conditions.0.len(), 1, "the condition comes with the relative");
@@ -1455,9 +1598,9 @@ async fn a_moved_file_brings_every_field_of_its_relative() -> R {
 }
 
 /// A FHIR file a person moved to another profile is read again there with the person's placement
-/// standing in for the identity check of its shared relatives: the new profile is asked to link
-/// the relative instead of holding it in local review for an identity the person already decided
-/// (#305 review round 2, finding 7).
+/// standing in for the identity check of its shared relatives: the relative reaches the shared
+/// route of the new profile instead of waiting in local review for an identity the person already
+/// decided (#305 review round 2, finding 7).
 #[tokio::test]
 async fn a_moved_fhir_file_routes_its_relatives_on_the_new_profile() -> R {
     let env = Env::new().await?;
@@ -1475,13 +1618,24 @@ async fn a_moved_fhir_file_routes_its_relatives_on_the_new_profile() -> R {
         .bind(doc)
         .execute(&mut *tx)
         .await?;
+    ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, doc, Some(fam.profile("alex")), Some(lucia)).await?;
     intake::mark_placed(&mut tx, doc, lucia).await?;
     let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
-    let asked: Vec<String> = open_items(&mut tx, doc).await?.into_iter().map(|i| i.kind).collect();
-    assert_eq!(asked, [intake::LINK], "{summary:?}");
-    let item = one_item(&mut tx, doc, intake::LINK).await?;
-    approve(&mut tx, &item, fam.user("alex"), json!({})).await?;
-    assert_eq!(shared_rows(&mut tx, lucia).await?.len(), 1);
+    // the relative publishes on Lucía, or a link decision asks for it there: never held for identity
+    let held = review::list_items(
+        &mut tx,
+        &ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        },
+    )
+    .await?;
+    assert!(held.iter().all(|i| i.kind == intake::LINK), "{held:?} {summary:?}");
+    for item in &held {
+        approve(&mut tx, item, fam.user("alex"), json!({})).await?;
+    }
+    assert_eq!(shared_rows(&mut tx, lucia).await?.len(), 1, "{summary:?}");
     Ok(())
 }
 
@@ -1504,7 +1658,13 @@ async fn a_corrected_relative_nobody_holds_comes_back_with_its_corrections() -> 
         ..shared::ChangeSet::default()
     };
     let note = "a note a person wrote";
-    shared::author(&mut tx, ancestor, &changes, &[(resolve::Unit::Notes, resolve::Op::Set(json!(note)))]).await?;
+    shared::author(
+        &mut tx,
+        ancestor,
+        &changes,
+        &[(resolve::Unit::Notes, resolve::Op::Set(json!(note)))],
+    )
+    .await?;
     retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
     assert!(shared_rows(&mut tx, sam).await?.is_empty(), "nobody holds the relative");
 
@@ -1513,9 +1673,21 @@ async fn a_corrected_relative_nobody_holds_comes_back_with_its_corrections() -> 
     let preview = intake::preview(&mut tx, &item, user, None).await?;
     assert_eq!(preview["restores"], json!(true), "{preview}");
     assert_eq!(preview["fields"], json!([]));
-    assert!(!preview.to_string().contains(note), "no retained fact shows before the restoration");
-    let typed = try_accept(&mut tx, item.id, user, json!({"digest_seen": preview["digest"], "choices": {"notes": "keep"}})).await?;
-    assert!(matches!(typed, Some(Error::Invalid(_))), "a restoration offers no field: {typed:?}");
+    assert!(
+        !preview.to_string().contains(note),
+        "no retained fact shows before the restoration"
+    );
+    let typed = try_accept(
+        &mut tx,
+        item.id,
+        user,
+        json!({"digest_seen": preview["digest"], "choices": {"notes": "keep"}}),
+    )
+    .await?;
+    assert!(
+        matches!(typed, Some(Error::Invalid(_))),
+        "a restoration offers no field: {typed:?}"
+    );
     approve(&mut tx, &item, user, json!({})).await?;
     let row = the_shared(&mut tx, sam).await?;
     assert_eq!((row.ancestor_id, row.notes.as_deref()), (Some(ancestor), Some(note)));
@@ -1535,9 +1707,13 @@ async fn a_manual_link_wakes_a_dormant_file_endpoint() -> R {
     let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
     upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
     let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
-    approve(&mut tx, &one_item(&mut tx, linked, intake::LINK).await?, user, json!({})).await?;
+    let link = one_item(&mut tx, linked, intake::LINK).await?;
+    approve(&mut tx, &link, user, json!({})).await?;
     retract_document_facts(&mut tx, linked, "synthetic withdrawal").await?;
-    assert!(shared_rows(&mut tx, lucia).await?.is_empty(), "Lucía's endpoint is dormant");
+    assert!(
+        shared_rows(&mut tx, lucia).await?.is_empty(),
+        "Lucía's endpoint is dormant"
+    );
 
     let source = the_shared(&mut tx, alex).await?;
     let src = SrcRef::New(SrcIn {
@@ -1548,5 +1724,127 @@ async fn a_manual_link_wakes_a_dormant_file_endpoint() -> R {
     let rows = shared_rows(&mut tx, lucia).await?;
     assert_eq!(rows.len(), 1, "the link shows on Lucía");
     assert_eq!(rows[0].ancestor_id, source.ancestor_id);
+    Ok(())
+}
+
+/// A value a reviewer keeps from a sensitive file stays sensitive after that file leaves: the
+/// authored change that keeps it carries the sensitivity of the support it came from, so an
+/// ordinary reader never sees it once the sensitive file is retracted (#305 review round 2,
+/// finding 3).
+#[tokio::test]
+async fn a_value_kept_from_a_sensitive_file_stays_sensitive() -> R {
+    use ownhealth_core::access::{Principal, effective_permission, set_grant};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, owner) = (fam.profile("alex"), fam.user("alex"));
+    set_grant(&mut tx, fam.user("sam"), alex, "caregiver", None, Some(owner), None).await?;
+    let reader = effective_permission(&mut tx, &Principal::session(fam.user("sam"), fam.household_id), alex).await?;
+    let secret = "a note only the sensitive file has";
+    let v1 = Rel {
+        version: Some("1"),
+        notes: Some(secret),
+        ..TOMAS
+    };
+    let (sensitive, _) = sensitive_upload(&mut tx, &env, &fam, "alex", "synthetic-alex", &[v1]).await?;
+    let v2 = Rel {
+        version: Some("2"),
+        notes: Some("an ordinary note"),
+        ..TOMAS
+    };
+    let (ordinary, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[v2]).await?;
+    let item = one_item(&mut tx, ordinary, intake::CHANGE).await?;
+    approve(&mut tx, &item, owner, json!({"choices": {"notes": "keep"}})).await?;
+    let endpoint = the_shared(&mut tx, alex).await?;
+    assert_eq!(
+        endpoint.notes.as_deref(),
+        Some(secret),
+        "the kept note shows to its owner"
+    );
+
+    retract_document_facts(&mut tx, sensitive, "synthetic withdrawal").await?;
+    assert_eq!(
+        shared::endpoint_access(&mut tx, endpoint.id).await?,
+        (true, true),
+        "the relative stays sensitive while the kept value does"
+    );
+    let ancestor = endpoint.ancestor_id.expect("a shared relative");
+    let resolved = shared::current(&mut tx, &[ancestor]).await?;
+    assert!(
+        resolved.get(&ancestor).is_some_and(|(r, _)| r.sensitive),
+        "the resolver keeps it sensitive too"
+    );
+    let shown = family::gate::relative(&mut tx, &reader, endpoint.id, family::Cutoff::Now).await?;
+    assert!(
+        shown.as_ref().is_none_or(|m| m.notes.as_deref() != Some(secret)),
+        "an ordinary reader never sees the kept value: {shown:?}"
+    );
+    Ok(())
+}
+
+/// A value typed in review is decoded strictly, checked as part of the whole relative the editor
+/// would save, conditions included, and stored in the form that check validated (#305 review round
+/// 2, finding 11).
+#[tokio::test]
+async fn a_typed_value_is_checked_and_stored_in_its_canonical_form() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    let v1 = Rel {
+        version: Some("1"),
+        ..TOMAS
+    };
+    let file = with_condition(&mut tx, &fam, "alex", "synthetic-alex", &[v1]).await?;
+    upload_file(&mut tx, &env, &fam, "alex", file).await?;
+    let v2 = Rel {
+        version: Some("2"),
+        died: "1952",
+        ..TOMAS
+    };
+    let mut file = with_condition(&mut tx, &fam, "alex", "synthetic-alex", &[v2]).await?;
+    file["entry"][1]["resource"]["condition"][0]["onsetAge"] =
+        json!({"value": 60, "unit": "a", "system": "http://unitsofmeasure.org", "code": "a"});
+    let (d2, _) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
+    let item = one_item(&mut tx, d2, intake::CHANGE).await?;
+    let preview = intake::preview(&mut tx, &item, user, None).await?;
+    let fields: Vec<String> = preview["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["field"].as_str().map(String::from))
+        .collect();
+    let condition = fields
+        .iter()
+        .find(|f| f.starts_with("condition:"))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no condition on offer: {fields:?}"))?;
+    let digest = preview["digest"].clone();
+    let typed = |field: &str, value: Value| json!({"digest_seen": digest, "choices": {field: {"value": value}}});
+
+    for (field, value) in [
+        (condition.as_str(), json!({"kind": "no-such-condition"})),
+        (condition.as_str(), json!({"kind": "mi", "onset_age": 200})),
+        ("death", json!({"date": 1950, "year": 1950})),
+    ] {
+        let refused = try_accept(&mut tx, item.id, user, typed(field, value.clone())).await?;
+        assert!(
+            matches!(refused, Some(Error::Invalid(_))),
+            "{field} {value}: {refused:?}"
+        );
+    }
+    review::accept(&mut tx, item.id, user, Some(&typed("death", json!({"date": "1950"})))).await?;
+    let stored: Value = sqlx::query_scalar(
+        "select value from family_authored_change where unit = 'death' and op = 'set' order by seq desc limit 1",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    // the typed date carries no precision; the validated member's date does, and that is stored
+    assert_eq!(
+        stored,
+        json!({"date": "1950", "precision": "year"}),
+        "the stored value is the validated one"
+    );
+    assert_eq!(the_shared(&mut tx, alex).await?.death_date.as_deref(), Some("1950"));
     Ok(())
 }

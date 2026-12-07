@@ -2188,11 +2188,20 @@ async fn carmen_relative(a: &App, sensitive: bool) -> anyhow::Result<Uuid> {
     }
     let mut c = a.conn().await?;
     let user = a.family.user("alex");
-    let made = ancestors::create(&mut c, &m, &SrcRef::New(SrcIn::manual(Some(user))), "person", Some(user)).await?;
-    Ok(sqlx::query_scalar("select ancestor_id from family_member where id = $1")
-        .bind(made.id)
-        .fetch_one(&mut *c)
-        .await?)
+    let made = ancestors::create(
+        &mut c,
+        &m,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        "person",
+        Some(user),
+    )
+    .await?;
+    Ok(
+        sqlx::query_scalar("select ancestor_id from family_member where id = $1")
+            .bind(made.id)
+            .fetch_one(&mut *c)
+            .await?,
+    )
 }
 
 /// A conflict about a shared relative shows only to who sees the relative: a reader without
@@ -2208,7 +2217,16 @@ async fn test_a_family_conflict_shows_only_to_who_sees_its_relative() -> R {
         let ancestor = carmen_relative(&a, sensitive).await?;
         let payload = json!({"ancestor_id": ancestor, "fields": ["condition:text:synthetic private wording"],
                              "digest_seen": Uuid::new_v4()});
-        ids.push(item(&a, "carmen", ownhealth_core::family::intake::CONFLICT, Some(payload), json!({})).await?);
+        ids.push(
+            item(
+                &a,
+                "carmen",
+                ownhealth_core::family::intake::CONFLICT,
+                Some(payload),
+                json!({}),
+            )
+            .await?,
+        );
     }
     let (hidden, shown) = (ids[0], ids[1]);
     let (s, listed) = a.get("alex", "/review?profile=carmen").await?;
@@ -2248,22 +2266,40 @@ async fn test_a_hidden_family_item_answers_as_a_missing_one_whatever_the_role() 
         m.sensitivity = vec!["mental_health".into()];
         let mut c = a.conn().await?;
         let user = a.family.user("alex");
-        let made = ancestors::create(&mut c, &m, &SrcRef::New(SrcIn::manual(Some(user))), "person", Some(user)).await?;
+        let made = ancestors::create(
+            &mut c,
+            &m,
+            &SrcRef::New(SrcIn::manual(Some(user))),
+            "person",
+            Some(user),
+        )
+        .await?;
         sqlx::query_scalar::<_, Uuid>("select ancestor_id from family_member where id = $1")
             .bind(made.id)
             .fetch_one(&mut *c)
             .await?
     };
     let payload = json!({"ancestor_id": ancestor, "fields": [], "digest_seen": Uuid::new_v4()});
-    let hidden = item(&a, "alex", ownhealth_core::family::intake::CONFLICT, Some(payload), json!({})).await?;
+    let hidden = item(
+        &a,
+        "alex",
+        ownhealth_core::family::intake::CONFLICT,
+        Some(payload),
+        json!({}),
+    )
+    .await?;
     let missing = Uuid::new_v4();
     for path in ["", "/family-preview"] {
         let (s, v) = a.get("sam", &format!("/review/{hidden}{path}")).await?;
         let (s_missing, v_missing) = a.get("sam", &format!("/review/{missing}{path}")).await?;
         assert_eq!((s, &v), (s_missing, &v_missing), "{path}");
     }
-    let (s, v) = a.post("sam", &format!("/review/{hidden}/accept"), Some(json!({}))).await?;
-    let (s_missing, v_missing) = a.post("sam", &format!("/review/{missing}/accept"), Some(json!({}))).await?;
+    let (s, v) = a
+        .post("sam", &format!("/review/{hidden}/accept"), Some(json!({})))
+        .await?;
+    let (s_missing, v_missing) = a
+        .post("sam", &format!("/review/{missing}/accept"), Some(json!({})))
+        .await?;
     assert_eq!((s, v), (s_missing, v_missing));
     Ok(())
 }
@@ -2290,12 +2326,20 @@ async fn test_a_held_relative_from_a_sensitive_file_stays_closed_without_read_se
     ]});
     let data = serde_json::to_vec(&bundle)?;
     let mut c = a.conn().await?;
-    let sha = a.rt.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(carmen), &data)?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(carmen), &data)?;
     let doc = create_document(
         &mut c,
         &NewDocument {
             filename: Some("relatives.json"),
-            ..NewDocument::upload(a.family.household_id, Some(carmen), &sha, "application/fhir+json", data.len() as i64)
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(carmen),
+                &sha,
+                "application/fhir+json",
+                data.len() as i64,
+            )
         },
     )
     .await?
@@ -2314,7 +2358,10 @@ async fn test_a_held_relative_from_a_sensitive_file_stays_closed_without_read_se
     assert_eq!(s, StatusCode::OK, "{listed}");
     assert!(!listed.to_string().contains(&held.to_string()), "{listed}");
     assert!(!listed.to_string().contains("Synthetic Relative"), "{listed}");
-    assert_eq!(a.get("alex", &format!("/review/{held}")).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        a.get("alex", &format!("/review/{held}")).await?.0,
+        StatusCode::NOT_FOUND
+    );
     // positive control: with read:sensitive the held relative shows
     alex_on_carmen(&a, &["read:summary", "read:records", "read:sensitive"]).await?;
     let (_, listed) = a.get("alex", "/review?profile=carmen").await?;

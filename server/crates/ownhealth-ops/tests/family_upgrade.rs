@@ -395,7 +395,10 @@ async fn the_backfill_and_the_resolver_give_each_condition_one_slot() -> anyhow:
         text("Cáncer De  Mama"),
         text("a|b#2"),
         text("\u{3000}\u{85}"),
-        FamilyCondition { kind: "stroke".into(), ..FamilyCondition::default() },
+        FamilyCondition {
+            kind: "stroke".into(),
+            ..FamilyCondition::default()
+        },
     ];
     let mut c = db.pool.acquire().await?;
     let mut slots = Vec::new();
