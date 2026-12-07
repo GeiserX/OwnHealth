@@ -15,8 +15,9 @@ use std::path::Path;
 
 use regex::Regex;
 
-// Existing locks with an audited caller. Match the file and SQL, so a second lock in
-// one of these files still needs its own review.
+// Existing locks with an audited caller, as the scan normalizes the whole statement. A
+// statement must match one entry exactly, so a lock added anywhere in it (a scalar subquery
+// too) or a second lock in one of these files still needs its own review.
 const AUDITED: &[(&str, &str)] = &[
     // Profile and upload advisory lock are already held for a reviewed duplicate.
     (
@@ -31,21 +32,21 @@ const AUDITED: &[(&str, &str)] = &[
     // Detail reads take the profile, then only the proposal row.
     (
         "ownhealth-core/src/documents/import_transfer.rs",
-        "where t.proposal_id = $1 and t.profile_id = $2 and r.status = 'open' for share of r",
+        "select t.*, false as expired, 'open'::text as review_status from import_transfer t join review_item r on r.id = t.proposal_id where t.proposal_id = $1 and t.profile_id = $2 and r.status = 'open' for share of r",
     ),
     // Quote mutations lock the quote's profile before the document.
     (
         "ownhealth-core/src/notes.rs",
-        "and d.profile_id = $2 and d.status = 'active' for share of d",
+        "select d.id, d.pages from src s join document d on d.id = s.document_id where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active' for share of d",
     ),
     // Export jobs lock the profile and export key before reading the document.
     (
         "ownhealth-devices/src/cgm_csv.rs",
-        "from document where id = $1 for no key update",
+        "select profile_id, encode(blob_sha256, 'hex'), flags, status, doc_type from document where id = $1 for no key update",
     ),
     (
         "ownhealth-devices/src/garmin_zip.rs",
-        "from document where id = $1 and mime = $2 for update",
+        "select profile_id, encode(blob_sha256, 'hex'), flags, status from document where id = $1 and mime = $2 for update",
     ),
     (
         "ownhealth-ingest-structured/src/apple_health/mod.rs",
@@ -63,7 +64,7 @@ const AUDITED: &[(&str, &str)] = &[
     // The study importer takes its profile and import locks before opening or refreshing an item.
     (
         "ownhealth-imaging/src/import.rs",
-        "and ref_id = $2 and payload->>'study_uid' = $3 order by created_at, id limit 1 for update",
+        "select id from review_item where kind = $1 and status = 'open' and ref_table = 'imaging_import' and ref_id = $2 and payload->>'study_uid' = $3 order by created_at, id limit 1 for update",
     ),
     // Link rebuild locks the import and reads the review rows without locking them.
     (
@@ -104,10 +105,11 @@ impl Scan {
     }
 
     fn locks_dependencies(&self, sql: &str) -> bool {
-        let mut locks = self.locks.captures_iter(sql).peekable();
-        if locks.peek().is_none() {
-            return false;
-        }
+        let groups = groups(sql);
+        // The innermost parenthesized group around `at`; None is the statement itself.
+        let scope = |at: usize| groups.iter().rposition(|&(open, close)| open < at && at < close);
+        let mut reads_guarded = false;
+        // Per scope: guarded targets, other targets, and derived tables (alias, reads a guarded table).
         let mut guarded = BTreeSet::new();
         let mut other = BTreeSet::new();
         for relation in self.relations.captures_iter(sql) {
@@ -116,29 +118,57 @@ impl Scan {
                 .or_else(|| relation.get(2))
                 .expect("relation name")
                 .as_str();
-            let end = relation.get(0).expect("relation match").end();
-            let target = self
-                .alias
-                .captures(&sql[end..])
-                .and_then(|alias| alias.get(1))
-                .map(|alias| alias.as_str())
-                .filter(|alias| is_table_alias(alias))
-                .unwrap_or(name);
+            let found = relation.get(0).expect("relation match");
+            let target = self.alias_after(sql, found.end()).unwrap_or(name);
             if matches!(name, "document" | "review_item" | "candidate_row" | "imaging_import") {
-                guarded.insert(target);
+                reads_guarded = true;
+                guarded.insert((scope(found.start()), target));
             } else {
-                other.insert(target);
+                other.insert((scope(found.start()), target));
             }
         }
-        !guarded.is_empty()
-            && locks.any(|lock| {
-                lock.get(1).is_none_or(|of| {
-                    of.as_str()
-                        .split(',')
-                        .map(str::trim)
-                        .any(|target| guarded.contains(target) || !other.contains(target))
-                })
+        let mut derived = BTreeSet::new();
+        for (index, &(open, close)) in groups.iter().enumerate() {
+            let before = sql[..open].trim_end();
+            let derived_table = ["from", "join", ","].iter().any(|word| before.ends_with(word))
+                && sql[open + 1..close].trim_start().starts_with("select");
+            if !derived_table {
+                continue;
+            }
+            let Some(alias) = self.alias_after(sql, close + 1) else {
+                continue;
+            };
+            let inside = guarded
+                .iter()
+                .any(|&(at, _)| at.is_some_and(|at| at == index || (open < groups[at].0 && groups[at].1 < close)));
+            derived.insert((scope(open), alias, inside));
+        }
+        if !reads_guarded {
+            return false;
+        }
+        self.locks.captures_iter(sql).any(|lock| {
+            let at = scope(lock.get(0).expect("lock match").start());
+            let Some(of) = lock.get(1) else {
+                // Without OF the lock takes every table its SELECT reads, a derived table's too.
+                return guarded.iter().any(|&(scope, _)| scope == at)
+                    || derived.iter().any(|&(scope, _, inside)| scope == at && inside);
+            };
+            of.as_str().split(',').map(str::trim).any(|target| {
+                // A target the scan cannot resolve in the lock's own SELECT counts as a dependency.
+                guarded.contains(&(at, target))
+                    || derived.contains(&(at, target, true))
+                    || !(other.contains(&(at, target)) || derived.contains(&(at, target, false)))
             })
+        })
+    }
+
+    /// The alias after a relation or derived table that ends at `end`, if one follows.
+    fn alias_after<'s>(&self, sql: &'s str, end: usize) -> Option<&'s str> {
+        self.alias
+            .captures(sql.get(end..)?)
+            .and_then(|alias| alias.get(1))
+            .map(|alias| alias.as_str())
+            .filter(|alias| is_table_alias(alias))
     }
 
     fn source_locks(&self, source: &str) -> Vec<(usize, String)> {
@@ -183,9 +213,7 @@ impl Scan {
                     continue;
                 }
                 for (line, sql) in self.source_locks(&fs::read_to_string(&path)?) {
-                    let audit = AUDITED
-                        .iter()
-                        .position(|(file, snippet)| name == *file && sql.contains(snippet));
+                    let audit = audited_lock(&name, &sql);
                     if !audit.is_some_and(|index| audited.insert(index)) {
                         violations.push(format!("{name}:{line}: {sql}"));
                     }
@@ -194,6 +222,33 @@ impl Scan {
         }
         Ok(())
     }
+}
+
+/// The spans (open, close) of the balanced parenthesized groups in `sql`, ordered by where they open,
+/// so an enclosing group comes before the groups inside it.
+fn groups(sql: &str) -> Vec<(usize, usize)> {
+    let mut open = Vec::new();
+    let mut spans = Vec::new();
+    for (at, c) in sql.char_indices() {
+        match c {
+            '(' => open.push(at),
+            ')' => {
+                if let Some(start) = open.pop() {
+                    spans.push((start, at));
+                }
+            }
+            _ => {}
+        }
+    }
+    spans.sort_unstable();
+    spans
+}
+
+/// The audited exception for this exact statement in this file, if there is one.
+fn audited_lock(file: &str, sql: &str) -> Option<usize> {
+    AUDITED
+        .iter()
+        .position(|(audited_file, audited_sql)| file == *audited_file && sql == *audited_sql)
 }
 
 // A bare table name can be followed by SQL syntax instead of an alias.
@@ -280,6 +335,7 @@ fn lock_scan_uses_the_explicit_target_and_leaves_interpolated_clauses_to_review(
         let _ = "select s.id from review_item r, source s where s.id = r.ref_id for update of s";
         let _ = "select document.id from (select id from source) document for update of document";
         let _ = "select r.id from document join review_item r on r.document_id = document.id for update of r";
+        let _ = "select s.id from (select d.id from document d) x join source s on s.id = x.id for update of s";
     "#;
     let locks = scan.source_locks(source);
     assert_eq!(locks.len(), 1, "{locks:?}");
@@ -296,11 +352,41 @@ fn lock_scan_rejects_comma_joins_guarded_subqueries_and_only() -> anyhow::Result
         "select x.id from (select id from candidate_row where id = $1) x for update of x",
         "select id from only document where id = $1 for update",
         "select d.id from only (public.document) d for update of d",
+        // The target is the outer q, a derived table over a document; the inner q is a source.
+        "select q.id from (select d.id from document d join source q on q.id = d.source_id) q for update of q",
+        "select q.id from (select d.id from (select id, source_id from document) d) q for update",
     ];
     let missed = probes
         .into_iter()
         .filter(|probe| scan.source_locks(&format!("{probe:?}")).is_empty())
         .collect::<Vec<_>>();
     assert!(missed.is_empty(), "missed locking reads: {missed:?}");
+    Ok(())
+}
+
+#[test]
+fn an_audited_lock_with_another_lock_in_its_statement_needs_review() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let (file, audited) = AUDITED
+        .iter()
+        .find(|(file, _)| *file == "ownhealth-devices/src/cgm_csv.rs")
+        .expect("the CGM export lock is audited");
+    let found = scan.source_locks(&format!("{audited:?}"));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(audited_lock(file, &found[0].1).is_some(), "{found:?}");
+    // The same statement with a review item locked in a scalar subquery keeps the audited suffix.
+    let widened = audited.replacen(
+        "select profile_id,",
+        "select (select id from review_item where document_id = $1 for update) as item, profile_id,",
+        1,
+    );
+    let found = scan.source_locks(&format!("{widened:?}"));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0]
+            .1
+            .ends_with(audited.rsplit_once(" from ").map_or("", |(_, tail)| tail))
+    );
+    assert_eq!(audited_lock(file, &found[0].1), None, "{found:?}");
     Ok(())
 }
