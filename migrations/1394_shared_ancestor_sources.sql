@@ -430,14 +430,16 @@ alter table family_member
 
 -- One baseline change set per existing ancestor, at version 0: a `set` for each non-empty unit of
 -- its current revision, with the revision's actor, time, source and source link.
+-- The slot doubles every `#` of the code or text, as `resolve::condition_slot` does, so the `#n` of a
+-- second condition in one slot never equals the slot of a condition whose own code ends in `#n`.
 create function oh_condition_slot(c jsonb) returns text language sql immutable as $$
-  select case
+  select replace(case
     when coalesce(c->>'code_system', '') <> '' and coalesce(c->>'code', '') <> ''
       then (c->>'code_system') || '|' || (c->>'code')
     when btrim(coalesce(c->>'text', '')) <> ''
       then 'text:' || lower(regexp_replace(btrim(c->>'text'), '\s+', ' ', 'g'))
     else 'kind:' || (c->>'kind')
-  end
+  end, '#', '##')
 $$;
 
 with current_revision as (
