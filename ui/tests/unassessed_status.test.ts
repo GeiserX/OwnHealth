@@ -1,0 +1,38 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import * as health from '../src/lib/logic/health.ts';
+
+const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+test('statusLabelKey maps nodata with measured data to unassessed and empty nodata to nodata', () => {
+	const fn = (health as Record<string, unknown>).statusLabelKey as
+		| ((status: string, hasData?: boolean) => string)
+		| undefined;
+	assert.equal(typeof fn, 'function', 'statusLabelKey helper must be exported from logic/health.ts');
+	assert.equal(fn!('nodata', true), 'unassessed');
+	assert.equal(fn!('nodata', false), 'nodata');
+	assert.equal(fn!('nodata'), 'nodata');
+	assert.equal(fn!('ok', true), 'ok');
+	assert.equal(fn!('watch', true), 'watch');
+	assert.equal(fn!('out', true), 'out');
+	assert.equal(fn!('stale', true), 'stale');
+	assert.equal(fn!('info', false), 'info');
+});
+
+test('StatusChip, overview, biomarkers, and DrugCheckCard route marker status through hasData / statusLabelKey', () => {
+	const chip = read('../src/lib/components/StatusChip.svelte');
+	assert.match(chip, /statusLabelKey\(status,\s*hasData\)/, 'StatusChip must use statusLabelKey(status, hasData)');
+
+	const overview = read('../src/routes/+page.svelte');
+	assert.match(overview, /<StatusChip status=\{s\.status\} hasData=\{s\.markers\.length > 0\} \/>/);
+	assert.match(overview, /statusLabelKey\(m\.status,\s*true\)/);
+
+	const bio = read('../src/routes/biomarkers/+page.svelte');
+	assert.match(bio, /<StatusChip status=\{statusOf\.get\(g\.latest\.alias_group\)!\} hasData=\{true\} \/>/);
+	assert.match(bio, /<StatusChip status=\{marker\.status\} hasData=\{true\} \/>/);
+	assert.match(bio, /statusLabelKey\(m\.status,\s*true\)/);
+
+	const drug = read('../src/lib/components/DrugCheckCard.svelte');
+	assert.match(drug, /<StatusChip status=\{l\.status\} hasData=\{l\.value != null\} \/>/);
+});

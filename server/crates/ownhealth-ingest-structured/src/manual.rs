@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, Utc};
 use ownhealth_core::observations::{
-    CommitOptions, Committed, EffectivePrecision, Observation, ObservationIn, commit_observation, correct_observation,
+    CommitOptions, Committed, Observation, ObservationIn, commit_observation, correct_observation,
     get_observation_for_profile,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -456,16 +456,7 @@ pub async fn add_manual_observation(conn: &mut PgConnection, m: &ManualObservati
     let committed = match &previous {
         Some(old) => {
             let reason = m.reason.filter(|r| !r.is_empty()).unwrap_or("corrected");
-            correct_observation(
-                &mut *conn,
-                old,
-                obs,
-                &src,
-                reason,
-                m.user_id,
-                EffectivePrecision::Unspecified,
-            )
-            .await?
+            correct_observation(&mut *conn, old, obs, &src, reason, m.user_id, old.precision()).await?
         }
         None => {
             commit_observation(

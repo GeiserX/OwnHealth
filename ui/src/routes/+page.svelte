@@ -13,6 +13,7 @@
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import StatusChip from '#lib/components/StatusChip.svelte';
+	import { statusLabelKey } from '#lib/logic/health';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { dateParts, dueCard, dueCardView, dueScreenOpen, gapShortKey, lockedScopes, partialScopes } from '#lib/logic/due';
 	import { memberCounts, showHousehold, type DashboardCounts, type MemberCounts, type StatusCounts } from '#lib/logic/household';
@@ -190,7 +191,7 @@
 					<div class="hd">
 						<b>{s.name}</b>
 						<!-- A card the access does not cover is hidden, not empty: no status word. -->
-						{#if s.withheld}<span class="chip" title={tf('h1_withheld_sys', { scope: needs(s) })}>🔒 {t('h1_locked')}</span>{:else}<StatusChip status={s.status} label={s.status === 'nodata' && s.markers.length ? t('unassessed') : undefined} />{/if}
+						{#if s.withheld}<span class="chip" title={tf('h1_withheld_sys', { scope: needs(s) })}>🔒 {t('h1_locked')}</span>{:else}<StatusChip status={s.status} hasData={s.markers.length > 0} />{/if}
 					</div>
 					{#if s.withheld}
 						<div class="dim" style="font-size:12px;padding:8px 0">{tf('h1_withheld_sys', { scope: needs(s) })}</div>
@@ -201,7 +202,7 @@
 								<a href="/biomarkers?code={encodeURIComponent(m.alias_group)}" style="color:inherit">{m.name}</a>{#if m.stale}<span class="stale-b">{t('staleb')}</span>{/if}
 							</div>
 							<div class="v num" style="color:{statusColor(m.status)}">
-								{m.value}<small>{unitLabel(m.unit)}</small><span class="sr-only"> · {t(m.status === 'nodata' ? 'unassessed' : m.status)}</span>
+								{m.value}<small>{unitLabel(m.unit)}</small><span class="sr-only"> · {t(statusLabelKey(m.status, true))}</span>
 							</div>
 							<div class="s"><SourceChip label={m.src_label ?? m.src ?? ''} src={m.src} onopen={openSource} /></div>
 							<div class="g">{#if m.spark.length}<Sparkline values={m.spark} status={m.status} band={m.band} w={64} h={18} />{/if}</div>

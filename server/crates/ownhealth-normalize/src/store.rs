@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::fhir::received_ucum;
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
-use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation};
+use ownhealth_core::observations::{Observation, ObservationIn, supersede_observation_with_precision};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -922,14 +922,14 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             unit_canonical: derived.unit_canonical,
             interpretation: derived.interpretation,
             derivation_version: version.clone(),
-            effective_at: r.effective_at.fixed_offset(),
+            effective_at: r.preserved_effective_at(),
             document_id: r.document_id,
             candidate_row_id: r.candidate_row_id,
             report_key: r.report_key.clone(),
             sensitivity: r.sensitivity.clone(),
             fhir: if received { Some(r.fhir.clone()) } else { None },
         };
-        let committed = supersede_observation(
+        let committed = supersede_observation_with_precision(
             &mut *conn,
             r.id,
             &new,
@@ -937,6 +937,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             &r.accepted_by,
             &format!("rederive {version}"),
             r.reviewed_by,
+            r.precision(),
         )
         .await?;
         changes
