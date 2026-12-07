@@ -1,6 +1,7 @@
 //! Check explicit `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, and `FOR KEY SHARE`
 //! reads of `document`, `review_item`, `candidate_row`, and `imaging_import` in complete
 //! Rust SQL literals. Use `FOR ... OF <alias>` when a query also reads other relations.
+//! Treat an unresolved target in a literal that reads a guarded table as a dependency.
 //!
 //! The scan excludes locks taken by `UPDATE` and `DELETE`, foreign-key key-share locks,
 //! locks on `profile`, `source`, `genome_dataset`, and `imaging_study`, SQL assembled from
@@ -82,7 +83,7 @@ const AUDITED: &[(&str, &str)] = &[
 
 struct Scan {
     literals: Regex,
-    tables: Regex,
+    relations: Regex,
     alias: Regex,
     locks: Regex,
 }
@@ -94,28 +95,50 @@ impl Scan {
             literals: Regex::new(
                 r#####"(?s)//[^\n]*|/\*.*?\*/|b?'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'|(?P<sql>r###".*?"###|r##".*?"##|r#".*?"#|r".*?"|"(?:\\.|[^"\\])*")"#####,
             )?,
-            tables: Regex::new(r"\b(?:from|join)\s+(?:\w+\.)?(review_item|document|candidate_row|imaging_import)\b")?,
+            relations: Regex::new(
+                r"(?:(?:\bfrom|\bjoin)\s+|,\s*)(?:only\s+)?(?:(?:\w+\.)?(\w+)\b|\(\s*(?:\w+\.)?(\w+)\s*\))",
+            )?,
             alias: Regex::new(r"^\s+(?:as\s+)?(\w+)")?,
             locks: Regex::new(r"\bfor\s+(?:update|no key update|share|key share)\b(?: of (\w+(?:\s*,\s*\w+)*))?")?,
         })
     }
 
     fn locks_dependencies(&self, sql: &str) -> bool {
-        self.locks.captures_iter(sql).any(|lock| {
-            self.tables.captures_iter(sql).any(|table| {
+        let mut locks = self.locks.captures_iter(sql).peekable();
+        if locks.peek().is_none() {
+            return false;
+        }
+        let mut guarded = BTreeSet::new();
+        let mut other = BTreeSet::new();
+        for relation in self.relations.captures_iter(sql) {
+            let name = relation
+                .get(1)
+                .or_else(|| relation.get(2))
+                .expect("relation name")
+                .as_str();
+            let end = relation.get(0).expect("relation match").end();
+            let target = self
+                .alias
+                .captures(&sql[end..])
+                .and_then(|alias| alias.get(1))
+                .map(|alias| alias.as_str())
+                .filter(|alias| is_table_alias(alias))
+                .unwrap_or(name);
+            if matches!(name, "document" | "review_item" | "candidate_row" | "imaging_import") {
+                guarded.insert(target);
+            } else {
+                other.insert(target);
+            }
+        }
+        !guarded.is_empty()
+            && locks.any(|lock| {
                 lock.get(1).is_none_or(|of| {
-                    let name = table.get(1).expect("guarded table");
-                    let target = self
-                        .alias
-                        .captures(&sql[name.end()..])
-                        .and_then(|alias| alias.get(1))
-                        .map(|alias| alias.as_str())
-                        .filter(|alias| is_table_alias(alias))
-                        .unwrap_or(name.as_str());
-                    of.as_str().split(',').map(str::trim).any(|alias| alias == target)
+                    of.as_str()
+                        .split(',')
+                        .map(str::trim)
+                        .any(|target| guarded.contains(target) || !other.contains(target))
                 })
             })
-        })
     }
 
     fn source_locks(&self, source: &str) -> Vec<(usize, String)> {
@@ -254,10 +277,30 @@ fn lock_scan_uses_the_explicit_target_and_leaves_interpolated_clauses_to_review(
         let _ = "select document.id from document d join source document on document.id = d.source_id for update of document";
         let _ = "select i.id from source_item i where exists (select 1 from document d where d.id = i.document_id) for update of i";
         let _ = "select i.id from source_item i where exists (select 1 from document d where d.id = i.document_id){lock_items}";
+        let _ = "select s.id from review_item r, source s where s.id = r.ref_id for update of s";
+        let _ = "select document.id from (select id from source) document for update of document";
         let _ = "select r.id from document join review_item r on r.document_id = document.id for update of r";
     "#;
     let locks = scan.source_locks(source);
     assert_eq!(locks.len(), 1, "{locks:?}");
     assert!(locks[0].1.ends_with("for update of r"), "{locks:?}");
+    Ok(())
+}
+
+#[test]
+fn lock_scan_rejects_comma_joins_guarded_subqueries_and_only() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let probes = [
+        "select r.id from source s, review_item r where r.ref_id = s.id for update",
+        "select r.id from document d,review_item r where r.document_id = d.id for update of r",
+        "select x.id from (select id from candidate_row where id = $1) x for update of x",
+        "select id from only document where id = $1 for update",
+        "select d.id from only (public.document) d for update of d",
+    ];
+    let missed = probes
+        .into_iter()
+        .filter(|probe| scan.source_locks(&format!("{probe:?}")).is_empty())
+        .collect::<Vec<_>>();
+    assert!(missed.is_empty(), "missed locking reads: {missed:?}");
     Ok(())
 }
