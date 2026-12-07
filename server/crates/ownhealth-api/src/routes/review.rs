@@ -414,8 +414,17 @@ async fn accept(
             None
         }
     };
-    let mut tx = rt.pool.begin().await?;
-    let found = review::get_item(&mut tx, item_id).await?;
+    use ownhealth_core::documents::import_transfer;
+    let mut conn = rt.pool.acquire().await?;
+    let found = review::get_item(&mut conn, item_id).await?;
+    let prepared = if let Some(item) = found.as_ref().filter(|item| {
+        item.kind == review::MCP_CHANGE_KIND && item.ref_table.as_deref() == Some(import_transfer::REF_TABLE)
+    }) {
+        Some(import_transfer::prepare_approval(&mut conn, &rt.blobs, principal, item, edits.as_ref()).await)
+    } else {
+        None
+    };
+    let mut tx = conn.begin().await?;
     let mut found = match found {
         Some(item) if item.kind == "agent_proposal" => {
             // Reject callers without profile access before they wait for a retry's row lock.
@@ -529,12 +538,8 @@ async fn accept(
             break;
         }
     }
-    use ownhealth_core::documents::import_transfer;
     let is_mcp_change = found.as_ref().is_some_and(|item| item.kind == review::MCP_CHANGE_KIND);
-    let is_transfer = is_mcp_change
-        && found
-            .as_ref()
-            .is_some_and(|item| item.ref_table.as_deref() == Some(import_transfer::REF_TABLE));
+    let is_transfer = prepared.is_some();
     // Hold the profile through the approval checks. The MCP handler takes its document
     // dependencies before locking the proposal row.
     let found = if is_mcp_change && !is_transfer {
@@ -549,12 +554,14 @@ async fn accept(
     };
     if item.kind == review::MCP_CHANGE_KIND {
         let mut apply = (*tx).begin().await?;
-        let result = if is_transfer {
-            import_transfer::approve(&mut apply, &rt.blobs, principal, item_id, edits.as_ref())
+        let result = match prepared {
+            Some(Ok(prepared)) => import_transfer::approve(&mut apply, &rt.blobs, principal, prepared)
                 .await
-                .map_err(ownhealth_mcp::tools::Fail::Core)
-        } else {
-            ownhealth_mcp::tools::change::accept_queued(&mut apply, &rt, principal, item_id, edits.as_ref()).await
+                .map_err(ownhealth_mcp::tools::Fail::Core),
+            Some(Err(error)) => Err(ownhealth_mcp::tools::Fail::Core(error)),
+            None => {
+                ownhealth_mcp::tools::change::accept_queued(&mut apply, &rt, principal, item_id, edits.as_ref()).await
+            }
         };
         let created = match result {
             Ok(ids) => {

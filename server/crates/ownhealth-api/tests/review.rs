@@ -2122,53 +2122,6 @@ async fn assignment_retries_after_owner_and_grant_change(pause_initial_grant_che
     Ok(())
 }
 
-#[tokio::test]
-async fn staged_upload_approval_waits_for_profile_deletion_before_locking_the_item() -> R {
-    use ownhealth_core::documents::import_transfer;
-    use ownhealth_core::review::MCP_CHANGE_KIND;
-
-    let a = app().await?;
-    let pid = a.family.profile("alex");
-    let mut setup = a.rt.pool.begin().await?;
-    let review = create_item(
-        &mut setup,
-        &ReviewItemIn {
-            household_id: Some(a.family.household_id),
-            profile_id: Some(pid),
-            kind: MCP_CHANGE_KIND.into(),
-            ref_table: Some(import_transfer::REF_TABLE.into()),
-            ref_id: Some(Uuid::new_v4()),
-            payload: json!({"draft": {}}),
-            ..ReviewItemIn::default()
-        },
-    )
-    .await?;
-    setup.commit().await?;
-    let mut deleting = a.rt.pool.begin().await?;
-    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
-        .bind(pid)
-        .fetch_one(&mut *deleting)
-        .await?;
-    let uri = format!("/review/{review}/accept");
-    let approving = a.post("alex", &uri, Some(json!({})));
-    let deleting = async {
-        wait_for_review_lock(&a.rt.pool, blocker, None).await?;
-        // A profile-first approval leaves the item free while it waits.
-        sqlx::query("select id from review_item where id = $1 for update nowait")
-            .bind(review)
-            .execute(&mut *deleting)
-            .await?;
-        ownhealth_auth::household::delete_profile(&mut deleting, pid).await?;
-        deleting.commit().await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let (approved, deleted) = tokio::join!(approving, deleting);
-    deleted?;
-    let (status, body) = approved?;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    Ok(())
-}
-
 fn grounded_proposal(profile: Uuid, document: Uuid) -> Value {
     json!({
         "kind": "observations",

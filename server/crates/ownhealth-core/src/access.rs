@@ -598,15 +598,25 @@ pub async fn require(
 
 /// Re-read a live token and its OAuth consent before submitting a change.
 pub async fn live_mcp_principal(conn: &mut PgConnection, token_id: Uuid) -> Result<Option<Principal>> {
-    mcp_principal(conn, token_id, false).await
+    mcp_principal(conn, token_id, false, true).await
 }
 
 /// Review depends on OAuth consent, while a PAT must still be unexpired.
 pub async fn review_mcp_principal(conn: &mut PgConnection, token_id: Uuid) -> Result<Option<Principal>> {
-    mcp_principal(conn, token_id, true).await
+    mcp_principal(conn, token_id, true, true).await
 }
 
-async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool) -> Result<Option<Principal>> {
+/// Read a review principal for staged verification. Re-read it under lock before applying.
+pub(crate) async fn review_mcp_principal_hint(conn: &mut PgConnection, token_id: Uuid) -> Result<Option<Principal>> {
+    mcp_principal(conn, token_id, true, false).await
+}
+
+async fn mcp_principal(
+    conn: &mut PgConnection,
+    token_id: Uuid,
+    for_review: bool,
+    lock: bool,
+) -> Result<Option<Principal>> {
     #[derive(sqlx::FromRow)]
     struct LiveToken {
         user_id: Uuid,
@@ -618,12 +628,17 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
         lang: String,
         units: String,
     }
-    // Lock consent before the token, in the same order as OAuth refresh and revocation.
-    let row = sqlx::query_as::<_, LiveToken>(
+    // Take the consent lock first, in the same order as OAuth refresh and revocation.
+    let (consent_lock, token_lock) = if lock {
+        ("for share of c", "for share of t, u")
+    } else {
+        ("", "")
+    };
+    let sql = format!(
         "with live_consent as materialized ( \
              select c.id from oauth_consent c join api_token t on t.consent_id = c.id and t.user_id = c.user_id \
              where t.id = $1 and t.kind = 'oauth' and c.revoked_at is null and c.expires_at > now() \
-             for share of c \
+             {consent_lock} \
          ) \
          select t.user_id, u.household_id, t.scopes, t.profile_ids, t.default_profile, t.identity_mode, t.lang, t.units \
          from api_token t join app_user u on u.id = t.user_id \
@@ -631,12 +646,13 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
          where t.id = $1 and t.revoked_at is null and u.disabled_at is null \
            and (t.expires_at > now() or ($2 and t.kind = 'oauth')) \
            and (t.kind = 'pat' or c.id is not null) \
-         for share of t, u",
-    )
-    .bind(token_id)
-    .bind(for_review)
-    .fetch_optional(conn)
-    .await?;
+         {token_lock}",
+    );
+    let row = sqlx::query_as::<_, LiveToken>(AssertSqlSafe(sql))
+        .bind(token_id)
+        .bind(for_review)
+        .fetch_optional(conn)
+        .await?;
     Ok(row.map(|t| Principal {
         kind: PrincipalKind::Token,
         user_id: Some(t.user_id),

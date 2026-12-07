@@ -15,12 +15,15 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::access::{
-    Permission, Principal, live_mcp_principal, lock_own_permission, lock_profile_for_share, review_mcp_principal,
+    Permission, Principal, effective_permission, live_mcp_principal, lock_own_permission, lock_profile_for_share,
+    review_mcp_principal, review_mcp_principal_hint,
 };
 use crate::audit::{AuditEvent, write_audit};
 use crate::blobs::{BlobOwner, BlobStore, create_spool};
 use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer};
-use crate::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItem, ReviewItemIn, create_item};
+use crate::review::{
+    ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItem, ReviewItemIn, create_item, shows_mcp_change,
+};
 use crate::{Error, Result};
 
 use super::{IntakePolicy, StoredFile, dispatch_upload_with_policy, file_opens};
@@ -627,19 +630,64 @@ fn unavailable() -> Error {
     Error::NotFound("No such review item.".into())
 }
 
-async fn own_permission(
+async fn approval_permission(
     conn: &mut PgConnection,
     principal: &Principal,
     profile: Uuid,
     denied: fn() -> Error,
+    lock: bool,
 ) -> Result<Permission> {
-    lock_own_permission(conn, principal, profile).await.map_err(|error| {
-        if matches!(error, Error::AccessDenied { .. }) {
-            denied()
-        } else {
-            error
-        }
-    })
+    let permission = if lock {
+        lock_own_permission(conn, principal, profile).await
+    } else {
+        effective_permission(conn, principal, profile).await
+    }
+    .map_err(|error| match error {
+        Error::AccessDenied { .. } => denied(),
+        other => other,
+    })?;
+    if !permission.has_ordinary_grant {
+        return Err(denied());
+    }
+    Ok(permission.own_only())
+}
+
+async fn reviewer_permission(
+    conn: &mut PgConnection,
+    reviewer: &Principal,
+    item: &ReviewItem,
+    lock: bool,
+) -> Result<Permission> {
+    let profile = item.profile_id.ok_or_else(unavailable)?;
+    let permission = approval_permission(conn, reviewer, profile, unavailable, lock).await?;
+    if reviewer.token_id.is_some()
+        || !permission.can("review")
+        || !permission.can("import")
+        || !shows_mcp_change(item, &permission)
+    {
+        return Err(unavailable());
+    }
+    Ok(permission)
+}
+
+async fn proposer_permission(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    profile: Uuid,
+    lock: bool,
+) -> Result<Permission> {
+    let token = item.proposed_by_token.ok_or_else(approval_conflict)?;
+    let proposer = if lock {
+        review_mcp_principal(conn, token).await
+    } else {
+        review_mcp_principal_hint(conn, token).await
+    }?
+    .ok_or_else(approval_conflict)?;
+    let permission = approval_permission(conn, &proposer, profile, approval_conflict, lock).await?;
+    if !permission.can("import") || !permission.has("write:propose") || !shows_mcp_change(item, &permission) {
+        return Err(approval_conflict());
+    }
+    Ok(permission)
 }
 
 fn approval_conflict() -> Error {
@@ -677,17 +725,12 @@ struct VerifiedTransfer {
     upload: VerifiedFile,
 }
 
-async fn verify_for_approval(
-    conn: &mut PgConnection,
-    blobs: &BlobStore,
-    item: &ReviewItem,
+fn approval_format<'a>(
+    item: &'a ReviewItem,
+    transfer: &Transfer,
     reviewer: &Permission,
     proposer: &Permission,
-) -> Result<VerifiedTransfer> {
-    let transfer = approval_transfer(conn, item, false)
-        .await?
-        .filter(|transfer| !transfer.metadata.is_empty())
-        .ok_or_else(approval_conflict)?;
+) -> Result<&'a str> {
     let kind = ImportKind::parse(&transfer.kind)?;
     let format = item
         .payload
@@ -700,6 +743,21 @@ async fn verify_for_approval(
     {
         return Err(approval_conflict());
     }
+    Ok(format)
+}
+
+async fn verify_for_approval(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    item: &ReviewItem,
+    reviewer: &Permission,
+    proposer: &Permission,
+) -> Result<VerifiedTransfer> {
+    let transfer = approval_transfer(conn, item, false)
+        .await?
+        .filter(|transfer| !transfer.metadata.is_empty())
+        .ok_or_else(approval_conflict)?;
+    let format = approval_format(item, &transfer, reviewer, proposer)?;
     let profile_id = reviewer.profile.id;
     let key = profile_key(blobs, profile_id, false).await?;
     let metadata = transfer.metadata(&key)?;
@@ -722,47 +780,66 @@ async fn verify_for_approval(
     })
 }
 
-/// Approve a typed import through the browser review transaction. A duplicate stays opaque in the
-/// review response, including when the matching document has since moved or become sensitive.
-pub async fn approve(
+pub struct PreparedApproval {
+    item: ReviewItem,
+    verified: Result<Option<VerifiedTransfer>>,
+}
+
+/// Check visibility and verify the submitted bytes on a connection outside the decision transaction.
+pub async fn prepare_approval(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     reviewer: &Principal,
-    proposal_id: Uuid,
+    item: &ReviewItem,
     edits: Option<&Value>,
-) -> Result<Vec<Uuid>> {
-    use crate::review::{get_item, mark_mcp_change_accepted, shows_mcp_change};
-    use crate::review_locks::{
-        lock_mcp_change_after_dependencies, lock_mcp_import_after_dependencies, lock_upload_duplicate,
-    };
-
-    let hint = get_item(conn, proposal_id).await?.ok_or_else(unavailable)?;
-    let profile_id = hint.profile_id.ok_or_else(unavailable)?;
-    if !lock_profile_for_share(conn, profile_id).await? {
+) -> Result<PreparedApproval> {
+    if item.kind != MCP_CHANGE_KIND || item.ref_table.as_deref() != Some(REF_TABLE) {
         return Err(unavailable());
     }
-    let item = get_item(conn, proposal_id)
-        .await?
-        .filter(|item| {
-            item.kind == MCP_CHANGE_KIND
-                && item.ref_table.as_deref() == Some(REF_TABLE)
-                && item.profile_id == Some(profile_id)
-        })
-        .ok_or_else(unavailable)?;
-    let user_id = reviewer.user_id.ok_or_else(unavailable)?;
-    let reviewer_permission = own_permission(conn, reviewer, profile_id, unavailable).await?;
-    if reviewer.token_id.is_some()
-        || !reviewer_permission.can("review")
-        || !reviewer_permission.can("import")
-        || !shows_mcp_change(&item, &reviewer_permission)
-    {
-        return Err(unavailable());
-    }
+    let reviewer = reviewer_permission(conn, reviewer, item, false).await?;
     if edits.is_some_and(|edits| edits.as_object().is_none_or(|fields| !fields.is_empty())) {
         return Err(Error::Invalid(
             "A staged upload cannot be edited during approval.".into(),
         ));
     }
+    let verified = match item.status.as_str() {
+        "accepted" => Ok(None),
+        "open" => {
+            let proposer = proposer_permission(conn, item, reviewer.profile.id, false).await?;
+            // A concurrent decision may clear the bytes or delete the profile key.
+            verify_for_approval(conn, blobs, item, &reviewer, &proposer)
+                .await
+                .map(Some)
+        }
+        _ => return Err(Error::Review("This proposal is no longer open.".into())),
+    };
+    Ok(PreparedApproval {
+        item: item.clone(),
+        verified,
+    })
+}
+
+/// Apply a prepared import in the browser review transaction. A duplicate stays opaque in the
+/// review response, including when the matching document has since moved or become sensitive.
+pub async fn approve(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    reviewer: &Principal,
+    prepared: PreparedApproval,
+) -> Result<Vec<Uuid>> {
+    use crate::review::mark_mcp_change_accepted;
+    use crate::review_locks::{
+        lock_mcp_change_after_dependencies, lock_mcp_import_after_dependencies, lock_upload_duplicate,
+    };
+
+    let PreparedApproval { item, verified } = prepared;
+    let profile_id = item.profile_id.ok_or_else(unavailable)?;
+    let user_id = reviewer.user_id.ok_or_else(unavailable)?;
+    if !lock_profile_for_share(conn, profile_id).await? {
+        return Err(unavailable());
+    }
+    let reviewer_permission = reviewer_permission(conn, reviewer, &item, true).await?;
+    let proposal_id = item.id;
     let event = |action| {
         let mut event = AuditEvent::new("user", "ui", action);
         event.actor_id = Some(user_id);
@@ -772,28 +849,19 @@ pub async fn approve(
         event.resource_ids = Some(vec![proposal_id.to_string()]);
         event
     };
-    if item.status == "accepted" {
-        lock_mcp_change_after_dependencies(conn, &item).await?;
-        write_audit(conn, &event("mcp_change_accept_replay")).await?;
-        return Ok(Vec::new());
-    }
-    if item.status != "open" {
-        return Err(Error::Review("This proposal is no longer open.".into()));
-    }
-    let token_id = item.proposed_by_token.ok_or_else(approval_conflict)?;
-    let proposer = review_mcp_principal(conn, token_id)
-        .await?
-        .ok_or_else(approval_conflict)?;
-    let proposer_permission = own_permission(conn, &proposer, profile_id, approval_conflict).await?;
-    if !proposer_permission.can("import")
-        || !proposer_permission.has("write:propose")
-        || !shows_mcp_change(&item, &proposer_permission)
-    {
-        return Err(approval_conflict());
-    }
-    // A submitted transfer cannot be appended to. Verify its chunks before locking the
-    // proposal or transfer. Rejection locks the proposal before its trigger clears the bytes.
-    let prepared = match verify_for_approval(conn, blobs, &item, &reviewer_permission, &proposer_permission).await {
+    let verified = match verified {
+        Ok(None) => {
+            lock_mcp_change_after_dependencies(conn, &item).await?;
+            write_audit(conn, &event("mcp_change_accept_replay")).await?;
+            return Ok(Vec::new());
+        }
+        Ok(Some(verified)) => Ok(verified),
+        Err(error) => Err(error),
+    };
+    let proposer_permission = proposer_permission(conn, &item, profile_id, true).await?;
+    // Lock the blob and any duplicate before the proposal. Rejection locks the proposal
+    // before its trigger clears the transfer, so the transfer row must come last.
+    let prepared = match verified {
         Ok(verified) => {
             let sha = hex::encode(verified.upload.sha);
             let existing = lock_upload_duplicate(conn, profile_id, &verified.upload.sha, &sha).await?;
@@ -818,6 +886,7 @@ pub async fn approve(
     if approval_transfer(conn, &item, true).await?.as_ref() != Some(&transfer) {
         return Err(approval_conflict());
     }
+    approval_format(&item, &transfer, &reviewer_permission, &proposer_permission)?;
     let visible = match existing {
         Some(id) => {
             file_opens(conn, &proposer_permission, id).await? && file_opens(conn, &reviewer_permission, id).await?
