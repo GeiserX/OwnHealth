@@ -1196,7 +1196,6 @@ impl Run<'_> {
     }
 
     async fn one(&mut self, conn: &mut PgConnection, e: &Entry) -> Result<()> {
-        let r = &e.resource;
         let rtype = e.rtype();
         let pulled = self.pull.as_ref().map(|p| (p.source_id, p.sha.to_string()));
         // the stored file, a pull's bundle or an upload, holds every entry as received, whatever this
@@ -1635,13 +1634,17 @@ impl Run<'_> {
                 bundle: true,
             };
         }
-        let subject = match reference {
-            Some(r) => self
-                .index
-                .resolve(Some(r))
-                .filter(|p| p.get("resourceType").and_then(Value::as_str) == Some("Patient")),
-            None if self.patients.len() == 1 => self.patients.first().copied(),
-            None => None,
+        // A reference that names no resource in the bundle (an export that kept its source's
+        // Patient reference) falls back to the bundle's only Patient, like no reference at all; a
+        // reference to another resource, or with several Patients to pick from, is held.
+        let sole = || {
+            (self.patients.len() == 1)
+                .then(|| self.patients.first().copied())
+                .flatten()
+        };
+        let subject = match reference.map(|r| self.index.resolve(Some(r))) {
+            Some(Some(p)) => Some(p).filter(|p| p.get("resourceType").and_then(Value::as_str) == Some("Patient")),
+            Some(None) | None => sole(),
         };
         let Some(subject) = subject else {
             return held("missing");
