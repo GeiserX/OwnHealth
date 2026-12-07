@@ -4193,3 +4193,123 @@ async fn a_filtered_document_list_records_only_the_scope_it_used() -> R {
     }
     Ok(())
 }
+
+/// A synthetic document of `doc_type` on Alex's profile, issued by `provider` on `day`.
+async fn issued_document(b: &Bg, doc_type: &str, provider: &str, day: &str) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, \
+         collected_at, pages) values ($1, $2, $3, 'application/pdf', 1, $4, $5, $6::date, 1) returning id",
+    )
+    .bind(b.env.fam().household_id)
+    .bind(b.alex_id())
+    .bind(format!("synthetic {doc_type} {provider} {day}").into_bytes())
+    .bind(doc_type)
+    .bind(provider)
+    .bind(day)
+    .fetch_one(b.env.pool())
+    .await?)
+}
+
+/// A trend shows a source's label and lab only on the points it draws. A result it leaves out (one in
+/// a minority unit) shows neither, so its genome report records no emergency use; a drawn one does.
+#[tokio::test]
+async fn a_trend_records_emergency_use_only_for_the_points_it_draws() -> R {
+    let mut b = setup().await?;
+    let report = issued_document(&b, "genomics", "GenLab", "2025-09-01").await?;
+    let mut tx = b.env.pool().begin().await?;
+    // (group, day, value, unit, cites the genome report)
+    for (group, day, value, unit, cited) in [
+        ("indice_bg", "2025-09-10", "64", "mg/dL", false),
+        ("indice_bg", "2025-09-11", "66", "mg/dL", false),
+        ("indice_bg", "2025-09-12", "3.5", "mmol/L", true),
+        ("indice_bh", "2025-09-12", "3.5", "mmol/L", true),
+    ] {
+        let mut o = ObservationIn::from_json(json!({
+            "profile_id": b.alex_id(),
+            "category": "vital-signs",
+            "printed_name": "Indice X",
+            "printed_value": value,
+            "printed_unit": unit,
+            "value_num": value,
+            "alias_group": group,
+            "unit_ucum": unit,
+            "derivation_version": "test",
+            "effective_at": format!("{day}T08:00:00+00:00"),
+            "sensitivity": [],
+        }))?;
+        let src = if cited {
+            o.document_id = Some(report);
+            let mut src = SrcIn::new("document_region");
+            src.profile_id = Some(b.alex_id());
+            src.document_id = Some(report);
+            src.page_no = Some(1);
+            src.bbox = Some([10.0, 20.0, 30.0, 40.0]);
+            src.label = Some(format!("GenLab · {day} · p1"));
+            src.actor_kind = "system".into();
+            SrcRef::New(src)
+        } else {
+            SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))))
+        };
+        commit_observation(&mut tx, &o, &src, CommitOptions::new("person")).await?;
+    }
+    tx.commit().await?;
+    b.grant_sam("viewer", &["read:vitals"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:genome"])).await?;
+    let before = b.uses(id).await?;
+    let r = sam.get("/api/profiles/alex/trend?code=indice_bg&window=all").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let printed: Vec<&str> = r.json["points"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["printed"].as_str())
+        .collect();
+    assert_eq!(printed, ["64 mg/dL", "66 mg/dL"], "{:?}", r.json);
+    assert!(!r.json.to_string().contains("GenLab"), "{:?}", r.json);
+    assert_eq!(b.uses(id).await?, before, "a point left out recorded emergency use");
+    // the control: a drawn point that cites the report shows its label, and records the use
+    let r = sam.get("/api/profiles/alex/trend?code=indice_bh&window=all").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(
+        r.json["points"][0]["src_label"],
+        json!("GenLab · 2025-09-12 · p1"),
+        "{:?}",
+        r.json
+    );
+    assert_eq!(b.uses(id).await?, before + 1, "a drawn point recorded no emergency use");
+    Ok(())
+}
+
+/// The timeline names a draw's lab (its report's issuer) only on the events it returns. A draw outside
+/// the from/to window shows no provider, so a report opened through emergency access records no use;
+/// the same draw inside the window does.
+#[tokio::test]
+async fn a_timeline_records_emergency_use_only_for_the_events_it_returns() -> R {
+    let mut b = setup().await?;
+    let letter = issued_document(&b, "discharge", "Hospital Norte", "2025-09-14").await?;
+    let mut o = lab(b.alex_id(), "111", false)?;
+    o.document_id = Some(letter);
+    let mut tx = b.env.pool().begin().await?;
+    let src = SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))));
+    commit_observation(&mut tx, &o, &src, CommitOptions::new("person")).await?;
+    tx.commit().await?;
+    b.grant_sam("viewer", &["read:labs"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let before = b.uses(id).await?;
+    let r = sam.get("/api/profiles/alex/timeline?types=lab&from=2026-01-01").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["events"], json!([]), "{:?}", r.json);
+    assert_eq!(b.uses(id).await?, before, "an event left out recorded emergency use");
+    // the control: the draw inside the window names its lab, and records the use
+    let r = sam.get("/api/profiles/alex/timeline?types=lab").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["events"][0]["provider"], json!("Hospital Norte"), "{:?}", r.json);
+    assert_eq!(
+        b.uses(id).await?,
+        before + 1,
+        "a returned event recorded no emergency use"
+    );
+    Ok(())
+}

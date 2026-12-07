@@ -80,7 +80,10 @@ pub static SPEC: ToolSpec = ToolSpec {
 pub async fn status_data(call: &mut Call<'_>) -> ToolResult<(Map<String, Value>, Map<String, Value>)> {
     let pid = call.profile_id()?;
     let body = call.svc.build_state(&mut *call.conn, pid, call.as_of.day).await?;
-    let rendered = call.svc.render(&body, &call.lang, &call.units, &call.mode)?;
+    // a pending or corrected row's group shows its lab as the token may see it, as every read of it does
+    let perm = call.perm()?.clone();
+    let groups = ownhealth_rules::groups_of(&mut *call.conn, &perm, pid, &body, None).await?;
+    let rendered = call.svc.render(&body, &call.lang, &call.units, &call.mode, &groups)?;
     let mut rendered = match rendered {
         Value::Object(mut m) => match m.shift_remove("data") {
             Some(Value::Object(d)) => d,

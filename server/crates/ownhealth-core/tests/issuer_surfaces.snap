@@ -23,14 +23,16 @@ for k in ["doc_type", "provider_name", "collected_at", "pages", "status"] {
 "label": with_texts(json!({}), "", Some(&rel.names())),
 
 == ownhealth-api/src/routes/observations.rs
--- the source label comes from labels(), which goes through issuer::src_labels
-"src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
-"src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
-"src_label": src.get(&r.src_id).cloned().unwrap_or(Value::Null),
--- lab_shown goes through DocIssuer::shown
-"lab": lab_shown(&labs, &perm, r),
-"lab": lab_shown(&labs, &perm, r),
-"lab": lab_shown(&labs, &perm, r),
+-- the source label and lab come from Shown, built from the returned rows through issuer::src_labels and DocIssuer::shown
+"src_label": issuers.src_label(r),
+"lab": issuers.lab(&perm, r),
+point.insert("lab".into(), issuers.lab(&perm, r));
+point.insert("src_label".into(), issuers.src_label(r));
+-- a trend point's lab and source label start empty; Shown fills them once the points are chosen
+"lab": Value::Null,
+"lab": Value::Null,
+"src_label": Value::Null,
+"src_label": Value::Null,
 -- the raw lab only keys the method-change comparison; it is never shown
 let lab = r.document_id.and_then(|d| labs_before.get(&d)).and_then(DocIssuer::raw);
 let lab = r.document_id.and_then(|d| labs.get(&d)).and_then(DocIssuer::raw);
@@ -50,7 +52,7 @@ json!({"id": alias_id, "alias_group": alias_group, "rederived": changed}),
 ("provider_name", OptStr, false),
 -- the record kind's own label field
 .unwrap_or("label")
--- alias_group is set above through issuer::group_shown
+-- alias_group is set above through issuer::shown_groups and GroupsShown::group_shown
 "alias_group": alias_group,
 
 == ownhealth-api/src/routes/shc.rs
@@ -59,7 +61,7 @@ json!({"host": link.host, "label": link.label, "expires": link.exp, "passcode": 
 
 == ownhealth-api/src/routes/timeline.rs
 -- the lab event type and its scope
-"lab",
+let mut e = event(day(&r, "day")?, "lab", title, Some(detail), text(&r, "src")?, None);
 "lab" => "read:labs",
 "lab",
 if want.contains("lab") {
@@ -67,6 +69,8 @@ if want.contains("lab") {
 "provider": provider,
 "select e.class, e.provider_name, e.reason_text, coalesce(e.period_start, e.effective_at)::date as day, \
 let provider = text(&r, "provider_name")?;
+-- a document's issuer, shown through DocIssuer::shown in show_issuers, on the returned events only
+e.json["provider"] = json!(provider);
 -- the source label comes from shown_labels(), which goes through issuer::src_labels; a visit event has none
 "src_label": null,
 "src_label": src_label,
@@ -218,7 +222,7 @@ let Some(source) = ownhealth_core::provenance::resolve_src(&mut *conn, id).await
 .filter(|category| matches!(*category, "lab" | "vital" | "wearable"))
 
 == ownhealth-mcp/src/tools/observations.rs
--- group comes from shown_group, which goes through issuer::group_shown
+-- group comes from RowView::groups, built by issuer::shown_groups, through GroupsShown::group_shown
 insert_some(&mut out, "group", json!(group));
 -- lab comes from DocIssuer::shown, or a row of a draw whose lab already went through it
 insert_some(&mut out, "lab", lab);
@@ -268,7 +272,8 @@ use ownhealth_core::provenance::{FACT_TABLES, ResolvedSrc, SUPERSEDABLE_FACT_TAB
 let Some(resolved) = resolve_src(&mut *conn, src_id).await? else {
 let provider = match d.get("provider_name") {
 "provider": provider,
--- the alias group goes through issuer::group_shown on the next line
+-- the alias group goes through issuer::shown_groups and GroupsShown::group_shown below
+let group = r.get("alias_group").and_then(Value::as_str);
 "alias_group": match r.get("alias_group") {
 -- the extractor goes through issuer::parser_shown
 sqlx::query_as("select extractor, extractor_version, engine from extraction_run where id = $1")
@@ -348,7 +353,7 @@ let group = item.get("lab").map(text).unwrap_or_default();
 -- marks a change of lab on a series; never shown
 cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, d.provider_name as lab \
 lab: r.try_get("lab")?,
--- the raw group of a pending or corrected row; rendering.rs names it through issuer::group_shown
+-- the raw group of a pending or corrected row; rendering.rs names it through GroupsShown::group_shown (groups_of)
 .map(|(g, at, src)| json!({"group": g, "date": iso(at.date_naive()), "src": src}))
 "group": g, "value": value, "unit": unit, "date": iso(at.date_naive()), "status": status,
 -- series keys: only pack markers and pack rules emit a group, so an unmapped group keys a series nothing emits
@@ -409,9 +414,10 @@ let group = it.get("group").map(text).unwrap_or_default();
 .filter(|i| i["area"] != "lab" && i["area"] != "document" && visible(i, scopes))
 
 == ownhealth-rules/src/rendering.rs
--- group_name goes through issuer::group_shown
+-- group_name goes through GroupsShown::group_shown, built by groups_of through issuer::shown_groups
 "name": group_name(s(p, "group").unwrap_or_default()),
 group_name(s(c, "group").unwrap_or_default()),
+.filter_map(|m| s(m, "group"))
 -- flag, stale and never-measured groups are marker keys of the rule pack
 let group = s(f, "group").unwrap_or_default();
 let name = pack.name(s(st, "group").unwrap_or_default(), lang);

@@ -1266,3 +1266,182 @@ async fn a_lang_outside_the_registry_is_refused_and_an_empty_one_reads_the_defau
     }
     Ok(())
 }
+
+/// A merged series (`name@provider`) draws the groups behind it. Each point carries its own group's
+/// status on its day, as that group's own trend shows it, never the status of another group that has
+/// a result on the same day.
+#[tokio::test]
+async fn a_merged_series_gives_each_point_its_own_groups_status() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, value, flag) in [("LabA", "150", Some("H")), ("LabB", "60", None)] {
+        let label = format!("{provider} · 2026-03-10 · p1");
+        let group = format!("indice_s@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            10,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some("mg/dL".into());
+                o.unit_ucum = Some("mg/dL".into());
+                o.printed_ref_range = Some("50 - 100".into());
+                o.ref_low = "50".parse().ok();
+                o.ref_high = "100".parse().ok();
+                o.interpretation = flag.map(String::from);
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    // each group's own status, from its owner, who opens each lab's group by its name
+    let mut own = std::collections::HashMap::new();
+    for slug in ["laba", "labb"] {
+        let (s, t) = get(
+            &a,
+            "alex",
+            &format!("/profiles/alex/trend?window=all&code=indice_s@{slug}"),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{t}");
+        let p = &t["points"][0];
+        own.insert(p["value"].to_string(), p["status"].clone());
+    }
+    assert_ne!(own.get("150.0"), own.get("60.0"), "the two groups must differ: {own:?}");
+    let (s, merged) = get(&a, "sam", "/profiles/alex/trend?window=all&code=indice_s@provider").await?;
+    assert_eq!(s, StatusCode::OK, "{merged}");
+    let points = merged["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{merged}");
+    for p in &points {
+        assert_eq!(Some(&p["status"]), own.get(&p["value"].to_string()), "{merged}");
+    }
+    Ok(())
+}
+
+/// A row whose unit the normalizer could not read keeps the unit as printed. Two such units are two
+/// units, not one: a merged series keeps the most common one and skips the other, never drawing both
+/// on one axis, as it does for two units it can read.
+#[tokio::test]
+async fn printed_units_the_normalizer_could_not_read_stay_apart() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day, value, unit) in [
+        ("LabA", 10, "50", "u-alfa"),
+        ("LabA", 11, "52", "u-alfa"),
+        ("LabB", 12, "2.5", "u-beta"),
+    ] {
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("indice_u@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some(unit.into());
+                o.unit_ucum = None;
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, trend) = get(
+        &a,
+        "sam",
+        "/profiles/alex/trend?window=all&lang=en&code=indice_u@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["unit"], json!("u-alfa"), "{trend}");
+    let points = trend["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{trend}");
+    assert!(points.iter().all(|p| p["unit"] == json!("u-alfa")), "{trend}");
+    assert!(
+        trend["limitations"].as_array().is_some_and(|l| l
+            .iter()
+            .any(|x| x.as_str().is_some_and(|x| x.contains("does not convert to u-alfa")))),
+        "{trend}"
+    );
+    // the change is not computed across the two units
+    assert_eq!(trend["stats"]["last_vs_previous_pct"], json!(4.0), "{trend}");
+    Ok(())
+}
+
+/// One group can stand on reports of different kinds: `pulso_m@labnorte` on a lab report and on a
+/// discharge letter. A reader who may open the letter but not lab reports sees the group's lab hidden
+/// on every row, by the rule that also opens a group by name, so each name it is shown opens the
+/// series again and no row names a lab the rest of the answer hides.
+#[tokio::test]
+async fn every_row_shows_its_group_by_the_rule_that_reopens_it() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    cited_vital(
+        &mut tx,
+        &a,
+        Some("lab_report"),
+        "LabNorte",
+        "document_region",
+        "LabNorte · 2026-03-10 · p1",
+        "pulso_m@labnorte",
+        10,
+    )
+    .await?;
+    cited_vital(
+        &mut tx,
+        &a,
+        Some("discharge"),
+        "Hospital Norte",
+        "document_region",
+        "Hospital Norte · 2026-03-11 · p1",
+        "pulso_m@labnorte",
+        11,
+    )
+    .await?;
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals", "read:records"]).await?;
+    tx.commit().await?;
+    let (s, list) = get(&a, "sam", "/profiles/alex/observations?category=vital-signs").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 2, "{list}");
+    assert!(!list.to_string().to_lowercase().contains("labnorte"), "{list}");
+    for item in &items {
+        let group = item["alias_group"].as_str().unwrap_or_default();
+        let (s, again) = get(&a, "sam", &format!("/profiles/alex/observations?alias_group={group}")).await?;
+        assert_eq!(s, StatusCode::OK, "{again}");
+        assert_eq!(
+            again["items"].as_array().map_or(0, Vec::len),
+            2,
+            "{group} does not open: {again}"
+        );
+    }
+    // the owner, who may open lab reports, sees the lab on both rows
+    let (_, own) = get(&a, "alex", "/profiles/alex/observations?category=vital-signs").await?;
+    let groups: Vec<&Value> = own["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| &i["alias_group"])
+        .collect();
+    assert_eq!(groups, [&json!("pulso_m@labnorte"); 2], "{own}");
+    Ok(())
+}
