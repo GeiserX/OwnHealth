@@ -66,7 +66,7 @@ async fn row(c: &mut PgConnection, f: &Family, day: &str, name: &str, value: &st
             printed_unit: Some(unit),
             printed_range: Some(rng),
             printed_flag: None,
-            effective_at: when.fixed_offset(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(when.fixed_offset()),
             lang: "es",
             specimen: None,
             provider: None,
@@ -325,7 +325,7 @@ async fn lab_row_in(c: &mut PgConnection, f: &Family, lab: &str, day: &str, valu
             printed_unit: unit,
             printed_range: Some("< 130"),
             printed_flag: None,
-            effective_at: when.fixed_offset(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(when.fixed_offset()),
             lang: "es",
             specimen: None,
             provider: None,
@@ -368,11 +368,12 @@ async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
                 printed_unit: Some("/min"),
                 printed_range: None,
                 printed_flag: None,
-                effective_at: Utc
-                    .with_ymd_and_hms(2026, 3, day, 8, 0, 0)
-                    .single()
-                    .ok_or_else(|| anyhow::anyhow!("date"))?
-                    .fixed_offset(),
+                timing: ownhealth_core::observations::EffectiveTiming::exact(
+                    Utc.with_ymd_and_hms(2026, 3, day, 8, 0, 0)
+                        .single()
+                        .ok_or_else(|| anyhow::anyhow!("date"))?
+                        .fixed_offset(),
+                ),
                 lang: "es",
                 specimen: None,
                 provider: None,
@@ -458,11 +459,12 @@ async fn a_vitals_reader_learns_no_lab_from_labels_groups_or_sources() -> R {
             printed_unit: Some("/min"),
             printed_range: None,
             printed_flag: None,
-            effective_at: Utc
-                .with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
-                .single()
-                .ok_or_else(|| anyhow::anyhow!("date"))?
-                .fixed_offset(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(
+                Utc.with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
+                    .single()
+                    .ok_or_else(|| anyhow::anyhow!("date"))?
+                    .fixed_offset(),
+            ),
             lang: "es",
             specimen: None,
             provider: None,
@@ -582,11 +584,12 @@ async fn cited_row(
             printed_unit: Some("/min"),
             printed_range: None,
             printed_flag: None,
-            effective_at: Utc
-                .with_ymd_and_hms(2026, 3, day, 8, 0, 0)
-                .single()
-                .ok_or_else(|| anyhow::anyhow!("date"))?
-                .fixed_offset(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(
+                Utc.with_ymd_and_hms(2026, 3, day, 8, 0, 0)
+                    .single()
+                    .ok_or_else(|| anyhow::anyhow!("date"))?
+                    .fixed_offset(),
+            ),
             lang: "es",
             specimen: None,
             provider: None,

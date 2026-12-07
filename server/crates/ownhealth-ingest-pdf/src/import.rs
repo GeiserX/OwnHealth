@@ -434,7 +434,7 @@ async fn import_inner(
             printed_unit: Some(row.text("unit")).filter(|s| !s.is_empty()),
             printed_range: Some(row.text("ref_range")).filter(|s| !s.is_empty()),
             printed_flag: Some(row.text("flag")).filter(|s| !s.is_empty()),
-            effective_at,
+            timing: ownhealth_core::observations::EffectiveTiming::unspecified(effective_at),
             lang: locale,
             specimen: row.specimen.as_deref(),
             provider: provider.as_deref(),

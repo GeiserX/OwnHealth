@@ -44,8 +44,9 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, ResolvedRange, add_alias, age_at, has_fhir_bounds, judging_range, normalize_correction, normalize_pdf_row,
-    normalize_row, range_language, rederive, register, report_provider, resolve_stored_range, stored_numeric_range,
+    AliasIn, JudgingContext, RangeOutcome, ResolvedRange, add_alias, age_at, has_fhir_bounds, known_sex,
+    normalize_correction, normalize_pdf_row, normalize_row, range_language, rederive, register, report_provider,
+    resolve_stored_range,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
@@ -165,7 +166,9 @@ pub struct RowIn<'a> {
     pub printed_unit: Option<&'a str>,
     pub printed_range: Option<&'a str>,
     pub printed_flag: Option<&'a str>,
-    pub effective_at: chrono::DateTime<chrono::FixedOffset>,
+    /// When the result was taken, exactly as the writer will store it: its reference band is
+    /// judged on this timing's calendar date. Importers commit `EffectiveTiming::unspecified`.
+    pub timing: ownhealth_core::observations::EffectiveTiming,
     pub lang: &'a str,
     pub specimen: Option<&'a str>,
     pub provider: Option<&'a str>,

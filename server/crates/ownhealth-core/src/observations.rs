@@ -65,6 +65,79 @@ impl EffectivePrecision {
     }
 }
 
+/// When a fact happened, exactly as a writer will store it: the instant with its offset, the
+/// precision, and for a date-only row the calendar date. `commit_observation` derives the stored
+/// `effective_date` from this value, and the normalizer judges reference bands on
+/// [`EffectiveTiming::calendar_date`], so a writer that holds one timing cannot judge one date and
+/// store another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveTiming {
+    at: DateTime<FixedOffset>,
+    precision: EffectivePrecision,
+    date: Option<NaiveDate>,
+}
+
+impl EffectiveTiming {
+    /// An exact instant: the stored date is the calendar date at the instant's own offset.
+    pub fn exact(at: DateTime<FixedOffset>) -> Self {
+        EffectiveTiming {
+            at,
+            precision: EffectivePrecision::Exact,
+            date: None,
+        }
+    }
+
+    /// A calendar date only, kept at `at` (writers use noon UTC of the date).
+    pub fn date_only(at: DateTime<FixedOffset>, date: NaiveDate) -> Self {
+        EffectiveTiming {
+            at,
+            precision: EffectivePrecision::Date,
+            date: Some(date),
+        }
+    }
+
+    /// Legacy and import precision: no calendar date is stored, so readers use the UTC date.
+    pub fn unspecified(at: DateTime<FixedOffset>) -> Self {
+        EffectiveTiming {
+            at,
+            precision: EffectivePrecision::Unspecified,
+            date: None,
+        }
+    }
+
+    /// `at` with `precision`; a date-only timing keeps the calendar date of `at` at its offset.
+    pub fn new(at: DateTime<FixedOffset>, precision: EffectivePrecision) -> Self {
+        match precision {
+            EffectivePrecision::Exact => Self::exact(at),
+            EffectivePrecision::Date => Self::date_only(at, at.date_naive()),
+            EffectivePrecision::Unspecified => Self::unspecified(at),
+        }
+    }
+
+    pub fn at(&self) -> DateTime<FixedOffset> {
+        self.at
+    }
+
+    pub fn precision(&self) -> EffectivePrecision {
+        self.precision
+    }
+
+    /// The `effective_date` column a commit with this timing writes.
+    pub fn stored_date(&self) -> Option<NaiveDate> {
+        match self.precision {
+            EffectivePrecision::Date => Some(self.date.unwrap_or_else(|| self.at.date_naive())),
+            EffectivePrecision::Exact => Some(self.at.date_naive()),
+            EffectivePrecision::Unspecified => None,
+        }
+    }
+
+    /// The calendar date every reader sees once this timing is stored (`Observation::local_date`).
+    pub fn calendar_date(&self) -> NaiveDate {
+        self.stored_date()
+            .unwrap_or_else(|| self.at.with_timezone(&Utc).date_naive())
+    }
+}
+
 fn laboratory() -> String {
     "laboratory".into()
 }
@@ -309,6 +382,27 @@ impl Observation {
         }
     }
 
+    /// This row's timing exactly as stored, so re-committing it keeps instant, offset and date.
+    pub fn timing(&self) -> EffectiveTiming {
+        let at = self.preserved_effective_at();
+        match self.precision() {
+            EffectivePrecision::Date => EffectiveTiming::date_only(at, self.local_date()),
+            EffectivePrecision::Exact => EffectiveTiming::exact(at),
+            EffectivePrecision::Unspecified => EffectiveTiming::unspecified(at),
+        }
+    }
+
+    /// The timing a correction stores when it keeps this row's precision and moves it to `at`. The
+    /// row's own instant keeps its stored date; any other instant is a new date.
+    pub fn timing_at(&self, at: DateTime<FixedOffset>) -> EffectiveTiming {
+        let own = self.preserved_effective_at();
+        if at == own && at.offset() == own.offset() {
+            self.timing()
+        } else {
+            EffectiveTiming::new(at, self.precision())
+        }
+    }
+
     /// Distinct deduplication key separating date-only, exact-time, and unspecified records.
     pub fn dedup_key(&self) -> &str {
         &self.effective_dedup_key
@@ -339,6 +433,16 @@ impl<'a> CommitOptions<'a> {
             effective_date: None,
         }
     }
+
+    /// Store `timing`'s precision and calendar date. The observation's `effective_at` must be
+    /// `timing.at()`; writers that judged a range with `timing` commit with this.
+    pub fn with_timing(self, timing: &EffectiveTiming) -> Self {
+        CommitOptions {
+            effective_precision: timing.precision,
+            effective_date: timing.date,
+            ..self
+        }
+    }
 }
 
 /// Insert one observation with its provenance. Use `supersede_observation` for corrections.
@@ -358,11 +462,16 @@ pub async fn commit_observation(
     if opts.status != "current" && opts.status != "provisional" {
         return Err(Error::Invalid(format!("status: unknown value {:?}", opts.status)));
     }
-    let (effective_date, effective_offset_minutes) = match opts.effective_precision {
-        EffectivePrecision::Date => (
-            Some(opts.effective_date.unwrap_or_else(|| obs.effective_at.date_naive())),
-            None,
-        ),
+    let timing = EffectiveTiming {
+        at: obs.effective_at,
+        precision: opts.effective_precision,
+        date: opts
+            .effective_date
+            .filter(|_| opts.effective_precision == EffectivePrecision::Date),
+    };
+    let effective_date = timing.stored_date();
+    let effective_offset_minutes = match opts.effective_precision {
+        EffectivePrecision::Date | EffectivePrecision::Unspecified => None,
         EffectivePrecision::Exact => {
             let offset_secs = obs.effective_at.offset().local_minus_utc();
             if offset_secs % 60 != 0 {
@@ -376,9 +485,8 @@ pub async fn commit_observation(
                     "effective_at offset must be between -14:00 and +14:00".into(),
                 ));
             }
-            (Some(obs.effective_at.date_naive()), Some(mins as i16))
+            Some(mins as i16)
         }
-        EffectivePrecision::Unspecified => (None, None),
     };
     let src = match src {
         SrcRef::New(s) if s.profile_id.is_none() => SrcRef::New(crate::provenance::SrcIn {
@@ -530,6 +638,8 @@ pub async fn supersede_observation_with_options(
 
 /// Save a human or reviewed correction of a normalized measurement. Keep the original
 /// import and sensitivity attached even when the replacement has its own author and source.
+/// `timing` is the one the replacement was judged with; it is stored as given, so an explicit
+/// corrected date always wins and a caller that keeps the old date passes `previous.timing()`.
 pub async fn correct_observation(
     conn: &mut PgConnection,
     previous: &Observation,
@@ -537,18 +647,15 @@ pub async fn correct_observation(
     source: &SrcRef,
     reason: &str,
     reviewer: Uuid,
-    precision: EffectivePrecision,
+    timing: &EffectiveTiming,
 ) -> Result<Committed> {
+    replacement.effective_at = timing.at;
     replacement.document_id = previous.document_id;
     replacement.candidate_row_id = previous.candidate_row_id;
     replacement.report_key.clone_from(&previous.report_key);
     replacement.source_kind.clone_from(&previous.source_kind);
     replacement.sensitivity.clone_from(&previous.sensitivity);
 
-    let preserved_date = (precision == EffectivePrecision::Date
-        && replacement.effective_at == previous.effective_at.fixed_offset())
-    .then_some(previous.effective_date)
-    .flatten();
     let mut tx = sqlx::Connection::begin(conn).await?;
     let saved = supersede_observation_with_options(
         &mut tx,
@@ -558,10 +665,9 @@ pub async fn correct_observation(
         reason,
         &CommitOptions {
             reviewed_by: Some(reviewer),
-            effective_precision: precision,
-            effective_date: preserved_date,
             ..CommitOptions::new("person")
-        },
+        }
+        .with_timing(timing),
     )
     .await?;
     if previous.document_id.is_some() || !matches!(previous.source_kind.as_str(), "self_reported" | "agent_written") {

@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, Utc};
 use ownhealth_core::observations::{
-    CommitOptions, Committed, Observation, ObservationIn, commit_observation, correct_observation,
+    CommitOptions, Committed, EffectiveTiming, Observation, ObservationIn, commit_observation, correct_observation,
     get_observation_for_profile,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -48,7 +48,8 @@ pub struct ManualBuildIn<'a> {
     pub ref_low: Option<Decimal>,
     pub ref_high: Option<Decimal>,
     pub ref_text: Option<&'a str>,
-    pub effective_at: DateTime<FixedOffset>,
+    /// When the value was taken, exactly as it will be committed: the range is judged on its date.
+    pub timing: EffectiveTiming,
     pub category: Option<&'a str>,
     pub loinc: Option<&'a str>,
     pub value_code: Option<&'a str>,
@@ -215,7 +216,7 @@ pub async fn prepare_manual_observation(
     conn: &mut PgConnection,
     input: &ManualBuildIn<'_>,
 ) -> Result<PreparedManualObservation> {
-    if let Some(why) = future(input.effective_at, Utc::now()) {
+    if let Some(why) = future(input.timing.at(), Utc::now()) {
         return Err(Error::Invalid(why.into()));
     }
     let parsed_value = if input.value_code.is_none() {
@@ -277,6 +278,7 @@ pub async fn prepare_manual_observation(
             .fetch_optional(&mut *conn)
             .await?
             .unwrap_or_default();
+    let ctx = normalize::JudgingContext::new(input.timing, sex.as_deref(), birth_date);
 
     // Corrections without an explicit range keep the previous printed range and stored numeric bounds.
     let (effective_range, printed_range, stored_low, stored_high, stored_applies, warnings) = if let Some(rt) = ref_text
@@ -318,16 +320,14 @@ pub async fn prepare_manual_observation(
         let pr = prev.printed_ref_range.clone();
         let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
         let received_bounds = normalize::has_fhir_bounds(&mut *conn, prev.id).await?;
-        let age = normalize::age_at(birth_date, input.effective_at.date_naive());
-        let resolved = normalize::resolve_stored_range(prev, range_lang, unit, sex.as_deref(), age, received_bounds)?;
-        let warnings = resolved.check.into_iter().filter(|c| !c.ok).collect();
+        let resolved = normalize::resolve_stored_range(prev, range_lang, unit, &ctx, received_bounds)?;
         (
-            resolved.range,
+            resolved.range().cloned(),
             pr,
-            resolved.ref_low,
-            resolved.ref_high,
-            resolved.ref_applies,
-            warnings,
+            resolved.ref_low(),
+            resolved.ref_high(),
+            resolved.ref_applies(),
+            resolved.warnings(),
         )
     } else {
         (None, None, None, None, None, Vec::new())
@@ -410,7 +410,7 @@ pub async fn prepare_manual_observation(
         unit_canonical: None,
         interpretation: derived.interpretation,
         derivation_version: String::new(),
-        effective_at: input.effective_at,
+        effective_at: input.timing.at(),
         // a correction stays on the report it corrects, with its sensitivity, as correct_observation
         // keeps them: rederive reads the range in that report's language
         document_id: input.previous.and_then(|p| p.document_id),
@@ -460,6 +460,11 @@ pub async fn add_manual_observation_with_warnings(
     } else {
         None
     };
+    // a correction keeps the corrected row's precision; a new entry is stored without one
+    let timing = previous.as_ref().map_or_else(
+        || EffectiveTiming::unspecified(m.effective_at),
+        |old| old.timing_at(m.effective_at),
+    );
     let prepared = prepare_manual_observation(
         conn,
         &ManualBuildIn {
@@ -472,7 +477,7 @@ pub async fn add_manual_observation_with_warnings(
             ref_low: None,
             ref_high: None,
             ref_text: None,
-            effective_at: m.effective_at,
+            timing,
             category: m.category,
             loinc: m.loinc,
             value_code: m.value_code,
@@ -490,7 +495,7 @@ pub async fn add_manual_observation_with_warnings(
     let committed = match &previous {
         Some(old) => {
             let reason = m.reason.filter(|r| !r.is_empty()).unwrap_or("corrected");
-            correct_observation(&mut *conn, old, obs, &src, reason, m.user_id, old.precision()).await?
+            correct_observation(&mut *conn, old, obs, &src, reason, m.user_id, &timing).await?
         }
         None => {
             commit_observation(
@@ -500,7 +505,8 @@ pub async fn add_manual_observation_with_warnings(
                 CommitOptions {
                     reviewed_by: Some(m.user_id),
                     ..CommitOptions::new("person")
-                },
+                }
+                .with_timing(&timing),
             )
             .await?
         }

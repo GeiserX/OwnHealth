@@ -284,7 +284,7 @@ async fn medication_label_added_after_the_cursor_is_absent_from_its_page() -> R 
 
 #[tokio::test]
 async fn accepted_browser_corrections_keep_the_documentless_provider() -> R {
-    use ownhealth_core::observations::{EffectivePrecision, correct_observation, get_observation};
+    use ownhealth_core::observations::{EffectiveTiming, correct_observation, get_observation};
     let w = world().await?;
     let plain = w.tok_scopes(scopes(&["read:wearables", "write:propose"])).await?;
     let mcp = w.connect(&plain).await?;
@@ -307,6 +307,7 @@ async fn accepted_browser_corrections_keep_the_documentless_provider() -> R {
     let previous = get_observation(&mut conn, original.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("seed"))?;
+    let timing = EffectiveTiming::unspecified(seed.effective_at);
     let replacement = correct_observation(
         &mut conn,
         &previous,
@@ -314,7 +315,7 @@ async fn accepted_browser_corrections_keep_the_documentless_provider() -> R {
         &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
         "Synthetic browser correction",
         w.user("alex"),
-        EffectivePrecision::Unspecified,
+        &timing,
     )
     .await?;
     let page = mcp
@@ -2048,6 +2049,151 @@ async fn correcting_a_date_only_observation_without_timing_keeps_local_date() ->
     assert_eq!(saved.precision(), EffectivePrecision::Date);
     assert_eq!(saved.effective_date, chrono::NaiveDate::from_ymd_opt(2026, 12, 7));
     assert_eq!(saved.effective_at, at.with_timezone(&chrono::Utc));
+    Ok(())
+}
+
+/// A lab row of profile alex with a printed range, stored with the given timing.
+async fn banded_row(
+    w: &World,
+    name: &str,
+    range: &str,
+    value: i64,
+    (ref_high, applies): (Option<i64>, Option<Value>),
+    at: &str,
+    date: Option<&str>,
+) -> anyhow::Result<Uuid> {
+    use ownhealth_core::observations::{CommitOptions, EffectivePrecision, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let mut conn = w.conn().await?;
+    Ok(commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: w.pid("alex"),
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: name.into(),
+            printed_value: value.to_string(),
+            printed_unit: Some("mg/dL".into()),
+            printed_ref_range: Some(range.into()),
+            printed_flag: None,
+            value_num: Some(value.into()),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: ref_high.map(Into::into),
+            ref_applies: applies,
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_banded".into(),
+            unit_ucum: Some("mg/dL".into()),
+            value_canonical: Some(value.into()),
+            unit_canonical: Some("mg/dL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "v".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339(at)?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(w.user("alex")))),
+        CommitOptions {
+            effective_precision: if date.is_some() {
+                EffectivePrecision::Date
+            } else {
+                EffectivePrecision::Exact
+            },
+            effective_date: date.map(str::parse).transpose()?,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?
+    .id)
+}
+
+async fn proposal_checks(w: &World, queued: &Value) -> anyhow::Result<Vec<Value>> {
+    let id: Uuid = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal_id: {queued}"))?
+        .parse()?;
+    let payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+        .bind(id)
+        .fetch_one(&mut *w.conn().await?)
+        .await?;
+    Ok(payload["checks"].as_array().cloned().unwrap_or_default())
+}
+
+#[tokio::test]
+async fn a_value_correction_picks_the_band_of_the_stored_local_date() -> R {
+    use ownhealth_core::observations::get_observation;
+
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mcp = w.connect(&w.tok().await?).await?;
+    sqlx::query("update profile set birth_date = '2008-12-07' where id = $1")
+        .bind(pid)
+        .execute(&mut *w.conn().await?)
+        .await?;
+    // a date-only result of the 18th birthday whose stored instant is still 6 December in UTC
+    let id = banded_row(
+        &w,
+        "Synthetic birthday band",
+        "Children: <40; Adults: <80",
+        60,
+        (Some(80), Some(json!({"age_min": 18}))),
+        "2026-12-07T00:30:00+01:00",
+        Some("2026-12-07"),
+    )
+    .await?;
+    let queued = propose_correction(&mcp, id, json!({"value": "61"})).await?.ok();
+    let saved_id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, saved_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("saved"))?;
+    assert_eq!(saved.local_date().to_string(), "2026-12-07");
+    assert_eq!(saved.ref_high, Some(80.into()), "the adult band of the stored date");
+    assert_eq!(saved.ref_applies, Some(json!({"age_min": 18})));
+    assert_eq!(saved.interpretation.as_deref(), Some("N"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_same_day_timing_correction_still_reports_an_unreadable_range() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mcp = w.connect(&w.tok().await?).await?;
+    sqlx::query("update profile set sex_at_birth = null where id = $1")
+        .bind(pid)
+        .execute(&mut *w.conn().await?)
+        .await?;
+    let id = banded_row(
+        &w,
+        "Synthetic sexed same day",
+        "Men: 10 - 20; Women: 15 - 25",
+        18,
+        (Some(20), Some(json!({"sex": "male"}))),
+        "2025-06-15T12:00:00Z",
+        Some("2025-06-15"),
+    )
+    .await?;
+    // the date-only result gets an exact time on the same day: no band applies to an unknown sex
+    let queued = propose_correction(
+        &mcp,
+        id,
+        json!({"timing": {"effective_at": "2025-06-15T09:00:00+00:00"}}),
+    )
+    .await?
+    .ok();
+    let checks = proposal_checks(&w, &queued).await?;
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["code"] == "range_parse" && c["severity"] == "warning"),
+        "same-day timing correction must surface range_parse: {checks:?}"
+    );
     Ok(())
 }
 

@@ -1466,7 +1466,7 @@ async fn copy_citations(c: &mut sqlx::PgConnection, doc: uuid::Uuid) -> anyhow::
 
 #[tokio::test]
 async fn a_copy_cites_the_value_edited_in_review_and_follows_later_corrections() -> anyhow::Result<()> {
-    use ownhealth_core::observations::{EffectivePrecision, ObservationIn, correct_observation, get_observation};
+    use ownhealth_core::observations::{EffectiveTiming, ObservationIn, correct_observation, get_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     let e = env().await?;
     let mut c = e.conn().await?;
@@ -1490,6 +1490,7 @@ async fn a_copy_cites_the_value_edited_in_review_and_follows_later_corrections()
     new.printed_value = "88".into();
     new.value_num = Some(Decimal::from(88));
     new.value_canonical = new.value_num;
+    let timing = EffectiveTiming::unspecified(new.effective_at);
     let current = correct_observation(
         &mut c,
         &previous,
@@ -1497,7 +1498,7 @@ async fn a_copy_cites_the_value_edited_in_review_and_follows_later_corrections()
         &SrcRef::New(SrcIn::manual(Some(user))),
         "Corrected after checking the synthetic report",
         user,
-        EffectivePrecision::Unspecified,
+        &timing,
     )
     .await?;
 

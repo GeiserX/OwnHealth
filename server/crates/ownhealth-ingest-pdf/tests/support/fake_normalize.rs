@@ -191,7 +191,7 @@ pub fn normalize(row: &RowIn<'_>) -> Normalized {
         unit_canonical: ucum,
         interpretation: None,
         derivation_version: VERSION.into(),
-        effective_at: row.effective_at,
+        effective_at: row.timing.at(),
         document_id: None,
         candidate_row_id: None,
         report_key: None,

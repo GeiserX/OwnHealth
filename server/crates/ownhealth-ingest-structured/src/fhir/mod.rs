@@ -1256,7 +1256,7 @@ impl Run<'_> {
                 printed_unit,
                 printed_range: row.printed_ref_range.as_deref(),
                 printed_flag: row.interpretation.as_deref(),
-                effective_at: when,
+                timing: ownhealth_core::observations::EffectiveTiming::unspecified(when),
                 lang,
                 specimen: None,
                 provider: None,

@@ -167,7 +167,7 @@ async fn normalized_as(
         printed_unit: Some(u),
         printed_range: Some(rr),
         printed_flag: None,
-        effective_at: at(day),
+        timing: ownhealth_core::observations::EffectiveTiming::exact(at(day)),
         lang: "es",
         specimen: None,
         provider: None,

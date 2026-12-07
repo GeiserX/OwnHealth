@@ -88,7 +88,7 @@ async fn row_with(
         printed_unit: unit,
         printed_range: rng,
         printed_flag: o.flag,
-        effective_at: when(),
+        timing: ownhealth_core::observations::EffectiveTiming::exact(when()),
         lang: o.lang.unwrap_or("es"),
         specimen: None,
         provider: o.provider,
@@ -112,6 +112,18 @@ async fn row(
     rng: Option<&str>,
 ) -> anyhow::Result<Normalized> {
     row_with(c, f, name, value, Some(unit), rng, Opt::default()).await
+}
+
+/// The judging context of a profile of unknown sex aged `age` on a fixed date-only day.
+fn aged(age: i32) -> ownhealth_normalize::JudgingContext {
+    let on = chrono::NaiveDate::from_ymd_opt(2026, 6, 1).expect("date");
+    let birth = chrono::NaiveDate::from_ymd_opt(2026 - age, 1, 1).expect("birth");
+    let noon = on.and_hms_opt(12, 0, 0).expect("noon").and_utc().fixed_offset();
+    ownhealth_normalize::JudgingContext::new(
+        ownhealth_core::observations::EffectiveTiming::date_only(noon, on),
+        None,
+        Some(birth),
+    )
 }
 
 fn failed(n: &Normalized) -> Vec<String> {
@@ -1255,17 +1267,20 @@ async fn titre_on_shipped_titr_code_is_accepted_without_review() -> R {
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
     let f = family(&mut tx).await?;
-    for (name, lang) in [("ANA titre", "en"), ("Título ANA", "es")] {
+    // the import path's routing inputs for a matched structured row (FHIR import: confidence 1.0)
+    let src = SrcIn::manual(None);
+    // one profile per row, so the second row is not judged a conflict with the first
+    for (name, lang, who) in [("ANA titre", "en", "alex"), ("Título ANA", "es", "sam")] {
         let out = normalize_row(
             &mut tx,
             &RowIn {
-                profile_id: f.profile("alex"),
+                profile_id: f.profile(who),
                 printed_name: name,
                 printed_value: "1/160",
                 printed_unit: None,
                 printed_range: Some("<1/80"),
                 printed_flag: None,
-                effective_at: when(),
+                timing: ownhealth_core::observations::EffectiveTiming::exact(when()),
                 lang,
                 specimen: None,
                 provider: None,
@@ -1287,6 +1302,12 @@ async fn titre_on_shipped_titr_code_is_accepted_without_review() -> R {
             "{name}: titre on Titr LOINC must pass without review: {:?}",
             out.checks
         );
+        let res = route_fact(
+            &mut tx,
+            RouteFact::new(&out.observation, &src, &out.checks, 1.0, "structured_valid", "matched"),
+        )
+        .await?;
+        assert_eq!(res.state, "auto_accepted", "{name}: {:?}", res.reasons);
     }
     assert_eq!(
         ownhealth_normalize::tables::loinc_codes()
@@ -1373,7 +1394,7 @@ async fn repick_missing_sex_keeps_stored_bounds_and_surfaces_check() -> R {
             printed_unit: Some("/uL"),
             printed_range: after.printed_ref_range.as_deref(),
             printed_flag: None,
-            effective_at: when(),
+            timing: ownhealth_core::observations::EffectiveTiming::exact(when()),
             lang: "es",
             specimen: None,
             provider: None,
@@ -1460,7 +1481,9 @@ async fn repick_missing_sex_keeps_stored_bounds_and_surfaces_check() -> R {
             printed_unit: None,
             printed_range: inv_after.printed_ref_range.as_deref(),
             printed_flag: None,
-            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-03T12:00:00Z")?,
+            timing: ownhealth_core::observations::EffectiveTiming::exact(chrono::DateTime::parse_from_rfc3339(
+                "2024-03-03T12:00:00Z",
+            )?),
             lang: "en",
             specimen: None,
             provider: None,
@@ -1636,7 +1659,7 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
             printed_unit: Some("mg/dL"),
             printed_range: Some(printed),
             printed_flag: None,
-            effective_at: eff_17,
+            timing: ownhealth_core::observations::EffectiveTiming::exact(eff_17),
             lang: "es",
             specimen: None,
             provider: None,
@@ -1682,7 +1705,7 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
             printed_unit: Some("mg/dL"),
             printed_range: Some(printed),
             printed_flag: None,
-            effective_at: eff_18,
+            timing: ownhealth_core::observations::EffectiveTiming::exact(eff_18),
             lang: "es",
             specimen: None,
             provider: None,
@@ -1714,26 +1737,26 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
     )
     .await?;
     let prev_back_18 = get_observation(&mut tx, back_18.id).await?.expect("row back at 18");
-    let res_again = resolve_stored_range(&prev_back_18, "es", Some("mg/dL"), None, Some(17), false)?;
-    assert_eq!(res_again.ref_high, Some(Decimal::from(170)), "no one-way ratchet");
-    assert_eq!(res_again.ref_applies, Some(json!({"age_min": 0, "age_max": 17})));
+    let res_again = resolve_stored_range(&prev_back_18, "es", Some("mg/dL"), &aged(17), false)?;
+    assert_eq!(res_again.ref_high(), Some(Decimal::from(170)), "no one-way ratchet");
+    assert_eq!(res_again.ref_applies(), Some(json!({"age_min": 0, "age_max": 17})));
 
     // Negative controls: FHIR received bounds never re-pick; row with no bounds never gains bounds.
-    let res_fhir = resolve_stored_range(&prev_back_18, "es", Some("mg/dL"), None, Some(17), true)?;
+    let res_fhir = resolve_stored_range(&prev_back_18, "es", Some("mg/dL"), &aged(17), true)?;
     assert_eq!(
-        res_fhir.ref_high,
+        res_fhir.ref_high(),
         Some(Decimal::from(200)),
         "FHIR bounds stay untouched"
     );
-    assert_eq!(res_fhir.ref_applies, None);
+    assert_eq!(res_fhir.ref_applies(), None);
 
     let mut no_bounds = prev_back_18.clone();
     no_bounds.ref_low = None;
     no_bounds.ref_high = None;
     no_bounds.ref_applies = None;
-    let res_none = resolve_stored_range(&no_bounds, "es", Some("mg/dL"), None, Some(17), false)?;
-    assert_eq!(res_none.ref_low, None);
-    assert_eq!(res_none.ref_high, None);
+    let res_none = resolve_stored_range(&no_bounds, "es", Some("mg/dL"), &aged(17), false)?;
+    assert_eq!(res_none.ref_low(), None);
+    assert_eq!(res_none.ref_high(), None);
     Ok(())
 }
 
@@ -2104,23 +2127,41 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
     .await?;
     let mut row = get_observation(&mut tx, orig.id).await?.expect("orig");
 
-    // Moving to age 18 picks Adults: Negative as judging range while keeping stored numeric bound 40.
-    let at_18 = resolve_stored_range(&row, "en", Some("U/mL"), None, Some(18), false)?;
-    assert_eq!(
-        at_18.range.as_ref().and_then(|r| r.text_code.as_deref()),
-        Some("negative")
-    );
-    assert_eq!(at_18.ref_high, Some(Decimal::from(40)));
-    assert_eq!(at_18.ref_applies, Some(json!({"age_max": 17})));
+    // At 18 the picked band is the text-only Adults: Negative, which cannot judge the number 50:
+    // the stored numeric bound 40 is kept and is also the range that judges the value.
+    let at_18 = resolve_stored_range(&row, "en", Some("U/mL"), &aged(18), false)?;
+    assert!(matches!(
+        at_18.outcome(),
+        ownhealth_normalize::RangeOutcome::KeptStored(_)
+    ));
+    assert_eq!(at_18.range().and_then(|r| r.high), Some(Decimal::from(40)));
+    assert_eq!(at_18.range().and_then(|r| r.text_code.as_deref()), None);
+    assert_eq!(at_18.ref_high(), Some(Decimal::from(40)));
+    assert_eq!(at_18.ref_applies(), Some(json!({"age_max": 17})));
+
+    // The persisted judgement agrees: rederive at age 18 keeps the bound and the H flag.
+    sqlx::query("update profile set birth_date = '2007-05-10' where id = $1")
+        .bind(pid)
+        .execute(&mut *tx)
+        .await?;
+    ownhealth_normalize::rederive(&mut tx, Some(pid), None).await?;
+    let current: (Option<Decimal>, Option<String>) = sqlx::query_as(
+        "select ref_high, interpretation from observation where profile_id = $1 \
+         and printed_name = 'Synthetic mixed band' and superseded_at is null",
+    )
+    .bind(pid)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(current, (Some(Decimal::from(40)), Some("H".into())));
 
     // Moving back to age 17 still sees the stored numeric bound and restores Children: <40.
-    row.ref_low = at_18.ref_low;
-    row.ref_high = at_18.ref_high;
-    row.ref_applies = at_18.ref_applies;
-    let back_17 = resolve_stored_range(&row, "en", Some("U/mL"), None, Some(17), false)?;
-    assert_eq!(back_17.range.as_ref().and_then(|r| r.high), Some(Decimal::from(40)));
-    assert_eq!(back_17.ref_high, Some(Decimal::from(40)));
-    assert_eq!(back_17.ref_applies, Some(json!({"age_max": 17})));
+    row.ref_low = at_18.ref_low();
+    row.ref_high = at_18.ref_high();
+    row.ref_applies = at_18.ref_applies();
+    let back_17 = resolve_stored_range(&row, "en", Some("U/mL"), &aged(17), false)?;
+    assert_eq!(back_17.range().and_then(|r| r.high), Some(Decimal::from(40)));
+    assert_eq!(back_17.ref_high(), Some(Decimal::from(40)));
+    assert_eq!(back_17.ref_applies(), Some(json!({"age_max": 17})));
     Ok(())
 }
 
@@ -2239,6 +2280,34 @@ async fn parsed_titre_rejects_incompatible_unit_and_accepts_unitless() -> R {
             .iter()
             .any(|c| !c.ok && c.reason.as_deref() == Some("unit_dimension_mismatch")),
         "parsed titre with mg/dL must fail unit_dimension_mismatch: {checks_bad:?}"
+    );
+
+    // mmol/mol has no dimension either, but a substance fraction is never a titre unit
+    let (_d_frac, _r_frac, checks_frac) = derive(
+        None,
+        &DeriveIn {
+            printed_name: "ANA",
+            printed_unit: Some("mmol/mol"),
+            value: None,
+            comparator: None,
+            text_code: None,
+            printed_value: Some("1/160"),
+            range: None,
+            printed_flag: None,
+            lang: "en",
+            specimen: None,
+            method: None,
+            provider: None,
+            loinc: Some("5048-4"),
+            household_id: None,
+        },
+    )
+    .await?;
+    assert!(
+        checks_frac
+            .iter()
+            .any(|c| !c.ok && c.reason.as_deref() == Some("unit_dimension_mismatch")),
+        "parsed titre with mmol/mol must fail unit_dimension_mismatch: {checks_frac:?}"
     );
 
     let (_d_ok, _r_ok, checks_ok) = derive(

@@ -6,7 +6,9 @@ use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::fhir::received_ucum;
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
-use ownhealth_core::observations::{CommitOptions, Observation, ObservationIn, supersede_observation_with_options};
+use ownhealth_core::observations::{
+    CommitOptions, EffectiveTiming, Observation, ObservationIn, supersede_observation_with_options,
+};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -52,6 +54,61 @@ async fn profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<ProfileFac
 pub fn age_at(birth: Option<NaiveDate>, on: NaiveDate) -> Option<i32> {
     let b = birth?;
     Some(on.year() - b.year() - i32::from((on.month(), on.day()) < (b.month(), b.day())))
+}
+
+/// A profile's sex at birth as reference bands read it: `female` or `male`, else unknown. The stored
+/// value `unknown` and a blank are both missing, never a third sex that matches unlabelled bands.
+pub fn known_sex(sex_at_birth: Option<&str>) -> Option<&'static str> {
+    match sex_at_birth.map(str::trim) {
+        Some("female") => Some("female"),
+        Some("male") => Some("male"),
+        _ => None,
+    }
+}
+
+/// Everything a reference band is picked by, derived once from the timing the row will be stored
+/// with: the calendar date readers will see, the known sex, and the age on that date. Fields are
+/// private and the only constructor takes the stored timing, so no writer can judge a result on
+/// one date or sex and store another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JudgingContext {
+    timing: EffectiveTiming,
+    sex: Option<&'static str>,
+    age: Option<i32>,
+}
+
+impl JudgingContext {
+    pub fn new(timing: EffectiveTiming, sex_at_birth: Option<&str>, birth_date: Option<NaiveDate>) -> Self {
+        JudgingContext {
+            timing,
+            sex: known_sex(sex_at_birth),
+            age: age_at(birth_date, timing.calendar_date()),
+        }
+    }
+
+    /// The context for `timing` with the profile's facts read from the database.
+    pub async fn load(conn: &mut PgConnection, profile_id: Uuid, timing: EffectiveTiming) -> Result<Self> {
+        let prof = profile(conn, profile_id).await?;
+        Ok(Self::new(timing, prof.sex_at_birth.as_deref(), prof.birth_date))
+    }
+
+    /// The timing this context was derived from: commit with exactly this.
+    pub fn timing(&self) -> EffectiveTiming {
+        self.timing
+    }
+
+    /// The calendar date the row will be stored on, and judged on.
+    pub fn date(&self) -> NaiveDate {
+        self.timing.calendar_date()
+    }
+
+    pub fn sex(&self) -> Option<&'static str> {
+        self.sex
+    }
+
+    pub fn age(&self) -> Option<i32> {
+        self.age
+    }
 }
 
 /// One printed lab row to an ObservationIn plus every validator result (dimension, plausibility,
@@ -180,8 +237,7 @@ async fn normalize_with_previous(
     }
 
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
-    let on = row.effective_at.date_naive();
-    let age_on = age_at(prof.birth_date, on);
+    let ctx = JudgingContext::new(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date);
     let literal_result = pdf && is_literal_result(row.printed_value);
     let mut resolved_prev: Option<ResolvedRange> = None;
     let mut range: Option<RefRange> = if let Some(old) = previous {
@@ -189,18 +245,11 @@ async fn normalize_with_previous(
         // single resolver used by hand entry and rederive
         let range_lang = range_language(&mut *conn, old.document_id).await?;
         let received_bounds = has_fhir_bounds(&mut *conn, old.id).await?;
-        let res = resolve_stored_range(
-            old,
-            range_lang,
-            row.printed_unit,
-            prof.sex_at_birth.as_deref(),
-            age_on,
-            received_bounds,
-        )?;
-        if let Some(c) = &res.check {
+        let res = resolve_stored_range(old, range_lang, row.printed_unit, &ctx, received_bounds)?;
+        if let Some(c) = res.check() {
             checks.push(c.clone());
         }
-        let r = res.range.clone();
+        let r = res.range().cloned();
         resolved_prev = Some(res);
         r
     } else {
@@ -211,7 +260,7 @@ async fn normalize_with_previous(
         let mut r: Option<RefRange> = if ranges.is_empty() {
             None
         } else {
-            pick_range(&ranges, prof.sex_at_birth.as_deref(), age_on).cloned()
+            pick_range(&ranges, ctx.sex(), ctx.age()).cloned()
         };
         if let Some(pr) = printed_range.filter(|r| !r.trim().is_empty()) {
             if ranges.is_empty() {
@@ -311,7 +360,7 @@ async fn normalize_with_previous(
             row.profile_id,
             &derived,
             &pv,
-            row.effective_at,
+            row.timing.at(),
             row.document_id,
         )
         .await?,
@@ -337,15 +386,15 @@ async fn normalize_with_previous(
         // a correction uses the resolved bounds from the single range resolver: stored hand-typed
         // bounds are kept, while age-banded bounds from printed_ref_range re-pick for the new date
         ref_low: match &resolved_prev {
-            Some(res) => res.ref_low,
+            Some(res) => res.ref_low(),
             None => range.as_ref().and_then(|r| r.low),
         },
         ref_high: match &resolved_prev {
-            Some(res) => res.ref_high,
+            Some(res) => res.ref_high(),
             None => range.as_ref().and_then(|r| r.high),
         },
         ref_applies: match &resolved_prev {
-            Some(res) => res.ref_applies.clone(),
+            Some(res) => res.ref_applies(),
             None => ref_applies,
         },
         specimen: derived.specimen,
@@ -356,7 +405,7 @@ async fn normalize_with_previous(
         unit_canonical: derived.unit_canonical,
         interpretation: derived.interpretation,
         derivation_version: derivation_version(),
-        effective_at: row.effective_at,
+        effective_at: row.timing.at(),
         document_id: None,
         candidate_row_id: None,
         report_key: None,
@@ -552,25 +601,25 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
     };
     text("unit_canonical", &o.unit_canonical, &d.unit_canonical);
     text("interpretation", &o.interpretation, &d.interpretation);
-    if o.ref_low != r.ref_low {
+    if o.ref_low != r.ref_low() {
         out.insert(
             "ref_low".into(),
-            json!([json_of_decimal(o.ref_low), json_of_decimal(r.ref_low)]),
+            json!([json_of_decimal(o.ref_low), json_of_decimal(r.ref_low())]),
         );
     }
-    if o.ref_high != r.ref_high {
+    if o.ref_high != r.ref_high() {
         out.insert(
             "ref_high".into(),
-            json!([json_of_decimal(o.ref_high), json_of_decimal(r.ref_high)]),
+            json!([json_of_decimal(o.ref_high), json_of_decimal(r.ref_high())]),
         );
     }
     let old_applies = o.ref_applies.as_ref().and_then(non_empty_applies);
-    if old_applies != r.ref_applies {
+    if old_applies != r.ref_applies() {
         out.insert(
             "ref_applies".into(),
             json!([
                 old_applies.unwrap_or(Value::Null),
-                r.ref_applies.clone().unwrap_or(Value::Null),
+                r.ref_applies().unwrap_or(Value::Null),
             ]),
         );
     }
@@ -579,18 +628,99 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
 
 /// Single authoritative range resolution for a stored observation, shared by hand-entry
 /// corrections, MCP corrections, and `rederive`.
+///
+/// The fields are private and every constructor derives the stored bounds from the band that
+/// judges the value, so the range a result is judged against always carries exactly the numeric
+/// bounds that are stored with it.
 #[derive(Debug, Clone)]
 pub struct ResolvedRange {
-    /// The effective range used to judge the value.
-    pub range: Option<RefRange>,
+    outcome: RangeOutcome,
+    check: Option<Check>,
+}
+
+/// What the resolver decided for a stored row. Each variant fixes both the range that judges the
+/// value and the bounds that are stored, so the two can never come from different bands, dates or
+/// profiles.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RangeOutcome {
+    /// No band judges the value and no bounds are stored.
+    None,
+    /// A band of the printed range was picked for this profile on the stored date: it judges the
+    /// value, and its bounds and applicability are stored.
+    Band(RefRange),
+    /// The stored numeric bounds are kept and judge the value, read with their printed operator.
+    KeptStored(RefRange),
+    /// A text result judged by the text of the band picked now (`Negative`, a titre cutoff). The
+    /// row's numeric bounds never judge a text result; they are kept as stored.
+    TextBand {
+        band: RefRange,
+        low: Option<Decimal>,
+        high: Option<Decimal>,
+        applies: Option<Value>,
+    },
+    /// The row stores no numeric bounds: the band picked from its printed range judges it, and only
+    /// the band's applicability is stored (an import that stored no bounds never gains them).
+    PrintedBand(RefRange),
+    /// The row stores no numeric bounds and its band's sex or age is now unknown or matches no
+    /// band: its stored applicability stays, and the historical band judges only when it is valid.
+    KeptApplies { applies: Value, band: Option<RefRange> },
+}
+
+impl ResolvedRange {
+    /// The decision, for callers that report which path was taken.
+    pub fn outcome(&self) -> &RangeOutcome {
+        &self.outcome
+    }
+
+    /// The range the value is judged against.
+    pub fn range(&self) -> Option<&RefRange> {
+        match &self.outcome {
+            RangeOutcome::None => None,
+            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) | RangeOutcome::PrintedBand(r) => Some(r),
+            RangeOutcome::TextBand { band, .. } => Some(band),
+            RangeOutcome::KeptApplies { band, .. } => band.as_ref(),
+        }
+    }
+
     /// Numeric lower bound to persist on the replacement row.
-    pub ref_low: Option<Decimal>,
+    pub fn ref_low(&self) -> Option<Decimal> {
+        match &self.outcome {
+            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) => r.low,
+            RangeOutcome::TextBand { low, .. } => *low,
+            RangeOutcome::None | RangeOutcome::PrintedBand(_) | RangeOutcome::KeptApplies { .. } => None,
+        }
+    }
+
     /// Numeric upper bound to persist on the replacement row.
-    pub ref_high: Option<Decimal>,
+    pub fn ref_high(&self) -> Option<Decimal> {
+        match &self.outcome {
+            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) => r.high,
+            RangeOutcome::TextBand { high, .. } => *high,
+            RangeOutcome::None | RangeOutcome::PrintedBand(_) | RangeOutcome::KeptApplies { .. } => None,
+        }
+    }
+
     /// `ref_applies` metadata to persist on the replacement row.
-    pub ref_applies: Option<Value>,
-    /// Range parse check for `normalize_correction` when `printed_ref_range` is non-empty.
-    pub check: Option<Check>,
+    pub fn ref_applies(&self) -> Option<Value> {
+        match &self.outcome {
+            RangeOutcome::None => None,
+            RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) | RangeOutcome::PrintedBand(r) => {
+                non_empty_applies(&r.applies_to)
+            }
+            RangeOutcome::TextBand { applies, .. } => applies.clone(),
+            RangeOutcome::KeptApplies { applies, .. } => Some(applies.clone()),
+        }
+    }
+
+    /// The range check (`range` pass, or a failed `range_parse`) when the row has a printed range.
+    pub fn check(&self) -> Option<&Check> {
+        self.check.as_ref()
+    }
+
+    /// Failed checks only: the non-blocking warnings a correction shows.
+    pub fn warnings(&self) -> Vec<Check> {
+        self.check.iter().filter(|c| !c.ok).cloned().collect()
+    }
 }
 
 /// True when the row's printed range originated from a hand-entry / agent form rather than a
@@ -604,9 +734,22 @@ fn non_empty_applies(v: &Value) -> Option<Value> {
     v.as_object().is_some_and(|o| !o.is_empty()).then(|| v.clone())
 }
 
-fn needs_unknown_demographic(applies: &Value, sex: Option<&str>, age: Option<i32>) -> bool {
-    (applies.get("sex").is_some() && sex.is_none())
-        || ((applies.get("age_min").is_some() || applies.get("age_max").is_some()) && age.is_none())
+fn needs_unknown_demographic(applies: &Value, ctx: &JudgingContext) -> bool {
+    (applies.get("sex").is_some() && ctx.sex().is_none())
+        || ((applies.get("age_min").is_some() || applies.get("age_max").is_some()) && ctx.age().is_none())
+}
+
+/// A band is usable only when its bounds are in order; the same rule rejects a freshly picked
+/// band and a historical band recovered for a profile whose sex or age is now unknown.
+fn inverted(r: &RefRange) -> Option<Check> {
+    match (r.low, r.high) {
+        (Some(lo), Some(hi)) if lo >= hi => Some(fail(
+            "range",
+            "range_parse",
+            format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
+        )),
+        _ => None,
+    }
 }
 
 fn find_matching_band(
@@ -645,17 +788,16 @@ fn find_matching_band(
 /// Resolve the judging range and persisted bounds for an existing stored observation.
 ///
 /// `lang` is the language the row was printed in; `unit` is the row's printed unit as it is saved
-/// now; `received_bounds` is true for rows whose numeric bounds are received truth (`fhir_import`).
-/// Every path (hand entry, structured writer, MCP correction, and `rederive`) calls this function
-/// so they never disagree on parser selection, `low >= high` rejection, operator recovery when a
-/// unit is cleared, or re-picking an age/sex-banded range when the observation date or profile
-/// moves.
+/// now; `ctx` is derived from the timing the replacement will be stored with; `received_bounds` is
+/// true for rows whose numeric bounds are received truth (`fhir_import`). Every path (hand entry,
+/// structured writer, MCP correction, and `rederive`) calls this function so they never disagree
+/// on parser selection, `low >= high` rejection, operator recovery when a unit is cleared, or
+/// re-picking an age/sex-banded range when the observation date or profile moves.
 pub fn resolve_stored_range(
     row: &Observation,
     lang: &str,
     unit: Option<&str>,
-    sex: Option<&str>,
-    age: Option<i32>,
+    ctx: &JudgingContext,
     received_bounds: bool,
 ) -> Result<ResolvedRange> {
     let printed = row.printed_ref_range.as_deref().filter(|s| !s.trim().is_empty());
@@ -669,18 +811,8 @@ pub fn resolve_stored_range(
             .flatten();
         if let Some(m) = manual_picked {
             same_reading_bands.push(m.clone());
-            if let (Some(lo), Some(hi)) = (m.low, m.high)
-                && lo >= hi
-            {
-                check = Some(fail(
-                    "range",
-                    "range_parse",
-                    format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
-                ));
-            } else {
-                check = Some(Check::pass("range"));
-                picked = Some(m);
-            }
+            check = Some(inverted(&m).unwrap_or_else(|| Check::pass("range")));
+            picked = inverted(&m).is_none().then_some(m);
         } else {
             let ranges = parse_range(pr, lang, unit)?;
             if ranges.is_empty() {
@@ -689,19 +821,9 @@ pub fn resolve_stored_range(
                     "range_parse",
                     format!("cannot read the range {}", py_repr(pr)),
                 ));
-            } else if let Some(r) = pick_range(&ranges, sex, age).cloned() {
-                if let (Some(lo), Some(hi)) = (r.low, r.high)
-                    && lo >= hi
-                {
-                    check = Some(fail(
-                        "range",
-                        "range_parse",
-                        format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
-                    ));
-                } else {
-                    check = Some(Check::pass("range"));
-                    picked = Some(r);
-                }
+            } else if let Some(r) = pick_range(&ranges, ctx.sex(), ctx.age()).cloned() {
+                check = Some(inverted(&r).unwrap_or_else(|| Check::pass("range")));
+                picked = inverted(&r).is_none().then_some(r);
             } else {
                 check = Some(fail(
                     "range",
@@ -714,16 +836,18 @@ pub fn resolve_stored_range(
     }
 
     let row_applies = row.ref_applies.as_ref().and_then(non_empty_applies);
+    let numeric_value = row.value_num.is_some();
 
     if row.ref_low.is_some() || row.ref_high.is_some() {
         // Re-pick only when: (1) bounds are not received truth (fhir_import), (2) stored bounds
-        // match a band from the SAME reading that produced `picked`, and (3) `picked` succeeded.
-        // Otherwise keep the stored bounds so clearing a unit or missing sex/birth date never
-        // rewrites a scale or drops an H/L flag (#261).
+        // match a band from the SAME reading that produced `picked`, (3) `picked` succeeded, and
+        // (4) the new band can judge the value. Otherwise keep the stored bounds and judge with
+        // them, so clearing a unit, missing sex/birth date or a text-only band never rewrites a
+        // scale or drops an H/L flag (#261).
         if !received_bounds && let Some(new_band) = &picked {
             let band_derived = match &row_applies {
                 Some(applies) => {
-                    !needs_unknown_demographic(applies, sex, age)
+                    !needs_unknown_demographic(applies, ctx)
                         && same_reading_bands
                             .iter()
                             .any(|r| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == *applies)
@@ -735,66 +859,58 @@ pub fn resolve_stored_range(
                         })
                 }
             };
-            if band_derived {
-                let keeps_stored = new_band.low.is_none() && new_band.high.is_none();
+            let numeric_band = new_band.low.is_some() || new_band.high.is_some();
+            if band_derived && numeric_band {
                 return Ok(ResolvedRange {
-                    ref_low: if keeps_stored { row.ref_low } else { new_band.low },
-                    ref_high: if keeps_stored { row.ref_high } else { new_band.high },
-                    ref_applies: if keeps_stored {
-                        row_applies.clone()
-                    } else {
-                        non_empty_applies(&new_band.applies_to)
-                    },
-                    range: Some(new_band.clone()),
+                    outcome: RangeOutcome::Band(new_band.clone()),
                     check,
                 });
             }
+            if band_derived && !numeric_value {
+                return Ok(ResolvedRange {
+                    outcome: RangeOutcome::TextBand {
+                        band: new_band.clone(),
+                        low: row.ref_low,
+                        high: row.ref_high,
+                        applies: row_applies,
+                    },
+                    check,
+                });
+            }
+            // a numeric result cannot be judged by a text-only band: the stored numbers judge it
         }
         let r = stored_numeric_range(row, picked, lang, unit)?;
         return Ok(ResolvedRange {
-            range: Some(r),
-            ref_low: row.ref_low,
-            ref_high: row.ref_high,
-            ref_applies: row_applies,
+            outcome: RangeOutcome::KeptStored(r),
             check,
         });
     }
 
     if let Some(applies) = &row_applies
-        && (picked.is_none() || needs_unknown_demographic(applies, sex, age))
+        && (picked.is_none() || needs_unknown_demographic(applies, ctx))
     {
-        let stored_band = same_reading_bands.iter().find(|r| r.applies_to == *applies).cloned();
+        // The historical band of this applicability judges only when it is still a valid band: a
+        // band the resolver rejected above (`low >= high`) is never recovered here.
+        let band = same_reading_bands
+            .iter()
+            .find(|r| r.applies_to == *applies && inverted(r).is_none())
+            .cloned();
         return Ok(ResolvedRange {
-            ref_low: None,
-            ref_high: None,
-            ref_applies: row_applies,
-            range: stored_band,
+            outcome: RangeOutcome::KeptApplies {
+                applies: applies.clone(),
+                band,
+            },
             check,
         });
     }
 
     Ok(ResolvedRange {
-        ref_low: None,
-        ref_high: None,
-        ref_applies: picked.as_ref().and_then(|r| non_empty_applies(&r.applies_to)),
-        range: picked,
+        outcome: picked.map_or(RangeOutcome::None, RangeOutcome::PrintedBand),
         check,
     })
 }
 
-pub fn judging_range(
-    row: &Observation,
-    picked: Option<RefRange>,
-    lang: &str,
-    unit: Option<&str>,
-) -> Result<Option<RefRange>> {
-    if row.ref_low.is_some() || row.ref_high.is_some() {
-        return Ok(Some(stored_numeric_range(row, picked, lang, unit)?));
-    }
-    Ok(picked)
-}
-
-pub fn stored_numeric_range(
+fn stored_numeric_range(
     row: &Observation,
     parsed: Option<RefRange>,
     lang: &str,
@@ -877,10 +993,10 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             || (r.supersedes.is_some()
                 && (r.ref_low.is_some() || r.ref_high.is_some())
                 && has_fhir_bounds(&mut *conn, r.id).await?);
-        let sex = row.sex_at_birth.as_deref();
-        let age_then = age_at(row.birth_date, r.local_date());
-        let resolved = resolve_stored_range(r, lang, r.printed_unit.as_deref(), sex, age_then, received_bounds)?;
-        let range = resolved.range.clone();
+        // rederive stores the row's own timing again, so it judges on that timing's date
+        let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
+        let resolved = resolve_stored_range(r, lang, r.printed_unit.as_deref(), &ctx, received_bounds)?;
+        let range = resolved.range().cloned();
         let received = r.accepted_by == "import" || fhir_import;
         let keep_code = r
             .loinc
@@ -937,9 +1053,9 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             value_text: r.value_text.clone(),
             value_code: r.value_code.clone(),
             method: derived.method,
-            ref_low: resolved.ref_low,
-            ref_high: resolved.ref_high,
-            ref_applies: resolved.ref_applies,
+            ref_low: resolved.ref_low(),
+            ref_high: resolved.ref_high(),
+            ref_applies: resolved.ref_applies(),
             specimen: r.specimen.clone(),
             loinc: derived.loinc,
             alias_group: derived.alias_group,
@@ -948,7 +1064,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             unit_canonical: derived.unit_canonical,
             interpretation: derived.interpretation,
             derivation_version: version.clone(),
-            effective_at: r.preserved_effective_at(),
+            effective_at: ctx.timing().at(),
             document_id: r.document_id,
             candidate_row_id: r.candidate_row_id,
             report_key: r.report_key.clone(),
@@ -963,10 +1079,9 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             &format!("rederive {version}"),
             &CommitOptions {
                 reviewed_by: r.reviewed_by,
-                effective_precision: r.precision(),
-                effective_date: r.effective_date,
                 ..CommitOptions::new(&r.accepted_by)
-            },
+            }
+            .with_timing(&ctx.timing()),
         )
         .await?;
         changes
