@@ -1780,3 +1780,93 @@ async fn a_date_only_correction_refreshes_full_derived_identity_after_mapping_ch
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_timing_only_correction_preserves_stored_ucum_when_display_unit_differs() -> R {
+    use ownhealth_core::observations::get_observation;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "95",
+            "value_num": "95",
+            "printed_unit": "milligrams per deciliter",
+            "unit_ucum": "mg/dL",
+            "value_canonical": "5.27",
+            "unit_canonical": "mmol/L",
+            "loinc": "2345-7",
+            "alias_group": "glucose",
+            "derivation_version": "0",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2026-05-02"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+
+    assert_eq!(saved.unit_ucum.as_deref(), Some("mg/dL"));
+    assert_eq!(saved.value_canonical, Some(Decimal::from_str("5.27")?));
+    assert_eq!(saved.unit_canonical.as_deref(), Some("mmol/L"));
+    assert_eq!(saved.loinc.as_deref(), Some("2345-7"));
+    assert_eq!(saved.derivation_version, ownhealth_normalize::derivation_version());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_timing_only_correction_preserves_stored_ucum_when_display_unit_is_absent() -> R {
+    use ownhealth_core::observations::get_observation;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "95",
+            "value_num": "95",
+            "printed_unit": null,
+            "unit_ucum": "mg/dL",
+            "value_canonical": "5.27",
+            "unit_canonical": "mmol/L",
+            "loinc": "2345-7",
+            "alias_group": "glucose",
+            "derivation_version": "0",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2026-05-02"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+
+    assert_eq!(saved.unit_ucum.as_deref(), Some("mg/dL"));
+    assert_eq!(saved.value_canonical, Some(Decimal::from_str("5.27")?));
+    assert_eq!(saved.unit_canonical.as_deref(), Some("mmol/L"));
+    assert_eq!(saved.loinc.as_deref(), Some("2345-7"));
+    assert_eq!(saved.derivation_version, ownhealth_normalize::derivation_version());
+    Ok(())
+}

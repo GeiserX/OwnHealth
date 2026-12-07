@@ -418,7 +418,7 @@ pub async fn prepare_manual_observation(conn: &mut PgConnection, input: &ManualB
         sensitivity: input.previous.map(|p| p.sensitivity.clone()).unwrap_or_default(),
         fhir: None,
     };
-    normalize::apply_derived_identity(&mut obs, &derived_identity, input.loinc, is_text_result);
+    normalize::apply_derived_identity(&mut obs, &derived_identity, input.loinc, is_text_result, input.previous);
 
     if let Some(code) = input.value_code {
         obs.value_code = Some(code.into());

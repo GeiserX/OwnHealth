@@ -644,6 +644,7 @@ async fn observation_input(
                 &DerivedIdentity::from_observation(&judged),
                 loinc,
                 false,
+                Some(old),
             );
             // A different local date can select a different age-specific reference range.
             if at.date_naive() != old.local_date() && old.printed_ref_range.is_some() {
