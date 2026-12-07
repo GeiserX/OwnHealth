@@ -2801,7 +2801,7 @@ async fn matching_never_resolves_a_relative_to_a_shared_link() -> R {
         .await?;
     // A shared link keeps its facts in the revision; the row keeps only the received resource.
     sqlx::query(
-        "update family_member set ancestor_id = $1, link_kind = 'manual', display_name = null, sex_at_birth = null,
+        "update family_member set ancestor_id = $1, link_kind = 'manual', linked_in = 0, display_name = null, sex_at_birth = null,
                 born_year = null, death_age = null, born_date = null, born_precision = null,
                 born_place = null, death_date = null, death_precision = null, death_place = null,
                 notes = null, conditions = '[]', sensitivity = '{}'

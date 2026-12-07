@@ -223,12 +223,34 @@ pub async fn import_fhir(conn: &mut PgConnection, blobs: &BlobStore, document_id
     import_fhir_for_profile(conn, blobs, document_id, None).await
 }
 
+/// A document's profile, blob sha256 (hex), mime, filename and whether it was imported, read
+/// before the locks.
+type DocHint = (Option<Uuid>, String, String, Option<String>, bool);
+
 pub(crate) async fn import_fhir_for_profile(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
     approved_profile: Option<Uuid>,
 ) -> Result<ImportSummary> {
+    // Read and parse the file before the locks: a large bundle must not hold the household's
+    // history head while it parses (#305 review, finding 9). The locked row is checked against it.
+    let hint: Option<DocHint> = sqlx::query_as(
+        "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags ? 'import' from document where id = $1",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let prepared = match hint {
+        Some((Some(profile), sha, mime, filename, false)) => {
+            let ndjson = is_ndjson(&mime, filename.as_deref());
+            match blobs.get_bytes(BlobOwner::Profile(profile), &sha) {
+                Ok(bytes) => read(&bytes, ndjson).ok().map(|file| (profile, sha, ndjson, file)),
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
     lock_family_history_of_document(&mut *conn, document_id).await?;
     let Some(doc) = crate::jobs::lock_profile_then_document(&mut *conn, document_id, approved_profile).await? else {
         let mut summary = ImportSummary::new(document_id.to_string());
@@ -259,8 +281,17 @@ pub(crate) async fn import_fhir_for_profile(
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("unknown profile {profile_id}")))?;
-    let ndjson = mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson");
-    let file = read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?;
+    // the file read before the locks, when the document still holds the same bytes on the same
+    // profile; otherwise it is read again here
+    let ndjson = is_ndjson(&mime, filename.as_deref());
+    let file = match prepared {
+        Some((profile, prepared_sha, prepared_ndjson, file))
+            if profile == profile_id && prepared_sha == sha && prepared_ndjson == ndjson =>
+        {
+            file
+        }
+        _ => read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?,
+    };
     let key = file.bundle_id.clone().unwrap_or_else(|| format!("doc-{}", &sha[..12]));
     let (summary, identity) = import_read(conn, &file, &profile, document_id, &key, "FHIR").await?;
     mark_imported(conn, document_id, &summary, Some(&identity)).await?;
@@ -807,6 +838,10 @@ pub(crate) async fn lock_family_history_of_document(conn: &mut PgConnection, doc
         family::shared::lock_history(conn, h).await?;
     }
     Ok(())
+}
+
+fn is_ndjson(mime: &str, filename: Option<&str>) -> bool {
+    mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson")
 }
 
 /// The bundle's Patient identifier, `system|value`, for the streams of its relatives.
@@ -1560,6 +1595,7 @@ impl Run<'_> {
                 member,
                 &src,
                 skip || previous.is_some(),
+                self.identity == "matched",
             )
             .await?
         };

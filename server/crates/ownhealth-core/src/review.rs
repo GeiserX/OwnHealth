@@ -677,6 +677,20 @@ fn family_history_profile(item: &ReviewItem) -> Option<Uuid> {
     })
 }
 
+/// Lock the household history head an accept of `item` may write, before any profile, document or
+/// item lock (section 5.7). A conflict item may name no profile; it locks its household's head.
+/// The REST accept route and [`accept`] both take it first (#305 review, finding 9).
+pub async fn lock_family_history(conn: &mut PgConnection, item: &ReviewItem) -> Result<()> {
+    if let Some(profile_id) = family_history_profile(item) {
+        crate::family::shared::lock_history_of_profile(conn, profile_id).await?;
+    } else if item.kind == crate::family::intake::CONFLICT
+        && let Some(household) = item.household_id
+    {
+        crate::family::shared::lock_history(conn, household).await?;
+    }
+    Ok(())
+}
+
 async fn accept_in(
     conn: &mut PgConnection,
     blobs: Option<&BlobStore>,
@@ -685,9 +699,7 @@ async fn accept_in(
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
     if let Some(existing) = get_item(&mut *conn, item_id).await? {
-        if let Some(profile_id) = family_history_profile(&existing) {
-            crate::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
-        }
+        lock_family_history(&mut *conn, &existing).await?;
         if let Some(profile_id) = family_approval_profile(&existing) {
             if !crate::access::lock_profile_for_update(&mut *conn, profile_id).await? {
                 return Err(Error::Review(format!("review item {item_id} not found")));

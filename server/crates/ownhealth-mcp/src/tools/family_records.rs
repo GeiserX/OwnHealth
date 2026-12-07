@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, Utc};
 use ownhealth_core::access::{self, Permission};
 use ownhealth_core::family::ancestors;
+use ownhealth_core::family::gate as relatives;
 use ownhealth_core::family::{self, EdgeIn, FamilyCondition, FamilyEdge, LinkChange, Member, MemberIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange};
@@ -109,11 +110,11 @@ fn shared_cutoff(call: &Call<'_>) -> family::Cutoff {
 
 async fn load_member_candidates(
     conn: &mut PgConnection,
-    profile_id: Uuid,
+    perm: &Permission,
     cutoff: DateTime<Utc>,
     shared_at: family::Cutoff,
-    include_sensitive: bool,
 ) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
+    let include_sensitive = perm.may_read_sensitive("read:records");
     let candidates = sqlx::query_as::<_, VisibleMemberRow>(sqlx::AssertSqlSafe(format!(
         "select {}, s.kind as src_kind
          from family_member m \
@@ -127,21 +128,16 @@ async fn load_member_candidates(
          order by m.recorded_at, m.id",
         family::MEMBER_COLUMNS,
     )))
-    .bind(profile_id)
+    .bind(perm.profile.id)
     .bind(cutoff)
     .bind(include_sensitive)
     .fetch_all(&mut *conn)
     .await?;
     let mut visible = Vec::with_capacity(candidates.len());
     for mut candidate in candidates {
-        // The facts at the cutoff and the current sensitivity come from one statement: the first
-        // query's sensitivity may predate a revision written since, as in `relatives` (rules).
-        let Some(now_sensitive) =
-            ancestors::hydrate_with_current_sensitivity(conn, &mut candidate.member, shared_at).await?
-        else {
-            continue;
-        };
-        if include_sensitive || (!now_sensitive && candidate.member.sensitivity.is_empty()) {
+        // The first query's sensitivity may predate a revision written since: the gate fills the
+        // facts at the cutoff and checks their sensitivity now and then, and the link's history.
+        if relatives::fill(conn, perm, &mut candidate.member, shared_at).await? {
             if let Some(source) = candidate.member.citation().filter(|id| *id != candidate.member.src_id) {
                 candidate.src_kind = sqlx::query_scalar("select kind from src where id = $1")
                     .bind(source)
@@ -235,6 +231,7 @@ fn member_view(
     if m.ancestor_id.is_some() {
         fields.insert("shared".into(), json!(true));
     }
+    // gate: labels shown, not a read
     if !m.sensitivity.is_empty() {
         fields.insert("sensitivity".into(), json!(m.sensitivity));
     }
@@ -332,6 +329,46 @@ fn pick_lang(obj: &Value, lang: &str) -> String {
 }
 
 /// Drop gated provenance before any source can influence the shape of the pedigree or patterns.
+/// The relatives whose sources the caller may read. A local relative is its link's source, so a
+/// hidden source withholds the row. A shared relative's access comes from its visible link and its
+/// sensitivity, which the family gate checked: a hidden source withholds only its citation, never
+/// the row, because the endpoint's first file may have moved while another file still supports it
+/// (#305 review, finding 10).
+async fn gate_member_rows(
+    call: &mut Call<'_>,
+    mut rows: Vec<VisibleMemberRow>,
+) -> ToolResult<(Vec<VisibleMemberRow>, Withheld)> {
+    let perm = call.perm()?.clone();
+    let policy = call.gate()?;
+    let ids: Vec<String> = rows
+        .iter()
+        .flat_map(|row| [Some(row.member.src_id.as_str()), row.member.citation()])
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, None).await?;
+    let mut withheld = Withheld::default();
+    rows.retain_mut(|row| {
+        let m = &mut row.member;
+        if m.ancestor_id.is_some() {
+            if m.citation().is_some_and(|src| hidden.contains_key(src)) {
+                m.restrict_citation();
+            }
+            return true;
+        }
+        let why = hidden
+            .get(m.src_id.as_str())
+            .or_else(|| m.citation().and_then(|src| hidden.get(src)));
+        if let Some(why) = why {
+            withheld.record(why);
+            false
+        } else {
+            true
+        }
+    });
+    Ok((rows, withheld))
+}
+
 async fn gate_family_rows<T>(
     call: &mut Call<'_>,
     mut rows: Vec<T>,
@@ -470,16 +507,11 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
     };
     let perm = call.perm()?.clone();
     let profile_id = perm.profile.id;
-    let include_sensitive = perm.may_read_sensitive("read:records");
     let secret = call.rt.settings.secret_key.clone();
 
     let shared_at = shared_cutoff(call);
-    let candidates = load_member_candidates(&mut *call.conn, profile_id, cutoff, shared_at, include_sensitive).await?;
-    let (rows, member_withheld) = gate_family_rows(call, candidates, |row| {
-        let revision = row.member.citation().filter(|source| *source != row.member.src_id);
-        (&row.member.src_id, revision)
-    })
-    .await?;
+    let candidates = load_member_candidates(&mut *call.conn, &perm, cutoff, shared_at).await?;
+    let (rows, member_withheld) = gate_member_rows(call, candidates).await?;
     let visible_ids: BTreeSet<Uuid> = rows.iter().map(|r| r.member.id).collect();
     let linked_handles =
         readable_linked_handles(&mut *call.conn, call.principal, &secret, perm.profile.household_id).await?;
@@ -527,7 +559,8 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 {
                     match row.member.ancestor_id {
                         Some(ancestor) => {
-                            ancestors::documents(&mut *call.conn, ancestor, include_sensitive, Some(cutoff)).await?
+                            let sensitive = perm.may_read_sensitive("read:records");
+                            ancestors::documents(&mut *call.conn, ancestor, sensitive, Some(cutoff)).await?
                         }
                         None => family::visible_documents(&mut *call.conn, &perm, id).await?,
                     }
@@ -832,14 +865,11 @@ async fn resolve_member_target(
     let Some(target) = &draft.target else {
         return Ok(None);
     };
-    let profile_id = ctx.permission.profile.id;
     let id = resolve_member_handle(&mut *conn, ctx, &target.id)
         .await?
         .ok_or_else(unknown_record)?;
-    let row = family::get(&mut *conn, id)
+    let row = relatives::relative(&mut *conn, ctx.permission, id, family::Cutoff::Now)
         .await?
-        .filter(|m| m.profile_id == profile_id)
-        .filter(|m| m.sensitivity.is_empty() || ctx.permission.may_read_sensitive("read:records"))
         .ok_or_else(unknown_record)?;
     Ok(Some(row))
 }
@@ -1112,6 +1142,7 @@ async fn prepare_member(
             before.insert("sex_at_birth".into(), json!(sex));
         }
         before.insert("deceased".into(), json!(row.deceased));
+        // gate: labels shown, not a read
         if !row.sensitivity.is_empty() {
             before.insert("sensitivity".into(), json!(row.sensitivity));
         }
@@ -1138,7 +1169,7 @@ async fn prepare_member(
         }
     }
 
-    let was_sensitive = old.as_ref().is_some_and(|r| !r.sensitivity.is_empty());
+    let was_sensitive = old.as_ref().is_some_and(Member::is_sensitive);
     if draft.op == ChangeOp::Retract {
         return Ok(MemberChange {
             target: old.as_ref().map(|r| r.id),
@@ -1329,6 +1360,7 @@ async fn prepare_member(
                 other => super::Fail::from(other),
             })?;
     }
+    // gate: labels the new version asks for, with the old version's full sensitivity
     let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
     // Every field as approval stores it, after normalization: names, places, notes and condition
     // details trimmed or emptied to null, a default sex for the relationship, a year-precision
@@ -1496,7 +1528,9 @@ async fn apply_member(
             (result.id, result.src_id)
         }
         (Some(old_id), Some(member)) if candidate.shared => {
-            let row = family::get(conn, old_id).await?.ok_or_else(unknown_record)?;
+            let row = relatives::changeable(conn, ctx.proposer.permission, old_id)
+                .await?
+                .ok_or_else(unknown_record)?;
             if change.draft.target.as_ref().is_some_and(|target| {
                 target.version
                     != member_version(&ctx.proposer.runtime.settings.secret_key, ctx.proposer.principal, &row)
@@ -1573,9 +1607,8 @@ async fn apply_member(
     };
     if change.draft.op != ChangeOp::Retract {
         if candidate.shared {
-            let ancestor = family::get(conn, id)
+            let ancestor = relatives::ancestor_of(conn, ctx.proposer.permission, id)
                 .await?
-                .and_then(|row| row.ancestor_id)
                 .ok_or_else(unknown_record)?;
             let actor = ctx.proposer.principal.user_id.ok_or_else(unknown_record)?;
             ancestors::change_documents(
@@ -1635,9 +1668,9 @@ async fn resolve_current_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>
     let id = resolve_member_handle(&mut *conn, ctx, handle)
         .await?
         .ok_or_else(unknown_record)?;
-    let row = family::get(&mut *conn, id)
+    let row = relatives::relative(&mut *conn, ctx.permission, id, family::Cutoff::Now)
         .await?
-        .filter(|m| m.profile_id == ctx.permission.profile.id && m.status == "current")
+        .filter(|m| m.status == "current")
         .ok_or_else(unknown_record)?;
     Ok(row.id)
 }

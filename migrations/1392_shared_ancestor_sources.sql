@@ -210,10 +210,12 @@ create index on family_authored_change (source_member_id);
 create index on family_authored_change (review_item_id);
 create index on family_authored_change (change_set);
 
--- 7. The profile's endpoint stays the existing family_member row.
+-- 7. The profile's endpoint stays the existing family_member row. `linked_in` is the history version
+--    at which the link began: an as-of read shows a link only when it existed at the captured version.
 alter table family_member
   add column link_kind text check (link_kind in ('manual', 'file')),
-  add column unlinked_at timestamptz;
+  add column unlinked_at timestamptz,
+  add column linked_in bigint check (linked_in >= 0);
 
 -- ---------------------------------------------------------------- write guards ----
 
@@ -420,13 +422,32 @@ end $$;
 -- ------------------------------------------------------- backfill (section 8) ----
 
 alter table family_member disable trigger family_member_lifecycle;
-update family_member set link_kind = 'manual' where ancestor_id is not null;
+update family_member set link_kind = 'manual', linked_in = 0 where ancestor_id is not null;
 alter table family_member enable trigger family_member_lifecycle;
 drop trigger family_member_lifecycle on family_member;
 create trigger family_member_lifecycle before update on family_member
   for each row execute function oh_family_member_lifecycle_guard();
 alter table family_member
   add constraint family_member_link_kind check ((ancestor_id is null) = (link_kind is null));
+
+-- A new link takes the transaction's history version; a new version of the same link keeps the
+-- version its link began at. The insert advances (and so locks) the household's history head, which
+-- every writer of a link takes before its other locks.
+create function oh_family_member_linked_in() returns trigger language plpgsql as $$
+begin
+  if new.ancestor_id is not null and new.linked_in is null then
+    select m.linked_in into new.linked_in from family_member m
+     where m.id = new.supersedes and m.profile_id = new.profile_id and m.ancestor_id = new.ancestor_id;
+    if new.linked_in is null then
+      new.linked_in := oh_history_advance((select household_id from profile where id = new.profile_id));
+    end if;
+  end if;
+  return new;
+end $$;
+create trigger family_member_linked_in before insert on family_member
+  for each row execute function oh_family_member_linked_in();
+alter table family_member
+  add constraint family_member_linked_in check ((ancestor_id is null) = (linked_in is null));
 
 -- One baseline change set per existing ancestor, at version 0: a `set` for each non-empty unit of
 -- its current revision, with the revision's actor, time, source and source link.

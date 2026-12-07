@@ -85,6 +85,10 @@ fn item_out(item: &ReviewItem) -> R<Value> {
     {
         payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
     }
+    // a shared-relative item never names a target: the preview lists the ones the reader sees
+    if let Some(payload) = out.get_mut("payload") {
+        intake::public_payload(&item.kind, payload);
+    }
     // v0.2: the documents the proposing token read before the proposal; only on items that have them,
     // so the 0.2.0 item shape is unchanged everywhere else
     if let Some(docs) = full.get("context_documents").filter(|v| !v.is_null()) {
@@ -440,6 +444,10 @@ async fn accept(
     };
     let mut tx = rt.pool.begin().await?;
     let found = review::get_item(&mut tx, item_id).await?;
+    // the history head before every profile and document lock below (#305 review, finding 9)
+    if let Some(item) = &found {
+        review::lock_family_history(&mut tx, item).await?;
+    }
     let mut found = if let Some(item) = &found
         && item.kind == "agent_proposal"
     {

@@ -430,7 +430,7 @@ pub async fn export_profile<W: Write + Seek>(
         };
         // A shared relative's facts and citation come from its resolved inputs.
         let shared: HashMap<String, (Value, Option<String>)> = if table == family::TABLE {
-            family::list(&mut *conn, profile_id, true)
+            family::gate::whole_profile(&mut *conn, profile_id)
                 .await?
                 .into_iter()
                 .filter(|m| m.ancestor_id.is_some())

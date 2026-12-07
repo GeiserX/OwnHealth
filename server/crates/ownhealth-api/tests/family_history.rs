@@ -2572,8 +2572,10 @@ async fn sharing_rechecks_the_source_sensitivity_after_locking_the_ancestor() ->
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiting: bool = sqlx::query_scalar(
+                // the share waits on the history head the correction holds (a link takes it first,
+                // #305 review finding 9), or on the ancestor
                 "select exists (select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid))
-                 and query like '%from family_ancestor%for no key update%')",
+                 and (query like '%oh_history_lock%' or query like '%from family_ancestor%for no key update%'))",
             )
             .bind(blocker)
             .fetch_one(&a.db.pool)
@@ -2882,7 +2884,10 @@ async fn overlapping_http_approvals_of_open_evidence_detach_all_receive_receipt(
     // - Without the fix, the follow-up HTTP request keeps its stale open snapshot and blocks on the
     //   document table inside opens_review_documents; after tx_a commits, the detached document fails
     //   the check with 404.
+    // Every approval takes the household's history head before the profile (#305 review, finding
+    // 9), so tx_a does too, and the follow-up waits there.
     let mut tx_a = a.db.pool.begin().await?;
+    ownhealth_core::family::shared::lock_history(&mut tx_a, a.family.household_id).await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
         .bind(profile)
         .fetch_one(&mut *tx_a)
@@ -3994,5 +3999,180 @@ async fn a_family_item_preview_lists_its_fields_and_approval_keeps_what_the_revi
         .find(|m| m["relationship"] == "GGRFTH")
         .expect("Tomás on Lucía");
     assert_eq!(tomas["death_date"], "1951", "the kept value stays: {tomas}");
+    Ok(())
+}
+
+/// The open family item of `doc`.
+async fn family_item_of(a: &App, doc: Uuid) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind like 'family_%' and status = 'open'",
+    )
+    .bind(doc)
+    .fetch_one(&a.db.pool)
+    .await?)
+}
+
+/// Mark `doc` as holding a sensitive resource besides its relatives.
+async fn make_sensitive(a: &App, doc: Uuid) -> R {
+    sqlx::query("update document set flags = flags || '{\"sensitive\": true}' where id = $1")
+        .bind(doc)
+        .execute(&a.db.pool)
+        .await?;
+    Ok(())
+}
+
+/// Sam keeps ordinary records access to `profile` and loses sensitive access.
+async fn sam_reads_no_sensitive(a: &App, profile: Uuid) -> R {
+    let mut c = a.db.pool.acquire().await?;
+    let cats = scope_set(["read:summary", "read:records"]);
+    set_grant(
+        &mut c,
+        a.family.user("sam"),
+        profile,
+        "caregiver",
+        Some(&cats),
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Finding 1 of the #305 review: a family item shows only to a reviewer who may read what it
+/// carries. Its payload never names a shared relative; a preview of a target the reviewer may not
+/// see answers as for a missing one, with no id; and an item whose file is sensitive shows to a
+/// reviewer without sensitive access in no list, detail or preview.
+#[tokio::test]
+async fn a_family_item_shows_only_what_its_reviewer_may_read() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let first = upload_tomas(&a, alex, "1", "1951").await?;
+    let v2 = upload_tomas(&a, lucia, "2", "1952").await?;
+    let item = family_item_of(&a, v2).await?;
+    let ancestor: Uuid = sqlx::query_scalar("select id from family_ancestor where household_id = $1")
+        .bind(a.family.household_id)
+        .fetch_one(&a.db.pool)
+        .await?;
+    sam_reads_no_sensitive(&a, lucia).await?;
+    let preview_uri = format!("/review/{item}/family-preview");
+
+    // the target is sensitive through Alex's file: Sam sees the item, never the target
+    make_sensitive(&a, first).await?;
+    let (status, list) = send(&a, "sam", "GET", "/review?profile=lucia", None).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(list.to_string().contains(&item.to_string()), "{list}");
+    assert!(!list.to_string().contains(&ancestor.to_string()), "{list}");
+    let (status, preview) = send(&a, "sam", "GET", &preview_uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert!(!preview.to_string().contains(&ancestor.to_string()), "{preview}");
+    assert_eq!(preview["unavailable"], json!(true), "{preview}");
+    assert_eq!(preview["candidates"], json!([]), "{preview}");
+    let mut keys: Vec<&String> = preview.as_object().map(|o| o.keys().collect()).unwrap_or_default();
+    keys.sort();
+    assert_eq!(keys, ["candidates", "keep_digest", "unavailable"], "{preview}");
+    // the hidden target by id, and an id that names nothing, answer alike
+    for probe in [ancestor, Uuid::new_v4()] {
+        let (status, other) = send(&a, "sam", "GET", &format!("{preview_uri}?ancestor_id={probe}"), None).await?;
+        assert_eq!((status, &other), (StatusCode::OK, &preview), "{probe}");
+    }
+    // Alex reads it all
+    let (status, full) = send(&a, "alex", "GET", &preview_uri, None).await?;
+    assert_eq!(
+        (status, full["ancestor_id"].clone()),
+        (StatusCode::OK, json!(ancestor)),
+        "{full}"
+    );
+
+    // Lucía's own file is sensitive: the item shows to Sam nowhere
+    make_sensitive(&a, v2).await?;
+    let (_, list) = send(&a, "sam", "GET", "/review?profile=lucia", None).await?;
+    assert!(!list.to_string().contains(&item.to_string()), "{list}");
+    let (status, _) = send(&a, "sam", "GET", &format!("/review/{item}"), None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(&a, "sam", "GET", &preview_uri, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(&a, "alex", "GET", &format!("/review/{item}"), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(())
+}
+
+/// Finding 4 of the #305 review: a shared relative made sensitive by a file behind it leaves a
+/// caregiver without sensitive access everywhere: the list and a correction both answer as for a
+/// missing relative, never with its facts or a version conflict.
+#[tokio::test]
+async fn a_relative_made_sensitive_by_its_file_is_gone_for_a_caregiver_without_sensitive_access() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let first = upload_tomas(&a, alex, "1", "1951").await?;
+    sam_reads_no_sensitive(&a, alex).await?;
+    let (_, list) = send(&a, "sam", "GET", "/profiles/alex/family", None).await?;
+    let id = list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["relationship"] == "GGRFTH")
+        .and_then(|m| m["id"].as_str())
+        .expect("Sam sees Tomás")
+        .to_string();
+
+    make_sensitive(&a, first).await?;
+    let (_, list) = send(&a, "sam", "GET", "/profiles/alex/family", None).await?;
+    assert_eq!(list["items"], json!([]), "{list}");
+    let uri = format!("/profiles/alex/family/{id}");
+    let edit = json!({"relationship": "GGRFTH", "deceased": true, "death_date": "1950"});
+    let (status, body) = send(&a, "sam", "PUT", &uri, Some(edit)).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(!body.to_string().contains("1951"), "{body}");
+    let (_, list) = send(&a, "alex", "GET", "/profiles/alex/family", None).await?;
+    assert!(list.to_string().contains(&id), "Alex reads it: {list}");
+    Ok(())
+}
+
+/// Finding 9 of the #305 review: a file move takes the household's history head before it locks
+/// the profiles or the document, so it never holds them while a family write holds the head and
+/// waits for them.
+#[tokio::test]
+async fn a_file_move_waits_for_the_history_head_before_its_other_locks() -> R {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let doc = upload_tomas(&a, alex, "1", "1951").await?;
+    let mut holder = a.db.pool.begin().await?;
+    ownhealth_core::family::shared::lock_history(&mut holder, a.family.household_id).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+
+    let mut c = a.rt.pool.acquire().await?;
+    let secret = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    drop(c);
+    let rt = a.rt.clone();
+    let uri = format!("/documents/{doc}/assign");
+    let mover =
+        tokio::spawn(
+            async move { send_with_secret(rt, secret, "POST", &uri, Some(json!({"profile": "lucia"}))).await },
+        );
+    wait_for_any_lock_wait(&a.db.pool, pid).await?;
+    // the move waits on the head and holds nothing a family write would wait for
+    for (table, id) in [
+        ("profile", alex),
+        ("profile", a.family.profile("lucia")),
+        ("document", doc),
+    ] {
+        let mut probe = a.db.pool.begin().await?;
+        let free = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select 1 from {table} where id = $1 for update nowait"
+        )))
+        .bind(id)
+        .execute(&mut *probe)
+        .await;
+        assert!(free.is_ok(), "{table} {id} is locked: {free:?}");
+        probe.rollback().await?;
+    }
+    holder.rollback().await?;
+    let (status, body) = mover.await??;
+    assert_eq!(status, StatusCode::OK, "{body}");
     Ok(())
 }
