@@ -105,8 +105,13 @@ async fn the_family_section_names_a_hint_by_rule_and_relationship_the_same_for_e
         let fam = &env["data"]["family"];
         assert_eq!(fam["hints"], json!([{"rule": "lab.ldl_fh", "rel": "MTH"}]), "{env}");
         assert_eq!(fam["family_hash12"].as_str().map(str::len), Some(12), "{fam}");
+        // the hash covers the dated document, so its hex digits can spell "247" on some days
+        let mut shown = fam.clone();
+        if let Some(m) = shown.as_object_mut() {
+            m.shift_remove("family_hash12");
+        }
         for leak in ["http", "Carmen", "carmen", "247", src.as_str()] {
-            assert!(!fam.to_string().contains(leak), "{leak} in {fam}");
+            assert!(!shown.to_string().contains(leak), "{leak} in {fam}");
         }
         assert!(
             r.text.contains("family.hints:\n- rule=lab.ldl_fh rel=MTH"),
