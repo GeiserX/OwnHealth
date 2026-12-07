@@ -397,16 +397,20 @@ fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn make_read_only(file: &File) -> io::Result<()> {
-    let mut permissions = file.metadata()?.permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(0o440);
+/// Whether a name exists, a broken link included.
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
-    #[cfg(not(unix))]
-    permissions.set_readonly(true);
-    file.set_permissions(permissions)
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -637,13 +641,16 @@ fn holders_query() -> &'static str {
 /// supplies a connection in an open transaction. Other consumers and backup snapshots can still
 /// hold the file, so check them before removing either copy: a row of any blob column in [`HOLDERS`]
 /// or a live job. A row of `profile` keeps both copies; a row of another profile, or of none, keeps the
-/// plain copy only.
+/// plain copy only. The check and the removal hold the profile's blob lock exclusively
+/// ([`crate::documents::lock_blob`]): an upload of the same bytes for the profile commits its row first
+/// and is seen, and the removal never runs between a reviewed approval's file checks and its unlink.
 pub async fn remove_unheld_upload(
     conn: &mut sqlx::PgConnection,
     blobs: &BlobStore,
     profile: Uuid,
     sha: &str,
 ) -> crate::Result<()> {
+    crate::documents::lock_blob(conn, profile, sha, false).await?;
     removal_lock(conn, true).await?;
     let (mine, held) = upload_holders(conn, profile, sha).await?;
     let owner = BlobOwner::Profile(profile);
@@ -849,53 +856,120 @@ impl BlobStore {
         Ok(self.root.join("tmp").join(name))
     }
 
-    fn land_at(tmp: &Path, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+    /// Where a reviewed approval announces the provisional file it publishes at `target`, in the
+    /// store's tmp folder: backups never copy it and the spool sweep leaves it. While the marker is
+    /// there, rollback cleanup may remove the file. An ordinary writer that reuses the file removes
+    /// the marker under the file's lock, and the file is then permanent like any other.
+    fn provisional_marker(&self, target: &Path) -> PathBuf {
+        let name = target.strip_prefix(&self.root).unwrap_or(target);
+        let key = Sha256::digest(name.as_os_str().as_encoded_bytes());
+        self.root.join("tmp").join(format!(".provisional-{}", hex::encode(key)))
+    }
+
+    /// On a volume without no-clobber publication, every writer checks the target and renames
+    /// under this lock, so no rename replaces a file another writer just published.
+    fn publish_lock(&self) -> io::Result<File> {
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let file = o.open(self.root.join("tmp").join(".publish.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Publish `tmp` at `target`, read-only. True when this file landed, false when an existing
+    /// file already holds the name and is kept. A provisional file is announced by its marker
+    /// before it can appear, and only a reviewed approval holding the profile's blob lock publishes
+    /// one.
+    fn land_at(&self, tmp: &Path, target: &Path, provisional: bool) -> Result<bool, BlobError> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        if !provisional {
-            set_mode(tmp, 0o440)?;
-        }
+        set_mode(tmp, 0o440)?;
         let mut tmp = tempfile::TempPath::try_from_path(tmp)?;
-        loop {
+        let marker = if provisional {
+            if exists(target)? {
+                return Ok(false);
+            }
+            let marker = self.provisional_marker(target);
+            // A marker left by an earlier publication of this name stays until that one settles.
+            let created = match create_private(&marker) {
+                Ok(_) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(error.into()),
+            };
+            Some((marker, created))
+        } else {
+            None
+        };
+        let landed = loop {
             match persist_noclobber(tmp, target) {
-                Ok(()) => return Ok(true),
+                Ok(()) => break Ok(true),
                 Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                     tmp = error.path;
-                    if provisional || Self::adopt_existing(target)? {
-                        return Ok(false);
+                    if provisional {
+                        break Ok(false);
+                    }
+                    match self.adopt_existing(target) {
+                        Ok(true) => break Ok(false),
+                        Ok(false) => {}
+                        Err(error) => break Err(error.into()),
                     }
                 }
                 Err(error)
-                    if !provisional
-                        && (error.error.kind() == io::ErrorKind::Unsupported
-                            || (cfg!(unix) && error.error.raw_os_error() == Some(libc::EPERM))) =>
+                    if error.error.kind() == io::ErrorKind::Unsupported
+                        || (cfg!(unix) && error.error.raw_os_error() == Some(libc::EPERM)) =>
                 {
-                    // Some volumes cannot publish without replacing an existing name. Only
-                    // ordinary uploads may use a plain rename, after trying to reuse the target.
-                    if Self::adopt_existing(target)? {
-                        return Ok(false);
-                    }
-                    error.path.persist(target).map_err(|error| error.error)?;
-                    return Ok(true);
+                    // Some volumes cannot publish without replacing an existing name. A plain
+                    // rename is safe once the target is checked under the publication lock.
+                    break self.land_by_rename(error.path, target, provisional);
                 }
-                Err(error) => return Err(error.error.into()),
+                Err(error) => break Err(error.error.into()),
             }
+        };
+        if let Some((marker, true)) = &marker
+            && !matches!(landed, Ok(true))
+        {
+            // The file at this name is not this approval's, so it is not provisional.
+            remove_if_present(marker)?;
         }
+        landed
     }
 
-    /// A normal upload can reuse a reviewed file before its decision commits. Mark the file
-    /// read-only under its file lock so rollback cleanup will leave the adopted copy in place.
-    fn adopt_existing(path: &Path) -> io::Result<bool> {
+    fn land_by_rename(&self, tmp: tempfile::TempPath, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+        let _publishing = self.publish_lock()?;
+        let taken = if provisional {
+            exists(target)?
+        } else {
+            self.adopt_existing(target)?
+        };
+        if taken {
+            return Ok(false);
+        }
+        tmp.persist(target).map_err(|error| error.error)?;
+        Ok(true)
+    }
+
+    /// Reuse the file at `path` for an ordinary write of the same bytes. A provisional file is
+    /// claimed by removing its marker under the file's lock, so rollback cleanup keeps it. False
+    /// when the name no longer holds the file that was opened.
+    fn adopt_existing(&self, path: &Path) -> io::Result<bool> {
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
-        if file.metadata()?.permissions().readonly() {
-            return Ok(true);
+        let marker = self.provisional_marker(path);
+        // A provisional publisher creates its marker before its file appears, so a file opened
+        // before the marker is checked and still named by the path afterwards is permanent.
+        let claim = exists(&marker)?;
+        if claim {
+            file.lock()?;
         }
-        file.lock()?;
         let meta = match path.metadata() {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -904,31 +978,37 @@ impl BlobStore {
         if stamp(&meta) != stamp(&file.metadata()?) {
             return Ok(false);
         }
-        make_read_only(&file)?;
+        if claim {
+            remove_if_present(&marker)?;
+        }
         Ok(true)
     }
 
     fn land(&self, tmp: &Path, h: &str) -> Result<(), BlobError> {
-        BlobStore::land_at(tmp, &self.path(h)?, false).map(|_| ())
+        self.land_at(tmp, &self.path(h)?, false).map(|_| ())
     }
 
     fn land_sealed(&self, tmp: &Path, slot: Slot, dek: &Dek, sha: &[u8; 32]) -> Result<(), BlobError> {
-        BlobStore::land_at(tmp, &self.sealed_path(slot, &dek.address(sha)), false).map(|_| ())
+        self.land_at(tmp, &self.sealed_path(slot, &dek.address(sha)), false)
+            .map(|_| ())
     }
 
-    /// Publish a spool already sealed and synced for this slot. Only its name changes.
-    /// The approval holds the blob lock. A writable target is still subject to rollback cleanup.
+    /// Publish a spool already sealed and synced for this slot, read-only. Only its name changes.
+    /// The approval holds the blob lock. Until it settles, its marker leaves the file to rollback
+    /// cleanup ([`BlobStore::settle_reviewed`]).
     pub(crate) fn land_reviewed(&self, tmp: &Path, slot: Slot, dek: &Dek, sha: &[u8; 32]) -> Result<(), BlobError> {
         let target = self.sealed_path(slot, &dek.address(sha));
-        if !BlobStore::land_at(tmp, &target, true)? {
+        if !self.land_at(tmp, &target, true)? {
             // A duplicate already owns this address. Check its binding before using it.
             SealedReader::open(File::open(target)?, dek, slot.id(), sha)?;
         }
         Ok(())
     }
 
-    /// Finish or remove the exact provisional copy that the approval attempted to publish.
-    /// A concurrent ordinary writer can adopt it independently of the database lock.
+    /// Finish or remove the exact provisional copy that the approval attempted to publish: keep it
+    /// by removing its marker, or remove the file and then the marker. A copy an ordinary writer
+    /// claimed has no marker and stays. Rollback removal runs under the profile's blob lock, which
+    /// every other removal of the name takes too.
     pub(crate) fn settle_reviewed(
         &self,
         owner: BlobOwner,
@@ -954,19 +1034,18 @@ impl BlobStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let opened = file.metadata()?;
-        if stamp(&current) != stamp(&opened) || opened.permissions().readonly() {
+        let marker = self.provisional_marker(&path);
+        if stamp(&current) != stamp(&file.metadata()?) || !exists(&marker)? {
             return Ok(());
         }
         let mut header = [0; HEADER];
         file.read_exact(&mut header)?;
         let fingerprint: [u8; 32] = Sha256::digest(header).into();
         if &fingerprint == seal {
-            if keep {
-                make_read_only(&file)?;
-            } else {
-                fs::remove_file(path)?;
+            if !keep {
+                fs::remove_file(&path)?;
             }
+            remove_if_present(&marker)?;
         }
         Ok(())
     }
@@ -2627,8 +2706,8 @@ mod tests {
         let Some(Found::Sealed { path, .. }) = store.find(owner, &sha)? else {
             panic!("expected a sealed file");
         };
-        // A reviewed approval publishes its file writable and retains its header fingerprint.
-        set_mode(&path, 0o600)?;
+        // A reviewed approval announces its file with a marker and retains its header fingerprint.
+        create_private(&store.provisional_marker(&path))?;
         let mut header = [0u8; HEADER];
         File::open(&path)?.read_exact(&mut header)?;
         let seal: [u8; 32] = Sha256::digest(header).into();
@@ -2672,16 +2751,184 @@ mod tests {
         let sealed = fs::read(&path)?;
         assert_eq!(store.put_bytes(owner, data)?, sha);
         assert_eq!(fs::read(path)?, sealed, "a duplicate upload replaced the existing copy");
-
-        let tmp = store.staging_path("upload-reviewed-test")?;
-        fs::write(&tmp, b"synthetic reviewed spool")?;
-        let reviewed = dir.path().join("reviewed");
-        assert!(matches!(
-            BlobStore::land_at(&tmp, &reviewed, true),
-            Err(BlobError::Io(error)) if error.kind() == io::ErrorKind::Unsupported
-        ));
-        assert!(!reviewed.exists());
         Ok(())
+    }
+
+    /// A sealed spool as a reviewed approval prepares it, with the slot, key, digest, header
+    /// fingerprint and the address it lands at.
+    struct ReviewedSpool {
+        spool: PathBuf,
+        slot: Slot,
+        dek: Arc<Dek>,
+        sha: [u8; 32],
+        seal: [u8; 32],
+        target: PathBuf,
+    }
+
+    /// A [`ReviewedSpool`] of `data` for `owner`.
+    fn reviewed_spool(store: &BlobStore, owner: BlobOwner, data: &[u8]) -> Result<ReviewedSpool, BlobError> {
+        let Some((slot, dek)) = store.sealing(owner)? else {
+            panic!("expected a sealing store");
+        };
+        let mut s = Sealing::new(&dek, slot.id());
+        let mut body = s.feed(data)?;
+        let (last, header, sha, _) = s.finish()?;
+        body.extend(last);
+        let spool = store.staging_path(&format!("copy-import-transfer-{}", Uuid::new_v4()))?;
+        let mut out = create_private(&spool)?;
+        out.write_all(&header)?;
+        out.write_all(&body)?;
+        out.sync_all()?;
+        let target = store.sealed_path(slot, &dek.address(&sha));
+        Ok(ReviewedSpool {
+            spool,
+            slot,
+            dek,
+            sha,
+            seal: Sha256::digest(header).into(),
+            target,
+        })
+    }
+
+    fn mode(path: &Path) -> io::Result<u32> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::metadata(path)?;
+            Ok(0o440)
+        }
+    }
+
+    #[test]
+    fn a_reviewed_file_lands_read_only_and_its_marker_tracks_rollback() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = sealing_store(dir.path())?;
+        let owner = BlobOwner::Profile(Uuid::new_v4());
+        let data = b"synthetic reviewed upload, kept";
+        let ReviewedSpool {
+            spool,
+            slot,
+            dek,
+            sha,
+            seal,
+            target,
+        } = reviewed_spool(&store, owner, data)?;
+        store.land_reviewed(&spool, slot, &dek, &sha)?;
+        // The file is read-only before the approval commits its reference.
+        assert_eq!(mode(&target)?, 0o440);
+        let marker = store.provisional_marker(&target);
+        assert!(marker.exists(), "a reviewed file lands without its marker");
+        store.settle_reviewed(owner, &hex::encode(sha), &seal, true)?;
+        assert!(!marker.exists(), "keeping the file left its marker");
+        assert_eq!(store.get_bytes(owner, &hex::encode(sha))?, data);
+        // Once kept, a later rollback of the same publication leaves the file.
+        store.settle_reviewed(owner, &hex::encode(sha), &seal, false)?;
+        assert_eq!(store.get_bytes(owner, &hex::encode(sha))?, data);
+
+        let data = b"synthetic reviewed upload, rolled back";
+        let ReviewedSpool {
+            spool,
+            slot,
+            dek,
+            sha,
+            seal,
+            target,
+        } = reviewed_spool(&store, owner, data)?;
+        store.land_reviewed(&spool, slot, &dek, &sha)?;
+        store.settle_reviewed(owner, &hex::encode(sha), &seal, false)?;
+        assert!(!target.exists(), "rollback left the provisional file");
+        assert!(!store.provisional_marker(&target).exists(), "rollback left the marker");
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_keeps_a_reviewed_file_that_an_ordinary_upload_reused() -> Result<(), BlobError> {
+        for no_clobber in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let store = sealing_store(dir.path())?;
+            let owner = BlobOwner::Profile(Uuid::new_v4());
+            let data = b"synthetic reviewed upload, adopted";
+            NO_NOCLOBBER.with(|flag| flag.set(!no_clobber));
+            let ReviewedSpool {
+                spool,
+                slot,
+                dek,
+                sha,
+                seal,
+                target,
+            } = reviewed_spool(&store, owner, data)?;
+            store.land_reviewed(&spool, slot, &dek, &sha)?;
+            let published = fs::read(&target)?;
+            // An ordinary upload of the same bytes reuses the file and claims it.
+            assert_eq!(store.put_bytes(owner, data)?, hex::encode(sha));
+            assert_eq!(fs::read(&target)?, published, "the ordinary upload replaced the file");
+            assert!(!store.provisional_marker(&target).exists());
+            store.settle_reviewed(owner, &hex::encode(sha), &seal, false)?;
+            NO_NOCLOBBER.with(|flag| flag.set(false));
+            assert_eq!(
+                store.get_bytes(owner, &hex::encode(sha))?,
+                data,
+                "rollback removed an adopted file (no-clobber: {no_clobber})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_uploads_land_without_no_clobber_support() -> Result<(), BlobError> {
+        let dir = tempfile::tempdir()?;
+        let store = sealing_store(dir.path())?;
+        let owner = BlobOwner::Profile(Uuid::new_v4());
+        NO_NOCLOBBER.with(|flag| flag.set(true));
+        let result = (|| {
+            // A rename-only volume still files a reviewed upload, read-only and provisional.
+            let data = b"synthetic reviewed upload on a rename-only volume";
+            let ReviewedSpool {
+                spool,
+                slot,
+                dek,
+                sha,
+                seal,
+                target,
+            } = reviewed_spool(&store, owner, data)?;
+            store.land_reviewed(&spool, slot, &dek, &sha)?;
+            assert_eq!(store.get_bytes(owner, &hex::encode(sha))?, data);
+            assert_eq!(mode(&target)?, 0o440);
+            assert!(store.provisional_marker(&target).exists());
+            assert!(!spool.exists(), "the spool stayed after it landed");
+            store.settle_reviewed(owner, &hex::encode(sha), &seal, false)?;
+            assert!(!target.exists(), "rollback left the provisional file");
+
+            // A reviewed upload never replaces a file an ordinary upload already published.
+            let data = b"synthetic ordinary upload first";
+            let ordinary = store.put_bytes(owner, data)?;
+            let ReviewedSpool {
+                spool,
+                slot,
+                dek,
+                sha,
+                seal,
+                target,
+            } = reviewed_spool(&store, owner, data)?;
+            assert_eq!(hex::encode(sha), ordinary);
+            let before = fs::read(&target)?;
+            store.land_reviewed(&spool, slot, &dek, &sha)?;
+            assert_eq!(
+                fs::read(&target)?,
+                before,
+                "the reviewed upload replaced the ordinary file"
+            );
+            assert!(!store.provisional_marker(&target).exists());
+            store.settle_reviewed(owner, &ordinary, &seal, false)?;
+            assert_eq!(store.get_bytes(owner, &ordinary)?, data);
+            Ok::<_, BlobError>(())
+        })();
+        NO_NOCLOBBER.with(|flag| flag.set(false));
+        result
     }
 
     #[test]
