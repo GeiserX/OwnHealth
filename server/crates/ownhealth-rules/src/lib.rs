@@ -38,7 +38,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-pub use engine::is_point_unassessed;
+pub use engine::{comparable_unit, has_prior_comparable_exact, is_point_unassessed};
 pub use ownhealth_core::canonical::{canonical_json, state_hash};
 pub use pack::{Pack, PackError, cpic_snapshot, load_pack};
 

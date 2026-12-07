@@ -786,10 +786,22 @@ async fn trend(
     let mut point_keys = Vec::new();
     // every result in the chart's unit with its key, the ones before the window first
     let mut series = Vec::new();
+    // Comparable units of prior non-sensitive exact measurements, matching engine::evaluate.
+    let mut prior_exact_units: BTreeSet<Option<String>> = BTreeSet::new();
     for r in &before_window {
         let Some(num) = r.value_num.filter(|_| r.value_cmp.is_none()) else {
             continue;
         };
+        if r.sensitivity.is_empty() {
+            prior_exact_units.insert(
+                ownhealth_rules::comparable_unit(
+                    r.value_canonical.is_some(),
+                    r.unit_canonical.as_deref(),
+                    r.printed_unit.as_deref(),
+                )
+                .map(str::to_string),
+            );
+        }
         let ucum = r.unit_ucum.as_deref();
         let value = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => normalize::convert(num, u, t, &group).ok().flatten(),
@@ -801,8 +813,6 @@ async fn trend(
             series.push((method_key(r.method.as_deref(), r.loinc.as_deref(), lab), v));
         }
     }
-    // Only exact measurements make a later point judgeable. Measurements before the window count.
-    let mut measured_before = !series.is_empty();
     for r in &rows {
         let Some(num) = r.value_num else {
             if r.value_text.is_some() || !r.printed_value.trim().is_empty() {
@@ -850,20 +860,39 @@ async fn trend(
             _ if target.is_none() || ucum == target.as_deref() => (Some(num), r.ref_low, r.ref_high),
             _ => (None, None, None),
         };
+        let p_unit = ownhealth_rules::comparable_unit(
+            r.value_canonical.is_some(),
+            r.unit_canonical.as_deref(),
+            r.printed_unit.as_deref(),
+        );
+        let p_unit_owned = p_unit.map(str::to_string);
         let Some(value) = value else {
+            if r.sensitivity.is_empty() && r.value_cmp.is_none() {
+                prior_exact_units.insert(p_unit_owned);
+            }
             skipped += 1;
             continue;
         };
         let day = day_of(r);
-        // Share the exact same unassessed policy with ownhealth-rules so chart and engine agree.
+        // Share the exact same unassessed policy and prior-exact definition with ownhealth-rules.
+        let has_ref_bounds = r.ref_low.is_some() || r.ref_high.is_some();
         let has_flag = r.interpretation.as_deref().is_some_and(|s| !s.is_empty())
             || r.printed_flag.as_deref().is_some_and(|s| !s.is_empty());
-        let unassessed = ownhealth_rules::is_point_unassessed(
-            measured_before,
-            r.ref_low.is_some() || r.ref_high.is_some(),
-            has_flag,
-            r.value_cmp.is_some(),
-        );
+        let mut has_prior_exact = prior_exact_units.contains(&p_unit_owned);
+        if !has_prior_exact && !has_ref_bounds && !has_flag && r.value_cmp.is_none() {
+            has_prior_exact = ownhealth_rules::has_prior_comparable_exact(
+                &mut tx,
+                profile_id,
+                &group,
+                r.effective_at,
+                r.recorded_at,
+                r.id,
+                p_unit,
+            )
+            .await?;
+        }
+        let unassessed =
+            ownhealth_rules::is_point_unassessed(has_prior_exact, has_ref_bounds, has_flag, r.value_cmp.is_some());
         if !unassessed && let std::collections::hash_map::Entry::Vacant(slot) = statuses.entry(day) {
             slot.insert(status(&mut tx, profile_id, &group, day).await?);
         }
@@ -872,7 +901,9 @@ async fn trend(
         let method_change = previous_key.as_ref().is_some_and(|k| *k != key);
         if r.value_cmp.is_none() {
             series.push((key.clone(), value));
-            measured_before = true;
+            if r.sensitivity.is_empty() {
+                prior_exact_units.insert(p_unit_owned);
+            }
         }
         previous_key = Some(key.clone());
         let printed: Vec<&str> = [Some(r.printed_value.as_str()), r.printed_unit.as_deref()]

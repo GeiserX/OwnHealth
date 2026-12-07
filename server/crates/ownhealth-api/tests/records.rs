@@ -2771,6 +2771,86 @@ async fn single_exact_lab_result_is_unassessed_on_both_chart_and_rules() -> R {
 }
 
 #[tokio::test]
+async fn lone_value_after_unconvertible_earlier_value_is_unassessed_on_both() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+
+    // Earlier glucose reading in an unconvertible unit (IU/L -> value_canonical is None).
+    commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Glucose".into(),
+            printed_value: "100".into(),
+            printed_unit: Some("IU/L".into()),
+            printed_ref_range: None,
+            printed_flag: None,
+            value_num: Some(Decimal::from(100)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            specimen: None,
+            loinc: Some("2345-7".into()),
+            alias_group: "glucose".into(),
+            unit_ucum: Some("[IU]/L".into()),
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: None,
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2025-02-01T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Later lone convertible glucose reading with no reference range or flag.
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": "Glucose", "loinc": "2345-7", "unit": "mg/dL", "value": "95", "date": "2026-03-02"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, trend) = get(&a, "alex", "/profiles/alex/trend?code=glucose").await?;
+    assert_eq!(status, StatusCode::OK, "{trend}");
+    let pts = trend["points"].as_array().expect("points");
+    assert_eq!(pts.len(), 1, "unconvertible earlier value is skipped: {trend}");
+    assert_eq!(
+        pts[0].get("status"),
+        Some(&Value::Null),
+        "chart must leave lone convertible point unassessed: {trend}"
+    );
+
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+    let word = ownhealth_rules::status_word(&mut conn, pid, "glucose", day).await?;
+    assert_eq!(
+        word, "nodata",
+        "rules engine must agree with chart when only an unconvertible earlier value exists"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive() -> R {
     use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation, get_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -3002,6 +3082,90 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
     )
     .await?;
 
+    // Case 8 (Finding 1): Spanish sex-banded row with /uL cleared must keep stored scale & N flag.
+    let c8 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Leucocitos".into(),
+            printed_value: "1000".into(),
+            printed_unit: Some("/uL".into()),
+            printed_ref_range: Some("Hombres: <1.234 Mujeres: <2.234".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(1000)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: None,
+            ref_high: Some(Decimal::from(1234)),
+            ref_applies: Some(json!({"sex": "male"})),
+            specimen: None,
+            loinc: Some("6690-2".into()),
+            alias_group: "wbc".into(),
+            unit_ucum: Some("/uL".into()),
+            value_canonical: Some(Decimal::from(1)),
+            unit_canonical: Some("10*3/uL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")?,
+            document_id: Some(es_doc),
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn::manual(Some(uid))),
+        CommitOptions::new("person"),
+    )
+    .await?;
+
+    // Case 9 (Finding 1): FHIR row whose stored bounds are received truth must never be re-picked.
+    let c9 = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c9".into(),
+            printed_value: "60".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Children: 20 - 50; Adults: 30 - 80".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(60)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::from(20)),
+            ref_high: Some(Decimal::from(50)),
+            ref_applies: Some(json!({"age_max": 17})),
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c9".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-03T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some("fhir:Observation/c9".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+
     // Verify Case 5 & 6 via add_manual_observation twice (6 then 7) + rederive.
     let step1 = add_manual_observation(
         &mut conn,
@@ -3124,6 +3288,28 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             want_high: Some("80"),
             want_applies: Some(json!({"age_min": 18})),
         },
+        Case {
+            label: "c8_es_banded_clear_unit_keeps_scale_and_flag",
+            id: c8.id,
+            name: "Leucocitos",
+            value: "1000",
+            unit: None,
+            date: "2026-03-01",
+            want_flag: Some("N"),
+            want_high: Some("1234"),
+            want_applies: Some(json!({"sex": "male"})),
+        },
+        Case {
+            label: "c9_fhir_received_bounds_not_repicked",
+            id: c9.id,
+            name: "Synthetic c9",
+            value: "60",
+            unit: None,
+            date: "2024-03-03",
+            want_flag: Some("H"),
+            want_high: Some("50"),
+            want_applies: Some(json!({"age_max": 17})),
+        },
     ];
 
     for tc in cases {
@@ -3180,7 +3366,56 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
         assert_eq!(http_row.ref_applies, tc.want_applies, "{} http ref_applies", tc.label);
     }
 
+    // Also commit an uncorrected raw FHIR row (effective_at >=18, stored <18 received bounds)
+    // so rederive checks both raw fhir_import and superseded-from-fhir_import rows.
+    let c9_raw = commit_observation(
+        &mut conn,
+        &ObservationIn {
+            profile_id: pid,
+            category: "laboratory".into(),
+            source_kind: "clinical".into(),
+            printed_name: "Synthetic c9 raw".into(),
+            printed_value: "60".into(),
+            printed_unit: None,
+            printed_ref_range: Some("Children: 20 - 50; Adults: 30 - 80".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::from(60)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::from(20)),
+            ref_high: Some(Decimal::from(50)),
+            ref_applies: Some(json!({"age_max": 17})),
+            specimen: None,
+            loinc: None,
+            alias_group: "synthetic_c9_raw".into(),
+            unit_ucum: None,
+            value_canonical: None,
+            unit_canonical: None,
+            interpretation: Some("H".into()),
+            derivation_version: "test".into(),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2024-03-03T12:00:00Z")?,
+            document_id: None,
+            candidate_row_id: None,
+            report_key: None,
+            sensitivity: Vec::new(),
+            fhir: None,
+        },
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            import_ref: Some("fhir:Observation/c9-raw".into()),
+            ..SrcIn::new("fhir_import")
+        }),
+        CommitOptions::new("import"),
+    )
+    .await?;
+
     let changed = rederive(&mut conn, Some(pid), None).await?;
     assert_eq!(changed, 0, "rederive must agree with hand-entry and MCP on every case");
+    let c9_raw_after = get_observation(&mut conn, c9_raw.id).await?.expect("c9_raw");
+    assert_eq!(c9_raw_after.ref_high, Some(Decimal::from(50)));
+    assert_eq!(c9_raw_after.ref_applies, Some(json!({"age_max": 17})));
+    assert_eq!(c9_raw_after.interpretation.as_deref(), Some("H"));
     Ok(())
 }

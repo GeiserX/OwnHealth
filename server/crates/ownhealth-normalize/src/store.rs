@@ -102,6 +102,22 @@ pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) 
     )
 }
 
+/// True when `obs_id` or any observation it superseded came from `fhir_import`, so its stored
+/// numeric reference bounds are received truth and must never be re-picked from printed text.
+pub async fn has_fhir_bounds(conn: &mut PgConnection, obs_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "with recursive chain (id, src_id, supersedes) as ( \
+             select id, src_id, supersedes from observation where id = $1 \
+             union \
+             select p.id, p.src_id, p.supersedes from observation p join chain c on p.id = c.supersedes \
+         ) \
+         select exists (select 1 from chain c join src s on s.id = c.src_id where s.kind = 'fhir_import')",
+    )
+    .bind(obs_id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 pub async fn normalize_correction(
     conn: &mut PgConnection,
     row: &RowIn<'_>,
@@ -172,7 +188,15 @@ async fn normalize_with_previous(
         // a correction reads the stored range in the language it was printed in, through the same
         // single resolver used by hand entry and rederive
         let range_lang = range_language(&mut *conn, old.document_id).await?;
-        let res = resolve_stored_range(old, range_lang, row.printed_unit, prof.sex_at_birth.as_deref(), age_on)?;
+        let received_bounds = has_fhir_bounds(&mut *conn, old.id).await?;
+        let res = resolve_stored_range(
+            old,
+            range_lang,
+            row.printed_unit,
+            prof.sex_at_birth.as_deref(),
+            age_on,
+            received_bounds,
+        )?;
         if let Some(c) = &res.check {
             checks.push(c.clone());
         }
@@ -504,8 +528,8 @@ fn json_of_str(v: &Option<String>) -> Value {
     v.as_ref().map_or(Value::Null, |s| Value::String(s.clone()))
 }
 
-/// The derived columns that changed, in `_DERIVED` order, as `[old, new]` pairs.
-fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
+/// The derived columns (and any re-picked reference band columns) that changed, as `[old, new]` pairs.
+fn diff(o: &Observation, d: &Derived, r: &ResolvedRange) -> Map<String, Value> {
     let mut out = Map::new();
     let mut text = |k: &str, a: &Option<String>, b: &Option<String>| {
         if a != b {
@@ -530,14 +554,31 @@ fn diff(o: &Observation, d: &Derived) -> Map<String, Value> {
     };
     text("unit_canonical", &o.unit_canonical, &d.unit_canonical);
     text("interpretation", &o.interpretation, &d.interpretation);
+    if o.ref_low != r.ref_low {
+        out.insert(
+            "ref_low".into(),
+            json!([json_of_decimal(o.ref_low), json_of_decimal(r.ref_low)]),
+        );
+    }
+    if o.ref_high != r.ref_high {
+        out.insert(
+            "ref_high".into(),
+            json!([json_of_decimal(o.ref_high), json_of_decimal(r.ref_high)]),
+        );
+    }
+    let old_applies = o.ref_applies.as_ref().and_then(non_empty_applies);
+    if old_applies != r.ref_applies {
+        out.insert(
+            "ref_applies".into(),
+            json!([
+                old_applies.unwrap_or(Value::Null),
+                r.ref_applies.clone().unwrap_or(Value::Null),
+            ]),
+        );
+    }
     out
 }
 
-/// `lang` is the language the row was printed in: its reading wins over any other that also matches.
-/// `unit` is the row's printed unit as it is saved now, so a unit edit reads the range as rederive will.
-/// The range a stored row is judged by, the same for a correction and for rederive: its stored bounds
-/// when it has them (with the operator its printed range gives them), else the range picked again from
-/// its printed text. The stored bounds themselves are never changed here.
 /// Single authoritative range resolution for a stored observation, shared by hand-entry
 /// corrections, MCP corrections, and `rederive`.
 #[derive(Debug, Clone)]
@@ -600,25 +641,31 @@ fn find_matching_band(
 
 /// Resolve the judging range and persisted bounds for an existing stored observation.
 ///
+/// `lang` is the language the row was printed in; `unit` is the row's printed unit as it is saved
+/// now; `received_bounds` is true for rows whose numeric bounds are received truth (`fhir_import`).
 /// Every path (hand entry, structured writer, MCP correction, and `rederive`) calls this function
 /// so they never disagree on parser selection, `low >= high` rejection, operator recovery when a
-/// unit is cleared, or re-picking an age-banded range when the observation date moves.
+/// unit is cleared, or re-picking an age/sex-banded range when the observation date or profile
+/// moves.
 pub fn resolve_stored_range(
     row: &Observation,
     lang: &str,
     unit: Option<&str>,
     sex: Option<&str>,
     age: Option<i32>,
+    received_bounds: bool,
 ) -> Result<ResolvedRange> {
     let printed = row.printed_ref_range.as_deref().filter(|s| !s.trim().is_empty());
     let mut check: Option<Check> = None;
     let mut picked: Option<RefRange> = None;
+    let mut same_reading_bands: Vec<RefRange> = Vec::new();
 
     if let Some(pr) = printed {
         let manual_picked = is_manual_range_source(row)
             .then(|| crate::text::parse_manual_range(pr))
             .flatten();
         if let Some(m) = manual_picked {
+            same_reading_bands.push(m.clone());
             if let (Some(lo), Some(hi)) = (m.low, m.high)
                 && lo >= hi
             {
@@ -659,23 +706,26 @@ pub fn resolve_stored_range(
                     "no printed range applies to this profile's sex and age".into(),
                 ));
             }
+            same_reading_bands = ranges;
         }
     }
 
     let row_applies = row.ref_applies.as_ref().and_then(non_empty_applies);
 
     if row.ref_low.is_some() || row.ref_high.is_some() {
-        // If stored bounds came from a demographic/age band in printed_ref_range, re-pick the band
-        // for the current date/age instead of keeping the stale band's bounds (#261).
-        if let (Some(applies), Some(pr)) = (&row_applies, printed) {
+        // Re-pick only when: (1) bounds are not received truth (fhir_import), (2) stored bounds
+        // match a band from the SAME reading that produced `picked`, and (3) `picked` succeeded.
+        // Otherwise keep the stored bounds so clearing a unit or missing sex/birth date never
+        // rewrites a scale or drops an H/L flag (#261).
+        if !received_bounds && let (Some(applies), Some(new_band)) = (&row_applies, &picked) {
             let matches_stored =
                 |r: &RefRange| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == *applies;
-            if find_matching_band(pr, lang, unit, matches_stored)?.is_some() {
+            if same_reading_bands.iter().any(matches_stored) {
                 return Ok(ResolvedRange {
-                    ref_low: picked.as_ref().and_then(|r| r.low),
-                    ref_high: picked.as_ref().and_then(|r| r.high),
-                    ref_applies: picked.as_ref().and_then(|r| non_empty_applies(&r.applies_to)),
-                    range: picked,
+                    ref_low: new_band.low,
+                    ref_high: new_band.high,
+                    ref_applies: non_empty_applies(&new_band.applies_to),
+                    range: Some(new_band.clone()),
                     check,
                 });
             }
@@ -754,9 +804,12 @@ pub fn stored_numeric_range(
 /// Recompute the derived layer (loinc, alias group, canonical, interpretation) after a table change.
 ///
 /// Observation rows are immutable, so a changed row is superseded by a copy with the new derived
-/// layer and the same source; truth and parsed columns never change. Only current rows are touched
-/// (a provisional row waits for its final report). One `rederive_diff` review item lists what
-/// changed, and each touched profile gets a `state.rebuild` job. Returns the changed count.
+/// layer and the same source; truth columns never change, except that age/sex-banded `ref_low`,
+/// `ref_high`, and `ref_applies` parsed from `printed_ref_range` (never received FHIR bounds or
+/// hand-typed bounds) may be re-picked when the profile or date matches a different band. Only
+/// current rows are touched (a provisional row waits for its final report). One `rederive_diff`
+/// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
+/// the changed count.
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
     let version = derivation_version();
     let since = since.and_then(|d| {
@@ -785,12 +838,17 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             Some(l) if tables::LANGS.contains(&l) => l,
             _ => "en",
         };
+        // a structured source's LOINC, UCUM code, and ref bounds are truth: keep them
+        let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
+        let received_bounds = fhir_import
+            || (r.supersedes.is_some()
+                && (r.ref_low.is_some() || r.ref_high.is_some())
+                && r.ref_applies.is_some()
+                && has_fhir_bounds(&mut *conn, r.id).await?);
         let sex = row.sex_at_birth.as_deref();
         let age_then = age_at(row.birth_date, row.effective_date);
-        let resolved = resolve_stored_range(r, lang, r.printed_unit.as_deref(), sex, age_then)?;
-        let range = resolved.range;
-        // a structured source's LOINC and UCUM code are truth: keep them, whoever accepted the row
-        let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
+        let resolved = resolve_stored_range(r, lang, r.printed_unit.as_deref(), sex, age_then, received_bounds)?;
+        let range = resolved.range.clone();
         let received = r.accepted_by == "import" || fhir_import;
         let keep_code = r
             .loinc
@@ -829,11 +887,8 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         if derived.loinc.is_none() && r.loinc.is_some() {
             continue; // never lose a code a row already had
         }
-        let old_applies = r.ref_applies.as_ref().and_then(non_empty_applies);
-        let band_changed =
-            resolved.ref_low != r.ref_low || resolved.ref_high != r.ref_high || resolved.ref_applies != old_applies;
-        let changed = diff(r, &derived);
-        if changed.is_empty() && !band_changed {
+        let changed = diff(r, &derived, &resolved);
+        if changed.is_empty() {
             continue;
         }
         let new = ObservationIn {

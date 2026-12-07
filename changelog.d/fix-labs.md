@@ -2,3 +2,4 @@
 - **Age-banded range updates on date edits.** Moving a lab result's date past an age cutoff re-picks the matching band from its printed reference range across HTTP, structured, MCP, and rederive paths while keeping hand-typed bounds unchanged.
 - **Shipped antibody titre codes.** Added verified LOINC `Titr` codes for ANA (`5048-4`), RPR (`31147-2`), and ASO (`5371-0`) with English and Spanish aliases so dilution results on mapped titre codes auto-accept without review.
 - **Lone lab result status.** The rules engine and the trend chart now share one policy and both leave a single exact lab result with no reference range or flag unassessed.
+- **Re-derive age and sex reference bands.** `normalize.rederive` may now re-pick age/sex reference bands from `printed_ref_range` and save the new `ref_low`, `ref_high`, and `ref_applies` as a new superseded version (recorded in `rederive_diff`); received FHIR bounds and hand-typed bounds are never rewritten.
