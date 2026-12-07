@@ -1695,6 +1695,81 @@ async fn a_corrected_relative_nobody_holds_comes_back_with_its_corrections() -> 
     Ok(())
 }
 
+/// An "adopt?" suggestion whose preview offers to restore a corrected relative nobody holds any more
+/// is one its approval takes: the preview and the approval agree, the local relative becomes the
+/// shared one, and every authored change stays (#305 review round 3, finding 2).
+#[tokio::test]
+async fn an_adoption_takes_the_restoration_its_preview_offers() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (sam, user) = (fam.profile("sam"), fam.user("sam"));
+    let (tagged, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam"), &[TOMAS]).await?;
+    let ancestor = the_shared(&mut tx, sam).await?.ancestor_id.expect("shared");
+    // an untagged copy from another source, adopted: its version is published from Sam's profile
+    let plain = Rel { tag: None, ..TOMAS };
+    let (first, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam-b"), &[plain]).await?;
+    let adopt = one_item(&mut tx, first, intake::ADOPT).await?;
+    approve(&mut tx, &adopt, user, json!({})).await?;
+    // a person corrects the relative, then both files leave
+    shared::lock_history(&mut tx, fam.household_id).await?;
+    ancestors::lock(&mut tx, &[ancestor]).await?;
+    let changes = shared::ChangeSet {
+        actor: Some(user),
+        reason: Some("synthetic correction"),
+        ..shared::ChangeSet::default()
+    };
+    let note = "a note a person wrote";
+    shared::author(
+        &mut tx,
+        ancestor,
+        &changes,
+        &[(resolve::Unit::Notes, resolve::Op::Set(json!(note)))],
+    )
+    .await?;
+    retract_document_facts(&mut tx, tagged, "synthetic withdrawal").await?;
+    retract_document_facts(&mut tx, first, "synthetic withdrawal").await?;
+    assert!(shared_rows(&mut tx, sam).await?.is_empty(), "nobody holds the relative");
+
+    // the same version again, with a local relative of Sam's that it suggests adopting
+    let (doc, _) = upload(&mut tx, &env, &fam, "sam", Some("synthetic-sam-b"), &[plain]).await?;
+    let observed: Uuid = sqlx::query_scalar("select id from family_source_observation where document_id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
+    let obs = intake::observation(&mut tx, observed).await?.expect("observation");
+    let mut typed = family::MemberIn::new(sam, "GGRFTH");
+    typed.display_name = Some("Tomás Ortega".into());
+    typed.deceased = true;
+    typed.death_date = Some("1951".into());
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(sam),
+        ..SrcIn::new("manual")
+    });
+    let local = family::add(&mut tx, &typed, &src, "person", None, None).await?;
+    let item = intake::suggest_adopt(&mut tx, &obs, sam, local.id, ancestor).await?;
+    let item = review::get_item(&mut tx, item).await?.expect("item");
+
+    let preview = intake::preview(&mut tx, &item, user, None).await?;
+    assert_eq!(preview["restores"], json!(true), "{preview}");
+    assert_eq!(preview["fields"], json!([]));
+    assert!(
+        !preview.to_string().contains(note),
+        "no retained fact shows before the restoration"
+    );
+    let accepted = review::accept(&mut tx, item.id, user, Some(&json!({"digest_seen": preview["digest"]}))).await;
+    assert!(
+        accepted.is_ok(),
+        "the approval takes what the preview offered: {accepted:?}"
+    );
+    let row = the_shared(&mut tx, sam).await?;
+    assert_eq!((row.ancestor_id, row.notes.as_deref()), (Some(ancestor), Some(note)));
+    let local = family::get(&mut tx, local.id).await?.expect("local row");
+    assert_eq!(local.status, "superseded", "the local relative became the shared one");
+    Ok(())
+}
+
 /// A person who links a relative to a profile whose file endpoint no file supports any more makes
 /// that endpoint a manual link, which shows: the share never answers success while the relative
 /// stays hidden there (#305 review round 2, finding 5).

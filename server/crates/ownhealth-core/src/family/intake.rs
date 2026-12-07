@@ -2354,8 +2354,16 @@ pub async fn accept_adopt(
         return Err(Error::Review("the item names no shared relative".into()));
     };
     ancestors::lock(&mut *conn, &[target]).await?;
-    let Some((before, after, _, _)) = ctx.compare(&mut *conn, target).await? else {
-        return Err(Error::Review(CLOSED.into()));
+    // the relative shows to the reviewer, or the preview offered to restore it, with no field on
+    // offer ([`restoration`]): an adoption writes no authored change either way, so the approval
+    // takes the restoration the preview offered, under the same limits as a link's (#305 review
+    // round 3, finding 2)
+    let (before, after, blind) = match ctx.compare(&mut *conn, target).await? {
+        Some((before, after, _, _)) => (before, after, false),
+        None => match restoration(&mut *conn, &ctx, target).await? {
+            Some((before, after)) => (before, after, true),
+            None => return Err(Error::Review(CLOSED.into())),
+        },
     };
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
     match binding {
@@ -2371,7 +2379,7 @@ pub async fn accept_adopt(
     let now = decision_digest(item.id, Some(target), binding, end, Some(before.token()));
     let seen = digest_sent(edits)?;
     let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
-    let restoring = !may_edit && restores(&mut *conn, target, &ctx.obs, ctx.profile).await?;
+    let restoring = blind || (!may_edit && restores(&mut *conn, target, &ctx.obs, ctx.profile).await?);
     // an adoption writes no authored change: the file's values resolve as they would on a link
     precondition(
         seen,
