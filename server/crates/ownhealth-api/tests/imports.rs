@@ -2769,6 +2769,65 @@ async fn staged_approval_allows_profile_writes_and_proposer_mcp_during_file_prep
     Ok(())
 }
 
+/// An approval whose file preparation ends while another approval of the same proposal committed
+/// replays that approval, whatever stopped its own: the proposer lost access, or the disk failed.
+async fn staged_approval_replays_a_committed_approval(revoke: bool) -> R {
+    use ownhealth_core::documents::import_transfer::{fail_staged_filing, pause_staged_filing};
+
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let token = new_transfer_token(&a).await?;
+    let queued = stage_document(&a, token.id, "synthetic.pdf", &glucose_pdf("LN-FILING-REPLAY")).await?;
+    let (arrival, release) = pause_staged_filing(profile);
+    if !revoke {
+        fail_staged_filing(profile);
+    }
+    let accept = format!("/review/{}/accept", queued.proposal_id);
+    let decided = async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), arrival).await??;
+        // What a committed approval from another request leaves behind.
+        sqlx::query("update review_item set status = 'accepted', decided_by = $2, decided_at = now() where id = $1")
+            .bind(queued.proposal_id)
+            .bind(a.family.user("alex"))
+            .execute(&a.rt.pool)
+            .await?;
+        if revoke {
+            sqlx::query("update api_token set revoked_at = now() where id = $1")
+                .bind(token.id)
+                .execute(&a.rt.pool)
+                .await?;
+        }
+        let _ = release.send(());
+        Ok::<_, anyhow::Error>(())
+    };
+    let (approved, decided) = tokio::join!(a.post("alex", &accept, Some(json!({}))), decided);
+    decided?;
+    let (status, body) = approved?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        a.count("select count(*) from audit_event where action = 'mcp_change_accept_replay'")
+            .await?,
+        1
+    );
+    assert_eq!(a.count("select count(*) from document").await?, 0);
+    assert!(
+        std::fs::read_dir(a.rt.settings.blobs_path().join("tmp"))?
+            .next()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_approval_replays_a_committed_approval_after_the_proposer_lost_access() -> R {
+    staged_approval_replays_a_committed_approval(true).await
+}
+
+#[tokio::test]
+async fn staged_approval_replays_a_committed_approval_after_a_disk_error() -> R {
+    staged_approval_replays_a_committed_approval(false).await
+}
+
 async fn fail_staged_approval_commit(a: &App) -> anyhow::Result<(sqlx::Transaction<'_, sqlx::Postgres>, i32)> {
     sqlx::raw_sql(
         "create function fail_approval_commit() returns trigger language plpgsql as $$
@@ -2986,6 +3045,7 @@ async fn staged_approval_rechecks_proposer_permission_revoked_during_verificatio
 
 #[tokio::test]
 async fn staged_approval_replays_when_two_verified_requests_queue_for_the_blob() -> R {
+    use ownhealth_core::documents::import_transfer::approvals_waiting_to_verify;
     use ownhealth_core::documents::lock_blob;
 
     let a = app().await?;
@@ -3007,18 +3067,25 @@ async fn staged_approval_replays_when_two_verified_requests_queue_for_the_blob()
     let accept = format!("/review/{}/accept", queued.proposal_id);
     let approve = |who| a.post(who, &accept, Some(json!({})));
     let second = async {
-        let (first_pid, query) = transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
+        let (_, query) = transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
         anyhow::ensure!(
             query.starts_with("select pg_advisory_xact_lock"),
             "first approval waited at {query}"
         );
         let release = async {
-            // PostgreSQL reports the first queued request as a blocker of the second.
-            let (_, query) = transfer_lock_waiter(&a.rt.pool, first_pid).await?;
-            anyhow::ensure!(
-                query.starts_with("select pg_advisory_xact_lock"),
-                "second approval waited at {query}"
-            );
+            // The second request waits for the first one's verification, before it spools a copy.
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while approvals_waiting_to_verify(queued.proposal_id) != 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("the second approval did not wait for the first"))?;
+            let spools = std::fs::read_dir(a.rt.settings.blobs_path().join("tmp"))?
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("copy-import-transfer-"))
+                .count();
+            anyhow::ensure!(spools == 1, "{spools} verification copies while one approval verified");
             gate.rollback().await?;
             Ok::<_, anyhow::Error>(())
         };

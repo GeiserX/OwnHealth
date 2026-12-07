@@ -533,7 +533,7 @@ impl Drop for SniffFile {
 
 #[cfg(feature = "testing")]
 mod filing_pause {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{LazyLock, Mutex};
 
     use tokio::sync::oneshot;
@@ -558,10 +558,23 @@ mod filing_pause {
             let _ = released.await;
         }
     }
+
+    static FAILS: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Mutex::default);
+
+    /// Make the next file preparation for `profile` fail with an I/O error after its pause.
+    pub fn fail(profile: Uuid) {
+        if let Ok(mut fails) = FAILS.lock() {
+            fails.insert(profile);
+        }
+    }
+
+    pub(super) fn failing(profile: Uuid) -> bool {
+        FAILS.lock().is_ok_and(|mut fails| fails.remove(&profile))
+    }
 }
 
 #[cfg(feature = "testing")]
-pub use filing_pause::arm as pause_staged_filing;
+pub use filing_pause::{arm as pause_staged_filing, fail as fail_staged_filing};
 
 struct VerifiedFile {
     path: SniffFile,
@@ -885,7 +898,12 @@ async fn verify_for_approval(
         return Err(verify_error(TransferError::Unsupported));
     }
     #[cfg(feature = "testing")]
-    filing_pause::wait(profile_id).await;
+    {
+        filing_pause::wait(profile_id).await;
+        if filing_pause::failing(profile_id) {
+            return Err(std::io::Error::other("injected file preparation failure").into());
+        }
+    }
     upload.file.sync_all().await?;
     let cleanup_job = upload.publication.reserve(conn, &key).await?;
     Ok(VerifiedTransfer {
@@ -898,9 +916,51 @@ async fn verify_for_approval(
     })
 }
 
+/// One approval of a proposal verifies its upload at a time. Each verification spools a full copy
+/// of the upload, so queued requests wait here instead of spooling their own, and then read the
+/// proposal again: once the first approval commits they replay it. The turn is held until the
+/// decision is settled and is released when the request ends, also when it is cancelled.
+mod verifying {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+
+    use tokio::sync::{Mutex as Turn, OwnedMutexGuard};
+    use uuid::Uuid;
+
+    static TURNS: LazyLock<Mutex<HashMap<Uuid, Weak<Turn<()>>>>> = LazyLock::new(Mutex::default);
+
+    fn turn(proposal: Uuid) -> Arc<Turn<()>> {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(&proposal).and_then(Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(Turn::new(()));
+        turns.insert(proposal, Arc::downgrade(&turn));
+        turn
+    }
+
+    pub(super) async fn wait(proposal: Uuid) -> OwnedMutexGuard<()> {
+        turn(proposal).lock_owned().await
+    }
+
+    /// How many requests wait for the proposal's current verification to end.
+    #[cfg(feature = "testing")]
+    pub fn waiting(proposal: Uuid) -> usize {
+        let turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns
+            .get(&proposal)
+            .map_or(0, |turn| turn.strong_count().saturating_sub(1))
+    }
+}
+
+#[cfg(feature = "testing")]
+pub use verifying::waiting as approvals_waiting_to_verify;
+
 pub struct PreparedApproval {
     item: ReviewItem,
     verified: Result<Option<VerifiedTransfer>>,
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// Check visibility and verify the submitted bytes on a connection outside the decision transaction.
@@ -920,21 +980,29 @@ pub async fn prepare_approval(
             "A staged upload cannot be edited during approval.".into(),
         ));
     }
+    let (turn, item) = if item.status == "open" {
+        let turn = verifying::wait(item.id).await;
+        // Read the proposal again: an approval that held the turn may have decided it.
+        let current = crate::review::get_item(conn, item.id)
+            .await?
+            .filter(|current| current.kind == MCP_CHANGE_KIND && current.ref_table.as_deref() == Some(REF_TABLE))
+            .ok_or_else(unavailable)?;
+        (Some(turn), current)
+    } else {
+        (None, item.clone())
+    };
     let verified = match item.status.as_str() {
         "accepted" => Ok(None),
         "open" => {
-            let proposer = proposer_permission(conn, item, reviewer.profile.id, false).await?;
+            let proposer = proposer_permission(conn, &item, reviewer.profile.id, false).await?;
             // A concurrent decision may clear the bytes or delete the profile key.
-            verify_for_approval(conn, blobs, item, &reviewer, &proposer)
+            verify_for_approval(conn, blobs, &item, &reviewer, &proposer)
                 .await
                 .map(Some)
         }
         _ => return Err(Error::Review("This proposal is no longer open.".into())),
     };
-    Ok(PreparedApproval {
-        item: item.clone(),
-        verified,
-    })
+    Ok(PreparedApproval { item, verified, turn })
 }
 
 /// Apply a prepared import in the browser review transaction. A duplicate stays opaque in the
@@ -943,8 +1011,10 @@ pub async fn approve(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     reviewer: &Principal,
-    prepared: PreparedApproval,
+    mut prepared: PreparedApproval,
 ) -> Result<Vec<Uuid>> {
+    // Keep this request's verification turn until its upload is settled, after the decision.
+    let _turn = prepared.turn.take();
     let cleanup = prepared
         .verified
         .as_ref()
@@ -1009,7 +1079,7 @@ async fn approve_locked(
         lock_mcp_change_after_dependencies, lock_mcp_import_after_dependencies, lock_upload_duplicate,
     };
 
-    let PreparedApproval { item, verified } = prepared;
+    let PreparedApproval { item, verified, .. } = prepared;
     let profile_id = item.profile_id.ok_or_else(unavailable)?;
     let user_id = reviewer.user_id.ok_or_else(unavailable)?;
     if !lock_profile_for_share(conn, profile_id).await? {
@@ -1035,17 +1105,24 @@ async fn approve_locked(
         Ok(Some(verified)) => Ok(verified),
         Err(error) => Err(error),
     };
-    let proposer_permission = proposer_permission(conn, &item, profile_id, true).await?;
-    // Lock the blob and any duplicate before the proposal. Rejection locks the proposal
-    // before its trigger clears the transfer, so the transfer row must come last.
-    let prepared = match verified {
-        Ok(verified) => {
-            let sha = verified.upload.publication.sha.clone();
-            let existing = lock_upload_duplicate(conn, profile_id, &verified.upload.sha, &sha).await?;
-            Ok((verified, sha, existing))
-        }
+    // A conflict here waits for the locked proposal: an approval that committed meanwhile makes this
+    // request a replay, which needs no proposer permission. Only filing the upload needs it.
+    let proposer_permission = match proposer_permission(conn, &item, profile_id, true).await {
+        Ok(permission) => Ok(permission),
         Err(error @ Error::Review(_)) => Err(error),
         Err(error) => return Err(error),
+    };
+    // Lock the blob and any duplicate before the proposal. Rejection locks the proposal
+    // before its trigger clears the transfer, so the transfer row must come last.
+    let prepared = match (verified, proposer_permission) {
+        (Ok(verified), Ok(proposer)) => {
+            let sha = verified.upload.publication.sha.clone();
+            let existing = lock_upload_duplicate(conn, profile_id, &verified.upload.sha, &sha).await?;
+            Ok((verified, proposer, sha, existing))
+        }
+        // Any verification error, an I/O error too, waits for the proposal's status: an approval that
+        // committed meanwhile settled the upload, and this request is its replay.
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
     };
     let item = lock_mcp_import_after_dependencies(conn, &item).await?;
     // A concurrent acceptance may already have cleared the transfer or its chunks.
@@ -1053,7 +1130,7 @@ async fn approve_locked(
         write_audit(conn, &event("mcp_change_accept_replay")).await?;
         return Ok(Vec::new());
     }
-    let (verified, sha, existing) = prepared?;
+    let (verified, proposer_permission, sha, existing) = prepared?;
     let VerifiedTransfer {
         transfer,
         key,
