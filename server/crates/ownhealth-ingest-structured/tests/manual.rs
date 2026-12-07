@@ -415,3 +415,71 @@ async fn a_typed_value_at_midnight_with_no_time_is_kept_twice() -> R {
     assert_ne!(second.id, first.id);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_manual_timing_correction_preserves_stored_ucum_when_display_unit_differs_or_is_absent() -> R {
+    use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use serde_json::json;
+    use std::str::FromStr;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let at = FixedOffset::east_opt(0)
+        .and_then(|z| z.with_ymd_and_hms(2026, 6, 3, 9, 0, 0).single())
+        .ok_or_else(|| anyhow::anyhow!("date"))?;
+
+    for display_unit in [Some("milligrams per deciliter"), None] {
+        let imported = ObservationIn::from_json(json!({
+            "profile_id": fam.profile("alex"),
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "95",
+            "value_num": "95",
+            "printed_unit": display_unit,
+            "unit_ucum": "mg/dL",
+            "value_canonical": "5.27",
+            "unit_canonical": "mmol/L",
+            "loinc": "2345-7",
+            "alias_group": "glucose",
+            "derivation_version": "0",
+            "effective_at": "2026-06-02T09:00:00Z",
+        }))?;
+        let src = SrcRef::New(SrcIn::manual(Some(fam.user("alex"))));
+        let orig = commit_observation(&mut tx, &imported, &src, CommitOptions::new("import")).await?;
+
+        let corrected = add_manual_observation(
+            &mut tx,
+            &ManualObservation {
+                profile_id: fam.profile("alex"),
+                user_id: fam.user("alex"),
+                name: "Glucose",
+                value: "95",
+                unit: display_unit,
+                effective_at: at,
+                note: None,
+                category: Some("laboratory"),
+                loinc: Some("2345-7"),
+                value_code: None,
+                corrects: Some(orig.id),
+                reason: Some("date corrected"),
+            },
+        )
+        .await?;
+
+        let saved = get_observation(&mut tx, corrected.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+        assert_eq!(saved.unit_ucum.as_deref(), Some("mg/dL"), "unit={display_unit:?}");
+        assert_eq!(
+            saved.value_canonical,
+            Some(Decimal::from_str("5.27")?),
+            "unit={display_unit:?}"
+        );
+        assert_eq!(saved.unit_canonical.as_deref(), Some("mmol/L"), "unit={display_unit:?}");
+        assert_eq!(saved.loinc.as_deref(), Some("2345-7"), "unit={display_unit:?}");
+    }
+    Ok(())
+}

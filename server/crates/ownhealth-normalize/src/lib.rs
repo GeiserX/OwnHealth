@@ -15,7 +15,7 @@ use num_rational::BigRational;
 use num_traits::{Signed, Zero};
 use ownhealth_core::Result;
 use ownhealth_core::acceptance::Check;
-use ownhealth_core::observations::ObservationIn;
+use ownhealth_core::observations::{Observation, ObservationIn};
 use ownhealth_core::pyjson::py_decimal_str;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -428,12 +428,16 @@ impl DerivedIdentity {
 /// Apply the full derived identity (`loinc`, `alias_group`, `method`, `specimen`, `unit_ucum`,
 /// `value_canonical`, `unit_canonical`, `derivation_version`) onto `target` as one set.
 /// `explicit_loinc` wins over the derived LOINC when non-empty; `clear_units` clears
-/// unit/canonical fields for text results.
+/// unit/canonical fields for text results. When `previous` is supplied and value, printed unit,
+/// and resolved LOINC are unchanged (and `previous` has stored UCUM/canonical values), keep
+/// `previous`'s stored `unit_ucum`, `value_canonical`, and `unit_canonical` instead of
+/// overwriting them with a re-parse of the display unit.
 pub fn apply_derived_identity(
     target: &mut ObservationIn,
     identity: &DerivedIdentity,
     explicit_loinc: Option<&str>,
     clear_units: bool,
+    previous: Option<&Observation>,
 ) {
     target.loinc = explicit_loinc
         .filter(|l| !l.is_empty())
@@ -442,10 +446,27 @@ pub fn apply_derived_identity(
     target.alias_group = identity.alias_group.clone();
     target.method = identity.method.clone();
     target.specimen = identity.specimen.clone();
+    let preserve_units = !clear_units
+        && previous.is_some_and(|prev| {
+            let has_stored_units =
+                prev.unit_ucum.is_some() || prev.value_canonical.is_some() || prev.unit_canonical.is_some();
+            let value_unchanged = prev.value_num == target.value_num
+                && prev.value_cmp == target.value_cmp
+                && prev.value_code == target.value_code
+                && (prev.value_num.is_some() || prev.printed_value == target.printed_value);
+            let unit_unchanged = prev.printed_unit.as_deref().filter(|u| !u.is_empty())
+                == target.printed_unit.as_deref().filter(|u| !u.is_empty());
+            let loinc_unchanged = prev.loinc == target.loinc;
+            has_stored_units && value_unchanged && unit_unchanged && loinc_unchanged
+        });
     if clear_units {
         target.unit_ucum = None;
         target.value_canonical = None;
         target.unit_canonical = None;
+    } else if let Some(prev) = previous.filter(|_| preserve_units) {
+        target.unit_ucum = prev.unit_ucum.clone();
+        target.value_canonical = prev.value_canonical;
+        target.unit_canonical = prev.unit_canonical.clone();
     } else {
         target.unit_ucum = identity.unit_ucum.clone();
         target.value_canonical = identity.value_canonical;
