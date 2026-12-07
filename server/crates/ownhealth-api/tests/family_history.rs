@@ -1932,6 +1932,176 @@ async fn a_promoted_attachment_moved_to_another_profile_leaves_the_shared_link()
     Ok(())
 }
 
+/// A document moved to another profile stays behind when its relative gets a new version, through a
+/// local correction or a promotion: the new versions carry only documents still on this profile.
+#[tokio::test]
+async fn a_document_moved_before_a_new_version_is_not_carried_to_it() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let_alex_import_for_sam(&a).await?;
+    let bytes = b"Synthetic moved register fixture";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+    let doc = create_document(
+        &mut *a.db.pool.acquire().await?,
+        &NewDocument::upload(
+            a.family.household_id,
+            Some(alex),
+            &sha,
+            "application/pdf",
+            bytes.len() as i64,
+        ),
+    )
+    .await?
+    .id;
+    let uri = "/profiles/alex/family";
+    let mut relatives = Vec::new();
+    for relationship in ["GGRFTH", "GGRMTH"] {
+        let (status, member) = send(
+            &a,
+            "alex",
+            "POST",
+            uri,
+            Some(json!({"relationship": relationship, "deceased": true, "attach_document_ids": [doc]})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{member}");
+        relatives.push(member["id"].as_str().expect("relative").to_string());
+    }
+    let (status, moved) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{doc}/assign"),
+        Some(json!({"profile": "sam"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+
+    let (status, corrected) = send(
+        &a,
+        "alex",
+        "PUT",
+        &format!("{uri}/{}", relatives[0]),
+        Some(json!({"relationship": "GGRFTH", "deceased": true, "notes": "Synthetic correction"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{corrected}");
+    let (status, shared) = send(
+        &a,
+        "alex",
+        "PUT",
+        &format!("{uri}/{}", relatives[1]),
+        Some(json!({"relationship": "GGRMTH", "deceased": true, "shared": true})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    assert_eq!(shared["shared"], true, "{shared}");
+    for (what, version) in [("correction", &corrected), ("promotion", &shared)] {
+        let id: Uuid = serde_json::from_value(version["id"].clone())?;
+        let carried: i64 = sqlx::query_scalar(
+            "select count(*) from family_member_document where family_member_id = $1 and document_id = $2",
+        )
+        .bind(id)
+        .bind(doc)
+        .fetch_one(&a.db.pool)
+        .await?;
+        assert_eq!(carried, 0, "the {what} carried a document now on another profile");
+    }
+    Ok(())
+}
+
+/// A caregiver who cannot open a document attached to a shared link gets the same refusal when
+/// detaching it as for a document that is not attached or does not exist, so the answer does not
+/// tell whether the hidden document is there. The document stays attached.
+#[tokio::test]
+async fn detaching_a_hidden_profile_document_answers_like_an_unknown_one() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    set_grant(
+        &mut *a.db.pool.acquire().await?,
+        a.family.user("sam"),
+        alex,
+        "caregiver",
+        Some(&scope_set(["read:summary", "read:records"])),
+        None,
+        None,
+    )
+    .await?;
+    let mut docs = Vec::new();
+    for bytes in [&b"Synthetic attached letter"[..], &b"Synthetic unattached letter"[..]] {
+        let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+        docs.push(
+            create_document(
+                &mut *a.db.pool.acquire().await?,
+                &NewDocument::upload(
+                    a.family.household_id,
+                    Some(alex),
+                    &sha,
+                    "application/pdf",
+                    bytes.len() as i64,
+                ),
+            )
+            .await?
+            .id,
+        );
+    }
+    let (attached, unattached) = (docs[0], docs[1]);
+    let uri = "/profiles/alex/family";
+    let (status, local) = send(
+        &a,
+        "sam",
+        "POST",
+        uri,
+        Some(json!({"relationship": "GGRFTH", "deceased": true, "attach_document_ids": [attached]})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{local}");
+    let local_id = local["id"].as_str().expect("local relative");
+    let (status, shared) = send(
+        &a,
+        "sam",
+        "PUT",
+        &format!("{uri}/{local_id}"),
+        Some(json!({"relationship": "GGRFTH", "deceased": true, "shared": true})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    assert_eq!(shared["profile_documents"][0]["id"], json!(attached), "{shared}");
+    sqlx::query("update document set flags = flags || jsonb_build_object('sensitive', true) where id = any($1)")
+        .bind(&docs)
+        .execute(&a.db.pool)
+        .await?;
+
+    let link = shared["id"].as_str().expect("shared link");
+    let mut answers = Vec::new();
+    for id in [attached, unattached, Uuid::new_v4()] {
+        let detach = json!({
+            "relationship": "GGRFTH", "deceased": true,
+            "shared_revision": shared["shared_revision"], "detach_document_ids": [id],
+        });
+        answers.push(send(&a, "sam", "PUT", &format!("{uri}/{link}"), Some(detach)).await?);
+    }
+    assert_eq!(answers[0].0, StatusCode::NOT_FOUND, "{}", answers[0].1);
+    assert_eq!(
+        answers[0], answers[2],
+        "a hidden attached document answers like a random id"
+    );
+    assert_eq!(
+        answers[1], answers[2],
+        "a hidden unattached document answers like a random id"
+    );
+    let link: Uuid = link.parse()?;
+    let kept = family::attached_documents(&mut *a.db.pool.acquire().await?, link, &[attached]).await?;
+    assert_eq!(kept, vec![attached], "the refused detach leaves the document attached");
+    Ok(())
+}
+
 #[tokio::test]
 async fn shared_ancestor_download_and_corrections_follow_the_descendant_link_and_editor_acl() -> R {
     use ownhealth_core::blobs::BlobOwner;
