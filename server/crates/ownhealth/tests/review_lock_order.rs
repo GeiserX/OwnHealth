@@ -556,7 +556,7 @@ async fn review_lock_order_export_retraction_and_deletion_of_a_moved_child() -> 
         .await?;
     drop(conn);
     let (tx, pid) = f.deleting().await?;
-    let principal = Principal::session(f.family.user("alex"), f.family.household_id);
+    let principal = Principal::session(f.family.user("sam"), f.family.household_id);
     let (retracting, _) = transaction(&f.db.pool).await?;
     let (retracted, deleted) = tokio::join!(retract(retracting, &principal, export), delete_after_wait(&f, tx, pid));
     deleted.with_context(|| format!("export retraction returned {retracted:?}"))?;
@@ -604,7 +604,7 @@ async fn review_lock_order_ocr_backfill_reads_pages_added_while_it_waited() -> R
     let (backfill, added) = tokio::join!(ownhealth_ocr::job::backfill(&f.db.pool), add);
     added.with_context(|| format!("OCR backfill returned {backfill:?}"))?;
     assert_eq!(backfill?, 1);
-    let pages: Value = sqlx::query_scalar("select payload->'pages' from job where kind = 'ocr'")
+    let pages: Value = sqlx::query_scalar("select payload->'pages' from job where kind = 'ocr.document'")
         .fetch_one(&f.db.pool)
         .await?;
     let status: String = sqlx::query_scalar("select status from review_item where id = $1")
