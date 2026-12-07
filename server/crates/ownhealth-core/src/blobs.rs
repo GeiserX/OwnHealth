@@ -513,39 +513,25 @@ fn lock_error(e: sqlx::Error) -> BlobError {
 /// then keeps every new one out until [`end_copy`] or until the session ends. Take it before the
 /// database snapshot and end it once the blob files are copied.
 pub async fn hold_for_copy(conn: &mut sqlx::PgConnection) -> Result<(), BlobError> {
-    sqlx::query("select pg_catalog.pg_advisory_lock(pg_catalog.hashtext('ownhealth.blob_copy'))")
-        .execute(conn)
-        .await
-        .map_err(lock_error)?;
-    Ok(())
+    crate::lock_set::hold_for_copy(conn).await.map_err(lock_error)
 }
 
 /// Let removals run again after [`hold_for_copy`].
 pub async fn end_copy(conn: &mut sqlx::PgConnection) -> Result<(), BlobError> {
-    sqlx::query("select pg_catalog.pg_advisory_unlock(pg_catalog.hashtext('ownhealth.blob_copy'))")
-        .execute(conn)
-        .await
-        .map_err(lock_error)?;
-    Ok(())
+    crate::lock_set::end_copy(conn).await.map_err(lock_error)
 }
 
 /// Take the removal side of the copy lock in `conn`'s open transaction, before removing blob files
 /// that a row of a backup's snapshot may still name; it goes when the transaction ends. Removals do
 /// not wait on each other. With `wait`, wait while a backup copies the files (a job); without, answer
 /// false at once while one does, and leave the files for later: the sweep removes a folder whose key
-/// is gone, a retry the rest.
+/// is gone, a retry the rest. A removal of one profile's copy of some bytes takes
+/// [`crate::lock_set::lock_blob_removal`] instead, which also takes the blob lock in the same order.
 pub async fn removal_lock(conn: &mut sqlx::PgConnection, wait: bool) -> Result<bool, BlobError> {
-    if wait {
-        sqlx::query("select pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtext('ownhealth.blob_copy'))")
-            .execute(conn)
-            .await
-            .map_err(lock_error)?;
-        return Ok(true);
-    }
-    sqlx::query_scalar("select pg_catalog.pg_try_advisory_xact_lock_shared(pg_catalog.hashtext('ownhealth.blob_copy'))")
-        .fetch_one(conn)
-        .await
-        .map_err(lock_error)
+    crate::lock_set::removal_lock(conn, wait).await.map_err(|e| match e {
+        crate::Error::Db(e) => lock_error(e),
+        other => BlobError::Io(io::Error::other(other.to_string())),
+    })
 }
 
 /// Remove unreferenced blobs and pending folders through the auth worker.
@@ -641,17 +627,17 @@ fn holders_query() -> &'static str {
 /// supplies a connection in an open transaction. Other consumers and backup snapshots can still
 /// hold the file, so check them before removing either copy: a row of any blob column in [`HOLDERS`]
 /// or a live job. A row of `profile` keeps both copies; a row of another profile, or of none, keeps the
-/// plain copy only. The check and the removal hold the profile's blob lock exclusively
-/// ([`crate::documents::lock_blob`]): an upload of the same bytes for the profile commits its row first
-/// and is seen, and the removal never runs between a reviewed approval's file checks and its unlink.
+/// plain copy only. The check and the removal hold the profile's blob lock exclusively, taken after
+/// the copy lock as every removal takes them ([`crate::lock_set::lock_blob_removal`]): an upload of
+/// the same bytes for the profile commits its row first and is seen, and the removal never runs
+/// between a reviewed approval's file checks and its unlink.
 pub async fn remove_unheld_upload(
     conn: &mut sqlx::PgConnection,
     blobs: &BlobStore,
     profile: Uuid,
     sha: &str,
 ) -> crate::Result<()> {
-    crate::documents::lock_blob(conn, profile, sha, false).await?;
-    removal_lock(conn, true).await?;
+    crate::lock_set::lock_blob_removal(conn, profile, sha, true).await?;
     let (mine, held) = upload_holders(conn, profile, sha).await?;
     let owner = BlobOwner::Profile(profile);
     if !held {

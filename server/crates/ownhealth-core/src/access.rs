@@ -674,32 +674,20 @@ async fn mcp_principal(
 /// Use `FOR UPDATE` for deletion and `FOR NO KEY UPDATE` for writes such as family mutations.
 /// The exclusive deletion lock fences off its FK-driven passes over dependent rows.
 pub async fn lock_profile_for_update(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
-    let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .fetch_optional(conn)
-        .await?;
-    Ok(found.is_some())
+    crate::lock_set::lock_profile(conn, profile_id, crate::lock_set::RowMode::NoKeyUpdate).await
 }
 
 /// Lock a `profile` row `FOR SHARE` first in transactions that only need a shared profile lock
 /// (for example non-family review approvals that call `lock_versions` / `reviewed_version`)
 /// and will never upgrade the lock to `FOR NO KEY UPDATE`.
 pub async fn lock_profile_for_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
-    let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for share")
-        .bind(profile_id)
-        .fetch_optional(conn)
-        .await?;
-    Ok(found.is_some())
+    crate::lock_set::lock_profile(conn, profile_id, crate::lock_set::RowMode::Share).await
 }
 
 /// Protect the profile key before locking dependent rows. This conflicts with profile deletion
 /// (`FOR UPDATE`) and permits `FOR NO KEY UPDATE` and other non-key updates.
 pub async fn lock_profile_for_key_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
-    let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for key share")
-        .bind(profile_id)
-        .fetch_optional(conn)
-        .await?;
-    Ok(found.is_some())
+    crate::lock_set::lock_profile(conn, profile_id, crate::lock_set::RowMode::KeyShare).await
 }
 
 /// Hold the grant and profile rows while validating and applying a reviewed change.

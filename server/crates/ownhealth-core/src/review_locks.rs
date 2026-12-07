@@ -1,54 +1,30 @@
-//! Lock order for document, review and imaging mutations.
-//!
-//! | Order | Lock |
-//! | --- | --- |
-//! | 0 | Orthanc study advisory lock by StudyInstanceUID, first on paths that take it |
-//! | 1 | Profiles in ascending UUID order, in the strongest mode needed |
-//! | 2 | Export advisory locks, when needed, before the document |
-//! | 3 | Document rows. Uploads take the blob advisory lock before looking up a duplicate |
-//! | 4 | Imaging zip advisory lock, then its `imaging_import` row, or the `candidate_row` |
-//! | 5 | Dependent rows for the operation: `genome_dataset`, `source`, or `imaging_study` |
-//! | 6 | Review items, then the staged transfer if the decision changes one |
-//!
-//! A move that locks grants takes them before locking the document.
-//! Profile deletion locks the profile exclusively before any dependent rows. Its FK-driven
-//! deletion passes can then visit those tables in a different order. Call these helpers inside
-//! the transaction that does the work. When an unlocked hint becomes stale, roll back the
-//! savepoint before trying another set of locks. A caller that already holds some locks must
-//! enter at the corresponding step and keep them through the mutation.
+//! The lock plans of document, review and imaging mutations. Each entry point here describes what its
+//! path touches as a [`LockPlan`] and takes the locks through [`lock_planned`] or [`LockSet::acquire`]
+//! ([`crate::lock_set`] holds the order and the only statements that take these locks). Call them
+//! inside the transaction that does the work. A caller that already holds some locks must hold every
+//! lock of a lower step that the plan names: [`try_lock_document_change`] checks that for the routes
+//! that lock profiles and grants themselves.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
+use futures::future::BoxFuture;
 use serde_json::Value;
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use crate::access::{lock_profile_for_key_share, lock_profile_for_share, lock_profile_for_update};
 use crate::blobs::BlobOwner;
-use crate::documents::{RETRACTED_WITH_DOCUMENT, lock_blob, lock_exports};
+use crate::documents::RETRACTED_WITH_DOCUMENT;
+use crate::lock_set::{BlobMode, Held, LockPlan, LockSet, MAX_LOCK_ATTEMPTS, RowMode, lock_planned, lock_profile};
 use crate::review::{MCP_CHANGE_KIND, ReviewItem, family_approval_profile, get_item, identity_destination};
 use crate::{Error, Result};
 
-pub const MAX_REASSIGN_RETRIES: usize = 3;
+pub const MAX_REASSIGN_RETRIES: usize = MAX_LOCK_ATTEMPTS;
 pub const SOURCE_CHANGED: &str = "the review item's source changed repeatedly during the decision";
 
 /// Profile deletion must fence off every decision before following its foreign keys.
 pub(crate) async fn lock_profile_for_delete(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for update")
-            .bind(id)
-            .fetch_optional(conn)
-            .await?
-            .is_some(),
-    )
-}
-
-#[derive(Clone, Copy)]
-enum DocumentLock {
-    KeyShare,
-    Share,
-    Update,
+    lock_profile(conn, id, RowMode::Update).await
 }
 
 /// Owner hint. The outer option distinguishes a missing document from a household document.
@@ -59,47 +35,50 @@ async fn document_owner(conn: &mut PgConnection, id: Uuid) -> Result<Option<Opti
         .await?)
 }
 
-async fn lock_document_row(conn: &mut PgConnection, id: Uuid, mode: DocumentLock) -> Result<Option<Option<Uuid>>> {
-    let sql = match mode {
-        DocumentLock::KeyShare => "select profile_id from document where id = $1 for key share",
-        DocumentLock::Share => "select profile_id from document where id = $1 for share",
-        DocumentLock::Update => "select profile_id from document where id = $1 for update",
-    };
-    Ok(sqlx::query_scalar(sql).bind(id).fetch_optional(conn).await?)
+/// The profile mode a document's owner needs: a write when the change can rewrite the profile.
+fn owner_mode(write: bool) -> RowMode {
+    if write { RowMode::NoKeyUpdate } else { RowMode::Share }
+}
+
+struct AssignedDocument(Uuid);
+
+impl LockPlan for AssignedDocument {
+    type Out = Uuid;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        _: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Uuid)>>> {
+        Box::pin(async move {
+            let Some(owner) = document_owner(conn, self.0).await?.flatten() else {
+                return Ok(None);
+            };
+            let mut set = LockSet::new();
+            set.profile(owner, RowMode::Share).document(self.0, RowMode::Share);
+            Ok(Some((set, owner)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!(
+            "document {} was reassigned repeatedly during bulk approval",
+            self.0
+        ))
+    }
 }
 
 /// Lock an assigned document together with its current profile, retrying a move.
 pub async fn lock_assigned_document(conn: &mut PgConnection, id: Uuid) -> Result<Option<Uuid>> {
-    for _ in 0..MAX_REASSIGN_RETRIES {
-        let Some(owner) = document_owner(conn, id).await?.flatten() else {
-            return Ok(None);
-        };
-        let mut attempt = conn.begin().await?;
-        if lock_profile_for_share(&mut attempt, owner).await? {
-            match lock_document_row(&mut attempt, id, DocumentLock::Share).await? {
-                Some(Some(locked)) if locked == owner => {
-                    attempt.commit().await?;
-                    return Ok(Some(owner));
-                }
-                None | Some(None) => {
-                    attempt.rollback().await?;
-                    return Ok(None);
-                }
-                _ => {}
-            }
-        }
-        attempt.rollback().await?;
-    }
-    Err(Error::Lifecycle(format!(
-        "document {id} was reassigned repeatedly during bulk approval"
-    )))
+    Ok(lock_planned(conn, &mut AssignedDocument(id)).await?.map(|(owner, _)| owner))
 }
 
 /// With the requested profile already locked, stabilize a document selected for that profile.
 /// Release the document lock if the owner changed.
 pub async fn lock_document_for_profile(conn: &mut PgConnection, id: Uuid, profile: Uuid) -> Result<bool> {
     let mut attempt = conn.begin().await?;
-    let matched = lock_document_row(&mut attempt, id, DocumentLock::Share).await? == Some(Some(profile));
+    LockSet::new().document(id, RowMode::Share).acquire(&mut attempt).await?;
+    let matched = document_owner(&mut attempt, id).await? == Some(Some(profile));
     if matched {
         attempt.commit().await?;
     } else {
@@ -115,13 +94,15 @@ struct ExportDocument {
     mime: String,
     shc: bool,
     genomics: bool,
+    sha: String,
 }
 
 async fn export_document(conn: &mut PgConnection, id: Uuid) -> Result<Option<ExportDocument>> {
     Ok(sqlx::query_as(
         "select profile_id, case when flags ? 'cgm_csv' then 'cgm_csv' when flags ? 'garmin' then 'garmin' \
          when flags ? 'strava' then 'strava' when flags ? 'fitbit_takeout' then 'fitbit_takeout' end as export_kind,
-         mime, flags ? 'shc' as shc, coalesce(doc_type = 'genomics', false) as genomics from document where id = $1",
+         mime, flags ? 'shc' as shc, coalesce(doc_type = 'genomics', false) as genomics,
+         encode(blob_sha256, 'hex') as sha from document where id = $1",
     )
     .bind(id)
     .fetch_optional(conn)
@@ -146,65 +127,116 @@ impl ExportDocument {
     fn needs_profile_write(&self) -> bool {
         self.genomics || imports_family_members(&self.mime, self.shc)
     }
-}
 
-async fn lock_export_document(conn: &mut PgConnection, id: Uuid, hint: Option<&ExportDocument>) -> Result<bool> {
-    if let Some(hint) = hint
-        && let (Some(owner), Some(kind)) = (hint.profile_id, &hint.export_kind)
-    {
-        lock_exports(conn, owner, kind).await?;
+    /// The owner, its export key and the row itself, as a change of the document takes them.
+    fn add_to(&self, set: &mut LockSet, id: Uuid) {
+        if let Some(owner) = self.profile_id {
+            set.profile(owner, owner_mode(self.needs_profile_write()));
+            if let Some(kind) = &self.export_kind {
+                set.export(owner, kind);
+            }
+        }
+        set.document(id, RowMode::Update);
     }
-    let locked = lock_document_row(conn, id, DocumentLock::Update).await?;
-    Ok(locked == hint.map(|row| row.profile_id) && export_document(conn, id).await?.as_ref() == hint)
 }
 
-/// After locking the profiles and grants, take the export advisory lock and the document row.
-/// A false result requires the caller to roll back its savepoint before retrying.
-pub async fn try_lock_export_document(
-    conn: &mut PgConnection,
+/// What a change of a document found under its locks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentState {
+    /// None when the document does not exist; otherwise its profile, None for a household document.
+    pub owner: Option<Option<Uuid>>,
+    /// Whether the change can rewrite the owner profile (family members, genome handover).
+    pub needs_profile_write: bool,
+    /// For the document and each document it brought in (an export's ECGs), the active documents it
+    /// brought in, each locked with it, by id. A change withdraws only these: a child that becomes
+    /// active after the locks were taken is not locked, and stays as it is.
+    pub tree: BTreeMap<Uuid, Vec<Uuid>>,
+}
+
+/// A change of one document: its owner and export key, any destination (and the destination's lock on
+/// the same bytes), the profiles of studies it reports on, and every active document it brought in, with
+/// their owners and export keys. A move and a retraction withdraw those children with it.
+struct DocumentChange {
     id: Uuid,
-    owner: Option<Uuid>,
-    needs_profile_write: bool,
-) -> Result<bool> {
-    let hint = export_document(conn, id).await?;
-    if hint.as_ref().and_then(|row| row.profile_id) != owner
-        || hint.as_ref().is_some_and(ExportDocument::needs_profile_write) != needs_profile_write
-    {
-        return Ok(false);
+    destination: Option<Uuid>,
+    with_studies: bool,
+}
+
+impl DocumentChange {
+    async fn read(&self, conn: &mut PgConnection) -> Result<(LockSet, DocumentState)> {
+        let mut set = LockSet::new();
+        if let Some(destination) = self.destination {
+            set.profile(destination, RowMode::Share);
+        }
+        let Some(row) = export_document(conn, self.id).await? else {
+            let state = DocumentState {
+                owner: None,
+                needs_profile_write: false,
+                tree: BTreeMap::new(),
+            };
+            return Ok((set, state));
+        };
+        row.add_to(&mut set, self.id);
+        if let Some(destination) = self.destination
+            && row.profile_id != Some(destination)
+        {
+            set.blob(destination, &row.sha, BlobMode::Shared);
+        }
+        if self.with_studies {
+            for profile in linked_study_profiles(conn, self.id).await? {
+                set.profile(profile, RowMode::Share);
+            }
+        }
+        let mut tree = BTreeMap::new();
+        let mut frontier = vec![self.id];
+        while let Some(parent) = frontier.pop() {
+            if tree.contains_key(&parent) {
+                continue;
+            }
+            let children = active_children(conn, parent).await?;
+            for &child in &children {
+                if let Some(row) = export_document(conn, child).await? {
+                    row.add_to(&mut set, child);
+                }
+            }
+            frontier.extend(children.iter().copied());
+            tree.insert(parent, children);
+        }
+        let state = DocumentState {
+            owner: Some(row.profile_id),
+            needs_profile_write: row.needs_profile_write(),
+            tree,
+        };
+        Ok((set, state))
     }
-    lock_export_document(conn, id, hint.as_ref()).await
 }
 
-/// Lock the owner and any destination before changing a document.
-pub async fn lock_document_for_change(conn: &mut PgConnection, id: Uuid, destination: Option<Uuid>) -> Result<()> {
-    lock_document_change(conn, id, destination, false).await.map(|_| ())
+impl LockPlan for DocumentChange {
+    type Out = DocumentState;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        _: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, DocumentState)>>> {
+        Box::pin(async move { Ok(Some(self.read(conn).await?)) })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!(
+            "document {} changed repeatedly while locking its export",
+            self.id
+        ))
+    }
 }
 
-/// Keep the file owner stable through recording OCR layers and importing their rows.
-pub async fn lock_files_owner(conn: &mut PgConnection, id: Uuid) -> Result<Option<BlobOwner>> {
-    Ok(lock_document_change(conn, id, None, false)
-        .await?
-        .map(|owner| BlobOwner::of_document(owner, id)))
-}
-
-/// With the document locked, lock its open `pending_document` item and return the item's payload as
-/// it is now, or None when the document or the item no longer waits for OCR. A PDF or OCR import adds
-/// pages to the same open item under this row lock (`ingest_pdf::add_pending_pages`).
-pub async fn lock_pending_pages(conn: &mut PgConnection, document: Uuid, item: Uuid) -> Result<Option<Value>> {
+async fn active_children(conn: &mut PgConnection, document: Uuid) -> Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
-        "select r.payload from document d join review_item r on r.document_id = d.id
-         where d.id = $1 and r.id = $2 and d.status = 'active'
-         and d.ocr_state in ('off', 'not_needed') and r.status = 'open' for update of r",
+        "select id from document where flags->>'parent_document' = $1 and status = 'active' order by id",
     )
-    .bind(document)
-    .bind(item)
-    .fetch_optional(conn)
+    .bind(document.to_string())
+    .fetch_all(conn)
     .await?)
-}
-
-/// Retraction can also change studies that still link to the report after it moved profiles.
-pub async fn lock_document_for_retraction(conn: &mut PgConnection, id: Uuid) -> Result<()> {
-    lock_document_change(conn, id, None, true).await.map(|_| ())
 }
 
 async fn lock_document_change(
@@ -212,57 +244,108 @@ async fn lock_document_change(
     id: Uuid,
     destination: Option<Uuid>,
     with_studies: bool,
-) -> Result<Option<Option<Uuid>>> {
-    for _ in 0..MAX_REASSIGN_RETRIES {
-        let hint = export_document(conn, id).await?;
-        let owner = hint.as_ref().and_then(|row| row.profile_id);
-        let write = hint
-            .as_ref()
-            .filter(|row| row.needs_profile_write())
-            .and_then(|row| row.profile_id);
-        let mut profiles = if with_studies {
-            linked_study_profiles(conn, id).await?
-        } else {
-            BTreeSet::new()
-        };
-        profiles.extend([owner, destination].into_iter().flatten());
-        let mut attempt = conn.begin().await?;
-        let mut locked = BTreeSet::new();
-        for profile in profiles {
-            if lock_profile(&mut attempt, profile, write).await? {
-                locked.insert(profile);
-            }
-        }
-        if owner.is_none_or(|owner| locked.contains(&owner))
-            && lock_export_document(&mut attempt, id, hint.as_ref()).await?
-            && (!with_studies || linked_study_profiles(&mut attempt, id).await?.is_subset(&locked))
-        {
-            attempt.commit().await?;
-            return Ok(hint.map(|row| row.profile_id));
-        }
-        attempt.rollback().await?;
+) -> Result<DocumentState> {
+    let mut plan = DocumentChange {
+        id,
+        destination,
+        with_studies,
+    };
+    let (state, _) = lock_planned(conn, &mut plan)
+        .await?
+        .ok_or_else(|| plan.exhausted())?;
+    Ok(state)
+}
+
+/// Lock the owner and any destination before changing a document, with the documents it brought in.
+pub async fn lock_document_for_change(
+    conn: &mut PgConnection,
+    id: Uuid,
+    destination: Option<Uuid>,
+) -> Result<DocumentState> {
+    lock_document_change(conn, id, destination, false).await
+}
+
+/// Keep the file owner stable through recording OCR layers and importing their rows.
+pub async fn lock_files_owner(conn: &mut PgConnection, id: Uuid) -> Result<Option<BlobOwner>> {
+    Ok(lock_document_change(conn, id, None, false)
+        .await?
+        .owner
+        .map(|owner| BlobOwner::of_document(owner, id)))
+}
+
+/// Retraction can also change studies that still link to the report after it moved profiles.
+pub async fn lock_document_for_retraction(conn: &mut PgConnection, id: Uuid) -> Result<DocumentState> {
+    lock_document_change(conn, id, None, true).await
+}
+
+/// The profiles a change of the document would lock, and their modes, read without locks: what a
+/// route that locks profiles and grants itself takes before [`try_lock_document_change`].
+pub async fn document_change_profiles(
+    conn: &mut PgConnection,
+    id: Uuid,
+    destination: Option<Uuid>,
+) -> Result<BTreeMap<Uuid, RowMode>> {
+    let plan = DocumentChange {
+        id,
+        destination,
+        with_studies: false,
+    };
+    let (set, _) = plan.read(conn).await?;
+    Ok(set.profile_modes())
+}
+
+/// After a route locked its profiles (`locked`, each in the mode [`document_change_profiles`] named or
+/// stronger) and its grants, take the rest of a document change: the export keys, the destination's
+/// lock on the bytes, the document and the documents it brought in. False when the document's owner or
+/// its need for a profile write is not what the route expected, or when the change now needs a profile
+/// the route did not lock: the caller rolls back its savepoint and tries again.
+pub async fn try_lock_document_change(
+    conn: &mut PgConnection,
+    id: Uuid,
+    owner: Option<Uuid>,
+    needs_profile_write: bool,
+    destination: Option<Uuid>,
+    locked: &BTreeMap<Uuid, RowMode>,
+) -> Result<bool> {
+    let plan = DocumentChange {
+        id,
+        destination,
+        with_studies: false,
+    };
+    let fits = |set: &LockSet, state: &DocumentState| {
+        state.owner.flatten() == owner
+            && (state.owner.is_none() || state.needs_profile_write == needs_profile_write)
+            && set
+                .profile_modes()
+                .iter()
+                .all(|(profile, mode)| locked.get(profile).is_some_and(|held| held >= mode))
+    };
+    let (want, state) = plan.read(conn).await?;
+    if !fits(&want, &state) {
+        return Ok(false);
     }
-    Err(Error::Lifecycle(format!(
-        "document {id} changed repeatedly while locking its export"
-    )))
+    want.without_profiles().acquire(conn).await?;
+    let (now, state) = plan.read(conn).await?;
+    Ok(fits(&now, &state) && want.covers(&now))
 }
 
-fn sorted_profiles<const N: usize>(ids: [Option<Uuid>; N]) -> Vec<Uuid> {
-    let mut profiles: Vec<Uuid> = ids.into_iter().flatten().collect();
-    profiles.sort_unstable();
-    profiles.dedup();
-    profiles
+/// With the document locked, lock its open `pending_document` item and return the item's payload as
+/// it is now, or None when the document or the item no longer waits for OCR. A PDF or OCR import adds
+/// pages to the same open item under this row lock (`ingest_pdf::add_pending_pages`).
+pub async fn lock_pending_pages(conn: &mut PgConnection, document: Uuid, item: Uuid) -> Result<Option<Value>> {
+    LockSet::new().review_item(item).acquire(conn).await?;
+    Ok(sqlx::query_scalar(
+        "select r.payload from document d join review_item r on r.document_id = d.id
+         where d.id = $1 and r.id = $2 and d.status = 'active'
+         and d.ocr_state in ('off', 'not_needed') and r.status = 'open'",
+    )
+    .bind(document)
+    .bind(item)
+    .fetch_optional(conn)
+    .await?)
 }
 
-async fn lock_profile(conn: &mut PgConnection, id: Uuid, write: Option<Uuid>) -> Result<bool> {
-    if Some(id) == write {
-        lock_profile_for_update(conn, id).await
-    } else {
-        lock_profile_for_share(conn, id).await
-    }
-}
-
-#[derive(PartialEq, Eq, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, sqlx::FromRow)]
 struct ImagingImport {
     profile_id: Uuid,
     sha: String,
@@ -277,13 +360,41 @@ pub struct LockedImagingImport {
 impl LockedImagingImport {
     /// The removal can now lock the import's open items in the same order as a decision.
     pub async fn lock_open_items(&self, conn: &mut PgConnection) -> Result<Vec<Uuid>> {
-        Ok(sqlx::query_scalar(
-            "select id from review_item where kind = 'imaging_study' and status = 'open' and ref_table = 'imaging_import'
-             and ref_id = $1 order by id for update",
-        )
-        .bind(self.id)
-        .fetch_all(conn)
-        .await?)
+        let mut plan = OpenImagingItems(self.id);
+        Ok(lock_planned(conn, &mut plan).await?.map(|(ids, _)| ids).unwrap_or_default())
+    }
+}
+
+/// The open review items of an imaging upload. The importer opens one only under the upload's row
+/// lock, which the caller holds, so the read under the locks names no new item.
+struct OpenImagingItems(Uuid);
+
+impl LockPlan for OpenImagingItems {
+    type Out = Vec<Uuid>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        _: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Vec<Uuid>)>>> {
+        Box::pin(async move {
+            let ids: Vec<Uuid> = sqlx::query_scalar(
+                "select id from review_item where kind = 'imaging_study' and status = 'open'
+                 and ref_table = 'imaging_import' and ref_id = $1 order by id",
+            )
+            .bind(self.0)
+            .fetch_all(conn)
+            .await?;
+            let mut set = LockSet::new();
+            for id in &ids {
+                set.review_item(*id);
+            }
+            Ok(Some((set, ids)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!("the open items of imaging upload {} changed repeatedly", self.0))
     }
 }
 
@@ -296,48 +407,111 @@ async fn imaging_import(conn: &mut PgConnection, id: Uuid) -> Result<Option<Imag
     )
 }
 
-async fn lock_imaging_row(conn: &mut PgConnection, id: Uuid, row: &ImagingImport) -> Result<bool> {
-    lock_blob(conn, row.profile_id, &row.sha, false).await?;
-    let current: Option<ImagingImport> = sqlx::query_as(
-        "select profile_id, encode(zip_blob, 'hex') as sha from imaging_import where id = $1 for update",
-    )
-    .bind(id)
-    .fetch_optional(conn)
-    .await?;
-    Ok(current.as_ref() == Some(row))
+/// An imaging upload's zip lock and row, as a decision, a settlement or a removal takes them.
+fn add_imaging_import(set: &mut LockSet, id: Uuid, row: &ImagingImport) {
+    set.blob(row.profile_id, &row.sha, BlobMode::Exclusive)
+        .imaging_import(id, RowMode::Update);
+}
+
+struct ImagingUpload(Uuid);
+
+impl LockPlan for ImagingUpload {
+    type Out = ImagingImport;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, ImagingImport)>>> {
+        Box::pin(async move {
+            let Some(row) = imaging_import(conn, self.0).await? else {
+                return Ok(None);
+            };
+            if held.is_some_and(|held| !held.has_profile(row.profile_id)) {
+                return Ok(None);
+            }
+            let mut set = LockSet::new();
+            set.profile(row.profile_id, RowMode::Share);
+            add_imaging_import(&mut set, self.0, &row);
+            Ok(Some((set, row)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!("imaging upload {} changed repeatedly", self.0))
+    }
 }
 
 /// Lock an upload before accepting, settling or removing its held studies.
 pub async fn lock_imaging_import(conn: &mut PgConnection, id: Uuid) -> Result<Option<LockedImagingImport>> {
-    let Some(row) = imaging_import(conn, id).await? else {
-        return Ok(None);
-    };
-    let mut attempt = conn.begin().await?;
-    if lock_profile_for_share(&mut attempt, row.profile_id).await? && lock_imaging_row(&mut attempt, id, &row).await? {
-        attempt.commit().await?;
-        return Ok(Some(LockedImagingImport {
+    Ok(lock_planned(conn, &mut ImagingUpload(id))
+        .await?
+        .map(|(row, _)| LockedImagingImport {
             id,
             profile_id: row.profile_id,
             sha: row.sha,
-        }));
-    }
-    attempt.rollback().await?;
-    Ok(None)
+        }))
 }
 
 /// Keep the upload and profile alive during Orthanc I/O while allowing non-key profile updates.
 pub async fn lock_imaging_import_for_job(conn: &mut PgConnection, id: Uuid, profile: Uuid) -> Result<bool> {
-    if !lock_profile_for_key_share(conn, profile).await? {
+    let held = LockSet::new()
+        .profile(profile, RowMode::KeyShare)
+        .imaging_import(id, RowMode::KeyShare)
+        .acquire(&mut *conn)
+        .await?;
+    if !held.has_profile(profile) {
         return Ok(false);
     }
     Ok(
-        sqlx::query_scalar::<_, Uuid>("select id from imaging_import where id = $1 and profile_id = $2 for key share")
+        sqlx::query_scalar::<_, Uuid>("select id from imaging_import where id = $1 and profile_id = $2")
             .bind(id)
             .bind(profile)
             .fetch_optional(conn)
             .await?
             .is_some(),
     )
+}
+
+/// The open duplicate of an agent proposal, once the profile and the refreshed source are locked.
+struct OpenAgentProposal<'p> {
+    token: Option<Uuid>,
+    hash: &'p str,
+    profile: Uuid,
+}
+
+type AgentProposal = (Uuid, Option<Uuid>, Option<Value>);
+
+impl LockPlan for OpenAgentProposal<'_> {
+    type Out = Option<AgentProposal>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        _: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<AgentProposal>)>>> {
+        Box::pin(async move {
+            let found: Option<AgentProposal> = sqlx::query_as(
+                "select id, document_id, payload->'rows' from review_item
+                 where kind = 'agent_proposal' and proposed_by_token = $1
+                 and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' order by id limit 1",
+            )
+            .bind(self.token)
+            .bind(self.hash)
+            .bind(self.profile)
+            .fetch_optional(conn)
+            .await?;
+            let mut set = LockSet::new();
+            if let Some((id, _, _)) = &found {
+                set.review_item(*id);
+            }
+            Ok(Some((set, found)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle("the open agent proposal changed repeatedly".into())
+    }
 }
 
 /// Once the profile and the refreshed source are locked, serialize updates to the open duplicate.
@@ -347,16 +521,8 @@ pub async fn lock_open_agent_proposal(
     hash: &str,
     profile: Uuid,
 ) -> Result<Option<(Uuid, Option<Uuid>, Option<Value>)>> {
-    Ok(sqlx::query_as(
-        "select id, document_id, payload->'rows' from review_item
-         where kind = 'agent_proposal' and proposed_by_token = $1
-         and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' limit 1 for update",
-    )
-    .bind(token)
-    .bind(hash)
-    .bind(profile)
-    .fetch_optional(conn)
-    .await?)
+    let mut plan = OpenAgentProposal { token, hash, profile };
+    Ok(lock_planned(conn, &mut plan).await?.and_then(|(found, _)| found))
 }
 
 #[derive(Clone, Copy)]
@@ -381,97 +547,168 @@ fn decision_profiles(item: &ReviewItem, decision: Decision<'_>) -> (Option<Uuid>
     }
 }
 
+/// A decision on a review item: the item's profile, its document's owner (with the whole document
+/// change when accepting a move), its imaging upload, a family approval's profile written, its
+/// candidate row and the item itself.
+struct ReviewDecision<'d> {
+    first: ReviewItem,
+    decision: Decision<'d>,
+}
+
+impl LockPlan for ReviewDecision<'_> {
+    type Out = Option<ReviewItem>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<ReviewItem>)>>> {
+        Box::pin(async move {
+            let item = match held {
+                None => self.first.clone(),
+                Some(_) => match get_item(conn, self.first.id).await? {
+                    Some(item) => item,
+                    None => return Ok(None),
+                },
+            };
+            // Authorization was checked against the first read.
+            if item.profile_id != self.first.profile_id || item.kind != self.first.kind {
+                return Ok(None);
+            }
+            let moving = item.kind == "document_identity" && matches!(self.decision, Decision::Accept(_));
+            let (family, destination) = decision_profiles(&item, self.decision);
+            let mut set = LockSet::new();
+            if let Some(document) = item.document_id {
+                if moving {
+                    let change = DocumentChange {
+                        id: document,
+                        destination,
+                        with_studies: false,
+                    };
+                    set.merge(&change.read(conn).await?.0);
+                } else if let Some(owner) = document_owner(conn, document).await? {
+                    if let Some(owner) = owner {
+                        set.profile(owner, RowMode::Share);
+                    }
+                    set.document(document, RowMode::KeyShare);
+                }
+            }
+            if let Some(profile) = item.profile_id {
+                set.profile(profile, RowMode::Share);
+            }
+            if let Some(profile) = family {
+                set.profile(profile, RowMode::NoKeyUpdate);
+            }
+            if let Some(profile) = destination {
+                set.profile(profile, RowMode::Share);
+            }
+            if let Some(id) = upload_id(&item)
+                && let Some(row) = imaging_import(conn, id).await?
+            {
+                set.profile(row.profile_id, RowMode::Share);
+                add_imaging_import(&mut set, id, &row);
+            }
+            if let Some(candidate) = item.candidate_row_id {
+                set.candidate_row(candidate);
+            }
+            set.review_item(item.id);
+            if let Some(held) = held
+                && [item.profile_id, family]
+                    .into_iter()
+                    .flatten()
+                    .any(|profile| !held.has_profile(profile))
+            {
+                return Ok(None);
+            }
+            Ok(Some((set, Some(item))))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(SOURCE_CHANGED.into())
+    }
+}
+
 /// Lock a review item and the dependencies a decision might touch. The initial item may have
 /// been read to check authorization. Callers must recheck permission against the returned row.
 pub async fn lock_review_item(
     conn: &mut PgConnection,
-    mut hint: ReviewItem,
+    hint: ReviewItem,
     decision: Decision<'_>,
 ) -> Result<Option<ReviewItem>> {
-    let moving = hint.kind == "document_identity" && matches!(decision, Decision::Accept(_));
-    for _ in 0..MAX_REASSIGN_RETRIES {
-        let (family, destination) = decision_profiles(&hint, decision);
-        let mut attempt = conn.begin().await?;
-        let mut doc_owner = None;
-        let mut export = None;
-        if let Some(document) = hint.document_id {
-            if moving {
-                export = export_document(&mut attempt, document).await?;
-                doc_owner = export.as_ref().map(|row| row.profile_id);
-            } else {
-                doc_owner = document_owner(&mut attempt, document).await?;
-            }
-        }
-        let upload = match upload_id(&hint) {
-            Some(id) => imaging_import(&mut attempt, id).await?.map(|row| (id, row)),
-            None => None,
-        };
-        let source = doc_owner.flatten();
-        let uploader = upload.as_ref().map(|(_, row)| row.profile_id);
-        let write = export
-            .as_ref()
-            .filter(|row| row.needs_profile_write())
-            .and_then(|row| row.profile_id)
-            .or(family);
-        let mut source_exists = true;
-        for profile in sorted_profiles([hint.profile_id, source, uploader, write, destination]) {
-            let exists = lock_profile(&mut attempt, profile, write).await?;
-            if !exists && (Some(profile) == hint.profile_id || Some(profile) == family) {
-                attempt.rollback().await?;
-                return Ok(None);
-            }
-            if !exists && (Some(profile) == source || Some(profile) == uploader) {
-                source_exists = false;
-                break;
-            }
-        }
-        if !source_exists {
-            attempt.rollback().await?;
-            continue;
-        }
-        if let Some(document) = hint.document_id {
-            let matched = if moving {
-                lock_export_document(&mut attempt, document, export.as_ref()).await?
-            } else {
-                lock_document_row(&mut attempt, document, DocumentLock::KeyShare).await? == doc_owner
-            };
-            if !matched {
-                attempt.rollback().await?;
-                continue;
-            }
-        }
-        if let Some((id, row)) = upload
-            && !lock_imaging_row(&mut attempt, id, &row).await?
-        {
-            attempt.rollback().await?;
-            continue;
-        }
-        if let Some(candidate) = hint.candidate_row_id {
-            sqlx::query("select id from candidate_row where id = $1 for update")
-                .bind(candidate)
-                .execute(&mut *attempt)
-                .await?;
-        }
-        let locked: Option<ReviewItem> = sqlx::query_as("select * from review_item where id = $1 for update")
-            .bind(hint.id)
-            .fetch_optional(&mut *attempt)
+    let mut plan = ReviewDecision { first: hint, decision };
+    Ok(lock_planned(conn, &mut plan).await?.and_then(|(item, _)| item))
+}
+
+/// Every open candidate of a document that bulk approval may accept, in one set: what a decision on
+/// each takes, candidate rows and review items by id. Under the locks it answers those still eligible,
+/// in queue order (`created_at`, `id`), the order bulk decides and answers in.
+struct BulkCandidates<'k> {
+    document: Uuid,
+    profile: Uuid,
+    min_row_conf: f64,
+    keep: &'k (dyn Fn(&ReviewItem) -> bool + Sync),
+}
+
+impl LockPlan for BulkCandidates<'_> {
+    type Out = Vec<ReviewItem>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Vec<ReviewItem>)>>> {
+        Box::pin(async move {
+            let items: Vec<ReviewItem> = sqlx::query_as(
+                "select * from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open'
+                 and reasons = '{}' and coalesce(row_conf, 0) >= $2 and profile_id = $3 order by created_at, id",
+            )
+            .bind(self.document)
+            .bind(self.min_row_conf)
+            .bind(self.profile)
+            .fetch_all(&mut *conn)
             .await?;
-        let Some(locked) = locked.filter(|item| item.profile_id == hint.profile_id && item.kind == hint.kind) else {
-            attempt.rollback().await?;
-            return Ok(None);
-        };
-        if locked.document_id == hint.document_id
-            && locked.candidate_row_id == hint.candidate_row_id
-            && upload_id(&locked) == upload_id(&hint)
-            && decision_profiles(&locked, decision) == (family, destination)
-        {
-            attempt.commit().await?;
-            return Ok(Some(locked));
-        }
-        attempt.rollback().await?;
-        hint = locked;
+            let mut set = LockSet::new();
+            let mut eligible = Vec::new();
+            for item in items {
+                if !(self.keep)(&item) {
+                    continue;
+                }
+                let mut decision = ReviewDecision {
+                    first: item.clone(),
+                    decision: Decision::Accept(None),
+                };
+                if let Some((each, _)) = decision.gather(&mut *conn, held).await? {
+                    set.merge(&each);
+                    eligible.push(item);
+                }
+            }
+            Ok(Some((set, eligible)))
+        })
     }
-    Err(Error::Lifecycle(SOURCE_CHANGED.into()))
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(SOURCE_CHANGED.into())
+    }
+}
+
+/// Lock and recheck every eligible candidate that `keep` admits, before any of them is decided. An
+/// accept takes locks of its own (a FHIR bundle's version lock, say); a single decision on a later
+/// candidate that waits for one of those must not hold a candidate lock bulk still needs.
+pub async fn lock_bulk_candidates(
+    conn: &mut PgConnection,
+    document: Uuid,
+    profile: Uuid,
+    min_row_conf: f64,
+    keep: &(dyn Fn(&ReviewItem) -> bool + Sync),
+) -> Result<Vec<ReviewItem>> {
+    let mut plan = BulkCandidates {
+        document,
+        profile,
+        min_row_conf,
+        keep,
+    };
+    Ok(lock_planned(conn, &mut plan).await?.map(|(items, _)| items).unwrap_or_default())
 }
 
 /// Fetch the hint for a caller that does not need a separate authorization check.
@@ -497,47 +734,80 @@ async fn linked_study_profiles(conn: &mut PgConnection, document: Uuid) -> Resul
 
 /// Take profile share locks in ascending UUID order before locking dependent rows.
 pub async fn lock_existing_profiles(conn: &mut PgConnection, profiles: &BTreeSet<Uuid>) -> Result<BTreeSet<Uuid>> {
-    let mut locked = BTreeSet::new();
+    let mut set = LockSet::new();
     for &profile in profiles {
-        if lock_profile_for_share(conn, profile).await? {
-            locked.insert(profile);
-        }
+        set.profile(profile, RowMode::Share);
     }
-    Ok(locked)
+    let held = set.acquire(conn).await?;
+    Ok(profiles.iter().copied().filter(|p| held.has_profile(*p)).collect())
+}
+
+/// An upload's files for one owner: the owner and the profiles of studies its documents report on, the
+/// owner's copies of the files (exclusively, so no other document of those files appears or moves in
+/// on the owner until the upload commits), and the documents the owner holds for them.
+struct UploadFiles<'h> {
+    owner: Uuid,
+    hashes: &'h [String],
+}
+
+impl LockPlan for UploadFiles<'_> {
+    type Out = BTreeSet<Uuid>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, BTreeSet<Uuid>)>>> {
+        Box::pin(async move {
+            let documents: Vec<Uuid> = sqlx::query_scalar(
+                "select id from document where profile_id = $1 and encode(blob_sha256, 'hex') = any($2) order by id",
+            )
+            .bind(self.owner)
+            .bind(self.hashes)
+            .fetch_all(&mut *conn)
+            .await?;
+            let studies: Vec<Uuid> = sqlx::query_scalar(
+                "select distinct profile_id from imaging_study where report_document_id = any($1)",
+            )
+            .bind(&documents)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut set = LockSet::new();
+            set.profile(self.owner, RowMode::Share);
+            for profile in &studies {
+                set.profile(*profile, RowMode::Share);
+            }
+            for sha in self.hashes {
+                set.blob(self.owner, sha, BlobMode::Exclusive);
+            }
+            for document in documents {
+                set.document(document, RowMode::NoKeyUpdate);
+            }
+            let locked = set.profiles().filter(|p| held.is_none_or(|held| held.has_profile(*p)));
+            let locked = locked.collect();
+            Ok(Some((set, locked)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle("The upload's documents changed repeatedly.".into())
+    }
 }
 
 /// Fence deletion of the upload owner and the profiles of any studies it may restore. Then lock the
-/// owner's copies of the files and the documents it holds for them, as filing a document takes them
-/// (the file, then the document), in one order. Creating, reactivating and restoring the documents
-/// then waits for nothing another upload of the same files holds while it waits for this one.
+/// owner's copies of the files and the documents it holds for them, in one order, and read them again:
+/// a document that moved onto the owner meanwhile is locked too, before anything is written. Filing,
+/// reactivating and restoring then wait for no lock, so they keep the request's order.
 pub async fn lock_upload_profiles(conn: &mut PgConnection, owner: Uuid, hashes: &[&str]) -> Result<BTreeSet<Uuid>> {
-    let profiles: Vec<Uuid> = sqlx::query_scalar(
-        "select distinct s.profile_id from document d join imaging_study s on s.report_document_id = d.id
-         where d.profile_id = $1 and encode(d.blob_sha256, 'hex') = any($2)",
-    )
-    .bind(owner)
-    .bind(hashes)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut profiles: BTreeSet<Uuid> = profiles.into_iter().collect();
-    profiles.insert(owner);
-    let locked = lock_existing_profiles(conn, &profiles).await?;
+    let hashes: BTreeSet<String> = hashes.iter().map(|sha| sha.to_ascii_lowercase()).collect();
+    let hashes: Vec<String> = hashes.into_iter().collect();
+    let mut plan = UploadFiles { owner, hashes: &hashes };
+    let (locked, _) = lock_planned(conn, &mut plan)
+        .await?
+        .ok_or_else(|| plan.exhausted())?;
     if !locked.contains(&owner) {
         return Err(Error::NotFound("The upload profile is unavailable.".into()));
     }
-    let hashes: BTreeSet<String> = hashes.iter().map(|sha| sha.to_ascii_lowercase()).collect();
-    for sha in &hashes {
-        lock_blob(conn, owner, sha, true).await?;
-    }
-    let hashes: Vec<String> = hashes.into_iter().collect();
-    sqlx::query(
-        "select id from document where profile_id = $1 and encode(blob_sha256, 'hex') = any($2)
-         order by id for no key update",
-    )
-    .bind(owner)
-    .bind(&hashes)
-    .execute(&mut *conn)
-    .await?;
     Ok(locked)
 }
 
@@ -549,11 +819,14 @@ pub async fn try_lock_retracted_studies(
     profiles: &BTreeSet<Uuid>,
 ) -> Result<Option<BTreeSet<Uuid>>> {
     // A retraction holds this row exclusively before changing any study.
-    let row: Option<(Option<Uuid>, String)> =
-        sqlx::query_as("select profile_id, status from document where id = $1 for share")
-            .bind(document)
-            .fetch_optional(&mut *conn)
-            .await?;
+    LockSet::new()
+        .document(document, RowMode::Share)
+        .acquire(&mut *conn)
+        .await?;
+    let row: Option<(Option<Uuid>, String)> = sqlx::query_as("select profile_id, status from document where id = $1")
+        .bind(document)
+        .fetch_optional(&mut *conn)
+        .await?;
     let Some((owner, status)) = row else {
         return Ok(Some(BTreeSet::new()));
     };
@@ -566,34 +839,137 @@ pub async fn try_lock_retracted_studies(
         return Ok(None);
     }
     let locked_profiles: Vec<Uuid> = profiles.iter().copied().collect();
-    let rows: Vec<Uuid> = sqlx::query_scalar(
-        "select profile_id from imaging_study where report_document_id = $1 and status = 'retracted'
-         and starts_with(status_reason, $2) and profile_id = any($3) order by id for update",
+    let studies: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select id, profile_id from imaging_study where report_document_id = $1 and status = 'retracted'
+         and starts_with(status_reason, $2) and profile_id = any($3) order by id",
     )
     .bind(document)
     .bind(RETRACTED_WITH_DOCUMENT)
     .bind(&locked_profiles)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(Some(rows.into_iter().collect()))
+    let mut set = LockSet::new();
+    for (study, _) in &studies {
+        set.study(*study);
+    }
+    set.acquire(conn).await?;
+    Ok(Some(studies.into_iter().map(|(_, profile)| profile).collect()))
+}
+
+/// The profiles that could get back a study retracted with a document: its owner and the profiles of
+/// the studies linked to it. Under the locks it answers those that still exist.
+struct RetractedStudies(Uuid);
+
+impl LockPlan for RetractedStudies {
+    type Out = BTreeSet<Uuid>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, BTreeSet<Uuid>)>>> {
+        Box::pin(async move {
+            let mut set = LockSet::new();
+            if let Some(owner) = document_owner(conn, self.0).await?.flatten() {
+                set.profile(owner, RowMode::Share);
+            }
+            for profile in linked_study_profiles(conn, self.0).await? {
+                set.profile(profile, RowMode::Share);
+            }
+            let locked = set.profiles().filter(|p| held.is_none_or(|held| held.has_profile(*p)));
+            let locked = locked.collect();
+            Ok(Some((set, locked)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!("the studies linked to document {} changed repeatedly", self.0))
+    }
 }
 
 pub(crate) async fn lock_retracted_study_profiles(conn: &mut PgConnection, document: Uuid) -> Result<BTreeSet<Uuid>> {
-    for _ in 0..MAX_REASSIGN_RETRIES {
-        let owner = document_owner(conn, document).await?.flatten();
-        let mut profiles = linked_study_profiles(conn, document).await?;
-        profiles.extend(owner);
+    let mut plan = RetractedStudies(document);
+    for _ in 0..MAX_LOCK_ATTEMPTS {
         let mut attempt = conn.begin().await?;
-        let locked = lock_existing_profiles(&mut attempt, &profiles).await?;
+        let locked = match lock_planned(&mut attempt, &mut plan).await? {
+            Some((locked, _)) => locked,
+            None => BTreeSet::new(),
+        };
         if let Some(profiles) = try_lock_retracted_studies(&mut attempt, document, &locked).await? {
             attempt.commit().await?;
             return Ok(profiles);
         }
         attempt.rollback().await?;
     }
-    Err(Error::Lifecycle(format!(
-        "the studies linked to document {document} changed repeatedly"
-    )))
+    Err(plan.exhausted())
+}
+
+type DatasetRow = (String, String, Option<NaiveDate>);
+
+/// A ClinVar comparison of one dataset: its profile and its genome file's current owner, the file
+/// and the dataset row.
+struct ClinvarDataset {
+    dataset: Uuid,
+    profile: Uuid,
+    document: Option<Uuid>,
+}
+
+impl LockPlan for ClinvarDataset {
+    type Out = Option<DatasetRow>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<DatasetRow>)>>> {
+        Box::pin(async move {
+            let mut set = LockSet::new();
+            set.profile(self.profile, RowMode::Share);
+            if let Some(document) = self.document {
+                let Some(owner) = document_owner(conn, document).await? else {
+                    return Ok(None);
+                };
+                if let Some(owner) = owner {
+                    set.profile(owner, RowMode::Share);
+                }
+                set.document(document, RowMode::Share);
+            }
+            set.dataset(self.dataset);
+            let Some(held) = held else {
+                return Ok(Some((set, None)));
+            };
+            if !held.has_profile(self.profile) {
+                return Ok(None);
+            }
+            if let Some(document) = self.document {
+                let active: bool = sqlx::query_scalar("select status <> 'retracted' from document where id = $1")
+                    .bind(document)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                if !active {
+                    return Ok(None);
+                }
+            }
+            let dataset = sqlx::query_as(
+                "select status, build, clinvar_compared from genome_dataset
+                 where id = $1 and profile_id = $2 and document_id is not distinct from $3",
+            )
+            .bind(self.dataset)
+            .bind(self.profile)
+            .bind(self.document)
+            .fetch_optional(&mut *conn)
+            .await?;
+            Ok(Some((set, dataset)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        // Still current, only moving: fail so the job runs again, rather than report it no longer current.
+        Error::Lifecycle(format!(
+            "the genome file of dataset {} changed profiles repeatedly",
+            self.dataset
+        ))
+    }
 }
 
 /// Lock a dataset for comparison. Keep both the dataset profile and the current document owner
@@ -604,52 +980,79 @@ pub async fn lock_clinvar_dataset(
     profile: Uuid,
     document: Option<Uuid>,
 ) -> Result<Option<(String, String, Option<NaiveDate>)>> {
-    for _ in 0..MAX_REASSIGN_RETRIES {
-        let owner = match document {
-            Some(id) => match document_owner(conn, id).await? {
-                Some(owner) => owner,
-                None => return Ok(None),
-            },
-            None => None,
-        };
-        let mut attempt = conn.begin().await?;
-        let mut owner_exists = true;
-        for id in sorted_profiles([Some(profile), owner]) {
-            let exists = lock_profile_for_share(&mut attempt, id).await?;
-            if id == profile && !exists {
-                return Ok(None);
+    let mut plan = ClinvarDataset {
+        dataset,
+        profile,
+        document,
+    };
+    Ok(lock_planned(conn, &mut plan).await?.and_then(|(row, _)| row))
+}
+
+/// Review items found by a query, locked by id and answered in the query's order. An item that starts
+/// to match after the locks were taken is in the next attempt's set.
+enum MatchingItems<'q> {
+    PriorAlerts {
+        profile: Uuid,
+        variation: i64,
+        release: &'q str,
+    },
+    Handover {
+        document: Uuid,
+    },
+}
+
+type ItemRow = (Uuid, bool, bool, Value);
+
+impl LockPlan for MatchingItems<'_> {
+    type Out = Vec<ItemRow>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        _: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Vec<ItemRow>)>>> {
+        Box::pin(async move {
+            let rows: Vec<ItemRow> = match self {
+                MatchingItems::PriorAlerts {
+                    profile,
+                    variation,
+                    release,
+                } => {
+                    sqlx::query_as(
+                        "select r.id, r.status = 'open', coalesce((r.payload->>'unconfirmed')::boolean, false), r.payload
+                         from review_item r join genome_event g on g.id = r.ref_id join genome_dataset d on d.id = g.dataset_id
+                         where r.kind = 'genome_reinterpretation' and r.profile_id = $1 and g.variation_id = $2
+                         and g.release_to = $3 and d.status <> 'retracted' and not exists
+                         (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted')
+                         order by r.created_at, r.id",
+                    )
+                    .bind(*profile)
+                    .bind(*variation)
+                    .bind(*release)
+                    .fetch_all(conn)
+                    .await?
+                }
+                MatchingItems::Handover { document } => {
+                    sqlx::query_as(
+                        "select id, true, false, payload from review_item where document_id = $1 and status = 'open'
+                         and kind = 'genome_reinterpretation' order by id",
+                    )
+                    .bind(*document)
+                    .fetch_all(conn)
+                    .await?
+                }
+            };
+            let mut set = LockSet::new();
+            for row in &rows {
+                set.review_item(row.0);
             }
-            owner_exists &= exists;
-        }
-        if let Some(document) = document {
-            if !owner_exists || lock_document_row(&mut attempt, document, DocumentLock::Share).await? != Some(owner) {
-                attempt.rollback().await?;
-                continue;
-            }
-            let active: bool = sqlx::query_scalar("select status <> 'retracted' from document where id = $1")
-                .bind(document)
-                .fetch_one(&mut *attempt)
-                .await?;
-            if !active {
-                return Ok(None);
-            }
-        }
-        let dataset = sqlx::query_as(
-            "select status, build, clinvar_compared from genome_dataset
-             where id = $1 and profile_id = $2 and document_id is not distinct from $3 for update",
-        )
-        .bind(dataset)
-        .bind(profile)
-        .bind(document)
-        .fetch_optional(&mut *attempt)
-        .await?;
-        attempt.commit().await?;
-        return Ok(dataset);
+            Ok(Some((set, rows)))
+        })
     }
-    // Still current, only moving: fail so the job runs again, rather than report it no longer current.
-    Err(Error::Lifecycle(format!(
-        "the genome file of dataset {dataset} changed profiles repeatedly"
-    )))
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle("the review items of a genome dataset changed repeatedly".into())
+    }
 }
 
 /// Lock existing alerts after the comparison has locked its profile, document and dataset.
@@ -659,105 +1062,141 @@ pub async fn lock_prior_clinvar_items(
     variation: i64,
     release: &str,
 ) -> Result<Vec<(Uuid, bool, bool)>> {
-    Ok(sqlx::query_as(
-        "select r.id, r.status = 'open', coalesce((r.payload->>'unconfirmed')::boolean, false)
-         from review_item r join genome_event g on g.id = r.ref_id join genome_dataset d on d.id = g.dataset_id
-         where r.kind = 'genome_reinterpretation' and r.profile_id = $1 and g.variation_id = $2
-         and g.release_to = $3 and d.status <> 'retracted' and not exists
-         (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted')
-         order by r.created_at, r.id for update of r",
-    )
-    .bind(profile)
-    .bind(variation)
-    .bind(release)
-    .fetch_all(conn)
-    .await?)
+    let mut plan = MatchingItems::PriorAlerts {
+        profile,
+        variation,
+        release,
+    };
+    let rows = lock_planned(conn, &mut plan).await?.map(|(rows, _)| rows).unwrap_or_default();
+    Ok(rows.into_iter().map(|(id, open, unconfirmed, _)| (id, open, unconfirmed)).collect())
 }
 
 /// Retraction already has the exclusive writer lock for the profile of both genome documents.
 /// This lets the handover move each alert to another current dataset of that profile.
 pub async fn lock_clinvar_handover_items(conn: &mut PgConnection, document: Uuid) -> Result<Vec<(Uuid, Value)>> {
-    Ok(sqlx::query_as(
-        "select id, payload from review_item where document_id = $1 and status = 'open'
-         and kind = 'genome_reinterpretation' order by id for update",
-    )
-    .bind(document)
-    .fetch_all(conn)
-    .await?)
+    let mut plan = MatchingItems::Handover { document };
+    let rows = lock_planned(conn, &mut plan).await?.map(|(rows, _)| rows).unwrap_or_default();
+    Ok(rows.into_iter().map(|(id, _, _, payload)| (id, payload)).collect())
 }
 
-/// Keep a source's current and proposed owners alive before taking its row lock. A key-share lock is
-/// enough to hold off profile deletion, and it lets the profile's ordinary writers go on: a disconnect
-/// holds these locks through the vendor's revocation request.
+/// A source with its current and proposed owners. A key-share lock is enough to hold off profile
+/// deletion, and it lets the profile's ordinary writers go on: a disconnect holds these locks through
+/// the vendor's revocation request.
+struct SourceChange {
+    id: Uuid,
+    destination: Option<Uuid>,
+    deleting: bool,
+}
+
+impl LockPlan for SourceChange {
+    type Out = ();
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        _: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, ())>>> {
+        Box::pin(async move {
+            // Deleted, before or while this waited: gone.
+            let Some(owner): Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from source where id = $1")
+                .bind(self.id)
+                .fetch_optional(conn)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let mut set = LockSet::new();
+            for profile in [owner, self.destination].into_iter().flatten() {
+                set.profile(profile, RowMode::KeyShare);
+            }
+            set.source(
+                self.id,
+                if self.deleting {
+                    RowMode::Update
+                } else {
+                    RowMode::NoKeyUpdate
+                },
+            );
+            Ok(Some((set, ())))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!("source {} changed profiles repeatedly", self.id))
+    }
+}
+
+/// Keep a source's current and proposed owners alive before taking its row lock. False when the
+/// source is gone.
 pub(crate) async fn lock_source_for_review(
     conn: &mut PgConnection,
     id: Uuid,
     destination: Option<Uuid>,
     deleting: bool,
 ) -> Result<bool> {
-    for _ in 0..MAX_REASSIGN_RETRIES {
-        let Some(owner): Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from source where id = $1")
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?
-        else {
-            return Ok(false);
-        };
-        let mut attempt = conn.begin().await?;
-        let mut owner_exists = true;
-        for profile in sorted_profiles([owner, destination]) {
-            let exists = lock_profile_for_key_share(&mut attempt, profile).await?;
-            if Some(profile) == owner {
-                owner_exists = exists;
-            }
-        }
-        if owner_exists {
-            let sql = if deleting {
-                "select profile_id from source where id = $1 for update"
-            } else {
-                "select profile_id from source where id = $1 for no key update"
-            };
-            let current: Option<Option<Uuid>> = sqlx::query_scalar(sql).bind(id).fetch_optional(&mut *attempt).await?;
-            match current {
-                // Deleted while this waited: gone, as on the first read.
-                None => {
-                    attempt.rollback().await?;
-                    return Ok(false);
-                }
-                Some(current) if current == owner => {
-                    attempt.commit().await?;
-                    return Ok(true);
-                }
-                Some(_) => {}
-            }
-        }
-        attempt.rollback().await?;
-    }
-    Err(Error::Lifecycle(format!("source {id} changed profiles repeatedly")))
+    let mut plan = SourceChange {
+        id,
+        destination,
+        deleting,
+    };
+    Ok(lock_planned(conn, &mut plan).await?.is_some())
 }
 
 /// Keep the profile alive before taking the shared lock on its copy of an upload.
 pub async fn lock_blob_for_upload(conn: &mut PgConnection, profile: Uuid, sha: &str) -> Result<()> {
-    if !lock_profile_for_share(conn, profile).await? {
+    let held = LockSet::new()
+        .profile(profile, RowMode::Share)
+        .blob(profile, sha, BlobMode::Shared)
+        .acquire(conn)
+        .await?;
+    if !held.has_profile(profile) {
         return Err(Error::NotFound("The upload profile is unavailable.".into()));
     }
-    lock_blob(conn, profile, sha, true).await
+    Ok(())
+}
+
+/// A queued MCP change and its profile, in the write mode MCP mutations need.
+struct McpChange {
+    id: Uuid,
+    profile: Option<Uuid>,
+}
+
+impl LockPlan for McpChange {
+    type Out = Option<ReviewItem>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<ReviewItem>)>>> {
+        Box::pin(async move {
+            let Some(item) = get_item(conn, self.id).await?.filter(|item| item.kind == MCP_CHANGE_KIND) else {
+                return Ok(None);
+            };
+            let Some(profile) = item.profile_id else {
+                return Ok(None);
+            };
+            if held.is_some_and(|held| !held.has_profile(profile))
+                || self.profile.is_some_and(|first| first != profile)
+            {
+                return Ok(None);
+            }
+            self.profile = Some(profile);
+            let mut set = LockSet::new();
+            set.profile(profile, RowMode::NoKeyUpdate);
+            Ok(Some((set, Some(item))))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(SOURCE_CHANGED.into())
+    }
 }
 
 /// Use the write mode needed by MCP mutations before validating a queued change.
 pub async fn lock_mcp_change_profile(conn: &mut PgConnection, id: Uuid) -> Result<Option<ReviewItem>> {
-    let Some(hint) = get_item(conn, id).await?.filter(|item| item.kind == MCP_CHANGE_KIND) else {
-        return Ok(None);
-    };
-    let Some(profile) = hint.profile_id else {
-        return Ok(None);
-    };
-    if !lock_profile_for_update(conn, profile).await? {
-        return Ok(None);
-    }
-    Ok(get_item(conn, id)
-        .await?
-        .filter(|item| item.kind == MCP_CHANGE_KIND && item.profile_id == Some(profile)))
+    let mut plan = McpChange { id, profile: None };
+    Ok(lock_planned(conn, &mut plan).await?.and_then(|(item, _)| item))
 }
 
 /// A proposal writes labels only on its own profile, which the caller locked for writing.
@@ -766,8 +1205,13 @@ pub async fn lock_mcp_change_documents(
     profile: Uuid,
     documents: &BTreeSet<Uuid>,
 ) -> Result<()> {
+    let mut set = LockSet::new();
     for &document in documents {
-        if !lock_document_for_profile(conn, document, profile).await? {
+        set.document(document, RowMode::Share);
+    }
+    set.acquire(&mut *conn).await?;
+    for &document in documents {
+        if document_owner(&mut *conn, document).await? != Some(Some(profile)) {
             return Err(Error::Lifecycle(SOURCE_CHANGED.into()));
         }
     }
@@ -788,7 +1232,8 @@ pub(crate) async fn lock_mcp_import_after_dependencies(
 }
 
 async fn lock_mcp_change_item(conn: &mut PgConnection, hint: &ReviewItem, allow_replay: bool) -> Result<ReviewItem> {
-    let item: ReviewItem = sqlx::query_as("select * from review_item where id = $1 and kind = $2 for update")
+    LockSet::new().review_item(hint.id).acquire(&mut *conn).await?;
+    let item: ReviewItem = sqlx::query_as("select * from review_item where id = $1 and kind = $2")
         .bind(hint.id)
         .bind(MCP_CHANGE_KIND)
         .fetch_optional(conn)
@@ -810,6 +1255,43 @@ async fn lock_mcp_change_item(conn: &mut PgConnection, hint: &ReviewItem, allow_
     Ok(item)
 }
 
+/// A duplicate check before filing reviewed bytes: the profile's copy exclusively, then the document
+/// it holds for them, which no other upload can create while the lock is held.
+struct UploadDuplicate<'d> {
+    profile: Uuid,
+    digest: &'d [u8],
+    sha: &'d str,
+}
+
+impl LockPlan for UploadDuplicate<'_> {
+    type Out = Option<Uuid>;
+
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        _: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Option<Uuid>)>>> {
+        Box::pin(async move {
+            let existing: Option<Uuid> =
+                sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2")
+                    .bind(self.profile)
+                    .bind(self.digest)
+                    .fetch_optional(conn)
+                    .await?;
+            let mut set = LockSet::new();
+            set.blob(self.profile, self.sha, BlobMode::Exclusive);
+            if let Some(id) = existing {
+                set.document(id, RowMode::Update);
+            }
+            Ok(Some((set, existing)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(SOURCE_CHANGED.into())
+    }
+}
+
 /// With the profile held, lock the blob before checking for a duplicate. The exclusive
 /// lock keeps another upload from creating a duplicate between this check and dispatch.
 pub(crate) async fn lock_upload_duplicate(
@@ -818,12 +1300,6 @@ pub(crate) async fn lock_upload_duplicate(
     digest: &[u8],
     sha: &str,
 ) -> Result<Option<Uuid>> {
-    lock_blob(conn, profile, sha, false).await?;
-    Ok(
-        sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2 for update")
-            .bind(profile)
-            .bind(digest)
-            .fetch_optional(conn)
-            .await?,
-    )
+    let mut plan = UploadDuplicate { profile, digest, sha };
+    Ok(lock_planned(conn, &mut plan).await?.and_then(|(existing, _)| existing))
 }

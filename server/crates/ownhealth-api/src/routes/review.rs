@@ -467,7 +467,10 @@ async fn accept(
         let destination = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref())
             .ok()
             .flatten();
-        use ownhealth_core::review_locks::{document_change_needs_profile_write, try_lock_export_document};
+        use ownhealth_core::lock_set::{LockSet, RowMode};
+        use ownhealth_core::review_locks::{
+            document_change_needs_profile_write, document_change_profiles, try_lock_document_change,
+        };
         let document_hint = async |conn: &mut PgConnection| {
             sqlx::query_as::<_, (Option<Uuid>, String, bool, Option<String>)>(
                 "select profile_id, mime, flags ? 'shc', doc_type from document where id = $1",
@@ -483,55 +486,40 @@ async fn accept(
             let needs_profile_write = hint
                 .as_ref()
                 .is_some_and(|row| document_change_needs_profile_write(&row.1, row.2, row.3.as_deref()));
-            let mut profiles: Vec<Uuid> = [item_profile, doc_owner_hint, destination]
-                .into_iter()
-                .flatten()
-                .collect();
-            profiles.sort_unstable();
-            profiles.dedup();
-            let mut sp = tx.begin().await?;
-            let mut missing_item_profile = false;
-            let mut missing_doc_owner = false;
-            let mut grant_locked = false;
-            for pid in profiles {
-                let profile_exists = if Some(pid) == doc_owner_hint && needs_profile_write {
-                    // Moving a FHIR document can retract family members on the source profile.
-                    ownhealth_core::access::lock_profile_for_update(&mut sp, pid).await?
-                } else {
-                    ownhealth_core::access::lock_profile_for_share(&mut sp, pid).await?
-                };
-                if !profile_exists {
-                    if Some(pid) == item_profile {
-                        missing_item_profile = true;
-                        break;
-                    }
-                    if Some(pid) == doc_owner_hint {
-                        missing_doc_owner = true;
-                        break;
-                    }
-                    continue;
-                }
-                if let Some(uid) = principal.user_id {
-                    // Lock the caller's grant row FOR SHARE in the same ascending profile order
-                    // so a concurrent grant revoke/downgrade serializes with approval before the
-                    // document row is locked.
-                    let grant =
-                        sqlx::query("select 1 from profile_grant where profile_id = $1 and user_id = $2 for share")
-                            .bind(pid)
-                            .bind(uid)
-                            .fetch_optional(&mut *sp)
-                            .await?;
-                    if Some(pid) == destination {
-                        grant_locked = grant.is_some();
-                    }
-                }
+            // Every profile the move locks, in ascending UUID order, each with the caller's grant FOR
+            // SHARE so a concurrent grant revoke or downgrade serializes with approval before the document
+            // row is locked: the item's, the document's owner (a write when moving a FHIR document can
+            // retract family members there), the destination, and the owner of each document the source
+            // brought in, which the move withdraws too.
+            let mut modes = document_change_profiles(&mut tx, d, destination).await?;
+            for pid in [item_profile, doc_owner_hint].into_iter().flatten() {
+                modes.entry(pid).or_insert(RowMode::Share);
             }
-            if missing_item_profile {
+            if let Some(owner) = doc_owner_hint
+                && needs_profile_write
+            {
+                modes.insert(owner, RowMode::NoKeyUpdate);
+            }
+            let mut set = LockSet::new();
+            for (&pid, &mode) in &modes {
+                match principal.user_id {
+                    Some(uid) => set.profile_with_grant(pid, mode, uid),
+                    None => set.profile(pid, mode),
+                };
+            }
+            let mut sp = tx.begin().await?;
+            let held = set.acquire(&mut sp).await?;
+            if item_profile.is_some_and(|pid| !held.has_profile(pid)) {
                 sp.rollback().await?;
                 found = None;
                 break;
             }
-            if missing_doc_owner || !try_lock_export_document(&mut sp, d, doc_owner_hint, needs_profile_write).await? {
+            let missing_doc_owner = doc_owner_hint.is_some_and(|pid| !held.has_profile(pid));
+            let grant_locked = destination.is_some_and(|pid| held.granted(pid));
+            if missing_doc_owner
+                || !try_lock_document_change(&mut sp, d, doc_owner_hint, needs_profile_write, destination, &modes)
+                    .await?
+            {
                 sp.rollback().await?;
                 attempts += 1;
                 if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {

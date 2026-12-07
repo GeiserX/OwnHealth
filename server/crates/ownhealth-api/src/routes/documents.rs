@@ -801,11 +801,13 @@ pub async fn reassign_document(
     document_id: Uuid,
     profile: &str,
 ) -> R<Value> {
-    use ownhealth_core::review_locks::{document_change_needs_profile_write, try_lock_export_document};
+    use ownhealth_core::review_locks::{
+        document_change_needs_profile_write, document_change_profiles, try_lock_document_change,
+    };
 
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
     let mut attempts = 0usize;
-    let target = loop {
+    let target = 'attempt: loop {
         attempts += 1;
         if attempts > ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
             return Err(
@@ -847,33 +849,53 @@ pub async fn reassign_document(
         };
         let target_hint = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
         let target_id = target_hint.profile.id;
-
+        // Every profile the move locks, in UUID order: the source and the destination with the caller's
+        // grant, and the owner of each document the source brought in, which the move withdraws too.
+        let modes = document_change_profiles(&mut *conn, document_id, Some(target_id)).await?;
+        if !modes.contains_key(&source_id) {
+            continue;
+        }
         let mut sp = conn.begin().await?;
-        let earlier_target = if target_id < source_id {
-            Some(lock_own_permission(&mut sp, principal, target_id).await?)
-        } else {
-            None
-        };
-        let source_perm = match lock_source(&mut sp).await {
-            Ok(perm) => perm,
-            Err(error @ Error::AccessDenied { .. }) => {
-                sp.rollback().await?;
-                if document_owner_changed(&mut *conn, document_id, source_id).await? {
-                    continue;
+        let (mut source_perm, mut target_perm) = (None, None);
+        for (&pid, &mode) in &modes {
+            if pid == source_id {
+                match lock_source(&mut sp).await {
+                    Ok(perm) => source_perm = Some(perm),
+                    Err(error @ Error::AccessDenied { .. }) => {
+                        sp.rollback().await?;
+                        if document_owner_changed(&mut *conn, document_id, source_id).await? {
+                            continue 'attempt;
+                        }
+                        return Err(error.into());
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                return Err(error.into());
+                if pid == target_id {
+                    target_perm.clone_from(&source_perm);
+                }
+            } else if pid == target_id {
+                target_perm = Some(lock_own_permission(&mut sp, principal, target_id).await?);
+            } else {
+                ownhealth_core::lock_set::lock_profile(&mut sp, pid, mode).await?;
             }
-            Err(error) => return Err(error.into()),
-        };
-        let target_perm = match earlier_target {
-            Some(perm) => perm,
-            None if target_id == source_id => source_perm.clone(),
-            None => lock_own_permission(&mut sp, principal, target_id).await?,
+        }
+        let (Some(source_perm), Some(target_perm)) = (source_perm, target_perm) else {
+            sp.rollback().await?;
+            continue;
         };
         if !target_perm.can("import") {
             return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
         }
-        if !try_lock_export_document(&mut sp, document_id, Some(source_id), needs_profile_write).await? {
+        if !try_lock_document_change(
+            &mut sp,
+            document_id,
+            Some(source_id),
+            needs_profile_write,
+            Some(target_id),
+            &modes,
+        )
+        .await?
+        {
             sp.rollback().await?;
             continue;
         }
@@ -986,7 +1008,7 @@ pub async fn retract_document(
 ) -> R<Value> {
     // As in assign: lock the profile first, then the export key and document row.
     // Read the owner under those locks so a concurrent move is authorized on its new profile.
-    ownhealth_core::review_locks::lock_document_for_retraction(&mut *conn, document_id).await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_retraction(&mut *conn, document_id).await?;
     let doc = visible_document(&mut *conn, principal, document_id, None, false).await?;
     doc.may_change("write", "change this profile")?;
     let reason = ownhealth_core::documents::document_reason(reason)
@@ -1012,7 +1034,9 @@ pub async fn retract_document(
         may_retract_study(&mut *conn, principal, *profile_id).await?;
     }
     let why = format!("{}{reason}", ownhealth_core::documents::RETRACTED_WITH_DOCUMENT);
-    let mut out = ownhealth_ingest_structured::retract::retract_document_facts(&mut *conn, document_id, &why).await?;
+    let mut out =
+        ownhealth_ingest_structured::retract::retract_locked_document_facts(&mut *conn, document_id, &why, &locked.tree)
+            .await?;
     let ids: Vec<Uuid> = linked.iter().map(|(id, _)| *id).collect();
     let studies: Vec<Uuid> = sqlx::query_scalar(
         "update imaging_study set status = 'retracted', status_reason = $2, retracted_from = status \

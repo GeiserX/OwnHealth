@@ -1,0 +1,525 @@
+//! The one way a write path takes the locks of the review lock order: gather the rows it will touch,
+//! lock them in the global order, read them again under the locks, and retry with the larger set when
+//! they changed. Only then does the path write. Every statement that takes one of these locks lives in
+//! this file; `tests/review_lock_guard.rs` in the `ownhealth` crate fails when another file takes one.
+//!
+//! | Step | Lock |
+//! | --- | --- |
+//! | 0 | Orthanc study advisory lock by StudyInstanceUID, first on paths that take it (`orthanc.rs`) |
+//! | 1 | Profiles in ascending UUID order, each in the strongest mode needed, then the caller's grant on it |
+//! | 2 | Export advisory locks, by profile and kind |
+//! | 3 | The shared side of the blob copy lock, then blob advisory locks by profile and hash, then document rows by id |
+//! | 4 | `imaging_import` rows, then `candidate_row` rows, by id |
+//! | 5 | Dependent rows by id: `source`, `genome_dataset`, then `imaging_study` |
+//! | 6 | Review items by id; a staged transfer after its proposal (`documents::import_transfer`) |
+//!
+//! A path never waits for a lock of a lower step while it holds one of a higher step, and within a
+//! step it takes rows in key order. The order a path writes in, or answers in, is its own: a bulk
+//! approval locks its candidates by id and decides them in queue order, an upload locks its files by
+//! hash and files them in request order.
+//!
+//! [`lock_planned`] runs a [`LockPlan`]. The plan reads, first without locks and then under them,
+//! every row the path will touch ([`LockSet`]). When the second read names a row the locks do not
+//! cover (a document moved in, a child appeared, a row changed owner), the attempt is rolled back and
+//! the next one locks the union. After [`MAX_LOCK_ATTEMPTS`] the plan's own error ends the request.
+//! A write may touch only rows of the set the plan returned: a row that appears after the second read
+//! is not locked, so the path leaves it alone.
+//!
+//! Profile deletion locks the profile exclusively before any dependent rows. Its foreign-key passes can
+//! then visit those tables in another order.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use futures::future::BoxFuture;
+use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
+
+use crate::{Error, Result};
+
+/// How many times [`lock_planned`] locks a set before the plan's error ends the request.
+pub const MAX_LOCK_ATTEMPTS: usize = 3;
+
+/// A row lock, weakest first: each mode blocks everything the modes before it block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RowMode {
+    KeyShare,
+    Share,
+    NoKeyUpdate,
+    Update,
+}
+
+impl RowMode {
+    fn clause(self) -> &'static str {
+        match self {
+            RowMode::KeyShare => "for key share",
+            RowMode::Share => "for share",
+            RowMode::NoKeyUpdate => "for no key update",
+            RowMode::Update => "for update",
+        }
+    }
+}
+
+/// A blob advisory lock: an upload, a move or a filing takes it shared, a removal or an upload that
+/// checks for a duplicate takes it exclusively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BlobMode {
+    Shared,
+    Exclusive,
+}
+
+/// The shared side of the blob copy lock, before removing files a backup may still copy. `Try` answers
+/// at once while a backup copies; `Wait` waits for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CopyLock {
+    Try,
+    Wait,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProfileLock {
+    mode: RowMode,
+    grant: Option<Uuid>,
+}
+
+/// Every lock of the review order that a write path takes, keyed so that a set iterates in lock order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LockSet {
+    profiles: BTreeMap<Uuid, ProfileLock>,
+    exports: BTreeSet<(Uuid, String)>,
+    copy: Option<CopyLock>,
+    blobs: BTreeMap<(Uuid, String), BlobMode>,
+    documents: BTreeMap<Uuid, RowMode>,
+    imaging_imports: BTreeMap<Uuid, RowMode>,
+    candidate_rows: BTreeSet<Uuid>,
+    sources: BTreeMap<Uuid, RowMode>,
+    datasets: BTreeSet<Uuid>,
+    studies: BTreeSet<Uuid>,
+    review_items: BTreeSet<Uuid>,
+}
+
+fn stronger<K: Ord, M: Ord + Copy>(map: &mut BTreeMap<K, M>, key: K, mode: M) {
+    map.entry(key).and_modify(|m| *m = (*m).max(mode)).or_insert(mode);
+}
+
+fn covered<K: Ord, M: Ord + Copy>(have: &BTreeMap<K, M>, want: &BTreeMap<K, M>) -> bool {
+    want.iter().all(|(key, mode)| have.get(key).is_some_and(|held| held >= mode))
+}
+
+impl LockSet {
+    pub fn new() -> LockSet {
+        LockSet::default()
+    }
+
+    /// A profile row in `mode` (a deleted profile is reported by [`Held::has_profile`]).
+    pub fn profile(&mut self, id: Uuid, mode: RowMode) -> &mut Self {
+        self.profiles
+            .entry(id)
+            .and_modify(|lock| lock.mode = lock.mode.max(mode))
+            .or_insert(ProfileLock { mode, grant: None });
+        self
+    }
+
+    /// A profile row in `mode` and `user`'s grant on it `FOR SHARE` ([`Held::granted`]).
+    pub fn profile_with_grant(&mut self, id: Uuid, mode: RowMode, user: Uuid) -> &mut Self {
+        self.profile(id, mode);
+        if let Some(lock) = self.profiles.get_mut(&id) {
+            lock.grant = Some(user);
+        }
+        self
+    }
+
+    pub fn export(&mut self, profile: Uuid, kind: &str) -> &mut Self {
+        self.exports.insert((profile, kind.to_owned()));
+        self
+    }
+
+    pub fn copy(&mut self, lock: CopyLock) -> &mut Self {
+        self.copy = Some(self.copy.map_or(lock, |held| held.max(lock)));
+        self
+    }
+
+    pub fn blob(&mut self, profile: Uuid, sha256: &str, mode: BlobMode) -> &mut Self {
+        stronger(&mut self.blobs, (profile, sha256.to_ascii_lowercase()), mode);
+        self
+    }
+
+    pub fn document(&mut self, id: Uuid, mode: RowMode) -> &mut Self {
+        stronger(&mut self.documents, id, mode);
+        self
+    }
+
+    pub fn imaging_import(&mut self, id: Uuid, mode: RowMode) -> &mut Self {
+        stronger(&mut self.imaging_imports, id, mode);
+        self
+    }
+
+    pub fn candidate_row(&mut self, id: Uuid) -> &mut Self {
+        self.candidate_rows.insert(id);
+        self
+    }
+
+    pub fn source(&mut self, id: Uuid, mode: RowMode) -> &mut Self {
+        stronger(&mut self.sources, id, mode);
+        self
+    }
+
+    pub fn dataset(&mut self, id: Uuid) -> &mut Self {
+        self.datasets.insert(id);
+        self
+    }
+
+    pub fn study(&mut self, id: Uuid) -> &mut Self {
+        self.studies.insert(id);
+        self
+    }
+
+    pub fn review_item(&mut self, id: Uuid) -> &mut Self {
+        self.review_items.insert(id);
+        self
+    }
+
+    /// The documents of the set, in lock order.
+    pub fn documents(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.documents.keys().copied()
+    }
+
+    /// The profiles of the set, in lock order.
+    pub fn profiles(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.profiles.keys().copied()
+    }
+
+    /// Each profile of the set with its mode, in lock order.
+    pub fn profile_modes(&self) -> BTreeMap<Uuid, RowMode> {
+        self.profiles.iter().map(|(id, lock)| (*id, lock.mode)).collect()
+    }
+
+    /// The set without its profiles: what remains for a caller that locked the profiles itself.
+    pub fn without_profiles(&self) -> LockSet {
+        LockSet {
+            profiles: BTreeMap::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Add every lock of `other`, keeping the stronger mode of a row in both.
+    pub fn merge(&mut self, other: &LockSet) {
+        for (id, lock) in &other.profiles {
+            self.profile(*id, lock.mode);
+            if let Some(user) = lock.grant {
+                self.profile_with_grant(*id, lock.mode, user);
+            }
+        }
+        self.exports.extend(other.exports.iter().cloned());
+        if let Some(lock) = other.copy {
+            self.copy(lock);
+        }
+        for (key, mode) in &other.blobs {
+            stronger(&mut self.blobs, key.clone(), *mode);
+        }
+        for (id, mode) in &other.documents {
+            self.document(*id, *mode);
+        }
+        for (id, mode) in &other.imaging_imports {
+            self.imaging_import(*id, *mode);
+        }
+        self.candidate_rows.extend(&other.candidate_rows);
+        for (id, mode) in &other.sources {
+            self.source(*id, *mode);
+        }
+        self.datasets.extend(&other.datasets);
+        self.studies.extend(&other.studies);
+        self.review_items.extend(&other.review_items);
+    }
+
+    /// Whether holding this set holds every lock of `other`, each in at least its mode.
+    pub fn covers(&self, other: &LockSet) -> bool {
+        other.profiles.iter().all(|(id, want)| {
+            self.profiles
+                .get(id)
+                .is_some_and(|have| have.mode >= want.mode && (want.grant.is_none() || have.grant == want.grant))
+        }) && other.exports.is_subset(&self.exports)
+            && other.copy <= self.copy
+            && covered(&self.blobs, &other.blobs)
+            && covered(&self.documents, &other.documents)
+            && covered(&self.imaging_imports, &other.imaging_imports)
+            && other.candidate_rows.is_subset(&self.candidate_rows)
+            && covered(&self.sources, &other.sources)
+            && other.datasets.is_subset(&self.datasets)
+            && other.studies.is_subset(&self.studies)
+            && other.review_items.is_subset(&self.review_items)
+    }
+
+    /// Take every lock of the set in the global order, in `conn`'s open transaction. Locks this
+    /// transaction already holds are taken again at once. Stops after a refused [`CopyLock::Try`]
+    /// ([`Held::copy_free`]) and takes nothing after it.
+    pub async fn acquire(&self, conn: &mut PgConnection) -> Result<Held> {
+        let mut held = Held::default();
+        for (&id, lock) in &self.profiles {
+            let sql = match lock.mode {
+                RowMode::KeyShare => "select id from profile where id = $1 for key share",
+                RowMode::Share => "select id from profile where id = $1 for share",
+                RowMode::NoKeyUpdate => "select id from profile where id = $1 for no key update",
+                RowMode::Update => "select id from profile where id = $1 for update",
+            };
+            let found: Option<Uuid> = sqlx::query_scalar(sql).bind(id).fetch_optional(&mut *conn).await?;
+            if found.is_none() {
+                held.missing_profiles.insert(id);
+                continue;
+            }
+            if let Some(user) = lock.grant {
+                let grant: Option<i32> =
+                    sqlx::query_scalar("select 1 from profile_grant where profile_id = $1 and user_id = $2 for share")
+                        .bind(id)
+                        .bind(user)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                if grant.is_some() {
+                    held.granted.insert(id);
+                }
+            }
+        }
+        for (profile, kind) in &self.exports {
+            sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(export_key(*profile, kind))
+                .execute(&mut *conn)
+                .await?;
+        }
+        if let Some(copy) = self.copy
+            && !removal_side(&mut *conn, copy == CopyLock::Wait).await?
+        {
+            held.copy_refused = true;
+            return Ok(held);
+        }
+        for ((profile, sha), mode) in &self.blobs {
+            let sql = match mode {
+                BlobMode::Shared => "select pg_advisory_xact_lock_shared(hashtextextended($1, 0))",
+                BlobMode::Exclusive => "select pg_advisory_xact_lock(hashtextextended($1, 0))",
+            };
+            sqlx::query(sql)
+                .bind(blob_key(*profile, sha))
+                .execute(&mut *conn)
+                .await?;
+        }
+        lock_rows(&mut *conn, "document", &self.documents).await?;
+        lock_rows(&mut *conn, "imaging_import", &self.imaging_imports).await?;
+        lock_rows(&mut *conn, "candidate_row", &updates(&self.candidate_rows)).await?;
+        lock_rows(&mut *conn, "source", &self.sources).await?;
+        lock_rows(&mut *conn, "genome_dataset", &updates(&self.datasets)).await?;
+        lock_rows(&mut *conn, "imaging_study", &updates(&self.studies)).await?;
+        lock_rows(&mut *conn, "review_item", &updates(&self.review_items)).await?;
+        Ok(held)
+    }
+}
+
+fn updates(ids: &BTreeSet<Uuid>) -> BTreeMap<Uuid, RowMode> {
+    ids.iter().map(|id| (*id, RowMode::Update)).collect()
+}
+
+/// Lock rows of `table` in id order, one statement for each run of rows that share a mode.
+async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap<Uuid, RowMode>) -> Result<()> {
+    let mut rows = rows.iter().peekable();
+    while let Some((&first, &mode)) = rows.next() {
+        let mut run = vec![first];
+        while let Some((&id, _)) = rows.next_if(|(_, m)| **m == mode) {
+            run.push(id);
+        }
+        let sql = format!("select id from {table} where id = any($1) order by id {}", mode.clause());
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&run).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+fn blob_key(profile: Uuid, sha256: &str) -> String {
+    format!("ownhealth.blob:{}:{}", profile.simple(), sha256.to_ascii_lowercase())
+}
+
+fn export_key(profile: Uuid, kind: &str) -> String {
+    format!("ownhealth:exports:{kind}:{profile}")
+}
+
+/// What [`LockSet::acquire`] found while it locked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    missing_profiles: BTreeSet<Uuid>,
+    granted: BTreeSet<Uuid>,
+    copy_refused: bool,
+}
+
+impl Held {
+    /// False for a profile of the set that no longer exists.
+    pub fn has_profile(&self, id: Uuid) -> bool {
+        !self.missing_profiles.contains(&id)
+    }
+
+    /// Whether the caller's grant on `id` exists (only for a profile locked with its grant).
+    pub fn granted(&self, id: Uuid) -> bool {
+        self.granted.contains(&id)
+    }
+
+    /// False when a backup copies the files and the set asked for [`CopyLock::Try`].
+    pub fn copy_free(&self) -> bool {
+        !self.copy_refused
+    }
+}
+
+/// What a write path will touch. [`lock_planned`] calls [`LockPlan::gather`] once without locks
+/// (`held` is None) and then under the locks of the set it returned, until the set covers itself.
+pub trait LockPlan: Send {
+    type Out: Send;
+
+    /// The rows the path touches and what it learned reading them; None when its subject is gone.
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> BoxFuture<'a, Result<Option<(LockSet, Self::Out)>>>;
+
+    /// The error once the rows changed under every attempt.
+    fn exhausted(&self) -> Error;
+}
+
+/// Lock what `plan` gathers, in `conn`'s open transaction, and return what its read under the locks
+/// found. None, holding nothing, when the subject is gone. The locks of a covered attempt stay held
+/// until the caller's transaction ends.
+pub async fn lock_planned<P: LockPlan>(conn: &mut PgConnection, plan: &mut P) -> Result<Option<(P::Out, Held)>> {
+    let Some((mut want, _)) = plan.gather(&mut *conn, None).await? else {
+        return Ok(None);
+    };
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        let mut attempt = conn.begin().await?;
+        let held = want.acquire(&mut attempt).await?;
+        match plan.gather(&mut attempt, Some(&held)).await? {
+            None => {
+                attempt.rollback().await?;
+                return Ok(None);
+            }
+            Some((now, out)) if want.covers(&now) => {
+                attempt.commit().await?;
+                return Ok(Some((out, held)));
+            }
+            Some((now, _)) => {
+                attempt.rollback().await?;
+                want.merge(&now);
+            }
+        }
+    }
+    Err(plan.exhausted())
+}
+
+/// A profile row alone, in `mode`: false when it no longer exists.
+pub async fn lock_profile(conn: &mut PgConnection, id: Uuid, mode: RowMode) -> Result<bool> {
+    let held = LockSet::new().profile(id, mode).acquire(conn).await?;
+    Ok(held.has_profile(id))
+}
+
+/// Serialize import, replay, retraction and move for a profile's exports of this kind.
+pub async fn lock_exports(conn: &mut PgConnection, profile: Uuid, kind: &str) -> Result<()> {
+    LockSet::new().export(profile, kind).acquire(conn).await?;
+    Ok(())
+}
+
+/// The lock an upload of `sha256` for `profile` takes shared, as does a move that stores the bytes for
+/// that profile; a removal of that profile's copy takes it exclusively ([`lock_blob_removal`]).
+pub async fn lock_blob(conn: &mut PgConnection, profile: Uuid, sha256: &str, mode: BlobMode) -> Result<()> {
+    LockSet::new().blob(profile, sha256, mode).acquire(conn).await?;
+    Ok(())
+}
+
+/// The locks a removal of `profile`'s copy of `sha256` takes, in the one order every removal uses: the
+/// shared side of the copy lock (waiting while a backup copies the files), then the blob lock
+/// exclusively. Taking them the other way round can wait in a cycle with a backup that waits for
+/// another removal.
+pub async fn lock_blob_removal(conn: &mut PgConnection, profile: Uuid, sha256: &str, wait: bool) -> Result<bool> {
+    let held = LockSet::new()
+        .copy(if wait { CopyLock::Wait } else { CopyLock::Try })
+        .blob(profile, sha256, BlobMode::Exclusive)
+        .acquire(conn)
+        .await?;
+    Ok(held.copy_free())
+}
+
+/// The shared side of the copy lock alone, for removals of whole folders.
+pub async fn removal_lock(conn: &mut PgConnection, wait: bool) -> Result<bool> {
+    let held = LockSet::new()
+        .copy(if wait { CopyLock::Wait } else { CopyLock::Try })
+        .acquire(conn)
+        .await?;
+    Ok(held.copy_free())
+}
+
+const COPY_KEY: &str = "ownhealth.blob_copy";
+
+async fn removal_side(conn: &mut PgConnection, wait: bool) -> Result<bool> {
+    if wait {
+        sqlx::query("select pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtext($1))")
+            .bind(COPY_KEY)
+            .execute(conn)
+            .await?;
+        return Ok(true);
+    }
+    Ok(
+        sqlx::query_scalar("select pg_catalog.pg_try_advisory_xact_lock_shared(pg_catalog.hashtext($1))")
+            .bind(COPY_KEY)
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+/// The backup side of the copy lock, on `conn`'s session: it waits for the removals in progress, then
+/// keeps every new one out until [`end_copy`] or until the session ends.
+pub async fn hold_for_copy(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("select pg_catalog.pg_advisory_lock(pg_catalog.hashtext($1))")
+        .bind(COPY_KEY)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Let removals run again after [`hold_for_copy`].
+pub async fn end_copy(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("select pg_catalog.pg_advisory_unlock(pg_catalog.hashtext($1))")
+        .bind(COPY_KEY)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    #[test]
+    fn a_set_covers_a_weaker_or_smaller_set_only() {
+        let mut held = LockSet::new();
+        held.profile(id(1), RowMode::NoKeyUpdate)
+            .document(id(5), RowMode::Update)
+            .blob(id(1), "AB", BlobMode::Exclusive);
+        let mut weaker = LockSet::new();
+        weaker
+            .profile(id(1), RowMode::Share)
+            .document(id(5), RowMode::KeyShare)
+            .blob(id(1), "ab", BlobMode::Shared);
+        assert!(held.covers(&weaker));
+        assert!(!weaker.covers(&held));
+        let mut grown = weaker.clone();
+        grown.document(id(6), RowMode::KeyShare);
+        assert!(!held.covers(&grown));
+        held.merge(&grown);
+        assert!(held.covers(&grown));
+        assert_eq!(held.documents[&id(5)], RowMode::Update, "a merge keeps the stronger mode");
+    }
+
+    #[test]
+    fn a_grant_or_a_waiting_copy_lock_is_covered_only_when_held() {
+        let mut plain = LockSet::new();
+        plain.profile(id(1), RowMode::Share).copy(CopyLock::Try);
+        let mut granted = LockSet::new();
+        granted.profile_with_grant(id(1), RowMode::Share, id(9)).copy(CopyLock::Wait);
+        assert!(!plain.covers(&granted));
+        assert!(granted.covers(&plain));
+    }
+}

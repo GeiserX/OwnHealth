@@ -23,8 +23,8 @@ use std::collections::HashSet;
 
 use futures::future::BoxFuture;
 use ownhealth_auth::household::{held_by, still_referenced};
-use ownhealth_core::blobs::{BlobOwner, removal_lock, sha256_hex_to_bytes};
-use ownhealth_core::documents::lock_blob;
+use ownhealth_core::blobs::{BlobOwner, sha256_hex_to_bytes};
+use ownhealth_core::lock_set::lock_blob_removal;
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue};
 use ownhealth_core::review::ReviewItem;
 use ownhealth_core::review_locks::lock_imaging_import;
@@ -237,9 +237,8 @@ pub async fn release(ctx: JobContext, job: Job) -> HandlerResult {
         .ok_or_else(|| JobError::permanent("the job names no zip"))?
         .to_ascii_lowercase();
     let mut tx = ctx.pool.begin().await?;
-    removal_lock(&mut tx, true).await.map_err(Error::from)?;
-    // the lock an upload of the same bytes to the profile takes shared (upload::record)
-    lock_blob(&mut tx, profile_id, &sha, false).await?;
+    // the copy lock, then the lock an upload of the same bytes to the profile takes shared (upload::record)
+    lock_blob_removal(&mut tx, profile_id, &sha, true).await?;
     // every blob column a profile delete checks (household::BLOB_COLUMNS), with the same ownership
     let bytes = sha256_hex_to_bytes(&sha).map_err(Error::from)?;
     let owner = BlobOwner::Profile(profile_id);

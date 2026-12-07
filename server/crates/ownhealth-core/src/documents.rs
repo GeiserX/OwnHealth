@@ -148,11 +148,7 @@ impl GarminMember {
 
 /// Serialize import, replay, retraction and move for a profile's exports of this kind.
 pub async fn lock_exports(conn: &mut PgConnection, profile_id: Uuid, flag: &str) -> Result<()> {
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("ownhealth:exports:{flag}:{profile_id}"))
-        .execute(conn)
-        .await?;
-    Ok(())
+    crate::lock_set::lock_exports(conn, profile_id, flag).await
 }
 
 /// How much of an XML member is unpacked to read its root element.
@@ -683,28 +679,6 @@ fn short_filename(f: Option<&str>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// The lock an upload of `sha256` for `profile` takes shared ([`create_document`], held until its
-/// transaction ends), as does a move that stores the bytes for that profile ([`rekey_document`]), and
-/// the removal of that profile's copy of the bytes takes exclusive
-/// (`ownhealth_auth::household::drop_moved_copies`): the removal never runs while an upload or a move
-/// that names the same bytes is in flight, and it sees the row once it commits.
-pub async fn lock_blob(conn: &mut PgConnection, profile: Uuid, sha256: &str, shared: bool) -> Result<()> {
-    let sql = if shared {
-        "select pg_advisory_xact_lock_shared(hashtextextended($1, 0))"
-    } else {
-        "select pg_advisory_xact_lock(hashtextextended($1, 0))"
-    };
-    sqlx::query(sql)
-        .bind(format!(
-            "ownhealth.blob:{}:{}",
-            profile.simple(),
-            sha256.to_ascii_lowercase()
-        ))
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
 /// The start of the status reason of a row retracted with its document (`POST
 /// /api/documents/{id}/retract`). An imaging study with that reason comes back when a person who may
 /// change its profile uploads the document again ([`restore_studies`]).
@@ -766,7 +740,7 @@ async fn store_document(
     let conn = &mut *tx;
     if let Some(p) = d.profile_id {
         if profile_locked {
-            lock_blob(conn, p, d.blob_sha256, true).await?;
+            crate::lock_set::lock_blob(conn, p, d.blob_sha256, crate::lock_set::BlobMode::Shared).await?;
         } else {
             crate::review_locks::lock_blob_for_upload(conn, p, d.blob_sha256).await?;
         }
@@ -901,6 +875,8 @@ pub async fn dispatch_upload_in_zone(
     zone: Option<&str>,
 ) -> Result<Value> {
     let kinds = classify_uploads(blobs, profile_id, files).await?;
+    let hashes: Vec<&str> = files.iter().map(|f| f.sha256.as_str()).collect();
+    crate::review_locks::lock_upload_profiles(&mut *conn, profile_id, &hashes).await?;
     dispatch_classified_upload_in_zone(conn, household_id, profile_id, files, &kinds, zone).await
 }
 
@@ -926,7 +902,7 @@ pub async fn classify_uploads(blobs: &BlobStore, profile_id: Uuid, files: &[Stor
 }
 
 /// [`dispatch_upload_in_zone`] for files [`classify_uploads`] already classified; `kinds` follows
-/// `files`.
+/// `files`. The caller holds the upload's locks (`review_locks::lock_upload_profiles`).
 pub async fn dispatch_classified_upload_in_zone(
     conn: &mut PgConnection,
     household_id: Uuid,
@@ -959,14 +935,11 @@ async fn dispatch_classified_uploads(
     for (f, kind) in kinds {
         refusal(f, kind, has_facts)?;
     }
-    // Write in the order of the files' hashes and answer in the caller's order. Two uploads that share
-    // files then create and reactivate their documents in one order, and never wait for each other in
-    // a cycle.
-    let mut order: Vec<usize> = (0..kinds.len()).collect();
-    order.sort_by(|&a, &b| kinds[a].0.sha256.cmp(&kinds[b].0.sha256));
-    let mut items = vec![Value::Null; kinds.len()];
-    for at in order {
-        let (f, kind) = &kinds[at];
+    // Write in the caller's order: the jobs of successive versions of one sample queue in the order they
+    // were sent, so the newer one imports last. The caller locked every file and document first, in
+    // lock order (`review_locks::lock_upload_profiles`), so filing waits for no other upload.
+    let mut items = Vec::with_capacity(kinds.len());
+    for (f, kind) in kinds {
         let mut item = Map::new();
         item.insert("filename".into(), json!(f.filename));
         item.insert("kind".into(), json!(kind));
@@ -1091,7 +1064,7 @@ async fn dispatch_classified_uploads(
                 item.insert("job_id".into(), job_id_json(id));
             }
         }
-        items[at] = Value::Object(item);
+        items.push(Value::Object(item));
     }
     Ok(json!({ "items": items }))
 }
@@ -1658,7 +1631,7 @@ pub async fn rekey_document(
         })
         .collect();
     for (profile, sha) in destinations {
-        lock_blob(&mut *conn, profile, sha, true).await?;
+        crate::lock_set::lock_blob(&mut *conn, profile, sha, crate::lock_set::BlobMode::Shared).await?;
     }
     let blobs = blobs.clone();
     let moved = tokio::task::spawn_blocking(move || {

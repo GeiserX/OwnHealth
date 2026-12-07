@@ -483,7 +483,8 @@ async fn review_lock_order_document_move_and_approval_of_the_same_bytes() -> Res
     drop(conn);
     // An approval holds Alex's blob lock for these bytes while it files them.
     let (mut approval, approval_pid) = transaction(&f.db.pool).await?;
-    documents::lock_blob(&mut approval, f.profile(), &sha, false).await?;
+    ownhealth_core::lock_set::lock_blob(&mut approval, f.profile(), &sha, ownhealth_core::lock_set::BlobMode::Exclusive)
+        .await?;
     let moving = async {
         let mut tx = f.db.pool.begin().await?;
         let moved = ownhealth_ingest_pdf::assign_document(

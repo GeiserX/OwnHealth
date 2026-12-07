@@ -3046,7 +3046,7 @@ async fn staged_approval_rechecks_proposer_permission_revoked_during_verificatio
 #[tokio::test]
 async fn staged_approval_replays_when_two_verified_requests_queue_for_the_blob() -> R {
     use ownhealth_core::documents::import_transfer::approvals_waiting_to_verify;
-    use ownhealth_core::documents::lock_blob;
+    use ownhealth_core::lock_set::{BlobMode, lock_blob};
 
     let a = app().await?;
     sqlx::query(
@@ -3060,7 +3060,7 @@ async fn staged_approval_replays_when_two_verified_requests_queue_for_the_blob()
     let pdf = glucose_pdf("LN-VERIFY-REPLAY");
     let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
     let mut gate = a.rt.pool.begin().await?;
-    lock_blob(&mut gate, a.family.profile("alex"), &transfer_digest(&pdf), false).await?;
+    lock_blob(&mut gate, a.family.profile("alex"), &transfer_digest(&pdf), BlobMode::Exclusive).await?;
     let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *gate)
         .await?;
@@ -3149,14 +3149,14 @@ async fn staged_approval_waits_for_profile_deletion_before_locking_the_item() ->
 
 #[tokio::test]
 async fn staged_approval_loses_cleanly_to_a_concurrent_rejection() -> R {
-    use ownhealth_core::documents::lock_blob;
+    use ownhealth_core::lock_set::{BlobMode, lock_blob};
 
     let a = app().await?;
     let pdf = glucose_pdf("LN-REJECT-RACE");
     let queued = stage_document(&a, transfer_token(&a).await?, "synthetic.pdf", &pdf).await?;
     let mut gate = a.rt.pool.begin().await?;
     let sha = transfer_digest(&pdf);
-    lock_blob(&mut gate, a.family.profile("alex"), &sha, false).await?;
+    lock_blob(&mut gate, a.family.profile("alex"), &sha, BlobMode::Exclusive).await?;
     // Hold approval after verification but before it can lock the proposal.
     staged_approval_race(
         &a,

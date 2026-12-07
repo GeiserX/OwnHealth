@@ -19,7 +19,7 @@ use crate::access::{
     review_mcp_principal, review_mcp_principal_hint,
 };
 use crate::audit::{AuditEvent, write_audit};
-use crate::blobs::{BlobOwner, BlobStore, create_locked_private, removal_lock, upload_holders};
+use crate::blobs::{BlobOwner, BlobStore, create_locked_private, upload_holders};
 use crate::jobs::{EnqueueOptions, JobError, enqueue, register_handler};
 use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer, Slot};
 use crate::review::{
@@ -27,7 +27,7 @@ use crate::review::{
 };
 use crate::{Error, Result};
 
-use super::{IntakePolicy, StoredFile, UploadKind, dispatch_classified_uploads, file_opens, lock_blob};
+use super::{IntakePolicy, StoredFile, UploadKind, dispatch_classified_uploads, file_opens};
 
 pub const CHUNK_BYTES_MAX: usize = 512 * 1024;
 pub const FILE_BYTES_MAX: i64 = 4 * 1024 * 1024 * 1024;
@@ -628,8 +628,7 @@ impl Publication {
 
     async fn settle(&self, conn: &mut PgConnection, blobs: &BlobStore) -> Result<bool> {
         let mut tx = conn.begin().await?;
-        lock_blob(&mut tx, self.profile_id, &self.sha, false).await?;
-        if !removal_lock(&mut tx, false).await? {
+        if !crate::lock_set::lock_blob_removal(&mut tx, self.profile_id, &self.sha, false).await? {
             return Ok(false);
         }
         if Self::spool_path(blobs, self.spool)?.try_exists()? {
@@ -993,13 +992,15 @@ pub async fn prepare_approval(
     };
     let verified = match item.status.as_str() {
         "accepted" => Ok(None),
-        "open" => {
-            let proposer = proposer_permission(conn, &item, reviewer.profile.id, false).await?;
+        // Any refusal here, the proposer's lost access too, waits for the locked proposal in
+        // `approve_locked`: an approval that committed meanwhile makes this request its replay.
+        "open" => match proposer_permission(conn, &item, reviewer.profile.id, false).await {
             // A concurrent decision may clear the bytes or delete the profile key.
-            verify_for_approval(conn, blobs, &item, &reviewer, &proposer)
+            Ok(proposer) => verify_for_approval(conn, blobs, &item, &reviewer, &proposer)
                 .await
-                .map(Some)
-        }
+                .map(Some),
+            Err(error) => Err(error),
+        },
         _ => return Err(Error::Review("This proposal is no longer open.".into())),
     };
     Ok(PreparedApproval { item, verified, turn })

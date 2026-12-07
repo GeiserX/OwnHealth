@@ -15,7 +15,8 @@ use ownhealth_core::access::{
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, removal_lock, sha256_hex_to_bytes};
-use ownhealth_core::documents::{DROP_MOVED_JOB, Moved, lock_blob};
+use ownhealth_core::documents::{DROP_MOVED_JOB, Moved};
+use ownhealth_core::lock_set::lock_blob_removal;
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
 use ownhealth_core::keys;
 use ownhealth_core::{Error, Result};
@@ -802,10 +803,10 @@ async fn profile_blobs(conn: &mut PgConnection, profile_id: Uuid) -> Result<BTre
 /// Once a document's move committed: the copies of its files stored for the profile it left, unless
 /// a row of that profile still names the same bytes. A copy left behind would stay readable under the
 /// old profile's key after the new profile is deleted. Each check and removal holds the lock an upload
-/// of the same bytes to that profile takes (`documents::lock_blob`), so an upload in flight keeps its
-/// file. Each removal waits while a backup copies the files (`blobs::removal_lock`): the backup's
-/// snapshot may still show the document under the profile it left. Returns how many files went. The
-/// move queues this as [`DROP_MOVED_JOB`].
+/// of the same bytes to that profile takes, so an upload in flight keeps its file. Each removal waits
+/// while a backup copies the files, taking that copy lock before the blob lock
+/// (`lock_set::lock_blob_removal`): the backup's snapshot may still show the document under the
+/// profile it left. Returns how many files went. The move queues this as [`DROP_MOVED_JOB`].
 pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved: Moved) -> Result<usize> {
     let profile_id = match moved.from {
         BlobOwner::Profile(p) => p,
@@ -826,8 +827,7 @@ pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved
     let mut gone = 0;
     for sha in &moved.shas {
         let mut tx = conn.begin().await?;
-        removal_lock(&mut tx, true).await?;
-        lock_blob(&mut tx, profile_id, sha, false).await?;
+        lock_blob_removal(&mut tx, profile_id, sha, true).await?;
         if !held_by(&mut tx, profile_id, sha).await? && blobs.drop_sealed(moved.from, sha)? {
             gone += 1;
         }

@@ -33,31 +33,39 @@ pub fn retract_document_facts<'c>(
     reason: &'c str,
 ) -> BoxFuture<'c, Result<Value>> {
     Box::pin(async move {
-        // Wait for a running CGM or Garmin import so its readings are retracted too.
-        lock_export_of(&mut *conn, document_id).await?;
+        // Wait for a running CGM or Garmin import so its readings are retracted too. The plan locks
+        // the documents it brought in with it (a child can sit on another profile once it moved), each
+        // profile in its order.
+        let locked = ownhealth_core::review_locks::lock_document_for_change(&mut *conn, document_id, None).await?;
+        retract_locked_document_facts(conn, document_id, reason, &locked.tree).await
+    })
+}
+
+/// [`retract_document_facts`] for a caller that already locked the document's change
+/// (`review_locks::lock_document_for_change` or `lock_document_for_retraction`): `tree` is what those
+/// locked. Only children in it are retracted: one that became active after the locks were taken is not
+/// locked, and stays as it is.
+pub fn retract_locked_document_facts<'c>(
+    conn: &'c mut PgConnection,
+    document_id: Uuid,
+    reason: &'c str,
+    tree: &'c BTreeMap<Uuid, Vec<Uuid>>,
+) -> BoxFuture<'c, Result<Value>> {
+    Box::pin(async move {
+        let locked = tree.get(&document_id).cloned().unwrap_or_default();
         let mut observations: Vec<Value> = Vec::new();
         let mut records = Map::new();
-        // A child can sit on another profile once it moved. Lock each child's profile and row first,
-        // as profile deletion does, before the update below takes the child rows.
-        let active: Vec<Uuid> = sqlx::query_scalar(
-            "select id from document where flags->>'parent_document' = $1 and status = 'active' order by id",
-        )
-        .bind(document_id.to_string())
-        .fetch_all(&mut *conn)
-        .await?;
-        for child in active {
-            lock_export_of(&mut *conn, child).await?;
-        }
         let children: Vec<Uuid> = sqlx::query_scalar(
             "update document set status = 'retracted', status_reason = $2 where flags->>'parent_document' = $1 \
-             and status = 'active' returning id",
+             and status = 'active' and id = any($3) returning id",
         )
         .bind(document_id.to_string())
         .bind(reason)
+        .bind(&locked)
         .fetch_all(&mut *conn)
         .await?;
         for child in &children {
-            retract_document_facts(&mut *conn, *child, reason).await?;
+            retract_locked_document_facts(&mut *conn, *child, reason, tree).await?;
         }
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
         tables.sort_unstable();
@@ -224,9 +232,10 @@ pub async fn queue_after(conn: &mut PgConnection, job: &str, base: &str, payload
 }
 
 pub use ownhealth_core::documents::lock_exports;
-pub use ownhealth_core::review_locks::{imports_family_members, try_lock_export_document};
+pub use ownhealth_core::review_locks::imports_family_members;
 
 /// Lock the owner, any export advisory key, and the document before retracting its facts.
 pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
-    ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await
+    ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await?;
+    Ok(())
 }

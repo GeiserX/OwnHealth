@@ -1,13 +1,17 @@
-//! Check explicit `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, and `FOR KEY SHARE`
-//! reads of `document`, `review_item`, `candidate_row`, and `imaging_import` in complete
-//! Rust SQL literals. Use `FOR ... OF <alias>` when a query also reads other relations.
-//! Treat an unresolved target in a literal that reads a guarded table as a dependency.
+//! Every lock of the review lock order is taken in `ownhealth-core/src/lock_set.rs`, through its
+//! plans and sets, and nowhere else. This scan fails on a lock taken anywhere else:
 //!
-//! The scan excludes locks taken by `UPDATE` and `DELETE`, foreign-key key-share locks,
-//! locks on `profile`, `source`, `genome_dataset`, and `imaging_study`, SQL assembled from
-//! fragments, and the order of helper calls. Review those paths against `review_locks.rs`.
-//! The C-CDA and FHIR job helper `lock_profile_then_document` is also sanctioned and
-//! its exact locking read is listed below alongside the other audited exceptions.
+//! - an explicit `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` or `FOR KEY SHARE` read of
+//!   `document`, `review_item`, `candidate_row` or `imaging_import` in a complete Rust SQL literal
+//!   (use `FOR ... OF <alias>` when a query also reads other relations; an unresolved target in a
+//!   literal that reads a guarded table counts);
+//! - the key of a blob, export or blob copy advisory lock in any string literal.
+//!
+//! The scan excludes locks taken by `UPDATE` and `DELETE`, foreign-key key-share locks, locks on
+//! `profile` (step 1, which a path takes first), `source`, `genome_dataset` and `imaging_study`,
+//! SQL assembled from fragments, and the order of helper calls outside the plans. The locks listed in
+//! `AUDITED` predate the primitive: each is one row a path locks after its profile and before nothing
+//! else of the order, and its reason says why.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -82,6 +86,17 @@ const AUDITED: &[(&str, &str)] = &[
     ),
 ];
 
+/// The tables of the review lock order whose rows a path meets through documents and review items.
+/// Locks of one `source`, `genome_dataset` or `imaging_study` row stay outside the scan: connector
+/// and study paths take them alone.
+const GUARDED: &[&str] = &["document", "review_item", "candidate_row", "imaging_import"];
+
+/// The key prefixes of the advisory locks of the review lock order (`lock_set.rs`).
+const ADVISORY_KEYS: &[&str] = &["ownhealth.blob:", "ownhealth:exports:", "ownhealth.blob_copy"];
+
+/// The only file that takes these locks.
+const PRIMITIVE: &str = "ownhealth-core/src/lock_set.rs";
+
 struct Scan {
     literals: Regex,
     relations: Regex,
@@ -105,6 +120,8 @@ impl Scan {
     }
 
     fn locks_dependencies(&self, sql: &str) -> bool {
+        // Quoted values name no relation and open no scope.
+        let sql = &blank_quoted(sql);
         let groups = groups(sql);
         // The innermost parenthesized group around `at`; None is the statement itself.
         let scope = |at: usize| groups.iter().rposition(|&(open, close)| open < at && at < close);
@@ -120,27 +137,43 @@ impl Scan {
                 .as_str();
             let found = relation.get(0).expect("relation match");
             let target = self.alias_after(sql, found.end()).unwrap_or(name);
-            if matches!(name, "document" | "review_item" | "candidate_row" | "imaging_import") {
+            if GUARDED.contains(&name) {
                 reads_guarded = true;
                 guarded.insert((scope(found.start()), target));
             } else {
                 other.insert((scope(found.start()), target));
             }
         }
+        // A CTE body: its rows are not locked by a lock of the SELECT that follows its WITH.
+        let cte_body = |&(open, _): &(usize, usize)| {
+            let before = sql[..open].trim_end();
+            before.ends_with(" as") || before.ends_with("materialized")
+        };
         let mut derived = BTreeSet::new();
         for (index, &(open, close)) in groups.iter().enumerate() {
             let before = sql[..open].trim_end();
+            let body = sql[open + 1..close].trim_start();
             let derived_table = ["from", "join", ","].iter().any(|word| before.ends_with(word))
-                && sql[open + 1..close].trim_start().starts_with("select");
+                && (body.starts_with("select") || body.starts_with("with"));
             if !derived_table {
                 continue;
             }
             let Some(alias) = self.alias_after(sql, close + 1) else {
                 continue;
             };
+            let within = |at: usize| at == index || (open < groups[at].0 && groups[at].1 < close);
+            // A guarded read inside a CTE body of this derived table is not one of its locked rows.
+            let in_cte = |at: usize| {
+                groups.iter().enumerate().any(|(b, span)| {
+                    b != index
+                        && within(b)
+                        && cte_body(span)
+                        && (b == at || (span.0 < groups[at].0 && groups[at].1 < span.1))
+                })
+            };
             let inside = guarded
                 .iter()
-                .any(|&(at, _)| at.is_some_and(|at| at == index || (open < groups[at].0 && groups[at].1 < close)));
+                .any(|&(at, _)| at.is_some_and(|at| within(at) && !in_cte(at)));
             derived.insert((scope(open), alias, inside));
         }
         if !reads_guarded {
@@ -195,6 +228,18 @@ impl Scan {
             .collect()
     }
 
+    /// The lines of string literals that name an advisory lock key of the review order.
+    fn advisory_keys(&self, source: &str) -> Vec<(usize, &'static str)> {
+        self.literals
+            .captures_iter(source)
+            .filter_map(|token| {
+                let literal = token.name("sql")?;
+                let key = ADVISORY_KEYS.iter().find(|key| literal.as_str().contains(**key))?;
+                Some((source[..literal.start()].bytes().filter(|&c| c == b'\n').count() + 1, *key))
+            })
+            .collect()
+    }
+
     fn walk(
         &self,
         crates: &Path,
@@ -209,10 +254,14 @@ impl Scan {
                 self.walk(crates, &path, violations, audited)?;
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let name = path.strip_prefix(crates)?.to_string_lossy();
-                if name == "ownhealth-core/src/review_locks.rs" {
+                if name == PRIMITIVE {
                     continue;
                 }
-                for (line, sql) in self.source_locks(&fs::read_to_string(&path)?) {
+                let source = fs::read_to_string(&path)?;
+                for (line, key) in self.advisory_keys(&source) {
+                    violations.push(format!("{name}:{line}: the {key} advisory lock"));
+                }
+                for (line, sql) in self.source_locks(&source) {
                     let audit = audited_lock(&name, &sql);
                     if !audit.is_some_and(|index| audited.insert(index)) {
                         violations.push(format!("{name}:{line}: {sql}"));
@@ -224,13 +273,17 @@ impl Scan {
     }
 }
 
-/// The spans (open, close) of the balanced parenthesized groups in `sql`, ordered by where they open,
-/// so an enclosing group comes before the groups inside it.
+/// The spans (open, close) of the balanced parenthesized groups in `sql` outside quoted values, ordered
+/// by where they open, so an enclosing group comes before the groups inside it.
 fn groups(sql: &str) -> Vec<(usize, usize)> {
     let mut open = Vec::new();
     let mut spans = Vec::new();
+    // A parenthesis inside a quoted value is not SQL syntax; a doubled quote stays inside the value.
+    let mut quoted = false;
     for (at, c) in sql.char_indices() {
         match c {
+            '\'' => quoted = !quoted,
+            _ if quoted => {}
             '(' => open.push(at),
             ')' => {
                 if let Some(start) = open.pop() {
@@ -242,6 +295,23 @@ fn groups(sql: &str) -> Vec<(usize, usize)> {
     }
     spans.sort_unstable();
     spans
+}
+
+/// `sql` with the inside of every quoted value blanked, byte for byte; a doubled quote stays inside.
+fn blank_quoted(sql: &str) -> String {
+    let mut quoted = false;
+    let mut out = String::with_capacity(sql.len());
+    for c in sql.chars() {
+        if c == '\'' {
+            quoted = !quoted;
+            out.push(c);
+        } else if quoted {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The audited exception for this exact statement in this file, if there is one.
@@ -280,7 +350,7 @@ fn is_table_alias(word: &str) -> bool {
 }
 
 #[test]
-fn review_dependency_row_locks_go_through_review_locks() -> anyhow::Result<()> {
+fn every_review_order_lock_goes_through_the_lock_primitive() -> anyhow::Result<()> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the crate lives under server/crates");
@@ -296,7 +366,7 @@ fn review_dependency_row_locks_go_through_review_locks() -> anyhow::Result<()> {
     violations.sort();
     assert!(
         violations.is_empty(),
-        "Move these locking reads into review_locks.rs. Use FOR ... OF <alias> to identify the target:\n{}",
+        "Take these locks through lock_set.rs (a plan in review_locks.rs). Use FOR ... OF <alias> to identify the target:\n{}",
         violations.join("\n")
     );
     let stale: Vec<_> = AUDITED
@@ -344,6 +414,33 @@ fn lock_scan_uses_the_explicit_target_and_leaves_interpolated_clauses_to_review(
 }
 
 #[test]
+fn lock_scan_leaves_a_cte_body_and_quoted_parentheses_out_of_the_outer_lock() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = r#"
+        let _ = "select q.id from (with ids as (select id from document) select id from profile) q for update";
+        let _ = "with ids as (select id from document) select id from profile for update";
+        let _ = "select p.id from profile p where p.name <> '(select id from document)' for update";
+    "#;
+    let locks = scan.source_locks(source);
+    assert!(locks.is_empty(), "{locks:?}");
+    Ok(())
+}
+
+#[test]
+fn an_advisory_key_of_the_lock_order_outside_the_primitive_needs_review() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = r#"
+        // "ownhealth.blob:" in a comment is not a lock
+        let _ = format!("ownhealth.blob:{}:{}", profile.simple(), sha);
+        let _ = "select pg_advisory_xact_lock(hashtext('ownhealth.blob_copy'))";
+        let _ = "ownhealth.mail_move";
+    "#;
+    let keys: Vec<_> = scan.advisory_keys(source).into_iter().map(|(_, key)| key).collect();
+    assert_eq!(keys, ["ownhealth.blob:", "ownhealth.blob_copy"]);
+    Ok(())
+}
+
+#[test]
 fn lock_scan_rejects_comma_joins_guarded_subqueries_and_only() -> anyhow::Result<()> {
     let scan = Scan::new()?;
     let probes = [
@@ -355,6 +452,11 @@ fn lock_scan_rejects_comma_joins_guarded_subqueries_and_only() -> anyhow::Result
         // The target is the outer q, a derived table over a document; the inner q is a source.
         "select q.id from (select d.id from document d join source q on q.id = d.source_id) q for update of q",
         "select q.id from (select d.id from (select id, source_id from document) d) q for update",
+        // The main SELECT after a WITH in a derived table is what the outer lock takes.
+        "select q.id from (with ids as (select id from source) select id from document) q for update",
+        // Parentheses inside quoted values do not open a scope.
+        "select '(' from document d where d.filename <> ')' for update",
+        "select id from document where filename = 'it''s (x' for update",
     ];
     let missed = probes
         .into_iter()

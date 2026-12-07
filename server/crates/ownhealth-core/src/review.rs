@@ -801,28 +801,16 @@ pub async fn bulk_accept(
     Ok(ids)
 }
 
-/// Lock and recheck every eligible candidate that `keep` admits, before any of them is decided. An
-/// accept takes locks of its own (a FHIR bundle's version lock, say); a single decision on a later
-/// candidate that waits for one of those must not hold a candidate lock bulk still needs.
+/// Lock and recheck every eligible candidate that `keep` admits, before any of them is decided, in one
+/// set ([`review_locks::lock_bulk_candidates`]). They come back in queue order.
 pub async fn lock_bulk_candidates(
     conn: &mut PgConnection,
     document: Uuid,
     profile: Uuid,
     min_row_conf: f64,
-    keep: impl Fn(&ReviewItem) -> bool,
+    keep: impl Fn(&ReviewItem) -> bool + Sync,
 ) -> Result<Vec<ReviewItem>> {
-    let mut locked = Vec::new();
-    for hint in bulk_candidates(&mut *conn, document, min_row_conf).await? {
-        if !keep(&hint) {
-            continue;
-        }
-        if let Some(item) = lock_bulk_candidate(&mut *conn, hint, document, profile, min_row_conf).await?
-            && keep(&item)
-        {
-            locked.push(item);
-        }
-    }
-    Ok(locked)
+    review_locks::lock_bulk_candidates(conn, document, profile, min_row_conf, &keep).await
 }
 
 /// Hints for the open, high-confidence candidates that may be eligible for bulk review.
@@ -835,31 +823,6 @@ pub async fn bulk_candidates(conn: &mut PgConnection, document_id: Uuid, min_row
     .bind(min_row_conf)
     .fetch_all(conn)
     .await?)
-}
-
-/// Recheck bulk eligibility after taking the item's ordered locks.
-pub async fn lock_bulk_candidate(
-    conn: &mut PgConnection,
-    hint: ReviewItem,
-    document: Uuid,
-    profile: Uuid,
-    min_row_conf: f64,
-) -> Result<Option<ReviewItem>> {
-    if hint.profile_id != Some(profile) {
-        return Ok(None);
-    }
-    let locked = review_locks::lock_review_item(conn, hint, Decision::Accept(None)).await?;
-    let Some(item) =
-        locked.filter(|item| item.status == "open" && item.document_id == Some(document) && item.reasons.is_empty())
-    else {
-        return Ok(None);
-    };
-    let eligible: bool = sqlx::query_scalar("select coalesce(row_conf, 0) >= $2 from review_item where id = $1")
-        .bind(item.id)
-        .bind(min_row_conf)
-        .fetch_one(conn)
-        .await?;
-    Ok(eligible.then_some(item))
 }
 
 /// The filters of `list_items`. `profile_ids: Some(..)` keeps those profiles and household items

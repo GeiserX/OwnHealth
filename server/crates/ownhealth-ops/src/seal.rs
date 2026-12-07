@@ -663,13 +663,21 @@ mod tests {
             .expect("the ClinVar dataset comparison exists")
             .1;
         assert!(clinvar.contains("review_locks::lock_clinvar_dataset"));
-        let locks = include_str!("../../ownhealth-core/src/review_locks.rs")
-            .split_once("pub async fn lock_clinvar_dataset(")
-            .expect("the shared ClinVar lock helper exists")
+        let plan = include_str!("../../ownhealth-core/src/review_locks.rs")
+            .split_once("impl LockPlan for ClinvarDataset {")
+            .expect("the shared ClinVar lock plan exists")
             .1;
-        let profiles = locks.find("lock_profile_for_share(").expect("lock the profiles");
-        let docs = locks.find("lock_document_row(").expect("lock the document");
-        let datasets = locks.find("from genome_dataset").expect("lock the dataset");
+        for lock in ["set.profile(", "set.document(", "set.dataset("] {
+            assert!(plan.contains(lock), "the ClinVar plan misses {lock}");
+        }
+        // The lock primitive takes every set in one order: profiles, then documents, then datasets.
+        let acquire = include_str!("../../ownhealth-core/src/lock_set.rs")
+            .split_once("pub async fn acquire(")
+            .expect("the lock primitive acquires a set")
+            .1;
+        let profiles = acquire.find("&self.profiles").expect("lock the profiles");
+        let docs = acquire.find("\"document\", &self.documents").expect("lock the documents");
+        let datasets = acquire.find("\"genome_dataset\"").expect("lock the datasets");
         assert!(profiles < docs && docs < datasets);
     }
 

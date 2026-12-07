@@ -74,7 +74,7 @@ fn normalizer() -> Normalizer {
 // ---------------------------------------------------------------- retract ----
 
 /// `ingest/retract.py retract_document_facts(conn, document_id, reason)`, lane C's.
-pub use ownhealth_ingest_structured::retract::retract_document_facts;
+pub use ownhealth_ingest_structured::retract::retract_locked_document_facts;
 
 // ------------------------------------------------------------------ import ----
 
@@ -1297,7 +1297,7 @@ pub async fn assign_document(
     user_id: Uuid,
     skip_item: Option<Uuid>,
 ) -> Result<Option<i64>> {
-    ownhealth_core::review_locks::lock_document_for_change(conn, document_id, Some(profile_id)).await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(conn, document_id, Some(profile_id)).await?;
     let doc = get_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
@@ -1317,11 +1317,9 @@ pub async fn assign_document(
     if doc.profile_id == Some(profile_id) {
         return Ok(None);
     }
-    // Take the destination's blob lock before the owner changes and before looking for a copy there.
-    // An approval of the same bytes holds this lock while it files them, so it either commits first
-    // and this move sees its document, or waits for this move and finds the moved one.
-    let sha = hex::encode(&doc.blob_sha256);
-    ownhealth_core::documents::lock_blob(&mut *conn, profile_id, &sha, true).await?;
+    // The destination's blob lock, taken with the document's locks before the document row: an
+    // approval of the same bytes holds it while it files them, so it either committed first and this
+    // move sees its document, or waits for this move and finds the moved one.
     let clash: Option<i32> =
         sqlx::query_scalar("select 1 from document where profile_id = $1 and blob_sha256 = $2 and id <> $3")
             .bind(profile_id)
@@ -1372,7 +1370,7 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
-    retract_document_facts(&mut *conn, document_id, "document moved to another profile").await?;
+    retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", &locked.tree).await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)
