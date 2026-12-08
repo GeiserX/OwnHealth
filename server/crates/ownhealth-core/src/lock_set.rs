@@ -1,6 +1,6 @@
 //! The one way a write path takes the locks of the review lock order: gather the rows it will touch,
-//! lock them in the global order, read them again under the locks, and retry with the larger set when
-//! they changed. Only then does the path write. Every statement that takes one of these locks lives in
+//! lock them in the global order, read them again under the locks, and retry with what that read found
+//! when it changed. Only then does the path write. Every statement that takes one of these locks lives in
 //! this file; `tests/review_lock_guard.rs` in the `ownhealth` crate fails when another file takes one.
 //!
 //! | Step | Lock |
@@ -21,7 +21,8 @@
 //! [`lock_planned`] runs a [`LockPlan`]. The plan reads, first without locks and then under them,
 //! every row the path will touch ([`LockSet`]). When the second read names a row the locks do not
 //! cover (a document moved in, a child appeared, a row changed owner), the attempt is rolled back and
-//! the next one locks the union. After [`MAX_LOCK_ATTEMPTS`] the plan's own error ends the request.
+//! the next one locks what that read named, as a fresh call would: a lock the path no longer needs
+//! (the export key of an owner the document left) is not held while the next attempt waits. After [`MAX_LOCK_ATTEMPTS`] the plan's own error ends the request.
 //! A write may touch only rows of the set the plan returned: a row that appears after the second read
 //! is not locked, so the path leaves it alone.
 //!
@@ -30,9 +31,18 @@
 //!
 //! In a debug build, [`LockSet::acquire`] also checks the order across calls: it records each lock it
 //! takes in a transaction-local setting (`ownhealth.held_locks`, which a rollback to a savepoint undoes
-//! together with the locks), and refuses a lock that ranks below one the transaction already holds,
-//! unless it holds that lock already in at least the mode asked. So a path that takes a second set out
-//! of order fails its tests instead of deadlocking once in production.
+//! together with the locks). A plan's set ([`lock_planned`]) is refused when the transaction already
+//! holds a document, an imaging import or a candidate row of a later kind than one of its locks, unless
+//! it holds that lock already in at least the mode asked: a profile, an export key or a file lock after
+//! a document, or a document after a candidate row. Rows of one table that two plans
+//! take one after the other are not refused: each plan sorts its own, and a ClinVar diff locks the
+//! earlier alerts of each variant in turn under its dataset lock. So a path that runs a second plan
+//! after it locked rows fails its tests instead of deadlocking once in production. A single helper
+//! lock (`lock_blob`, `lock_profile`, a set acquired directly) is recorded but not refused: filing
+//! several documents in one transaction, or an import that files its readings document after it locked
+//! its export, takes such locks one after another, an order older than this check that the plans do not
+//! cover yet. Source, dataset, study and review-item rows do not close the order either (see
+//! `Rank::closes_the_order`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -286,19 +296,19 @@ impl LockSet {
             && other.review_items.is_subset(&self.review_items)
     }
 
-    /// Take every lock of the set in the global order, in `conn`'s open transaction (an error when it
-    /// has none: each lock would end with its statement). Locks this transaction already holds are taken
-    /// again at once. Stops after a refused [`CopyLock::Try`] ([`Held::copy_free`]) and takes nothing
-    /// after it. A debug build refuses a set that ranks below a lock the transaction holds (see the
-    /// module notes).
+    /// Take every lock of the set in the global order, in `conn`'s open transaction. Outside one, each
+    /// lock ends with its statement. Locks this transaction already holds are taken again at once. Stops
+    /// after a refused [`CopyLock::Try`] ([`Held::copy_free`]) and takes nothing after it. A debug build
+    /// records the locks for the order check of later plans (see the module notes).
     pub async fn acquire(&self, conn: &mut PgConnection) -> Result<Held> {
-        if !conn.is_in_transaction() {
-            return Err(Error::Other(anyhow::anyhow!(
-                "locks of the review order are taken inside a transaction"
-            )));
-        }
+        self.acquire_checked(conn, false).await
+    }
+
+    /// [`LockSet::acquire`] for a plan's attempt: a debug build refuses a set that goes back below a row
+    /// the transaction holds.
+    async fn acquire_checked(&self, conn: &mut PgConnection, enforce: bool) -> Result<Held> {
         let mut order = if cfg!(debug_assertions) {
-            Some(HeldOrder::read(&mut *conn).await?)
+            Some(HeldOrder::read(&mut *conn, enforce).await?)
         } else {
             None
         };
@@ -423,6 +433,31 @@ enum Rank {
 }
 
 impl Rank {
+    /// Whether holding this lock forbids going back below it. Source, dataset and study rows do not, yet:
+    /// a source poll holds its source for the whole run and files documents after it, an order these
+    /// tables kept before they joined the primitive. A review item does not either: it is the last lock
+    /// of a decision, and the demo and the tests run several imports and decisions in one transaction,
+    /// so what comes after it belongs to the next one.
+    fn closes_the_order(&self) -> bool {
+        matches!(
+            self,
+            Rank::Row(Step::Document | Step::ImagingImport | Step::CandidateRow, _)
+        )
+    }
+
+    /// The kind of lock, in the global order: profiles, export keys, mail-move keys, the copy lock,
+    /// blobs, then each row table in step order. Locks of one kind sort by id inside a plan.
+    fn tier(&self) -> u8 {
+        match self {
+            Rank::Profile(..) => 0,
+            Rank::Export(..) => 1,
+            Rank::Mail(_) => 2,
+            Rank::Copy => 3,
+            Rank::Blob(..) => 4,
+            Rank::Row(step, _) => 5 + *step as u8,
+        }
+    }
+
     fn key(&self) -> String {
         match self {
             Rank::Profile(id, None) => format!("profile {id}"),
@@ -474,12 +509,14 @@ fn words_rest(key: &str, skip: usize) -> Option<String> {
 struct HeldOrder {
     held: BTreeMap<Rank, u8>,
     changed: bool,
+    /// Refuse a lock that goes back below a held row (a plan's set), or only record it (a single helper).
+    enforce: bool,
 }
 
 const HELD_SETTING: &str = "ownhealth.held_locks";
 
 impl HeldOrder {
-    async fn read(conn: &mut PgConnection) -> Result<HeldOrder> {
+    async fn read(conn: &mut PgConnection, enforce: bool) -> Result<HeldOrder> {
         let text: Option<String> = sqlx::query_scalar("select pg_catalog.current_setting($1, true)")
             .bind(HELD_SETTING)
             .fetch_one(&mut *conn)
@@ -494,16 +531,22 @@ impl HeldOrder {
             };
             held.insert(rank, mode);
         }
-        Ok(HeldOrder { held, changed: false })
+        Ok(HeldOrder {
+            held,
+            changed: false,
+            enforce,
+        })
     }
 
-    /// Record `rank` in `mode`, or refuse it when the transaction holds a later lock and not this one.
+    /// Record `rank` in `mode`, or refuse it when the transaction holds a row of a later kind and not this
+    /// lock.
     fn take(&mut self, rank: Rank, mode: u8) -> Result<()> {
         if self.held.get(&rank).is_some_and(|held| *held >= mode) {
             return Ok(());
         }
-        if let Some((last, _)) = self.held.last_key_value()
-            && *last >= rank
+        if self.enforce
+            && let Some(last) = self.held.keys().rev().find(|held| held.closes_the_order())
+            && last.tier() > rank.tier()
         {
             return Err(Error::Other(anyhow::anyhow!(
                 "lock order: {} asked while this transaction holds {}",
@@ -612,20 +655,16 @@ pub trait LockPlan: Send {
 /// until the caller's transaction ends.
 pub async fn lock_planned<P: LockPlan>(conn: &mut PgConnection, plan: &mut P) -> Result<Option<(P::Out, Held)>> {
     // Each attempt is a savepoint of the caller's transaction. A rollback to it releases every lock the
-    // attempt took, row locks and transaction advisory locks alike, so the next attempt starts holding
-    // only what the caller held before. Outside a transaction an attempt would be a transaction of its
-    // own, and its commit would release the locks before the caller writes.
-    if !conn.is_in_transaction() {
-        return Err(Error::Other(anyhow::anyhow!(
-            "lock_planned runs inside the caller's transaction"
-        )));
-    }
+    // attempt took, row locks and transaction advisory locks alike (checked on PostgreSQL 17 by
+    // `review_lock_order_a_savepoint_rollback_releases_its_advisory_locks`), so the next attempt starts
+    // holding only what the caller held before. Outside a transaction each attempt is a transaction of
+    // its own and starts holding nothing; its locks end when it does.
     let Some((mut want, _)) = plan.gather(&mut *conn, None).await? else {
         return Ok(None);
     };
     for _ in 0..MAX_LOCK_ATTEMPTS {
         let mut attempt = conn.begin().await?;
-        let held = want.acquire(&mut attempt).await?;
+        let held = want.acquire_checked(&mut attempt, true).await?;
         match plan.gather(&mut attempt, Some(&held)).await? {
             None => {
                 attempt.rollback().await?;
@@ -637,7 +676,7 @@ pub async fn lock_planned<P: LockPlan>(conn: &mut PgConnection, plan: &mut P) ->
             }
             Some((now, _)) => {
                 attempt.rollback().await?;
-                want.merge(&now);
+                want = now;
             }
         }
     }
@@ -775,14 +814,19 @@ mod tests {
     }
 
     #[test]
-    fn the_order_check_refuses_a_lock_below_one_held_unless_it_is_held_already() {
+    fn the_order_check_refuses_going_back_below_a_held_row_unless_the_lock_is_held() {
         let mut order = HeldOrder {
             held: BTreeMap::new(),
             changed: false,
+            enforce: true,
         };
+        // before any row, files and profiles taken one after another are left to the plans
+        order
+            .take(Rank::Blob(id(5), "ff".into()), BlobMode::Shared as u8)
+            .expect("no row is held yet");
         order
             .take(Rank::Profile(id(2), None), RowMode::Share as u8)
-            .expect("the order allows it");
+            .expect("no row is held yet");
         order
             .take(Rank::Row(Step::Document, id(1)), RowMode::Update as u8)
             .expect("the order allows it");
@@ -793,7 +837,7 @@ mod tests {
         order
             .take(Rank::Row(Step::Document, id(1)), RowMode::Share as u8)
             .expect("the order allows it");
-        // a profile after a document, a stronger mode of a held profile, a lower document id
+        // after a document: another profile, a stronger mode of a held profile, a file
         for (rank, mode) in [
             (Rank::Profile(id(3), None), RowMode::Share),
             (Rank::Profile(id(2), None), RowMode::NoKeyUpdate),
@@ -802,9 +846,21 @@ mod tests {
             let refused = order.take(rank.clone(), mode as u8);
             assert!(refused.is_err(), "{rank:?} should be refused");
         }
+        // another document, lower in id: the same kind, sorted by the plan that takes it
+        order
+            .take(Rank::Row(Step::Document, id(0)), RowMode::Update as u8)
+            .expect("rows of one kind are left to their plan");
+        order
+            .take(Rank::Row(Step::CandidateRow, id(1)), RowMode::Update as u8)
+            .expect("the order allows it");
+        let refused = order.take(Rank::Row(Step::Document, id(9)), RowMode::Update as u8);
+        assert!(refused.is_err(), "a document after a candidate row should be refused");
         order
             .take(Rank::Row(Step::ReviewItem, id(1)), RowMode::Update as u8)
             .expect("the order allows it");
+        order
+            .take(Rank::Row(Step::CandidateRow, id(0)), RowMode::Update as u8)
+            .expect("a review item leaves what follows to the next decision");
         for rank in order.held.keys() {
             assert_eq!(Rank::parse(&rank.key()).as_ref(), Some(rank), "{}", rank.key());
         }

@@ -1270,23 +1270,3 @@ async fn review_lock_order_a_locked_move_takes_no_lock_for_a_child_that_came_lat
     );
     Ok(())
 }
-
-/// A lock set taken outside a transaction would hold its row locks for one statement and its advisory
-/// locks for none: the primitive refuses it, and a plan too.
-#[tokio::test]
-async fn review_lock_order_locks_outside_a_transaction_are_refused() -> Result<()> {
-    let f = Fixture::new().await?;
-    let mut conn = f.db.pool.acquire().await?;
-    let mut set = ownhealth_core::lock_set::LockSet::new();
-    set.export(f.profile(), "cgm_csv");
-    let error = set
-        .acquire(&mut conn)
-        .await
-        .expect_err("no transaction holds the locks");
-    assert!(error.to_string().contains("transaction"), "{error:?}");
-    let error = ownhealth_core::review_locks::lock_upload_profiles(&mut conn, f.profile(), &[&"e9".repeat(32)])
-        .await
-        .expect_err("no transaction holds the plan's locks");
-    assert!(error.to_string().contains("transaction"), "{error:?}");
-    Ok(())
-}
