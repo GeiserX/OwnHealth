@@ -1245,17 +1245,9 @@ impl Run<'_> {
         let nonempty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
         let received_loinc = nonempty(&row.loinc);
         let received_ucum = nonempty(&row.unit_ucum);
-        let received_interp = nonempty(&row.interpretation);
         let loinc_ok = mapping::loinc_valid(row.loinc.as_deref());
-        let lang = if resource
-            .get("language")
-            .and_then(Value::as_str)
-            .is_some_and(|l| l.starts_with("es"))
-        {
-            "es"
-        } else {
-            "en"
-        };
+        // the resource's language, by the rule rederive reads it with
+        let lang = normalize::resource_language(resource);
         let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
         // judged on the value and bounds it stores: the received ones
         let received = normalize::Received {
@@ -1315,9 +1307,9 @@ impl Run<'_> {
         if received_ucum.is_some() {
             obs.unit_ucum = received_ucum;
         }
-        if received_interp.is_some() {
-            obs.interpretation = received_interp;
-        }
+        // the flag is the one derived from the stored value and range, as rederive derives it; the
+        // received interpretation stays as the printed flag, which consumers fall back to and which
+        // raises flag_mismatch when it disagrees
         if loinc_ok {
             // the received code answers what name resolution could not
             checks.retain(|c| c.ok || !c.reason.as_deref().is_some_and(|r| NAME_RESOLUTION.contains(&r)));

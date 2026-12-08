@@ -13,7 +13,6 @@ use ownhealth_core::{Error, Result};
 use ownhealth_normalize as normalize;
 pub use ownhealth_normalize::normalize_comparator;
 use rust_decimal::Decimal;
-use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -303,10 +302,10 @@ pub async fn prepare_manual_observation(
         None => (input.value.trim().to_string(), None, None, None, None),
     };
 
-    // Corrections without an explicit range keep the previous printed range and the stored numeric
-    // bounds the resolver keeps for the stored value: a number keeps them, text only received ones.
-    let (effective_range, printed_range, stored_low, stored_high, stored_applies, warnings) = if let Some(rt) = ref_text
-    {
+    // A typed range (text or bounds) is read now on a typed basis; a correction without one keeps the
+    // previous range on the basis it was stored with. Either way the range, bounds and flag come from
+    // the one resolver every writer and rederive use, so the stored row is the row rederive stores.
+    let typed_range: Option<String> = if let Some(rt) = ref_text {
         let Some(parsed_r) = normalize::parse_manual_range(rt) else {
             return Err(Error::Invalid("Reference range could not be understood.".into()));
         };
@@ -320,45 +319,35 @@ pub async fn prepare_manual_observation(
                 "Numeric reference bounds require a numeric value.".into(),
             ));
         }
-        let lo = parsed_r.low;
-        let hi = parsed_r.high;
-        (Some(parsed_r), Some(rt.to_string()), lo, hi, None, Vec::new())
-    } else if input.ref_low.is_some() || input.ref_high.is_some() {
-        let printed = match (input.ref_low, input.ref_high) {
-            (Some(lo), Some(hi)) => format!("{lo} - {hi}"),
-            (None, Some(hi)) => format!("≤ {hi}"),
-            (Some(lo), None) => format!("≥ {lo}"),
-            (None, None) => unreachable!(),
-        };
-        let r = normalize::RefRange {
-            low: input.ref_low,
-            high: input.ref_high,
-            text: printed.clone(),
-            applies_to: json!({}),
-            low_inclusive: true,
-            high_inclusive: true,
-            text_code: None,
-        };
-        (Some(r), Some(printed), input.ref_low, input.ref_high, None, Vec::new())
-    } else if let Some(prev) = input.previous {
-        let pr = prev.printed_ref_range.clone();
-        let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
-        let received_bounds = normalize::has_fhir_bounds(&mut *conn, prev.id).await?;
-        // judged as the row will be stored: the corrected value, in the unit saved now, with the
-        // bounds the resolver keeps for that value (received bounds stay on a text value)
-        let stored = normalize::RangeInput::replacing(prev, received_bounds, value_num, unit);
-        let resolved = normalize::resolve_stored_range(&stored, range_lang, &ctx)?;
-        (
-            resolved.range().cloned(),
-            pr,
-            resolved.ref_low(),
-            resolved.ref_high(),
-            resolved.ref_applies(),
-            resolved.warnings(),
-        )
+        Some(rt.to_string())
     } else {
-        (None, None, None, None, None, Vec::new())
+        match (input.ref_low, input.ref_high) {
+            (Some(lo), Some(hi)) => Some(format!("{lo} - {hi}")),
+            (None, Some(hi)) => Some(format!("≤ {hi}")),
+            (Some(lo), None) => Some(format!("≥ {lo}")),
+            (None, None) => None,
+        }
     };
+    let (basis, resolved, printed_range) = if let Some(text) = typed_range {
+        let basis = normalize::read_basis(normalize::BoundsSource::Typed, unit, &lang);
+        let typed = normalize::RangeInput::fresh(Some(&text), value_num, unit, &basis);
+        let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
+        (basis, Some(resolved), Some(text))
+    } else if let Some(prev) = input.previous {
+        let basis = normalize::stored_basis(&mut *conn, prev).await?;
+        // judged as the row will be stored: the corrected value, in the unit saved now
+        let stored = normalize::RangeInput::replacing(prev, &basis, value_num, unit);
+        let resolved = normalize::resolve_stored_range(&stored, &ctx)?;
+        (basis, Some(resolved), prev.printed_ref_range.clone())
+    } else {
+        (
+            normalize::read_basis(normalize::BoundsSource::Typed, unit, &lang),
+            None,
+            None,
+        )
+    };
+    let effective_range = resolved.as_ref().and_then(|r| r.range().cloned());
+    let warnings = resolved.as_ref().map(|r| r.warnings()).unwrap_or_default();
 
     let provider = normalize::report_provider(&mut *conn, input.previous.and_then(|p| p.document_id)).await?;
     let (derived, _res, _checks) = normalize::derive(
@@ -404,9 +393,11 @@ pub async fn prepare_manual_observation(
         value_code: text_code.map(String::from),
         method: None,
         // a text result never gets typed bounds (refused above); the resolver keeps received ones
-        ref_low: stored_low,
-        ref_high: stored_high,
-        ref_applies: stored_applies,
+        ref_low: resolved.as_ref().and_then(|r| r.ref_low()),
+        ref_high: resolved.as_ref().and_then(|r| r.ref_high()),
+        ref_applies: resolved.as_ref().and_then(|r| r.ref_applies()),
+        // the basis the range is read with, as the resolver read it
+        ref_basis: Some(resolved.as_ref().map_or(basis, |r| r.basis().clone())),
         specimen: None,
         loinc: None,
         alias_group: String::new(),
