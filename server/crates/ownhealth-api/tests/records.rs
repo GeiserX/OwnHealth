@@ -3486,34 +3486,44 @@ impl Judged {
 }
 
 /// One `tools/call` on the MCP router as it ships, with a PAT; the structured content of a
-/// successful call.
+/// successful call. A call the token's rate limit refuses is sent again after the wait it names.
 async fn mcp_tool(a: &App, token: &str, name: &str, args: Value) -> anyhow::Result<Value> {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": name, "arguments": args,
                    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                              "io.modelcontextprotocol/clientCapabilities": {}}}});
-    let req = Request::post("/mcp")
-        .header("host", "127.0.0.1:8080")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header("mcp-protocol-version", "2026-07-28")
-        .header("mcp-method", "tools/call")
-        .header("mcp-name", name)
-        .body(Body::from(call.to_string()))?;
-    let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
-    let status = res.status();
-    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
-    let body: Value = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(
-        status == StatusCode::OK && body["result"]["isError"] == json!(false),
-        "{name}: {status} {body}"
-    );
-    Ok(body["result"]["structuredContent"].clone())
+    for _ in 0..50 {
+        let req = Request::post("/mcp")
+            .header("host", "127.0.0.1:8080")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", name)
+            .body(Body::from(call.to_string()))?;
+        let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+        let body: Value = serde_json::from_slice(&bytes)?;
+        let content = &body["result"]["structuredContent"];
+        if content["code"] == "rate_limited" {
+            let wait = content["retry_after_s"].as_f64().unwrap_or(0.2);
+            tokio::time::sleep(std::time::Duration::from_secs_f64(wait.clamp(0.05, 2.0))).await;
+            continue;
+        }
+        anyhow::ensure!(
+            status == StatusCode::OK && body["result"]["isError"] == json!(false),
+            "{name}: {status} {body}"
+        );
+        return Ok(content.clone());
+    }
+    anyhow::bail!("{name}: still rate limited")
 }
 
 #[tokio::test]
 async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
+    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime};
     use ownhealth_auth::tokens::{TokenIn, create_token};
     use ownhealth_core::acceptance::Check;
     use ownhealth_core::access::all_scopes;
@@ -3525,6 +3535,11 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
     use ownhealth_normalize::rederive;
     use rust_decimal::Decimal;
 
+    // The judging path reads these inputs, each through one rule: the date, offset and precision
+    // (`EffectiveTiming`), the sex and the age on the stored date (`JudgingContext`), and the unit,
+    // the value kind and the source of the bounds (`RangeInput`). The cases below cross them with
+    // every writer: FHIR ingest (with its review accept), hand entry over HTTP, the structured
+    // writer, the MCP tools, and rederive.
     let a = app().await?;
     let pid = a.family.profile("alex");
     let uid = a.family.user("alex");
@@ -3557,112 +3572,241 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
         .await?
         .plaintext
     };
+    let mut conn = a.rt.pool.acquire().await?;
+    let document = |mime: &'static str, language: Option<&'static str>, fill: u8| {
+        let pool = a.rt.pool.clone();
+        let household = a.family.household_id;
+        async move {
+            let id: Uuid = sqlx::query_scalar(
+                "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, language) \
+                 values ($1, $2, $3, 'synthetic', $4, 10, $5) returning id",
+            )
+            .bind(household)
+            .bind(pid)
+            .bind(vec![fill; 32])
+            .bind(mime)
+            .bind(language)
+            .fetch_one(&pool)
+            .await?;
+            anyhow::Ok(id)
+        }
+    };
+    // a Spanish report, where `2.234` printed with a count unit is 2234
+    let spanish_report = document("application/pdf", Some("es"), 0x51).await?;
 
+    /// The same case with bounds received from a FHIR source: the source's `referenceRange.high`
+    /// (none for a text-only range), the imported row, and the corrected row.
+    struct ReceivedCase {
+        high: Option<i64>,
+        kept: Judged,
+        want: Judged,
+    }
     struct Case {
         label: &'static str,
         range: &'static str,
-        /// the value every copy is stored with first, with this bound and applicability
+        /// the value every copy is stored with first, with this unit, bound and applicability
         seeded: &'static str,
+        unit: Option<&'static str>,
         ref_high: Option<i64>,
         applies: Option<Value>,
         /// stored instant, and the local date stored with it for a date-only row
         at: &'static str,
         date: Option<&'static str>,
+        /// stored on the Spanish report rather than on no report
+        spanish: bool,
         corrected: &'static str,
+        corrected_unit: Option<&'static str>,
+        /// the date the correction moves the row to, else it resubmits the row's own date
+        moved_to: Option<&'static str>,
         /// the seeded value as rederive judges it
         kept: Judged,
         /// the corrected value as every writer judges it
         want: Judged,
+        received: Option<ReceivedCase>,
     }
     let judged = |ref_high: Option<i64>, applies: Value, interpretation: Option<&str>, range_warning: bool| Judged {
         ref_low: None,
         ref_high: ref_high.map(Decimal::from),
-        ref_applies: Some(applies),
+        ref_applies: (!applies.is_null()).then_some(applies),
         interpretation: interpretation.map(String::from),
         range_warning,
     };
+    let none = Value::Null;
     let cases = [
         Case {
-            // date-only row of the 18th birthday whose instant is still the 17th year in UTC
+            // date-only row of the 18th birthday whose instant is still the 17th year in UTC; the
+            // structured writer resubmits that instant at another offset. From FHIR the instant
+            // arrives at +01:00: its local date is the birthday.
             label: "birthday_local_date",
             range: "Children: <40; Adults: <80",
             seeded: "50",
+            unit: None,
             ref_high: Some(80),
             applies: Some(json!({"age_min": 18})),
             at: "2026-12-07T00:30:00+01:00",
             date: Some("2026-12-07"),
+            spanish: false,
             corrected: "61",
+            corrected_unit: None,
+            moved_to: None,
             kept: judged(Some(80), json!({"age_min": 18}), Some("N"), false),
             want: judged(Some(80), json!({"age_min": 18}), Some("N"), false),
+            received: Some(ReceivedCase {
+                high: None,
+                kept: judged(None, json!({"age_min": 18}), Some("N"), false),
+                want: judged(None, json!({"age_min": 18}), Some("N"), false),
+            }),
         },
         Case {
             // a male cutoff with the profile's sex now `unknown`: the stored cutoff stays and judges
             label: "unknown_sex_keeps_cutoff",
             range: "<200; Men: <170",
             seeded: "50",
+            unit: None,
             ref_high: Some(170),
             applies: Some(json!({"sex": "male"})),
             at: "2026-03-01T12:00:00+00:00",
             date: None,
+            spanish: false,
             corrected: "186",
+            corrected_unit: None,
+            moved_to: None,
             kept: judged(Some(170), json!({"sex": "male"}), Some("N"), false),
             want: judged(Some(170), json!({"sex": "male"}), Some("H"), false),
+            received: Some(ReceivedCase {
+                high: Some(170),
+                kept: judged(Some(170), none.clone(), Some("N"), false),
+                want: judged(Some(170), none.clone(), Some("H"), false),
+            }),
         },
         Case {
             // the only band applying is inverted: it is rejected and never judges
             label: "rejected_band_never_judges",
             range: "Adults: 80 - 30",
             seeded: "50",
+            unit: None,
             ref_high: None,
             applies: Some(json!({"age_min": 18})),
             at: "2026-12-07T12:00:00+00:00",
             date: Some("2026-12-07"),
+            spanish: false,
             corrected: "51",
+            corrected_unit: None,
+            moved_to: None,
             kept: judged(None, json!({"age_min": 18}), None, false),
             want: judged(None, json!({"age_min": 18}), None, true),
+            received: Some(ReceivedCase {
+                high: None,
+                kept: judged(None, none.clone(), None, false),
+                want: judged(None, none.clone(), None, true),
+            }),
         },
         Case {
             // the adult band is text only: the stored numeric bound keeps judging the number
             label: "text_band_keeps_numeric_judgement",
             range: "Children: <40; Adults: Negative",
             seeded: "50",
+            unit: None,
             ref_high: Some(40),
             applies: Some(json!({"age_max": 17})),
             at: "2026-12-07T12:00:00+00:00",
             date: Some("2026-12-07"),
+            spanish: false,
             corrected: "51",
+            corrected_unit: None,
+            moved_to: None,
             kept: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
             want: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
+            received: Some(ReceivedCase {
+                high: Some(40),
+                kept: judged(Some(40), none.clone(), Some("H"), false),
+                want: judged(Some(40), none.clone(), Some("H"), false),
+            }),
         },
         Case {
-            // a number corrected to text: the number's bound goes, and the adult text band judges
+            // a number corrected to text: a printed bound goes and the adult text band judges; a
+            // received bound stays as received and never judges the text
             label: "numeric_to_text",
             range: "Children: <40; Adults: Negative",
             seeded: "50",
+            unit: None,
             ref_high: Some(40),
             applies: Some(json!({"age_max": 17})),
             at: "2026-12-07T12:00:00+00:00",
             date: Some("2026-12-07"),
+            spanish: false,
             corrected: "Negative",
+            corrected_unit: None,
+            moved_to: None,
             kept: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
             want: judged(None, json!({"age_min": 18}), Some("N"), false),
+            received: Some(ReceivedCase {
+                high: Some(40),
+                kept: judged(Some(40), none.clone(), Some("H"), false),
+                want: judged(Some(40), none.clone(), Some("N"), false),
+            }),
         },
         Case {
             // text that kept a numeric bound, corrected to a number: that bound judges the number
             label: "text_to_numeric",
             range: "Children: <40; Adults: Negative",
             seeded: "Negative",
+            unit: None,
             ref_high: Some(40),
             applies: Some(json!({"age_max": 17})),
             at: "2026-12-07T12:00:00+00:00",
             date: Some("2026-12-07"),
+            spanish: false,
             corrected: "51",
+            corrected_unit: None,
+            moved_to: None,
             kept: judged(Some(40), json!({"age_max": 17}), Some("N"), false),
             want: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
+            received: Some(ReceivedCase {
+                high: Some(40),
+                kept: judged(Some(40), none.clone(), Some("N"), false),
+                want: judged(Some(40), none.clone(), Some("H"), false),
+            }),
+        },
+        Case {
+            // moved to the 18th birthday with the unit cleared: the adult cutoff reads 2.234 without
+            // `/uL`, another scale than the stored 1234, so the stored cutoff stays
+            label: "cleared_unit_keeps_scale",
+            range: "Niños: <1234; Adultos: <2.234",
+            seeded: "1000",
+            unit: Some("/uL"),
+            ref_high: Some(1234),
+            applies: Some(json!({"age_max": 17})),
+            at: "2026-12-06T12:00:00+00:00",
+            date: Some("2026-12-06"),
+            spanish: true,
+            corrected: "1001",
+            corrected_unit: None,
+            moved_to: Some("2026-12-07"),
+            kept: judged(Some(1234), json!({"age_max": 17}), Some("N"), false),
+            want: judged(Some(1234), json!({"age_max": 17}), Some("N"), false),
+            received: None,
+        },
+        Case {
+            // the same move with `/uL` kept: the adult cutoff reads 2234 on the same scale and replaces it
+            label: "kept_unit_repicks",
+            range: "Niños: <1234; Adultos: <2.234",
+            seeded: "1000",
+            unit: Some("/uL"),
+            ref_high: Some(1234),
+            applies: Some(json!({"age_max": 17})),
+            at: "2026-12-06T12:00:00+00:00",
+            date: Some("2026-12-06"),
+            spanish: true,
+            corrected: "1001",
+            corrected_unit: Some("/uL"),
+            moved_to: Some("2026-12-07"),
+            kept: judged(Some(1234), json!({"age_max": 17}), Some("N"), false),
+            want: judged(Some(2234), json!({"age_min": 18}), Some("N"), false),
+            received: None,
         },
     ];
 
-    let mut conn = a.rt.pool.acquire().await?;
     let current = |name: String| {
         let pool = a.rt.pool.clone();
         async move {
@@ -3677,25 +3821,33 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             anyhow::Ok(row)
         }
     };
-    for tc in &cases {
-        let at = chrono::DateTime::parse_from_rfc3339(tc.at)?;
+    let writers = ["http", "structured", "mcp", "rederive"];
+    for (n, tc) in cases.iter().enumerate() {
+        let at = DateTime::parse_from_rfc3339(tc.at)?;
         let precision = if tc.date.is_some() {
             EffectivePrecision::Date
         } else {
             EffectivePrecision::Exact
         };
         let seeded_num: Option<Decimal> = tc.seeded.parse().ok();
+        let name = |writer: &str, received: bool| {
+            format!(
+                "Synthetic {} {writer}{}",
+                tc.label,
+                if received { " received" } else { "" }
+            )
+        };
         // one copy of the row per writer, each under its own name
-        for writer in ["http", "structured", "mcp", "rederive"] {
+        for writer in writers {
             commit_observation(
                 &mut conn,
                 &ObservationIn {
                     profile_id: pid,
                     category: "laboratory".into(),
                     source_kind: "clinical".into(),
-                    printed_name: format!("Synthetic {} {writer}", tc.label),
+                    printed_name: name(writer, false),
                     printed_value: tc.seeded.into(),
-                    printed_unit: None,
+                    printed_unit: tc.unit.map(String::from),
                     printed_ref_range: Some(tc.range.into()),
                     printed_flag: None,
                     value_num: seeded_num,
@@ -3715,7 +3867,7 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
                     interpretation: Some("H".into()),
                     derivation_version: "test".into(),
                     effective_at: at,
-                    document_id: None,
+                    document_id: tc.spanish.then_some(spanish_report),
                     candidate_row_id: None,
                     report_key: None,
                     sensitivity: Vec::new(),
@@ -3730,117 +3882,347 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             )
             .await?;
         }
-        let name = |writer: &str| format!("Synthetic {} {writer}", tc.label);
+
+        // FHIR ingest: the same row from a FHIR bundle, dated with the instant and offset it was
+        // sent with, its bounds as received; each row is accepted from review where it waits there
+        let mut ingested: Vec<(&str, Observation)> = Vec::new();
+        if let Some(rc) = &tc.received {
+            let profile = ownhealth_core::access::get_profile(&mut conn, pid)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("profile"))?;
+            let mut entries = vec![json!({"resource": {
+                "resourceType": "Patient", "id": "alex-rivera", "name": [{"text": profile.display_name}],
+                "birthDate": "2008-12-07"
+            }})];
+            for writer in writers {
+                let value = match seeded_num {
+                    Some(v) => json!({"valueQuantity": {"value": v}}),
+                    None => json!({"valueString": tc.seeded}),
+                };
+                let mut range = json!({"text": tc.range});
+                if let Some(h) = rc.high {
+                    range["high"] = json!({"value": h});
+                }
+                let mut resource = json!({
+                    "resourceType": "Observation", "id": format!("synthetic-{n}-{writer}"), "status": "final",
+                    "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                               "code": "laboratory"}]}],
+                    "code": {"text": name(writer, true)},
+                    "subject": {"reference": "Patient/alex-rivera"},
+                    "effectiveDateTime": tc.at,
+                    "referenceRange": [range],
+                });
+                if let (Value::Object(r), Value::Object(v)) = (&mut resource, value) {
+                    r.extend(v);
+                }
+                entries.push(json!({"resource": resource}));
+            }
+            let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": entries});
+            let doc = document("application/fhir+json", None, 0x60 + n as u8).await?;
+            let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
+            ownhealth_ingest_structured::fhir::import_read(
+                &mut conn,
+                &file,
+                &profile,
+                doc,
+                &format!("synthetic-bundle-{n}"),
+                "FHIR",
+            )
+            .await?;
+            for writer in writers {
+                let item: Option<Uuid> = sqlx::query_scalar(
+                    "select id from review_item where profile_id = $1 and status = 'open' \
+                     and kind = 'candidate_row' and payload->'observation'->>'printed_name' = $2",
+                )
+                .bind(pid)
+                .bind(name(writer, true))
+                .fetch_optional(&a.rt.pool)
+                .await?;
+                if let Some(item) = item {
+                    let (s, out) = post(&a, "alex", &format!("/review/{item}/accept"), json!({})).await?;
+                    assert_eq!(s, StatusCode::OK, "{} fhir accept: {out}", tc.label);
+                }
+                let row = current(name(writer, true)).await?;
+                assert_eq!(
+                    (row.precision(), row.local_date()),
+                    (EffectivePrecision::Exact, at.date_naive()),
+                    "{} fhir: stored with the offset it was sent with",
+                    tc.label
+                );
+                assert_eq!(Judged::of(&row, false), rc.kept, "{} fhir ingest", tc.label);
+                ingested.push((writer, row));
+            }
+        }
 
         // rederive judges the seeded copies first, so each writer corrects a row rederive agrees with
         rederive(&mut conn, Some(pid), None).await?;
         assert_eq!(
-            Judged::of(&current(name("rederive")).await?, false),
+            Judged::of(&current(name("rederive", false)).await?, false),
             tc.kept,
             "{} rederive",
             tc.label
         );
+        for (writer, row) in &ingested {
+            let after = current(name(writer, true)).await?;
+            assert_eq!(after.id, row.id, "{} fhir {writer}: rederive superseded the imported row", tc.label);
+        }
 
         // Each writer's row is read right after that writer stores it: nothing else has touched it.
-        let mut written: Vec<(&str, Observation, Observation, bool)> = Vec::new();
-
-        // hand entry over HTTP, resubmitting the row's own date or instant
-        let old = current(name("http")).await?;
-        let when = match tc.date {
-            Some(d) => json!({"date": d}),
-            None => json!({"effective_at": tc.at}),
-        };
-        let mut body = json!({"name": name("http"), "value": tc.corrected, "corrects": old.id});
-        if let (Value::Object(b), Value::Object(w)) = (&mut body, when) {
-            b.extend(w);
+        let mut written: Vec<(String, &str, Observation, Observation, bool, &Judged)> = Vec::new();
+        let mut sources: Vec<(bool, &Judged)> = vec![(false, &tc.want)];
+        if let Some(rc) = &tc.received {
+            sources.push((true, &rc.want));
         }
-        let (s, out) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
-        assert_eq!(s, StatusCode::CREATED, "{} http: {out}", tc.label);
-        let http_warned = out["warnings"]
-            .as_array()
-            .is_some_and(|w| w.iter().any(|w| w["reason"] == "range_parse"));
-        written.push(("http", old, current(name("http")).await?, http_warned));
+        for (received, want) in sources {
+            // hand entry over HTTP, resubmitting the row's own date or instant
+            let old = current(name("http", received)).await?;
+            let when = match (tc.moved_to, old.precision()) {
+                (Some(d), _) => json!({"date": d}),
+                (None, EffectivePrecision::Date) => json!({"date": old.local_date()}),
+                (None, _) => json!({"effective_at": old.preserved_effective_at().to_rfc3339()}),
+            };
+            let mut body = json!({"name": name("http", received), "value": tc.corrected, "corrects": old.id});
+            if let Some(u) = tc.corrected_unit {
+                body["unit"] = json!(u);
+            }
+            if let (Value::Object(b), Value::Object(w)) = (&mut body, when) {
+                b.extend(w);
+            }
+            let (s, out) = post(&a, "alex", "/profiles/alex/manual-observations", body).await?;
+            assert_eq!(s, StatusCode::CREATED, "{} http: {out}", tc.label);
+            let http_warned = out["warnings"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|w| w["reason"] == "range_parse"));
+            let row = current(name("http", received)).await?;
+            written.push((name("http", received), "http", old, row, http_warned, want));
 
-        // the structured writer, with the row's own stored instant
-        let old = current(name("structured")).await?;
-        let structured = add_manual_observation_with_warnings(
-            &mut conn,
-            &ManualObservation {
-                profile_id: pid,
-                user_id: uid,
-                name: &name("structured"),
-                value: tc.corrected,
-                unit: None,
-                effective_at: old.preserved_effective_at(),
-                category: None,
-                loinc: None,
-                value_code: None,
-                note: None,
-                corrects: Some(old.id),
-                reason: Some("typo"),
-            },
-        )
-        .await?;
-        let structured_warned = warned(&structured.warnings);
-        written.push(("structured", old, current(name("structured")).await?, structured_warned));
+            // the structured writer: a moved row at noon UTC of its new date; else the row's own
+            // instant, which a date-only row may resubmit at any offset
+            let old = current(name("structured", received)).await?;
+            let own = old.preserved_effective_at();
+            let effective_at = match tc.moved_to {
+                Some(d) => d
+                    .parse::<NaiveDate>()?
+                    .and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap_or(NaiveTime::MIN))
+                    .and_utc()
+                    .fixed_offset(),
+                None if old.precision() == EffectivePrecision::Exact => own,
+                None => own.with_timezone(&FixedOffset::west_opt(5 * 3_600).ok_or_else(|| anyhow::anyhow!("offset"))?),
+            };
+            let structured = add_manual_observation_with_warnings(
+                &mut conn,
+                &ManualObservation {
+                    profile_id: pid,
+                    user_id: uid,
+                    name: &name("structured", received),
+                    value: tc.corrected,
+                    unit: tc.corrected_unit,
+                    effective_at,
+                    category: None,
+                    loinc: None,
+                    value_code: None,
+                    note: None,
+                    corrects: Some(old.id),
+                    reason: Some("typo"),
+                },
+            )
+            .await?;
+            let structured_warned = warned(&structured.warnings);
+            let row = current(name("structured", received)).await?;
+            written.push((name("structured", received), "structured", old, row, structured_warned, want));
 
-        // the MCP tools as they ship: a value-only `propose_change`, accepted from the review queue;
-        // the row keeps its own timing
-        let old = current(name("mcp")).await?;
-        let listed = mcp_tool(
-            &a,
-            &token,
-            "list_records",
-            json!({"profile": "alex", "kind": "observation", "id": old.id}),
-        )
-        .await?;
-        let queued = mcp_tool(
-            &a,
-            &token,
-            "propose_change",
-            json!({
-                "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
-                "target": {"id": old.id, "version": listed["data"]["records"][0]["version"]},
-                "reason": "Synthetic correction", "fields": {"value": tc.corrected},
-            }),
-        )
-        .await?;
-        let mcp_warned = queued["data"]["checks"]
-            .as_array()
-            .is_some_and(|c| c.iter().any(|c| c["code"] == "range_parse"));
-        let proposal = queued["data"]["proposal_id"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("{} proposal: {queued}", tc.label))?;
-        let (s, out) = post(&a, "alex", &format!("/review/{proposal}/accept"), json!({})).await?;
-        assert_eq!(s, StatusCode::OK, "{} mcp: {out}", tc.label);
-        written.push(("mcp", old, current(name("mcp")).await?, mcp_warned));
+            // the MCP tools as they ship: `propose_change`, accepted from the review queue
+            let old = current(name("mcp", received)).await?;
+            let listed = mcp_tool(
+                &a,
+                &token,
+                "list_records",
+                json!({"profile": "alex", "kind": "observation", "id": old.id}),
+            )
+            .await?;
+            let mut fields = json!({"value": tc.corrected, "unit": tc.corrected_unit});
+            if let Some(d) = tc.moved_to {
+                fields["timing"] = json!({"date": d});
+            }
+            let queued = mcp_tool(
+                &a,
+                &token,
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+                    "target": {"id": old.id, "version": listed["data"]["records"][0]["version"]},
+                    "reason": "Synthetic correction", "fields": fields,
+                }),
+            )
+            .await?;
+            let mcp_warned = queued["data"]["checks"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["code"] == "range_parse"));
+            let proposal = queued["data"]["proposal_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("{} proposal: {queued}", tc.label))?;
+            let (s, out) = post(&a, "alex", &format!("/review/{proposal}/accept"), json!({})).await?;
+            assert_eq!(s, StatusCode::OK, "{} mcp: {out}", tc.label);
+            let row = current(name("mcp", received)).await?;
+            written.push((name("mcp", received), "mcp", old, row, mcp_warned, want));
+        }
 
-        for (writer, old, row, range_warning) in &written {
-            assert_ne!(row.id, old.id, "{} {writer}: the correction stored a new row", tc.label);
-            assert_eq!(
-                row.local_date(),
-                old.local_date(),
-                "{} {writer}: the stored date never moves",
-                tc.label
-            );
-            assert_eq!(Judged::of(row, *range_warning), tc.want, "{} {writer}", tc.label);
+        for (label, writer, old, row, range_warning, want) in &written {
+            assert_ne!(row.id, old.id, "{label} {writer}: the correction stored a new row");
+            let date = match tc.moved_to {
+                Some(d) => d.parse::<NaiveDate>()?,
+                None => old.local_date(),
+            };
+            assert_eq!(row.local_date(), date, "{label} {writer}: stored on the date it was given");
+            assert_eq!(Judged::of(row, *range_warning), **want, "{label} {writer}");
         }
 
         // Every corrected row is already what rederive stores: it changes nothing, and each row stays
         // the one its writer stored.
         let changed = rederive(&mut conn, Some(pid), None).await?;
         assert_eq!(changed, 0, "{}: rederive changed a corrected row", tc.label);
-        for (writer, _, row, _) in &written {
-            let after = current(name(writer)).await?;
-            assert_eq!(after.id, row.id, "{} {writer}: rederive superseded the row", tc.label);
-            assert_eq!(
-                Judged::of(&after, false),
-                Judged::of(row, false),
-                "{} {writer}",
-                tc.label
-            );
+        for (label, writer, _, row, _, _) in &written {
+            let after = current(label.clone()).await?;
+            assert_eq!(after.id, row.id, "{label} {writer}: rederive superseded the row");
+            assert_eq!(Judged::of(&after, false), Judged::of(row, false), "{label} {writer}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_correction_to_text_keeps_the_bounds_a_fhir_source_sent() -> R {
+    use ownhealth_auth::tokens::{TokenIn, create_token};
+    use ownhealth_core::access::all_scopes;
+    use ownhealth_core::observations::{CommitOptions, Observation, ObservationIn, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+    use ownhealth_normalize::rederive;
+    use rust_decimal::Decimal;
+
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let uid = a.family.user("alex");
+    let mut conn = a.rt.pool.acquire().await?;
+    let token = create_token(
+        &mut conn,
+        &TokenIn {
+            user_id: uid,
+            label: "Claude Code · test",
+            profile_ids: vec![pid],
+            scopes: all_scopes().into_iter().collect(),
+            default_profile: None,
+            days: 90,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?
+    .plaintext;
+    let name = |writer: &str| format!("Synthetic received bounds {writer}");
+    for writer in ["http", "structured", "mcp"] {
+        commit_observation(
+            &mut conn,
+            &ObservationIn::from_json(json!({
+                "profile_id": pid, "category": "laboratory", "source_kind": "clinical",
+                "printed_name": name(writer), "printed_value": "15", "value_num": "15",
+                "printed_ref_range": "10 - 20", "ref_low": "10", "ref_high": "20", "interpretation": "N",
+                "alias_group": "synthetic_received_bounds", "derivation_version": "test",
+                "effective_at": "2026-03-01T12:00:00Z",
+            }))?,
+            &SrcRef::New(SrcIn {
+                profile_id: Some(pid),
+                import_ref: Some(format!("fhir:Observation/received-bounds-{writer}")),
+                ..SrcIn::new("fhir_import")
+            }),
+            CommitOptions::new("import"),
+        )
+        .await?;
+    }
+    let current = |writer: &'static str| {
+        let pool = a.rt.pool.clone();
+        let printed = name(writer);
+        async move {
+            let row: Observation = sqlx::query_as(
+                "select * from observation where profile_id = $1 and printed_name = $2 \
+                 and superseded_at is null and status = 'current'",
+            )
+            .bind(pid)
+            .bind(printed)
+            .fetch_one(&pool)
+            .await?;
+            anyhow::Ok(row)
+        }
+    };
+
+    let old = current("http").await?;
+    let (s, out) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({"name": name("http"), "value": "Negative", "effective_at": "2026-03-01T12:00:00Z", "corrects": old.id}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "http: {out}");
+
+    let old = current("structured").await?;
+    add_manual_observation(
+        &mut conn,
+        &ManualObservation {
+            profile_id: pid,
+            user_id: uid,
+            name: &name("structured"),
+            value: "Negative",
+            unit: None,
+            effective_at: old.preserved_effective_at(),
+            category: None,
+            loinc: None,
+            value_code: None,
+            note: None,
+            corrects: Some(old.id),
+            reason: Some("typo"),
+        },
+    )
+    .await?;
+
+    let old = current("mcp").await?;
+    let listed = mcp_tool(
+        &a,
+        &token,
+        "list_records",
+        json!({"profile": "alex", "kind": "observation", "id": old.id}),
+    )
+    .await?;
+    let queued = mcp_tool(
+        &a,
+        &token,
+        "propose_change",
+        json!({
+            "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+            "target": {"id": old.id, "version": listed["data"]["records"][0]["version"]},
+            "reason": "Synthetic correction", "fields": {"value": "Negative"},
+        }),
+    )
+    .await?;
+    let proposal = queued["data"]["proposal_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("proposal: {queued}"))?;
+    let (s, out) = post(&a, "alex", &format!("/review/{proposal}/accept"), json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "mcp: {out}");
+
+    // the request changed the value only: the bounds the source sent stay, and they never judge text
+    for writer in ["http", "structured", "mcp"] {
+        let row = current(writer).await?;
+        assert_eq!(row.value_code.as_deref(), Some("negative"), "{writer}");
+        assert_eq!(
+            (row.ref_low, row.ref_high),
+            (Some(Decimal::from(10)), Some(Decimal::from(20))),
+            "{writer}: the received bounds stay"
+        );
+        assert_eq!(row.interpretation, None, "{writer}: numeric bounds never judge text");
+    }
+    assert_eq!(rederive(&mut conn, Some(pid), None).await?, 0, "rederive agrees");
     Ok(())
 }
 
