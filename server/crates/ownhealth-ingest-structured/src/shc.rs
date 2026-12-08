@@ -1148,17 +1148,34 @@ pub async fn store(
         }
     };
 
+    // Every card is read and classified before any of them imports: the cards share one document,
+    // so a relative on the first card is compared with the sensitivity of the whole document, a
+    // sensitive entry or a labelled Bundle on a later card included, never with the cards read
+    // before it (#305 review round 4).
+    let files = cards
+        .iter()
+        .map(|card| fhir::read(&serde_json::to_vec(&card.bundle)?, false))
+        .collect::<Result<Vec<_>>>()?;
+    let sensitive: i64 = files.iter().map(|f| fhir::file_sensitive(f, profile.id)).sum();
+    if sensitive > 0 {
+        sqlx::query(
+            "update document set flags = flags || jsonb_build_object('sensitive', \
+             greatest($1::bigint, coalesce((flags->>'sensitive')::bigint, 0))) where id = $2",
+        )
+        .bind(sensitive)
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     let mut summary = ImportSummary::new(document_id.to_string());
     let mut identity: Option<String> = None;
-    for card in &cards {
-        let bundle = serde_json::to_vec(&card.bundle)?;
-        let file = fhir::read(&bundle, false)?;
+    for (card, file) in cards.iter().zip(&files) {
         let key = format!("shc-{}", &card.jws_sha[..16]);
         let label = format!("SMART Health Card · {}", card.host);
         // each card's relatives live under its own verified signer, never the document's flags
         let (one, who) = fhir::import_read_ns(
             &mut *conn,
-            &file,
+            file,
             profile,
             document_id,
             &key,

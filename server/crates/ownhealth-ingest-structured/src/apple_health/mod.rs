@@ -220,6 +220,13 @@ pub(crate) struct ParsedExport {
     ecg_count: usize,
 }
 
+impl ParsedExport {
+    /// Whether the export's clinical records hold a relative ([`fhir::carries_relatives`]).
+    pub(crate) fn carries_relatives(&self) -> bool {
+        fhir::carries_relatives(&self.entries)
+    }
+}
+
 /// Recheck free space and write under the same lock for every spool on this store.
 fn write_sample_batch(out: &mut File, dir: &File, batch: &[u8]) -> Result<()> {
     if batch.is_empty() {
@@ -467,7 +474,14 @@ pub(crate) async fn import_apple_health_for_profile(
             return Err(err);
         }
     };
-    if !ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await? {
+    // a relative among the clinical records may publish shared family history: the history head
+    // comes before the profile then (#305 review round 4)
+    let locked = if parsed.carries_relatives() {
+        crate::jobs::lock_history_then_profile(&mut *conn, profile_id).await?
+    } else {
+        ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?
+    };
+    if !locked {
         return Ok(not_assigned_or_retracted(document_id));
     }
     import_apple_health_parsed(conn, blobs, document_id, profile_id, parsed).await

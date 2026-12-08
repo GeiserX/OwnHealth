@@ -526,6 +526,10 @@ pub async fn pull(
         }
         entries.extend(got.entries.into_values());
     }
+    // a pull with no relative stays off the household's family history head (#305 review round 4)
+    let relatives = entries
+        .iter()
+        .any(|e| e["resource"]["resourceType"] == "FamilyMemberHistory");
     let bytes = serde_json::to_vec(&json!({"resourceType": "Bundle", "type": "collection", "entry": entries}))
         .map_err(ownhealth_core::error::Error::from)?;
     let filename = format!("{} · {}.json", source.label, now.format("%Y-%m-%d %H.%M UTC"));
@@ -535,9 +539,11 @@ pub async fn pull(
         .bind(format!("source.pull:{}", source.id))
         .execute(&mut *tx)
         .await?;
-    // the history head before the source and profile locks: the import may publish shared
+    // the history head before the source and profile locks when the import may publish shared
     // relatives (#305 review, finding 9)
-    ownhealth_core::family::shared::lock_history(&mut tx, source.household_id).await?;
+    if relatives {
+        ownhealth_core::family::shared::lock_history(&mut tx, source.household_id).await?;
+    }
     let unchanged: Option<bool> = sqlx::query_scalar(
         "select enabled and reconsent_needed_at is null and profile_id = $2            and oauth_grant_id is not distinct from $3 and config->>'patient' = $4            and config#>>'{endpoints,issuer}' = $5 as unchanged from source where id = $1 for share",
     )
@@ -557,6 +563,7 @@ pub async fn pull(
             .bind(profile)
             .fetch_optional(&mut *tx)
             .await?;
+    ownhealth_core::access::note_profile_locked(&mut tx).await?;
     if current.as_ref() != Some(&who) {
         return Err(JobError::permanent(PROFILE_CHANGED));
     }

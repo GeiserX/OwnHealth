@@ -1067,6 +1067,12 @@ pub async fn pull_with(
         }
     }
 
+    // SEARCHES asks for no FamilyMemberHistory and the gather refuses one, so an ordinary pull
+    // carries no relative and stays off the household's family history head (#305 review round 4)
+    let relatives = g
+        .entries
+        .iter()
+        .any(|(_, r)| r["resourceType"] == "FamilyMemberHistory");
     let (bytes, repeated) = bundle(&base, std::mem::take(&mut g.entries));
     g.skip("repeated", repeated);
     let filename = format!("{} · {}.json", source.label, now.format("%Y-%m-%d %H.%M UTC"));
@@ -1076,9 +1082,11 @@ pub async fn pull_with(
         .bind(format!("source.pull:{}", source.id))
         .execute(&mut *tx)
         .await?;
-    // the history head before the source and profile locks: the import may publish shared
+    // the history head before the source and profile locks when the import may publish shared
     // relatives (#305 review, finding 9)
-    ownhealth_core::family::shared::lock_history(&mut tx, source.household_id).await?;
+    if relatives {
+        ownhealth_core::family::shared::lock_history(&mut tx, source.household_id).await?;
+    }
     if let Some(stop) = changed(&mut tx, source, &patient).await? {
         tx.rollback().await?;
         return Err(JobError::permanent(stop));
@@ -1088,6 +1096,7 @@ pub async fn pull_with(
             .bind(profile_id)
             .fetch_optional(&mut *tx)
             .await?;
+    ownhealth_core::access::note_profile_locked(&mut tx).await?;
     if !current.is_some_and(|(current_name, current_born)| current_name == name && current_born == born) {
         tx.rollback().await?;
         return Err(JobError::permanent(STOP_PROFILE_CHANGED));

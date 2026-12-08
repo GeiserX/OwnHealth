@@ -25,11 +25,23 @@ create table family_history_cutover (
 insert into family_history_cutover (at) values (clock_timestamp());
 
 -- Lock the household's history head (creating it at version 0), before any other write lock.
+-- A debug build marks every profile lock its helpers take (`ownhealth.profile_locked`, set by
+-- `access::note_profile_locked`), so a path that locks a profile before this head fails its tests here
+-- instead of deadlocking with a move once in production. A release build never sets the mark. The
+-- head this transaction holds is marked too (`ownhealth.head_<household>`), so taking it again later
+-- is no error. A rollback to a savepoint undoes both marks with the locks they stand for.
 create function oh_history_lock(h uuid) returns bigint language plpgsql as $$
-declare v bigint;
+declare
+  v bigint;
+  k text := 'ownhealth.head_' || replace(h::text, '-', '');
 begin
+  if current_setting('ownhealth.profile_locked', true) = '1'
+     and current_setting(k, true) is distinct from '1' then
+    raise exception 'lock order: the family history head of household % comes before any profile lock', h;
+  end if;
   insert into family_history_head (household_id) values (h) on conflict do nothing;
   select version into v from family_history_head where household_id = h for update;
+  perform set_config(k, '1', true);
   return v;
 end $$;
 
@@ -215,10 +227,13 @@ create index on family_authored_change (change_set);
 
 -- 7. The profile's endpoint stays the existing family_member row. `linked_in` is the history version
 --    at which the link began: an as-of read shows a link only when it existed at the captured version.
+--    `manual_in` is the version at which a link became manual: before it, a link a file endpoint
+--    turned manual showed only while a file supported it.
 alter table family_member
   add column link_kind text check (link_kind in ('manual', 'file')),
   add column unlinked_at timestamptz,
-  add column linked_in bigint check (linked_in >= 0);
+  add column linked_in bigint check (linked_in >= 0),
+  add column manual_in bigint check (manual_in >= 0);
 
 -- ---------------------------------------------------------------- write guards ----
 
@@ -425,7 +440,7 @@ end $$;
 -- ------------------------------------------------------- backfill (section 8) ----
 
 alter table family_member disable trigger family_member_lifecycle;
-update family_member set link_kind = 'manual', linked_in = 0 where ancestor_id is not null;
+update family_member set link_kind = 'manual', linked_in = 0, manual_in = 0 where ancestor_id is not null;
 alter table family_member enable trigger family_member_lifecycle;
 drop trigger family_member_lifecycle on family_member;
 create trigger family_member_lifecycle before update on family_member
@@ -434,23 +449,40 @@ alter table family_member
   add constraint family_member_link_kind check ((ancestor_id is null) = (link_kind is null));
 
 -- A new link takes the transaction's history version; a new version of the same link keeps the
--- version its link began at. The insert advances (and so locks) the household's history head, which
--- every writer of a link takes before its other locks.
+-- version its link began at. A manual version keeps the version its link became manual at: a new
+-- manual link's own, a manual predecessor's, or this transaction's when it replaces a file endpoint,
+-- so an as-of read never shows the link across the time no file supported the file endpoint. The
+-- insert advances (and so locks) the household's history head, which every writer of a link takes
+-- before its other locks.
 create function oh_family_member_linked_in() returns trigger language plpgsql as $$
+declare
+  prev_kind text;
+  prev_manual bigint;
+  prev_linked bigint;
 begin
-  if new.ancestor_id is not null and new.linked_in is null then
-    select m.linked_in into new.linked_in from family_member m
-     where m.id = new.supersedes and m.profile_id = new.profile_id and m.ancestor_id = new.ancestor_id;
-    if new.linked_in is null then
-      new.linked_in := oh_history_advance((select household_id from profile where id = new.profile_id));
-    end if;
+  if new.ancestor_id is null then
+    return new;
+  end if;
+  select m.linked_in, m.link_kind, m.manual_in into prev_linked, prev_kind, prev_manual from family_member m
+   where m.id = new.supersedes and m.profile_id = new.profile_id and m.ancestor_id = new.ancestor_id;
+  if new.linked_in is null then
+    new.linked_in := coalesce(prev_linked,
+                              oh_history_advance((select household_id from profile where id = new.profile_id)));
+  end if;
+  if new.link_kind = 'manual' and new.manual_in is null then
+    new.manual_in := case
+      when prev_kind = 'manual' then prev_manual
+      when prev_kind is null then new.linked_in
+      else oh_history_advance((select household_id from profile where id = new.profile_id))
+    end;
   end if;
   return new;
 end $$;
 create trigger family_member_linked_in before insert on family_member
   for each row execute function oh_family_member_linked_in();
 alter table family_member
-  add constraint family_member_linked_in check ((ancestor_id is null) = (linked_in is null));
+  add constraint family_member_linked_in check ((ancestor_id is null) = (linked_in is null)),
+  add constraint family_member_manual_in check ((link_kind = 'manual') = (manual_in is not null));
 
 -- One baseline change set per existing ancestor, at version 0: a `set` for each non-empty unit of
 -- its current revision, with the revision's actor, time, source and source link.

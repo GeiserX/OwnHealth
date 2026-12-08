@@ -2156,3 +2156,63 @@ async fn has_fhir_bundle_flags(conn: &mut sqlx::PgConnection, doc: uuid::Uuid) -
             .await?,
     )
 }
+
+/// Every card of a file is classified before any relative routes (#305 review round 4): a card
+/// whose relative alone would publish as a copy waits for an editor when a later card of the same
+/// file carries a sensitive record, so the shared relative never turns sensitive without review.
+#[tokio::test]
+async fn a_later_sensitive_card_holds_an_earlier_cards_relative_for_review() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = get_profile(&mut tx, fam.profile("alex")).await?.expect("alex");
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let first = format!(
+        "shc:/{}",
+        digits(&card(&k, &payload_of(ISS, day(-30), None, tagged_family_card("1951"))))
+    );
+    let got = import_text(&mut tx, &env, &profile, port, &first, None).await?;
+    assert_eq!(got.summary.accepted, 1, "{:?}", got.summary);
+    assert_eq!(
+        ownhealth_core::family::list(&mut tx, profile.id, false).await?.len(),
+        1,
+        "positive control: an ordinary reader sees the relative"
+    );
+
+    // one file: the same relative again, then a card with a sensitive record
+    let mut sensitive = tagged_family_card("1951");
+    let entries = sensitive["entry"].as_array_mut().expect("entries");
+    entries.truncate(1);
+    entries.push(json!({"fullUrl": "resource:1", "resource": {"resourceType": "Condition",
+        "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIV"}]},
+        "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
+        "code": {"coding": [{"system": "http://snomed.info/sct", "code": "86406008"}]},
+        "subject": {"reference": "resource:0"}}}));
+    let copy = card(&k, &payload_of(ISS, day(-10), None, tagged_family_card("1951")));
+    let labelled = card(&k, &payload_of(ISS, day(-9), None, sensitive));
+    let file = json!({"verifiableCredential": [copy, labelled]}).to_string();
+    let both = import_text(&mut tx, &env, &profile, port, &file, Some("cards.smart-health-card")).await?;
+    let flags: Value = sqlx::query_scalar("select flags from document where id = $1")
+        .bind(both.document_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(
+        flags.get("sensitive").is_some(),
+        "positive control: the file is sensitive: {flags}"
+    );
+    assert_eq!(
+        ownhealth_core::family::list(&mut tx, profile.id, false).await?.len(),
+        1,
+        "the relative turned sensitive without review: {:?}",
+        both.summary
+    );
+    let held: Vec<String> = sqlx::query_scalar(
+        "select kind from review_item where document_id = $1 and status = 'open' and kind like 'family_%'",
+    )
+    .bind(both.document_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(held.len(), 1, "the copy waits for an editor: {held:?}");
+    Ok(())
+}

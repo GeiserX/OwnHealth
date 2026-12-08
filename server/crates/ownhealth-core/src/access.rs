@@ -662,6 +662,22 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
     }))
 }
 
+/// In a debug build, mark that this transaction holds a profile lock: the family history head then
+/// refuses to come after it (`oh_history_lock`, `docs/design/shared-ancestor-sources.md` section 5.7),
+/// so a path that locks a profile before the head fails its tests instead of deadlocking with a move
+/// once in production. A rollback to a savepoint undoes the mark with the lock. A release build
+/// records nothing. Every profile lock helper here calls it; a path that locks a profile row in its
+/// own SQL before family work calls it too.
+pub async fn note_profile_locked(conn: &mut PgConnection) -> Result<()> {
+    #[cfg(debug_assertions)]
+    sqlx::query("select set_config('ownhealth.profile_locked', '1', true)")
+        .execute(conn)
+        .await?;
+    #[cfg(not(debug_assertions))]
+    let _ = conn;
+    Ok(())
+}
+
 /// Lock order for every transaction that locks a `profile` row together with `document`,
 /// FHIR version locks (`lock_versions`), `review_item`, or `import_transfer` rows:
 /// always lock `profile` first in the strongest mode the transaction will need
@@ -670,8 +686,11 @@ async fn mcp_principal(conn: &mut PgConnection, token_id: Uuid, for_review: bool
 pub async fn lock_profile_for_update(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
     let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
         .bind(profile_id)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await?;
+    if found.is_some() {
+        note_profile_locked(conn).await?;
+    }
     Ok(found.is_some())
 }
 
@@ -681,8 +700,11 @@ pub async fn lock_profile_for_update(conn: &mut PgConnection, profile_id: Uuid) 
 pub async fn lock_profile_for_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
     let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for share")
         .bind(profile_id)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await?;
+    if found.is_some() {
+        note_profile_locked(conn).await?;
+    }
     Ok(found.is_some())
 }
 
@@ -690,6 +712,8 @@ pub async fn lock_profile_for_share(conn: &mut PgConnection, profile_id: Uuid) -
 /// `FOR NO KEY UPDATE`; use `lock_profile_for_share` to wait for profile deletion
 /// before it starts locking dependent rows.
 pub async fn lock_profile_for_key_share(conn: &mut PgConnection, profile_id: Uuid) -> Result<bool> {
+    // no mark: a key-share lock blocks only a deletion, never a move or an import that waits on the
+    // family history head (note_profile_locked)
     let found: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for key share")
         .bind(profile_id)
         .fetch_optional(conn)
@@ -731,6 +755,9 @@ async fn lock_own_permission_in_mode(
         .bind(principal.user_id)
         .fetch_optional(&mut *conn)
         .await?;
+    if found.is_some() {
+        note_profile_locked(&mut *conn).await?;
+    }
     if found.is_none() {
         return Err(Error::access_denied(
             "profile_not_granted",

@@ -2362,6 +2362,10 @@ async fn a_legacy_link_import_keeps_its_open_items_when_the_same_bytes_are_pulle
             "the pull opened a second item for what the link holds: {pulled:?}"
         );
     }
+    // each import is its own transaction, as its job is: a pull locks the profile, and an upload's
+    // import takes the history head before the profile (the debug build checks that order)
+    tx.commit().await?;
+    let mut tx = env.tx().await?;
     let mut elsewhere = issued.clone();
     elsewhere["id"] = json!("synthetic-link-elsewhere");
     let (_, repeat) = import_file(&mut tx, &env, &fam, &elsewhere, "elsewhere.json").await?;
@@ -2801,7 +2805,7 @@ async fn matching_never_resolves_a_relative_to_a_shared_link() -> R {
         .await?;
     // A shared link keeps its facts in the revision; the row keeps only the received resource.
     sqlx::query(
-        "update family_member set ancestor_id = $1, link_kind = 'manual', linked_in = 0, display_name = null, sex_at_birth = null,
+        "update family_member set ancestor_id = $1, link_kind = 'manual', linked_in = 0, manual_in = 0, display_name = null, sex_at_birth = null,
                 born_year = null, death_age = null, born_date = null, born_precision = null,
                 born_place = null, death_date = null, death_precision = null, death_place = null,
                 notes = null, conditions = '[]', sensitivity = '{}'
