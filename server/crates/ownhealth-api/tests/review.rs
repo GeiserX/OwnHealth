@@ -481,7 +481,7 @@ async fn bulk_approval_locks_every_candidate_before_deciding_any() -> R {
     let (doc, boxes) = lab_document(&mut tx, &a, "alex").await?;
     let run = review::create_extraction_run(&mut tx, doc, "rules:test", "1", b"x", None, None).await?;
     let mut queued = Vec::new();
-    for value in ["97", "98"] {
+    for value in ["97", "98", "99"] {
         let r = review::submit_candidate(
             &mut tx,
             run,
@@ -502,21 +502,29 @@ async fn bulk_approval_locks_every_candidate_before_deciding_any() -> R {
         queued.push(r.review_item_id);
     }
     tx.commit().await?;
-    // Bulk locks candidates by id and answers in queue order. The candidate with the larger id is queued
-    // first, so the two orders differ: bulk locks the smaller id first and the queue's first candidate
-    // last.
-    let queued: Vec<Uuid> = queued.into_iter().map(|id| id.expect("a queued candidate")).collect();
-    let (low, high) = (*queued.iter().min().expect("two"), *queued.iter().max().expect("two"));
-    sqlx::query("update review_item set created_at = now() - interval '1 minute' * (id = $1)::int where id = any($2)")
-        .bind(high)
-        .bind(&queued)
-        .execute(&a.rt.pool)
-        .await?;
+    // Bulk locks candidates by id and answers in queue order. The queue runs [mid, high, low] against the
+    // lock order [low, mid, high], and a single decision holds high: bulk that decided as it went, in
+    // queue order, would write mid and then wait for high. Bulk that locks all first writes nothing
+    // while it waits.
+    let mut queued: Vec<Uuid> = queued.into_iter().map(|id| id.expect("a queued candidate")).collect();
+    queued.sort();
+    let [low, mid, high] = queued[..] else {
+        anyhow::bail!("three candidates, got {queued:?}");
+    };
+    sqlx::query(
+        "update review_item set created_at = now() - interval '1 minute' * \
+         case id when $1 then 3 when $2 then 2 else 1 end where id = any($3)",
+    )
+    .bind(mid)
+    .bind(high)
+    .bind(&queued)
+    .execute(&a.rt.pool)
+    .await?;
     let queue: Vec<Uuid> = sqlx::query_scalar("select id from review_item where id = any($1) order by created_at, id")
         .bind(&queued)
         .fetch_all(&a.rt.pool)
         .await?;
-    assert_eq!(queue, [high, low], "the queue order differs from the lock order");
+    assert_eq!(queue, [mid, high, low], "the queue order differs from the lock order");
     let last_locked = high;
     // A single decision holds the candidate bulk locks last.
     let mut single = a.rt.pool.begin().await?;
