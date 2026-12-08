@@ -502,13 +502,22 @@ async fn bulk_approval_locks_every_candidate_before_deciding_any() -> R {
         queued.push(r.review_item_id);
     }
     tx.commit().await?;
-    // Both candidates were made in one transaction, so their times tie and their random ids decide.
-    // Bulk locks candidates by id and answers in queue order; read both orders from the database.
+    // Bulk locks candidates by id and answers in queue order. The candidate with the larger id is queued
+    // first, so the two orders differ: bulk locks the smaller id first and the queue's first candidate
+    // last.
+    let queued: Vec<Uuid> = queued.into_iter().map(|id| id.expect("a queued candidate")).collect();
+    let (low, high) = (*queued.iter().min().expect("two"), *queued.iter().max().expect("two"));
+    sqlx::query("update review_item set created_at = now() - interval '1 minute' * (id = $1)::int where id = any($2)")
+        .bind(high)
+        .bind(&queued)
+        .execute(&a.rt.pool)
+        .await?;
     let queue: Vec<Uuid> = sqlx::query_scalar("select id from review_item where id = any($1) order by created_at, id")
         .bind(&queued)
         .fetch_all(&a.rt.pool)
         .await?;
-    let last_locked = *queued.iter().max().expect("two candidates");
+    assert_eq!(queue, [high, low], "the queue order differs from the lock order");
+    let last_locked = high;
     // A single decision holds the candidate bulk locks last.
     let mut single = a.rt.pool.begin().await?;
     let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from review_item where id = $1 for update")
