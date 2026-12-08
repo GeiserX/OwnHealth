@@ -251,6 +251,34 @@ pub fn parse_manual_decimal(raw: &str) -> Option<Decimal> {
     py_decimal(&format!("{sign}{normalized}"))
 }
 
+/// The known result (`negative`, `positive` ...) a text value reads as, from the columns every
+/// writer stores: its stored code when that reads as a known result (`negative`, `Negativo`), else
+/// the result its printed value reads as (a FHIR `valueString`, or a coded concept whose code is
+/// not a result word). None for a number, or when neither reads as a known result.
+pub fn known_text_code(value_code: Option<&str>, value: Option<Decimal>, printed: Option<&str>) -> Option<String> {
+    if value.is_some() {
+        return None;
+    }
+    let known = |s: &str| {
+        let f = fold(s);
+        text_code(strip_chars(&f, "() ")).map(String::from)
+    };
+    value_code
+        .and_then(known)
+        .or_else(|| printed.and_then(|p| parse_value(p, "en", None).text_code.map(String::from)))
+}
+
+/// The result code a text value is judged on: the known result it reads as
+/// ([`known_text_code`]), else its stored code as it is. Import, corrections and rederive all judge
+/// through this, so a text result is judged the same whoever stored it. A number is never judged
+/// by a text code.
+pub fn judged_text_code(value_code: Option<&str>, value: Option<Decimal>, printed: Option<&str>) -> Option<String> {
+    if value.is_some() {
+        return value_code.map(String::from);
+    }
+    known_text_code(value_code, value, printed).or_else(|| value_code.map(String::from))
+}
+
 fn same_text_code(a: &str, b: &str) -> bool {
     a == b || (is_negative_code(a) && is_negative_code(b))
 }
@@ -879,6 +907,25 @@ pub fn flag_disagrees(printed: Option<&str>, computed: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_result_is_judged_on_the_code_its_columns_read_as() {
+        use rust_decimal::Decimal;
+        // a known stored code, in any spelling, is that result
+        assert_eq!(judged_text_code(Some("negative"), None, Some("Neg")).as_deref(), Some("negative"));
+        assert_eq!(judged_text_code(Some("Negativo"), None, None).as_deref(), Some("negative"));
+        // no code (a FHIR valueString) or a code that is not a result word: the printed text decides
+        assert_eq!(judged_text_code(None, None, Some("Negative")).as_deref(), Some("negative"));
+        assert_eq!(
+            judged_text_code(Some("260385009"), None, Some("Negative")).as_deref(),
+            Some("negative")
+        );
+        // nothing reads as a result: the stored code stays as it is
+        assert_eq!(judged_text_code(Some("x-code"), None, Some("see note")).as_deref(), Some("x-code"));
+        assert_eq!(judged_text_code(None, None, Some("see note")), None);
+        // a number is never judged by a text code
+        assert_eq!(judged_text_code(None, Some(Decimal::from(5)), Some("Negative")), None);
+    }
 
     #[test]
     fn repr_like_python() {

@@ -44,8 +44,8 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, JudgingContext, RangeInput, RangeOutcome, ResolvedRange, add_alias, age_at, has_fhir_bounds, known_sex,
-    normalize_correction, normalize_pdf_row, normalize_row, range_language, rederive, register, report_provider,
+    AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, ResolvedRange, add_alias, age_at, has_fhir_bounds, known_sex,
+    normalize_correction, normalize_pdf_row, normalize_received_row, normalize_row, range_language, rederive, register, report_provider,
     resolve_stored_range,
 };
 
@@ -177,6 +177,20 @@ pub struct RowIn<'a> {
     pub method: Option<&'a str>,
     /// The source the row comes from: rows of one source are never duplicates.
     pub document_id: Option<Uuid>,
+}
+
+/// What a structured source (FHIR) sent with a row besides its printed text: the value and the
+/// numeric reference bounds it stores exactly as received ([`normalize_received_row`]).
+#[derive(Debug, Clone, Default)]
+pub struct Received {
+    pub value_num: Option<Decimal>,
+    pub value_cmp: Option<String>,
+    pub value_code: Option<String>,
+    pub ref_low: Option<Decimal>,
+    pub ref_high: Option<Decimal>,
+    /// The unit the row stores as printed: its range is read in it, as corrections and rederive
+    /// read it.
+    pub printed_unit: Option<String>,
 }
 
 // --------------------------------------------------------------------- values ----
@@ -661,7 +675,10 @@ async fn derive_measurement(
     {
         checks.extend(plausibility(v, g, canonical_u.as_deref().unwrap_or("")));
     }
-    let mut interp = interpret(x.value, x.text_code, x.range, x.comparator);
+    // every writer stores its own code column; the code a text result is judged on is read from it
+    // by one rule, so import, corrections and rederive agree
+    let judged_code = text::judged_text_code(x.text_code, x.value, x.printed_value);
+    let mut interp = interpret(x.value, judged_code.as_deref(), x.range, x.comparator);
     if interp.is_none()
         && x.value.is_none()
         && let (Some(pv), Some(r)) = (x.printed_value, x.range)
@@ -670,7 +687,7 @@ async fn derive_measurement(
     }
     if interp.is_none()
         && x.value.is_none()
-        && let (Some(printed), Some(code)) = (x.printed_value, x.text_code)
+        && let (Some(printed), Some(code)) = (x.printed_value, judged_code.as_deref())
     {
         // The printed qualitative result can supply the interpretation during import or rederive.
         interp = text::annotation_interpretation(printed, code);
@@ -687,7 +704,7 @@ async fn derive_measurement(
         interp = None;
     }
     if let Some(printed) = x.printed_value
-        && text::annotation_disagrees(printed, x.text_code)
+        && text::annotation_disagrees(printed, judged_code.as_deref())
     {
         checks.push(fail(
             "flag",

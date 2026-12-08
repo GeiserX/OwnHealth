@@ -303,8 +303,8 @@ pub async fn prepare_manual_observation(
         None => (input.value.trim().to_string(), None, None, None, None),
     };
 
-    // Corrections without an explicit range keep the previous printed range, and its stored numeric
-    // bounds when the corrected value is a number.
+    // Corrections without an explicit range keep the previous printed range and the stored numeric
+    // bounds the resolver keeps for the stored value: a number keeps them, text only received ones.
     let (effective_range, printed_range, stored_low, stored_high, stored_applies, warnings) = if let Some(rt) = ref_text
     {
         let Some(parsed_r) = normalize::parse_manual_range(rt) else {
@@ -344,9 +344,10 @@ pub async fn prepare_manual_observation(
         let pr = prev.printed_ref_range.clone();
         let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
         let received_bounds = normalize::has_fhir_bounds(&mut *conn, prev.id).await?;
-        // judged as the row will be stored: the corrected value, in the unit saved now
-        let stored = normalize::RangeInput::replacing(prev, value_num, unit);
-        let resolved = normalize::resolve_stored_range(&stored, range_lang, &ctx, received_bounds)?;
+        // judged as the row will be stored: the corrected value, in the unit saved now, with the
+        // bounds the resolver keeps for that value (received bounds stay on a text value)
+        let stored = normalize::RangeInput::replacing(prev, received_bounds, value_num, unit);
+        let resolved = normalize::resolve_stored_range(&stored, range_lang, &ctx)?;
         (
             resolved.range().cloned(),
             pr,
@@ -402,8 +403,9 @@ pub async fn prepare_manual_observation(
         value_text,
         value_code: text_code.map(String::from),
         method: None,
-        ref_low: if is_text_result { None } else { stored_low },
-        ref_high: if is_text_result { None } else { stored_high },
+        // a text result never gets typed bounds (refused above); the resolver keeps received ones
+        ref_low: stored_low,
+        ref_high: stored_high,
         ref_applies: stored_applies,
         specimen: None,
         loinc: None,

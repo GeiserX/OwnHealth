@@ -115,12 +115,12 @@ impl JudgingContext {
 /// flag mismatch, range parse, duplicate, conflict). The caller adds grounding and identity checks
 /// and routes the row through `core::review::route_fact`.
 pub async fn normalize_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, false).await
+    normalize_with_previous(conn, row, None, None, None, false).await
 }
 
 /// Normalize a lab PDF row, including literal values printed for qualitative analytes.
 pub async fn normalize_pdf_row(conn: &mut PgConnection, row: &RowIn<'_>) -> Result<Normalized> {
-    normalize_with_previous(conn, row, None, None, true).await
+    normalize_with_previous(conn, row, None, None, None, true).await
 }
 
 /// The lab of a stored row's report. A correction keeps its report, so it resolves an unmapped
@@ -181,7 +181,26 @@ pub async fn normalize_correction(
     previous: &Observation,
     corrected_value: Option<ParsedValue>,
 ) -> Result<Normalized> {
-    normalize_with_previous(conn, row, Some(previous), corrected_value, false).await
+    normalize_with_previous(conn, row, Some(previous), corrected_value, None, false).await
+}
+
+/// Normalize a row a structured source sent (FHIR): its value and its numeric reference bounds are
+/// the received ones, so it is judged on exactly what it stores.
+pub async fn normalize_received_row(
+    conn: &mut PgConnection,
+    row: &RowIn<'_>,
+    received: &crate::Received,
+) -> Result<Normalized> {
+    // the printed text still says whether it reads two ways ("1.200" in a Spanish resource)
+    let printed = parse_value(row.printed_value, row.lang, row.printed_unit)?;
+    let value = ParsedValue {
+        printed: row.printed_value.to_string(),
+        value: received.value_num,
+        comparator: received.value_cmp.clone(),
+        text_code: received.value_code.clone(),
+        reason: printed.reason,
+    };
+    normalize_with_previous(conn, row, None, Some(value), Some(received), false).await
 }
 
 async fn normalize_with_previous(
@@ -189,6 +208,7 @@ async fn normalize_with_previous(
     row: &RowIn<'_>,
     previous: Option<&Observation>,
     corrected_value: Option<ParsedValue>,
+    received: Option<&crate::Received>,
     pdf: bool,
 ) -> Result<Normalized> {
     let prof = profile(&mut *conn, row.profile_id).await?;
@@ -228,7 +248,11 @@ async fn normalize_with_previous(
             "value_is_range",
             format!("the value {} looks like a range", py_repr(row.printed_value)),
         ));
-    } else if !pdf && pv.value.is_none() && pv.text_code.is_none() && !is_titre {
+    } else if !pdf
+        && pv.value.is_none()
+        && crate::text::known_text_code(pv.text_code.as_deref(), pv.value, Some(row.printed_value)).is_none()
+        && !is_titre
+    {
         checks.push(fail(
             "value",
             "implausible",
@@ -239,71 +263,29 @@ async fn normalize_with_previous(
     let printed_range = row.printed_range.filter(|r| !r.is_empty());
     let ctx = JudgingContext::new(row.timing, prof.sex_at_birth.as_deref(), prof.birth_date);
     let literal_result = pdf && is_literal_result(row.printed_value);
-    let mut resolved_prev: Option<ResolvedRange> = None;
-    let mut range: Option<RefRange> = if let Some(old) = previous {
-        // a correction reads the stored range in the language it was printed in, through the same
-        // single resolver used by hand entry and rederive
-        let range_lang = range_language(&mut *conn, old.document_id).await?;
-        let received_bounds = has_fhir_bounds(&mut *conn, old.id).await?;
-        // judged as the row will be stored: the replacement value, in the unit saved now
-        let stored = RangeInput::replacing(old, pv.value, row.printed_unit);
-        let res = resolve_stored_range(&stored, range_lang, &ctx, received_bounds)?;
-        if let Some(c) = res.check() {
-            checks.push(c.clone());
+    // judged as the row will be stored: the value it stores, in the unit saved now, with bounds from
+    // the source the row's bounds come from (see `RangeInput`)
+    let (stored, range_lang) = match (previous, received) {
+        (Some(old), _) => {
+            // a correction reads the stored range in the language it was printed in
+            let range_lang = range_language(&mut *conn, old.document_id).await?;
+            let received_bounds = has_fhir_bounds(&mut *conn, old.id).await?;
+            (
+                RangeInput::replacing(old, received_bounds, pv.value, row.printed_unit),
+                range_lang,
+            )
         }
-        let r = res.range().cloned();
-        resolved_prev = Some(res);
-        r
-    } else {
-        let ranges = match printed_range {
-            Some(r) => parse_range(r, row.lang, row.printed_unit)?,
-            None => Vec::new(),
-        };
-        let mut r: Option<RefRange> = if ranges.is_empty() {
-            None
-        } else {
-            pick_range(&ranges, ctx.sex(), ctx.age()).cloned()
-        };
-        if let Some(pr) = printed_range.filter(|r| !r.trim().is_empty()) {
-            if ranges.is_empty() {
-                checks.push(fail(
-                    "range",
-                    "range_parse",
-                    format!("cannot read the range {}", py_repr(pr)),
-                ));
-            } else if let Some(picked) = &r {
-                if let (Some(lo), Some(hi)) = (picked.low, picked.high)
-                    && lo >= hi
-                {
-                    checks.push(fail(
-                        "range",
-                        "range_parse",
-                        format!("low {} is not below high {}", py_decimal_str(&lo), py_decimal_str(&hi)),
-                    ));
-                    r = None;
-                } else {
-                    checks.push(Check::pass("range"));
-                }
-            } else {
-                checks.push(fail(
-                    "range",
-                    "range_parse",
-                    "no printed range applies to this profile's sex and age".into(),
-                ));
-            }
-        }
-        r
+        (None, Some(rc)) => (
+            RangeInput::received(printed_range, rc.ref_low, rc.ref_high, pv.value, rc.printed_unit.as_deref()),
+            row.lang,
+        ),
+        (None, None) => (RangeInput::fresh(printed_range, pv.value, row.printed_unit), row.lang),
     };
-    if previous.is_none()
-        && pdf
-        && pv.value.is_none()
-        && (pv.text_code.is_some() || literal_result)
-        && let Some(r) = &mut range
-    {
-        // Numeric reference limits on a qualitative slip are only printed context.
-        r.low = None;
-        r.high = None;
+    let resolved = resolve_stored_range(&stored, range_lang, &ctx)?;
+    if let Some(c) = resolved.check() {
+        checks.push(c.clone());
     }
+    let range: Option<RefRange> = resolved.range().cloned();
     let (derived, _res, dchecks) = derive_measurement(
         Some(&mut *conn),
         &DeriveIn {
@@ -367,10 +349,6 @@ async fn normalize_with_previous(
         )
         .await?,
     );
-    let ref_applies = range
-        .as_ref()
-        .map(|r| r.applies_to.clone())
-        .filter(|a| a.as_object().is_some_and(|o| !o.is_empty()));
     let observation = ObservationIn {
         profile_id: row.profile_id,
         category: "laboratory".into(),
@@ -385,20 +363,10 @@ async fn normalize_with_previous(
         value_text,
         value_code: pv.text_code.clone(),
         method: derived.method,
-        // a correction uses the resolved bounds from the single range resolver: stored hand-typed
-        // bounds are kept, while age-banded bounds from printed_ref_range re-pick for the new date
-        ref_low: match &resolved_prev {
-            Some(res) => res.ref_low(),
-            None => range.as_ref().and_then(|r| r.low),
-        },
-        ref_high: match &resolved_prev {
-            Some(res) => res.ref_high(),
-            None => range.as_ref().and_then(|r| r.high),
-        },
-        ref_applies: match &resolved_prev {
-            Some(res) => res.ref_applies(),
-            None => ref_applies,
-        },
+        // the bounds that judge the value are the bounds that are stored (`resolve_stored_range`)
+        ref_low: resolved.ref_low(),
+        ref_high: resolved.ref_high(),
+        ref_applies: resolved.ref_applies(),
         specimen: derived.specimen,
         loinc: derived.loinc,
         alias_group: derived.alias_group,
@@ -652,10 +620,11 @@ pub enum RangeOutcome {
     Band(RefRange),
     /// The stored numeric bounds are kept and judge the value, read with their printed operator.
     KeptStored(RefRange),
-    /// A text result judged by the text of the band picked now (`Negative`, a titre cutoff). The
-    /// row's numeric bounds never judge a text result; they are kept as stored.
+    /// A text result judged by the text of the band picked now (`Negative`, a titre cutoff), or by
+    /// nothing when no text band applies. The row's numeric bounds never judge a text result; they
+    /// are kept as stored.
     TextBand {
-        band: RefRange,
+        band: Option<RefRange>,
         low: Option<Decimal>,
         high: Option<Decimal>,
         applies: Option<Value>,
@@ -679,8 +648,7 @@ impl ResolvedRange {
         match &self.outcome {
             RangeOutcome::None => None,
             RangeOutcome::Band(r) | RangeOutcome::KeptStored(r) | RangeOutcome::PrintedBand(r) => Some(r),
-            RangeOutcome::TextBand { band, .. } => Some(band),
-            RangeOutcome::KeptApplies { band, .. } => band.as_ref(),
+            RangeOutcome::TextBand { band, .. } | RangeOutcome::KeptApplies { band, .. } => band.as_ref(),
         }
     }
 
@@ -787,79 +755,173 @@ fn find_matching_band(
     Ok(None)
 }
 
+/// Where a row's numeric reference bounds come from. It decides whether a new band can replace
+/// them and whether a text value keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundsSource {
+    /// Sent by the source (FHIR `referenceRange.low/high`), or none sent. They are stored exactly
+    /// as received whatever the value is, never re-picked from the printed text, and they judge a
+    /// number only.
+    Received,
+    /// Typed by hand as a range on a hand-entry or agent form.
+    Typed,
+    /// Picked by us from the printed range. They follow the band the row is judged on, and a text
+    /// value carries none.
+    Printed,
+}
+
 /// The columns of a row, as it will be stored, that decide its reference range: the range truth it
-/// carries (printed range, stored bounds and applicability, where the range came from) and the
+/// carries (printed range, stored bounds and applicability, and where the bounds came from) and the
 /// value and unit it stores.
 ///
-/// The fields are private and the only constructors take the value that will be stored, so a
-/// correction can never be judged on the type of the value it replaces.
+/// The fields are private and every constructor takes the value that will be stored, so a writer
+/// can never judge a row on the type of the value it replaces, and each rule below lives here once:
+///
+/// - **value kind**: numeric bounds judge a number only. A text value keeps received bounds as
+///   received, and carries no printed or typed bounds.
+/// - **bounds source**: received bounds are never re-picked ([`BoundsSource`]).
+/// - **unit**: the stored bounds were read in `bounds_unit`. A band picked now replaces them only
+///   when it reads the same in that unit, in the unit stored now, and, for a row with no unit, as
+///   a count (`2.234` is 2234 per µL in a Spanish report); see [`resolve_stored_range`].
 #[derive(Debug, Clone, Copy)]
 pub struct RangeInput<'a> {
     printed_ref_range: Option<&'a str>,
     ref_low: Option<Decimal>,
     ref_high: Option<Decimal>,
     ref_applies: Option<&'a Value>,
-    manual_range: bool,
+    source: BoundsSource,
     numeric_value: bool,
     unit: Option<&'a str>,
+    bounds_unit: Option<&'a str>,
+    /// A new row with no decision stored yet: its bounds are those of the band picked now.
+    fresh: bool,
+}
+
+fn stored_source(row: &Observation, received_bounds: bool) -> BoundsSource {
+    if received_bounds {
+        BoundsSource::Received
+    } else if is_manual_range_source(row) {
+        BoundsSource::Typed
+    } else {
+        BoundsSource::Printed
+    }
 }
 
 impl<'a> RangeInput<'a> {
     /// A stored row stored again as it is (`rederive`): its own value, unit and bounds.
-    pub fn stored(row: &'a Observation) -> Self {
+    /// `received_bounds` is true when the row or a row it corrects came from `fhir_import`.
+    pub fn stored(row: &'a Observation, received_bounds: bool) -> Self {
         Self {
             printed_ref_range: row.printed_ref_range.as_deref(),
             ref_low: row.ref_low,
             ref_high: row.ref_high,
             ref_applies: row.ref_applies.as_ref(),
-            manual_range: is_manual_range_source(row),
+            source: stored_source(row, received_bounds),
             numeric_value: row.value_num.is_some(),
             unit: row.printed_unit.as_deref(),
+            bounds_unit: row.printed_unit.as_deref(),
+            fresh: false,
         }
     }
 
     /// The row that replaces `previous`: it keeps the previous printed range, bounds and their
-    /// source, and stores `value_num` in `unit`. A value that is not a number stores no numeric
-    /// bounds (hand entry refuses them on a text result), so the previous number's bounds are
-    /// dropped and the printed band picked now judges the text.
-    pub fn replacing(previous: &'a Observation, value_num: Option<Decimal>, unit: Option<&'a str>) -> Self {
+    /// source, and stores `value_num` in `unit`. A text value keeps received bounds and drops any
+    /// other numeric bounds (hand entry refuses them on a text result), so the printed band picked
+    /// now judges the text.
+    pub fn replacing(
+        previous: &'a Observation,
+        received_bounds: bool,
+        value_num: Option<Decimal>,
+        unit: Option<&'a str>,
+    ) -> Self {
         let numeric_value = value_num.is_some();
+        let source = stored_source(previous, received_bounds);
+        let keep = numeric_value || source == BoundsSource::Received;
         Self {
             printed_ref_range: previous.printed_ref_range.as_deref(),
-            ref_low: previous.ref_low.filter(|_| numeric_value),
-            ref_high: previous.ref_high.filter(|_| numeric_value),
+            ref_low: previous.ref_low.filter(|_| keep),
+            ref_high: previous.ref_high.filter(|_| keep),
             ref_applies: previous.ref_applies.as_ref(),
-            manual_range: is_manual_range_source(previous),
+            source,
             numeric_value,
             unit,
+            bounds_unit: previous.printed_unit.as_deref(),
+            fresh: false,
+        }
+    }
+
+    /// A new row read from a printed report: the band picked now judges it, and a number stores that
+    /// band's bounds.
+    pub fn fresh(printed_ref_range: Option<&'a str>, value_num: Option<Decimal>, unit: Option<&'a str>) -> Self {
+        Self {
+            printed_ref_range,
+            ref_low: None,
+            ref_high: None,
+            ref_applies: None,
+            source: BoundsSource::Printed,
+            numeric_value: value_num.is_some(),
+            unit,
+            bounds_unit: unit,
+            fresh: true,
+        }
+    }
+
+    /// A new row with the bounds its source sent (FHIR), or none: they are stored as received.
+    pub fn received(
+        printed_ref_range: Option<&'a str>,
+        ref_low: Option<Decimal>,
+        ref_high: Option<Decimal>,
+        value_num: Option<Decimal>,
+        unit: Option<&'a str>,
+    ) -> Self {
+        Self {
+            printed_ref_range,
+            ref_low,
+            ref_high,
+            ref_applies: None,
+            source: BoundsSource::Received,
+            numeric_value: value_num.is_some(),
+            unit,
+            bounds_unit: unit,
+            fresh: false,
         }
     }
 }
 
-/// Resolve the judging range and persisted bounds for a row built from a stored observation.
+/// Whether two readings of one printed range give a band the same numbers and applicability.
+fn same_band(a: &RefRange, b: &RefRange) -> bool {
+    (a.low, a.high, a.low_inclusive, a.high_inclusive) == (b.low, b.high, b.low_inclusive, b.high_inclusive)
+        && a.applies_to == b.applies_to
+}
+
+/// Resolve the judging range and persisted bounds for a row.
 ///
-/// `row` is the row as it will be stored (see [`RangeInput`]); `lang` is the language the row was
-/// printed in; `ctx` is derived from the timing the row will be stored with; `received_bounds` is
-/// true for rows whose numeric bounds are received truth (`fhir_import`). Every path (hand entry,
-/// structured writer, MCP correction, and `rederive`) calls this function so they never disagree
-/// on parser selection, `low >= high` rejection, operator recovery when a unit is cleared, or
-/// re-picking an age/sex-banded range when the observation date or profile moves.
-pub fn resolve_stored_range(
-    row: &RangeInput<'_>,
-    lang: &str,
-    ctx: &JudgingContext,
-    received_bounds: bool,
-) -> Result<ResolvedRange> {
+/// `row` is the row as it will be stored (see [`RangeInput`], which also says where its bounds came
+/// from); `lang` is the language the row was printed in; `ctx` is derived from the timing the row
+/// will be stored with. Every writer (hand entry, structured writer, MCP correction, imports and
+/// `rederive`) calls this function so they never disagree on parser selection, `low >= high`
+/// rejection, operator recovery when a unit is cleared, or re-picking an age/sex-banded range when
+/// the observation date or profile moves.
+pub fn resolve_stored_range(row: &RangeInput<'_>, lang: &str, ctx: &JudgingContext) -> Result<ResolvedRange> {
     let unit = row.unit;
     let printed = row.printed_ref_range.filter(|s| !s.trim().is_empty());
     let mut check: Option<Check> = None;
     let mut picked: Option<RefRange> = None;
     let mut same_reading_bands: Vec<RefRange> = Vec::new();
+    // the bands as the stored bounds were read: in the unit they were stored with
+    let mut bounds_reading: Vec<RefRange> = Vec::new();
+    // every reading the stored bounds may come from; a band replaces them only when it reads the
+    // same in all of them
+    let mut scale_readings: Vec<Vec<RefRange>> = Vec::new();
 
     if let Some(pr) = printed {
-        let manual_picked = row.manual_range.then(|| crate::text::parse_manual_range(pr)).flatten();
+        let manual_picked = (row.source == BoundsSource::Typed)
+            .then(|| crate::text::parse_manual_range(pr))
+            .flatten();
         if let Some(m) = manual_picked {
             same_reading_bands.push(m.clone());
+            bounds_reading.push(m.clone());
+            scale_readings.push(vec![m.clone()]);
             check = Some(inverted(&m).unwrap_or_else(|| Check::pass("range")));
             picked = inverted(&m).is_none().then_some(m);
         } else {
@@ -880,6 +942,20 @@ pub fn resolve_stored_range(
                     "no printed range applies to this profile's sex and age".into(),
                 ));
             }
+            bounds_reading = if row.bounds_unit == unit {
+                ranges.clone()
+            } else {
+                parse_range(pr, lang, row.bounds_unit)?
+            };
+            scale_readings.push(ranges.clone());
+            if row.bounds_unit != unit {
+                scale_readings.push(bounds_reading.clone());
+            }
+            if crate::units::is_absent_unit(unit) {
+                // a row with no unit may have been read as a count (`2.234` is 2234 per µL in a
+                // Spanish report), so its stored bounds can be on either scale
+                scale_readings.push(parse_range(pr, lang, Some("/uL"))?);
+            }
             same_reading_bands = ranges;
         }
     }
@@ -887,29 +963,57 @@ pub fn resolve_stored_range(
     let row_applies = row.ref_applies.and_then(non_empty_applies);
     let numeric_value = row.numeric_value;
 
+    if row.fresh {
+        // a new printed row: the band picked now judges it, and a number stores its bounds
+        let outcome = match picked {
+            Some(band) if numeric_value => RangeOutcome::Band(band),
+            Some(band) => RangeOutcome::PrintedBand(band),
+            None => RangeOutcome::None,
+        };
+        return Ok(ResolvedRange { outcome, check });
+    }
+
     if row.ref_low.is_some() || row.ref_high.is_some() {
+        if !numeric_value && row.source == BoundsSource::Received {
+            // received bounds stay as received; only a text band picked now judges a text value
+            return Ok(ResolvedRange {
+                outcome: RangeOutcome::TextBand {
+                    band: picked.filter(|b| b.low.is_none() && b.high.is_none()),
+                    low: row.ref_low,
+                    high: row.ref_high,
+                    applies: row_applies,
+                },
+                check,
+            });
+        }
         // Re-pick only when: (1) bounds are not received truth (fhir_import), (2) stored bounds
-        // match a band from the SAME reading that produced `picked`, (3) `picked` succeeded, and
-        // (4) the new band can judge the value. Otherwise keep the stored bounds and judge with
-        // them, so clearing a unit, missing sex/birth date or a text-only band never rewrites a
-        // scale or drops an H/L flag (#261).
-        if !received_bounds && let Some(new_band) = &picked {
+        // match a band of the reading they were stored in, (3) `picked` succeeded, (4) the new band
+        // can judge the value, and (5) for a number, the new band reads the same in the unit the
+        // bounds were stored in. Otherwise keep the stored bounds and judge with them, so clearing
+        // a unit, missing sex/birth date or a text-only band never rewrites a scale or drops an
+        // H/L flag (#261).
+        if row.source != BoundsSource::Received
+            && let Some(new_band) = &picked
+        {
             let band_derived = match &row_applies {
                 Some(applies) => {
                     !needs_unknown_demographic(applies, ctx)
-                        && same_reading_bands
+                        && bounds_reading
                             .iter()
                             .any(|r| (r.low, r.high) == (row.ref_low, row.ref_high) && r.applies_to == *applies)
                 }
                 None => {
-                    same_reading_bands.len() >= 2
-                        && same_reading_bands.iter().any(|r| {
+                    bounds_reading.len() >= 2
+                        && bounds_reading.iter().any(|r| {
                             (r.low, r.high) == (row.ref_low, row.ref_high) && non_empty_applies(&r.applies_to).is_none()
                         })
                 }
             };
             let numeric_band = new_band.low.is_some() || new_band.high.is_some();
-            if band_derived && numeric_band {
+            let same_scale = scale_readings
+                .iter()
+                .all(|reading| reading.iter().any(|r| same_band(r, new_band)));
+            if band_derived && numeric_band && same_scale {
                 return Ok(ResolvedRange {
                     outcome: RangeOutcome::Band(new_band.clone()),
                     check,
@@ -918,7 +1022,7 @@ pub fn resolve_stored_range(
             if band_derived && !numeric_value {
                 return Ok(ResolvedRange {
                     outcome: RangeOutcome::TextBand {
-                        band: new_band.clone(),
+                        band: Some(new_band.clone()),
                         low: row.ref_low,
                         high: row.ref_high,
                         applies: row_applies,
@@ -926,7 +1030,8 @@ pub fn resolve_stored_range(
                     check,
                 });
             }
-            // a numeric result cannot be judged by a text-only band: the stored numbers judge it
+            // a numeric result cannot be judged by a text-only band, or by a band on another scale:
+            // the stored numbers judge it
         }
         let r = stored_numeric_range(row, picked, lang)?;
         return Ok(ResolvedRange {
@@ -1040,7 +1145,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 && has_fhir_bounds(&mut *conn, r.id).await?);
         // rederive stores the row's own timing again, so it judges on that timing's date
         let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
-        let resolved = resolve_stored_range(&RangeInput::stored(r), lang, &ctx, received_bounds)?;
+        let resolved = resolve_stored_range(&RangeInput::stored(r, received_bounds), lang, &ctx)?;
         let range = resolved.range().cloned();
         let received = r.accepted_by == "import" || fhir_import;
         let keep_code = r
