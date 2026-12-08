@@ -321,7 +321,7 @@
 				<div class="card" style="padding:12px 14px 6px">
 					<div style="display:flex;align-items:center;gap:6px 16px;margin-bottom:4px;flex-wrap:wrap">
 						<div class="kv"><span class="big num">{fmtPtVal(last)}</span>{#if last.unit}<span class="muted">{unitLabel(last.unit)}</span>{/if}</div>
-						{#if marker}<StatusChip status={marker.status} hasData={true} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{:else if last.value != null}<StatusChip status="nodata" hasData={true} />{/if}
+						{#if marker}<StatusChip status={marker.status} hasData={true} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<span class="flag" style={ABN.has(last.flag) ? `color:${C.out};border-color:${C.out}` : last.flag === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{last.flag}</span>{:else}<StatusChip status="nodata" hasData={true} />{/if}
 						<span class="muted" style="font-size:12px"><span class="num" style="white-space:nowrap">{last.date}</span> · <SourceChip label={last.src_label ?? last.src} src={last.src} onopen={openSource} /></span>
 						{#if (trends.data?.length ?? 0) > 1}
 							<div class="seg" role="group" aria-label={t('h1_th_value')} style="margin-left:auto">
