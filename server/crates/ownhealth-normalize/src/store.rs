@@ -147,15 +147,7 @@ pub async fn range_language(conn: &mut PgConnection, document_id: Option<Uuid>) 
             .flatten(),
         None => None,
     };
-    Ok(
-        match doc_lang
-            .as_deref()
-            .and_then(|l| tables::LANGS.iter().copied().find(|known| *known == l))
-        {
-            Some(known) => known,
-            _ => "en",
-        },
-    )
+    Ok(known_lang(doc_lang.as_deref()))
 }
 
 /// True when `obs_id` or any observation it superseded came from `fhir_import`, so its stored
@@ -268,7 +260,16 @@ async fn normalize_with_previous(
     // read on the basis it is stored with (see `RangeInput`); a correction keeps its range's basis
     let basis = match (previous, received) {
         (Some(old), _) => stored_basis(&mut *conn, old).await?,
-        (None, Some(rc)) => read_basis(BoundsSource::Received, rc.printed_unit.as_deref(), row.lang),
+        // received bounds are on the scale of the unit sent with them, else on the value's
+        (None, Some(rc)) => {
+            let bounds = rc.ref_low.is_some() || rc.ref_high.is_some();
+            let unit = rc
+                .bounds_unit
+                .as_deref()
+                .filter(|u| bounds && !u.trim().is_empty())
+                .or(rc.printed_unit.as_deref());
+            read_basis(BoundsSource::Received, unit, row.lang)
+        }
         (None, None) => read_basis(BoundsSource::Printed, row.printed_unit, row.lang),
     };
     let stored = match (previous, received) {
@@ -277,6 +278,7 @@ async fn normalize_with_previous(
             printed_range,
             rc.ref_low,
             rc.ref_high,
+            rc.ref_applies.as_ref(),
             pv.value,
             rc.printed_unit.as_deref(),
             &basis,
@@ -767,23 +769,26 @@ fn find_matching_band(
     Ok(None)
 }
 
-/// One known range language, else English.
+/// The language the range parser reads a text in when its source names none it reads (no report,
+/// or a language without range tables). It is a fact of the parser, not a reader's language.
+const RANGE_DEFAULT_LANG: &str = "en";
+
+/// A language the range parser reads, else [`RANGE_DEFAULT_LANG`]: the one rule every range reader
+/// (writers, the review-queue judge, rederive) reads a source's language with.
 fn known_lang(lang: Option<&str>) -> &'static str {
     lang.and_then(|l| tables::LANGS.iter().copied().find(|known| *known == l))
-        .unwrap_or("en")
+        .unwrap_or(RANGE_DEFAULT_LANG)
 }
 
-/// The language a FHIR resource's text is read in: Spanish for an `es` resource, else English.
+/// The language a FHIR resource's text is read in: the registry language of its `language` tag
+/// when the range parser reads it, else [`RANGE_DEFAULT_LANG`].
 pub fn resource_language(resource: &Value) -> &'static str {
-    if resource
-        .get("language")
-        .and_then(Value::as_str)
-        .is_some_and(|l| l.starts_with("es"))
-    {
-        "es"
-    } else {
-        "en"
-    }
+    known_lang(
+        resource
+            .get("language")
+            .and_then(Value::as_str)
+            .and_then(ownhealth_core::langs::of_tag),
+    )
 }
 
 /// The basis of a range read now: its bounds come from `source`, it was printed for `unit` (none
@@ -921,6 +926,7 @@ impl<'a> RangeInput<'a> {
         printed_ref_range: Option<&'a str>,
         ref_low: Option<Decimal>,
         ref_high: Option<Decimal>,
+        ref_applies: Option<&'a Value>,
         value_num: Option<Decimal>,
         unit: Option<&'a str>,
         basis: &'a RefBasis,
@@ -929,7 +935,7 @@ impl<'a> RangeInput<'a> {
             printed_ref_range,
             ref_low,
             ref_high,
-            ref_applies: None,
+            ref_applies,
             basis,
             numeric_value: value_num.is_some(),
             unit,
@@ -963,13 +969,16 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
     if row.numeric_value
         && !crate::units::same_scale(basis.unit.as_deref(), row.unit)
         && !(basis.source == BoundsSource::Received && stored_bounds)
-        && let Some((moved, bands)) = reread_basis(row)?
+        && let Some((moved, applicable)) = reread_basis(row, ctx)?
     {
-        // The range text reads on the value's scale in the value's unit (`2.234` is 2234 per µL in
-        // a Spanish report): it is read again in that unit, which becomes the unit of its basis.
-        // Stored bounds that are a band of this reading are cutoffs of the new scale and stay; any
-        // other stored bounds are of the old scale and are replaced by the band picked now.
-        let on_new_scale = bands.iter().any(|b| (b.low, b.high) == (row.ref_low, row.ref_high));
+        // The band that applies to the row reads differently in the value's unit (`2.234` is 2234
+        // per µL in a Spanish report): the range is read again in that unit, which becomes the unit
+        // of its basis. Stored bounds that are an applicable band of this reading are cutoffs of the
+        // new scale and stay; any other stored bounds are of the old scale and are replaced by the
+        // band picked now.
+        let on_new_scale = applicable
+            .iter()
+            .any(|b| (b.low, b.high) == (row.ref_low, row.ref_high));
         let replace = stored_bounds && !on_new_scale;
         let again = RangeInput {
             basis: &moved,
@@ -994,11 +1003,13 @@ pub fn resolve_stored_range(row: &RangeInput<'_>, ctx: &JudgingContext) -> Resul
     })
 }
 
-/// The basis to read `row`'s printed range in the unit of the value it stores, with the bands it
-/// reads there, when the text reads differently there than in the range's own unit; none when it
-/// reads the same (`70 - 100` is the same cutoff whatever the unit, so it never judges a value on
-/// another scale). A typed range reads the same in every unit.
-fn reread_basis(row: &RangeInput<'_>) -> Result<Option<(RefBasis, Vec<RefRange>)>> {
+/// The basis to read `row`'s printed range in the unit of the value it stores, with the bands of
+/// that reading that apply to the row's sex and age, when an applicable band reads differently
+/// there than in the range's own unit. None when every applicable band reads the same (`70 - 100`
+/// is the same cutoff whatever the unit, so it never judges a value on another scale), or when no
+/// band applies. A band that does not apply never moves the basis. A typed range reads the same in
+/// every unit.
+fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(RefBasis, Vec<RefRange>)>> {
     let Some(pr) = row.printed_ref_range.filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
@@ -1008,12 +1019,17 @@ fn reread_basis(row: &RangeInput<'_>) -> Result<Option<(RefBasis, Vec<RefRange>)
     let lang = row.basis.lang.as_str();
     let own = parse_range(pr, lang, row.basis.unit.as_deref())?;
     let again = parse_range(pr, lang, row.unit)?;
-    let same = own.len() == again.len()
-        && own
-            .iter()
-            .zip(&again)
-            .all(|(a, b)| (a.low, a.high, &a.applies_to) == (b.low, b.high, &b.applies_to));
-    Ok((!same && !again.is_empty()).then(|| (read_basis(row.basis.source, row.unit, lang), again)))
+    // one text read twice: the same bands, with the same applicability, in the same order
+    if own.len() != again.len() || own.iter().zip(&again).any(|(a, b)| a.applies_to != b.applies_to) {
+        return Ok(None);
+    }
+    let applies = |r: &RefRange| crate::text::pick_range(std::slice::from_ref(r), ctx.sex(), ctx.age()).is_some();
+    let pairs: Vec<(&RefRange, &RefRange)> = own.iter().zip(&again).filter(|(_, b)| applies(b)).collect();
+    if pairs.iter().all(|(a, b)| (a.low, a.high) == (b.low, b.high)) {
+        return Ok(None);
+    }
+    let applicable = pairs.into_iter().map(|(_, b)| b.clone()).collect();
+    Ok(Some((read_basis(row.basis.source, row.unit, lang), applicable)))
 }
 
 fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, Option<Check>)> {
@@ -1086,7 +1102,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
     }
 
     if stored_bounds && received {
-        let kept = stored_numeric_range(row, picked.clone())?;
+        let kept = received_range(row);
         if numeric_value && inverted(&kept).is_none() {
             return Ok((RangeOutcome::KeptStored(kept), check));
         }
@@ -1160,6 +1176,24 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
     Ok((outcome, check))
 }
 
+/// Received bounds as they judge: both endpoints inclusive, as FHIR defines them (a synthesized
+/// `< 5` never makes a received upper bound of 5 strict), with the applicability stored.
+fn received_range(row: &RangeInput<'_>) -> RefRange {
+    RefRange {
+        low: row.ref_low,
+        high: row.ref_high,
+        text: row.printed_ref_range.unwrap_or_default().into(),
+        applies_to: row
+            .ref_applies
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new())),
+        low_inclusive: true,
+        high_inclusive: true,
+        text_code: None,
+    }
+}
+
 fn stored_numeric_range(row: &RangeInput<'_>, parsed: Option<RefRange>) -> Result<RefRange> {
     let applies_to = row
         .ref_applies
@@ -1207,6 +1241,69 @@ fn stored_flag(derived: Option<String>, basis: &RefBasis, printed_flag: Option<&
 
 /// Lane A's judge for rows core commits as they stand (a review-queue accept, an amended report,
 /// an agent's proposal): the range, bounds, flag and basis rederive gives `obs` stored with `timing`.
+/// The columns of a lab row the derived layer is computed from.
+struct LayerIn<'a> {
+    printed_name: &'a str,
+    printed_unit: Option<&'a str>,
+    value_num: Option<Decimal>,
+    value_cmp: Option<&'a str>,
+    value_code: Option<&'a str>,
+    printed_value: &'a str,
+    printed_flag: Option<&'a str>,
+    specimen: Option<&'a str>,
+    method: Option<&'a str>,
+    loinc: Option<&'a str>,
+    fhir: Option<&'a Value>,
+    /// the row's LOINC is received truth: committed by an import, or sent by a FHIR source
+    received: bool,
+    /// the row came from a FHIR source, whose UCUM code is truth too
+    fhir_import: bool,
+    /// the language of the row's report, which names are resolved in
+    lang: &'a str,
+    provider: Option<&'a str>,
+    household_id: Uuid,
+}
+
+/// The derived layer (LOINC, alias group, UCUM unit, canonical value, method and the stored flag)
+/// that `rederive` stores for a row judged by `resolved`. The review-queue judge stores it too, so
+/// an accepted edit of the value, unit or name stores what rederive would. None when the row would
+/// lose the LOINC it has: rederive then leaves the row alone.
+async fn derived_layer(conn: &mut PgConnection, x: &LayerIn<'_>, resolved: &ResolvedRange) -> Result<Option<Derived>> {
+    let keep_code = x.loinc.filter(|l| x.received && tables::loinc_codes().contains_key(*l));
+    let keep_unit = if x.fhir_import {
+        received_ucum(x.fhir, x.loinc)
+    } else {
+        None
+    };
+    let printed_unit = keep_unit.as_deref().filter(|u| !u.is_empty()).or(x.printed_unit);
+    let method = x.method.filter(|m| matches!(*m, "direct" | "calculated"));
+    let (mut derived, _res, _) = derive(
+        Some(&mut *conn),
+        &DeriveIn {
+            printed_name: x.printed_name,
+            printed_unit,
+            value: x.value_num,
+            comparator: x.value_cmp,
+            text_code: x.value_code,
+            printed_value: Some(x.printed_value),
+            range: resolved.range(),
+            printed_flag: x.printed_flag,
+            lang: x.lang,
+            specimen: x.specimen,
+            method,
+            provider: x.provider,
+            loinc: keep_code,
+            household_id: Some(x.household_id),
+        },
+    )
+    .await?;
+    if derived.loinc.is_none() && x.loinc.is_some() {
+        return Ok(None);
+    }
+    derived.interpretation = stored_flag(derived.interpretation.take(), resolved.basis(), x.printed_flag);
+    Ok(Some(derived))
+}
+
 fn judge(
     conn: &mut PgConnection,
     mut obs: ObservationIn,
@@ -1215,7 +1312,9 @@ fn judge(
 ) -> BoxFuture<'_, Result<ObservationIn>> {
     Box::pin(async move {
         let basis = match obs.ref_basis.clone() {
-            Some(basis) => basis,
+            // read again so a basis written outside this crate (typed bounds on an accept) has its
+            // unit and language in the form every writer stores
+            Some(basis) => read_basis(basis.source, basis.unit.as_deref(), &basis.lang),
             None => {
                 let source = if received {
                     BoundsSource::Received
@@ -1232,19 +1331,67 @@ fn judge(
         };
         let ctx = JudgingContext::load(&mut *conn, obs.profile_id, timing).await?;
         let resolved = resolve_stored_range(&RangeInput::committing(&obs, &basis), &ctx)?;
-        let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
-            value: obs.value_num,
-            comparator: obs.value_cmp.as_deref(),
-            text_code: obs.value_code.as_deref(),
-            printed_value: Some(&obs.printed_value),
-            range: resolved.range(),
-            printed_flag: obs.printed_flag.as_deref(),
-        });
         obs.ref_low = resolved.ref_low();
         obs.ref_high = resolved.ref_high();
         obs.ref_applies = resolved.ref_applies();
-        obs.interpretation = stored_flag(interpretation, resolved.basis(), obs.printed_flag.as_deref());
         obs.ref_basis = Some(resolved.basis().clone());
+        // the derived layer rederive stores for the row as it is committed: an accept commits with
+        // `accepted_by = person`, so only a FHIR source's codes are received truth
+        let (lang, provider, household_id): (Option<String>, Option<String>, Uuid) = sqlx::query_as(
+            "select d.language, d.provider_name, p.household_id from profile p \
+             left join document d on d.id = $2 where p.id = $1",
+        )
+        .bind(obs.profile_id)
+        .bind(obs.document_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let lang = known_lang(lang.as_deref());
+        let derived = derived_layer(
+            &mut *conn,
+            &LayerIn {
+                printed_name: &obs.printed_name,
+                printed_unit: obs.printed_unit.as_deref(),
+                value_num: obs.value_num,
+                value_cmp: obs.value_cmp.as_deref(),
+                value_code: obs.value_code.as_deref(),
+                printed_value: &obs.printed_value,
+                printed_flag: obs.printed_flag.as_deref(),
+                specimen: obs.specimen.as_deref(),
+                method: obs.method.as_deref(),
+                loinc: obs.loinc.as_deref(),
+                fhir: obs.fhir.as_ref(),
+                received,
+                fhir_import: received,
+                lang,
+                provider: provider.as_deref(),
+                household_id,
+            },
+            &resolved,
+        )
+        .await?;
+        match derived {
+            Some(d) => {
+                obs.method = d.method;
+                obs.loinc = d.loinc;
+                obs.alias_group = d.alias_group;
+                obs.unit_ucum = d.unit_ucum;
+                obs.value_canonical = d.value_canonical;
+                obs.unit_canonical = d.unit_canonical;
+                obs.interpretation = d.interpretation;
+            }
+            None => {
+                // the row keeps the code it has, as rederive keeps it; only its flag follows the range
+                let (interpretation, _) = crate::interpretation(&crate::JudgeIn {
+                    value: obs.value_num,
+                    comparator: obs.value_cmp.as_deref(),
+                    text_code: obs.value_code.as_deref(),
+                    printed_value: Some(&obs.printed_value),
+                    range: resolved.range(),
+                    printed_flag: obs.printed_flag.as_deref(),
+                });
+                obs.interpretation = stored_flag(interpretation, resolved.basis(), obs.printed_flag.as_deref());
+            }
+        }
         Ok(obs)
     })
 }
@@ -1282,10 +1429,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
     for row in rows {
         let r = &row.o;
-        let lang = match row.doc_lang.as_deref() {
-            Some(l) if tables::LANGS.contains(&l) => l,
-            _ => "en",
-        };
+        let lang = known_lang(row.doc_lang.as_deref());
         // a structured source's LOINC, UCUM code, and ref bounds are truth: keep them
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
         // the range is read on the basis the row stores, as its writer read it
@@ -1300,46 +1444,33 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         // rederive stores the row's own timing again, so it judges on that timing's date
         let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
         let resolved = resolve_stored_range(&RangeInput::stored(r, &basis), &ctx)?;
-        let range = resolved.range().cloned();
         let received = r.accepted_by == "import" || fhir_import;
-        let keep_code = r
-            .loinc
-            .as_deref()
-            .filter(|l| received && tables::loinc_codes().contains_key(*l));
-        let keep_unit = if fhir_import {
-            received_ucum(Some(&r.fhir), r.loinc.as_deref())
-        } else {
-            None
-        };
-        let printed_unit = keep_unit
-            .as_deref()
-            .filter(|u| !u.is_empty())
-            .or(r.printed_unit.as_deref());
-        let method = r.method.as_deref().filter(|m| matches!(*m, "direct" | "calculated"));
-        let (mut derived, _res, _) = derive(
-            Some(&mut *conn),
-            &DeriveIn {
+        let Some(derived) = derived_layer(
+            &mut *conn,
+            &LayerIn {
                 printed_name: &r.printed_name,
-                printed_unit,
-                value: r.value_num,
-                comparator: r.value_cmp.as_deref(),
-                text_code: r.value_code.as_deref(),
-                printed_value: Some(&r.printed_value),
-                range: range.as_ref(),
+                printed_unit: r.printed_unit.as_deref(),
+                value_num: r.value_num,
+                value_cmp: r.value_cmp.as_deref(),
+                value_code: r.value_code.as_deref(),
+                printed_value: &r.printed_value,
                 printed_flag: r.printed_flag.as_deref(),
-                lang,
                 specimen: r.specimen.as_deref(),
-                method,
+                method: r.method.as_deref(),
+                loinc: r.loinc.as_deref(),
+                fhir: Some(&r.fhir),
+                received,
+                fhir_import,
+                lang,
                 provider: row.provider_name.as_deref(),
-                loinc: keep_code,
-                household_id: Some(row.household_id),
+                household_id: row.household_id,
             },
+            &resolved,
         )
-        .await?;
-        if derived.loinc.is_none() && r.loinc.is_some() {
+        .await?
+        else {
             continue; // never lose a code a row already had
-        }
-        derived.interpretation = stored_flag(derived.interpretation.take(), &basis, r.printed_flag.as_deref());
+        };
         let changed = diff(r, &derived, &resolved);
         if changed.is_empty() {
             continue;

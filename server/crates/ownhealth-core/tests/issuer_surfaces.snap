@@ -291,6 +291,8 @@ provider_name: Option<String>,
 text("alias_group", &group, &Some(d.alias_group.clone()));
 let sql = "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, \
 provider: row.provider_name.as_deref(),
+-- the accept judge reads the document's lab for the derived layer, as rederive does; nothing is shown
+"select d.language, d.provider_name, p.household_id from profile p \
 
 == ownhealth-normalize/src/tables.rs
 -- the catalog's own groups

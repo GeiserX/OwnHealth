@@ -192,6 +192,12 @@ pub struct Received {
     /// The unit the row stores as printed: its range is read in it, as corrections and rederive
     /// read it.
     pub printed_unit: Option<String>,
+    /// The unit the source sent with the numeric bounds, when it sent one: the bounds are on that
+    /// scale, and judge only a value on the same scale.
+    pub bounds_unit: Option<String>,
+    /// The sex and age the sent range applies to, when the source sent several ranges and one was
+    /// picked for this row by them.
+    pub ref_applies: Option<Value>,
 }
 
 // --------------------------------------------------------------------- values ----
@@ -306,6 +312,24 @@ pub fn parse_range(printed: &str, locale: &Locale, unit: Option<&str>) -> Result
 
 pub fn pick_range<'r>(ranges: &'r [RefRange], sex: Option<&str>, age_years: Option<i32>) -> Option<&'r RefRange> {
     text::pick_range(ranges, sex, age_years)
+}
+
+/// True when a row's stored bounds can judge its value: in order, and on the scale of the value's
+/// unit by the scale rule of [`resolve_stored_range`] (a row stored before migration 1394 has no
+/// basis and is read as before). Received bounds of another scale stay stored, but the trend view
+/// and the rules engine neither draw them on the value's axis nor count them as an assessment.
+pub fn bounds_judge(
+    low: Option<Decimal>,
+    high: Option<Decimal>,
+    basis: Option<&RefBasis>,
+    value_unit: Option<&str>,
+) -> bool {
+    if let (Some(l), Some(h)) = (low, high)
+        && l >= h
+    {
+        return false;
+    }
+    basis.is_none_or(|b| units::same_scale(b.unit.as_deref(), value_unit))
 }
 
 /// HL7 ObservationInterpretation from the printed range only: L, N, H, A. None without a range.
