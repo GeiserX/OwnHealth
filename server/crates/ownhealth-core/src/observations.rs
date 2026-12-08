@@ -393,10 +393,16 @@ impl Observation {
     }
 
     /// The timing a correction stores when it keeps this row's precision and moves it to `at`. The
-    /// row's own instant keeps its stored date; any other instant is a new date.
+    /// row's own instant keeps its stored date; any other instant is a new date. An exact row also
+    /// needs its own offset, because the offset decides its date. A date-only row stores no offset:
+    /// the same instant written at another offset is still the row's own date.
     pub fn timing_at(&self, at: DateTime<FixedOffset>) -> EffectiveTiming {
         let own = self.preserved_effective_at();
-        if at == own && at.offset() == own.offset() {
+        let same = match self.precision() {
+            EffectivePrecision::Exact => at == own && at.offset() == own.offset(),
+            EffectivePrecision::Date | EffectivePrecision::Unspecified => at == own,
+        };
+        if same {
             self.timing()
         } else {
             EffectiveTiming::new(at, self.precision())
