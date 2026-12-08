@@ -913,26 +913,36 @@ async fn row_locked(pool: &PgPool, document: Uuid) -> Result<bool> {
     }
 }
 
-/// Whether a second transaction can take the export and blob advisory locks of `profile` and `sha` now.
-async fn advisory_free(f: &Fixture, sha: &str) -> Result<bool> {
+/// Whether a second transaction can take the export advisory lock of the fixture's profile now, and the
+/// blob advisory lock of `sha`: (export, blob). Only a lock timeout shows a held lock; any other error
+/// of a probe fails the test.
+async fn advisory_free(f: &Fixture, sha: &str) -> Result<(bool, bool)> {
     use ownhealth_core::lock_set::{BlobMode, lock_blob, lock_exports};
+    let mut free = [false; 2];
     // Each in a transaction of its own: a bare exclusive file lock is taken alone.
-    let mut free = true;
-    for blob in [false, true] {
+    for (slot, blob) in free.iter_mut().zip([false, true]) {
         let mut other = f.db.pool.begin().await?;
         sqlx::query("set local lock_timeout = '300ms'")
             .execute(&mut *other)
             .await?;
-        free &= if blob {
-            lock_blob(&mut other, f.profile(), sha, BlobMode::Exclusive)
-                .await
-                .is_ok()
+        let took = if blob {
+            lock_blob(&mut other, f.profile(), sha, BlobMode::Exclusive).await
         } else {
-            lock_exports(&mut other, f.profile(), "cgm_csv").await.is_ok()
+            lock_exports(&mut other, f.profile(), "cgm_csv").await
         };
         other.rollback().await?;
+        *slot = match took {
+            Ok(()) => true,
+            Err(error) if lock_timed_out(&error) => false,
+            Err(error) => return Err(anyhow::anyhow!("a lock probe failed: {error:?}")),
+        };
     }
-    Ok(free)
+    Ok((free[0], free[1]))
+}
+
+/// Whether `error` is PostgreSQL's lock timeout (`55P03`).
+fn lock_timed_out(error: &ownhealth_core::Error) -> bool {
+    matches!(error, ownhealth_core::Error::Db(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03"))
 }
 
 /// The claim behind a lock plan's retry: a rollback to the attempt's savepoint releases the transaction
@@ -949,20 +959,26 @@ async fn review_lock_order_a_savepoint_rollback_releases_its_advisory_locks() ->
     lock_exports(&mut attempt, f.profile(), "cgm_csv").await?;
     lock_blob(&mut attempt, f.profile(), &sha, BlobMode::Shared).await?;
     attempt.rollback().await?;
-    assert!(
+    assert_eq!(
         advisory_free(&f, &sha).await?,
-        "a rolled-back savepoint kept its advisory locks"
+        (true, true),
+        "a rolled-back savepoint kept an advisory lock (export, blob)"
     );
     let mut attempt = (*outer).begin().await?;
     lock_exports(&mut attempt, f.profile(), "cgm_csv").await?;
     lock_blob(&mut attempt, f.profile(), &sha, BlobMode::Shared).await?;
     attempt.commit().await?;
-    assert!(
-        !advisory_free(&f, &sha).await?,
-        "a released savepoint keeps its locks until the transaction ends"
+    assert_eq!(
+        advisory_free(&f, &sha).await?,
+        (false, false),
+        "a released savepoint keeps each of its locks until the transaction ends (export, blob)"
     );
     outer.rollback().await?;
-    assert!(advisory_free(&f, &sha).await?);
+    assert_eq!(
+        advisory_free(&f, &sha).await?,
+        (true, true),
+        "the outer rollback released each lock (export, blob)"
+    );
     Ok(())
 }
 
@@ -1034,9 +1050,19 @@ async fn review_lock_order_crossing_plans_retry_at_the_same_time() -> Result<()>
             Ok::<_, anyhow::Error>(attempts)
         }
     };
-    let (by_blob, by_export) = tokio::join!(run(blob.clone()), run(export.clone()));
-    assert_eq!(by_blob.context("the plan that held the blob first")?, Some(2));
-    assert_eq!(by_export.context("the plan that held the export first")?, Some(2));
+    // The first error ends both: a plan that fails before the barrier would leave the other waiting at
+    // it. The timeout bounds a wait that never ends.
+    let both = async {
+        tokio::try_join!(
+            async { run(blob.clone()).await.context("the plan that held the blob first") },
+            async { run(export.clone()).await.context("the plan that held the export first") },
+        )
+    };
+    let (by_blob, by_export) = tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .context("the crossing plans did not finish")??;
+    assert_eq!(by_blob, Some(2));
+    assert_eq!(by_export, Some(2));
     Ok(())
 }
 
@@ -1307,7 +1333,11 @@ async fn review_lock_order_locks_outside_a_transaction_are_refused() -> Result<(
         .await
         .expect_err("no transaction holds the plan's locks");
     assert!(error.to_string().contains("transaction"), "{error:?}");
-    assert!(advisory_free(&f, &sha).await?, "a refused call left a lock held");
+    assert_eq!(
+        advisory_free(&f, &sha).await?,
+        (true, true),
+        "a refused call left a lock held (export, blob)"
+    );
     Ok(())
 }
 
@@ -1316,6 +1346,7 @@ async fn review_lock_order_locks_outside_a_transaction_are_refused() -> Result<(
 /// not plan while it holds its export. A lock held already passes, and the refusal leaves the
 /// transaction usable after a rollback to its savepoint.
 #[tokio::test]
+#[cfg_attr(not(debug_assertions), ignore = "the lock order check runs in debug builds")]
 async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> Result<()> {
     use ownhealth_core::lock_set::{BlobMode, LockSet, RowMode, lock_blob};
     use sqlx::Connection;
@@ -1374,5 +1405,111 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
         "{error:?}"
     );
     tx.rollback().await?;
+    Ok(())
+}
+
+/// The copy lock is checked against the order before it waits: a removal asked after a document row is
+/// refused at once, even while a backup copies the files, and never waits for that backup while it holds
+/// the row.
+#[tokio::test]
+#[cfg_attr(not(debug_assertions), ignore = "the lock order check runs in debug builds")]
+async fn review_lock_order_a_copy_lock_after_a_document_lock_is_refused_before_it_waits() -> Result<()> {
+    use ownhealth_core::blobs::{end_copy, hold_for_copy, removal_lock};
+    use ownhealth_core::lock_set::{LockSet, RowMode};
+    use sqlx::Connection;
+    let f = Fixture::new().await?;
+    let document = f.document().await?;
+    let mut backup = f.db.pool.acquire().await?;
+    hold_for_copy(&mut backup).await?;
+    let mut tx = f.db.pool.begin().await?;
+    LockSet::new()
+        .document(document, RowMode::Update)
+        .acquire(&mut tx)
+        .await?;
+    let mut attempt = (*tx).begin().await?;
+    let asked = tokio::time::timeout(Duration::from_secs(5), removal_lock(&mut attempt, true)).await;
+    let refused = match asked {
+        Ok(refused) => {
+            attempt.rollback().await?;
+            refused
+        }
+        Err(_) => {
+            // the backup lets go first, so the abandoned wait ends and the rollback can run
+            end_copy(&mut backup).await?;
+            drop(attempt);
+            tx.rollback().await.ok();
+            anyhow::bail!("the copy lock waited for the backup while the transaction held a document row");
+        }
+    };
+    tx.rollback().await?;
+    end_copy(&mut backup).await?;
+    let error = refused.expect_err("a copy lock after a document row must be refused");
+    assert!(error.to_string().contains("lock order: copy"), "{error:?}");
+    Ok(())
+}
+
+/// A plan that returns its set with no change.
+struct Fixed(ownhealth_core::lock_set::LockSet);
+
+impl ownhealth_core::lock_set::LockPlan for Fixed {
+    type Out = ();
+
+    fn gather<'a>(
+        &'a mut self,
+        _: &'a mut sqlx::PgConnection,
+        _: Option<&'a ownhealth_core::lock_set::Held>,
+    ) -> ownhealth_core::lock_set::Gathered<'a, ()> {
+        Box::pin(async move { Ok(Some((self.0.clone(), ()))) })
+    }
+
+    fn exhausted(&self) -> ownhealth_core::Error {
+        ownhealth_core::Error::Lifecycle("the fixed plan changed".into())
+    }
+}
+
+/// A plan whose copy lock is refused while a backup copies stops at that lock and takes nothing after
+/// it, so its read cannot cover it: the plan fails, and the document row it named is not locked.
+#[tokio::test]
+async fn review_lock_order_a_plan_whose_copy_lock_is_refused_fails() -> Result<()> {
+    use ownhealth_core::blobs::{end_copy, hold_for_copy};
+    use ownhealth_core::lock_set::{CopyLock, LockSet, RowMode, lock_planned};
+    let f = Fixture::new().await?;
+    let document = f.document().await?;
+    let mut backup = f.db.pool.acquire().await?;
+    hold_for_copy(&mut backup).await?;
+    let mut set = LockSet::new();
+    set.copy(CopyLock::Try).document(document, RowMode::Update);
+    let mut tx = f.db.pool.begin().await?;
+    let planned = lock_planned(&mut tx, &mut Fixed(set)).await;
+    let row_held = row_locked(&f.db.pool, document).await;
+    tx.rollback().await?;
+    end_copy(&mut backup).await?;
+    let error = match planned {
+        Ok(locked) => anyhow::bail!("the plan was accepted after its copy lock was refused: {locked:?}"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("backup"), "{error:?}");
+    assert!(!row_held?, "the refused plan left its document row locked");
+    Ok(())
+}
+
+/// A lock that fails in the database (here a lock timeout) answers its own error. The debug record of
+/// the order is written only while the transaction can run it, so it never hides that error behind
+/// PostgreSQL's "current transaction is aborted".
+#[tokio::test]
+async fn review_lock_order_a_failed_lock_answers_its_own_error() -> Result<()> {
+    use ownhealth_core::lock_set::{RowMode, lock_profile};
+    let f = Fixture::new().await?;
+    let mut holder = f.db.pool.begin().await?;
+    lock_profile(&mut holder, f.profile(), RowMode::Update).await?;
+    let mut tx = f.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '200ms'")
+        .execute(&mut *tx)
+        .await?;
+    let failed = lock_profile(&mut tx, f.profile(), RowMode::Share).await;
+    tx.rollback().await?;
+    holder.rollback().await?;
+    let error = failed.expect_err("the profile row is held for update");
+    assert!(lock_timed_out(&error), "the lock answered another error: {error:?}");
     Ok(())
 }

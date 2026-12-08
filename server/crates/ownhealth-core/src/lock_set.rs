@@ -33,8 +33,9 @@
 //! connection outside a transaction: there a row lock would end with its statement, an advisory lock at
 //! once, and a plan's attempt would commit its own locks away before the caller writes.
 //!
-//! In a debug build, [`LockSet::acquire`] also checks the order across calls. It records each lock it
-//! takes in a transaction-local setting (`ownhealth.held_locks`, which a rollback to a savepoint undoes
+//! In a debug build, [`LockSet::acquire`] also checks the order across calls. It checks each lock before
+//! the statement that takes it can wait, the copy lock too, and records each lock it took in a
+//! transaction-local setting (`ownhealth.held_locks`, which a rollback to a savepoint undoes
 //! together with the locks); the document and imaging-import row locks outside this file go through it
 //! too, so every row that closes the order is on record. Then, once the transaction holds a document, an
 //! imaging import or a candidate row, it refuses, unless the same lock is held already in at least the
@@ -318,8 +319,9 @@ impl LockSet {
 
     /// Take every lock of the set in the global order, in `conn`'s open transaction (an error when it has
     /// none). Locks this transaction already holds are taken again at once. Stops after a refused
-    /// [`CopyLock::Try`] ([`Held::copy_free`]) and takes nothing after it. A debug build refuses a lock of
-    /// an earlier kind than a row the transaction holds (see the module notes).
+    /// [`CopyLock::Try`] ([`Held::copy_free`]) and takes nothing after it; a plan ([`lock_planned`]) fails
+    /// there instead. A debug build refuses a lock of an earlier kind than a row the transaction holds
+    /// (see the module notes), before the lock's statement can wait.
     pub async fn acquire(&self, conn: &mut PgConnection) -> Result<Held> {
         self.acquire_checked(conn, Check::Helper).await
     }
@@ -340,20 +342,23 @@ impl LockSet {
         };
         let held = self.take(&mut *conn, order.as_mut()).await;
         if let Some(order) = order {
-            // What was taken before an error stays held until the rollback that follows it.
-            order.write(&mut *conn).await?;
+            // A refusal of the order check runs no statement, so the transaction still records what was
+            // taken before it, which stays held until the rollback that follows. A database error aborts
+            // the transaction: a write would fail as well and hide the error, so it goes back alone.
+            if held.is_ok() || order.refused {
+                order.write(&mut *conn).await?;
+            }
         }
         held
     }
 
-    async fn take(&self, conn: &mut PgConnection, mut order: Option<&mut HeldOrder>) -> Result<Held> {
-        let mut note = |rank: Rank, mode: u8| match order.as_deref_mut() {
-            Some(order) => order.take(rank, mode),
-            None => Ok(()),
-        };
+    /// Each lock is checked against the order before its statement can wait, and recorded once taken.
+    async fn take(&self, conn: &mut PgConnection, order: Option<&mut HeldOrder>) -> Result<Held> {
+        let mut order = Note(order);
         let mut held = Held::default();
         for (&id, lock) in &self.profiles {
-            note(Rank::Profile(id, None), lock.mode as u8)?;
+            let rank = Rank::Profile(id, None);
+            order.check(&rank, lock.mode as u8)?;
             let sql = match lock.mode {
                 RowMode::KeyShare => "select id from profile where id = $1 for key share",
                 RowMode::Share => "select id from profile where id = $1 for share",
@@ -361,32 +366,37 @@ impl LockSet {
                 RowMode::Update => "select id from profile where id = $1 for update",
             };
             let found: Option<Uuid> = sqlx::query_scalar(sql).bind(id).fetch_optional(&mut *conn).await?;
+            order.record(rank, lock.mode as u8);
             if found.is_none() {
                 held.missing_profiles.insert(id);
                 continue;
             }
             for &user in &lock.grants {
-                note(Rank::Profile(id, Some(user)), 0)?;
+                let rank = Rank::Profile(id, Some(user));
+                order.check(&rank, 0)?;
                 let grant: Option<i32> =
                     sqlx::query_scalar("select 1 from profile_grant where profile_id = $1 and user_id = $2 for share")
                         .bind(id)
                         .bind(user)
                         .fetch_optional(&mut *conn)
                         .await?;
+                order.record(rank, 0);
                 if grant.is_some() {
                     held.granted.insert((id, user));
                 }
             }
         }
         for (profile, kind) in &self.exports {
-            note(Rank::Export(*profile, kind.clone()), 0)?;
+            let rank = Rank::Export(*profile, kind.clone());
+            order.check(&rank, 0)?;
             sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(export_key(*profile, kind))
                 .execute(&mut *conn)
                 .await?;
+            order.record(rank, 0);
         }
         for &mail in &self.mails {
-            note(Rank::Mail(mail), 0)?;
+            order.check(&Rank::Mail(mail), 0)?;
             sqlx::query(
                 "select pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('ownhealth.mail_move'), \
                  pg_catalog.hashtext($1::text))",
@@ -394,16 +404,20 @@ impl LockSet {
             .bind(mail)
             .execute(&mut *conn)
             .await?;
+            order.record(Rank::Mail(mail), 0);
         }
         if let Some(copy) = self.copy {
+            // checked before the wait: a removal that may not take it here never waits for a backup
+            order.check(&Rank::Copy, 0)?;
             if !removal_side(&mut *conn, copy == CopyLock::Wait).await? {
                 held.copy_refused = true;
                 return Ok(held);
             }
-            note(Rank::Copy, 0)?;
+            order.record(Rank::Copy, 0);
         }
         for ((profile, sha), mode) in &self.blobs {
-            note(Rank::Blob(*profile, sha.clone()), *mode as u8)?;
+            let rank = Rank::Blob(*profile, sha.clone());
+            order.check(&rank, *mode as u8)?;
             let sql = match mode {
                 BlobMode::Shared => "select pg_advisory_xact_lock_shared(hashtextextended($1, 0))",
                 BlobMode::Exclusive => "select pg_advisory_xact_lock(hashtextextended($1, 0))",
@@ -412,6 +426,7 @@ impl LockSet {
                 .bind(blob_key(*profile, sha))
                 .execute(&mut *conn)
                 .await?;
+            order.record(rank, *mode as u8);
         }
         let (candidates, datasets) = (updates(&self.candidate_rows), updates(&self.datasets));
         let (studies, items) = (updates(&self.studies), updates(&self.review_items));
@@ -426,11 +441,32 @@ impl LockSet {
         ];
         for (table, step, ids) in rows {
             for (&id, &mode) in ids {
-                note(Rank::Row(step, id), mode as u8)?;
+                order.check(&Rank::Row(step, id), mode as u8)?;
             }
             lock_rows(&mut *conn, table, ids).await?;
+            for (&id, &mode) in ids {
+                order.record(Rank::Row(step, id), mode as u8);
+            }
         }
         Ok(held)
+    }
+}
+
+/// The order record of one acquisition, absent in a release build.
+struct Note<'o>(Option<&'o mut HeldOrder>);
+
+impl Note<'_> {
+    fn check(&mut self, rank: &Rank, mode: u8) -> Result<()> {
+        match self.0.as_deref_mut() {
+            Some(order) => order.check(rank, mode),
+            None => Ok(()),
+        }
+    }
+
+    fn record(&mut self, rank: Rank, mode: u8) {
+        if let Some(order) = self.0.as_deref_mut() {
+            order.record(rank, mode);
+        }
     }
 }
 
@@ -547,6 +583,8 @@ struct HeldOrder {
     held: BTreeMap<Rank, u8>,
     changed: bool,
     check: Check,
+    /// The check refused a lock of this acquisition.
+    refused: bool,
 }
 
 const HELD_SETTING: &str = "ownhealth.held_locks";
@@ -592,13 +630,38 @@ impl HeldOrder {
             held,
             changed: false,
             check,
+            refused: false,
         })
     }
 
-    /// Record `rank` in `mode`, or refuse it when the transaction holds a row of a later kind and not this
-    /// lock, and the acquisition checks this kind of lock.
+    /// Check `rank` in `mode`, then record it as taken.
+    #[cfg(test)]
     fn take(&mut self, rank: Rank, mode: u8) -> Result<()> {
+        self.check(&rank, mode)?;
+        self.record(rank, mode);
+        Ok(())
+    }
+
+    /// Record `rank` in `mode` once its statement took it.
+    fn record(&mut self, rank: Rank, mode: u8) {
         if self.held.get(&rank).is_some_and(|held| *held >= mode) {
+            return;
+        }
+        self.held.insert(rank, mode);
+        self.changed = true;
+    }
+
+    /// Refuse `rank` in `mode` when the transaction holds a row of a later kind and not this lock, and the
+    /// acquisition checks this kind of lock. Runs before the lock's statement, so a refused lock is never
+    /// waited for.
+    fn check(&mut self, rank: &Rank, mode: u8) -> Result<()> {
+        let refused = self.refusal(rank, mode);
+        self.refused |= refused.is_err();
+        refused
+    }
+
+    fn refusal(&self, rank: &Rank, mode: u8) -> Result<()> {
+        if self.held.get(rank).is_some_and(|held| *held >= mode) {
             return Ok(());
         }
         let checked = match self.check {
@@ -621,7 +684,7 @@ impl HeldOrder {
                     bare.key()
                 )));
             }
-            if self.bare_exclusive(&rank, mode)
+            if self.bare_exclusive(rank, mode)
                 && let Some(other) = self.held.keys().find(|held| **held != Rank::Copy)
             {
                 return Err(Error::Other(anyhow::anyhow!(
@@ -631,7 +694,7 @@ impl HeldOrder {
                 )));
             }
         }
-        let gate_open = matches!(&rank, Rank::Blob(profile, _)
+        let gate_open = matches!(rank, Rank::Blob(profile, _)
             if self.row_mode(&Rank::Profile(*profile, None)) >= Some(RowMode::NoKeyUpdate as u8));
         if checked
             && !gate_open
@@ -644,8 +707,6 @@ impl HeldOrder {
                 last.key()
             )));
         }
-        self.held.insert(rank, mode);
-        self.changed = true;
         Ok(())
     }
 
@@ -768,6 +829,14 @@ pub async fn lock_planned<P: LockPlan>(conn: &mut PgConnection, plan: &mut P) ->
     for _ in 0..MAX_LOCK_ATTEMPTS {
         let mut attempt = conn.begin().await?;
         let held = want.acquire_checked(&mut attempt, Check::Plan).await?;
+        if !held.copy_free() {
+            // The set stopped at its copy lock and holds nothing after it: no read under these locks
+            // can cover the plan. Its removal waits for the next request.
+            attempt.rollback().await?;
+            return Err(Error::Lifecycle(
+                "a backup is copying the files; the removal runs again after it".into(),
+            ));
+        }
         match plan.gather(&mut attempt, Some(&held)).await? {
             None => {
                 attempt.rollback().await?;
@@ -935,6 +1004,7 @@ mod tests {
             held: BTreeMap::new(),
             changed: false,
             check: Check::Plan,
+            refused: false,
         };
         // before any row, files and profiles taken one after another are left to the plans
         order
@@ -982,6 +1052,10 @@ mod tests {
         let refused = order.take(Rank::Blob(id(7), "cd".into()), BlobMode::Shared as u8);
         assert!(refused.is_err(), "a helper's file lock after a row should be refused");
         assert!(order.take(Rank::Copy, 0).is_err(), "so should its copy lock");
+        assert!(
+            order.refused && !order.held.contains_key(&Rank::Copy),
+            "a refused lock is marked refused and never recorded"
+        );
         order
             .take(Rank::Profile(id(8), Some(id(9))), RowMode::Share as u8)
             .expect("a helper's grant lock is recorded, not refused");
@@ -1004,6 +1078,7 @@ mod tests {
             held: BTreeMap::new(),
             changed: false,
             check,
+            refused: false,
         };
         let mut bare = fresh(Check::Helper);
         bare.take(Rank::Copy, 0).expect("nothing is held yet");
