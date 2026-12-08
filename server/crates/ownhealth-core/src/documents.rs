@@ -1677,12 +1677,23 @@ pub(crate) async fn add_move_locks(
     if from == to {
         return Ok(());
     }
+    let copies = move_copies(&mut *conn, document_id, from, to).await?;
+    add_copy_locks(&mut *conn, document_id, &copies, set).await
+}
+
+/// [`add_move_locks`] for the copies a move will make, read once: the move checks and makes the same list.
+async fn add_copy_locks(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    copies: &[MoveCopy],
+    set: &mut LockSet,
+) -> Result<()> {
     for mail in released_mails(&mut *conn, document_id).await? {
         set.mail(mail);
     }
-    for (sha, _, owner, _) in move_copies(&mut *conn, document_id, from, to).await? {
+    for (sha, _, owner, _) in copies {
         if let BlobOwner::Profile(profile) = owner {
-            set.blob(profile, &sha, BlobMode::Shared);
+            set.blob(*profile, sha, BlobMode::Shared);
         }
     }
     Ok(())
@@ -1724,14 +1735,16 @@ pub async fn rekey_document(
             "a document on a profile cannot move back to no profile".into(),
         ));
     }
+    // One read of the copies: the locks checked here are the locks of the copies made below. Two reads
+    // could differ, as a row committed between them (an OCR run, an inbox row) is seen by the second.
+    let copies = move_copies(&mut *conn, document_id, from, to).await?;
     let mut wanted = LockSet::new();
-    add_move_locks(&mut *conn, document_id, from, to, &mut wanted).await?;
+    add_copy_locks(&mut *conn, document_id, &copies, &mut wanted).await?;
     if !locked.set.covers(&wanted) {
         return Err(Error::Lifecycle(format!(
             "the files of document {document_id} changed while its move held its locks"
         )));
     }
-    let copies = move_copies(&mut *conn, document_id, from, to).await?;
     let shas: Vec<String> = copies
         .iter()
         .map(|(sha, ..)| sha.clone())
