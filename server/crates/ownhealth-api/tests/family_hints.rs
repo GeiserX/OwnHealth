@@ -626,10 +626,12 @@ async fn deleting_either_profile_removes_the_share() -> R {
     e.share("alex", "carmen", "alex", &["labs"]).await?;
     e.share("alex", "alex", "sam", &["labs"]).await?;
     assert_eq!(e.shares().await?, 2);
-    let mut c = e.db.pool.acquire().await?;
-    ownhealth_auth::household::delete_profile(&mut c, e.fam.profile("carmen")).await?;
-    assert_eq!(e.shares().await?, 1, "the source went");
-    ownhealth_auth::household::delete_profile(&mut c, e.fam.profile("sam")).await?;
+    for (slug, left) in [("carmen", 1), ("sam", 0)] {
+        let mut tx = e.db.pool.begin().await?;
+        ownhealth_auth::household::delete_profile(&mut tx, e.fam.profile(slug)).await?;
+        tx.commit().await?;
+        assert_eq!(e.shares().await?, left, "{slug} went, and the shares naming them");
+    }
     assert_eq!(e.shares().await?, 0, "the target went");
     Ok(())
 }

@@ -961,7 +961,31 @@ async fn delete_own(conn: &mut PgConnection, profile_id: Uuid, document_id: Uuid
     Ok(gone.len() as i64)
 }
 
+/// The import in a transaction of its own: a savepoint under the job's transaction, a transaction under
+/// a bare connection. Its locks hold until its writes are done either way.
 async fn import_in(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    source_id: Option<Uuid>,
+    read: Read<'_>,
+    queued_for: Option<Uuid>,
+) -> Result<(ImportSummary, Value)> {
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_locked(&mut tx, blobs, document_id, source_id, read, queued_for).await {
+        Ok(done) => {
+            tx.commit().await?;
+            Ok(done)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_locked(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,

@@ -297,6 +297,27 @@ pub async fn import_push(
     source: &Source,
     body: &[u8],
 ) -> Result<RunOutcome> {
+    // In a transaction of its own: a savepoint under the route's, a transaction under a bare connection.
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_push_in(&mut tx, blobs, source, body).await {
+        Ok(done) => {
+            tx.commit().await?;
+            Ok(done)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_push_in(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    source: &Source,
+    body: &[u8],
+) -> Result<RunOutcome> {
     if source.kind != "health_auto_export" {
         return Err(Error::Invalid("this source is not a Health Auto Export inbox".into()));
     }

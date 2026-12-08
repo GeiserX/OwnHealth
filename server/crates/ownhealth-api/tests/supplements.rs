@@ -350,7 +350,9 @@ async fn deleting_a_profile_with_a_labelled_supplement_succeeds() -> R {
     );
 
     let mut c = a.db.pool.acquire().await?;
-    let deleted = delete_profile(&mut c, pid).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let deleted = delete_profile(&mut tx, pid).await?;
+    tx.commit().await?;
     drop(c);
     assert_eq!(
         deleted.blobs.len(),

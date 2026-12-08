@@ -206,7 +206,31 @@ pub async fn import_ocr(
     .await
 }
 
+/// The import in a transaction of its own: a savepoint under the job's transaction, a transaction under
+/// a bare connection (tests, tools). Its locks hold until its writes are done either way.
 async fn import_inner(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    force: bool,
+    opts: ImportOptions,
+    ocr_in: Option<&OcrPages>,
+) -> Result<ImportSummary> {
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_locked(&mut tx, blobs, document_id, force, opts, ocr_in).await {
+        Ok(summary) => {
+            tx.commit().await?;
+            Ok(summary)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_locked(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
@@ -1300,8 +1324,21 @@ pub async fn assign_document(
     user_id: Uuid,
     skip_item: Option<Uuid>,
 ) -> Result<Option<i64>> {
-    let locked = ownhealth_core::review_locks::lock_document_for_change(conn, document_id, Some(profile_id)).await?;
-    assign_locked_document(conn, blobs, &locked, document_id, profile_id, user_id, skip_item).await
+    // In a transaction of its own: a savepoint under the caller's, a transaction under a bare
+    // connection, so the locks hold until the move's writes are done.
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, document_id, Some(profile_id)).await?;
+    match assign_locked_document(&mut tx, blobs, &locked, document_id, profile_id, user_id, skip_item).await {
+        Ok(moved) => {
+            tx.commit().await?;
+            Ok(moved)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
 }
 
 /// [`assign_document`] for a caller that already locked the move

@@ -35,11 +35,23 @@ pub fn retract_document_facts<'c>(
     reason: &'c str,
 ) -> BoxFuture<'c, Result<Value>> {
     Box::pin(async move {
+        // In a transaction of its own: a savepoint under the caller's, a transaction under a bare
+        // connection, so the locks hold until the retraction's writes are done.
+        let mut tx = conn.begin().await?;
         // Wait for a running CGM or Garmin import so its readings are retracted too. The plan locks
         // the documents it brought in with it (a child can sit on another profile once it moved), each
         // profile in its order.
-        let locked = ownhealth_core::review_locks::lock_document_for_change(&mut *conn, document_id, None).await?;
-        retract_locked_document_facts(conn, document_id, reason, &locked).await
+        let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, document_id, None).await?;
+        match retract_locked_document_facts(&mut tx, document_id, reason, &locked).await {
+            Ok(done) => {
+                tx.commit().await?;
+                Ok(done)
+            }
+            Err(e) => {
+                tx.rollback().await?;
+                Err(e)
+            }
+        }
     })
 }
 
