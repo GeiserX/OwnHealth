@@ -3473,15 +3473,56 @@ struct Judged {
     range_warning: bool,
 }
 
+impl Judged {
+    fn of(row: &ownhealth_core::observations::Observation, range_warning: bool) -> Self {
+        Judged {
+            ref_low: row.ref_low,
+            ref_high: row.ref_high,
+            ref_applies: row.ref_applies.clone(),
+            interpretation: row.interpretation.clone(),
+            range_warning,
+        }
+    }
+}
+
+/// One `tools/call` on the MCP router as it ships, with a PAT; the structured content of a
+/// successful call.
+async fn mcp_tool(a: &App, token: &str, name: &str, args: Value) -> anyhow::Result<Value> {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": args,
+                   "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                             "io.modelcontextprotocol/clientCapabilities": {}}}});
+    let req = Request::post("/mcp")
+        .header("host", "127.0.0.1:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", name)
+        .body(Body::from(call.to_string()))?;
+    let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(
+        status == StatusCode::OK && body["result"]["isError"] == json!(false),
+        "{name}: {status} {body}"
+    );
+    Ok(body["result"]["structuredContent"].clone())
+}
+
 #[tokio::test]
 async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
+    use ownhealth_auth::tokens::{TokenIn, create_token};
     use ownhealth_core::acceptance::Check;
+    use ownhealth_core::access::all_scopes;
     use ownhealth_core::observations::{
-        CommitOptions, EffectivePrecision, Observation, ObservationIn, commit_observation, correct_observation,
+        CommitOptions, EffectivePrecision, Observation, ObservationIn, commit_observation,
     };
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation_with_warnings};
-    use ownhealth_normalize::{RowIn, normalize_correction, rederive};
+    use ownhealth_normalize::rederive;
     use rust_decimal::Decimal;
 
     let a = app().await?;
@@ -3497,86 +3538,127 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             .iter()
             .any(|c| !c.ok && c.reason.as_deref() == Some("range_parse"))
     };
+    let token = {
+        let mut c = a.rt.pool.acquire().await?;
+        create_token(
+            &mut c,
+            &TokenIn {
+                user_id: uid,
+                label: "Claude Code · test",
+                profile_ids: vec![pid],
+                scopes: all_scopes().into_iter().collect(),
+                default_profile: None,
+                days: 90,
+                identity_mode: "full",
+                lang: "en",
+                units: "si",
+            },
+        )
+        .await?
+        .plaintext
+    };
 
     struct Case {
         label: &'static str,
         range: &'static str,
+        /// the value every copy is stored with first, with this bound and applicability
+        seeded: &'static str,
         ref_high: Option<i64>,
         applies: Option<Value>,
         /// stored instant, and the local date stored with it for a date-only row
         at: &'static str,
         date: Option<&'static str>,
         corrected: &'static str,
+        /// the seeded value as rederive judges it
+        kept: Judged,
+        /// the corrected value as every writer judges it
         want: Judged,
     }
+    let judged = |ref_high: Option<i64>, applies: Value, interpretation: Option<&str>, range_warning: bool| Judged {
+        ref_low: None,
+        ref_high: ref_high.map(Decimal::from),
+        ref_applies: Some(applies),
+        interpretation: interpretation.map(String::from),
+        range_warning,
+    };
     let cases = [
         Case {
             // date-only row of the 18th birthday whose instant is still the 17th year in UTC
             label: "birthday_local_date",
             range: "Children: <40; Adults: <80",
+            seeded: "50",
             ref_high: Some(80),
             applies: Some(json!({"age_min": 18})),
             at: "2026-12-07T00:30:00+01:00",
             date: Some("2026-12-07"),
             corrected: "61",
-            want: Judged {
-                ref_low: None,
-                ref_high: Some(Decimal::from(80)),
-                ref_applies: Some(json!({"age_min": 18})),
-                interpretation: Some("N".into()),
-                range_warning: false,
-            },
+            kept: judged(Some(80), json!({"age_min": 18}), Some("N"), false),
+            want: judged(Some(80), json!({"age_min": 18}), Some("N"), false),
         },
         Case {
             // a male cutoff with the profile's sex now `unknown`: the stored cutoff stays and judges
             label: "unknown_sex_keeps_cutoff",
             range: "<200; Men: <170",
+            seeded: "50",
             ref_high: Some(170),
             applies: Some(json!({"sex": "male"})),
             at: "2026-03-01T12:00:00+00:00",
             date: None,
             corrected: "186",
-            want: Judged {
-                ref_low: None,
-                ref_high: Some(Decimal::from(170)),
-                ref_applies: Some(json!({"sex": "male"})),
-                interpretation: Some("H".into()),
-                range_warning: false,
-            },
+            kept: judged(Some(170), json!({"sex": "male"}), Some("N"), false),
+            want: judged(Some(170), json!({"sex": "male"}), Some("H"), false),
         },
         Case {
             // the only band applying is inverted: it is rejected and never judges
             label: "rejected_band_never_judges",
             range: "Adults: 80 - 30",
+            seeded: "50",
             ref_high: None,
             applies: Some(json!({"age_min": 18})),
             at: "2026-12-07T12:00:00+00:00",
             date: Some("2026-12-07"),
             corrected: "51",
-            want: Judged {
-                ref_low: None,
-                ref_high: None,
-                ref_applies: Some(json!({"age_min": 18})),
-                interpretation: None,
-                range_warning: true,
-            },
+            kept: judged(None, json!({"age_min": 18}), None, false),
+            want: judged(None, json!({"age_min": 18}), None, true),
         },
         Case {
             // the adult band is text only: the stored numeric bound keeps judging the number
             label: "text_band_keeps_numeric_judgement",
             range: "Children: <40; Adults: Negative",
+            seeded: "50",
             ref_high: Some(40),
             applies: Some(json!({"age_max": 17})),
             at: "2026-12-07T12:00:00+00:00",
             date: Some("2026-12-07"),
             corrected: "51",
-            want: Judged {
-                ref_low: None,
-                ref_high: Some(Decimal::from(40)),
-                ref_applies: Some(json!({"age_max": 17})),
-                interpretation: Some("H".into()),
-                range_warning: false,
-            },
+            kept: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
+            want: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
+        },
+        Case {
+            // a number corrected to text: the number's bound goes, and the adult text band judges
+            label: "numeric_to_text",
+            range: "Children: <40; Adults: Negative",
+            seeded: "50",
+            ref_high: Some(40),
+            applies: Some(json!({"age_max": 17})),
+            at: "2026-12-07T12:00:00+00:00",
+            date: Some("2026-12-07"),
+            corrected: "Negative",
+            kept: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
+            want: judged(None, json!({"age_min": 18}), Some("N"), false),
+        },
+        Case {
+            // text that kept a numeric bound, corrected to a number: that bound judges the number
+            label: "text_to_numeric",
+            range: "Children: <40; Adults: Negative",
+            seeded: "Negative",
+            ref_high: Some(40),
+            applies: Some(json!({"age_max": 17})),
+            at: "2026-12-07T12:00:00+00:00",
+            date: Some("2026-12-07"),
+            corrected: "51",
+            kept: judged(Some(40), json!({"age_max": 17}), Some("N"), false),
+            want: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
         },
     ];
 
@@ -3595,7 +3677,6 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             anyhow::Ok(row)
         }
     };
-    let mut seen: Vec<(&str, &str, Judged)> = Vec::new();
     for tc in &cases {
         let at = chrono::DateTime::parse_from_rfc3339(tc.at)?;
         let precision = if tc.date.is_some() {
@@ -3603,6 +3684,7 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
         } else {
             EffectivePrecision::Exact
         };
+        let seeded_num: Option<Decimal> = tc.seeded.parse().ok();
         // one copy of the row per writer, each under its own name
         for writer in ["http", "structured", "mcp", "rederive"] {
             commit_observation(
@@ -3612,14 +3694,14 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
                     category: "laboratory".into(),
                     source_kind: "clinical".into(),
                     printed_name: format!("Synthetic {} {writer}", tc.label),
-                    printed_value: "50".into(),
+                    printed_value: tc.seeded.into(),
                     printed_unit: None,
                     printed_ref_range: Some(tc.range.into()),
                     printed_flag: None,
-                    value_num: Some(Decimal::from(50)),
+                    value_num: seeded_num,
                     value_cmp: None,
-                    value_text: None,
-                    value_code: None,
+                    value_text: seeded_num.is_none().then(|| tc.seeded.into()),
+                    value_code: seeded_num.is_none().then(|| "negative".into()),
                     method: None,
                     ref_low: None,
                     ref_high: tc.ref_high.map(Decimal::from),
@@ -3650,6 +3732,18 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
         }
         let name = |writer: &str| format!("Synthetic {} {writer}", tc.label);
 
+        // rederive judges the seeded copies first, so each writer corrects a row rederive agrees with
+        rederive(&mut conn, Some(pid), None).await?;
+        assert_eq!(
+            Judged::of(&current(name("rederive")).await?, false),
+            tc.kept,
+            "{} rederive",
+            tc.label
+        );
+
+        // Each writer's row is read right after that writer stores it: nothing else has touched it.
+        let mut written: Vec<(&str, Observation, Observation, bool)> = Vec::new();
+
         // hand entry over HTTP, resubmitting the row's own date or instant
         let old = current(name("http")).await?;
         let when = match tc.date {
@@ -3665,6 +3759,7 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
         let http_warned = out["warnings"]
             .as_array()
             .is_some_and(|w| w.iter().any(|w| w["reason"] == "range_parse"));
+        written.push(("http", old, current(name("http")).await?, http_warned));
 
         // the structured writer, with the row's own stored instant
         let old = current(name("structured")).await?;
@@ -3686,92 +3781,65 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             },
         )
         .await?;
+        let structured_warned = warned(&structured.warnings);
+        written.push(("structured", old, current(name("structured")).await?, structured_warned));
 
-        // the MCP correction path for a value-only edit: the row keeps its own timing
+        // the MCP tools as they ship: a value-only `propose_change`, accepted from the review queue;
+        // the row keeps its own timing
         let old = current(name("mcp")).await?;
-        let timing = old.timing();
-        let mcp_name = name("mcp");
-        let normalized = normalize_correction(
-            &mut conn,
-            &RowIn {
-                profile_id: pid,
-                printed_name: &mcp_name,
-                printed_value: tc.corrected,
-                printed_unit: None,
-                printed_range: old.printed_ref_range.as_deref(),
-                printed_flag: None,
-                timing,
-                lang: "en",
-                specimen: None,
-                provider: None,
-                loinc: None,
-                method: None,
-                document_id: None,
-            },
-            &old,
-            None,
+        let listed = mcp_tool(
+            &a,
+            &token,
+            "list_records",
+            json!({"profile": "alex", "kind": "observation", "id": old.id}),
         )
         .await?;
-        let mcp_warned = warned(&normalized.checks);
-        correct_observation(
-            &mut conn,
-            &old,
-            normalized.observation,
-            &SrcRef::New(SrcIn::manual(Some(uid))),
-            "typo",
-            uid,
-            &timing,
+        let queued = mcp_tool(
+            &a,
+            &token,
+            "propose_change",
+            json!({
+                "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "observation", "op": "correct",
+                "target": {"id": old.id, "version": listed["data"]["records"][0]["version"]},
+                "reason": "Synthetic correction", "fields": {"value": tc.corrected},
+            }),
         )
         .await?;
+        let mcp_warned = queued["data"]["checks"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["code"] == "range_parse"));
+        let proposal = queued["data"]["proposal_id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("{} proposal: {queued}", tc.label))?;
+        let (s, out) = post(&a, "alex", &format!("/review/{proposal}/accept"), json!({})).await?;
+        assert_eq!(s, StatusCode::OK, "{} mcp: {out}", tc.label);
+        written.push(("mcp", old, current(name("mcp")).await?, mcp_warned));
 
-        // every corrected row must already be what rederive would store; the rederive copy keeps
-        // its value 50, so it is compared on bounds and flag only
-        rederive(&mut conn, Some(pid), None).await?;
-        for (writer, range_warning) in [
-            ("http", http_warned),
-            ("structured", warned(&structured.warnings)),
-            ("mcp", mcp_warned),
-        ] {
-            let row = current(name(writer)).await?;
+        for (writer, old, row, range_warning) in &written {
+            assert_ne!(row.id, old.id, "{} {writer}: the correction stored a new row", tc.label);
             assert_eq!(
                 row.local_date(),
                 old.local_date(),
                 "{} {writer}: the stored date never moves",
                 tc.label
             );
-            seen.push((
-                tc.label,
-                writer,
-                Judged {
-                    ref_low: row.ref_low,
-                    ref_high: row.ref_high,
-                    ref_applies: row.ref_applies.clone(),
-                    interpretation: row.interpretation.clone(),
-                    range_warning,
-                },
-            ));
+            assert_eq!(Judged::of(row, *range_warning), tc.want, "{} {writer}", tc.label);
         }
-        let re = current(name("rederive")).await?;
-        let want_50 = match tc.label {
-            "rejected_band_never_judges" => None,
-            "text_band_keeps_numeric_judgement" => Some("H"),
-            _ => Some("N"),
-        };
-        assert_eq!(
-            (
-                re.ref_low,
-                re.ref_high,
-                re.ref_applies.clone(),
-                re.interpretation.as_deref()
-            ),
-            (tc.want.ref_low, tc.want.ref_high, tc.want.ref_applies.clone(), want_50),
-            "{} rederive",
-            tc.label
-        );
-    }
-    for (label, writer, got) in &seen {
-        let want = &cases.iter().find(|c| c.label == *label).expect("case").want;
-        assert_eq!(got, want, "{label} {writer}");
+
+        // Every corrected row is already what rederive stores: it changes nothing, and each row stays
+        // the one its writer stored.
+        let changed = rederive(&mut conn, Some(pid), None).await?;
+        assert_eq!(changed, 0, "{}: rederive changed a corrected row", tc.label);
+        for (writer, _, row, _) in &written {
+            let after = current(name(writer)).await?;
+            assert_eq!(after.id, row.id, "{} {writer}: rederive superseded the row", tc.label);
+            assert_eq!(
+                Judged::of(&after, false),
+                Judged::of(row, false),
+                "{} {writer}",
+                tc.label
+            );
+        }
     }
     Ok(())
 }
