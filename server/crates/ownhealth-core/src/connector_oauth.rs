@@ -1221,7 +1221,10 @@ async fn access_token_inner(
         &mut conn
     };
     let mut tx = conn.begin().await?;
-    crate::lock_set::lock_source(&mut tx, source_id, crate::lock_set::RowMode::Update).await?;
+    // The owner profile (key share), then the source row, in the lock order profile deletion takes.
+    if !crate::review_locks::lock_source_for_review(&mut tx, source_id, None, true).await? {
+        return Err(OAuthError::Core(Error::NotFound("Unknown connection.".into())));
+    }
     let row: Option<Locked> = sqlx::query_as(
         "select household_id, profile_id, secret_id, connector_client_id, config, reconsent_needed_at, enabled, \
          oauth_grant_id, oauth_access_token, access_expires_at from source where id = $1 and kind = any($2)",
@@ -1316,7 +1319,9 @@ async fn access_token_inner(
         needs_reconsent(&mut tx, grant, now).await?;
         tx.commit().await?;
         tx = conn.begin().await?;
-        crate::lock_set::lock_source(&mut tx, source_id, crate::lock_set::RowMode::Update).await?;
+        if !crate::review_locks::lock_source_for_review(&mut tx, source_id, None, true).await? {
+            return Err(OAuthError::GrantChanged);
+        }
         let current: Option<bool> = sqlx::query_scalar(
             "select enabled and oauth_grant_id is not distinct from $2 and secret_id is not distinct from $3 \
              from source where id = $1",
