@@ -115,13 +115,22 @@ async fn load_member_candidates(
     shared_at: family::Cutoff,
 ) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
     let include_sensitive = perm.may_read_sensitive("read:records");
+    // a shared endpoint belongs to the captured history by its version, not by the transaction's
+    // start time: a link committed after the call began but before the capture is part of the
+    // captured history (#305 review round 4); a local row keeps the timestamp cutoff
+    let version = match shared_at {
+        family::Cutoff::History(h) => Some(h.version),
+        _ => None,
+    };
     let candidates = sqlx::query_as::<_, VisibleMemberRow>(sqlx::AssertSqlSafe(format!(
         "select {}, s.kind as src_kind
          from family_member m \
          join family_member_access visible on visible.id = m.id
          join src s on s.id = m.src_id \
          left join family_member_link l on l.family_member_id = m.id \
-         where m.profile_id = $1 and m.recorded_at <= $2 \
+         where m.profile_id = $1 \
+           and (case when m.ancestor_id is not null and $4::bigint is not null then m.linked_in <= $4 \
+                     else m.recorded_at <= $2 end) \
            and (m.status = 'current' or (m.status in ('superseded', 'retracted') and m.superseded_at > $2)) \
            and (m.ancestor_id is null or m.status = 'current')
            and ($3 or not visible.sensitive) \
@@ -131,6 +140,7 @@ async fn load_member_candidates(
     .bind(perm.profile.id)
     .bind(cutoff)
     .bind(include_sensitive)
+    .bind(version)
     .fetch_all(&mut *conn)
     .await?;
     let mut visible = Vec::with_capacity(candidates.len());

@@ -83,18 +83,9 @@ pub fn retract_document_facts<'c>(
         // The file's publications stop counting: its placement closes (a move closed it first, as
         // moved). Shared relatives resolve again from their remaining inputs; one whose files now
         // disagree gets a conflict to review.
-        let fed: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "select distinct p.household_id, p.ancestor_id from family_publication p
-             join family_document_placement pl on pl.document_id = p.document_id and pl.generation = p.generation
-             where p.document_id = $1 and pl.closed_in is null",
-        )
-        .bind(document_id)
-        .fetch_all(&mut *conn)
-        .await?;
+        let fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
         if ownhealth_core::family::intake::close(&mut *conn, document_id, "retracted").await? {
-            for (household, ancestor) in fed {
-                ownhealth_core::family::intake::flag_conflicts(&mut *conn, household, &[ancestor]).await?;
-            }
+            ownhealth_core::family::intake::flag_fed(&mut *conn, &fed).await?;
         }
         let mut samples = conn.begin().await?;
         let mut gone: Vec<(Uuid, String, i16)> = sqlx::query_as(

@@ -481,7 +481,11 @@ pub struct Candidate {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conflict {
     pub unit: Unit,
+    /// The values of this unit to choose between; never another unit's.
     pub values: Vec<Candidate>,
+    /// The other unit's value that withholds this one (a death before the kept birth), shown as the
+    /// reason and never offered as a choice (#305 review round 4).
+    pub withheld_by: Option<(Unit, Value)>,
 }
 
 /// A file value that validation dropped.
@@ -668,6 +672,7 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
                 conflicts.push(Conflict {
                     unit: unit.clone(),
                     values: cands.clone(),
+                    withheld_by: None,
                 });
                 Decided::File(cands[0].clone())
             }
@@ -714,10 +719,16 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
                 let higher = if b.rank > d.rank { Unit::Born } else { Unit::Death };
                 if let Some(Decided::File(c)) = decided.get(&higher) {
                     let kept = if higher == Unit::Born { d } else { b };
+                    let mut own = candidates(&chosen, &higher);
+                    if !own.contains(c) {
+                        own.insert(0, c.clone());
+                    }
+                    let other = if higher == Unit::Born { Unit::Death } else { Unit::Born };
                     conflicts.retain(|x| x.unit != higher);
                     conflicts.push(Conflict {
                         unit: higher.clone(),
-                        values: vec![c.clone(), kept.clone()],
+                        values: own,
+                        withheld_by: Some((other, kept.value.clone())),
                     });
                 }
                 Some(higher)
@@ -1059,6 +1070,14 @@ mod tests {
         assert!(r.facts.contains_key(&Unit::Death));
         assert_eq!(r.conflicts.len(), 1);
         assert_eq!(r.conflicts[0].unit, Unit::Born);
+        // only birth values are on offer for the birth; the death that withholds it is the reason
+        // (#305 review round 4)
+        let offered: Vec<&Value> = r.conflicts[0].values.iter().map(|c| &c.value).collect();
+        assert_eq!(offered, [&born("1931")]);
+        assert_eq!(
+            r.conflicts[0].withheld_by,
+            Some((Unit::Death, json!({"date": "1900", "precision": "year"})))
+        );
     }
 
     #[test]

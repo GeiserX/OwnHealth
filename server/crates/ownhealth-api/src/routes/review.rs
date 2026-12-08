@@ -519,6 +519,26 @@ async fn accept(
     // the caller's right to the item before the head, whatever its kind (round 3, finding 1)
     if let Some(item) = &found {
         let cleared = clear(&mut tx, principal, item).await?;
+        // a move needs import on the file's profile and on the destination: a caller without it is
+        // refused before waiting on the head; the same checks run again under the locks below, for
+        // a move that commits meanwhile (#305 review round 4)
+        if item.kind == "document_identity"
+            && let Some(d) = item.document_id
+        {
+            let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+                .bind(d)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+            if owner.is_some() {
+                changeable_document(&mut tx, principal, d, "import", "import on this profile").await?;
+            }
+            if let Ok(Some(target)) = ownhealth_ingest_pdf::identity_destination(item, edits.as_ref()) {
+                caller
+                    .require(&mut tx, &target.to_string(), None, Some("import"))
+                    .await?;
+            }
+        }
         review::lock_family_history(&mut tx, &cleared).await?;
     }
     let mut found = if let Some(item) = &found

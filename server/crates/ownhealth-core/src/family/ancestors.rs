@@ -543,7 +543,10 @@ pub async fn link_descendant(
         // manual one, which shows whatever the files do (#305 review round 2, finding 5)
         Some((dormant, _, false)) => {
             crate::lifecycle::mark_superseded(&mut tx, super::TABLE, dormant, Some("linked")).await?;
-            add_version(&mut tx, &link, src, "person", Some(dormant), None, Some(ancestor)).await?;
+            let manual = add_version(&mut tx, &link, src, "person", Some(dormant), None, Some(ancestor)).await?;
+            // the pedigree edges a person drew to the file endpoint follow the relative (#305 review
+            // round 4), as a promotion's do
+            super::repoint_edges_for_member(&mut tx, target, dormant, manual.id, "linked").await?;
         }
         None => {
             add_version(&mut tx, &link, src, "person", None, None, Some(ancestor)).await?;

@@ -64,13 +64,22 @@ pub fn version_key(household: Uuid, support: &Support, source_version: Option<&s
 /// The FHIR meta keys a server restamps; the content hash leaves them out (section 5.2).
 const SERVER_META: [&str; 3] = ["versionId", "lastUpdated", "source"];
 
-/// sha256 of the canonical resource without `meta.versionId`, `meta.lastUpdated` and `meta.source`.
+/// sha256 of the canonical resource without `meta.versionId`, `meta.lastUpdated` and `meta.source`,
+/// and without `meta` when nothing else is left in it: a server that only restamps a resource that
+/// had no `meta` keeps its hash (#305 review round 4). Tags and security labels still count.
 pub fn content_sha256(resource: &Value) -> [u8; 32] {
     let mut r = resource.clone();
-    if let Some(meta) = r.get_mut("meta").and_then(Value::as_object_mut) {
-        for k in SERVER_META {
-            meta.shift_remove(k);
+    let emptied = match r.get_mut("meta").and_then(Value::as_object_mut) {
+        Some(meta) => {
+            for k in SERVER_META {
+                meta.shift_remove(k);
+            }
+            meta.is_empty()
         }
+        None => false,
+    };
+    if emptied && let Some(o) = r.as_object_mut() {
+        o.shift_remove("meta");
     }
     Sha256::digest(resolve::canonical(&r).as_bytes()).into()
 }
@@ -366,6 +375,27 @@ pub async fn placement(conn: &mut PgConnection, document: Uuid, profile: Uuid, a
     .bind(actor)
     .fetch_one(&mut *conn)
     .await?)
+}
+
+/// The shared relatives `document` publishes through its open placement, with their household:
+/// read before [`close`], so the caller can check them for conflicts once the file stops counting.
+pub async fn fed_ancestors(conn: &mut PgConnection, document: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
+    Ok(sqlx::query_as(
+        "select distinct p.household_id, p.ancestor_id from family_publication p
+         join family_document_placement pl on pl.document_id = p.document_id and pl.generation = p.generation
+         where p.document_id = $1 and pl.closed_in is null",
+    )
+    .bind(document)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// [`flag_conflicts`] for each `(household, ancestor)` of [`fed_ancestors`].
+pub async fn flag_fed(conn: &mut PgConnection, fed: &[(Uuid, Uuid)]) -> Result<()> {
+    for (household, ancestor) in fed {
+        flag_conflicts(&mut *conn, *household, &[*ancestor]).await?;
+    }
+    Ok(())
 }
 
 /// Close the open placement of `document` (`moved` or `retracted`), if it has one. The caller
@@ -1281,8 +1311,11 @@ pub enum Choice {
 
 fn parse_choices(edits: Option<&Value>) -> Result<BTreeMap<Unit, Choice>> {
     let mut out = BTreeMap::new();
-    let Some(map) = edits.and_then(|e| e.get("choices")).and_then(Value::as_object) else {
-        return Ok(out);
+    // left out (or null) takes the defaults; any other form is refused, never read as left out
+    let map = match edits.and_then(|e| e.get("choices")) {
+        None | Some(Value::Null) => return Ok(out),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err(Error::Invalid("choices: an object of field to choice".into())),
     };
     for (k, v) in map {
         let unit: Unit = k
@@ -1375,7 +1408,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
         }
     }
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
-    let keep_digest = decision_digest(item.id, None, binding, (None, false), None);
+    let keep_digest = decision_digest(item.id, None, binding, (None, false), None, false);
     let edits = chosen.map(|a| json!({"ancestor_id": a}));
     let unavailable = json!({"unavailable": true, "candidates": candidates, "keep_digest": keep_digest});
     let target = match ctx.target(edits.as_ref()) {
@@ -1390,11 +1423,12 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
     let Some((before, after, inputs_before, inputs_after)) = shown.remove(&ancestor) else {
         // a relative nobody holds, restored by the same version from this profile: its retained
         // facts stay out of the preview until the restored link shows them (finding 5)
-        if let Some((before, _)) = restoration(&mut *conn, &ctx, ancestor).await? {
+        if let Some((before, after)) = restoration(&mut *conn, &ctx, ancestor).await? {
             let end = endpoint(&mut *conn, ctx.profile, ancestor).await?;
             return Ok(json!({
                 "ancestor_id": ancestor,
-                "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token())),
+                "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive),
+                "restricts_access": after.sensitive && !before.sensitive,
                 "keep_digest": keep_digest,
                 "relinks": end.1,
                 "restores": true,
@@ -1418,9 +1452,12 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
         .collect();
     Ok(json!({
         "ancestor_id": ancestor,
-        "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token())),
+        "digest": decision_digest(item.id, Some(ancestor), binding, end, Some(before.token()), after.sensitive),
         "keep_digest": keep_digest,
         "relinks": end.1,
+        // approving makes the relative sensitive: readers without sensitive access lose it, even
+        // when no field changes (#305 review round 4)
+        "restricts_access": after.sensitive && !before.sensitive,
         "fields": fields,
         "candidates": candidates,
     }))
@@ -1443,13 +1480,15 @@ pub async fn preview_conflict(conn: &mut PgConnection, item: &ReviewItem, user: 
                 "field": c.unit.to_string(),
                 "current": now.facts.get(&c.unit),
                 "values": c.values.iter().map(|v| v.value.clone()).collect::<Vec<_>>(),
+                // the other field's value that withholds this one: a reason, not a choice
+                "withheld_by": c.withheld_by.as_ref().map(|(u, v)| json!({"field": u.to_string(), "value": v})),
             })
         })
         .collect();
     Ok(json!({
         "ancestor_id": ancestor,
         "display_name": now.facts.get(&Unit::DisplayName),
-        "digest": decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token())),
+        "digest": decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token()), false),
         "conflicts": conflicts,
     }))
 }
@@ -1468,15 +1507,18 @@ fn conflict_target(item: &ReviewItem) -> Result<(Uuid, Uuid)> {
 }
 
 /// The state a reviewer decided on, as one value: the item, the target, the stream's binding, the
-/// profile's endpoint for the target and whether the profile unlinked it, and the target's facts.
-/// The preview returns it and the approval recomputes it under the write locks, so a change to any
-/// of these after the preview sends the item back (#305 review, findings 6, 7, 8).
+/// profile's endpoint for the target and whether the profile unlinked it, the target's facts, and
+/// whether the relative is sensitive once the approval publishes. The preview returns it and the
+/// approval recomputes it under the write locks, so a change to any of these after the preview
+/// sends the item back (#305 review, findings 6, 7, 8; round 4: a file that turned sensitive after
+/// the preview).
 fn decision_digest(
     item: Uuid,
     target: Option<Uuid>,
     binding: Option<Option<Uuid>>,
     endpoint: (Option<Uuid>, bool),
     facts: Option<Uuid>,
+    sensitive_after: bool,
 ) -> Uuid {
     let mut h = Sha256::new();
     h.update(b"ownhealth family decision v1");
@@ -1489,7 +1531,11 @@ fn decision_digest(
     part(2, binding.flatten());
     part(3, endpoint.0);
     part(4, facts);
-    h.update([u8::from(binding.is_some()), u8::from(endpoint.1)]);
+    h.update([
+        u8::from(binding.is_some()),
+        u8::from(endpoint.1),
+        u8::from(sensitive_after),
+    ]);
     let mut b = [0u8; 16];
     b.copy_from_slice(&h.finalize()[..16]);
     Uuid::from_bytes(b)
@@ -2066,7 +2112,7 @@ pub async fn accept(
     // 4. the binding still means the suggested ancestor, which still exists
     let binding = open_binding(&mut *conn, ctx.profile, &ctx.obs.support).await?;
     if edits.and_then(|e| e.get("keep_local")) == Some(&Value::Bool(true)) {
-        if seen? != decision_digest(item.id, None, binding, (None, false), None) {
+        if seen? != decision_digest(item.id, None, binding, (None, false), None, false) {
             return Err(Error::Lifecycle(ancestors::SHARED_RELATIVE_CHANGED.into()));
         }
         return keep_local(conn, &ctx, binding, &member_in, &src_in, user).await;
@@ -2131,7 +2177,14 @@ pub async fn accept(
             return Err(Error::Invalid("choices: a restoration offers no field".into()));
         }
         let end = endpoint(&mut *conn, ctx.profile, target).await?;
-        let now = decision_digest(item.id, Some(target), binding, end, Some(before.token()));
+        let now = decision_digest(
+            item.id,
+            Some(target),
+            binding,
+            end,
+            Some(before.token()),
+            after.sensitive,
+        );
         let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
         precondition(
             seen,
@@ -2164,7 +2217,14 @@ pub async fn accept(
     };
     // 6. the state is the one the reviewer saw: the relative, the binding, the endpoint
     let end = endpoint(&mut *conn, ctx.profile, target).await?;
-    let now = decision_digest(item.id, Some(target), binding, end, Some(before.token()));
+    let now = decision_digest(
+        item.id,
+        Some(target),
+        binding,
+        end,
+        Some(before.token()),
+        after.sensitive,
+    );
     // 7. a choice for each field on offer
     let offered = offered(&before, &after, &inputs_before, &inputs_after, &ctx.obs);
     let choices = parse_choices(edits)?;
@@ -2217,7 +2277,12 @@ pub async fn accept(
         may_edit,
         restoring,
     )?;
-    if let Some(unit) = takes.iter().find(|u| result.facts.get(*u) != ctx.obs.facts.get(*u)) {
+    // a "take" stands only when the file's own support gives the value: another support with the
+    // same value is not what the reviewer chose (#305 review round 4)
+    let supports = supports_of(&result, &inputs_after);
+    if let Some(unit) = takes.iter().find(|u| {
+        result.facts.get(*u) != ctx.obs.facts.get(*u) || !supports.get(*u).is_some_and(|s| s.contains(&ctx.obs.support))
+    }) {
         return Err(Error::Review(format!(
             "the file's {unit} cannot show: a newer version or a date rule wins; review the new diff"
         )));
@@ -2376,7 +2441,14 @@ pub async fn accept_adopt(
         _ => {}
     }
     let end = endpoint(&mut *conn, ctx.profile, target).await?;
-    let now = decision_digest(item.id, Some(target), binding, end, Some(before.token()));
+    let now = decision_digest(
+        item.id,
+        Some(target),
+        binding,
+        end,
+        Some(before.token()),
+        after.sensitive,
+    );
     let seen = digest_sent(edits)?;
     let may_edit = ancestors::can_edit(&mut *conn, target, user).await?;
     let restoring = blind || (!may_edit && restores(&mut *conn, target, &ctx.obs, ctx.profile).await?);
@@ -2424,7 +2496,8 @@ pub async fn observation_of_member(conn: &mut PgConnection, member: Uuid) -> Res
 }
 
 /// After a file event, open a `family_conflict` item for each ancestor whose resolver reports a
-/// conflict nobody resolved, unless one is open (section 6).
+/// conflict nobody resolved, on each profile that shows the ancestor and has none open (section 6).
+/// Deciding one of them closes the others ([`DECIDED_ELSEWHERE`]).
 pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_: &[Uuid]) -> Result<Vec<Uuid>> {
     let mut out = Vec::new();
     let resolved = shared::current(&mut *conn, ancestors_).await?;
@@ -2432,44 +2505,44 @@ pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_
         if r.conflicts.is_empty() {
             continue;
         }
-        let open: bool = sqlx::query_scalar(
-            "select exists (select 1 from review_item where kind = 'family_conflict' and status = 'open'
-                            and payload->>'ancestor_id' = $1::text)",
+        // one item on every profile that shows the relative, so an editor who reads the files
+        // through any of them can decide (#305 review round 4); a profile that already asks keeps
+        // its item. A relative no profile shows has nobody to ask.
+        let profiles: Vec<Uuid> = sqlx::query_scalar(
+            "select distinct v.profile_id from family_link_visible v
+              where v.ancestor_id = $1
+                and not exists (select 1 from review_item i
+                                 where i.kind = 'family_conflict' and i.status = 'open'
+                                   and i.profile_id = v.profile_id
+                                   and i.payload->>'ancestor_id' = $1::text)
+              order by v.profile_id",
         )
         .bind(ancestor)
-        .fetch_one(&mut *conn)
+        .fetch_all(&mut *conn)
         .await?;
-        if open {
-            continue;
-        }
-        let profile: Option<Uuid> = sqlx::query_scalar(
-            "select profile_id from family_link_visible where ancestor_id = $1 order by profile_id limit 1",
-        )
-        .bind(ancestor)
-        .fetch_optional(&mut *conn)
-        .await?;
-        // a relative no profile shows has nobody to ask: a review item shows only on its profile
-        let Some(profile) = profile else {
-            continue;
-        };
         let fields: Vec<String> = r.conflicts.iter().map(|c| c.unit.to_string()).collect();
-        out.push(
-            review::create_item(
-                conn,
-                &ReviewItemIn {
-                    kind: CONFLICT.into(),
-                    household_id: Some(household),
-                    profile_id: Some(profile),
-                    reasons: vec!["files disagree about a shared relative".into()],
-                    payload: json!({"ancestor_id": ancestor, "fields": fields, "digest_seen": r.token()}),
-                    ..ReviewItemIn::default()
-                },
-            )
-            .await?,
-        );
+        for profile in profiles {
+            out.push(
+                review::create_item(
+                    &mut *conn,
+                    &ReviewItemIn {
+                        kind: CONFLICT.into(),
+                        household_id: Some(household),
+                        profile_id: Some(profile),
+                        reasons: vec!["files disagree about a shared relative".into()],
+                        payload: json!({"ancestor_id": ancestor, "fields": fields, "digest_seen": r.token()}),
+                        ..ReviewItemIn::default()
+                    },
+                )
+                .await?,
+            );
+        }
     }
     Ok(out)
 }
+
+/// The reason the other profiles' items about a conflict close when one of them is decided.
+pub const DECIDED_ELSEWHERE: &str = "decided through another profile";
 
 /// Resolve a `family_conflict` item: `choices` maps each field to `"keep"` or `{"value": v}`, one of
 /// the values the preview offered, and `digest_seen` is the preview's `digest` (#305 review,
@@ -2491,7 +2564,7 @@ pub async fn accept_conflict(
         ));
     };
     let seen = digest_sent(edits)?;
-    let current = decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token()));
+    let current = decision_digest(item.id, Some(ancestor), None, (None, false), Some(now.token()), false);
     // a stale decision goes back before its choices are read against values it never saw
     unchanged(seen, current)?;
     let choices = parse_choices(edits)?;
@@ -2558,6 +2631,18 @@ pub async fn accept_conflict(
         )
         .await?;
     }
+    // the same decision asked on the relative's other profiles is made
+    let siblings: Vec<Uuid> = sqlx::query_scalar(
+        "select id from review_item where kind = 'family_conflict' and status = 'open'
+            and payload->>'ancestor_id' = $1::text and id <> $2",
+    )
+    .bind(ancestor)
+    .bind(item.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for sibling in siblings {
+        close_item(&mut *conn, sibling, user, DECIDED_ELSEWHERE).await?;
+    }
     Ok(vec![ancestor])
 }
 
@@ -2586,4 +2671,40 @@ pub fn accept_adopt_boxed<'c>(
     edits: Option<&'c Value>,
 ) -> futures::future::BoxFuture<'c, Result<Vec<Uuid>>> {
     Box::pin(accept_adopt(conn, item, user, edits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `choices` left out takes the defaults; present in another form than an object it is refused
+    /// (#305 review round 4).
+    #[test]
+    fn choices_that_are_not_an_object_are_refused() {
+        assert!(parse_choices(None).expect("none").is_empty());
+        assert!(parse_choices(Some(&json!({}))).expect("left out").is_empty());
+        assert!(parse_choices(Some(&json!({"choices": null}))).expect("null").is_empty());
+        for wrong in [json!(["keep"]), json!("keep"), json!(1)] {
+            let got = parse_choices(Some(&json!({"choices": wrong})));
+            assert!(matches!(got, Err(Error::Invalid(_))), "{wrong}: {got:?}");
+        }
+        let one = parse_choices(Some(&json!({"choices": {"death": "keep"}}))).expect("an object");
+        assert_eq!(one.into_values().collect::<Vec<_>>(), [Choice::Keep]);
+    }
+
+    /// A server that only restamps a resource keeps its content hash, with or without a `meta` of
+    /// its own; a tag still changes it (#305 review round 4).
+    #[test]
+    fn a_restamp_keeps_the_content_hash() {
+        let bare = json!({"resourceType": "FamilyMemberHistory", "id": "r", "status": "completed"});
+        let mut stamped = bare.clone();
+        stamped["meta"] = json!({"lastUpdated": "2026-01-01T00:00:00Z", "versionId": "7", "source": "#s"});
+        assert_eq!(content_sha256(&stamped), content_sha256(&bare));
+        let mut tagged = bare.clone();
+        tagged["meta"] = json!({"tag": [{"system": ancestors::FHIR_TAG, "code": "t"}]});
+        let mut tagged_stamped = tagged.clone();
+        tagged_stamped["meta"]["lastUpdated"] = json!("2026-01-01T00:00:00Z");
+        assert_eq!(content_sha256(&tagged_stamped), content_sha256(&tagged));
+        assert_ne!(content_sha256(&tagged), content_sha256(&bare));
+    }
 }

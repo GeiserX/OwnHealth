@@ -146,6 +146,22 @@ async fn open_items(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<Re
     .collect())
 }
 
+/// The kinds of every open review item of a document, family or not.
+async fn open_kinds(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<String>> {
+    Ok(review::list_items(
+        conn,
+        &ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        },
+    )
+    .await?
+    .into_iter()
+    .map(|i| i.kind)
+    .collect())
+}
+
 async fn one_item(conn: &mut PgConnection, doc: Uuid, kind: &str) -> anyhow::Result<ReviewItem> {
     let items = open_items(conn, doc).await?;
     let [item] = items.as_slice() else {
@@ -901,6 +917,73 @@ async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
     Ok(())
 }
 
+/// A conflict asks on every profile that shows the relative, not only on the one with the lowest
+/// id: an editor who reads the files through any of those profiles can decide, and deciding on one
+/// closes the others (#305 review round 4, finding 2).
+#[tokio::test]
+async fn a_conflict_asks_on_every_profile_that_shows_the_relative() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let mut docs = Vec::new();
+    for (slug, patient, died) in [
+        ("lucia", "synthetic-lucia", "1950"),
+        ("alex", "synthetic-alex-b", "1949"),
+    ] {
+        let (doc, _) = upload(&mut tx, &env, &fam, slug, Some(patient), &[Rel { died, ..TOMAS }]).await?;
+        let item = one_item(&mut tx, doc, intake::LINK).await?;
+        approve(&mut tx, &item, user, json!({"choices": {"death": "take"}})).await?;
+        docs.push(doc);
+    }
+    retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
+    let asked: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select id, profile_id from review_item where kind = 'family_conflict' and status = 'open'
+          order by profile_id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut on: Vec<Uuid> = asked.iter().filter_map(|(_, p)| *p).collect();
+    let mut want = vec![alex, lucia];
+    on.sort();
+    want.sort();
+    assert_eq!(on, want, "one item on each profile that shows the relative");
+
+    // a later file event asks nothing new while both items are open
+    let ancestor = the_shared(&mut tx, alex).await?.ancestor_id.expect("shared");
+    intake::flag_conflicts(&mut tx, fam.household_id, &[ancestor]).await?;
+    let open = "select count(*) from review_item where kind = 'family_conflict' and status = 'open'";
+    assert_eq!(count(&mut tx, open).await?, 2);
+
+    // deciding on Lucía's profile closes Alex's
+    let (decided, other) = if asked[0].1 == Some(lucia) {
+        (asked[0].0, asked[1].0)
+    } else {
+        (asked[1].0, asked[0].0)
+    };
+    let item = review::get_item(&mut tx, decided).await?.expect("conflict");
+    let preview = intake::preview_conflict(&mut tx, &item, user).await?;
+    let offered = preview["conflicts"][0]["values"][1].clone();
+    review::accept(
+        &mut tx,
+        decided,
+        user,
+        Some(&json!({"digest_seen": preview["digest"], "choices": {"death": {"value": offered}}})),
+    )
+    .await?;
+    let (status, reason): (String, Option<String>) =
+        sqlx::query_as("select status, decision_reason from review_item where id = $1")
+            .bind(other)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(
+        (status.as_str(), reason.as_deref()),
+        ("rejected", Some(intake::DECIDED_ELSEWHERE))
+    );
+    Ok(())
+}
+
 /// Finding 16 of the #305 review: a value typed in review holds up as a person's correction of
 /// the shared relative would. A death typed before the authored birth is refused, as the family
 /// editor refuses it; a death after it is kept.
@@ -1146,6 +1229,53 @@ async fn sensitive_upload(
     Ok((doc, summary))
 }
 
+/// A family list reads each shared relative's link and sensitivity in one snapshot with its facts
+/// (#305 review round 4): when the profile's only, sensitive file leaves between the statement that
+/// chose the links and the resolver's read, the relative never shows to a reader without sensitive
+/// access with the other profile's ordinary facts; the link went dormant, so it does not show.
+#[tokio::test]
+async fn a_list_never_pairs_a_link_it_chose_with_facts_read_after_its_file_left() -> R {
+    use ownhealth_core::testing::{arm, disarm, reached};
+    const POINT: &str = "family.list.selected";
+    let env = Env::new().await?;
+    let pool = env.db.pool.clone();
+    let mut c = pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    // Alex's only file of Tomás is sensitive; Lucía's file of him is not
+    let (secret, _) = sensitive_upload(&mut c, &env, &fam, "alex", "synthetic-alex", &[TOMAS]).await?;
+    let (plain, _) = upload(&mut c, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let link = one_item(&mut c, plain, intake::LINK).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    approve(&mut tx, &link, user, json!({})).await?;
+    tx.commit().await?;
+    assert_eq!(
+        family::list(&mut c, alex, true).await?.len(),
+        1,
+        "positive control: Alex holds him"
+    );
+    assert!(
+        family::list(&mut c, alex, false).await?.is_empty(),
+        "positive control: hidden without sensitive access"
+    );
+
+    let point = arm(POINT, alex);
+    let mut reader = pool.acquire().await?;
+    let mut read = tokio::spawn(async move { family::list(&mut reader, alex, false).await });
+    reached(POINT, alex, &point, &mut read, std::time::Duration::from_secs(60)).await?;
+    disarm(POINT, alex);
+    // between the statement that chose the links and the resolver, Alex's file leaves
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    retract_document_facts(&mut tx, secret, "synthetic withdrawal").await?;
+    tx.commit().await?;
+    point.resume.notify_one();
+    let shown = read.await??;
+    assert!(shown.is_empty(), "{shown:?}");
+    // control: the link is dormant now, for every reader
+    assert!(family::list(&mut c, alex, true).await?.is_empty());
+    Ok(())
+}
+
 /// An endpoint the profile unlinked answers as an unknown relative to a lookup, never as an older
 /// version of a known one: an MCP correction of it gets "unknown record", not "stale version" (#305
 /// review round 2, finding 8).
@@ -1204,10 +1334,11 @@ async fn a_link_that_comes_back_sensitive_mid_read_stays_hidden() -> R {
 
     let pause = ownhealth_core::testing::arm("family.hydrate.resolved", endpoint);
     let mut conn = pool.acquire().await?;
-    let read = tokio::spawn(async move {
+    let mut read = tokio::spawn(async move {
         family::gate::relative(&mut conn, &reader, endpoint, family::Cutoff::History(captured)).await
     });
-    pause.arrived.notified().await;
+    let limit = std::time::Duration::from_secs(60);
+    ownhealth_core::testing::reached("family.hydrate.resolved", endpoint, &pause, &mut read, limit).await?;
     // between the resolver's read and the link check, the owner approves the sensitive file
     let mut tx = pool.begin().await?;
     approve(&mut tx, &queued[0], owner, json!({})).await?;
@@ -1444,6 +1575,82 @@ async fn a_relative_of_a_patient_the_file_left_out_waits_for_review() -> R {
     Ok(())
 }
 
+/// A relative's `patient.reference` names a Patient only by exact match (#305 review round 4,
+/// findings 5 and 8): an absolute reference to another server's Patient with the same id is not
+/// the file's Patient, and a reference to a Patient a file without any Patient left out stays held
+/// after a person moves the file, because placement vouches for the file's person, not for one the
+/// file does not hold.
+#[tokio::test]
+async fn a_relative_names_its_patient_only_by_exact_reference_even_after_a_move() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
+
+    // another server's Patient with the profile Patient's id
+    let mut other_server = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    other_server["entry"][0]["fullUrl"] = json!(format!("{BASE}/Patient/subject"));
+    other_server["entry"][1]["resource"]["patient"]["reference"] =
+        json!("https://fhir.other.example/r4/Patient/subject");
+    let (doc, summary) = upload_file(&mut tx, &env, &fam, "alex", other_server.clone()).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    assert!(
+        shared_rows(&mut tx, alex).await?.is_empty(),
+        "another server's relative never shows"
+    );
+    assert_eq!(open_kinds(&mut tx, doc).await?, ["fhir_unmapped"]);
+
+    // control: the exact absolute reference binds
+    let exact = Rel {
+        id: "tomas-exact",
+        tag: Some("tomas-exact"),
+        ..TOMAS
+    };
+    let mut same_server = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[exact]).await?;
+    same_server["entry"][0]["fullUrl"] = json!(format!("{BASE}/Patient/subject"));
+    same_server["entry"][1]["resource"]["patient"]["reference"] = json!(format!("{BASE}/Patient/subject"));
+    let (_, summary) = upload_file(&mut tx, &env, &fam, "alex", same_server).await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+
+    // a file with no Patient whose relative names one it left out, moved to Lucía by a person
+    let absent = Rel {
+        id: "tomas-absent",
+        tag: Some("tomas-absent"),
+        ..TOMAS
+    };
+    let mut no_patient = bundle(&mut tx, &fam, "alex", None, &[absent]).await?;
+    no_patient["entry"].as_array_mut().expect("entries").remove(0);
+    no_patient["entry"][0]["resource"]["patient"]["reference"] = json!("Patient/absent");
+    let (doc, _) = upload_file(&mut tx, &env, &fam, "alex", no_patient).await?;
+    shared::lock_history(&mut tx, fam.household_id).await?;
+    intake::close(&mut tx, doc, "moved").await?;
+    retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
+    sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
+        .bind(lucia)
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, doc, Some(alex), Some(lucia)).await?;
+    intake::mark_placed(&mut tx, doc, lucia).await?;
+    let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+    assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+    assert!(
+        shared_rows(&mut tx, lucia).await?.is_empty(),
+        "placement never confirms a Patient the file does not hold"
+    );
+    let published: i64 = sqlx::query_scalar("select count(*) from family_publication where document_id = $1")
+        .bind(doc)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(published, 0, "the moved file publishes nothing");
+    let held = open_kinds(&mut tx, doc).await?;
+    assert!(
+        !held.is_empty() && held.iter().all(|k| k == "fhir_unmapped"),
+        "{held:?}"
+    );
+    Ok(())
+}
+
 /// A family approval takes its profile in the mode its writes need before it locks the file: while
 /// another transaction holds the profile `FOR SHARE` (a bulk review of the same file does), the
 /// approval waits holding nothing of the file, so the other transaction can still lock the
@@ -1489,7 +1696,8 @@ async fn a_family_approval_waits_for_its_profile_before_the_file() -> R {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(waiting, "positive control: the approval waits on B");
-    let doc_lock = sqlx::query("select id from document where id = $1 for share nowait")
+    // a conflicting lock: a share lock the approval took on the file would refuse it
+    let doc_lock = sqlx::query("select id from document where id = $1 for update nowait")
         .bind(doc)
         .execute(&mut *b)
         .await;
@@ -1526,13 +1734,13 @@ async fn a_file_tracked_while_its_retraction_locks_puts_the_head_first() -> R {
     let point = arm(POINT, doc);
     let mut a = pool.acquire().await?;
     let a_pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *a).await?;
-    let retraction = tokio::spawn(async move {
+    let mut retraction = tokio::spawn(async move {
         let mut tx = sqlx::Connection::begin(&mut *a).await?;
         lock_export_of(&mut tx, doc).await?;
         tx.rollback().await?;
         anyhow::Ok(())
     });
-    point.arrived.notified().await;
+    ownhealth_core::testing::reached(POINT, doc, &point, &mut retraction, std::time::Duration::from_secs(60)).await?;
     disarm(POINT, doc);
     // the first family import commits the file's placement meanwhile
     sqlx::query(
@@ -1561,6 +1769,22 @@ async fn a_file_tracked_while_its_retraction_locks_puts_the_head_first() -> R {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // the waiting retraction let go of what it held: B, holding the head, takes the profile and the
+    // file at once, which a retraction that took the head late, still holding both, would refuse
+    if waiting {
+        for (table, id) in [("profile", fam.profile("alex")), ("document", doc)] {
+            let free = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "select 1 from {table} where id = $1 for update nowait"
+            )))
+            .bind(id)
+            .execute(&mut *b)
+            .await;
+            assert!(
+                free.is_ok(),
+                "the waiting retraction still holds {table} {id}: {free:?}"
+            );
+        }
     }
     b.rollback().await?;
     retraction.await??;
@@ -1838,6 +2062,19 @@ async fn a_manual_link_wakes_a_dormant_file_endpoint() -> R {
     let (linked, _) = upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
     let link = one_item(&mut tx, linked, intake::LINK).await?;
     approve(&mut tx, &link, user, json!({})).await?;
+    // a person draws Tomás into Lucía's pedigree while the file endpoint shows
+    let endpoint = the_shared(&mut tx, lucia).await?.id;
+    let edge = family::EdgeIn {
+        profile_id: lucia,
+        from_member_id: endpoint,
+        to_member_id: None,
+        relationship: family::EDGE_PARENT_OF.into(),
+    };
+    let manual_src = SrcRef::New(SrcIn {
+        profile_id: Some(lucia),
+        ..SrcIn::new("manual")
+    });
+    family::add_edge(&mut tx, &edge, &manual_src, "person", None).await?;
     retract_document_facts(&mut tx, linked, "synthetic withdrawal").await?;
     assert!(
         shared_rows(&mut tx, lucia).await?.is_empty(),
@@ -1853,6 +2090,62 @@ async fn a_manual_link_wakes_a_dormant_file_endpoint() -> R {
     let rows = shared_rows(&mut tx, lucia).await?;
     assert_eq!(rows.len(), 1, "the link shows on Lucía");
     assert_eq!(rows[0].ancestor_id, source.ancestor_id);
+    // the edge follows the relative to its manual link (#305 review round 4)
+    let edges: Vec<Uuid> =
+        sqlx::query_scalar("select from_member_id from family_edge where profile_id = $1 and status = 'current'")
+            .bind(lucia)
+            .fetch_all(&mut *tx)
+            .await?;
+    assert_eq!(edges, [rows[0].id], "the pedigree edge points at the visible relative");
+    Ok(())
+}
+
+/// A manual link that replaces a dormant file endpoint shows in a read of the history from the
+/// version it was made at, not across the time no file supported the endpoint; a read from the
+/// time the file still did shows the link (#305 review round 4).
+#[tokio::test]
+async fn a_manual_link_on_a_dormant_endpoint_does_not_show_in_the_gap_before_it() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+    upload(&mut c, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let (linked, _) = upload(&mut c, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let link = one_item(&mut c, linked, intake::LINK).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    approve(&mut tx, &link, user, json!({})).await?;
+    tx.commit().await?;
+    let shown = shared::capture(&mut c, fam.household_id).await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    retract_document_facts(&mut tx, linked, "synthetic withdrawal").await?;
+    tx.commit().await?;
+    let gap = shared::capture(&mut c, fam.household_id).await?;
+    assert!(
+        gap.version > shown.version,
+        "positive control: the retraction is a later version"
+    );
+
+    let source = the_shared(&mut c, alex).await?;
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(lucia),
+        ..SrcIn::new("manual")
+    });
+    ancestors::link_descendant(&mut c, &source, lucia, "GGRFTH", false, user, &src).await?;
+    let manual = the_shared(&mut c, lucia).await?.id;
+    let after = shared::capture(&mut c, fam.household_id).await?;
+    assert!(
+        shared::link_visible_at(&mut c, manual, shown).await?,
+        "the file showed it then"
+    );
+    assert!(
+        !shared::link_visible_at(&mut c, manual, gap).await?,
+        "no file and no person showed it in the gap"
+    );
+    assert!(
+        shared::link_visible_at(&mut c, manual, after).await?,
+        "the person's link shows it"
+    );
     Ok(())
 }
 

@@ -4378,7 +4378,8 @@ async fn a_family_item_shows_only_what_its_reviewer_may_read() -> R {
 
     // Lucía's own file is sensitive: the item shows to Sam nowhere
     make_sensitive(&a, v2).await?;
-    let (_, list) = send(&a, "sam", "GET", "/review?profile=lucia", None).await?;
+    let (status, list) = send(&a, "sam", "GET", "/review?profile=lucia", None).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
     assert!(!list.to_string().contains(&item.to_string()), "{list}");
     let (status, _) = send(&a, "sam", "GET", &format!("/review/{item}"), None).await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -4469,6 +4470,70 @@ async fn a_file_move_waits_for_the_history_head_before_its_other_locks() -> R {
     Ok(())
 }
 
+/// A file move checks the shared relatives the file fed for conflicts, as a retraction does: when
+/// the moved file held the value a reviewer chose, the values left behind disagree, and a conflict
+/// asks someone to choose again (#305 review round 4, finding 3).
+#[tokio::test]
+async fn a_file_move_asks_about_the_conflict_it_leaves_behind() -> R {
+    use ownhealth_core::family::intake;
+    use ownhealth_core::review;
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let (alex, lucia, user) = (
+        a.family.profile("alex"),
+        a.family.profile("lucia"),
+        a.family.user("alex"),
+    );
+    // three servers' records of Tomás with three death years; the reviewer takes each newcomer's
+    let tomas = |server: &str, died: &str| {
+        json!({"fullUrl": format!("https://fhir.{server}.example/r4/FamilyMemberHistory/tomas"), "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}})
+    };
+    upload_relatives(&a, alex, vec![tomas("one", "1951")]).await?;
+    let mut c = a.db.pool.acquire().await?;
+    let mut decided = None;
+    for (profile, server, died) in [(lucia, "two", "1950"), (alex, "three", "1949")] {
+        let doc = upload_relatives(&a, profile, vec![tomas(server, died)]).await?;
+        let id: Uuid = sqlx::query_scalar(
+            "select id from review_item where document_id = $1 and kind = 'family_link' and status = 'open'",
+        )
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+        let item = review::get_item(&mut c, id).await?.expect("link item");
+        let digest = intake::preview(&mut c, &item, user, None).await?["digest"].clone();
+        review::accept(
+            &mut c,
+            id,
+            user,
+            Some(&json!({"digest_seen": digest, "choices": {"death": "take"}})),
+        )
+        .await?;
+        decided = Some(doc);
+    }
+    let decided = decided.expect("the deciding file");
+    let conflicts = "select count(*) from review_item where kind = 'family_conflict' and status = 'open'";
+    let before: i64 = sqlx::query_scalar(conflicts).fetch_one(&mut *c).await?;
+    assert_eq!(before, 0, "positive control: the chosen value settles the relative");
+
+    // the file that decided moves to Lucía; its re-import has not run yet
+    let (status, body) = send(
+        &a,
+        "alex",
+        "POST",
+        &format!("/documents/{decided}/assign"),
+        Some(json!({"profile": "lucia"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after: i64 = sqlx::query_scalar(conflicts).fetch_one(&mut *c).await?;
+    assert!(after > 0, "1951 and 1950 disagree and nobody chose between them");
+    Ok(())
+}
+
 /// Round 3 of the #305 review, finding 4: a move that found its file untracked and took no history
 /// head starts over with the head first when a first family import adds the file's placements
 /// before the move holds its locks. It lets go of the profiles and the file and waits on the head
@@ -4492,11 +4557,11 @@ async fn a_file_tracked_while_its_move_locks_puts_the_head_first() -> R {
     let point = arm(POINT, doc);
     let rt = a.rt.clone();
     let uri = format!("/documents/{doc}/assign");
-    let mover =
+    let mut mover =
         tokio::spawn(
             async move { send_with_secret(rt, secret, "POST", &uri, Some(json!({"profile": "lucia"}))).await },
         );
-    point.arrived.notified().await;
+    ownhealth_core::testing::reached(POINT, doc, &point, &mut mover, std::time::Duration::from_secs(60)).await?;
     disarm(POINT, doc);
     // the first family import commits the file's placement meanwhile
     sqlx::query(
