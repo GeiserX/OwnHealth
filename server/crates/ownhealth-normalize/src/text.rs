@@ -912,16 +912,28 @@ mod tests {
     fn a_text_result_is_judged_on_the_code_its_columns_read_as() {
         use rust_decimal::Decimal;
         // a known stored code, in any spelling, is that result
-        assert_eq!(judged_text_code(Some("negative"), None, Some("Neg")).as_deref(), Some("negative"));
-        assert_eq!(judged_text_code(Some("Negativo"), None, None).as_deref(), Some("negative"));
+        assert_eq!(
+            judged_text_code(Some("negative"), None, Some("Neg")).as_deref(),
+            Some("negative")
+        );
+        assert_eq!(
+            judged_text_code(Some("Negativo"), None, None).as_deref(),
+            Some("negative")
+        );
         // no code (a FHIR valueString) or a code that is not a result word: the printed text decides
-        assert_eq!(judged_text_code(None, None, Some("Negative")).as_deref(), Some("negative"));
+        assert_eq!(
+            judged_text_code(None, None, Some("Negative")).as_deref(),
+            Some("negative")
+        );
         assert_eq!(
             judged_text_code(Some("260385009"), None, Some("Negative")).as_deref(),
             Some("negative")
         );
         // nothing reads as a result: the stored code stays as it is
-        assert_eq!(judged_text_code(Some("x-code"), None, Some("see note")).as_deref(), Some("x-code"));
+        assert_eq!(
+            judged_text_code(Some("x-code"), None, Some("see note")).as_deref(),
+            Some("x-code")
+        );
         assert_eq!(judged_text_code(None, None, Some("see note")), None);
         // a number is never judged by a text code
         assert_eq!(judged_text_code(None, Some(Decimal::from(5)), Some("Negative")), None);

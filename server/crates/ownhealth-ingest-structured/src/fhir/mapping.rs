@@ -2027,7 +2027,10 @@ mod tests {
             Some((EffectivePrecision::Exact, "2026-12-07".into()))
         );
         assert_eq!(t("2026-12-07"), Some((EffectivePrecision::Date, "2026-12-07".into())));
-        assert_eq!(t("2026-12"), Some((EffectivePrecision::Unspecified, "2026-12-01".into())));
+        assert_eq!(
+            t("2026-12"),
+            Some((EffectivePrecision::Unspecified, "2026-12-01".into()))
+        );
         assert_eq!(t("2026"), Some((EffectivePrecision::Unspecified, "2026-01-01".into())));
         assert_eq!(t("2026-12-07T00:30:00"), None);
         let Mapped::Observations(rows) = observation(&json!({

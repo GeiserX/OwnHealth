@@ -276,7 +276,13 @@ async fn normalize_with_previous(
             )
         }
         (None, Some(rc)) => (
-            RangeInput::received(printed_range, rc.ref_low, rc.ref_high, pv.value, rc.printed_unit.as_deref()),
+            RangeInput::received(
+                printed_range,
+                rc.ref_low,
+                rc.ref_high,
+                pv.value,
+                rc.printed_unit.as_deref(),
+            ),
             row.lang,
         ),
         (None, None) => (RangeInput::fresh(printed_range, pv.value, row.printed_unit), row.lang),

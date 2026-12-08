@@ -44,9 +44,9 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, ResolvedRange, add_alias, age_at, has_fhir_bounds, known_sex,
-    normalize_correction, normalize_pdf_row, normalize_received_row, normalize_row, range_language, rederive, register, report_provider,
-    resolve_stored_range,
+    AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, ResolvedRange, add_alias, age_at, has_fhir_bounds,
+    known_sex, normalize_correction, normalize_pdf_row, normalize_received_row, normalize_row, range_language,
+    rederive, register, report_provider, resolve_stored_range,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";

@@ -3964,7 +3964,11 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
         );
         for (writer, row) in &ingested {
             let after = current(name(writer, true)).await?;
-            assert_eq!(after.id, row.id, "{} fhir {writer}: rederive superseded the imported row", tc.label);
+            assert_eq!(
+                after.id, row.id,
+                "{} fhir {writer}: rederive superseded the imported row",
+                tc.label
+            );
         }
 
         // Each writer's row is read right after that writer stores it: nothing else has touched it.
@@ -4029,7 +4033,14 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             .await?;
             let structured_warned = warned(&structured.warnings);
             let row = current(name("structured", received)).await?;
-            written.push((name("structured", received), "structured", old, row, structured_warned, want));
+            written.push((
+                name("structured", received),
+                "structured",
+                old,
+                row,
+                structured_warned,
+                want,
+            ));
 
             // the MCP tools as they ship: `propose_change`, accepted from the review queue
             let old = current(name("mcp", received)).await?;
@@ -4073,7 +4084,11 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
                 Some(d) => d.parse::<NaiveDate>()?,
                 None => old.local_date(),
             };
-            assert_eq!(row.local_date(), date, "{label} {writer}: stored on the date it was given");
+            assert_eq!(
+                row.local_date(),
+                date,
+                "{label} {writer}: stored on the date it was given"
+            );
             assert_eq!(Judged::of(row, *range_warning), **want, "{label} {writer}");
         }
 

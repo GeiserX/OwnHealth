@@ -310,9 +310,7 @@ fn payload_timing(payload: &Value, obs: &ObservationIn, instant_edited: bool) ->
         .and_then(Value::as_str)
         .and_then(|d| d.parse::<chrono::NaiveDate>().ok());
     match (precision, date) {
-        (EffectivePrecision::Date, Some(date)) if !instant_edited => {
-            EffectiveTiming::date_only(obs.effective_at, date)
-        }
+        (EffectivePrecision::Date, Some(date)) if !instant_edited => EffectiveTiming::date_only(obs.effective_at, date),
         (precision, _) => EffectiveTiming::new(obs.effective_at, precision),
     }
 }

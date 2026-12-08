@@ -2156,7 +2156,10 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
         received_text.outcome(),
         ownhealth_normalize::RangeOutcome::TextBand { .. }
     ));
-    assert_eq!(received_text.range().and_then(|r| r.text_code.as_deref()), Some("negative"));
+    assert_eq!(
+        received_text.range().and_then(|r| r.text_code.as_deref()),
+        Some("negative")
+    );
     assert_eq!(
         (received_text.ref_low(), received_text.ref_high()),
         (None, Some(Decimal::from(40)))
@@ -2337,7 +2340,10 @@ async fn parsed_titre_rejects_incompatible_unit_and_accepts_unitless() -> R {
             );
         }
         if !fails && printed == "1/160" {
-            assert!(checks.iter().all(|c| c.ok), "{printed} in {unit:?} stays valid: {checks:?}");
+            assert!(
+                checks.iter().all(|c| c.ok),
+                "{printed} in {unit:?} stays valid: {checks:?}"
+            );
         }
     }
     Ok(())
@@ -2409,11 +2415,7 @@ async fn a_cleared_unit_never_repicks_a_cutoff_on_another_scale() -> R {
     assert_eq!(cleared.ref_applies(), Some(json!({"age_max": 17})));
 
     // unit kept at 18: same reading, so the adult band re-picks at 2234
-    let kept = resolve_stored_range(
-        &RangeInput::replacing(&row, false, value, Some("/uL")),
-        "es",
-        &aged(18),
-    )?;
+    let kept = resolve_stored_range(&RangeInput::replacing(&row, false, value, Some("/uL")), "es", &aged(18))?;
     assert!(matches!(kept.outcome(), RangeOutcome::Band(_)), "{:?}", kept.outcome());
     assert_eq!(kept.ref_high(), Some(Decimal::from(2234)));
     assert_eq!(kept.ref_applies(), Some(json!({"age_min": 18})));
@@ -2427,7 +2429,11 @@ async fn a_cleared_unit_never_repicks_a_cutoff_on_another_scale() -> R {
     let mut stored = row.clone();
     stored.printed_unit = None;
     let again = resolve_stored_range(&RangeInput::stored(&stored, false), "es", &aged(18))?;
-    assert!(matches!(again.outcome(), RangeOutcome::KeptStored(_)), "{:?}", again.outcome());
+    assert!(
+        matches!(again.outcome(), RangeOutcome::KeptStored(_)),
+        "{:?}",
+        again.outcome()
+    );
     assert_eq!(again.ref_high(), Some(Decimal::from(1234)));
     Ok(())
 }
