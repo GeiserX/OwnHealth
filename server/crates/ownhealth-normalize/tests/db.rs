@@ -2281,84 +2281,52 @@ async fn rederive_keeps_titre_flag_and_applies_when_birth_date_removed() -> R {
 async fn parsed_titre_rejects_incompatible_unit_and_accepts_unitless() -> R {
     use ownhealth_normalize::{DeriveIn, derive};
 
-    let (_d_bad, _r_bad, checks_bad) = derive(
-        None,
-        &DeriveIn {
-            printed_name: "ANA",
-            printed_unit: Some("mg/dL"),
-            value: None,
-            comparator: None,
-            text_code: None,
-            printed_value: Some("1/160"),
-            range: None,
-            printed_flag: None,
-            lang: "en",
-            specimen: None,
-            method: None,
-            provider: None,
-            loinc: Some("5048-4"),
-            household_id: None,
-        },
-    )
-    .await?;
-    assert!(
-        checks_bad
+    // (printed value, printed unit, unit check fails): an annotated titre is a titre for the unit
+    // check too, a substance fraction is never a titre unit, and a placeholder cell is no unit
+    let cases = [
+        ("1/160", Some("mg/dL"), true),
+        ("1/320 (AC-4)", Some("mg/dL"), true),
+        ("1/160", Some("mmol/mol"), true),
+        ("1/320 (AC-4)", Some("mmol/mol"), true),
+        ("1/160", None, false),
+        ("1/160", Some("-"), false),
+        ("1/320 (AC-4)", None, false),
+        ("1/320 (AC-4)", Some("-"), false),
+    ];
+    for (printed, unit, fails) in cases {
+        let (_d, _r, checks) = derive(
+            None,
+            &DeriveIn {
+                printed_name: "ANA",
+                printed_unit: unit,
+                value: None,
+                comparator: None,
+                text_code: None,
+                printed_value: Some(printed),
+                range: None,
+                printed_flag: None,
+                lang: "en",
+                specimen: None,
+                method: None,
+                provider: None,
+                loinc: Some("5048-4"),
+                household_id: None,
+            },
+        )
+        .await?;
+        let mismatch = checks
             .iter()
-            .any(|c| !c.ok && c.reason.as_deref() == Some("unit_dimension_mismatch")),
-        "parsed titre with mg/dL must fail unit_dimension_mismatch: {checks_bad:?}"
-    );
-
-    // mmol/mol has no dimension either, but a substance fraction is never a titre unit
-    let (_d_frac, _r_frac, checks_frac) = derive(
-        None,
-        &DeriveIn {
-            printed_name: "ANA",
-            printed_unit: Some("mmol/mol"),
-            value: None,
-            comparator: None,
-            text_code: None,
-            printed_value: Some("1/160"),
-            range: None,
-            printed_flag: None,
-            lang: "en",
-            specimen: None,
-            method: None,
-            provider: None,
-            loinc: Some("5048-4"),
-            household_id: None,
-        },
-    )
-    .await?;
-    assert!(
-        checks_frac
-            .iter()
-            .any(|c| !c.ok && c.reason.as_deref() == Some("unit_dimension_mismatch")),
-        "parsed titre with mmol/mol must fail unit_dimension_mismatch: {checks_frac:?}"
-    );
-
-    let (_d_ok, _r_ok, checks_ok) = derive(
-        None,
-        &DeriveIn {
-            printed_name: "ANA",
-            printed_unit: None,
-            value: None,
-            comparator: None,
-            text_code: None,
-            printed_value: Some("1/160"),
-            range: None,
-            printed_flag: None,
-            lang: "en",
-            specimen: None,
-            method: None,
-            provider: None,
-            loinc: Some("5048-4"),
-            household_id: None,
-        },
-    )
-    .await?;
-    assert!(
-        checks_ok.iter().all(|c| c.ok),
-        "unitless parsed titre must stay valid: {checks_ok:?}"
-    );
+            .any(|c| !c.ok && c.reason.as_deref() == Some("unit_dimension_mismatch"));
+        assert_eq!(mismatch, fails, "{printed} in {unit:?}: {checks:?}");
+        if !fails {
+            assert!(
+                checks.iter().any(|c| c.ok && c.name == "unit_dimension"),
+                "{printed} in {unit:?} is checked and passes: {checks:?}"
+            );
+        }
+        if !fails && printed == "1/160" {
+            assert!(checks.iter().all(|c| c.ok), "{printed} in {unit:?} stays valid: {checks:?}");
+        }
+    }
     Ok(())
 }

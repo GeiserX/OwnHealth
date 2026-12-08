@@ -589,7 +589,7 @@ async fn derive_measurement(
     }
     let ucum = resolve::effective_unit(&res.alias_group, printed_ucum.as_deref(), c);
     let quantitative = c.is_none_or(|c| matches!(c.scale.as_str(), "Qn" | "SemiQn"));
-    let titre_result = x.value.is_none() && x.printed_value.is_some_and(|v| parse_titre(v).is_some());
+    let titre_result = x.value.is_none() && x.printed_value.is_some_and(|v| text::printed_titre(v).is_some());
     if let Some(c) = c
         && quantitative
         && (x.value.is_some() || titre_result)
@@ -598,7 +598,8 @@ async fn derive_measurement(
             || if x.value.is_some() {
                 ucum.is_none()
             } else {
-                non_empty(x.printed_unit).is_some() && printed_ucum.is_none()
+                // a titre takes no unit: a placeholder (`-`) is no unit, a real unit we cannot read is
+                !units::is_absent_unit(x.printed_unit) && printed_ucum.is_none()
             };
         if bad_unit {
             let what = match non_empty(x.printed_unit) {

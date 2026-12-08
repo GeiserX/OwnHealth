@@ -454,12 +454,21 @@ pub fn fold_unit(printed: &str) -> String {
     WHITESPACE.replace_all(&s, "").into_owned()
 }
 
+/// True when a unit cell prints no unit: blank, or a placeholder such as `-`, `--` or `.`. A row
+/// with such a cell has no unit, which is not the same as a unit we cannot read.
+pub fn is_absent_unit(printed: Option<&str>) -> bool {
+    printed.is_none_or(|p| {
+        let s = fold_unit(p);
+        s.is_empty() || matches!(s.as_str(), "-" | "--" | ".")
+    })
+}
+
 /// The UCUM code for a unit as printed, or None when we cannot read it.
 pub fn to_ucum(printed: Option<&str>) -> Option<String> {
-    let s = fold_unit(printed?);
-    if s.is_empty() || matches!(s.as_str(), "-" | "--" | ".") {
+    if is_absent_unit(printed) {
         return None;
     }
+    let s = fold_unit(printed?);
     if let Some(c) = cased(&s) {
         return Some(c.into());
     }

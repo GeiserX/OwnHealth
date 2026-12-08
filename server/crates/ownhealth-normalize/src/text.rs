@@ -78,6 +78,14 @@ fn unannotated_result(printed: &str) -> &str {
     annotated_result(printed).map_or(printed, |(base, _)| base)
 }
 
+/// The titre a printed result reads as, with any recognized annotation after it (`1/320 (AC-4)`)
+/// and a flag tail removed: value parsing and unit checks read a titre through this one rule.
+pub fn printed_titre(printed: &str) -> Option<ParsedTitre> {
+    let folded = fold(printed);
+    let unflagged = FLAG_TAIL.replace_all(&folded, "");
+    parse_titre(unannotated_result(unflagged.trim()))
+}
+
 /// Printed results that carry information beyond a bare qualitative code.
 pub(crate) fn is_literal_result(printed: &str) -> bool {
     let folded = fold(printed);

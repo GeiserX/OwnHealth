@@ -208,7 +208,7 @@ async fn normalize_with_previous(
     };
     let mut checks: Vec<Check> = Vec::new();
     let value_is_range = looks_like_range(row.printed_value);
-    let is_titre = crate::text::parse_titre(row.printed_value).is_some();
+    let is_titre = crate::text::printed_titre(row.printed_value).is_some();
     if let Some(reason) = &pv.reason
         && (!pdf || !value_is_range)
     {
