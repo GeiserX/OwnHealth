@@ -1710,3 +1710,45 @@ async fn the_same_file_sent_again_in_another_zone_before_its_job_runs_is_read_in
     assert!(ids[0].is_some() && ids[1].is_some() && ids[2].is_none(), "{ids:?}");
     Ok(())
 }
+
+/// A run queued for a profile the export has left locks the export's row alone, never the exports it
+/// would have as peers on the new owner: a deletion of the new owner holds that profile and locks its
+/// documents, and a peer lock taken without the profile first could wait for it while the deletion waits
+/// for this run's row. Here a deletion holds Alex's own export, the moved export's peer now: the run for
+/// Lucía answers "moved" without waiting for it.
+#[tokio::test]
+async fn a_run_for_a_profile_the_export_left_takes_no_peer_lock() -> R {
+    let env = Env::new().await?;
+    let (lucia, alex) = (env.fam.profile("lucia"), env.fam.profile("alex"));
+    let (_, a) = upload(&env, "lucia", "a.csv", &clarity_at(&every_5("2026-11-14", 11, 12))).await?;
+    assert_eq!(job(&env, a).await?.0, "done");
+    let (_, b) = upload(&env, "alex", "b.csv", &clarity_at(&every_5("2026-11-15", 11, 12))).await?;
+    assert_eq!(job(&env, b).await?.0, "done");
+    let named = |name: &'static str| {
+        sqlx::query_scalar::<_, Uuid>("select id from document where filename = $1")
+            .bind(name)
+            .fetch_one(&env.db.pool)
+    };
+    let (moved, peer) = (named("a.csv").await?, named("b.csv").await?);
+    // the export moved on to Alex, where her own export is its peer
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(alex)
+        .bind(moved)
+        .execute(&env.db.pool)
+        .await?;
+    // a deletion of Alex holds her export's row
+    let mut deleting = env.db.pool.begin().await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(peer)
+        .execute(&mut *deleting)
+        .await?;
+    let mut tx = env.db.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '3s'").execute(&mut *tx).await?;
+    let done = cgm_csv::import_cgm_csv_again(&mut tx, &env.blobs, moved, None, None, Some(lucia)).await;
+    tx.rollback().await?;
+    deleting.rollback().await?;
+    let (summary, _) =
+        done.map_err(|e| anyhow::anyhow!("the run for the profile the export left waited for a peer: {e:?}"))?;
+    assert_eq!(summary.reasons.get("moved"), Some(&1));
+    Ok(())
+}

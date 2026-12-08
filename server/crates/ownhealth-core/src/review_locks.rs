@@ -505,7 +505,9 @@ impl LockPlan for ImagingUpload {
 
 /// An export's import: its owner and the owner's export key of `kind`, the document, and its peers (the
 /// other active exports of its kind on the profile, which the import may queue again). A run queued for
-/// a profile the export has left takes no profile lock: it reads the row and stops.
+/// a profile the export has left takes no profile lock and no peer: it locks the export's row alone,
+/// reads it and stops. Without the profile first, a peer lock could wait for a deletion of the new
+/// owner, which holds that profile and waits for this run's row.
 struct ExportImport<'k> {
     id: Uuid,
     kind: &'k str,
@@ -521,14 +523,20 @@ impl LockPlan for ExportImport<'_> {
                 return Ok(None);
             };
             let mut set = LockSet::new();
-            if let Some(owner) = owner.filter(|owner| self.queued_for.is_none_or(|p| p == *owner)) {
+            let current = owner.filter(|owner| self.queued_for.is_none_or(|p| p == *owner));
+            if let Some(owner) = current {
                 set.profile(owner, RowMode::Share).export(owner, self.kind);
             }
             set.document(self.id, RowMode::NoKeyUpdate);
-            let peers: BTreeSet<Uuid> = crate::documents::export_peers(conn, &[self.id])
-                .await?
-                .into_iter()
-                .collect();
+            let stale = current.is_none() && self.queued_for.is_some();
+            let peers: BTreeSet<Uuid> = if stale {
+                BTreeSet::new()
+            } else {
+                crate::documents::export_peers(conn, &[self.id])
+                    .await?
+                    .into_iter()
+                    .collect()
+            };
             for &peer in &peers {
                 set.document(peer, RowMode::NoKeyUpdate);
             }
