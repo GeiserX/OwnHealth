@@ -69,6 +69,12 @@
 	}
 	$effect(load);
 
+	// the list's status words come from the dashboard; a failed load is retried on its own
+	function loadDashboard() {
+		const slug = profile?.slug;
+		if (slug) dash.run(() => getDashboard(slug, i18n.lang), slug);
+	}
+
 	// List rows: latest value per alias group, newest first.
 	const groups = $derived.by(() => {
 		const by = new Map<string, { latest: ObservationOut; n: number }>();
@@ -263,6 +269,10 @@
 		{:else if !groups.length}
 			<div class="empty">{t('h1_bio_none')}</div>
 		{:else}
+			{#if !dash.data && dash.error}
+				<!-- the statuses did not arrive: say so and offer the retry, never show the rows as Unassessed -->
+				<NotReady error={dash.error} onretry={loadDashboard} />
+			{/if}
 			<div class="tscroll">
 			<table class="t nw bml">
 				<thead><tr><th>{t('h1_th_name')}</th><th>{t('h1_th_latest')}</th><th>{t('h1_th_status')}</th><th class="ph-hide">{t('h1_th_printed')}</th><th>{t('h1_th_date')}</th><th>{t('h1_th_lab')}</th><th style="text-align:right">{t('h1_th_n')}</th><th>{t('h1_th_source')}</th></tr></thead>
@@ -276,6 +286,8 @@
 							<td>
 								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} hasData={true} />
 								{:else if g.latest.interpretation}<span class="flag" style={ABN.has(g.latest.interpretation) ? `color:${C.out};border-color:${C.out}` : g.latest.interpretation === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{g.latest.interpretation}</span>
+								{:else if !dash.data && dash.loading}<span class="dim" role="status">{t('loading')}</span>
+								{:else if !dash.data && dash.error}<span class="dim" title={t('h1_na')}>?</span>
 								{:else}<StatusChip status="nodata" hasData={true} />{/if}
 							</td>
 							<td class="mono muted ph-hide">{g.latest.printed.name}</td>

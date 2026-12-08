@@ -39,7 +39,13 @@ test('StatusChip, overview, biomarkers, and DrugCheckCard route marker status th
 	assert.doesNotMatch(bio, /\{:else if last\.value != null\}<StatusChip status="nodata"/);
 	// The list follows the same rule: a row whose marker is not among the capped dashboard rows reads
 	// its flag, else Unassessed, never a dash, so the list and the detail page agree.
-	assert.match(bio, /\{:else if g\.latest\.interpretation\}<span class="flag"[^\n]*?<\/span>\s*\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/);
+	// Unassessed only once the dashboard answered: while it loads the row says so, and when it failed
+	// the row shows no status word and the list offers the retry.
+	assert.match(
+		bio,
+		/\{:else if g\.latest\.interpretation\}<span class="flag"[^\n]*?<\/span>\s*\{:else if !dash\.data && dash\.loading\}[^\n]*\{t\('loading'\)\}[^\n]*\s*\{:else if !dash\.data && dash\.error\}[^\n]*\s*\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/
+	);
+	assert.match(bio, /\{#if !dash\.data && dash\.error\}\s*<!--[^>]*-->\s*<NotReady error=\{dash\.error\} onretry=\{loadDashboard\} \/>/);
 	assert.doesNotMatch(bio, /<span class="dim">—<\/span>\{\/if\}\s*<\/td>\s*<td class="mono muted ph-hide">/);
 
 	const drug = read('../src/lib/components/DrugCheckCard.svelte');
