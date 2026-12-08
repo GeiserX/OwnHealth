@@ -276,8 +276,15 @@ async fn clear<'a>(conn: &mut PgConnection, principal: &Principal, item: &'a Rev
         {
             return Err(no_item());
         }
-    } else {
-        check(conn, principal, Some(item.clone()), ReviewAccess::Accept).await?;
+    } else if check(conn, principal, Some(item.clone()), ReviewAccess::Accept)
+        .await
+        .is_err()
+    {
+        // the check reads files a writer may hold and change, and `item` is from before it waited:
+        // a writer that committed meanwhile (an approval of the same item) leaves a mix of before
+        // and after, so the answer comes from the item as it is now
+        let now = review::get_item(&mut *conn, item.id).await?;
+        check(conn, principal, now, ReviewAccess::Accept).await?;
     }
     Ok(review::Cleared::checked(item))
 }
