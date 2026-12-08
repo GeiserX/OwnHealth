@@ -1663,7 +1663,7 @@ async fn a_hand_correction_reads_a_stored_bound_like_rederive() -> R {
 }
 
 #[tokio::test]
-async fn a_hand_correction_that_clears_the_unit_reads_the_bound_like_rederive() -> R {
+async fn a_hand_correction_that_clears_the_unit_is_unassessed_like_rederive() -> R {
     use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
     use ownhealth_core::provenance::{SrcIn, SrcRef};
 
@@ -1704,7 +1704,8 @@ async fn a_hand_correction_that_clears_the_unit_reads_the_bound_like_rederive() 
         CommitOptions::new("import"),
     )
     .await?;
-    // no unit in the correction: the stored bound keeps the operator rederive gives it
+    // no unit in the correction: the received `/uL` bound stays stored but judges no value without
+    // a unit, as rederive reads it; restoring `/uL` judges it again, with its printed operator
     let (status, body) = post(
         &a,
         "alex",
@@ -1719,7 +1720,26 @@ async fn a_hand_correction_that_clears_the_unit_reads_the_bound_like_rederive() 
     let id = serde_json::from_value(body["id"].clone())?;
     let corrected = get_observation(&mut conn, id).await?.expect("HTTP correction");
     assert_eq!(corrected.printed_unit, None);
-    assert_eq!(corrected.interpretation.as_deref(), Some("H"));
+    assert_eq!(corrected.ref_high, Some(rust_decimal::Decimal::from(1234)));
+    assert_eq!(corrected.interpretation, None);
+    let mut tx = a.rt.pool.begin().await?;
+    assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile_id), None).await?, 0);
+    tx.commit().await?;
+    let (status, body) = post(
+        &a,
+        "alex",
+        "/profiles/alex/manual-observations",
+        json!({
+            "name": "Synthetic count", "value": "1234", "unit": "/uL", "date": "2026-03-01",
+            "corrects": corrected.id, "reason": "Synthetic correction"
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = serde_json::from_value(body["id"].clone())?;
+    let restored = get_observation(&mut conn, id).await?.expect("HTTP correction");
+    // "<1.234" excludes its bound, so 1234 is high
+    assert_eq!(restored.interpretation.as_deref(), Some("H"));
     let mut tx = a.rt.pool.begin().await?;
     assert_eq!(ownhealth_normalize::rederive(&mut tx, Some(profile_id), None).await?, 0);
     Ok(())
@@ -2834,6 +2854,7 @@ async fn lone_value_after_unconvertible_earlier_value_is_unassessed_on_both() ->
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: Some("2345-7".into()),
             alias_group: "glucose".into(),
@@ -2975,6 +2996,7 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_c3".into(),
@@ -2995,7 +3017,8 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
     )
     .await?;
 
-    // Case 4 (#256): Spanish row, value 1234, unit /uL, stored high 1234, range "<1.234; <=2.234", unit cleared.
+    // Case 4 (#256): row with no report, value 1234, unit /uL, stored high 1234, range "<1.234; <=2.234",
+    // unit cleared: the range reads the same with no unit, so the row is unassessed.
     let c4 = commit_observation(
         &mut conn,
         &ObservationIn {
@@ -3015,6 +3038,7 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             ref_low: None,
             ref_high: Some(Decimal::from(1234)),
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_c4".into(),
@@ -3055,6 +3079,7 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_c5".into(),
@@ -3095,6 +3120,7 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             ref_low: None,
             ref_high: Some(Decimal::from(40)),
             ref_applies: Some(json!({"age_max": 17})),
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_c7".into(),
@@ -3115,7 +3141,7 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
     )
     .await?;
 
-    // Case 8 (Finding 1): Spanish sex-banded row with /uL cleared must keep stored scale & N flag.
+    // Case 8 (Finding 1): Spanish sex-banded row with /uL cleared: read again with no unit.
     let c8 = commit_observation(
         &mut conn,
         &ObservationIn {
@@ -3135,6 +3161,7 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             ref_low: None,
             ref_high: Some(Decimal::from(1234)),
             ref_applies: Some(json!({"sex": "male"})),
+            ref_basis: None,
             specimen: None,
             loinc: Some("6690-2".into()),
             alias_group: "wbc".into(),
@@ -3175,6 +3202,7 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             ref_low: Some(Decimal::from(20)),
             ref_high: Some(Decimal::from(50)),
             ref_applies: Some(json!({"age_max": 17})),
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_c9".into(),
@@ -3300,14 +3328,16 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             want_applies: None,
         },
         Case {
-            label: "c4_es_clear_unit_keeps_strict_op",
+            // no report, so the range reads as English: `<1.234` reads the same with or without
+            // `/uL`, so it gives no reading in the new unit and the row is unassessed
+            label: "c4_clear_unit_is_unassessed",
             id: c4.id,
             name: "Synthetic c4",
             value: "1234",
             unit: None,
             date: "2026-03-01",
-            want_flag: Some("H"),
-            want_high: Some("1234"),
+            want_flag: None,
+            want_high: None,
             want_applies: None,
         },
         Case {
@@ -3322,14 +3352,15 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             want_applies: Some(json!({"age_min": 18})),
         },
         Case {
-            label: "c8_es_banded_clear_unit_keeps_scale_and_flag",
+            // a banded `/uL` range read again with no unit: the `/uL` cutoff never stays
+            label: "c8_es_banded_clear_unit_reads_again",
             id: c8.id,
             name: "Leucocitos",
             value: "1000",
             unit: None,
             date: "2026-03-01",
-            want_flag: Some("N"),
-            want_high: Some("1234"),
+            want_flag: Some("H"),
+            want_high: Some("1.234"),
             want_applies: Some(json!({"sex": "male"})),
         },
         Case {
@@ -3429,6 +3460,7 @@ async fn range_resolution_agrees_across_hand_entry_structured_mcp_and_rederive()
             ref_low: Some(Decimal::from(20)),
             ref_high: Some(Decimal::from(50)),
             ref_applies: Some(json!({"age_max": 17})),
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_c9_raw".into(),
@@ -3747,7 +3779,9 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             }),
         },
         Case {
-            // text that kept a numeric bound, corrected to a number: that bound judges the number
+            // text stored with a printed bound (a legacy row): rederive drops the bound a text value
+            // never carries and the adult text band judges; the number it is corrected to has no
+            // numeric band at 18. A received bound stays as received and judges the number
             label: "text_to_numeric",
             range: "Children: <40; Adults: Negative",
             seeded: "Negative",
@@ -3760,8 +3794,8 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             corrected: "51",
             corrected_unit: None,
             moved_to: None,
-            kept: judged(Some(40), json!({"age_max": 17}), Some("N"), false),
-            want: judged(Some(40), json!({"age_max": 17}), Some("H"), false),
+            kept: judged(None, json!({"age_min": 18}), Some("N"), false),
+            want: judged(None, json!({"age_min": 18}), None, false),
             received: Some(ReceivedCase {
                 high: Some(40),
                 kept: judged(Some(40), none.clone(), Some("N"), false),
@@ -3769,9 +3803,9 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             }),
         },
         Case {
-            // moved to the 18th birthday with the unit cleared: the adult cutoff reads 2.234 without
-            // `/uL`, another scale than the stored 1234, so the stored cutoff stays
-            label: "cleared_unit_keeps_scale",
+            // moved to the 18th birthday with the unit cleared: the range text reads differently with
+            // no unit (`<2.234` is 2.234), so it is read again without one and the `/uL` cutoff goes
+            label: "cleared_unit_reads_again",
             range: "Niños: <1234; Adultos: <2.234",
             seeded: "1000",
             unit: Some("/uL"),
@@ -3784,7 +3818,10 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
             corrected_unit: None,
             moved_to: Some("2026-12-07"),
             kept: judged(Some(1234), json!({"age_max": 17}), Some("N"), false),
-            want: judged(Some(1234), json!({"age_max": 17}), Some("N"), false),
+            want: Judged {
+                ref_high: Some(Decimal::new(2234, 3)),
+                ..judged(None, json!({"age_min": 18}), Some("H"), false)
+            },
             received: None,
         },
         Case {
@@ -3858,6 +3895,7 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
                     ref_low: None,
                     ref_high: tc.ref_high.map(Decimal::from),
                     ref_applies: tc.applies.clone(),
+                    ref_basis: None,
                     specimen: None,
                     loinc: None,
                     alias_group: "synthetic".into(),
@@ -3943,6 +3981,15 @@ async fn every_writer_judges_a_row_on_the_date_and_sex_it_stores() -> R {
                     assert_eq!(s, StatusCode::OK, "{} fhir accept: {out}", tc.label);
                 }
                 let row = current(name(writer, true)).await?;
+                // the instant and the offset as sent, each on its own (two offsets can give one
+                // local date), and the local date the band is picked on
+                assert_eq!(row.effective_at, at, "{} fhir: the instant sent", tc.label);
+                assert_eq!(
+                    row.effective_offset_minutes,
+                    i16::try_from(at.offset().local_minus_utc() / 60).ok(),
+                    "{} fhir: the offset sent",
+                    tc.label
+                );
                 assert_eq!(
                     (row.precision(), row.local_date()),
                     (EffectivePrecision::Exact, at.date_naive()),
@@ -4515,6 +4562,7 @@ async fn chart_and_engine_agree_on_whitespace_printed_flag_and_group_rule() -> R
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: Some("13457-7".into()),
             alias_group: "glucose".into(),
@@ -4555,6 +4603,7 @@ async fn chart_and_engine_agree_on_whitespace_printed_flag_and_group_rule() -> R
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: Some("13457-7".into()),
             alias_group: "ldl_c".into(),
@@ -4637,6 +4686,7 @@ async fn trend_hides_prior_vital_sign_from_labs_only_caller() -> R {
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: Some("2345-7".into()),
             alias_group: "glucose".into(),
@@ -4739,6 +4789,7 @@ async fn manual_correction_surfaces_failed_range_check_as_warning() -> R {
             ref_low: Some(Decimal::from(10)),
             ref_high: Some(Decimal::from(20)),
             ref_applies: Some(json!({"sex": "male"})),
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_sexed_marker".into(),
@@ -4912,12 +4963,22 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             at: AT17,
             seed_flag: Some(Some("N")),
             fixes: [
-                Fix { value: "1000", unit: None, at: Some(AT18), ..FIX },
-                Fix { value: "1000", unit: Some("/uL"), ..FIX },
+                Fix {
+                    value: "1000",
+                    unit: None,
+                    at: Some(AT18),
+                    ..FIX
+                },
+                Fix {
+                    value: "1000",
+                    unit: Some("/uL"),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
-            // a value on the 10^3 scale with the unit changed, then cleared: no /uL cutoff judges it
+            // a value on the 10^3 scale reads the range as /uL does, so no /uL cutoff judges it; with
+            // the unit cleared the range reads again with no unit (`<2.234` is 2.234)
             label: "es_value_on_another_scale",
             sex: "female",
             seed: es_ul(),
@@ -4925,34 +4986,74 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             at: AT17,
             seed_flag: Some(Some("N")),
             fixes: [
-                Fix { value: "3.0", unit: Some("10^3/uL"), at: Some(AT18), want_flag: Some(None), ..FIX },
-                Fix { value: "3.0", unit: None, want_flag: Some(None), ..FIX },
+                Fix {
+                    value: "3.0",
+                    unit: Some("10^3/uL"),
+                    at: Some(AT18),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "3.0",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
             // a mg/dL range with the unit cleared and a value of another scale, then mg/dL again
             label: "en_mgdl_cleared_other_scale",
             sex: "female",
-            seed: Seed::Printed { lang: "en", range: "70 - 100", value: "180", unit: Some("mg/dL") },
+            seed: Seed::Printed {
+                lang: "en",
+                range: "70 - 100",
+                value: "180",
+                unit: Some("mg/dL"),
+            },
             via: Via::Commit,
             at: AT18,
             seed_flag: Some(Some("H")),
             fixes: [
-                Fix { value: "10.0", unit: None, want_flag: Some(None), ..FIX },
-                Fix { value: "180", unit: Some("mg/dL"), want_flag: Some(Some("H")), ..FIX },
+                Fix {
+                    value: "10.0",
+                    unit: None,
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "180",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
             // a Spanish report with no unit, corrected to `/uL` on the 18th birthday (CodeRabbit round 3)
             label: "es_unitless_report_gets_ul",
             sex: "female",
-            seed: Seed::Printed { lang: "es", range: "Niños: <1234; Adultos: <2.234", value: "1000", unit: None },
+            seed: Seed::Printed {
+                lang: "es",
+                range: "Niños: <1234; Adultos: <2.234",
+                value: "1000",
+                unit: None,
+            },
             via: Via::Commit,
             at: AT17,
             seed_flag: Some(Some("N")),
             fixes: [
-                Fix { value: "1500", unit: Some("/uL"), at: Some(AT18), ..FIX },
-                Fix { value: "1500", unit: Some("/uL"), ..FIX },
+                Fix {
+                    value: "1500",
+                    unit: Some("/uL"),
+                    at: Some(AT18),
+                    ..FIX
+                },
+                Fix {
+                    value: "1500",
+                    unit: Some("/uL"),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
@@ -4964,8 +5065,18 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             at: AT18,
             seed_flag: Some(Some("N")),
             fixes: [
-                Fix { value: "1001", unit: Some("/uL"), want_flag: Some(Some("N")), ..FIX },
-                Fix { value: "3000", unit: Some("/uL"), want_flag: Some(Some("H")), ..FIX },
+                Fix {
+                    value: "1001",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "3000",
+                    unit: Some("/uL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
@@ -4977,60 +5088,135 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             at: AT18,
             seed_flag: Some(Some("H")),
             fixes: [
-                Fix { value: "1001", unit: Some("/uL"), ..FIX },
-                Fix { value: "1", unit: Some("/uL"), ..FIX },
+                Fix {
+                    value: "1001",
+                    unit: Some("/uL"),
+                    ..FIX
+                },
+                Fix {
+                    value: "1",
+                    unit: Some("/uL"),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
             // inverted received bounds never judge; the printed range does (CodeRabbit round 3)
             label: "fhir_inverted_bounds",
             sex: "female",
-            seed: Seed::Received { language: None, range: Some("10 - 20"), low: Some(80), high: Some(30), value: "15", unit: None },
+            seed: Seed::Received {
+                language: None,
+                range: Some("10 - 20"),
+                low: Some(80),
+                high: Some(30),
+                value: "15",
+                unit: None,
+            },
             via: Via::Commit,
             at: AT18,
             seed_flag: Some(Some("N")),
             fixes: [
-                Fix { value: "25", unit: None, want_flag: Some(Some("H")), ..FIX },
-                Fix { value: "Negative", unit: None, want_flag: Some(None), ..FIX },
+                Fix {
+                    value: "25",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "Negative",
+                    unit: None,
+                    want_flag: Some(None),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
             // a hand-typed bound over received ones is typed: text drops it (CodeRabbit round 3)
             label: "typed_over_received_then_text",
             sex: "female",
-            seed: Seed::Received { language: None, range: Some("10 - 20"), low: Some(10), high: Some(20), value: "15", unit: None },
+            seed: Seed::Received {
+                language: None,
+                range: Some("10 - 20"),
+                low: Some(10),
+                high: Some(20),
+                value: "15",
+                unit: None,
+            },
             via: Via::Commit,
             at: AT18,
             seed_flag: Some(Some("N")),
             fixes: [
-                Fix { fixer: Some(Fixer::Http), value: "15", ref_high: Some(25), want_high: Some(Some(25)), ..FIX },
-                Fix { value: "Negative", unit: None, want_high: Some(None), ..FIX },
+                Fix {
+                    fixer: Some(Fixer::Http),
+                    value: "15",
+                    ref_high: Some(25),
+                    want_high: Some(Some(25)),
+                    ..FIX
+                },
+                Fix {
+                    value: "Negative",
+                    unit: None,
+                    want_high: Some(None),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
             // a number to text across the 18th birthday, then a number again
             label: "text_band_across_age",
             sex: "female",
-            seed: Seed::Printed { lang: "en", range: "Children: <40; Adults: Negative", value: "50", unit: None },
+            seed: Seed::Printed {
+                lang: "en",
+                range: "Children: <40; Adults: Negative",
+                value: "50",
+                unit: None,
+            },
             via: Via::Commit,
             at: AT17,
             seed_flag: Some(Some("H")),
             fixes: [
-                Fix { value: "Negative", unit: None, at: Some(AT18), want_flag: Some(Some("N")), ..FIX },
-                Fix { value: "51", unit: None, ..FIX },
+                Fix {
+                    value: "Negative",
+                    unit: None,
+                    at: Some(AT18),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "51",
+                    unit: None,
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
             // the sex is corrected, then the row is corrected on its own date (Gemini recheck 2)
             label: "sex_change_same_date",
             sex: "female",
-            seed: Seed::Printed { lang: "en", range: "Women: <150; Men: <170", value: "160", unit: None },
+            seed: Seed::Printed {
+                lang: "en",
+                range: "Women: <150; Men: <170",
+                value: "160",
+                unit: None,
+            },
             via: Via::Commit,
             at: "2026-03-01T10:00:00+00:00",
             seed_flag: Some(Some("H")),
             fixes: [
-                Fix { sex: Some("male"), value: "160", unit: None, at: Some("2026-03-01T11:00:00+00:00"), want_flag: Some(Some("N")), ..FIX },
-                Fix { value: "175", unit: None, want_flag: Some(Some("H")), ..FIX },
+                Fix {
+                    sex: Some("male"),
+                    value: "160",
+                    unit: None,
+                    at: Some("2026-03-01T11:00:00+00:00"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "175",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
@@ -5041,7 +5227,19 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             via: Via::Queue(json!({"effective_at": AT18})),
             at: AT17,
             seed_flag: Some(Some("N")),
-            fixes: [Fix { value: "60", unit: None, ..FIX }, Fix { value: "90", unit: None, want_flag: Some(Some("H")), ..FIX }],
+            fixes: [
+                Fix {
+                    value: "60",
+                    unit: None,
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
         },
         FixpointCase {
             // an amended report accepted with a new value on the 18th birthday
@@ -5051,19 +5249,45 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             via: Via::Amended(json!({"effective_at": AT18, "printed_value": "55", "value_num": "55"})),
             at: AT17,
             seed_flag: Some(Some("N")),
-            fixes: [Fix { value: "60", unit: None, ..FIX }, Fix { value: "90", unit: None, want_flag: Some(Some("H")), ..FIX }],
+            fixes: [
+                Fix {
+                    value: "60",
+                    unit: None,
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
         },
         FixpointCase {
             // a range typed for mg/dL never judges mmol/L; mg/dL again reads it again
             label: "typed_range_unit_changed",
             sex: "female",
-            seed: Seed::Typed { range: "70 - 100", value: "120", unit: Some("mg/dL") },
+            seed: Seed::Typed {
+                range: "70 - 100",
+                value: "120",
+                unit: Some("mg/dL"),
+            },
             via: Via::Commit,
             at: AT18,
             seed_flag: Some(Some("H")),
             fixes: [
-                Fix { value: "6.5", unit: Some("mmol/L"), want_flag: Some(None), ..FIX },
-                Fix { value: "90", unit: Some("mg/dL"), want_flag: Some(Some("N")), ..FIX },
+                Fix {
+                    value: "6.5",
+                    unit: Some("mmol/L"),
+                    want_flag: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
             ],
         },
         FixpointCase {
@@ -5074,8 +5298,18 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
             at: AT18,
             seed_flag: Some(Some("N")),
             fixes: [
-                Fix { value: "90", unit: None, want_flag: Some(Some("H")), ..FIX },
-                Fix { value: "70", unit: None, want_flag: Some(Some("N")), ..FIX },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "70",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
             ],
         },
     ]
@@ -5101,7 +5335,10 @@ async fn fixpoint_failure(a: &App, pid: Uuid, what: &str) -> anyhow::Result<Opti
         .into_iter()
         .map(|r| r["changed"].clone())
         .collect();
-    Ok(Some(format!("{what}: rederive changed {changed} row(s): {}", Value::Array(changes))))
+    Ok(Some(format!(
+        "{what}: rederive changed {changed} row(s): {}",
+        Value::Array(changes)
+    )))
 }
 
 const FIXPOINT_NAME: &str = "Synthetic fixpoint";
@@ -5143,7 +5380,12 @@ async fn fixpoint_seed(a: &App, pid: Uuid, tc: &FixpointCase) -> anyhow::Result<
         }
     };
     match &tc.seed {
-        Seed::Printed { lang, range, value, unit } => {
+        Seed::Printed {
+            lang,
+            range,
+            value,
+            unit,
+        } => {
             let doc = document(Some(lang), "application/pdf").await?;
             let normalized = ownhealth_normalize::normalize_pdf_row(
                 &mut conn,
@@ -5192,7 +5434,9 @@ async fn fixpoint_seed(a: &App, pid: Uuid, tc: &FixpointCase) -> anyhow::Result<
                     anyhow::ensure!(s == StatusCode::OK, "queued accept: {out}");
                 }
                 Via::Amended(edits) => {
-                    let old = commit_observation(&mut conn, &obs, &SrcRef::New(src.clone()), CommitOptions::new("auto")).await?;
+                    let old =
+                        commit_observation(&mut conn, &obs, &SrcRef::New(src.clone()), CommitOptions::new("auto"))
+                            .await?;
                     let item = create_item(
                         &mut conn,
                         &ReviewItemIn {
@@ -5218,7 +5462,14 @@ async fn fixpoint_seed(a: &App, pid: Uuid, tc: &FixpointCase) -> anyhow::Result<
                 }
             }
         }
-        Seed::Received { language, range, low, high, value, unit } => {
+        Seed::Received {
+            language,
+            range,
+            low,
+            high,
+            value,
+            unit,
+        } => {
             let profile = ownhealth_core::access::get_profile(&mut conn, pid)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("profile"))?;
@@ -5261,8 +5512,15 @@ async fn fixpoint_seed(a: &App, pid: Uuid, tc: &FixpointCase) -> anyhow::Result<
             ]});
             let doc = document(None, "application/fhir+json").await?;
             let file = ownhealth_ingest_structured::fhir::read(&serde_json::to_vec(&bundle)?, false)?;
-            ownhealth_ingest_structured::fhir::import_read(&mut conn, &file, &profile, doc, "synthetic-fixpoint", "FHIR")
-                .await?;
+            ownhealth_ingest_structured::fhir::import_read(
+                &mut conn,
+                &file,
+                &profile,
+                doc,
+                "synthetic-fixpoint",
+                "FHIR",
+            )
+            .await?;
             let queued: Option<Uuid> = sqlx::query_scalar(
                 "select id from review_item where profile_id = $1 and status = 'open' and kind = 'candidate_row'",
             )
@@ -5295,7 +5553,8 @@ async fn fixpoint_fix(a: &App, token: &str, pid: Uuid, uid: Uuid, fixer: Fixer, 
     };
     match fixer {
         Fixer::Http => {
-            let mut body = json!({"name": FIXPOINT_NAME, "value": fix.value, "effective_at": at.to_rfc3339(), "corrects": old.id});
+            let mut body =
+                json!({"name": FIXPOINT_NAME, "value": fix.value, "effective_at": at.to_rfc3339(), "corrects": old.id});
             if let Some(u) = fix.unit {
                 body["unit"] = json!(u);
             }
@@ -5327,7 +5586,13 @@ async fn fixpoint_fix(a: &App, token: &str, pid: Uuid, uid: Uuid, fixer: Fixer, 
             .await?;
         }
         Fixer::Mcp => {
-            let listed = mcp_tool(a, token, "list_records", json!({"profile": "alex", "kind": "observation", "id": old.id})).await?;
+            let listed = mcp_tool(
+                a,
+                token,
+                "list_records",
+                json!({"profile": "alex", "kind": "observation", "id": old.id}),
+            )
+            .await?;
             let mut fields = json!({"value": fix.value, "unit": fix.unit});
             if fix.at.is_some() {
                 fields["timing"] = json!({"effective_at": at.to_rfc3339()});
@@ -5405,6 +5670,9 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
             {
                 failures.push(format!("{what} seed: flag {:?}, want {flag:?}", row.interpretation));
             }
+            if row.basis().is_none() {
+                failures.push(format!("{what} seed: no stored basis"));
+            }
             failures.extend(fixpoint_failure(&a, pid, &format!("{what} seed")).await?);
             for (n, fix) in tc.fixes.iter().enumerate() {
                 if let Some(sex) = fix.sex {
@@ -5426,10 +5694,18 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
                 {
                     failures.push(format!("{what} fix {n}: ref_high {:?}, want {high:?}", row.ref_high));
                 }
+                if row.basis().is_none() {
+                    failures.push(format!("{what} fix {n}: no stored basis"));
+                }
                 failures.extend(fixpoint_failure(&a, pid, &format!("{what} fix {n}")).await?);
             }
         }
     }
-    assert!(failures.is_empty(), "{} failure(s):\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
     Ok(())
 }
