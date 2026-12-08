@@ -916,15 +916,22 @@ async fn row_locked(pool: &PgPool, document: Uuid) -> Result<bool> {
 /// Whether a second transaction can take the export and blob advisory locks of `profile` and `sha` now.
 async fn advisory_free(f: &Fixture, sha: &str) -> Result<bool> {
     use ownhealth_core::lock_set::{BlobMode, lock_blob, lock_exports};
-    let mut other = f.db.pool.begin().await?;
-    sqlx::query("set local lock_timeout = '300ms'")
-        .execute(&mut *other)
-        .await?;
-    let free = lock_exports(&mut other, f.profile(), "cgm_csv").await.is_ok()
-        && lock_blob(&mut other, f.profile(), sha, BlobMode::Exclusive)
-            .await
-            .is_ok();
-    other.rollback().await?;
+    // Each in a transaction of its own: a bare exclusive file lock is taken alone.
+    let mut free = true;
+    for blob in [false, true] {
+        let mut other = f.db.pool.begin().await?;
+        sqlx::query("set local lock_timeout = '300ms'")
+            .execute(&mut *other)
+            .await?;
+        free &= if blob {
+            lock_blob(&mut other, f.profile(), sha, BlobMode::Exclusive)
+                .await
+                .is_ok()
+        } else {
+            lock_exports(&mut other, f.profile(), "cgm_csv").await.is_ok()
+        };
+        other.rollback().await?;
+    }
     Ok(free)
 }
 
@@ -940,7 +947,7 @@ async fn review_lock_order_a_savepoint_rollback_releases_its_advisory_locks() ->
     let mut outer = f.db.pool.begin().await?;
     let mut attempt = (*outer).begin().await?;
     lock_exports(&mut attempt, f.profile(), "cgm_csv").await?;
-    lock_blob(&mut attempt, f.profile(), &sha, BlobMode::Exclusive).await?;
+    lock_blob(&mut attempt, f.profile(), &sha, BlobMode::Shared).await?;
     attempt.rollback().await?;
     assert!(
         advisory_free(&f, &sha).await?,
@@ -948,7 +955,7 @@ async fn review_lock_order_a_savepoint_rollback_releases_its_advisory_locks() ->
     );
     let mut attempt = (*outer).begin().await?;
     lock_exports(&mut attempt, f.profile(), "cgm_csv").await?;
-    lock_blob(&mut attempt, f.profile(), &sha, BlobMode::Exclusive).await?;
+    lock_blob(&mut attempt, f.profile(), &sha, BlobMode::Shared).await?;
     attempt.commit().await?;
     assert!(
         !advisory_free(&f, &sha).await?,
@@ -1002,7 +1009,8 @@ async fn review_lock_order_crossing_plans_retry_at_the_same_time() -> Result<()>
     let f = Fixture::new().await?;
     let sha = "e1".repeat(32);
     let mut blob = LockSet::new();
-    blob.blob(f.profile(), &sha, BlobMode::Exclusive);
+    blob.profile(f.profile(), ownhealth_core::lock_set::RowMode::Share)
+        .blob(f.profile(), &sha, BlobMode::Exclusive);
     let mut export = LockSet::new();
     export.export(f.profile(), "cgm_csv");
     let mut grown = export.clone();
@@ -1268,5 +1276,103 @@ async fn review_lock_order_a_locked_move_takes_no_lock_for_a_child_that_came_lat
             (child, Some(lucia), "active".to_string())
         ]
     );
+    Ok(())
+}
+
+/// A lock set taken outside a transaction would hold its row locks for one statement and its advisory
+/// locks for none, and a plan's attempt would commit its own locks away: the primitive refuses both. A
+/// second connection then takes the same locks at once, which shows nothing was left held.
+#[tokio::test]
+async fn review_lock_order_locks_outside_a_transaction_are_refused() -> Result<()> {
+    let f = Fixture::new().await?;
+    let sha = "e9".repeat(32);
+    let mut conn = f.db.pool.acquire().await?;
+    let mut set = ownhealth_core::lock_set::LockSet::new();
+    set.export(f.profile(), "cgm_csv");
+    let error = set
+        .acquire(&mut conn)
+        .await
+        .expect_err("no transaction holds the locks");
+    assert!(error.to_string().contains("transaction"), "{error:?}");
+    let error = ownhealth_core::lock_set::lock_blob(
+        &mut conn,
+        f.profile(),
+        &sha,
+        ownhealth_core::lock_set::BlobMode::Exclusive,
+    )
+    .await
+    .expect_err("no transaction holds a helper's lock");
+    assert!(error.to_string().contains("transaction"), "{error:?}");
+    let error = ownhealth_core::review_locks::lock_upload_profiles(&mut conn, f.profile(), &[&sha])
+        .await
+        .expect_err("no transaction holds the plan's locks");
+    assert!(error.to_string().contains("transaction"), "{error:?}");
+    assert!(advisory_free(&f, &sha).await?, "a refused call left a lock held");
+    Ok(())
+}
+
+/// The order check covers single helper locks too: a file lock asked after a document row in the same
+/// transaction is refused at once in a debug build, the class of an import that files a document it did
+/// not plan while it holds its export. A lock held already passes, and the refusal leaves the
+/// transaction usable after a rollback to its savepoint.
+#[tokio::test]
+async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> Result<()> {
+    use ownhealth_core::lock_set::{BlobMode, LockSet, RowMode, lock_blob};
+    use sqlx::Connection;
+    let f = Fixture::new().await?;
+    let document = f.document().await?;
+    let held = "ab".repeat(32);
+    let fresh = "e8".repeat(32);
+    let mut tx = f.db.pool.begin().await?;
+    LockSet::new()
+        .profile(f.profile(), RowMode::Share)
+        .blob(f.profile(), &held, BlobMode::Shared)
+        .document(document, RowMode::Update)
+        .acquire(&mut tx)
+        .await?;
+    lock_blob(&mut tx, f.profile(), &held, BlobMode::Shared)
+        .await
+        .context("a file lock the transaction holds already")?;
+    let mut attempt = (*tx).begin().await?;
+    let refused = lock_blob(&mut attempt, f.profile(), &fresh, BlobMode::Shared).await;
+    attempt.rollback().await?;
+    let error = refused.expect_err("a file lock after a document row must be refused");
+    assert!(error.to_string().contains("lock order: blob"), "{error:?}");
+    tx.rollback().await?;
+    // The profile gate: under the profile `FOR NO KEY UPDATE`, as an import job holds it, the same file
+    // lock passes, since no exclusive file lock of that profile can be held meanwhile.
+    let mut tx = f.db.pool.begin().await?;
+    LockSet::new()
+        .profile(f.profile(), RowMode::NoKeyUpdate)
+        .document(document, RowMode::Update)
+        .acquire(&mut tx)
+        .await?;
+    lock_blob(&mut tx, f.profile(), &fresh, BlobMode::Shared)
+        .await
+        .context("a file lock behind the profile gate")?;
+    tx.rollback().await?;
+    // The gate holds because an exclusive file lock is gated by its profile row or bare and alone: a
+    // removal's lock with only the copy lock before it passes, and nothing may follow it ...
+    let mut tx = f.db.pool.begin().await?;
+    ownhealth_core::lock_set::lock_blob_removal(&mut tx, f.profile(), &fresh, true).await?;
+    let mut attempt = (*tx).begin().await?;
+    let refused = ownhealth_core::lock_set::lock_profile(&mut attempt, f.profile(), RowMode::KeyShare).await;
+    attempt.rollback().await?;
+    let error = refused.expect_err("a lock after a bare exclusive file lock must be refused");
+    assert!(
+        error.to_string().contains("taken exclusively without its profile row"),
+        "{error:?}"
+    );
+    tx.rollback().await?;
+    // ... and one under a profile row weaker than share mode is neither gated nor alone.
+    let mut tx = f.db.pool.begin().await?;
+    ownhealth_core::lock_set::lock_profile(&mut tx, f.profile(), RowMode::KeyShare).await?;
+    let refused = lock_blob(&mut tx, f.profile(), &fresh, BlobMode::Exclusive).await;
+    let error = refused.expect_err("an exclusive file lock under a key-share profile must be refused");
+    assert!(
+        error.to_string().contains("exclusively without its profile row while"),
+        "{error:?}"
+    );
+    tx.rollback().await?;
     Ok(())
 }

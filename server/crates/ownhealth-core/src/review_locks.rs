@@ -558,6 +558,71 @@ pub async fn lock_export_import(
     Ok(lock_planned(conn, &mut plan).await?.map(|(out, _)| out))
 }
 
+/// An import that files documents of its own for an export (an Apple Health ZIP's ECG CSVs): the
+/// profile in the write mode the import needs, the profile's copies of the files it will file, the
+/// documents the profile already holds for those files (filing brings a retracted one back and marks
+/// it), then the export's row, in the lock order. Filing then waits for no file and no document while
+/// the import holds the export's row.
+struct ExportWithFiles<'f> {
+    export: Uuid,
+    profile: Uuid,
+    files: &'f [String],
+}
+
+impl LockPlan for ExportWithFiles<'_> {
+    type Out = ();
+
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, ()> {
+        Box::pin(async move {
+            let mut set = LockSet::new();
+            set.profile(self.profile, RowMode::NoKeyUpdate);
+            for sha in self.files {
+                set.blob(self.profile, sha, BlobMode::Shared);
+            }
+            let filed: Vec<Uuid> = sqlx::query_scalar(
+                "select id from document where profile_id = $1 and encode(blob_sha256, 'hex') = any($2) order by id",
+            )
+            .bind(self.profile)
+            .bind(self.files)
+            .fetch_all(&mut *conn)
+            .await?;
+            for document in filed {
+                set.document(document, RowMode::NoKeyUpdate);
+            }
+            set.document(self.export, RowMode::Update);
+            Ok(Some((set, ())))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!(
+            "the files of export {} changed repeatedly during its import",
+            self.export
+        ))
+    }
+}
+
+/// Lock an export for an import that files the documents of `files` (lowercase SHA-256) on `profile`:
+/// the profile, the files, the documents the profile holds for them, then the export's row, each in the
+/// lock order ([`ExportWithFiles`]). False when the profile is gone. The caller reads the export under
+/// these locks and checks that it is still active on the profile.
+pub async fn lock_export_with_files(
+    conn: &mut PgConnection,
+    export: Uuid,
+    profile: Uuid,
+    files: &[String],
+) -> Result<bool> {
+    let files: BTreeSet<String> = files.iter().map(|sha| sha.to_ascii_lowercase()).collect();
+    let files: Vec<String> = files.into_iter().collect();
+    let mut plan = ExportWithFiles {
+        export,
+        profile,
+        files: &files,
+    };
+    let (_, held) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    Ok(held.has_profile(profile))
+}
+
 /// Lock an upload before accepting, settling or removing its held studies.
 pub async fn lock_imaging_import(conn: &mut PgConnection, id: Uuid) -> Result<Option<LockedImagingImport>> {
     Ok(lock_planned(conn, &mut ImagingUpload(id))

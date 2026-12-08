@@ -777,7 +777,15 @@ async fn store_document(
     let conn = &mut *tx;
     if let Some(p) = d.profile_id {
         if profile_locked {
-            crate::lock_set::lock_blob(conn, p, d.blob_sha256, crate::lock_set::BlobMode::Shared).await?;
+            // The imaging report filing holds its upload's row (key share, taken by the import) and files
+            // the report here, a file lock after a row that closes the order. No cycle can close on it: a
+            // key-share row conflicts only with a removal or a retraction of that upload, and those take
+            // the upload zip's file lock, never the report's. So this file lock is taken out of order on
+            // purpose, and still recorded.
+            crate::lock_set::LockSet::new()
+                .blob(p, d.blob_sha256, crate::lock_set::BlobMode::Shared)
+                .acquire_out_of_order(conn)
+                .await?;
         } else {
             crate::review_locks::lock_blob_for_upload(conn, p, d.blob_sha256).await?;
         }
@@ -840,9 +848,13 @@ async fn store_document(
         }
     };
     if !reactivate && !created {
+        crate::lock_set::LockSet::new()
+            .document(id, crate::lock_set::RowMode::Update)
+            .acquire(&mut *conn)
+            .await?;
         let active: bool = sqlx::query_scalar(
             "select status = 'active' and profile_id is not distinct from $2
-             from document where id = $1 for update",
+             from document where id = $1",
         )
         .bind(id)
         .bind(d.profile_id)
@@ -1439,9 +1451,22 @@ pub async fn document_change_permission(
     if !permission.can(action) {
         return Err(unknown());
     }
+    // Only a document of the profile: a row of another profile is not locked.
+    let owned: Option<Uuid> = sqlx::query_scalar("select id from document where id = $1 and profile_id = $2")
+        .bind(document_id)
+        .bind(profile_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if owned.is_none() {
+        return Err(unknown());
+    }
+    crate::lock_set::LockSet::new()
+        .document(document_id, crate::lock_set::RowMode::Update)
+        .acquire(&mut *conn)
+        .await?;
     let target = sqlx::query_as::<_, MetadataTarget>(
         "select revision, doc_type, flags ? 'cgm_csv' as cgm, status
-         from document where id = $1 and profile_id = $2 for update",
+         from document where id = $1 and profile_id = $2",
     )
     .bind(document_id)
     .bind(profile_id)

@@ -29,19 +29,39 @@
 //! Profile deletion locks the profile exclusively before any dependent rows. Its foreign-key passes can
 //! then visit those tables in another order.
 //!
-//! In a debug build, [`LockSet::acquire`] also checks the order across calls: it records each lock it
+//! Every lock lives until its transaction ends, so [`LockSet::acquire`] and [`lock_planned`] refuse a
+//! connection outside a transaction: there a row lock would end with its statement, an advisory lock at
+//! once, and a plan's attempt would commit its own locks away before the caller writes.
+//!
+//! In a debug build, [`LockSet::acquire`] also checks the order across calls. It records each lock it
 //! takes in a transaction-local setting (`ownhealth.held_locks`, which a rollback to a savepoint undoes
-//! together with the locks). A plan's set ([`lock_planned`]) is refused when the transaction already
-//! holds a document, an imaging import or a candidate row of a later kind than one of its locks, unless
-//! it holds that lock already in at least the mode asked: a profile, an export key or a file lock after
-//! a document, or a document after a candidate row. Rows of one table that two plans
-//! take one after the other are not refused: each plan sorts its own, and a ClinVar diff locks the
-//! earlier alerts of each variant in turn under its dataset lock. So a path that runs a second plan
-//! after it locked rows fails its tests instead of deadlocking once in production. A single helper
-//! lock (`lock_blob`, `lock_profile`, a set acquired directly) is recorded but not refused: filing
-//! several documents in one transaction, or an import that files its readings document after it locked
-//! its export, takes such locks one after another, an order older than this check that the plans do not
-//! cover yet. Source, dataset, study and review-item rows do not close the order either (see
+//! together with the locks); the document and imaging-import row locks outside this file go through it
+//! too, so every row that closes the order is on record. Then, once the transaction holds a document, an
+//! imaging import or a candidate row, it refuses, unless the same lock is held already in at least the
+//! mode asked:
+//!
+//! - any lock of an earlier kind in a plan's set ([`lock_planned`]): a profile, an export key or a file
+//!   lock after a document, or a document after a candidate row;
+//! - a file lock (blob or copy lock) from any acquisition, a single helper too. Filing a document
+//!   (`documents::create_document`) takes its file lock, so a path that files a document it did not plan
+//!   while it holds a row (the class of an Apple Health import that filed its ECGs after it locked the
+//!   export's row) fails its tests instead of deadlocking once in production.
+//!
+//! The profile gate lets one such file lock through: a blob lock of a profile the transaction holds
+//! `FOR NO KEY UPDATE` or stronger, as every import job holds its document's profile. A file lock waits
+//! only for an exclusive one, and the check holds every exclusive file lock to one of two shapes: under
+//! its profile row in share mode or stronger, which conflicts with the gate's mode so the two are never
+//! held at once; or bare, a cleanup's lock with only the copy lock before it and no lock after it, which
+//! never waits while it holds anything another transaction wants. Either way no cycle closes on a file
+//! lock behind the gate.
+//!
+//! A single helper's profile, grant or export lock is recorded but not refused: the one such lock found
+//! after a row, a reviewed FHIR acceptance's grant check after the decision's key-share document lock,
+//! meets no path that writes grants and then locks a document. Two acquisitions skip the check, each with
+//! its reason at its call: [`LockSet::acquire_out_of_order`] for the imaging report filing, and
+//! [`own_rows_only`] for the demo seed. Rows of one table that two plans take one after the other are not
+//! refused: each plan sorts its own, and a ClinVar diff locks the earlier alerts of each variant in turn
+//! under its dataset lock. Source, dataset, study and review-item rows do not close the order (see
 //! `Rank::closes_the_order`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -296,19 +316,25 @@ impl LockSet {
             && other.review_items.is_subset(&self.review_items)
     }
 
-    /// Take every lock of the set in the global order, in `conn`'s open transaction. Outside one, each
-    /// lock ends with its statement. Locks this transaction already holds are taken again at once. Stops
-    /// after a refused [`CopyLock::Try`] ([`Held::copy_free`]) and takes nothing after it. A debug build
-    /// records the locks for the order check of later plans (see the module notes).
+    /// Take every lock of the set in the global order, in `conn`'s open transaction (an error when it has
+    /// none). Locks this transaction already holds are taken again at once. Stops after a refused
+    /// [`CopyLock::Try`] ([`Held::copy_free`]) and takes nothing after it. A debug build refuses a lock of
+    /// an earlier kind than a row the transaction holds (see the module notes).
     pub async fn acquire(&self, conn: &mut PgConnection) -> Result<Held> {
-        self.acquire_checked(conn, false).await
+        self.acquire_checked(conn, Check::Helper).await
     }
 
-    /// [`LockSet::acquire`] for a plan's attempt: a debug build refuses a set that goes back below a row
-    /// the transaction holds.
-    async fn acquire_checked(&self, conn: &mut PgConnection, enforce: bool) -> Result<Held> {
+    /// [`LockSet::acquire`] without the order check, which still records the locks. Only for a path
+    /// whose reason is written at its call: today the imaging report filing
+    /// (`documents::create_document_on_locked_profile`).
+    pub async fn acquire_out_of_order(&self, conn: &mut PgConnection) -> Result<Held> {
+        self.acquire_checked(conn, Check::Off).await
+    }
+
+    async fn acquire_checked(&self, conn: &mut PgConnection, check: Check) -> Result<Held> {
+        require_transaction(conn)?;
         let mut order = if cfg!(debug_assertions) {
-            Some(HeldOrder::read(&mut *conn, enforce).await?)
+            Some(HeldOrder::read(&mut *conn, check).await?)
         } else {
             None
         };
@@ -504,23 +530,54 @@ fn words_rest(key: &str, skip: usize) -> Option<String> {
     key.splitn(skip + 1, ' ').nth(skip).map(str::to_owned)
 }
 
+/// Which locks of an acquisition the order check refuses after a row that closes the order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    /// A plan's set: every lock of an earlier kind.
+    Plan,
+    /// A single helper: file locks (blob and copy locks) only.
+    Helper,
+    /// Recorded, never refused.
+    Off,
+}
+
 /// The locks of the review order this transaction holds, as [`LockSet::acquire`] recorded them, with
 /// the strength of each mode.
 struct HeldOrder {
     held: BTreeMap<Rank, u8>,
     changed: bool,
-    /// Refuse a lock that goes back below a held row (a plan's set), or only record it (a single helper).
-    enforce: bool,
+    check: Check,
 }
 
 const HELD_SETTING: &str = "ownhealth.held_locks";
+const OWN_ROWS_SETTING: &str = "ownhealth.own_rows_only";
+
+/// Mark this transaction as one that locks only rows it created and has not committed (the demo seed's
+/// new household): no other transaction can see those rows or name their keys, so none of its locks can
+/// wait, and the order check stops refusing for the rest of the transaction. Locks are still taken and
+/// recorded.
+pub async fn own_rows_only(conn: &mut PgConnection) -> Result<()> {
+    require_transaction(conn)?;
+    sqlx::query("select pg_catalog.set_config($1, 'on', true)")
+        .bind(OWN_ROWS_SETTING)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
 
 impl HeldOrder {
-    async fn read(conn: &mut PgConnection, enforce: bool) -> Result<HeldOrder> {
-        let text: Option<String> = sqlx::query_scalar("select pg_catalog.current_setting($1, true)")
-            .bind(HELD_SETTING)
-            .fetch_one(&mut *conn)
-            .await?;
+    async fn read(conn: &mut PgConnection, check: Check) -> Result<HeldOrder> {
+        let (text, own_rows): (Option<String>, Option<String>) =
+            sqlx::query_as("select pg_catalog.current_setting($1, true), pg_catalog.current_setting($2, true)")
+                .bind(HELD_SETTING)
+                .bind(OWN_ROWS_SETTING)
+                .fetch_one(&mut *conn)
+                .await?;
+        let check = if own_rows.as_deref() == Some("on") {
+            Check::Off
+        } else {
+            check
+        };
         let mut held = BTreeMap::new();
         for line in text.as_deref().unwrap_or_default().lines() {
             let parsed = line
@@ -534,17 +591,50 @@ impl HeldOrder {
         Ok(HeldOrder {
             held,
             changed: false,
-            enforce,
+            check,
         })
     }
 
     /// Record `rank` in `mode`, or refuse it when the transaction holds a row of a later kind and not this
-    /// lock.
+    /// lock, and the acquisition checks this kind of lock.
     fn take(&mut self, rank: Rank, mode: u8) -> Result<()> {
         if self.held.get(&rank).is_some_and(|held| *held >= mode) {
             return Ok(());
         }
-        if self.enforce
+        let checked = match self.check {
+            Check::Plan => true,
+            Check::Helper => matches!(rank, Rank::Blob(..) | Rank::Copy),
+            Check::Off => false,
+        };
+        // The profile gate. A file lock conflicts only with an exclusive one, and an exclusive file lock
+        // is taken either under its profile row in share mode or stronger, or bare: with nothing but the
+        // copy lock before it and no lock after it, so it never waits while it holds what another
+        // transaction wants (both refused below otherwise). While this transaction holds the profile
+        // `FOR NO KEY UPDATE` or stronger, no exclusive file lock of the first kind can be held
+        // meanwhile, and one of the second kind is always let go: a file lock of that profile closes no
+        // cycle after a row either.
+        if self.check != Check::Off {
+            if let Some((bare, _)) = self.held.iter().find(|(held, mode)| self.bare_exclusive(held, **mode)) {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "lock order: {} asked after {}, taken exclusively without its profile row",
+                    rank.key(),
+                    bare.key()
+                )));
+            }
+            if self.bare_exclusive(&rank, mode)
+                && let Some(other) = self.held.keys().find(|held| **held != Rank::Copy)
+            {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "lock order: {} asked exclusively without its profile row while this transaction holds {}",
+                    rank.key(),
+                    other.key()
+                )));
+            }
+        }
+        let gate_open = matches!(&rank, Rank::Blob(profile, _)
+            if self.row_mode(&Rank::Profile(*profile, None)) >= Some(RowMode::NoKeyUpdate as u8));
+        if checked
+            && !gate_open
             && let Some(last) = self.held.keys().rev().find(|held| held.closes_the_order())
             && last.tier() > rank.tier()
         {
@@ -557,6 +647,18 @@ impl HeldOrder {
         self.held.insert(rank, mode);
         self.changed = true;
         Ok(())
+    }
+
+    /// The strongest mode this transaction holds `rank` in, as recorded.
+    fn row_mode(&self, rank: &Rank) -> Option<u8> {
+        self.held.get(rank).copied()
+    }
+
+    /// An exclusive file lock of a profile this transaction does not hold in share mode or stronger.
+    fn bare_exclusive(&self, rank: &Rank, mode: u8) -> bool {
+        matches!(rank, Rank::Blob(profile, _)
+            if mode == BlobMode::Exclusive as u8
+                && self.row_mode(&Rank::Profile(*profile, None)) < Some(RowMode::Share as u8))
     }
 
     async fn write(self, conn: &mut PgConnection) -> Result<()> {
@@ -657,14 +759,15 @@ pub async fn lock_planned<P: LockPlan>(conn: &mut PgConnection, plan: &mut P) ->
     // Each attempt is a savepoint of the caller's transaction. A rollback to it releases every lock the
     // attempt took, row locks and transaction advisory locks alike (checked on PostgreSQL 17 by
     // `review_lock_order_a_savepoint_rollback_releases_its_advisory_locks`), so the next attempt starts
-    // holding only what the caller held before. Outside a transaction each attempt is a transaction of
-    // its own and starts holding nothing; its locks end when it does.
+    // holding only what the caller held before. Outside a transaction an attempt would be a transaction
+    // of its own, and its commit would release the locks before the caller writes: refused.
+    require_transaction(conn)?;
     let Some((mut want, _)) = plan.gather(&mut *conn, None).await? else {
         return Ok(None);
     };
     for _ in 0..MAX_LOCK_ATTEMPTS {
         let mut attempt = conn.begin().await?;
-        let held = want.acquire_checked(&mut attempt, true).await?;
+        let held = want.acquire_checked(&mut attempt, Check::Plan).await?;
         match plan.gather(&mut attempt, Some(&held)).await? {
             None => {
                 attempt.rollback().await?;
@@ -681,6 +784,19 @@ pub async fn lock_planned<P: LockPlan>(conn: &mut PgConnection, plan: &mut P) ->
         }
     }
     Err(plan.exhausted())
+}
+
+/// A lock of the review order lives until its transaction ends. Outside one, a row lock would end with
+/// its statement, an advisory lock at once, and a plan's attempt would be a transaction of its own whose
+/// commit releases everything before the caller writes: refuse instead of holding nothing.
+fn require_transaction(conn: &PgConnection) -> Result<()> {
+    if conn.is_in_transaction() {
+        Ok(())
+    } else {
+        Err(Error::Other(anyhow::anyhow!(
+            "locks of the review order are taken inside a transaction"
+        )))
+    }
 }
 
 /// A profile row alone, in `mode`: false when it no longer exists.
@@ -818,7 +934,7 @@ mod tests {
         let mut order = HeldOrder {
             held: BTreeMap::new(),
             changed: false,
-            enforce: true,
+            check: Check::Plan,
         };
         // before any row, files and profiles taken one after another are left to the plans
         order
@@ -861,6 +977,58 @@ mod tests {
         order
             .take(Rank::Row(Step::CandidateRow, id(0)), RowMode::Update as u8)
             .expect("a review item leaves what follows to the next decision");
+        // a single helper after a row: its file locks are refused, its profile and export locks recorded
+        order.check = Check::Helper;
+        let refused = order.take(Rank::Blob(id(7), "cd".into()), BlobMode::Shared as u8);
+        assert!(refused.is_err(), "a helper's file lock after a row should be refused");
+        assert!(order.take(Rank::Copy, 0).is_err(), "so should its copy lock");
+        order
+            .take(Rank::Profile(id(8), Some(id(9))), RowMode::Share as u8)
+            .expect("a helper's grant lock is recorded, not refused");
+        order
+            .take(Rank::Export(id(8), "cgm_csv".into()), 0)
+            .expect("a helper's export lock is recorded, not refused");
+        // the profile gate: a file of a profile held for no key update passes after a row
+        order
+            .take(Rank::Profile(id(7), None), RowMode::NoKeyUpdate as u8)
+            .expect("a helper's profile lock is recorded, not refused");
+        order
+            .take(Rank::Blob(id(7), "cd".into()), BlobMode::Shared as u8)
+            .expect("the profile gate is open");
+        order.check = Check::Off;
+        order
+            .take(Rank::Blob(id(6), "cd".into()), BlobMode::Shared as u8)
+            .expect("an acquisition out of order on purpose is recorded");
+        // an exclusive file lock: under its profile row in share mode or stronger, or bare and alone
+        let fresh = |check| HeldOrder {
+            held: BTreeMap::new(),
+            changed: false,
+            check,
+        };
+        let mut bare = fresh(Check::Helper);
+        bare.take(Rank::Copy, 0).expect("nothing is held yet");
+        bare.take(Rank::Blob(id(4), "ee".into()), BlobMode::Exclusive as u8)
+            .expect("a bare exclusive file lock after the copy lock alone");
+        let refused = bare.take(Rank::Profile(id(4), None), RowMode::Share as u8);
+        assert!(refused.is_err(), "no lock may follow a bare exclusive file lock");
+        let mut keyed = fresh(Check::Helper);
+        keyed
+            .take(Rank::Profile(id(4), None), RowMode::KeyShare as u8)
+            .expect("nothing is held yet");
+        let refused = keyed.take(Rank::Blob(id(4), "ee".into()), BlobMode::Exclusive as u8);
+        assert!(
+            refused.is_err(),
+            "a key-share profile row makes it neither gated nor alone"
+        );
+        keyed
+            .take(Rank::Profile(id(4), None), RowMode::Share as u8)
+            .expect("no row is held yet");
+        keyed
+            .take(Rank::Blob(id(4), "ee".into()), BlobMode::Exclusive as u8)
+            .expect("its profile is held in share mode");
+        keyed
+            .take(Rank::Row(Step::Document, id(4)), RowMode::Update as u8)
+            .expect("a gated exclusive file lock leaves the order open");
         for rank in order.held.keys() {
             assert_eq!(Rank::parse(&rank.key()).as_ref(), Some(rank), "{}", rank.key());
         }

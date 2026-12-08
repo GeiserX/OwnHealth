@@ -462,16 +462,29 @@ async fn resolve_quote_documents(
     let mut total_quote_chars = 0;
     for q in quotes {
         let unknown = || Error::NotFound("Referenced quote source is not available.".into());
-        let (doc_id, pages): (Uuid, Option<i32>) = sqlx::query_as(
-            "select d.id, d.pages from src s join document d on d.id = s.document_id \
-             where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active' \
-             for share of d",
-        )
-        .bind(&q.src_id)
-        .bind(own.profile.id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(unknown)?;
+        let quoted = "select d.id, d.pages from src s join document d on d.id = s.document_id \
+             where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active'";
+        let (doc_id, _): (Uuid, Option<i32>) = sqlx::query_as(quoted)
+            .bind(&q.src_id)
+            .bind(own.profile.id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(unknown)?;
+        // The document row, through the lock primitive, then the same read under the lock: a document
+        // that left the profile or was retracted meanwhile is no quote source.
+        crate::lock_set::LockSet::new()
+            .document(doc_id, crate::lock_set::RowMode::Share)
+            .acquire(&mut *conn)
+            .await?;
+        let (locked_id, pages): (Uuid, Option<i32>) = sqlx::query_as(quoted)
+            .bind(&q.src_id)
+            .bind(own.profile.id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(unknown)?;
+        if locked_id != doc_id {
+            return Err(unknown());
+        }
         if !crate::documents::file_opens(&mut *conn, &own, doc_id).await? {
             return Err(unknown());
         }

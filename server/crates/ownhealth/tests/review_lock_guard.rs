@@ -13,8 +13,16 @@
 //!   be checked, so it fails until reviewed;
 //! - the key of a blob, export, blob copy or mail-move advisory lock in any literal.
 //!
-//! The scan reads each literal as the program sees it (Rust escapes decoded). Test modules in their own
-//! files (`tests.rs`, `tests/`) are skipped: their gates lock rows on purpose.
+//! The scan reads each literal as the program sees it (Rust escapes decoded, SQL comments cut as
+//! PostgreSQL cuts them), so `for /* x */ update`, a `--` comment inside a lock clause, a schema prefix
+//! before a `{table}` piece and an escaped advisory key are all seen. Test modules in their own files
+//! (`tests.rs`, `tests/`) are skipped: their gates lock rows on purpose.
+//!
+//! Out of scope: SQL split across several literals and joined by the program (`concat!`, `format!`
+//! arguments that are themselves SQL, `QueryBuilder::push`). Each literal is scanned alone, so a lock
+//! clause or a key built from two literals is not seen; a literal that ends in a lock clause with no
+//! `FROM`, or that holds a `{...}` piece where a table or a lock goes, still fails as a fragment. The
+//! runtime order check (`LockSet::acquire` in a debug build) covers what goes through the primitive.
 //!
 //! A lock that must stay outside the primitive is listed in `AUDITED`, as the scan normalizes the whole
 //! literal, with the reason it keeps the order. A literal must match its entry exactly, so a lock added
@@ -28,59 +36,19 @@ use std::path::Path;
 use regex::Regex;
 
 // Locks that stay outside the primitive, each a whole statement as the scan normalizes it, with the
-// reason it keeps the lock order.
+// reason it keeps the lock order. None locks a document, an imaging import or a candidate row: those
+// rows close the order (a debug build refuses an earlier lock after one of them), so they are taken
+// through `lock_set.rs`, where the order check records them.
 const AUDITED: &[(&str, &str)] = &[
-    // Profile and upload advisory lock are already held for a reviewed duplicate.
-    (
-        "ownhealth-core/src/documents.rs",
-        "select status = 'active' and profile_id is not distinct from $2 from document where id = $1 for update",
-    ),
-    // The metadata operation holds the profile and grant before reading the document.
-    (
-        "ownhealth-core/src/documents.rs",
-        "select revision, doc_type, flags ? 'cgm_csv' as cgm, status from document where id = $1 and profile_id = $2 for update",
-    ),
     // Detail reads take the profile, then only the proposal row.
     (
         "ownhealth-core/src/documents/import_transfer.rs",
         "select t.*, false as expired, 'open'::text as review_status from import_transfer t join review_item r on r.id = t.proposal_id where t.proposal_id = $1 and t.profile_id = $2 and r.status = 'open' for share of r",
     ),
-    // Quote mutations lock the quote's profile before the document.
-    (
-        "ownhealth-core/src/notes.rs",
-        "select d.id, d.pages from src s join document d on d.id = s.document_id where s.id = $1 and s.profile_id = $2 and d.profile_id = $2 and d.status = 'active' for share of d",
-    ),
-    // Export jobs lock the profile and export key before reading the document.
-    (
-        "ownhealth-devices/src/garmin_zip.rs",
-        "select profile_id, encode(blob_sha256, 'hex'), flags, status from document where id = $1 and mime = $2 for update",
-    ),
-    (
-        "ownhealth-ingest-structured/src/apple_health/mod.rs",
-        "select flags from document where id = $1 and profile_id = $2 and status = 'active' for update",
-    ),
-    (
-        "ownhealth-ingest-structured/src/apple_health/mod.rs",
-        "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags from document where id = $1 for update",
-    ),
-    // lock_profile_then_document for C-CDA and FHIR takes the profile before the document.
-    (
-        "ownhealth-ingest-structured/src/jobs.rs",
-        "select profile_id, household_id, status, encode(blob_sha256, 'hex'), mime, filename, flags from document where id = $1 for update",
-    ),
     // The study importer takes its profile and import locks before opening or refreshing an item.
     (
         "ownhealth-imaging/src/import.rs",
         "select id from review_item where kind = $1 and status = 'open' and ref_table = 'imaging_import' and ref_id = $2 and payload->>'study_uid' = $3 order by created_at, id limit 1 for update",
-    ),
-    // Link rebuild locks the import and reads the review rows without locking them.
-    (
-        "ownhealth-imaging/src/rebuild.rs",
-        "select not links_complete from imaging_import where id = $1 for no key update",
-    ),
-    (
-        "ownhealth-imaging/src/rebuild.rs",
-        "select id from imaging_import where id = $1 for key share",
     ),
     // PDF and OCR import hold the profile and document before merging pending pages.
     (
@@ -192,7 +160,8 @@ impl Scan {
             guarded: Regex::new(&format!(r"\b(?:{})\b", GUARDED.join("|")))?,
             from: Regex::new(r"\bfrom\b|\block\s+table\b")?,
             // a piece filled in where a relation or a locked alias goes
-            hole: Regex::new(r"\b(?:from|join|table|only|update|into|using|of)\s+\{")?,
+            // (`public.{table}` too)
+            hole: Regex::new(r"\b(?:from|join|table|only|update|into|using|of)\s+(?:[a-z_][a-z0-9_$]*\s*\.\s*)*\{")?,
         })
     }
 
@@ -236,7 +205,8 @@ impl Scan {
             .captures_iter(source)
             .filter_map(|token| {
                 let literal = token.name("sql")?;
-                let key = ADVISORY_KEYS.iter().find(|key| literal.as_str().contains(**key))?;
+                let text = normalize(literal.as_str());
+                let key = ADVISORY_KEYS.iter().find(|key| text.contains(**key))?;
                 Some((line_of(source, literal.start()), *key))
             })
             .collect()
@@ -277,19 +247,21 @@ impl Scan {
     }
 }
 
-/// A literal as the scan compares it: the text the program sees, without double quotes (so a quoted
-/// identifier reads as its name), lower case, one space between words.
+/// A literal as the scan compares it: the text the program sees, without SQL comments (each becomes a
+/// space, as PostgreSQL reads it), without double quotes (so a quoted identifier reads as its name),
+/// lower case, one space between words.
 fn normalize(literal: &str) -> String {
     let raw = literal.starts_with('r');
     let body = literal.trim_start_matches(['r', '#']).trim_end_matches('#');
     let body = body.strip_prefix('"').and_then(|b| b.strip_suffix('"')).unwrap_or(body);
     let text = if raw { body.to_string() } else { unescape(body) };
-    let sql = text.replace('"', "").to_ascii_lowercase();
+    let sql = without_comments(&text).replace('"', "").to_ascii_lowercase();
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The string a Rust (non-raw) literal holds. A line continuation, a line break or a tab becomes a
-/// space: it separates words, so it cannot join or split a lock clause out of sight.
+/// The string a Rust (non-raw) literal holds. A line break stays one, since it ends a `--` comment; a
+/// line continuation or a tab becomes a space: it separates words, so it cannot join or split a lock
+/// clause out of sight.
 fn unescape(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
@@ -299,7 +271,8 @@ fn unescape(body: &str) -> String {
             continue;
         }
         match chars.next() {
-            Some('n' | 'r' | 't' | '0' | '\n') => {
+            Some('n' | 'r') => out.push('\n'),
+            Some('t' | '0' | '\n') => {
                 while chars.next_if(|c| c.is_whitespace()).is_some() {}
                 out.push(' ');
             }
@@ -358,6 +331,67 @@ fn without_constants(sql: &str) -> String {
         }
         out.push_str("''");
         i = end + 1;
+    }
+    out
+}
+
+/// `text` (a decoded literal) with each SQL comment cut to a space, as PostgreSQL lexes them: `--` up to
+/// the end of its line, `/* ... */` nested. A comment marker inside a string constant (`'...'`, with
+/// `''` and `E''` escapes) or a quoted identifier (`"..."`) starts nothing. A quote or a block comment
+/// the scan cannot close leaves the rest of the text in view, so a comment never hides SQL.
+fn without_comments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            let escapes = c == '\'' && i >= 1 && matches!(chars[i - 1], 'e' | 'E') && (i < 2 || !word(chars[i - 2]));
+            let mut j = i + 1;
+            let end = loop {
+                match chars.get(j) {
+                    None => break None,
+                    Some('\\') if escapes => j += 2,
+                    Some(&q) if q == c && chars.get(j + 1) == Some(&c) => j += 2,
+                    Some(&q) if q == c => break Some(j),
+                    Some(_) => j += 1,
+                }
+            };
+            let Some(end) = end else {
+                out.extend(&chars[i..]);
+                break;
+            };
+            out.extend(&chars[i..=end]);
+            i = end + 1;
+        } else if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(' ');
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            let (mut depth, mut j) = (1, i + 2);
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
+                    depth += 1;
+                    j += 2;
+                } else if chars[j] == '*' && chars.get(j + 1) == Some(&'/') {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if depth > 0 {
+                out.extend(&chars[i..]);
+                break;
+            }
+            out.push(' ');
+            i = j;
+        } else {
+            out.push(c);
+            i += 1;
+        }
     }
     out
 }
@@ -507,19 +541,61 @@ fn an_audited_lock_with_another_lock_in_its_statement_needs_review() -> anyhow::
     let scan = Scan::new()?;
     let (file, audited) = AUDITED
         .iter()
-        .find(|(file, _)| *file == "ownhealth-devices/src/garmin_zip.rs")
-        .expect("the Garmin export lock is audited");
+        .find(|(_, statement)| statement.ends_with("for update of t"))
+        .expect("the transfer's own row lock is audited");
     let found = scan.source_locks(&literals(&[audited]));
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(audited_lock(file, &found[0].1, &BTreeSet::new()).is_some(), "{found:?}");
     // The same statement with a review item locked in a scalar subquery is another statement.
     let widened = audited.replacen(
-        "select profile_id,",
-        "select (select id from review_item where document_id = $1 for update) as item, profile_id,",
+        "select t.*,",
+        "select (select id from review_item where document_id = $1 for update) as item, t.*,",
         1,
     );
     let found = scan.source_locks(&literals(&[&widened]));
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(audited_lock(file, &found[0].1, &BTreeSet::new()), None, "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn comments_schema_prefixes_and_escaped_keys_hide_no_lock() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    // Valid PostgreSQL 17 lock statements: a comment inside the lock clause, nested or to the end of
+    // its line, and a `--` inside a string constant that starts no comment.
+    let probes = [
+        "select id from document where id = $1 for /* lock */ update",
+        "select id from document where id = $1 for /* a /* nested */ note */ no key update",
+        "select id from document where id = $1 for -- the lock\n update",
+        "select id from note where body = '--' or id in (select id from document) for update",
+        "select id from note where body = E'\\'--' or id in (select id from document) for update",
+        // an unclosed block comment leaves the rest in view
+        "select id from document where id = $1 for share /* no end",
+    ];
+    let found = scan.source_locks(&literals(&probes));
+    assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
+    // A lock clause that only a comment holds is no lock.
+    let commented = [
+        "select id from document where id = $1 -- for update",
+        "select id from document where id = $1 /* for update */",
+    ];
+    let found = scan.source_locks(&literals(&commented));
+    assert!(found.is_empty(), "{found:#?}");
+    // A schema prefix before a piece `format!` fills in is still a hole.
+    let source = r#"
+        let a = format!("select id from public.{table} where id = $1 for update");
+        let b = format!("select n.id from note n join public . {t} x on x.id = n.id for update of n");
+        let ok = "select id from public.job where id = $1 for update skip locked";
+    "#;
+    let lines: Vec<_> = scan.source_locks(source).iter().map(|(line, ..)| *line).collect();
+    assert_eq!(lines, [2, 3]);
+    // Advisory keys are matched in the decoded literal.
+    let source = r#"
+        let a = "select pg_advisory_xact_lock(hashtext('ownhealth.\x62lob:' || $1))";
+        let b = "ownhealth\u{2e}mail_move";
+        let c = "ownhealth.import.staging:";
+    "#;
+    let keys: Vec<_> = scan.advisory_keys(source).into_iter().map(|(_, key)| key).collect();
+    assert_eq!(keys, ["ownhealth.blob:", "ownhealth.mail_move"]);
     Ok(())
 }

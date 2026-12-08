@@ -5,6 +5,7 @@ use ownhealth_core::Error;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document, create_document_without_reactivation};
 use ownhealth_core::jobs::{Job, JobContext, JobError};
+use ownhealth_core::lock_set::{LockSet, RowMode};
 use serde_json::Value;
 use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
@@ -68,9 +69,13 @@ pub async fn lock_profile_then_document_with_limit(
         } else {
             None
         };
+        LockSet::new()
+            .document(document_id, RowMode::Update)
+            .acquire(&mut sp)
+            .await?;
         let row: Option<DocRow> = sqlx::query_as(
             "select profile_id, household_id, status, encode(blob_sha256, 'hex'), mime, filename, flags
-             from document where id = $1 for update",
+             from document where id = $1",
         )
         .bind(document_id)
         .fetch_optional(&mut *sp)
