@@ -39,6 +39,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{
     document_is_sensitive, may_read_genome_document, scope_for, scope_sql, sensitive_document_sql,
 };
+use ownhealth_core::lock_set::RowMode;
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
 use ownhealth_core::{Error, Runtime};
 use serde_json::{Map, Value, json};
@@ -840,8 +841,8 @@ pub async fn reassign_document(
         let doc_type: Option<String> = row.try_get("doc_type")?;
         let needs_profile_write =
             document_change_needs_profile_write(&mime, flags.get("shc").is_some(), doc_type.as_deref());
-        let lock_source = async |conn: &mut PgConnection| {
-            if needs_profile_write {
+        let lock_source = async |conn: &mut PgConnection, mode: RowMode| {
+            if needs_profile_write || mode >= RowMode::NoKeyUpdate {
                 ownhealth_core::access::lock_own_permission_for_update(conn, principal, source_id).await
             } else {
                 lock_own_permission(conn, principal, source_id).await
@@ -859,7 +860,7 @@ pub async fn reassign_document(
         let (mut source_perm, mut target_perm) = (None, None);
         for (&pid, &mode) in &modes {
             if pid == source_id {
-                match lock_source(&mut sp).await {
+                match lock_source(&mut sp, mode).await {
                     Ok(perm) => source_perm = Some(perm),
                     Err(error @ Error::AccessDenied { .. }) => {
                         sp.rollback().await?;
@@ -874,7 +875,13 @@ pub async fn reassign_document(
                     target_perm.clone_from(&source_perm);
                 }
             } else if pid == target_id {
-                target_perm = Some(lock_own_permission(&mut sp, principal, target_id).await?);
+                // In the mode the plan asks for: a child of the move that writes its profile needs more
+                // than the grant check's share lock.
+                target_perm = Some(if mode >= RowMode::NoKeyUpdate {
+                    ownhealth_core::access::lock_own_permission_for_update(&mut sp, principal, target_id).await?
+                } else {
+                    lock_own_permission(&mut sp, principal, target_id).await?
+                });
             } else {
                 ownhealth_core::lock_set::lock_profile(&mut sp, pid, mode).await?;
             }
