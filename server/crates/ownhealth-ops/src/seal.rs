@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use ownhealth_core::blobs::{self, BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::keys::Slot;
+use ownhealth_core::lock_set::{LockSet, RowMode};
 use ownhealth_core::secrets::{self, SecretBox};
 use ownhealth_core::{Error, Result};
 use serde_json::{Value, json};
@@ -79,8 +80,33 @@ struct Owners {
     owners: Vec<BlobOwner>,
     ownerless: bool,
     claims: Vec<(Uuid, String, Uuid)>,
-    /// An item's linked document changed after the document locks were taken.
+    /// An item's linked document is not among the documents read.
     retry: bool,
+    /// The rows that name the file, as this read found them.
+    rows: OwnerRows,
+}
+
+/// The rows that name a file, by key: what [`lock_owner_rows`] locks, and what a read under those locks
+/// must not outgrow.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OwnerRows {
+    documents: BTreeSet<Uuid>,
+    datasets: BTreeSet<Uuid>,
+    imports: BTreeSet<Uuid>,
+    held: BTreeSet<Uuid>,
+    evidence: BTreeSet<Uuid>,
+    items: BTreeSet<(Uuid, String)>,
+}
+
+impl OwnerRows {
+    fn covers(&self, other: &OwnerRows) -> bool {
+        other.documents.is_subset(&self.documents)
+            && other.datasets.is_subset(&self.datasets)
+            && other.imports.is_subset(&self.imports)
+            && other.held.is_subset(&self.held)
+            && other.evidence.is_subset(&self.evidence)
+            && other.items.is_subset(&self.items)
+    }
 }
 
 impl Owners {
@@ -113,11 +139,9 @@ fn names(table: &str, prefix: &str) -> String {
 }
 
 /// The five queries [`owners`] runs: documents (by their own file, their pages' and their OCR
-/// layers'), genome datasets, imaging uploads, pending blob owners and inbox rows.
-fn owner_sql(lock: bool) -> [String; 5] {
-    let lock_rows = if lock { " for update" } else { "" };
-    let lock_docs = if lock { " for update of d" } else { "" };
-    let lock_items = if lock { " for update of i" } else { "" };
+/// layers'), genome datasets, imaging uploads, pending blob owners and inbox rows. None of them locks:
+/// [`lock_owner_rows`] locks what they found, in the lock order, and [`seal_file`] reads them again.
+fn owner_sql() -> [String; 5] {
     [
         format!(
             "with matched as ( \
@@ -127,30 +151,29 @@ fn owner_sql(lock: bool) -> [String; 5] {
                union all select i.document_id, false from source_item i \
                where {} and i.raw_released_at is null and i.profile_id is null and i.document_id is not null \
              ), named as (select id, bool_or(names_blob) as names_blob from matched group by id) \
-             select d.id, d.profile_id, n.names_blob from named n join document d using (id) \
-             order by d.id{lock_docs}",
+             select d.id, d.profile_id, n.names_blob from named n join document d using (id) order by d.id",
             names("document", ""),
             names("document_page", ""),
             names("ocr_run", ""),
             names("source_item", "i.")
         ),
         format!(
-            "select profile_id from genome_dataset where {} order by id{lock_rows}",
+            "select id, profile_id from genome_dataset where {} order by id",
             names("genome_dataset", "")
         ),
         format!(
-            "select profile_id from imaging_import where {} order by id{lock_rows}",
+            "select id, profile_id from imaging_import where {} order by id",
             names("imaging_import", "")
         ),
         format!(
-            "with held as (select id from quarantine_item where {} and status = 'held' order by id{lock_rows}), \
-             evidence as (select id from family_ancestor_document where {} and revoked_at is null order by id{lock_rows}) \
-             select id from held union all select id from evidence",
+            "with held as (select id from quarantine_item where {} and status = 'held'), \
+             evidence as (select id from family_ancestor_document where {} and revoked_at is null) \
+             select true, id from held union all select false, id from evidence order by 1, 2",
             names("quarantine_item", ""),
             names("family_ancestor_document", "")
         ),
         // An older row uses its document's owner, then the one profile of its released mail's
-        // documents, then its inbox's profile. The first query locks linked documents for claims.
+        // documents, then its inbox's profile.
         format!(
             "select i.source_id, i.external_id, i.profile_id, i.quarantine_id, q.status, i.document_id, \
              coalesce((select case when count(distinct r.profile_id) = 1 \
@@ -158,7 +181,7 @@ fn owner_sql(lock: bool) -> [String; 5] {
                where r.id = any(q.released_document_ids) and r.profile_id is not null), s.profile_id) \
              from source_item i left join quarantine_item q on q.id = i.quarantine_id \
              left join source s on s.id = i.source_id \
-             where {} and i.raw_released_at is null order by i.source_id, i.external_id{lock_items}",
+             where {} and i.raw_released_at is null order by i.source_id, i.external_id",
             names("source_item", "i.")
         ),
     ]
@@ -167,13 +190,11 @@ fn owner_sql(lock: bool) -> [String; 5] {
 /// The owners of the rows that name `sha`, read as each reader reads them: a document and its pages
 /// and OCR layers by the document, and a genome file or imaging upload by its profile. Pending
 /// item IDs locate held mail and ancestor evidence. Inbox rows use the backup's ownership rules.
-/// An inbox row older than migration 1249 becomes a claim. With `lock`, the rows stay locked until
-/// the caller's transaction ends.
-async fn owners(conn: &mut PgConnection, sha: &[u8], lock: bool) -> Result<Owners> {
-    let [docs_sql, genome_sql, imaging_sql, pending_sql, items_sql] = owner_sql(lock);
+/// An inbox row older than migration 1249 becomes a claim. `locked` is a read under
+/// [`lock_owner_rows`]: an older inbox row whose document the read does not name then asks for a retry.
+async fn owners(conn: &mut PgConnection, sha: &[u8], locked: bool) -> Result<Owners> {
+    let [docs_sql, genome_sql, imaging_sql, pending_sql, items_sql] = owner_sql();
     let mut out = Owners::default();
-    // Take all document locks in id order before any dataset lock, including documents linked
-    // from inbox rows whose raw file differs from the document's own file.
     let docs: Vec<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(AssertSqlSafe(docs_sql))
         .bind(sha)
         .fetch_all(&mut *conn)
@@ -184,24 +205,32 @@ async fn owners(conn: &mut PgConnection, sha: &[u8], lock: bool) -> Result<Owner
             out.add(BlobOwner::of_document(profile, id));
         }
         document_profiles.insert(id, profile);
+        out.rows.documents.insert(id);
     }
-    let genome: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(genome_sql))
+    let genome: Vec<(Uuid, Uuid)> = sqlx::query_as(AssertSqlSafe(genome_sql))
         .bind(sha)
         .fetch_all(&mut *conn)
         .await?;
-    let imaging: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(imaging_sql))
+    let imaging: Vec<(Uuid, Uuid)> = sqlx::query_as(AssertSqlSafe(imaging_sql))
         .bind(sha)
         .fetch_all(&mut *conn)
         .await?;
-    for profile in genome.into_iter().chain(imaging) {
+    out.rows.datasets = genome.iter().map(|(id, _)| *id).collect();
+    out.rows.imports = imaging.iter().map(|(id, _)| *id).collect();
+    for (_, profile) in genome.into_iter().chain(imaging) {
         out.add(BlobOwner::Profile(profile));
     }
-    let pending: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(pending_sql))
+    let pending: Vec<(bool, Uuid)> = sqlx::query_as(AssertSqlSafe(pending_sql))
         .bind(sha)
         .fetch_all(&mut *conn)
         .await?;
-    for item in pending {
+    for (held, item) in pending {
         out.add(BlobOwner::Pending(item));
+        if held {
+            out.rows.held.insert(item);
+        } else {
+            out.rows.evidence.insert(item);
+        }
     }
     type Item = (
         Uuid,
@@ -217,14 +246,15 @@ async fn owners(conn: &mut PgConnection, sha: &[u8], lock: bool) -> Result<Owner
         .fetch_all(&mut *conn)
         .await?;
     for (source, external_id, profile, mail, status, document, fallback) in items {
+        out.rows.items.insert((source, external_id.clone()));
         match (profile, mail, status.as_deref()) {
             (Some(p), _, _) => out.add(BlobOwner::Profile(p)),
             (None, Some(item), Some("held")) => out.add(BlobOwner::Pending(item)),
             // older than migration 1249: an arrival, or a mail released before it
             (None, None, _) | (None, Some(_), Some("released")) => {
                 let linked = document.and_then(|id| document_profiles.get(&id));
-                if lock && document.is_some() && linked.is_none() {
-                    // The newly linked document was absent when we took the ordered locks.
+                if locked && document.is_some() && linked.is_none() {
+                    // The newly linked document was absent when the rows were locked.
                     out.retry = true;
                     continue;
                 }
@@ -241,6 +271,44 @@ async fn owners(conn: &mut PgConnection, sha: &[u8], lock: bool) -> Result<Owner
         }
     }
     Ok(out)
+}
+
+/// Lock the rows `rows` names until the transaction ends: documents, imaging uploads and genome datasets
+/// through the lock primitive, in its order, then the held mail, ancestor evidence and inbox rows, which
+/// are outside that order, each by key. The caller holds the profiles and the copy lock, which come
+/// first.
+async fn lock_owner_rows(conn: &mut PgConnection, rows: &OwnerRows) -> Result<()> {
+    let mut set = LockSet::new();
+    for &document in &rows.documents {
+        set.document(document, RowMode::Update);
+    }
+    for &import in &rows.imports {
+        set.imaging_import(import, RowMode::Update);
+    }
+    for &dataset in &rows.datasets {
+        set.dataset(dataset);
+    }
+    set.acquire(&mut *conn).await?;
+    let held: Vec<Uuid> = rows.held.iter().copied().collect();
+    sqlx::query("select id from quarantine_item where id = any($1) order by id for update")
+        .bind(&held)
+        .execute(&mut *conn)
+        .await?;
+    let evidence: Vec<Uuid> = rows.evidence.iter().copied().collect();
+    sqlx::query("select id from family_ancestor_document where id = any($1) order by id for update")
+        .bind(&evidence)
+        .execute(&mut *conn)
+        .await?;
+    let (sources, external_ids): (Vec<Uuid>, Vec<String>) = rows.items.iter().cloned().unzip();
+    sqlx::query(
+        "select i.source_id from source_item i join unnest($1::uuid[], $2::text[]) k(source_id, external_id) \
+         using (source_id, external_id) order by i.source_id, i.external_id for update of i",
+    )
+    .bind(&sources)
+    .bind(&external_ids)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 fn task_failed(e: tokio::task::JoinError) -> Error {
@@ -338,9 +406,12 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
             tracing::info!("waiting for a running backup to finish copying the files");
             blobs::removal_lock(&mut tx, true).await?;
         }
+        lock_owner_rows(&mut tx, &before.rows).await?;
         let now = owners(&mut tx, &bytes, true).await?;
-        if now.retry || now.owners.iter().any(|o| !before.owners.contains(o)) {
-            continue; // an owner came between the lookup and the lock (a move): its key first
+        // A row that names the file came after the lookup (a move, a new link): lock it too, and an owner
+        // that came then needs its key first.
+        if now.retry || !before.rows.covers(&now.rows) || now.owners.iter().any(|o| !before.owners.contains(o)) {
+            continue;
         }
         if !now.named() {
             return Ok(Outcome::Unnamed);
@@ -441,8 +512,9 @@ async fn seal_token(pool: &PgPool, sb: &SecretBox, source: Uuid, profile: Uuid) 
     // the key first, before the row lock (see `warm`)
     secrets::open_profile_key(sb, profile).await?;
     let mut tx = pool.begin().await?;
+    ownhealth_core::lock_set::lock_source(&mut tx, source, RowMode::Update).await?;
     let row: Option<(Uuid, Option<Uuid>, Option<Uuid>)> =
-        sqlx::query_as("select household_id, profile_id, secret_id from source where id = $1 for update")
+        sqlx::query_as("select household_id, profile_id, secret_id from source where id = $1")
             .bind(source)
             .fetch_optional(&mut *tx)
             .await?;
@@ -634,53 +706,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inbox_claim_reads_the_linked_owner_under_the_document_lock() {
-        let [locked, _, _, _, items] = owner_sql(true);
-        let [plan, _, _, _, _] = owner_sql(false);
+    fn inbox_claim_reads_the_linked_owner_and_no_query_locks() {
+        let [docs, _, _, _, items] = owner_sql();
         assert!(
-            locked.contains("select i.document_id, false from source_item i"),
-            "{locked}"
+            docs.contains("select i.document_id, false from source_item i"),
+            "{docs}"
         );
-        assert!(locked.contains("order by d.id for update of d"), "{locked}");
-        assert!(!plan.contains("for update"), "{plan}");
         assert!(items.contains("i.document_id"), "{items}");
-        assert!(!items.contains("for update of d"), "{items}");
+        for sql in owner_sql() {
+            assert!(!sql.contains(" for "), "the owner reads take no lock: {sql}");
+        }
     }
 
     #[test]
-    fn sealing_and_clinvar_lock_documents_before_datasets() {
-        let source = include_str!("seal.rs")
-            .split_once("async fn owners(")
-            .expect("the sealing owner lookup exists")
-            .1;
-        let docs = source.find("AssertSqlSafe(docs_sql)").expect("sealing reads documents");
-        let datasets = source
-            .find("AssertSqlSafe(genome_sql)")
-            .expect("sealing reads datasets");
-        assert!(docs < datasets);
+    fn sealing_and_clinvar_lock_documents_before_imports_and_datasets() {
+        let lock = include_str!("seal.rs")
+            .split_once("async fn lock_owner_rows(")
+            .expect("sealing locks its rows")
+            .1
+            .split_once("\n}\n")
+            .expect("the row lock helper ends")
+            .0;
+        assert!(lock.contains("set.acquire("), "sealing locks through the primitive");
         let clinvar = include_str!("../../ownhealth-genome/src/clinvar.rs")
             .split_once("async fn diff_dataset(")
             .expect("the ClinVar dataset comparison exists")
             .1;
         assert!(clinvar.contains("review_locks::lock_clinvar_dataset"));
+        // Only the ClinVar plan's own body: a lock in a later helper must not satisfy the check.
         let plan = include_str!("../../ownhealth-core/src/review_locks.rs")
             .split_once("impl LockPlan for ClinvarDataset {")
             .expect("the shared ClinVar lock plan exists")
-            .1;
+            .1
+            .split_once("\n}\n")
+            .expect("the ClinVar plan ends")
+            .0;
         for lock in ["set.profile(", "set.document(", "set.dataset("] {
             assert!(plan.contains(lock), "the ClinVar plan misses {lock}");
         }
-        // The lock primitive takes every set in one order: profiles, then documents, then datasets.
+        // The lock primitive takes every set in one order: profiles, documents, imports, then datasets.
         let acquire = include_str!("../../ownhealth-core/src/lock_set.rs")
-            .split_once("pub async fn acquire(")
-            .expect("the lock primitive acquires a set")
+            .split_once("async fn take(")
+            .expect("the lock primitive takes a set")
             .1;
         let profiles = acquire.find("&self.profiles").expect("lock the profiles");
         let docs = acquire
-            .find("\"document\", &self.documents")
+            .find("(\"document\", Step::Document")
             .expect("lock the documents");
-        let datasets = acquire.find("\"genome_dataset\"").expect("lock the datasets");
-        assert!(profiles < docs && docs < datasets);
+        let imports = acquire.find("(\"imaging_import\"").expect("lock the imports");
+        let datasets = acquire.find("(\"genome_dataset\"").expect("lock the datasets");
+        assert!(profiles < docs && docs < imports && imports < datasets);
     }
 
     #[test]
@@ -710,13 +785,11 @@ mod tests {
     /// there joins the queries by itself, and a table added there needs a query here.
     #[test]
     fn the_queries_read_every_column() {
-        for lock in [false, true] {
-            let sql = owner_sql(lock).join("\n");
-            for (table, cols) in COLUMNS {
-                assert!(sql.contains(&format!("from {table} ")), "no query reads {table}");
-                for col in *cols {
-                    assert!(sql.contains(col), "no query reads {table}.{col}");
-                }
+        let sql = owner_sql().join("\n");
+        for (table, cols) in COLUMNS {
+            assert!(sql.contains(&format!("from {table} ")), "no query reads {table}");
+            for col in *cols {
+                assert!(sql.contains(col), "no query reads {table}.{col}");
             }
         }
     }
