@@ -36,7 +36,7 @@ use ownhealth_core::fhir::versions::{
     ImportSource, ResourceIdentity, Version, lock_versions, resource_versions, reviewed_version,
 };
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::observations::ObservationIn;
+use ownhealth_core::observations::{EffectiveTiming, ObservationIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
 use ownhealth_core::review::{ReviewItem, ReviewItemIn, RouteFact, create_item, route_fact};
@@ -1210,11 +1210,16 @@ impl Run<'_> {
         extra.insert("json_pointer".into(), json!(e.pointer));
         extra.insert("resource_type".into(), json!("Observation"));
         extra.insert("supersedes".into(), json!(previous.map(|p| p.to_string())));
+        // committed, now or on accept, with the timing the row was judged with
+        let timing = row
+            .timing
+            .unwrap_or_else(|| EffectiveTiming::unspecified(obs.effective_at));
         let result = route_fact(
             conn,
             RouteFact {
                 provisional: resource.get("status").and_then(Value::as_str) == Some("preliminary"),
                 extra_payload: Some(extra),
+                timing: Some(timing),
                 ..RouteFact::new(&obs, &src, &checks, 1.0, allowance, self.identity)
             },
         )
@@ -1231,7 +1236,12 @@ impl Run<'_> {
         resource: &Value,
         tail: &str,
     ) -> Result<(ObservationIn, Vec<Check>)> {
-        let when = row.effective_at.unwrap_or_else(|| Utc::now().fixed_offset());
+        // judged and stored with the timing the source sent: a dateTime keeps its offset, so its
+        // local date is the date the row is judged and shown on
+        let timing = row
+            .timing
+            .unwrap_or_else(|| EffectiveTiming::unspecified(Utc::now().fixed_offset()));
+        let when = timing.at();
         let nonempty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
         let received_loinc = nonempty(&row.loinc);
         let received_ucum = nonempty(&row.unit_ucum);
@@ -1247,7 +1257,16 @@ impl Run<'_> {
             "en"
         };
         let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
-        let normalized = normalize::normalize_row(
+        // judged on the value and bounds it stores: the received ones
+        let received = normalize::Received {
+            value_num: row.value_num,
+            value_cmp: row.value_cmp.clone(),
+            value_code: row.value_code.clone(),
+            ref_low: row.ref_low,
+            ref_high: row.ref_high,
+            printed_unit: row.printed_unit.clone(),
+        };
+        let normalized = normalize::normalize_received_row(
             &mut *conn,
             &normalize::RowIn {
                 profile_id: self.profile.id,
@@ -1256,7 +1275,7 @@ impl Run<'_> {
                 printed_unit,
                 printed_range: row.printed_ref_range.as_deref(),
                 printed_flag: row.interpretation.as_deref(),
-                timing: ownhealth_core::observations::EffectiveTiming::unspecified(when),
+                timing,
                 lang,
                 specimen: None,
                 provider: None,
@@ -1266,6 +1285,7 @@ impl Run<'_> {
                 method: None,
                 document_id: Some(self.document_id),
             },
+            &received,
         )
         .await;
         let normalized = normalized?;

@@ -11,7 +11,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::family::{self, FamilyCondition, MemberIn};
 use ownhealth_core::fhir::loinc_of;
-use ownhealth_core::observations::SENSITIVITY;
+use ownhealth_core::observations::{EffectiveTiming, SENSITIVITY};
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
@@ -117,6 +117,8 @@ pub struct ObsRow {
     pub unit_ucum: Option<String>,
     pub interpretation: Option<String>,
     pub effective_at: Option<DateTime<FixedOffset>>,
+    /// How the source dated the row ([`parse_timing`]): it is judged and stored with this.
+    pub timing: Option<EffectiveTiming>,
     pub checks: Vec<Check>,
 }
 
@@ -231,6 +233,20 @@ pub fn parse_datetime(v: Option<&Value>) -> Option<DateTime<FixedOffset>> {
         10 => utc(py::fromisoformat_date(v)?),
         _ => py::fromisoformat_aware(&v.replace('Z', "+00:00")),
     }
+}
+
+/// The timing a FHIR date or dateTime is stored with. A full date is a date-only row of that day. A
+/// dateTime keeps its instant and its offset, so its local date is the row's date. A year or a month
+/// alone, or an offset the store cannot keep, keeps the unspecified precision (the UTC date).
+pub fn parse_timing(v: Option<&Value>) -> Option<EffectiveTiming> {
+    let at = parse_datetime(v)?;
+    let offset = at.offset().local_minus_utc();
+    Some(match v?.as_str()?.chars().count() {
+        10 => EffectiveTiming::date_only(at, at.date_naive()),
+        4 | 7 => EffectiveTiming::unspecified(at),
+        _ if offset % 60 == 0 && offset.abs() <= 14 * 3_600 => EffectiveTiming::exact(at),
+        _ => EffectiveTiming::unspecified(at),
+    })
 }
 
 pub fn parse_date(v: Option<&Value>) -> Option<NaiveDate> {
@@ -587,8 +603,9 @@ fn obs_row(
     category: &str,
     code: Option<&Value>,
     src: &Value,
-    when: Option<DateTime<FixedOffset>>,
+    timing: Option<EffectiveTiming>,
 ) -> Option<ObsRow> {
+    let when = timing.map(|t| t.at());
     let val = value(src)?;
     let name = concept_text(code)
         .filter(|n| !n.is_empty())
@@ -622,6 +639,7 @@ fn obs_row(
         unit_ucum: val.unit_ucum,
         interpretation: interp(src),
         effective_at: when,
+        timing,
         checks,
     })
 }
@@ -647,7 +665,7 @@ pub fn observation(r: &Value) -> Mapped {
     let effective = get_truthy(Some(r), "effectiveDateTime")
         .or_else(|| get_truthy(Some(r), "effectiveInstant"))
         .or_else(|| get_truthy(r.get("effectivePeriod"), "start"));
-    let when = parse_datetime(effective).or_else(|| parse_datetime(r.get("issued")));
+    let when = parse_timing(effective).or_else(|| parse_timing(r.get("issued")));
     let mut rows = Vec::new();
     if let Some(main) = obs_row("", cat, r.get("code"), r, when) {
         rows.push(main);
@@ -1993,6 +2011,36 @@ mod tests {
             enc(json!({"meta": {"tag": [tag("superseded"), tag("current")]}})),
             Mapped::Record { .. }
         ));
+    }
+
+    #[test]
+    fn a_result_keeps_the_date_and_offset_it_was_sent_with() {
+        use ownhealth_core::observations::EffectivePrecision;
+        let t = |s: &str| parse_timing(Some(&json!(s))).map(|t| (t.precision(), t.calendar_date().to_string()));
+        // 00:30 at +01:00 is still 6 December in UTC; the result is of 7 December
+        assert_eq!(
+            t("2026-12-07T00:30:00+01:00"),
+            Some((EffectivePrecision::Exact, "2026-12-07".into()))
+        );
+        assert_eq!(
+            t("2026-12-07T00:30:00Z"),
+            Some((EffectivePrecision::Exact, "2026-12-07".into()))
+        );
+        assert_eq!(t("2026-12-07"), Some((EffectivePrecision::Date, "2026-12-07".into())));
+        assert_eq!(t("2026-12"), Some((EffectivePrecision::Unspecified, "2026-12-01".into())));
+        assert_eq!(t("2026"), Some((EffectivePrecision::Unspecified, "2026-01-01".into())));
+        assert_eq!(t("2026-12-07T00:30:00"), None);
+        let Mapped::Observations(rows) = observation(&json!({
+            "resourceType": "Observation", "status": "final",
+            "code": {"text": "Synthetic"}, "effectiveDateTime": "2026-12-07T00:30:00+01:00",
+            "valueQuantity": {"value": 5.9}
+        })) else {
+            panic!("an observation")
+        };
+        assert_eq!(
+            rows[0].timing.map(|t| (t.precision(), t.calendar_date().to_string())),
+            Some((EffectivePrecision::Exact, "2026-12-07".into()))
+        );
     }
 
     #[test]

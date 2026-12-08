@@ -23,7 +23,10 @@ use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
 use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, observation_tail, reviewed_version};
-use crate::observations::{CommitOptions, ObservationIn, commit_observation, supersede_observation_with_options};
+use crate::observations::{
+    CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation,
+    supersede_observation_with_options,
+};
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
 
@@ -255,6 +258,9 @@ pub struct RouteFact<'a> {
     pub candidate_row_id: Option<Uuid>,
     /// Merged into the review payload.
     pub extra_payload: Option<Map<String, Value>>,
+    /// How the source dated the fact; it is committed, now or on accept, with exactly this. None
+    /// stores the observation's instant with the unspecified precision (the UTC date).
+    pub timing: Option<EffectiveTiming>,
 }
 
 impl<'a> RouteFact<'a> {
@@ -277,7 +283,37 @@ impl<'a> RouteFact<'a> {
             provisional: false,
             candidate_row_id: None,
             extra_payload: None,
+            timing: None,
         }
+    }
+
+    fn timing(&self) -> EffectiveTiming {
+        self.timing
+            .unwrap_or_else(|| EffectiveTiming::unspecified(self.observation.effective_at))
+    }
+}
+
+/// The review payload keys that carry a fact's timing to its accept.
+const PRECISION_KEY: &str = "effective_precision";
+const DATE_KEY: &str = "effective_date";
+
+/// The timing an accepted candidate is committed with: the one it was routed with, unless the
+/// reviewer edited the instant, which keeps the precision and dates the row by the new instant.
+fn payload_timing(payload: &Value, obs: &ObservationIn, instant_edited: bool) -> EffectiveTiming {
+    let precision = payload
+        .get(PRECISION_KEY)
+        .and_then(Value::as_str)
+        .and_then(EffectivePrecision::parse)
+        .unwrap_or_default();
+    let date = payload
+        .get(DATE_KEY)
+        .and_then(Value::as_str)
+        .and_then(|d| d.parse::<chrono::NaiveDate>().ok());
+    match (precision, date) {
+        (EffectivePrecision::Date, Some(date)) if !instant_edited => {
+            EffectiveTiming::date_only(obs.effective_at, date)
+        }
+        (precision, _) => EffectiveTiming::new(obs.effective_at, precision),
     }
 }
 
@@ -293,7 +329,8 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
             CommitOptions {
                 status,
                 ..CommitOptions::new("auto")
-            },
+            }
+            .with_timing(&f.timing()),
         )
         .await?;
         return Ok(RouteResult {
@@ -313,6 +350,13 @@ pub async fn route_fact(conn: &mut PgConnection, f: RouteFact<'_>) -> Result<Rou
     payload.insert("row_conf".into(), json!(f.row_conf));
     payload.insert("why_not".into(), json!(decision.why_not));
     payload.insert("provisional".into(), json!(f.provisional));
+    let timing = f.timing();
+    if timing.precision() != EffectivePrecision::Unspecified {
+        payload.insert(PRECISION_KEY.into(), json!(timing.precision().as_str()));
+        if timing.precision() == EffectivePrecision::Date {
+            payload.insert(DATE_KEY.into(), json!(timing.stored_date().map(|d| d.to_string())));
+        }
+    }
     if let Some(extra) = f.extra_payload {
         payload.extend(extra);
     }
@@ -568,11 +612,13 @@ async fn accept_candidate(
     };
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
+    let timing = payload_timing(payload, &obs, edited.contains("effective_at"));
     let options = CommitOptions {
         status: if provisional { "provisional" } else { "current" },
         reviewed_by: Some(user_id),
         ..CommitOptions::new("person")
-    };
+    }
+    .with_timing(&timing);
     let mut committed = None;
     if let Some(old) = previous {
         // A changed upstream version replaces the value it corrects; if that one left the current
