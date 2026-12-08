@@ -409,7 +409,7 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
          -- the endpoint the publication went through: the link that existed when it was accepted,
          -- in its latest version, never a later relink (#305 review round 4)
          join lateral (
-           select m.* from family_member m
+           select m.id, m.profile_id, m.status, m.status_reason from family_member m
            where m.profile_id = fp.profile_id and m.ancestor_id = fp.ancestor_id
              and m.linked_in <= fp.accepted_in
            order by m.linked_in desc, m.recorded_at desc, m.id desc
