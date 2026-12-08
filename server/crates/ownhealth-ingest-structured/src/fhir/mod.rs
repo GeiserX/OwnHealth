@@ -2354,7 +2354,9 @@ mod inherit_tests {
         let bare = patient(None, "b");
         let card = patient(Some("resource:0"), "c");
         let rel_one = format!("{one}/FamilyMemberHistory/r");
-        let cases: Vec<(&str, Option<&str>, Option<&str>, Vec<&Entry>, Named)> = vec![
+        // what the case shows, the relative's fullUrl, its reference, the file's Patients, the answer
+        type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Vec<&'a Entry>, Named);
+        let cases: Vec<Case<'_>> = vec![
             ("relative", None, Some("Patient/b"), vec![&bare], Named::Patient(0)),
             (
                 "relative, versioned",
