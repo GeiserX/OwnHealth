@@ -209,6 +209,18 @@ impl DocumentChange {
             // The move's copies for the destination (the file, its page images and OCR layers, inbox
             // raw files) and the mail-move locks, before any document row.
             crate::documents::add_move_locks(conn, self.id, row.profile_id, Some(destination), &mut set).await?;
+            // The move dismisses the document's open review items: their decision locks (a family
+            // candidate writes its profile) come with the plan, not after the document row.
+            let open: Vec<Uuid> =
+                sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open' order by id")
+                    .bind(self.id)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            for id in open {
+                if let Some(item) = get_item(&mut *conn, id).await? {
+                    add_decision(&mut *conn, &mut set, &item, Decision::Change, Some(row.profile_id)).await?;
+                }
+            }
         }
         if self.with_studies {
             for profile in linked_study_profiles(conn, self.id).await? {
