@@ -1249,14 +1249,18 @@ impl Run<'_> {
         // the resource's language, by the rule rederive reads it with
         let lang = normalize::resource_language(resource);
         let printed_unit = received_ucum.as_deref().or(row.printed_unit.as_deref());
-        // judged on the value and bounds it stores: the received ones
+        // judged on the value and bounds it stores: the received ones, of the range that applies
+        let ctx = normalize::JudgingContext::new(timing, self.profile.sex_at_birth.as_deref(), self.profile.birth_date);
+        let sent = sent_range(row, &ctx);
         let received = normalize::Received {
             value_num: row.value_num,
             value_cmp: row.value_cmp.clone(),
             value_code: row.value_code.clone(),
-            ref_low: row.ref_low,
-            ref_high: row.ref_high,
+            ref_low: sent.low,
+            ref_high: sent.high,
             printed_unit: row.printed_unit.clone(),
+            bounds_unit: sent.unit.clone(),
+            ref_applies: sent.applies.clone().filter(|a| !a.is_empty()).map(Value::Object),
         };
         let normalized = normalize::normalize_received_row(
             &mut *conn,
@@ -1265,7 +1269,7 @@ impl Run<'_> {
                 printed_name: &row.printed_name,
                 printed_value: &row.printed_value,
                 printed_unit,
-                printed_range: row.printed_ref_range.as_deref(),
+                printed_range: sent.text.as_deref(),
                 printed_flag: row.interpretation.as_deref(),
                 timing,
                 lang,
@@ -1289,13 +1293,13 @@ impl Run<'_> {
         obs.printed_name = row.printed_name.clone();
         obs.printed_value = row.printed_value.clone();
         obs.printed_unit = row.printed_unit.clone();
-        obs.printed_ref_range = row.printed_ref_range.clone();
+        obs.printed_ref_range = sent.text.clone();
         obs.value_num = row.value_num;
         obs.value_cmp = row.value_cmp.clone();
         obs.value_text = row.value_text.clone();
         obs.value_code = row.value_code.clone();
-        obs.ref_low = row.ref_low;
-        obs.ref_high = row.ref_high;
+        obs.ref_low = sent.low;
+        obs.ref_high = sent.high;
         obs.effective_at = when;
         obs.document_id = Some(self.document_id);
         obs.report_key = self.report_keys.get(tail).cloned();
@@ -1817,6 +1821,44 @@ pub(crate) fn accept_fhir_boxed<'c>(
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
     Box::pin(accept_fhir_item(conn, item, user_id, edits))
+}
+
+/// The reference range a FHIR row is judged and stored with. A single range for everyone is that
+/// range. When the source sent several normal ranges, or a range for a sex or an age, the one that
+/// applies to the profile on the row's date is picked, with what it applies to; the rule is the one
+/// printed bands are picked with (`normalize::pick_range`). When none applies, or one applies to
+/// something we cannot read, the row stores no range and the flag the source sent stands. The
+/// ranges as sent stay in the stored resource.
+fn sent_range(row: &mapping::ObsRow, ctx: &normalize::JudgingContext) -> mapping::SentRange {
+    let normal: Vec<&mapping::SentRange> = row.ref_ranges.iter().filter(|r| r.normal).collect();
+    let candidates: Vec<&mapping::SentRange> = if normal.is_empty() && row.ref_ranges.len() == 1 {
+        row.ref_ranges.iter().collect()
+    } else {
+        normal
+    };
+    if let [only] = candidates.as_slice()
+        && only.applies.as_ref().is_some_and(serde_json::Map::is_empty)
+    {
+        return (*only).clone();
+    }
+    if candidates.iter().any(|r| r.applies.is_none()) {
+        return mapping::SentRange::default();
+    }
+    let bands: Vec<normalize::RefRange> = candidates
+        .iter()
+        .map(|r| normalize::RefRange {
+            low: r.low,
+            high: r.high,
+            text: r.text.clone().unwrap_or_default(),
+            applies_to: Value::Object(r.applies.clone().unwrap_or_default()),
+            low_inclusive: true,
+            high_inclusive: true,
+            text_code: None,
+        })
+        .collect();
+    normalize::pick_range(&bands, ctx.sex(), ctx.age())
+        .and_then(|picked| bands.iter().position(|b| std::ptr::eq(b, picked)))
+        .map_or_else(mapping::SentRange::default, |i| candidates[i].clone())
 }
 
 #[cfg(test)]

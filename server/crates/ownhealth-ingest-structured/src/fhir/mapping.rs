@@ -113,6 +113,12 @@ pub struct ObsRow {
     pub value_code: Option<String>,
     pub ref_low: Option<Decimal>,
     pub ref_high: Option<Decimal>,
+    /// The unit sent with `ref_low` and `ref_high`, when the source sent one.
+    pub ref_unit: Option<String>,
+    /// Every normal reference range the source sent, in order, with what it applies to. The first
+    /// one fills `printed_ref_range`, `ref_low`, `ref_high` and `ref_unit`; when there are several, or
+    /// one is for a sex or an age, the importer picks the one that applies ([`SentRange`]).
+    pub ref_ranges: Vec<SentRange>,
     pub loinc: Option<String>,
     pub unit_ucum: Option<String>,
     pub interpretation: Option<String>,
@@ -570,22 +576,92 @@ fn value(src: &Value) -> Option<ValueFields> {
     None
 }
 
-fn ref_range(src: &Value) -> (Option<String>, Option<Decimal>, Option<Decimal>) {
-    let Some(rr) = list(Some(src), "referenceRange").first().filter(|r| truthy(Some(r))) else {
-        return (None, None, None);
-    };
-    let low = py::dec(rr.get("low").and_then(|l| l.get("value")));
-    let high = py::dec(rr.get("high").and_then(|h| h.get("value")));
-    let mut printed = get_truthy(Some(rr), "text").map(text_of);
-    if printed.is_none() {
-        printed = match (&low, &high) {
-            (Some(l), Some(h)) => Some(format!("{} - {}", py_decimal_str(l), py_decimal_str(h))),
-            (None, Some(h)) => Some(format!("< {}", py_decimal_str(h))),
-            (Some(l), None) => Some(format!("> {}", py_decimal_str(l))),
-            (None, None) => None,
-        };
+/// One FHIR `referenceRange` as sent.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SentRange {
+    /// The range text, else one written from the bounds.
+    pub text: Option<String>,
+    pub low: Option<Decimal>,
+    pub high: Option<Decimal>,
+    /// The unit sent with the bounds.
+    pub unit: Option<String>,
+    /// What the range applies to, as `ref_applies` keys (`sex`, `age_min`, `age_max` in years);
+    /// empty for everyone. None when it applies to something the importer cannot read (an
+    /// `appliesTo` other than a sex, an age in an unknown unit), so it can never be picked.
+    pub applies: Option<serde_json::Map<String, Value>>,
+    /// The range is a normal range: it has no `type`, or the type `normal`.
+    pub normal: bool,
+}
+
+fn quantity_unit(q: Option<&Value>) -> Option<String> {
+    q.and_then(|q| get_truthy(Some(q), "unit").or_else(|| get_truthy(Some(q), "code")))
+        .map(text_of)
+}
+
+fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
+    let mut applies = serde_json::Map::new();
+    if let Some(age) = rr.get("age").filter(|a| truthy(Some(a))) {
+        for (end, key) in [("low", "age_min"), ("high", "age_max")] {
+            // an age the importer cannot read (an unknown unit) makes the range one it cannot pick
+            if let Some(q) = age.get(end).filter(|q| truthy(Some(q))) {
+                applies.insert(key.into(), serde_json::json!(years_f64(Some(q))?));
+            }
+        }
     }
-    (printed, low, high)
+    for cc in list(Some(rr), "appliesTo") {
+        let codes: Vec<String> = list(Some(cc), "coding")
+            .iter()
+            .filter_map(|c| c.get("code").and_then(Value::as_str))
+            .map(str::to_lowercase)
+            .chain(get_truthy(Some(cc), "text").map(|t| text_of(t).to_lowercase()))
+            .collect();
+        let sex = if codes.iter().any(|c| c == "248153007" || c == "male") {
+            "male"
+        } else if codes.iter().any(|c| c == "248152002" || c == "female") {
+            "female"
+        } else {
+            return None;
+        };
+        if applies.insert("sex".into(), serde_json::json!(sex)).is_some() {
+            return None;
+        }
+    }
+    Some(applies)
+}
+
+fn ref_ranges(src: &Value) -> Vec<SentRange> {
+    list(Some(src), "referenceRange")
+        .iter()
+        .filter(|r| truthy(Some(r)))
+        .map(|rr| {
+            let low = py::dec(rr.get("low").and_then(|l| l.get("value")));
+            let high = py::dec(rr.get("high").and_then(|h| h.get("value")));
+            let mut text = get_truthy(Some(rr), "text").map(text_of);
+            if text.is_none() {
+                text = match (&low, &high) {
+                    (Some(l), Some(h)) => Some(format!("{} - {}", py_decimal_str(l), py_decimal_str(h))),
+                    (None, Some(h)) => Some(format!("< {}", py_decimal_str(h))),
+                    (Some(l), None) => Some(format!("> {}", py_decimal_str(l))),
+                    (None, None) => None,
+                };
+            }
+            let unit = quantity_unit(rr.get("low").filter(|q| truthy(Some(q))))
+                .or_else(|| quantity_unit(rr.get("high").filter(|q| truthy(Some(q)))));
+            let normal = rr.get("type").filter(|t| truthy(Some(t))).is_none_or(|t| {
+                list(Some(t), "coding")
+                    .iter()
+                    .any(|c| c.get("code").and_then(Value::as_str) == Some("normal"))
+            });
+            SentRange {
+                text,
+                low,
+                high,
+                unit,
+                applies: sent_applies(rr),
+                normal,
+            }
+        })
+        .collect()
 }
 
 fn interp(src: &Value) -> Option<String> {
@@ -621,20 +697,23 @@ fn obs_row(
     if when.is_none() {
         checks.push(Check::fail("effective_date", "date_invalid"));
     }
-    let (printed_ref_range, ref_low, ref_high) = ref_range(src);
+    let ref_ranges = ref_ranges(src);
+    let first = ref_ranges.first().cloned().unwrap_or_default();
     Some(ObsRow {
         suffix: suffix.into(),
         category: category.into(),
         printed_name: name,
         printed_value: val.printed_value,
         printed_unit: val.printed_unit,
-        printed_ref_range,
+        printed_ref_range: first.text,
         value_num: val.value_num,
         value_cmp: val.value_cmp,
         value_text: val.value_text,
         value_code: val.value_code,
-        ref_low,
-        ref_high,
+        ref_low: first.low,
+        ref_high: first.high,
+        ref_unit: first.unit,
+        ref_ranges,
         loinc,
         unit_ucum: val.unit_ucum,
         interpretation: interp(src),
