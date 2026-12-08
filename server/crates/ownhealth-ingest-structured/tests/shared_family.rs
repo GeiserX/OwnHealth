@@ -1391,9 +1391,9 @@ async fn a_relative_follows_its_own_patient_not_the_bundles() -> R {
 }
 
 /// A relative whose `patient.reference` names a Patient the file left out is held for review, even
-/// when the file's only Patient is the profile's: the relative may be that other person's. Only
-/// OwnHealth's own export of the profile, whose Patient carries the export mark, binds it to that
-/// Patient (#305 review round 3, finding 3).
+/// when the file's only Patient is the profile's: the relative may be that other person's. A
+/// relative that names the file's own Patient, as OwnHealth's export writes every relative, binds
+/// to it (#305 review round 3, finding 3).
 #[tokio::test]
 async fn a_relative_of_a_patient_the_file_left_out_waits_for_review() -> R {
     let env = Env::new().await?;
@@ -1424,17 +1424,20 @@ async fn a_relative_of_a_patient_the_file_left_out_waits_for_review() -> R {
         ["fhir_unmapped"]
     );
 
-    // control: the same kind of file as OwnHealth's export of the profile binds the relative to
-    // its Patient (another relative, so the held one is no duplicate)
+    // control: the same file whose relative names the file's own Patient, as OwnHealth's export
+    // writes it, binds the relative to that Patient (another relative, so the held one is no
+    // duplicate)
     let again = Rel {
         id: "tomas-export",
         tag: Some("tomas-export"),
         ..TOMAS
     };
     let mut exported = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[again]).await?;
-    exported["entry"][1]["resource"]["patient"]["reference"] = json!("Patient/bruno");
-    exported["entry"][0]["resource"]["meta"] =
-        json!({"tag": [{"system": ownhealth_ingest_structured::fhir::EXPORT_TAG, "code": "profile"}]});
+    let own = format!(
+        "Patient/{}",
+        exported["entry"][0]["resource"]["id"].as_str().expect("patient id")
+    );
+    exported["entry"][1]["resource"]["patient"]["reference"] = json!(own);
     let (_, summary) = upload_file(&mut tx, &env, &fam, "alex", exported).await?;
     assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
     assert_eq!(shared_rows(&mut tx, alex).await?.len(), 1);

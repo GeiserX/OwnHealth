@@ -386,11 +386,6 @@ pub async fn export_profile<W: Write + Seek>(
     if let Some(c) = country.as_deref().filter(|c| !c.is_empty()) {
         patient.insert("address".into(), json!([{"country": c}]));
     }
-    // the mark an import reads to know the file is this export of this profile
-    patient.insert(
-        "meta".into(),
-        json!({"tag": [{"system": ownhealth_ingest_structured::fhir::EXPORT_TAG, "code": "profile"}]}),
-    );
     w.line("fhir/Patient.ndjson", &Value::Object(patient))?;
     let patient_ref = json!({"reference": format!("Patient/{pid}")});
     let (fhir_tables, raw_tables) = tables(conn).await?;
