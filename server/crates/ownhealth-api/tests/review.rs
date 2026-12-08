@@ -2139,7 +2139,15 @@ async fn staged_upload_approval_waits_for_profile_deletion_before_locking_the_it
             kind: MCP_CHANGE_KIND.into(),
             ref_table: Some(import_transfer::REF_TABLE.into()),
             ref_id: Some(Uuid::new_v4()),
-            payload: json!({"draft": {}}),
+            // an upload Alex may approve: one nobody sees answers 404 before any lock
+            payload: json!({
+                "draft": {"record_kind": "document", "op": "add", "fields": {"filename": "synthetic.pdf"}},
+                "category": "read:records",
+                "sensitive": false,
+                "manage": false,
+                "checks": [],
+                "previous_fields": {},
+            }),
             ..ReviewItemIn::default()
         },
     )
