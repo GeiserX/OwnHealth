@@ -108,6 +108,18 @@ fn shared_cutoff(call: &Call<'_>) -> family::Cutoff {
         .map_or_else(|| call.as_of.at_utc().into(), family::Cutoff::History)
 }
 
+/// Where a relative sorts in the members view. A shared relative sorts by its link (the profile's one
+/// endpoint of the ancestor), which a relink keeps under a new row, so a later page never shows it
+/// again (#305 review round 5); a local relative by its `handle`.
+fn member_sort_key(secret: &str, principal: &access::Principal, member: &Member, handle: &str) -> String {
+    match member.ancestor_id {
+        Some(ancestor) => v2::record_handle(secret, principal, "family_link", ancestor),
+        None => handle.to_owned(),
+    }
+}
+
+/// The relatives of `perm`'s profile at the cutoffs, their rows and their shared facts read in one
+/// [`family::shared::Snapshot`] of the family history (#305 review round 5).
 async fn load_member_candidates(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -561,7 +573,8 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             for row in &rows {
                 let handle = v2::record_handle(&secret, call.principal, "family_member", row.member.id);
                 if wanted.as_ref().is_none_or(|wanted| wanted == &handle) {
-                    keyed.push(((member_depth(row.member.id), handle), row));
+                    let sort = member_sort_key(&secret, call.principal, &row.member, &handle);
+                    keyed.push(((member_depth(row.member.id), sort), handle, row));
                 }
             }
             if wanted.is_some() && keyed.is_empty() {
@@ -570,10 +583,10 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
             // Cut to the page (plus one row that tells `page` there is more) before loading files.
             if let Some(cursor) = &call.inner_cursor {
                 let after = <(i32, String)>::deserialize(cursor).map_err(|_| v2::bad_cursor())?;
-                keyed.retain(|(key, _)| *key > after);
+                keyed.retain(|(key, _, _)| *key > after);
             }
             let limit = v2::collection_limit(&call.args);
-            keyed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            keyed.sort_unstable_by(|(a, _, _), (b, _, _)| a.cmp(b));
             keyed.truncate(limit.saturating_add(1));
             // Load the page's files in batches: shared evidence by ancestor, profile documents by member
             // (a shared link's on the caller's own grant, as the shared relative itself does).
@@ -582,7 +595,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 keyed
                     .iter()
                     .take(limit)
-                    .map(|(_, row)| *row)
+                    .map(|(_, _, row)| *row)
                     .filter(|row| shows_documents(row.member.linked_profile_id))
             };
             let ancestor_ids: Vec<Uuid> = page_rows().filter_map(|row| row.member.ancestor_id).collect();
@@ -611,7 +624,7 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 docs.unwrap_or_default().into_iter().map(|doc| (false, doc))
             };
             let mut items = Vec::with_capacity(keyed.len());
-            for (idx, (key, row)) in keyed.into_iter().enumerate() {
+            for (idx, (key, handle, row)) in keyed.into_iter().enumerate() {
                 let id = row.member.id;
                 let version = member_version(&secret, call.principal, &row.member);
                 let documents: Vec<_> = if idx < limit && shows_documents(row.member.linked_profile_id) {
@@ -630,8 +643,8 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
                 } else {
                     Vec::new()
                 };
-                let item = member_view(row, &key.1, version, call, &linked_handles, &documents)?;
-                backing.insert(key.1.clone(), id);
+                let item = member_view(row, &handle, version, call, &linked_handles, &documents)?;
+                backing.insert(handle, id);
                 items.push((key, item));
             }
             page(call, &view, items, member_withheld, &backing)
@@ -2007,4 +2020,33 @@ async fn apply_edge(conn: &mut PgConnection, ctx: &ReviewContext<'_>, change: &M
         ids: vec![id],
         src_ids: vec![src],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relinked_shared_relative_keeps_its_place_in_the_pages() {
+        let mut principal = access::Principal::session(Uuid::new_v4(), Uuid::new_v4());
+        let profile = Uuid::new_v4();
+        let mut first = Member::shell(profile, "GGRFTH");
+        first.id = Uuid::new_v4();
+        first.ancestor_id = Some(Uuid::new_v4());
+        let mut relinked = first.clone();
+        relinked.id = Uuid::new_v4();
+        let mut local = Member::shell(profile, "GGRFTH");
+        local.id = Uuid::new_v4();
+        for mode in ["full", "pseudonymous"] {
+            principal.identity_mode = mode.into();
+            let key = |m: &Member| {
+                let handle = v2::record_handle("synthetic secret", &principal, "family_member", m.id);
+                member_sort_key("synthetic secret", &principal, m, &handle)
+            };
+            assert_eq!(key(&first), key(&relinked), "{mode}");
+            let handle = v2::record_handle("synthetic secret", &principal, "family_member", local.id);
+            assert_eq!(key(&local), handle, "{mode}");
+            assert_ne!(key(&first), key(&local), "{mode}");
+        }
+    }
 }
