@@ -701,7 +701,9 @@ async fn a_blob_fhir_job_takes_the_history_head_before_the_profile() -> R {
 
 /// The debug-build order check (#305 review round 4): a transaction that locked a profile and then
 /// asks for a household's history head fails at once, so a path that takes them in the wrong order
-/// fails its tests instead of deadlocking in production. Taking the head first passes.
+/// fails its tests instead of deadlocking in production. Taking the head first passes. A release
+/// build never marks a profile lock, so only a debug build checks the wrong order; the right order
+/// is checked in both.
 #[tokio::test]
 async fn the_history_head_after_a_profile_lock_fails_in_a_debug_build() -> R {
     use ownhealth_core::family::shared;
@@ -712,14 +714,17 @@ async fn the_history_head_after_a_profile_lock_fails_in_a_debug_build() -> R {
     tx.commit().await?;
     let alex = fam.profile("alex");
 
-    let mut wrong = env.db.pool.begin().await?;
-    ownhealth_core::access::lock_profile_for_update(&mut wrong, alex).await?;
-    let got = shared::lock_history(&mut wrong, fam.household_id).await;
-    assert!(
-        got.as_ref().is_err_and(|e| e.to_string().contains("lock order")),
-        "{got:?}"
-    );
-    wrong.rollback().await?;
+    #[cfg(debug_assertions)]
+    {
+        let mut wrong = env.db.pool.begin().await?;
+        ownhealth_core::access::lock_profile_for_update(&mut wrong, alex).await?;
+        let got = shared::lock_history(&mut wrong, fam.household_id).await;
+        assert!(
+            got.as_ref().is_err_and(|e| e.to_string().contains("lock order")),
+            "{got:?}"
+        );
+        wrong.rollback().await?;
+    }
 
     let mut right = env.db.pool.begin().await?;
     shared::lock_history(&mut right, fam.household_id).await?;
