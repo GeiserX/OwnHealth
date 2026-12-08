@@ -630,7 +630,8 @@ fn holders_query() -> &'static str {
 /// plain copy only. The check and the removal hold the profile's blob lock exclusively, taken after
 /// the copy lock as every removal takes them ([`crate::lock_set::lock_blob_removal`]): an upload of
 /// the same bytes for the profile commits its row first and is seen, and the removal never runs
-/// between a reviewed approval's file checks and its unlink.
+/// between a reviewed approval's file checks and its unlink. It waits while a backup copies the files:
+/// call it holding nothing else, or call [`remove_unheld_upload_or_defer`].
 pub async fn remove_unheld_upload(
     conn: &mut sqlx::PgConnection,
     blobs: &BlobStore,
@@ -638,6 +639,44 @@ pub async fn remove_unheld_upload(
     sha: &str,
 ) -> crate::Result<()> {
     crate::lock_set::lock_blob_removal(conn, profile, sha, true).await?;
+    unlink_unheld(conn, blobs, profile, sha).await
+}
+
+/// The removal [`remove_unheld_upload_or_defer`] left to a job while a backup copied the files.
+pub const REMOVE_UPLOAD_JOB: &str = "blobs.remove_upload";
+
+/// [`remove_unheld_upload`] for a caller that holds other locks (an arrival holds its profile row and
+/// export key, which a wait would keep from a profile deletion for the whole copy): it never waits for a
+/// backup. While one copies the files, the removal is queued instead ([`REMOVE_UPLOAD_JOB`], shown in
+/// `household`'s review queue if it keeps failing), and the job reads the holders again once the copy is
+/// done, in a transaction that holds nothing else.
+pub async fn remove_unheld_upload_or_defer(
+    conn: &mut sqlx::PgConnection,
+    blobs: &BlobStore,
+    household: Uuid,
+    profile: Uuid,
+    sha: &str,
+) -> crate::Result<()> {
+    if !crate::lock_set::lock_blob_removal(conn, profile, sha, false).await? {
+        crate::jobs::enqueue(
+            conn,
+            REMOVE_UPLOAD_JOB,
+            &serde_json::json!({"household_id": household, "profile_id": profile, "blob": sha}),
+            crate::jobs::EnqueueOptions::default(),
+        )
+        .await?;
+        return Ok(());
+    }
+    unlink_unheld(conn, blobs, profile, sha).await
+}
+
+/// Remove `profile`'s copies of `sha` that no row holds, under the locks of a removal.
+async fn unlink_unheld(
+    conn: &mut sqlx::PgConnection,
+    blobs: &BlobStore,
+    profile: Uuid,
+    sha: &str,
+) -> crate::Result<()> {
     let (mine, held) = upload_holders(conn, profile, sha).await?;
     let owner = BlobOwner::Profile(profile);
     if !held {
