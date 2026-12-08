@@ -44,6 +44,26 @@ pub async fn hydrate_with_current_sensitivity(
     member: &mut Member,
     cutoff: impl Into<Cutoff>,
 ) -> Result<Option<bool>> {
+    if member.ancestor_id.is_none() {
+        return Ok(Some(false));
+    }
+    let cutoff = cutoff.into();
+    // the link, the facts and their sensitivity come from one snapshot of the history (#305 review
+    // round 5); a try that saw the history move starts again from the row as the caller read it
+    let households = shared::household_of_profile(&mut *conn, member.profile_id).await?;
+    let mut snapshot = shared::Snapshot::begin(conn, &households).await?;
+    loop {
+        let mut filled = member.clone();
+        let out = hydrate_once(snapshot.conn(), &mut filled, cutoff).await?;
+        if snapshot.settled().await? {
+            snapshot.finish().await?;
+            *member = filled;
+            return Ok(out);
+        }
+    }
+}
+
+async fn hydrate_once(conn: &mut PgConnection, member: &mut Member, cutoff: Cutoff) -> Result<Option<bool>> {
     let Some(ancestor) = member.ancestor_id else {
         return Ok(Some(false));
     };
@@ -62,7 +82,7 @@ pub async fn hydrate_with_current_sensitivity(
     let Some((now, loaded)) = resolved.remove(&ancestor) else {
         return Ok(None);
     };
-    let cutoff = match cutoff.into() {
+    let cutoff = match cutoff {
         Cutoff::Time(t) => {
             let (cut, live): (DateTime<Utc>, bool) =
                 sqlx::query_as("select at, $1 >= now() from family_history_cutover")

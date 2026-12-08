@@ -1437,6 +1437,100 @@ async fn a_list_never_pairs_a_link_it_chose_with_facts_read_after_its_file_left(
     Ok(())
 }
 
+/// The relatives of `profile` as (ancestor, name) pairs, every one included.
+async fn shown(conn: &mut PgConnection, profile: Uuid) -> anyhow::Result<Vec<(Option<Uuid>, Option<String>)>> {
+    Ok(family::list(conn, profile, true)
+        .await?
+        .into_iter()
+        .map(|m| (m.ancestor_id, m.display_name))
+        .collect())
+}
+
+/// One commit that renames Alex's shared relative and links a second one to Alex, made while a
+/// family list stands between its link statement and the resolver: the list shows the history
+/// before or after that commit, never the old links with the new facts (#305 review round 5). An idle
+/// connection reads in its own repeatable read snapshot and shows the state before; a read committed
+/// transaction reads again and shows the state after.
+#[tokio::test]
+async fn a_list_shows_one_state_of_the_history_across_its_statements() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::testing::{arm, disarm, reached};
+    const POINT: &str = "family.list.selected";
+    let env = Env::new().await?;
+    let pool = env.db.pool.clone();
+    let mut c = pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+    upload(&mut c, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let tomas_ancestor = the_shared(&mut c, alex).await?.ancestor_id;
+    let rosa = Rel {
+        id: "rosa",
+        tag: Some("rosa"),
+        ..TOMAS
+    };
+    let pedro = Rel {
+        id: "pedro",
+        tag: Some("pedro"),
+        ..TOMAS
+    };
+    upload(&mut c, &env, &fam, "lucia", Some("synthetic-lucia"), &[rosa, pedro]).await?;
+    for in_transaction in [false, true] {
+        let before = shown(&mut c, alex).await?;
+        assert_eq!(
+            before.len(),
+            1 + usize::from(in_transaction),
+            "positive control: {before:?}"
+        );
+        let point = arm(POINT, alex);
+        let mut reader = pool.acquire().await?;
+        let mut read = tokio::spawn(async move {
+            if in_transaction {
+                let mut tx = sqlx::Connection::begin(&mut *reader).await?;
+                let rows = family::list(&mut tx, alex, true).await?;
+                tx.commit().await?;
+                anyhow::Ok(rows)
+            } else {
+                Ok(family::list(&mut reader, alex, true).await?)
+            }
+        });
+        reached(POINT, alex, &point, &mut read, std::time::Duration::from_secs(60)).await?;
+        disarm(POINT, alex);
+        let mut tx = sqlx::Connection::begin(&mut *c).await?;
+        let current = family::list(&mut tx, alex, true).await?;
+        let tomas = current
+            .iter()
+            .find(|m| m.ancestor_id == tomas_ancestor)
+            .expect("Tomás")
+            .clone();
+        let mut renamed = family::shared_member_in(&tomas);
+        renamed.display_name = Some(format!("Tomás Ortega {}", u8::from(in_transaction) + 2));
+        ancestors::correct(&mut tx, &tomas, &renamed, user).await?;
+        // and one of Lucía's relatives Alex does not show yet comes to Alex
+        let on_lucia = shared_rows(&mut tx, lucia)
+            .await?
+            .into_iter()
+            .find(|m| !current.iter().any(|a| a.ancestor_id == m.ancestor_id))
+            .expect("a relative of Lucía's only");
+        let src = SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(user))
+        });
+        ancestors::link_descendant(&mut tx, &on_lucia, alex, "GGRFTH", false, user, &src).await?;
+        tx.commit().await?;
+        point.resume.notify_one();
+        let rows: Vec<_> = read
+            .await??
+            .into_iter()
+            .map(|m| (m.ancestor_id, m.display_name))
+            .collect();
+        let after = shown(&mut c, alex).await?;
+        assert_ne!(before, after, "positive control: the commit changed the list");
+        let expected = if in_transaction { &after } else { &before };
+        assert_eq!(&rows, expected, "a torn read (in a transaction: {in_transaction})");
+    }
+    Ok(())
+}
+
 /// An endpoint the profile unlinked answers as an unknown relative to a lookup, never as an older
 /// version of a known one: an MCP correction of it gets "unknown record", not "stale version" (#305
 /// review round 2, finding 8).

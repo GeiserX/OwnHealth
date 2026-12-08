@@ -19,6 +19,126 @@ use super::resolve::{
 use super::{FamilyCondition, Member, RevisionCitation};
 use crate::error::{Error, Result};
 
+/// How many times a read in a read committed transaction starts again when the family history moved
+/// under it, before it gives up.
+const SNAPSHOT_TRIES: u8 = 8;
+
+/// One state of the family history for a read of several statements that pairs links with resolved
+/// facts (#305 review round 5). On a connection outside a transaction the read runs in its own
+/// repeatable read transaction. Inside a repeatable read or serializable transaction it borrows the
+/// caller's snapshot. Inside a read committed transaction it reads the history heads of `households`
+/// before and after: every family history write advances its household's head in the transaction
+/// that writes, so equal heads mean the statements between saw one state, and otherwise the read
+/// starts again. It takes no lock, so it fits any lock order. Use it as
+/// `loop { read(snap.conn()); if snap.settled().await? { break } }`, then [`Snapshot::finish`].
+pub struct Snapshot<'c> {
+    conn: SnapshotConn<'c>,
+    households: Vec<Uuid>,
+    heads: Option<Vec<i64>>,
+    tries: u8,
+}
+
+enum SnapshotConn<'c> {
+    Own(sqlx::Transaction<'c, sqlx::Postgres>),
+    Borrowed(&'c mut PgConnection),
+}
+
+impl<'c> Snapshot<'c> {
+    pub async fn begin(conn: &'c mut PgConnection, households: &[Uuid]) -> Result<Snapshot<'c>> {
+        use sqlx::Connection;
+        let households = households.to_vec();
+        if !conn.is_in_transaction() {
+            let tx = conn.begin_with("begin isolation level repeatable read").await?;
+            return Ok(Snapshot {
+                conn: SnapshotConn::Own(tx),
+                households,
+                heads: None,
+                tries: 0,
+            });
+        }
+        let level: String = sqlx::query_scalar("select current_setting('transaction_isolation')")
+            .fetch_one(&mut *conn)
+            .await?;
+        let mut snapshot = Snapshot {
+            conn: SnapshotConn::Borrowed(conn),
+            households,
+            heads: None,
+            tries: 0,
+        };
+        if level == "read committed" {
+            snapshot.heads = Some(snapshot.read_heads().await?);
+        }
+        Ok(snapshot)
+    }
+
+    /// The connection the read's statements run on.
+    pub fn conn(&mut self) -> &mut PgConnection {
+        match &mut self.conn {
+            SnapshotConn::Own(tx) => tx,
+            SnapshotConn::Borrowed(conn) => conn,
+        }
+    }
+
+    /// Whether the statements since [`Snapshot::begin`], or since the last `false`, saw one state of
+    /// the family history; `false` starts the next try.
+    pub async fn settled(&mut self) -> Result<bool> {
+        let Some(before) = self.heads.clone() else {
+            return Ok(true);
+        };
+        let now = self.read_heads().await?;
+        if now == before {
+            return Ok(true);
+        }
+        self.tries += 1;
+        if self.tries >= SNAPSHOT_TRIES {
+            return Err(Error::Lifecycle(
+                "the family history kept changing during the read; try again".into(),
+            ));
+        }
+        self.heads = Some(now);
+        Ok(false)
+    }
+
+    /// End the read: commit its own transaction, if it began one.
+    pub async fn finish(self) -> Result<()> {
+        if let SnapshotConn::Own(tx) = self.conn {
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
+    async fn read_heads(&mut self) -> Result<Vec<i64>> {
+        let households = self.households.clone();
+        Ok(sqlx::query_scalar(
+            "select coalesce((select h.version from family_history_head h where h.household_id = u.id), -1)
+             from unnest($1::uuid[]) with ordinality u(id, n) order by u.n",
+        )
+        .bind(households)
+        .fetch_all(self.conn())
+        .await?)
+    }
+}
+
+/// The households of `ancestors`, for a [`Snapshot`] of their history.
+pub async fn households_of(conn: &mut PgConnection, ancestors: &[Uuid]) -> Result<Vec<Uuid>> {
+    Ok(
+        sqlx::query_scalar(
+            "select distinct household_id from family_ancestor where id = any($1) order by household_id",
+        )
+        .bind(ancestors)
+        .fetch_all(conn)
+        .await?,
+    )
+}
+
+/// The household of `profile`, for a [`Snapshot`] of its relatives' history.
+pub async fn household_of_profile(conn: &mut PgConnection, profile: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(profile)
+        .fetch_all(conn)
+        .await?)
+}
+
 /// Lock the household's history head, creating it at version 0. Every transaction that adds family
 /// history inputs takes this lock before any other write lock (section 5.3).
 pub async fn lock_history(conn: &mut PgConnection, household: Uuid) -> Result<i64> {
@@ -164,9 +284,24 @@ const PUBLICATION_COLUMNS: &str = "e.ancestor_id, e.id, e.seq, e.profile_id, e.d
     e.version_rank, e.document_sensitive, e.ns_kind, e.ns, e.patient, e.resource, e.standalone_id, e.facts, \
     p.accepted_in, p.version_key";
 
-/// The inputs of `ancestors` at `at`, all read by the caller's snapshot. Ancestors created after
-/// a version read have no entry.
+/// The inputs of `ancestors` at `at`, all read in one [`Snapshot`] of their history. Ancestors
+/// created after a version read have no entry.
 pub async fn load(conn: &mut PgConnection, ancestors: &[Uuid], at: At) -> Result<BTreeMap<Uuid, Loaded>> {
+    if ancestors.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let households = households_of(&mut *conn, ancestors).await?;
+    let mut snapshot = Snapshot::begin(conn, &households).await?;
+    loop {
+        let out = load_once(snapshot.conn(), ancestors, at).await?;
+        if snapshot.settled().await? {
+            snapshot.finish().await?;
+            return Ok(out);
+        }
+    }
+}
+
+async fn load_once(conn: &mut PgConnection, ancestors: &[Uuid], at: At) -> Result<BTreeMap<Uuid, Loaded>> {
     let mut out: BTreeMap<Uuid, Loaded> = BTreeMap::new();
     if ancestors.is_empty() {
         return Ok(out);

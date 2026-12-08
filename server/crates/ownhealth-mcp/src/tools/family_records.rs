@@ -114,6 +114,22 @@ async fn load_member_candidates(
     cutoff: DateTime<Utc>,
     shared_at: family::Cutoff,
 ) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
+    let mut snapshot = family::shared::Snapshot::begin(conn, &[perm.profile.household_id]).await?;
+    loop {
+        let rows = load_member_candidates_once(snapshot.conn(), perm, cutoff, shared_at).await?;
+        if snapshot.settled().await? {
+            snapshot.finish().await?;
+            return Ok(rows);
+        }
+    }
+}
+
+async fn load_member_candidates_once(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    cutoff: DateTime<Utc>,
+    shared_at: family::Cutoff,
+) -> ownhealth_core::Result<Vec<VisibleMemberRow>> {
     let include_sensitive = perm.may_read_sensitive("read:records");
     // a shared endpoint belongs to the captured history by its version, not by the transaction's
     // start time: a link committed after the call began but before the capture is part of the

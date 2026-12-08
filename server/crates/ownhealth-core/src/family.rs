@@ -1498,8 +1498,21 @@ pub async fn get_at(conn: &mut PgConnection, member_id: Uuid, cutoff: impl Into<
 
 /// The current relatives of a profile, oldest first. Rows with a sensitivity tag only with
 /// `include_sensitive`. Readers outside this module go through [`gate`], which also checks the
-/// caller's grant.
+/// caller's grant. The links and the facts they show come from one [`shared::Snapshot`] of the
+/// family history (#305 review round 5).
 pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: bool) -> Result<Vec<Member>> {
+    let households = shared::household_of_profile(&mut *conn, profile_id).await?;
+    let mut snapshot = shared::Snapshot::begin(conn, &households).await?;
+    loop {
+        let rows = list_once(snapshot.conn(), profile_id, include_sensitive).await?;
+        if snapshot.settled().await? {
+            snapshot.finish().await?;
+            return Ok(rows);
+        }
+    }
+}
+
+async fn list_once(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: bool) -> Result<Vec<Member>> {
     let sql = format!(
         "select {MEMBER_COLUMNS}
          from family_member m left join family_member_link l on l.family_member_id = m.id
