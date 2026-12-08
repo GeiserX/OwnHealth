@@ -463,6 +463,26 @@ pub fn is_absent_unit(printed: Option<&str>) -> bool {
     })
 }
 
+/// The scale rule for reference ranges: true when a value in `value_unit` reads on the scale of a
+/// range read in `range_unit`. That holds when neither prints a unit, when both print the same unit,
+/// or when one converts to the other by a factor of exactly 1 (`/uL` and `/mm3`). A unit on one side
+/// only, or a unit we cannot read, is another scale. A range never judges a value on another scale.
+pub fn same_scale(range_unit: Option<&str>, value_unit: Option<&str>) -> bool {
+    match (range_unit, value_unit) {
+        _ if is_absent_unit(range_unit) && is_absent_unit(value_unit) => true,
+        _ if is_absent_unit(range_unit) || is_absent_unit(value_unit) => false,
+        (Some(r), Some(v)) if fold_unit(r) == fold_unit(v) => true,
+        _ => match (to_ucum(range_unit), to_ucum(value_unit)) {
+            (Some(a), Some(b)) if a == b => true,
+            (Some(a), Some(b)) => match (parse_ucum(&a), parse_ucum(&b)) {
+                (Ok(x), Ok(y)) => x.dims == y.dims && x.factor == y.factor,
+                _ => false,
+            },
+            _ => false,
+        },
+    }
+}
+
 /// The UCUM code for a unit as printed, or None when we cannot read it.
 pub fn to_ucum(printed: Option<&str>) -> Option<String> {
     if is_absent_unit(printed) {
@@ -644,5 +664,18 @@ mod tests {
         assert_eq!(parse_ucum(&ok).map(|u| u.dims), Ok(D_MASS));
         let deep = format!("{}mg{}", "(".repeat(100_000), ")".repeat(100_000));
         assert!(parse_ucum(&deep).is_err());
+    }
+
+    #[test]
+    fn a_range_judges_only_a_value_on_its_own_scale() {
+        assert!(same_scale(None, Some("-")));
+        assert!(same_scale(Some("/uL"), Some("/µL")));
+        assert!(same_scale(Some("/uL"), Some("/mm3")));
+        assert!(same_scale(Some("mg/dL"), Some("mg/dl")));
+        assert!(!same_scale(Some("/uL"), None));
+        assert!(!same_scale(None, Some("/uL")));
+        assert!(!same_scale(Some("/uL"), Some("10^3/uL")));
+        assert!(!same_scale(Some("mg/dL"), Some("mmol/L")));
+        assert!(!same_scale(Some("mg/dL"), Some("g/L")));
     }
 }

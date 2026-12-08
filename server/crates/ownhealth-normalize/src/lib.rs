@@ -44,9 +44,10 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, ResolvedRange, add_alias, age_at, has_fhir_bounds,
-    known_sex, normalize_correction, normalize_pdf_row, normalize_received_row, normalize_row, range_language,
-    rederive, register, report_provider, resolve_stored_range,
+    AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, add_alias, age_at,
+    has_fhir_bounds, known_sex, normalize_correction, normalize_pdf_row, normalize_received_row, normalize_row,
+    range_language, read_basis, rederive, register, report_provider, resolve_stored_range, resource_language,
+    stored_basis,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
@@ -675,6 +676,51 @@ async fn derive_measurement(
     {
         checks.extend(plausibility(v, g, canonical_u.as_deref().unwrap_or("")));
     }
+    let (interp, judged) = interpretation(&JudgeIn {
+        value: x.value,
+        comparator: x.comparator,
+        text_code: x.text_code,
+        printed_value: x.printed_value,
+        range: x.range,
+        printed_flag: x.printed_flag,
+    });
+    checks.extend(judged);
+    let derived = Derived {
+        loinc: res.loinc.clone(),
+        alias_group: res.alias_group.clone(),
+        method: res.method.clone(),
+        unit_ucum: ucum,
+        value_canonical: canonical_v,
+        unit_canonical: if canonical_v.is_some() {
+            canonical_unit(&res.alias_group)
+        } else {
+            None
+        },
+        interpretation: interp,
+        specimen: match c {
+            Some(c) => Some(c.system.clone()),
+            None => resolve::specimen_code(x.specimen),
+        },
+    };
+    Ok((derived, res, checks))
+}
+
+/// What a row's value is judged on: the value it stores and the range picked for it.
+pub struct JudgeIn<'a> {
+    pub value: Option<Decimal>,
+    pub comparator: Option<&'a str>,
+    pub text_code: Option<&'a str>,
+    pub printed_value: Option<&'a str>,
+    pub range: Option<&'a RefRange>,
+    pub printed_flag: Option<&'a str>,
+}
+
+/// The interpretation (L, N, H, A, or HH/LL when the lab prints them) of a value against its range,
+/// with the range and flag checks. `derive` judges every row through this one function, so a row
+/// judged without the derived layer (a review-queue accept) gets the flag rederive gives it.
+pub fn interpretation(x: &JudgeIn<'_>) -> (Option<String>, Vec<Check>) {
+    use text::py_repr;
+    let mut checks: Vec<Check> = Vec::new();
     // every writer stores its own code column; the code a text result is judged on is read from it
     // by one rule, so import, corrections and rederive agree
     let judged_code = text::judged_text_code(x.text_code, x.value, x.printed_value);
@@ -732,24 +778,7 @@ async fn derive_measurement(
     } else if flag.is_some() && interp.is_some() {
         checks.push(ok("flag"));
     }
-    let derived = Derived {
-        loinc: res.loinc.clone(),
-        alias_group: res.alias_group.clone(),
-        method: res.method.clone(),
-        unit_ucum: ucum,
-        value_canonical: canonical_v,
-        unit_canonical: if canonical_v.is_some() {
-            canonical_unit(&res.alias_group)
-        } else {
-            None
-        },
-        interpretation: interp.map(String::from),
-        specimen: match c {
-            Some(c) => Some(c.system.clone()),
-            None => resolve::specimen_code(x.specimen),
-        },
-    };
-    Ok((derived, res, checks))
+    (interp.map(String::from), checks)
 }
 
 fn plausibility(v: Decimal, g: &tables::Group, unit: &str) -> Vec<Check> {
@@ -825,6 +854,7 @@ mod tests {
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "glucose".into(),

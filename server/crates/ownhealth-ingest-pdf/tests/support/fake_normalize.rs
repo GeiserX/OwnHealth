@@ -183,6 +183,7 @@ pub fn normalize(row: &RowIn<'_>) -> Normalized {
         ref_low: low,
         ref_high: high,
         ref_applies: None,
+        ref_basis: None,
         specimen: row.specimen.map(String::from),
         loinc,
         alias_group: group,
