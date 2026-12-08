@@ -669,11 +669,7 @@ async fn accept(
     // preserve the detach receipt without deadlocking against profile deletion.
     let found = if is_mcp_change && !is_transfer {
         let profile_missing = if let Some(profile_id) = found.as_ref().and_then(|item| item.profile_id) {
-            sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for no key update")
-                .bind(profile_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_none()
+            !ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?
         } else {
             false
         };
@@ -687,11 +683,7 @@ async fn accept(
             }
         }
     } else if let Some(profile_id) = found.as_ref().and_then(review::family_approval_profile) {
-        let profile_exists = sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for no key update")
-            .bind(profile_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
+        let profile_exists = ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
         if profile_exists {
             review::get_item(&mut tx, item_id).await?
         } else {

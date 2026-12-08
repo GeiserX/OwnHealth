@@ -4666,3 +4666,51 @@ async fn an_accept_checks_its_caller_before_the_history_head_whatever_the_kind()
     tokio::time::timeout(Duration::from_secs(10), waiter).await???;
     Ok(())
 }
+
+/// Round 5 of the #305 review, finding 2: a `document_identity` item opened while its file had no
+/// profile names only its household. Its accept can still move a file that feeds shared relatives,
+/// so it takes the household's history head before the move's profile locks: a debug build refuses
+/// the head after them, and a release build could deadlock with a move that holds the head.
+#[tokio::test]
+async fn an_unassigned_identity_item_takes_the_history_head_before_its_move() -> R {
+    use ownhealth_core::review::{self, ReviewItemIn};
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let tomas = json!({"fullUrl": "https://fhir.one.example/r4/FamilyMemberHistory/tomas", "resource": {
+        "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+        "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": "1951",
+        "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+        "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}});
+    let doc = upload_relatives(&a, alex, vec![tomas]).await?;
+    let mut c = a.db.pool.acquire().await?;
+    assert!(
+        family::intake::tracked(&mut c, doc).await?,
+        "positive control: the file feeds the shared path"
+    );
+    let id = review::create_item(
+        &mut c,
+        &ReviewItemIn {
+            kind: "document_identity".into(),
+            household_id: Some(a.family.household_id),
+            profile_id: None,
+            document_id: Some(doc),
+            reasons: vec!["synthetic: the file named nobody when it arrived".into()],
+            payload: json!({"suggested_profile_id": lucia}),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    drop(c);
+    let uri = format!("/review/{id}/accept");
+    let (status, receipt) = send(&a, "alex", "POST", &uri, Some(json!({}))).await?;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let mut c = a.db.pool.acquire().await?;
+    let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(doc)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(owner, Some(lucia));
+    Ok(())
+}

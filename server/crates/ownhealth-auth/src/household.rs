@@ -666,10 +666,17 @@ pub async fn set_identity(
         ..new.clone()
     };
     let before: Option<Identity> =
-        sqlx::query_as("select display_name, birth_date, sex_at_birth, country from profile where id = $1 for update")
-            .bind(profile_id)
-            .fetch_optional(&mut *conn)
-            .await?;
+        if ownhealth_core::access::lock_profile(&mut *conn, profile_id, ownhealth_core::access::ProfileLock::Update)
+            .await?
+            .is_some()
+        {
+            sqlx::query_as("select display_name, birth_date, sex_at_birth, country from profile where id = $1")
+                .bind(profile_id)
+                .fetch_optional(&mut *conn)
+                .await?
+        } else {
+            None
+        };
     let Some(before) = before else {
         return Err(AuthError::refused("unknown", "No such profile."));
     };

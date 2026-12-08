@@ -404,12 +404,8 @@ struct ResolvedQuote {
 
 /// Keep the profile-before-document lock order used by document metadata writes.
 async fn lock_quote_profile(conn: &mut PgConnection, profile: Uuid, quotes: &[NoteQuoteIn]) -> Result<()> {
-    if !quotes.is_empty() {
-        sqlx::query("select id from profile where id = $1 for share")
-            .bind(profile)
-            .fetch_optional(conn)
-            .await?
-            .ok_or_else(|| Error::NotFound("This profile is unavailable.".into()))?;
+    if !quotes.is_empty() && !crate::access::lock_profile_for_share(conn, profile).await? {
+        return Err(Error::NotFound("This profile is unavailable.".into()));
     }
     Ok(())
 }

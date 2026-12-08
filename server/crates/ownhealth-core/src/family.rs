@@ -1192,10 +1192,7 @@ async fn add_endpoint(
         member.clone().normalized()?
     };
     let profile_id = member.profile_id;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
+    crate::access::lock_profile_for_update(&mut *conn, profile_id).await?;
     if let Some(l) = link {
         check_link(&mut *conn, profile_id, l).await?;
     }
@@ -1264,10 +1261,7 @@ pub async fn supersede(
     link: LinkChange,
 ) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(new.profile_id)
-        .execute(&mut *tx)
-        .await?;
+    crate::access::lock_profile_for_update(&mut tx, new.profile_id).await?;
     let old = lifecycle::lock_current(&mut tx, TABLE, old_id).await?;
     if old.get("profile_id").and_then(Value::as_str) != Some(new.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle(
@@ -1351,10 +1345,9 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
             .await?;
     let mut shared = None;
     if let Some((profile, ancestor)) = link {
-        let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1 for no key update")
-            .bind(profile)
-            .fetch_one(&mut *tx)
-            .await?;
+        let household = crate::access::lock_profile(&mut tx, profile, crate::access::ProfileLock::NoKeyUpdate)
+            .await?
+            .ok_or_else(|| Error::NotFound("This profile is unavailable.".into()))?;
         if let Some(ancestor) = ancestor {
             ancestors::lock(&mut tx, &[ancestor]).await?;
             shared = Some((ancestor, household));
@@ -1729,10 +1722,7 @@ pub async fn add_edge(
             "family_edge: a relative cannot be their own parent".into(),
         ));
     }
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(edge.profile_id)
-        .execute(&mut *conn)
-        .await?;
+    crate::access::lock_profile_for_update(&mut *conn, edge.profile_id).await?;
     ensure_current_member(&mut *conn, edge.profile_id, edge.from_member_id, "from_id").await?;
     if let Some(to_id) = edge.to_member_id {
         ensure_current_member(&mut *conn, edge.profile_id, to_id, "to_id").await?;
@@ -1785,10 +1775,7 @@ pub async fn supersede_edge(
     reason: &str,
 ) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(new.profile_id)
-        .execute(&mut *tx)
-        .await?;
+    crate::access::lock_profile_for_update(&mut tx, new.profile_id).await?;
     let row: Option<(Uuid, String)> =
         sqlx::query_as("select profile_id, status from family_edge where id = $1 for update")
             .bind(old_id)
@@ -1831,10 +1818,7 @@ pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) 
         .fetch_optional(&mut *tx)
         .await?
     {
-        sqlx::query("select 1 from profile where id = $1 for no key update")
-            .bind(pid)
-            .execute(&mut *tx)
-            .await?;
+        crate::access::lock_profile_for_update(&mut tx, pid).await?;
     }
     let status: Option<String> = sqlx::query_scalar("select status from family_edge where id = $1 for update")
         .bind(edge_id)

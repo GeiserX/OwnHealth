@@ -739,13 +739,12 @@ async fn create(State(rt): State<Runtime>, caller: Caller, Path(p): Path<String>
     // Hold the profile, the creator's grant and login until this link commits: a lock, a grant
     // change or a closed login then waits for it, and its trigger (migration 1270) sees the link and
     // ends it. A write that committed first is seen by the second read below, made under the hold.
-    sqlx::query(
-        "select 1 from profile p join profile_grant g on g.profile_id = p.id join app_user u on u.id = g.user_id \
-         where p.id = $1 and g.user_id = $2 for share of p, g, u",
+    ownhealth_core::access::lock_profile_with_grant(
+        &mut tx,
+        first.profile.id,
+        user,
+        ownhealth_core::access::ProfileLock::Share,
     )
-    .bind(first.profile.id)
-    .bind(user)
-    .execute(&mut *tx)
     .await?;
     let perm = sharer(&mut tx, &caller, &p).await?;
     sessions::require_step_up(&mut tx, &caller.0, sessions::STEP_UP_SECONDS).await?;

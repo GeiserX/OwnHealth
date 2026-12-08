@@ -290,15 +290,16 @@ async fn check_binding(
     user: Uuid,
     lock: bool,
 ) -> Result<(Uuid, Option<(Uuid, Uuid)>)> {
-    let household: Uuid = sqlx::query_scalar(if lock {
-        "select household_id from profile where id = $1 for key share"
+    let household: Option<Uuid> = if lock {
+        ownhealth_core::access::lock_profile(&mut *conn, profile, ownhealth_core::access::ProfileLock::KeyShare).await?
     } else {
-        "select household_id from profile where id = $1"
-    })
-    .bind(profile)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or_else(|| JobError::permanent("Unknown OwnHealth profile. / Perfil de OwnHealth desconocido."))?;
+        sqlx::query_scalar("select household_id from profile where id = $1")
+            .bind(profile)
+            .fetch_optional(&mut *conn)
+            .await?
+    };
+    let household = household
+        .ok_or_else(|| JobError::permanent("Unknown OwnHealth profile. / Perfil de OwnHealth desconocido."))?;
     let binding: Option<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
         "select secret_id, source_id, delete_refused_at is not null from openwearables_user where user_id = $1",
     )

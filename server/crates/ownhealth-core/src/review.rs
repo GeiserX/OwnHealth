@@ -671,8 +671,14 @@ pub fn family_approval_profile(item: &ReviewItem) -> Option<Uuid> {
 /// approvals, agent proposals (they may correct a shared relative) and document moves (they move
 /// placements). Its history head is locked before any other lock, as every shared writer does.
 fn family_history_profile(item: &ReviewItem) -> Option<Uuid> {
-    family_approval_profile(item).or_else(|| {
-        matches!(
+    family_approval_profile(item).or_else(|| writes_family_history(item).then_some(item.profile_id).flatten())
+}
+
+/// Whether an accept of `item` may write shared family history: family approvals, agent proposals
+/// (they may correct a shared relative) and document moves (they move placements).
+fn writes_family_history(item: &ReviewItem) -> bool {
+    family_approval_profile(item).is_some()
+        || matches!(
             item.kind.as_str(),
             "agent_proposal"
                 | "mcp_change"
@@ -682,9 +688,6 @@ fn family_history_profile(item: &ReviewItem) -> Option<Uuid> {
                 | "family_conflict"
                 | "family_adopt"
         )
-        .then_some(item.profile_id)
-        .flatten()
-    })
 }
 
 /// Proof that the caller of an accept may act on its item. [`lock_family_history`] takes one, so
@@ -710,10 +713,14 @@ pub async fn lock_family_history(conn: &mut PgConnection, cleared: &Cleared<'_>)
 }
 
 /// [`lock_family_history`] for the callers of [`accept`], which check the caller before they call.
+/// An item of a kind that may write shared family history locks its profile's household head, and
+/// one that names no profile (a conflict, a file that was unassigned when its item opened) its own
+/// household's: the accept may still reach the history through the file's later placements, and the
+/// head must come before the profile locks it takes on the way (#305 review round 5).
 async fn lock_history_for(conn: &mut PgConnection, item: &ReviewItem) -> Result<()> {
     if let Some(profile_id) = family_history_profile(item) {
         crate::family::shared::lock_history_of_profile(conn, profile_id).await?;
-    } else if item.kind == crate::family::intake::CONFLICT
+    } else if writes_family_history(item)
         && let Some(household) = item.household_id
     {
         crate::family::shared::lock_history(conn, household).await?;

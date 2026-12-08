@@ -1542,10 +1542,7 @@ async fn apply_member(
     }
     let profile_id = ctx.proposer.permission.profile.id;
     family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
+    access::lock_profile_for_update(&mut *conn, profile_id).await?;
     if let Some(old) = resolve_member_target(&mut *conn, &ctx.proposer, &change.draft).await? {
         if let Some(ancestor) = old.ancestor_id {
             // Recheck the proposal's version while edits from every descendant are serialized.
@@ -1943,10 +1940,7 @@ async fn apply_edge(conn: &mut PgConnection, ctx: &ReviewContext<'_>, change: &M
     }
     let profile_id = ctx.proposer.permission.profile.id;
     family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
+    access::lock_profile_for_update(&mut *conn, profile_id).await?;
     if let Some(old) = resolve_edge_target(&mut *conn, &ctx.proposer, &change.draft).await? {
         sqlx::query("select id from family_edge where id = $1 for update")
             .bind(old.id)

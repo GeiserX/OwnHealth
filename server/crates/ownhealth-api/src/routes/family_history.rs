@@ -37,7 +37,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Datelike;
 use ownhealth_core::Runtime;
-use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
+use ownhealth_core::access::{self, Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::family::{
     self, Catalog, DerivedPlacement, EdgeIn, FamilyDocument, FamilyEdge, LinkChange, Member, MemberIn,
@@ -1000,11 +1000,9 @@ async fn stage_ancestor_document(
         return Err(unknown());
     }
     let user = caller.0.user_id.ok_or_else(unknown)?;
-    sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for share")
-        .bind(own.profile.id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(unknown)?;
+    if !access::lock_profile_for_share(&mut tx, own.profile.id).await? {
+        return Err(unknown());
+    }
     let result = store_ancestor_document(&rt, &mut tx, upload, None, Some(own.profile.id), user, sensitive).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!(result))))
@@ -1175,10 +1173,7 @@ fn edge_in(profile_id: Uuid, body: &Map<String, Value>) -> Result<EdgeIn, ApiErr
 /// before any other write lock (docs/design/shared-ancestor-sources.md, section 5.3).
 async fn lock_profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<(), ApiError> {
     family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
+    access::lock_profile_for_update(&mut *conn, profile_id).await?;
     Ok(())
 }
 
@@ -1612,10 +1607,7 @@ async fn share_writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Resu
     let perm = share_manager(&mut *conn, caller, p).await?;
     // no key update: it still waits for a claim and for another write of this source, and it lets a
     // share that references this profile check its foreign key meanwhile (no A-to-B, B-to-A deadlock)
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(perm.profile.id)
-        .execute(&mut *conn)
-        .await?;
+    access::lock_profile_for_update(&mut *conn, perm.profile.id).await?;
     share_manager(conn, caller, p).await
 }
 
@@ -1632,23 +1624,11 @@ async fn share_writer_with_target(
     let target = share_target(&mut *conn, &source, target_ref).await?;
     let (src_id, tgt_id) = (source.profile.id, target.id);
     if src_id < tgt_id {
-        sqlx::query("select 1 from profile where id = $1 for no key update")
-            .bind(src_id)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("select 1 from profile where id = $1 for share")
-            .bind(tgt_id)
-            .execute(&mut *conn)
-            .await?;
+        access::lock_profile_for_update(&mut *conn, src_id).await?;
+        access::lock_profile_for_share(&mut *conn, tgt_id).await?;
     } else {
-        sqlx::query("select 1 from profile where id = $1 for share")
-            .bind(tgt_id)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("select 1 from profile where id = $1 for no key update")
-            .bind(src_id)
-            .execute(&mut *conn)
-            .await?;
+        access::lock_profile_for_share(&mut *conn, tgt_id).await?;
+        access::lock_profile_for_update(&mut *conn, src_id).await?;
     }
     // Re-read both rows after locking so any concurrent claim or birth-date edit is visible.
     let perm = share_manager(&mut *conn, caller, p).await?;

@@ -23,9 +23,7 @@ pub const SHARED_RELATIVE_CHANGED: &str = "the shared relative has changed";
 pub const PROMOTION_IMPORTED_MESSAGE: &str = "A relative from an imported file stays on this profile and cannot be shared. It can be added again as a new shared relative.";
 
 async fn lock_profile(conn: &mut PgConnection, profile: Uuid) -> Result<Uuid> {
-    sqlx::query_scalar("select household_id from profile where id = $1 for no key update")
-        .bind(profile)
-        .fetch_optional(conn)
+    crate::access::lock_profile(conn, profile, crate::access::ProfileLock::NoKeyUpdate)
         .await?
         .ok_or_else(unknown)
 }
@@ -430,9 +428,7 @@ pub async fn lock(conn: &mut PgConnection, ancestors: &[Uuid]) -> Result<()> {
 /// Lock a profile and its shared ancestors before removing its family member rows.
 pub async fn lock_profile_links_for_delete(conn: &mut PgConnection, profile: Uuid) -> Result<Vec<Uuid>> {
     // DELETE needs FOR UPDATE. Take it before acquiring any dependent row locks.
-    sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for update")
-        .bind(profile)
-        .fetch_optional(&mut *conn)
+    crate::access::lock_profile(&mut *conn, profile, crate::access::ProfileLock::Update)
         .await?
         .ok_or_else(unknown)?;
     let ancestors: Vec<Uuid> = sqlx::query_scalar(

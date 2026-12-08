@@ -558,12 +558,15 @@ pub async fn pull(
     if unchanged != Some(true) {
         return Err(JobError::permanent(GRANT_CHANGED));
     }
-    let current: Option<Identity> =
-        sqlx::query_as("select display_name, birth_date from profile where id = $1 for no key update")
+    // the row first, through the lock helper (the history head's order check sees it), then its identity
+    let current: Option<Identity> = if ownhealth_core::access::lock_profile_for_update(&mut tx, profile).await? {
+        sqlx::query_as("select display_name, birth_date from profile where id = $1")
             .bind(profile)
             .fetch_optional(&mut *tx)
-            .await?;
-    ownhealth_core::access::note_profile_locked(&mut tx).await?;
+            .await?
+    } else {
+        None
+    };
     if current.as_ref() != Some(&who) {
         return Err(JobError::permanent(PROFILE_CHANGED));
     }

@@ -1091,12 +1091,16 @@ pub async fn pull_with(
         tx.rollback().await?;
         return Err(JobError::permanent(stop));
     }
+    // the row first, through the lock helper (the history head's order check sees it), then its identity
     let current: Option<(String, Option<NaiveDate>)> =
-        sqlx::query_as("select display_name, birth_date from profile where id = $1 for no key update")
-            .bind(profile_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    ownhealth_core::access::note_profile_locked(&mut tx).await?;
+        if ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await? {
+            sqlx::query_as("select display_name, birth_date from profile where id = $1")
+                .bind(profile_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        } else {
+            None
+        };
     if !current.is_some_and(|(current_name, current_born)| current_name == name && current_born == born) {
         tx.rollback().await?;
         return Err(JobError::permanent(STOP_PROFILE_CHANGED));
