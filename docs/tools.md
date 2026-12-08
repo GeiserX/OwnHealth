@@ -1,4 +1,4 @@
-# Useful tools & discounts
+# Tools & Discounts
 
 If you are adding genome data to OwnHealth or keeping off-site backups of your records, these pair well with it:
 

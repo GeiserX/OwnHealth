@@ -1,1 +1,1 @@
-- **Tools & discounts link.** Settings ends with a small, muted link to the docs' Tools & discounts page: a sequencing kit discount and encrypted off-site storage for health files. The page says which links are affiliate links.
+- **Tools & discounts link.** Settings ends with a small, muted link to the docs' Tools & discounts page: a sequencing kit discount and encrypted off-site storage for health files. The page ends with a note that some of its links may be affiliate links.
