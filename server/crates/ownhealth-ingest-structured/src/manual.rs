@@ -280,7 +280,31 @@ pub async fn prepare_manual_observation(
             .unwrap_or_default();
     let ctx = normalize::JudgingContext::new(input.timing, sex.as_deref(), birth_date);
 
-    // Corrections without an explicit range keep the previous printed range and stored numeric bounds.
+    let (printed_value, value_num, value_cmp, text_code, value_text) = match &parsed_value {
+        Some(ManualValueKind::Numeric {
+            value,
+            comparator,
+            printed,
+        }) => (printed.clone(), Some(*value), *comparator, None, None),
+        Some(ManualValueKind::Qualitative { text_code, printed }) => (
+            printed.clone(),
+            None,
+            None,
+            Some(*text_code),
+            normalize::is_meaningful_text(printed).then(|| printed.clone()),
+        ),
+        Some(ManualValueKind::Titre { comparator, printed }) => (
+            printed.clone(),
+            None,
+            *comparator,
+            None,
+            normalize::is_meaningful_text(printed).then(|| printed.clone()),
+        ),
+        None => (input.value.trim().to_string(), None, None, None, None),
+    };
+
+    // Corrections without an explicit range keep the previous printed range, and its stored numeric
+    // bounds when the corrected value is a number.
     let (effective_range, printed_range, stored_low, stored_high, stored_applies, warnings) = if let Some(rt) = ref_text
     {
         let Some(parsed_r) = normalize::parse_manual_range(rt) else {
@@ -320,7 +344,9 @@ pub async fn prepare_manual_observation(
         let pr = prev.printed_ref_range.clone();
         let range_lang = normalize::range_language(&mut *conn, prev.document_id).await?;
         let received_bounds = normalize::has_fhir_bounds(&mut *conn, prev.id).await?;
-        let resolved = normalize::resolve_stored_range(prev, range_lang, unit, &ctx, received_bounds)?;
+        // judged as the row will be stored: the corrected value, in the unit saved now
+        let stored = normalize::RangeInput::replacing(prev, value_num, unit);
+        let resolved = normalize::resolve_stored_range(&stored, range_lang, &ctx, received_bounds)?;
         (
             resolved.range().cloned(),
             pr,
@@ -331,29 +357,6 @@ pub async fn prepare_manual_observation(
         )
     } else {
         (None, None, None, None, None, Vec::new())
-    };
-
-    let (printed_value, value_num, value_cmp, text_code, value_text) = match &parsed_value {
-        Some(ManualValueKind::Numeric {
-            value,
-            comparator,
-            printed,
-        }) => (printed.clone(), Some(*value), *comparator, None, None),
-        Some(ManualValueKind::Qualitative { text_code, printed }) => (
-            printed.clone(),
-            None,
-            None,
-            Some(*text_code),
-            normalize::is_meaningful_text(printed).then(|| printed.clone()),
-        ),
-        Some(ManualValueKind::Titre { comparator, printed }) => (
-            printed.clone(),
-            None,
-            *comparator,
-            None,
-            normalize::is_meaningful_text(printed).then(|| printed.clone()),
-        ),
-        None => (input.value.trim().to_string(), None, None, None, None),
     };
 
     let provider = normalize::report_provider(&mut *conn, input.previous.and_then(|p| p.document_id)).await?;

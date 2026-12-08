@@ -1590,7 +1590,7 @@ async fn rederive_band_only_change_records_ref_columns_in_diff() -> R {
 #[tokio::test]
 async fn unlabelled_band_repicks_in_both_directions() -> R {
     use ownhealth_core::observations::{get_observation, supersede_observation};
-    use ownhealth_normalize::{normalize_correction, resolve_stored_range};
+    use ownhealth_normalize::{RangeInput, normalize_correction, resolve_stored_range};
 
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
@@ -1737,12 +1737,12 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
     )
     .await?;
     let prev_back_18 = get_observation(&mut tx, back_18.id).await?.expect("row back at 18");
-    let res_again = resolve_stored_range(&prev_back_18, "es", Some("mg/dL"), &aged(17), false)?;
+    let res_again = resolve_stored_range(&RangeInput::stored(&prev_back_18), "es", &aged(17), false)?;
     assert_eq!(res_again.ref_high(), Some(Decimal::from(170)), "no one-way ratchet");
     assert_eq!(res_again.ref_applies(), Some(json!({"age_min": 0, "age_max": 17})));
 
     // Negative controls: FHIR received bounds never re-pick; row with no bounds never gains bounds.
-    let res_fhir = resolve_stored_range(&prev_back_18, "es", Some("mg/dL"), &aged(17), true)?;
+    let res_fhir = resolve_stored_range(&RangeInput::stored(&prev_back_18), "es", &aged(17), true)?;
     assert_eq!(
         res_fhir.ref_high(),
         Some(Decimal::from(200)),
@@ -1754,7 +1754,7 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
     no_bounds.ref_low = None;
     no_bounds.ref_high = None;
     no_bounds.ref_applies = None;
-    let res_none = resolve_stored_range(&no_bounds, "es", Some("mg/dL"), &aged(17), false)?;
+    let res_none = resolve_stored_range(&RangeInput::stored(&no_bounds), "es", &aged(17), false)?;
     assert_eq!(res_none.ref_low(), None);
     assert_eq!(res_none.ref_high(), None);
     Ok(())
@@ -2077,7 +2077,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
         CommitOptions, EffectivePrecision, ObservationIn, commit_observation, get_observation,
     };
     use ownhealth_core::provenance::{SrcIn, SrcRef};
-    use ownhealth_normalize::resolve_stored_range;
+    use ownhealth_normalize::{RangeInput, resolve_stored_range};
 
     let db = TestDb::new().await?;
     let mut tx = db.pool.begin().await?;
@@ -2129,7 +2129,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
 
     // At 18 the picked band is the text-only Adults: Negative, which cannot judge the number 50:
     // the stored numeric bound 40 is kept and is also the range that judges the value.
-    let at_18 = resolve_stored_range(&row, "en", Some("U/mL"), &aged(18), false)?;
+    let at_18 = resolve_stored_range(&RangeInput::stored(&row), "en", &aged(18), false)?;
     assert!(matches!(
         at_18.outcome(),
         ownhealth_normalize::RangeOutcome::KeptStored(_)
@@ -2138,6 +2138,32 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
     assert_eq!(at_18.range().and_then(|r| r.text_code.as_deref()), None);
     assert_eq!(at_18.ref_high(), Some(Decimal::from(40)));
     assert_eq!(at_18.ref_applies(), Some(json!({"age_max": 17})));
+
+    // A correction is judged on the value it stores, never the one it replaces. The number 50
+    // corrected to `Negative` at 18 drops the number's bound and is judged by Adults: Negative.
+    let to_text = resolve_stored_range(&RangeInput::replacing(&row, None, None), "en", &aged(18), false)?;
+    assert!(matches!(
+        to_text.outcome(),
+        ownhealth_normalize::RangeOutcome::PrintedBand(_)
+    ));
+    assert_eq!(to_text.range().and_then(|r| r.text_code.as_deref()), Some("negative"));
+    assert_eq!((to_text.ref_low(), to_text.ref_high()), (None, None));
+    assert_eq!(to_text.ref_applies(), Some(json!({"age_min": 18})));
+    // A text row that kept the bound, corrected to the number 50, is judged by that bound.
+    let mut text_row = row.clone();
+    text_row.value_num = None;
+    let to_number = resolve_stored_range(
+        &RangeInput::replacing(&text_row, Some(Decimal::from(50)), Some("U/mL")),
+        "en",
+        &aged(18),
+        false,
+    )?;
+    assert!(matches!(
+        to_number.outcome(),
+        ownhealth_normalize::RangeOutcome::KeptStored(_)
+    ));
+    assert_eq!(to_number.range().and_then(|r| r.high), Some(Decimal::from(40)));
+    assert_eq!(to_number.ref_applies(), Some(json!({"age_max": 17})));
 
     // The persisted judgement agrees: rederive at age 18 keeps the bound and the H flag.
     sqlx::query("update profile set birth_date = '2007-05-10' where id = $1")
@@ -2158,7 +2184,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
     row.ref_low = at_18.ref_low();
     row.ref_high = at_18.ref_high();
     row.ref_applies = at_18.ref_applies();
-    let back_17 = resolve_stored_range(&row, "en", Some("U/mL"), &aged(17), false)?;
+    let back_17 = resolve_stored_range(&RangeInput::stored(&row), "en", &aged(17), false)?;
     assert_eq!(back_17.range().and_then(|r| r.high), Some(Decimal::from(40)));
     assert_eq!(back_17.ref_high(), Some(Decimal::from(40)));
     assert_eq!(back_17.ref_applies(), Some(json!({"age_max": 17})));
