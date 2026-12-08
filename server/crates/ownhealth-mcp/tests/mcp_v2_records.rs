@@ -423,7 +423,10 @@ async fn observation_corrections_keep_the_stored_number_across_locales() -> R {
         .ok_or_else(|| anyhow::anyhow!("edited unit"))?;
     assert_eq!(edited.printed_unit.as_deref(), Some("mmol/L"));
     assert_eq!(edited.value_num, saved.value_num);
-    assert_eq!((edited.ref_low, edited.ref_high), (saved.ref_low, saved.ref_high));
+    // the mg/dL bounds never judge a value in mmol/L, and `0,500 - 3,500` reads the same in either
+    // unit, so the corrected row is unassessed
+    assert_eq!((edited.ref_low, edited.ref_high), (None, None));
+    assert_eq!(edited.interpretation, None);
     Ok(())
 }
 
@@ -2016,6 +2019,7 @@ async fn correcting_a_date_only_observation_without_timing_keeps_local_date() ->
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_date_marker".into(),
@@ -2084,6 +2088,7 @@ async fn banded_row(
             ref_low: None,
             ref_high: ref_high.map(Into::into),
             ref_applies: applies,
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_banded".into(),
@@ -2233,6 +2238,7 @@ async fn propose_correction_surfaces_failed_range_parse_check() -> R {
             ref_low: Some(10.into()),
             ref_high: Some(20.into()),
             ref_applies: Some(json!({"sex": "male"})),
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "synthetic_sexed_marker".into(),

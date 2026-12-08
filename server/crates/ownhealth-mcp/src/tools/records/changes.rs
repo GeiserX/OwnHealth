@@ -657,13 +657,14 @@ async fn observation_input(
                 false,
                 Some(old),
             );
-            // A different stored date can select a different age-specific reference range; on the
-            // same date the stored judgement stays, and any range warning above is still shown.
-            if timing.calendar_date() != old.local_date() && old.printed_ref_range.is_some() {
+            // the range, bounds, flag and basis are the ones judged for the row as it is stored now
+            // (a new date or sex can pick another band): the row rederive would store
+            if observation.category == "laboratory" {
                 observation.ref_low = judged.ref_low;
                 observation.ref_high = judged.ref_high;
                 observation.ref_applies = judged.ref_applies;
                 observation.interpretation = judged.interpretation;
+                observation.ref_basis = judged.ref_basis;
             }
             observation
         }
