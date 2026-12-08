@@ -83,7 +83,8 @@
 		return [...by.values()].sort((a, b) => a.latest.name.localeCompare(b.latest.name));
 	});
 
-	// Each marker's status word from the dashboard (lane E). A marker the dashboard does not show has none.
+	// Each marker's status word from the dashboard (lane E). A marker the dashboard does not show has none:
+	// its row reads the lab's flag, else Unassessed, as the detail page does (every list row is a stored result).
 	const statusOf = $derived(new Map((dash.data?.systems ?? []).flatMap((s) => (s.withheld ? [] : s.markers.map((m) => [m.alias_group, m.status] as const)))));
 	// An unknown code is not an outage: there is nothing to retry.
 	const unknown = $derived(trends.error instanceof ApiError && trends.error.status === 404 && trends.error.code === 'unknown');
@@ -275,7 +276,7 @@
 							<td>
 								{#if statusOf.get(g.latest.alias_group)}<StatusChip status={statusOf.get(g.latest.alias_group)!} hasData={true} />
 								{:else if g.latest.interpretation}<span class="flag" style={ABN.has(g.latest.interpretation) ? `color:${C.out};border-color:${C.out}` : g.latest.interpretation === 'N' ? `color:${C.ok};border-color:${C.ok}` : undefined} title={t('h1_lg_flags')}>{g.latest.interpretation}</span>
-								{:else}<span class="dim">—</span>{/if}
+								{:else}<StatusChip status="nodata" hasData={true} />{/if}
 							</td>
 							<td class="mono muted ph-hide">{g.latest.printed.name}</td>
 							<td class="num">{g.latest.date}</td>

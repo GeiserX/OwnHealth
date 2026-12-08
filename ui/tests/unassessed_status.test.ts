@@ -37,6 +37,10 @@ test('StatusChip, overview, biomarkers, and DrugCheckCard route marker status th
 	// text result (`1/160`, `Negative`) as `value: null` with its `printed` text.
 	assert.match(bio, /\{:else if last\.flag\}<span class="flag"[^\n]*?<\/span>\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/);
 	assert.doesNotMatch(bio, /\{:else if last\.value != null\}<StatusChip status="nodata"/);
+	// The list follows the same rule: a row whose marker is not among the capped dashboard rows reads
+	// its flag, else Unassessed, never a dash, so the list and the detail page agree.
+	assert.match(bio, /\{:else if g\.latest\.interpretation\}<span class="flag"[^\n]*?<\/span>\s*\{:else\}<StatusChip status="nodata" hasData=\{true\} \/>\{\/if\}/);
+	assert.doesNotMatch(bio, /<span class="dim">—<\/span>\{\/if\}\s*<\/td>\s*<td class="mono muted ph-hide">/);
 
 	const drug = read('../src/lib/components/DrugCheckCard.svelte');
 	assert.match(drug, /<StatusChip status=\{l\.status\} hasData=\{l\.value != null\} \/>/);
