@@ -564,7 +564,7 @@ Its own naive `expected_facts` and `expected_links` functions implement sections
 10. `resolve` with shuffled inputs gives the same output.
 11. After S1 drops the pointer, the normal manual create, promote, and correction paths update the authored inputs and match the model. A stale digest leaves facts and citations unchanged.
 
-Each CI run checks 256 sequences, and a nightly job checks 10,000. Failing seeds are shrunk and saved in `proptest-regressions/`. The regression set starts with one hand-written seed for each case in section 1.
+Planned, not built yet (section 10.6): each CI run will check 256 sequences, and a nightly job will check 10,000. Failing seeds will be shrunk and saved in `proptest-regressions/`. The regression set will start with one hand-written seed for each case in section 1.
 
 ### 10.4 Targeted cases
 
@@ -595,7 +595,7 @@ Each must end in a state that the model accepts for one of the two serial orders
 
 ### 10.6 Positive controls
 
-Each control proves that the model test can fail. A test-only switch, `OWNHEALTH_MUTANT`, swaps in a broken part: the resolver reads it, and the test harness replaces the view in the test database. A CI job, `family-model-mutants`, runs each mutant with the regression seeds, 256 random sequences and the late-commit concurrency test of section 10.5. It passes only if each mutant fails. M8 fails only under that concurrency test, because sequential runs commit in timestamp order; from S1 on, M8 runs it against authored edits too.
+Each control proves that the model test can fail. A test-only switch, `OWNHEALTH_MUTANT`, swaps in a broken part: the resolver reads it, and the test harness replaces the view in the test database. A CI job, `family-model-mutants`, runs each mutant and passes only if each mutant fails. The plan is to run it with the regression seeds, 256 random sequences and the late-commit concurrency test of section 10.5; what it runs today is below. M8 fails only under that concurrency test, because sequential runs commit in timestamp order; from S1 on, M8 runs it against authored edits too.
 
 What ships with #305: each mutant has a deterministic test that fails under it (`shared_family.rs` in ownhealth-ingest-structured and `deleting_the_first_accepter_keeps_each_versions_first_rank` in ownhealth-api's `family_fhir.rs`), and the `family-model-mutants` CI job runs those tests under every mutant through `scripts/family-mutants.sh`. Both test targets must pass with no mutant before and after the mutant runs. A mutant counts as caught only when both targets ran, the database canary `mutant_canary_database_answers` passed in both, and a test named for that mutant failed; a build, database or runner failure catches nothing and fails the job. The random-sequence model of sections 10.1 to 10.3 and its 256 sequences are not built yet; until they are, the job runs the deterministic tests only.
 
