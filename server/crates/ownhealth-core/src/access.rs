@@ -714,17 +714,21 @@ async fn lock_own_permission_in_mode(
     profile_id: Uuid,
     update: bool,
 ) -> Result<Permission> {
-    let profile_lock = if update { "no key update" } else { "share" };
-    let sql = format!(
-        "select p.id from profile p join profile_grant g on g.profile_id = p.id
-         where p.id = $1 and g.user_id = $2 for {profile_lock} of p for share of g"
-    );
-    let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(profile_id)
-        .bind(principal.user_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if found.is_none() {
+    // Through the lock primitive, so a later plan in this transaction sees the profile as held.
+    let mode = if update {
+        crate::lock_set::RowMode::NoKeyUpdate
+    } else {
+        crate::lock_set::RowMode::Share
+    };
+    let granted = match principal.user_id {
+        Some(user) => crate::lock_set::LockSet::new()
+            .profile_with_grant(profile_id, mode, user)
+            .acquire(&mut *conn)
+            .await?
+            .granted(profile_id, user),
+        None => false,
+    };
+    if !granted {
         return Err(Error::access_denied(
             "profile_not_granted",
             "This profile is unavailable.",
