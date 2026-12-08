@@ -347,10 +347,10 @@ pub async fn prepare_manual_observation(
         )
     };
     let effective_range = resolved.as_ref().and_then(|r| r.range().cloned());
-    let warnings = resolved.as_ref().map(|r| r.warnings()).unwrap_or_default();
+    let mut warnings = resolved.as_ref().map(|r| r.warnings()).unwrap_or_default();
 
     let provider = normalize::report_provider(&mut *conn, input.previous.and_then(|p| p.document_id)).await?;
-    let (derived, _res, _checks) = normalize::derive(
+    let (derived, _res, derive_checks) = normalize::derive(
         Some(&mut *conn),
         &normalize::DeriveIn {
             printed_name: input.name.trim(),
@@ -370,6 +370,12 @@ pub async fn prepare_manual_observation(
         },
     )
     .await?;
+    // a range the judgement needs a person for (a positive titre cutoff) warns too; never blocks
+    for check in derive_checks {
+        if !check.ok && check.reason.as_deref() == Some("range_parse") && !warnings.contains(&check) {
+            warnings.push(check);
+        }
+    }
 
     let category = input
         .category
