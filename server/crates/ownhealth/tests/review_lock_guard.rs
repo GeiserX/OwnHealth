@@ -1,27 +1,27 @@
 //! Every lock of the review lock order is taken in `ownhealth-core/src/lock_set.rs`, through its
 //! plans and sets, and nowhere else. This scan reads every string literal of every crate's `src` (code
-//! and comments apart) and fails on:
+//! and comments apart), cuts the SQL into tokens as PostgreSQL reads it, and fails on:
 //!
-//! - a literal with a row lock clause (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`,
-//!   or `FOR {mode}` after a `SELECT`) or `LOCK TABLE` that names a table of the order (`GUARDED`) anywhere in its SQL:
-//!   in a join, a subquery, a CTE, a quoted identifier. The scan does not try to work out which relation
-//!   the clause locks, so no derived table, alias or nesting can hide one. Only string constants are
-//!   left out, cut by PostgreSQL's own rules (`''` inside a string, backslash escapes only in `E''`); a
-//!   quote the scan cannot close leaves the rest of the literal in view;
-//! - a literal with a lock clause that is no whole statement: without `FROM` or `LOCK TABLE`, or with a
-//!   `{...}` piece that `format!` fills in where a table or a lock goes. SQL built from fragments cannot
-//!   be checked, so it fails until reviewed;
+//! - a relation of the order's tables (`GUARDED`) that a lock clause locks: a relation after `FROM`,
+//!   `JOIN` or a comma of a `FROM` list, at any depth (a join, a derived table, a subquery, a CTE), with
+//!   a row lock clause after it (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, or
+//!   `FOR {mode}` after a `SELECT`), or named by `LOCK TABLE`. The scan does not work out which relation
+//!   a clause locks: every relation before it counts, so no alias, `OF` list or nesting hides one;
+//! - a literal with a lock clause that is no whole statement: without `FROM` or `LOCK TABLE`, with a
+//!   `{...}` piece that `format!` fills in as a relation (`public.{table}` too) or in an `OF` list, or with
+//!   a quote it cannot close. SQL built from fragments cannot be checked, so it fails until reviewed;
 //! - the key of a blob, export, blob copy or mail-move advisory lock in any literal.
 //!
-//! The scan reads each literal as the program sees it (Rust escapes decoded, SQL comments cut as
-//! PostgreSQL cuts them), so `for /* x */ update`, a `--` comment inside a lock clause, a schema prefix
-//! before a `{table}` piece and an escaped advisory key are all seen. Test modules in their own files
-//! (`tests.rs`, `tests/`) are skipped: their gates lock rows on purpose.
+//! The tokens come from the literal as the program sees it (Rust escapes decoded), without SQL comments
+//! (as PostgreSQL cuts them, nested), string constants (`''` inside a string, backslash escapes only in
+//! `E''`) and the quotes of quoted identifiers. So `for /* x */ update`, a `--` comment inside a lock
+//! clause, a table name inside a constant and an escaped advisory key are all read right. Test modules
+//! in their own files (`tests.rs`, `tests/`) are skipped: their gates lock rows on purpose.
 //!
 //! Out of scope: SQL split across several literals and joined by the program (`concat!`, `format!`
 //! arguments that are themselves SQL, `QueryBuilder::push`). Each literal is scanned alone, so a lock
 //! clause or a key built from two literals is not seen; a literal that ends in a lock clause with no
-//! `FROM`, or that holds a `{...}` piece where a table or a lock goes, still fails as a fragment. The
+//! `FROM`, or that holds a `{...}` piece where a relation or a lock goes, still fails as a fragment. The
 //! runtime order check (`LockSet::acquire` in a debug build) covers what goes through the primitive.
 //!
 //! A lock that must stay outside the primitive is listed in `AUDITED`, as the scan normalizes the whole
@@ -140,11 +140,6 @@ const PRIMITIVE: &str = "ownhealth-core/src/lock_set.rs";
 
 struct Scan {
     literals: Regex,
-    lock: Regex,
-    filled_lock: Regex,
-    guarded: Regex,
-    from: Regex,
-    hole: Regex,
 }
 
 impl Scan {
@@ -154,32 +149,31 @@ impl Scan {
             literals: Regex::new(
                 r#####"(?s)//[^\n]*|/\*.*?\*/|b?'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'|(?P<sql>r###".*?"###|r##".*?"##|r#".*?"#|r".*?"|"(?:\\.|[^"\\])*")"#####,
             )?,
-            lock: Regex::new(r"\bfor\s+(?:update|no\s+key\s+update|share|key\s+share)\b|\block\s+table\b")?,
-            // a lock mode `format!` fills in, in a statement (prose says "for {what}" too)
-            filled_lock: Regex::new(r"(?s)\bselect\b.*\bfor\s+\{")?,
-            guarded: Regex::new(&format!(r"\b(?:{})\b", GUARDED.join("|")))?,
-            from: Regex::new(r"\bfrom\b|\block\s+table\b")?,
-            // a piece filled in where a relation or a locked alias goes
-            // (`public.{table}` too)
-            hole: Regex::new(r"\b(?:from|join|table|only|update|into|using|of)\s+(?:[a-z_][a-z0-9_$]*\s*\.\s*)*\{")?,
         })
     }
 
     /// Why a literal's lock needs review, if it does.
     fn verdict(&self, sql: &str) -> Option<&'static str> {
-        let code = without_constants(sql);
-        if !self.lock.is_match(&code) && !self.filled_lock.is_match(&code) {
+        let (code, closed) = without_constants(sql);
+        let statement = Statement::parse(&tokens(&code));
+        if statement.locks.is_empty() && !statement.lock_table {
             return None;
         }
-        let from = self.from.find(&code);
-        // after FROM, a piece that follows a comma may be another relation of the list
-        let listed_hole = from.is_some_and(|from| {
-            let rest = &code[from.start()..];
-            rest.contains(", {") || rest.contains(",{")
-        });
-        if self.guarded.is_match(&code) {
+        // A `LOCK TABLE` locks every relation it names; a row lock clause, the relations before it.
+        let locked = |at: usize| statement.lock_table || statement.locks.iter().any(|lock| lock.at > at);
+        let locked_kind = |kind: Relation| {
+            statement
+                .relations
+                .iter()
+                .any(|(at, relation)| *relation == kind && locked(*at))
+        };
+        if locked_kind(Relation::Guarded) {
             Some("names a table of the review order")
-        } else if from.is_none() || listed_hole || self.hole.is_match(&code) {
+        } else if !closed
+            || !(statement.from || statement.lock_table)
+            || statement.locks.iter().any(|lock| lock.hole_in_of)
+            || locked_kind(Relation::Hole)
+        {
             Some("is a fragment of SQL the scan cannot check")
         } else {
             None
@@ -299,8 +293,8 @@ fn unescape(body: &str) -> String {
 /// `sql` (normalized) with each string constant cut down to `''`, as PostgreSQL lexes them with
 /// `standard_conforming_strings` on: `''` stays inside a string, and a backslash escapes only in an
 /// `E'...'` string (an `e` that does not end a longer word). A quote the scan cannot close leaves the
-/// rest in view, so a constant never hides SQL.
-fn without_constants(sql: &str) -> String {
+/// rest in view, so a constant never hides SQL, and answers false: the literal is no whole statement.
+fn without_constants(sql: &str) -> (String, bool) {
     let chars: Vec<char> = sql.chars().collect();
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
     let mut out = String::with_capacity(sql.len());
@@ -324,7 +318,7 @@ fn without_constants(sql: &str) -> String {
         };
         let Some(end) = end else {
             out.extend(&chars[i..]);
-            break;
+            return (out, false);
         };
         if escapes {
             out.pop();
@@ -332,7 +326,223 @@ fn without_constants(sql: &str) -> String {
         out.push_str("''");
         i = end + 1;
     }
+    (out, true)
+}
+
+/// A token of SQL with its comments and string constants gone: a word (a keyword, a name, `$1`), a
+/// `{...}` piece that `format!` fills in, or one character of punctuation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Hole,
+    Punct(char),
+}
+
+fn tokens(code: &str) -> Vec<Token> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut out = Vec::new();
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '{' {
+            // a piece up to its brace; one never closed runs to the end
+            while chars.next().is_some_and(|c| c != '}') {}
+            out.push(Token::Hole);
+        } else if word(c) {
+            let mut w = String::from(c);
+            while let Some(c) = chars.next_if(|c| word(*c)) {
+                w.push(c);
+            }
+            out.push(Token::Word(w));
+        } else {
+            out.push(Token::Punct(c));
+        }
+    }
     out
+}
+
+/// What a relation of a statement is: a table of the review order, a piece filled in later, or another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Relation {
+    Guarded,
+    Hole,
+    Other,
+}
+
+/// A row lock clause (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, or a mode `FOR
+/// {...}` fills in after a `SELECT`), by the index of its `FOR`.
+struct Lock {
+    at: usize,
+    /// A piece in its `OF` list: the rows it locks are not known.
+    hole_in_of: bool,
+}
+
+/// The relations a statement reads and its lock clauses, by token index. A relation is what follows
+/// `FROM`, `JOIN`, a comma of a `FROM` list, or `LOCK TABLE`, past `ONLY` and `LATERAL`: a name, maybe
+/// with its schema (a piece anywhere in it makes it a piece), or a piece. A name followed by `(` is a
+/// function. A `(` there opens a subquery or a nested join, read the same way at its own depth.
+#[derive(Default)]
+struct Statement {
+    relations: Vec<(usize, Relation)>,
+    locks: Vec<Lock>,
+    from: bool,
+    lock_table: bool,
+}
+
+/// The words that end a `FROM` list at their depth.
+const LIST_ENDS: &[&str] = &[
+    "where",
+    "group",
+    "having",
+    "window",
+    "order",
+    "limit",
+    "offset",
+    "fetch",
+    "for",
+    "union",
+    "intersect",
+    "except",
+    "returning",
+    "select",
+    "set",
+    "values",
+    "into",
+];
+
+impl Statement {
+    fn parse(tokens: &[Token]) -> Statement {
+        let word = |i: usize| match tokens.get(i) {
+            Some(Token::Word(w)) => Some(w.as_str()),
+            _ => None,
+        };
+        let mut out = Statement::default();
+        // per parenthesis depth: whether a comma there separates relations
+        let mut in_list = vec![false];
+        let mut expect = false;
+        let mut i = 0;
+        while i < tokens.len() {
+            if expect {
+                match &tokens[i] {
+                    Token::Word(w) if w == "only" || w == "lateral" => {
+                        i += 1;
+                        continue;
+                    }
+                    Token::Word(w) if w == "select" || w == "with" || w == "values" => expect = false,
+                    Token::Word(_) | Token::Hole => {
+                        let (end, relation) = relation_at(tokens, i);
+                        if let Some(relation) = relation {
+                            out.relations.push((i, relation));
+                        }
+                        expect = false;
+                        i = end;
+                        continue;
+                    }
+                    Token::Punct('(') => {
+                        in_list.push(true);
+                        i += 1;
+                        continue;
+                    }
+                    Token::Punct(_) => expect = false,
+                }
+            }
+            let depth = in_list.len() - 1;
+            match &tokens[i] {
+                Token::Punct('(') => in_list.push(false),
+                Token::Punct(')') if depth > 0 => {
+                    in_list.pop();
+                }
+                Token::Punct(',') if in_list[depth] => expect = true,
+                Token::Word(w) => match w.as_str() {
+                    "from" | "join" => {
+                        out.from |= w == "from";
+                        in_list[depth] = true;
+                        expect = true;
+                    }
+                    "lock" if word(i + 1) == Some("table") => {
+                        out.lock_table = true;
+                        in_list[depth] = true;
+                        expect = true;
+                        i += 1;
+                    }
+                    "for" => {
+                        in_list[depth] = false;
+                        if let Some(end) = lock_mode(tokens, i + 1, tokens[..i].contains(&Token::Word("select".into())))
+                        {
+                            let hole_in_of = word(end) == Some("of") && of_list_has_hole(tokens, end + 1);
+                            out.locks.push(Lock { at: i, hole_in_of });
+                            i = end;
+                            continue;
+                        }
+                    }
+                    w if LIST_ENDS.contains(&w) => in_list[depth] = false,
+                    _ => {}
+                },
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// The relation at `i` and the index after it; None for a function call.
+fn relation_at(tokens: &[Token], i: usize) -> (usize, Option<Relation>) {
+    let (mut j, mut hole, mut name) = (i, false, None);
+    loop {
+        match tokens.get(j) {
+            Some(Token::Hole) => hole = true,
+            Some(Token::Word(w)) => name = Some(w.as_str()),
+            _ => break,
+        }
+        j += 1;
+        if tokens.get(j) != Some(&Token::Punct('.')) {
+            break;
+        }
+        j += 1;
+    }
+    if hole {
+        return (j, Some(Relation::Hole));
+    }
+    if tokens.get(j) == Some(&Token::Punct('(')) {
+        return (j, None);
+    }
+    let guarded = name.is_some_and(|name| GUARDED.contains(&name));
+    (j, Some(if guarded { Relation::Guarded } else { Relation::Other }))
+}
+
+/// The index after a lock mode that starts at `i`, if one does. A piece counts as a mode only in a
+/// statement (after a `SELECT`): prose says "for {what}" too.
+fn lock_mode(tokens: &[Token], i: usize, statement: bool) -> Option<usize> {
+    let word = |k: usize| match tokens.get(k) {
+        Some(Token::Word(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    match (word(i), word(i + 1), word(i + 2)) {
+        (Some("update" | "share"), ..) => Some(i + 1),
+        (Some("key"), Some("share"), _) => Some(i + 2),
+        (Some("no"), Some("key"), Some("update")) => Some(i + 3),
+        _ if statement && tokens.get(i) == Some(&Token::Hole) => Some(i + 1),
+        _ => None,
+    }
+}
+
+/// Whether the `OF` list that starts at `i` names a piece.
+fn of_list_has_hole(tokens: &[Token], mut i: usize) -> bool {
+    loop {
+        match tokens.get(i) {
+            Some(Token::Hole) => return true,
+            Some(Token::Word(_)) => {}
+            _ => return false,
+        }
+        i += 1;
+        match tokens.get(i) {
+            Some(Token::Punct(',' | '.')) => i += 1,
+            _ => return false,
+        }
+    }
 }
 
 /// `text` (a decoded literal) with each SQL comment cut to a space, as PostgreSQL lexes them: `--` up to
@@ -473,6 +683,11 @@ fn a_lock_clause_beside_a_guarded_table_anywhere_in_the_literal_fails() -> anyho
         "select id from genome_dataset where id = $1 for update",
         "select id from imaging_study where report_document_id = $1 order by id for update",
         "lock table document in share mode",
+        // after a comma of the FROM list, with its schema
+        "select j.id from job j, public.document d where d.id = j.id for update of j",
+        // in a nested join
+        "select j.id from job j join (note n join document d on d.id = n.id) on j.id = n.id for update of j",
+        "lock table job, public.document in share mode",
     ];
     let found = scan.source_locks(&literals(&probes));
     assert_eq!(found.len(), probes.len(), "missed: {found:#?}");
@@ -515,6 +730,11 @@ fn locks_of_other_tables_and_lock_words_in_comments_pass() -> anyhow::Result<()>
         let _ = format!("select {note_cols} from note where id = $1 for update");
         let _ = "lock table only wearable_sample in access share mode";
         let _ = format!("select p.id from profile p join profile_grant g on g.profile_id = p.id for {profile_lock} of p for share of g");
+        // a column, a function or an alias with a guarded name is no relation
+        let _ = "select j.source, j.document from job j where j.id = $1 for update";
+        let _ = "select x from generate_series(1, 3) source, job j where j.id = x for update of j";
+        // a relation after the lock clause is not locked by it
+        let _ = "select id from job for update skip locked";
     "#;
     let found = scan.source_locks(source);
     assert!(found.is_empty(), "{found:#?}");
@@ -597,5 +817,21 @@ fn comments_schema_prefixes_and_escaped_keys_hide_no_lock() -> anyhow::Result<()
     "#;
     let keys: Vec<_> = scan.advisory_keys(source).into_iter().map(|(_, key)| key).collect();
     assert_eq!(keys, ["ownhealth.blob:", "ownhealth.mail_move"]);
+    Ok(())
+}
+
+#[test]
+fn a_schema_qualified_piece_after_a_comma_is_a_fragment() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = r#"
+        let a = format!("select j.id from job j, public.{table} d for update");
+        let b = format!("select j.id from job j, public . {table} d where d.id = j.id for update of j");
+        let c = format!("select j.id from job j, ({table}) d for update of j");
+        let ok = format!("select j.id, {cols} from job j, public.note n for update of j");
+    "#;
+    let found = scan.source_locks(source);
+    let lines: Vec<_> = found.iter().map(|(line, ..)| *line).collect();
+    assert_eq!(lines, [2, 3, 4], "{found:#?}");
+    assert!(found.iter().all(|(_, _, why)| why.contains("fragment")), "{found:#?}");
     Ok(())
 }
