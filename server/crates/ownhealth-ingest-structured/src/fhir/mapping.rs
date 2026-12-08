@@ -1341,6 +1341,7 @@ pub fn family_member_history(r: &Value, profile_id: Uuid) -> Mapped {
         }
     }
     m.sensitivity = tags.into_iter().collect();
+    m.restricted = family::restricted(r);
     m.fhir = Some(r.clone());
     m.from_file = true;
     match normalized_from_file(

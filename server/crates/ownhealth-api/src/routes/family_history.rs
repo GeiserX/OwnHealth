@@ -1758,7 +1758,7 @@ async fn list_shares(State(rt): State<Runtime>, caller: Caller, Path(p): Path<St
             sqlx::query_scalar(
                 "select m.relationship from family_member m join family_member_link l on l.family_member_id = m.id \
              where m.profile_id = $1 and m.status = 'current' and l.linked_profile_id = $2 \
-             and ($3 or m.sensitivity = '{}') limit 1",
+             and ($3 or (m.sensitivity = '{}' and not m.restricted)) limit 1",
             )
             .bind(t.id)
             .bind(perm.profile.id)

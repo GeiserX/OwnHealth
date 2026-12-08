@@ -186,6 +186,8 @@ impl Observation {
             .collect();
         let mut member = resolve::member_in_of(profile, &self.relationship, &self.facts, &order);
         member.deceased = self.deceased;
+        // a file's generic restriction stays on the local relative it becomes (#305 review round 5)
+        member.restricted = super::restricted(&self.received);
         member
     }
 }

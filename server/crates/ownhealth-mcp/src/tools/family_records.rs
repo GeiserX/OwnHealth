@@ -1413,6 +1413,7 @@ async fn prepare_member(
         conditions,
         sensitivity: sensitivity.clone(),
         fhir: None,
+        restricted: false,
         queued_before_dates: false,
         from_file: false,
     }

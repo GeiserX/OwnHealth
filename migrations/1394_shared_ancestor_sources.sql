@@ -228,12 +228,15 @@ create index on family_authored_change (change_set);
 -- 7. The profile's endpoint stays the existing family_member row. `linked_in` is the history version
 --    at which the link began: an as-of read shows a link only when it existed at the captured version.
 --    `manual_in` is the version at which a link became manual: before it, a link a file endpoint
---    turned manual showed only while a file supported it.
+--    turned manual showed only while a file supported it. `restricted` is the generic restriction of a
+--    local relative: our export marks a relative sensitive only through its files with it (no clinical
+--    label to carry), and a local relative restored from that export keeps it, apart from its labels.
 alter table family_member
   add column link_kind text check (link_kind in ('manual', 'file')),
   add column unlinked_at timestamptz,
   add column linked_in bigint check (linked_in >= 0),
-  add column manual_in bigint check (manual_in >= 0);
+  add column manual_in bigint check (manual_in >= 0),
+  add column restricted boolean not null default false;
 
 -- ---------------------------------------------------------------- write guards ----
 
@@ -482,7 +485,7 @@ create trigger family_member_linked_in before insert on family_member
   for each row execute function oh_family_member_linked_in();
 alter table family_member
   add constraint family_member_linked_in check ((ancestor_id is null) = (linked_in is null)),
-  add constraint family_member_manual_in check ((link_kind = 'manual') = (manual_in is not null));
+  add constraint family_member_manual_in check ((link_kind is not distinct from 'manual') = (manual_in is not null));
 
 -- One baseline change set per existing ancestor, at version 0: a `set` for each non-empty unit of
 -- its current revision, with the revision's actor, time, source and source link.
@@ -659,7 +662,7 @@ from family_ancestor a;
 drop view family_member_access;
 create view family_member_access as
 select m.id, m.src_id, m.profile_id,
-  case when m.ancestor_id is null then cardinality(m.sensitivity) > 0
+  case when m.ancestor_id is null then cardinality(m.sensitivity) > 0 or m.restricted
        else coalesce(s.sensitive, true) end as sensitive,
   m.ancestor_id is not null and (a.id is null or v.member_id is null) as unavailable
 from family_member m

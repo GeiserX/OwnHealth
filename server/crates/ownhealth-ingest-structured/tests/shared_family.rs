@@ -475,6 +475,94 @@ async fn a_stale_target_never_makes_a_second_ancestor() -> R {
     Ok(())
 }
 
+/// A relative a file marks with our generic restriction, as an export writes a relative sensitive
+/// only through its files, stays closed to an ordinary reader when the reviewer keeps it local: the
+/// local row carries the restriction and its stored FHIR exports it again (#305 review round 5).
+#[tokio::test]
+async fn a_restricted_relative_kept_local_stays_restricted() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    upload(&mut tx, &env, &fam, "lucia", Some("synthetic-lucia"), &[TOMAS]).await?;
+    let differs = Rel { died: "1950", ..TOMAS };
+    let mut file = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[differs]).await?;
+    file["id"] = json!(Uuid::new_v4().to_string());
+    family::mark_restricted(&mut file["entry"][1]["resource"]);
+    let data = serde_json::to_vec(&file)?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &data, "relatives.json", JSON).await?;
+    import_fhir(&mut tx, &env.blobs, doc).await?;
+    let item = one_item(&mut tx, doc, intake::LINK).await?;
+    let keep = intake::preview(&mut tx, &item, user, None).await?["keep_digest"].clone();
+    let kept = review::accept(
+        &mut tx,
+        item.id,
+        user,
+        Some(&json!({"keep_local": true, "digest_seen": keep})),
+    )
+    .await?;
+    assert_eq!(kept.len(), 1, "positive control: kept local");
+    let all = family::list(&mut tx, alex, true).await?;
+    assert_eq!(all.len(), 1, "positive control: the relative is there: {all:?}");
+    assert!(all[0].sensitivity.is_empty(), "no clinical label is invented");
+    assert!(
+        family::list(&mut tx, alex, false).await?.is_empty(),
+        "the kept relative is readable without sensitive access"
+    );
+    let stored: Value = sqlx::query_scalar("select fhir from family_member where id = $1")
+        .bind(kept[0])
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(
+        family::restricted(&stored),
+        "its stored FHIR drops the restriction: {stored}"
+    );
+    Ok(())
+}
+
+/// A local relative never carries a manual link version: the check holds for a row with no link kind
+/// too, not only for a shared one (#305 review round 5).
+#[tokio::test]
+async fn a_local_relative_never_takes_a_manual_link_version() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let alex = fam.profile("alex");
+    let untagged = Rel { tag: None, ..TOMAS };
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[untagged]).await?;
+    let local = family::list(&mut tx, alex, true).await?;
+    let [local] = local.as_slice() else {
+        anyhow::bail!("expected one local relative, got {local:?}");
+    };
+    assert_eq!(local.ancestor_id, None, "positive control: a local relative");
+    let copy = "insert into family_member (profile_id, relationship, display_name, src_id, accepted_by, fhir, \
+                deceased, manual_in) \
+                select profile_id, relationship, display_name, src_id, accepted_by, fhir, deceased, $2 \
+                from family_member where id = $1";
+    // positive control: the same copy without a link version is accepted
+    let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+    sqlx::query(copy)
+        .bind(local.id)
+        .bind(None::<i64>)
+        .execute(&mut *sp)
+        .await?;
+    sp.rollback().await?;
+    let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+    let refused = sqlx::query(copy)
+        .bind(local.id)
+        .bind(Some(0_i64))
+        .execute(&mut *sp)
+        .await;
+    sp.rollback().await?;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("family_member_manual_in")),
+        "a local row took a manual link version: {refused:?}"
+    );
+    Ok(())
+}
+
 /// M9: a choice of a standalone file follows its verified copy after the original is retracted.
 #[tokio::test]
 async fn a_choice_follows_the_copy_of_a_standalone_file() -> R {

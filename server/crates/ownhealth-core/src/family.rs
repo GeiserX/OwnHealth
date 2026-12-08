@@ -477,6 +477,11 @@ pub struct MemberIn {
     /// The received FamilyMemberHistory (an import); otherwise built from the fields.
     #[serde(default)]
     pub fhir: Option<Value>,
+    /// A local relative under our generic restriction ([`RESTRICTED`]): a reader needs read:sensitive,
+    /// with no clinical label on it. A relative read from a file carrying the marker has it, and a
+    /// correction keeps it (#305 review round 5).
+    #[serde(default)]
+    pub restricted: bool,
     /// A relative a release before 1.1 held for review, one read from a file whose age at death the
     /// years since its birth rule out, or a correction that keeps every date value of the stored
     /// version ([`MemberIn::normalized_correction`]): it is checked as 1.0.4 checked it, which never
@@ -510,6 +515,7 @@ impl MemberIn {
             death_place: None,
             notes: None,
             fhir: None,
+            restricted: false,
             queued_before_dates: false,
             from_file: false,
         }
@@ -703,6 +709,10 @@ pub struct Member {
     pub recorded_at: DateTime<Utc>,
     pub linked_profile_id: Option<Uuid>,
     pub ancestor_id: Option<Uuid>,
+    /// A local relative's generic restriction ([`MemberIn::restricted`]); [`Member::is_sensitive`]
+    /// reads it.
+    #[sqlx(default)]
+    pub restricted: bool,
     #[sqlx(skip)]
     pub ancestor_revision: Option<Uuid>,
     #[sqlx(skip)]
@@ -744,6 +754,7 @@ impl Member {
             recorded_at: DateTime::<Utc>::MIN_UTC,
             linked_profile_id: None,
             ancestor_id: None,
+            restricted: false,
             ancestor_revision: None,
             revision_citation: RevisionCitation::default(),
             shared_sensitive: false,
@@ -757,12 +768,12 @@ impl Member {
         !self.deceased && self.conditions.0.iter().any(|c| c.contributed_to_death == Some(true))
     }
 
-    /// Whether a reader needs `read:sensitive` to see this relative: its own labels, or, for a shared
+    /// Whether a reader needs `read:sensitive` to see this relative: its own labels or restriction, or, for a shared
     /// relative, the sensitivity of its resolved inputs (a sensitive file behind it with no label of
     /// its own on the relative). Every access check on a relative reads this, never the labels alone
     /// ([`gate`]).
     pub fn is_sensitive(&self) -> bool {
-        !self.sensitivity.is_empty() || self.shared_sensitive
+        !self.sensitivity.is_empty() || self.restricted || self.shared_sensitive
     }
 
     /// Withhold the citation of a relative whose facts the reader may see but whose source they may
@@ -927,6 +938,13 @@ pub fn fhir(m: &MemberIn) -> Result<Value> {
             .collect();
         r.insert("meta".into(), json!({"security": security, "tag": tag}));
     }
+    let mut r = Value::Object(r);
+    if m.restricted {
+        mark_restricted(&mut r);
+    }
+    let Value::Object(mut r) = r else {
+        unreachable!("a FamilyMemberHistory is an object")
+    };
     r.insert("status".into(), json!("completed"));
     r.insert(
         "relationship".into(),
@@ -1098,7 +1116,7 @@ pub fn read_condition_notes(notes: &[Value], has_local_detail: bool) -> (Option<
 pub const MEMBER_COLUMNS: &str = "m.id, m.profile_id, m.relationship, m.display_name, m.sex_at_birth, m.born_year, m.deceased, \
                        m.death_age, m.conditions, m.sensitivity, m.src_id, m.status, m.status_reason, m.supersedes, \
                        m.recorded_at, l.linked_profile_id, m.born_date, m.born_precision, m.born_place, \
-                       m.death_date, m.death_precision, m.death_place, m.notes, m.ancestor_id";
+                       m.death_date, m.death_precision, m.death_place, m.notes, m.ancestor_id, m.restricted";
 
 /// A linked profile must be another profile of the same household.
 async fn check_link(conn: &mut PgConnection, profile_id: Uuid, linked: Uuid) -> Result<()> {
@@ -1204,16 +1222,38 @@ async fn add_endpoint(
         other => other.clone(),
     };
     let src_id = ensure_src(&mut *conn, &src, Some(profile_id)).await?;
+    // a local relative's generic restriction only grows: a file's marker sets it, and a correction
+    // keeps the restriction of the version it replaces, in the row and in its stored FHIR, so an
+    // export carries it (#305 review round 5)
+    let mut member = member;
+    if ancestor_id.is_none() && !member.restricted {
+        member.restricted = member.fhir.as_ref().is_some_and(restricted)
+            || match supersedes {
+                Some(old) => sqlx::query_scalar("select restricted from family_member where id = $1")
+                    .bind(old)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .unwrap_or(false),
+                None => false,
+            };
+    }
     let resource = match &member.fhir {
-        Some(r) => r.clone(),
+        Some(r) => {
+            let mut r = r.clone();
+            if member.restricted && !restricted(&r) {
+                mark_restricted(&mut r);
+            }
+            r
+        }
         None => fhir(&member)?,
     };
+    let restricted = ancestor_id.is_none() && member.restricted;
     let id: Uuid = sqlx::query_scalar(
         "insert into family_member (profile_id, relationship, display_name, sex_at_birth, born_year, deceased, \
          death_age, conditions, sensitivity, src_id, accepted_by, supersedes, fhir, born_date, born_precision, \
-         born_place, death_date, death_precision, death_place, notes, ancestor_id, link_kind) \
+         born_place, death_date, death_precision, death_place, notes, ancestor_id, link_kind, restricted) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, \
-         case when $21::uuid is not null then coalesce($22, 'manual') end) returning id",
+         case when $21::uuid is not null then coalesce($22, 'manual') end, $23) returning id",
     )
     .bind(profile_id)
     .bind(&member.relationship)
@@ -1237,6 +1277,7 @@ async fn add_endpoint(
     .bind(&member.notes)
     .bind(ancestor_id)
     .bind(link_kind)
+    .bind(restricted)
     .fetch_one(&mut *conn)
     .await?;
     if let Some(l) = link {
@@ -1464,7 +1505,7 @@ pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: 
          from family_member m left join family_member_link l on l.family_member_id = m.id
          join profile p on p.id = m.profile_id
          left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
-         where m.profile_id = $1 and m.status = 'current' and ($2 or m.sensitivity = '{{}}')
+         where m.profile_id = $1 and m.status = 'current' and ($2 or (m.sensitivity = '{{}}' and not m.restricted))
            and (m.ancestor_id is null
                 or (a.id is not null and exists (select 1 from family_link_visible v where v.member_id = m.id)))
          order by m.recorded_at, m.id"
@@ -2273,6 +2314,7 @@ mod tests {
             recorded_at: Utc::now(),
             linked_profile_id: None,
             ancestor_id: None,
+            restricted: false,
             ancestor_revision: None,
             revision_citation: RevisionCitation::default(),
             shared_sensitive: false,
