@@ -442,7 +442,12 @@ pub async fn export_profile<W: Write + Seek>(
                 .filter(|m| m.ancestor_id.is_some())
                 .map(|m| {
                     let facts = family::shared_member_in(&m);
-                    let fhir = family::fhir(&facts)?;
+                    let mut fhir = family::fhir(&facts)?;
+                    // a relative sensitive only through its files has no category label to carry:
+                    // the generic restriction keeps it closed after a restore (#305 review round 4)
+                    if m.is_sensitive() && m.sensitivity.is_empty() {
+                        family::mark_restricted(&mut fhir);
+                    }
                     Ok((m.id.to_string(), (fhir, m.citation().map(str::to_string))))
                 })
                 .collect::<Result<_>>()?

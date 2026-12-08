@@ -412,8 +412,24 @@ pub async fn link_visible(conn: &mut PgConnection, member: Uuid) -> Result<bool>
 /// link of the same profile to the same ancestor, so an endpoint the profile unlinked, or whose last
 /// file left, shows nothing, as a missing one (finding 8). A row that is not shared is (false, true).
 pub async fn endpoint_access(conn: &mut PgConnection, member: Uuid) -> Result<(bool, bool)> {
-    let row: Option<(bool, bool)> = sqlx::query_as(
-        "select exists (select 1 from family_link_visible v
+    Ok(endpoint_access_many(conn, &[member])
+        .await?
+        .remove(&member)
+        .unwrap_or((false, true)))
+}
+
+/// [`endpoint_access`] of many shared relatives in one statement, keyed by member id; a member that is
+/// not a shared relative is absent.
+pub async fn endpoint_access_many(
+    conn: &mut PgConnection,
+    members: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, (bool, bool)>> {
+    if members.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+        "select m.id,
+                exists (select 1 from family_link_visible v
                         where v.profile_id = m.profile_id and v.ancestor_id = m.ancestor_id
                           and (m.status <> 'current' or v.member_id = m.id)),
                 coalesce(s.sensitive, true)
@@ -421,12 +437,12 @@ pub async fn endpoint_access(conn: &mut PgConnection, member: Uuid) -> Result<(b
          join profile p on p.id = m.profile_id
          left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
          left join family_ancestor_sensitive s on s.ancestor_id = a.id
-         where m.id = $1 and m.ancestor_id is not null",
+         where m.id = any($1) and m.ancestor_id is not null",
     )
-    .bind(member)
-    .fetch_optional(conn)
+    .bind(members)
+    .fetch_all(conn)
     .await?;
-    Ok(row.unwrap_or((false, true)))
+    Ok(rows.into_iter().map(|(id, v, s)| (id, (v, s))).collect())
 }
 
 /// Whether the link `member` was visible at captured history `h`: the link began at or before
@@ -439,7 +455,7 @@ pub async fn link_visible_at(conn: &mut PgConnection, member: Uuid, h: History) 
         "select exists (
              select 1 from family_member m join profile p on p.id = m.profile_id
              where m.id = $1 and m.ancestor_id is not null and m.linked_in <= $2
-               and (m.link_kind = 'manual'
+               and ((m.link_kind = 'manual' and m.manual_in <= $2)
                     or exists (select 1 from family_eligible_publication_at(p.household_id, $2) e
                                where e.profile_id = m.profile_id and e.ancestor_id = m.ancestor_id)))",
     )

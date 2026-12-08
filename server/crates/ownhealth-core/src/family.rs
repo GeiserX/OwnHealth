@@ -40,6 +40,12 @@ pub const SNOMED: &str = "http://snomed.info/sct";
 const ACT_CODE: &str = "http://terminology.hl7.org/CodeSystem/v3-ActCode";
 /// Our exact sensitivity tag, kept in `meta.tag` beside the HL7 label, which is coarser.
 pub const SENSITIVITY_TAG: &str = "urn:ownhealth:sensitivity";
+/// The code of our generic restriction under [`SENSITIVITY_TAG`]: an exported shared relative that is
+/// sensitive through its files with no category label of its own carries it ([`mark_restricted`]).
+/// Our importer reads it as a sensitive entry, so the file it comes back in is sensitive and so is the
+/// relative it restores; it adds no category (#305 review round 4).
+pub const RESTRICTED: &str = "restricted";
+const CONFIDENTIALITY: &str = "http://terminology.hl7.org/CodeSystem/v3-Confidentiality";
 /// An approximate onset age travels as `onsetString` with this prefix (`~52`): FHIR R4 Age has no
 /// "about" comparator.
 pub const APPROX: &str = "~";
@@ -854,6 +860,41 @@ pub fn fhir_conditions(conditions: &[FamilyCondition]) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// Whether `resource` carries our generic restriction ([`RESTRICTED`]).
+pub fn restricted(resource: &Value) -> bool {
+    resource
+        .pointer("/meta/tag")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter().any(|t| {
+                t.get("system").and_then(Value::as_str) == Some(SENSITIVITY_TAG)
+                    && t.get("code").and_then(Value::as_str) == Some(RESTRICTED)
+            })
+        })
+}
+
+/// Mark an exported FamilyMemberHistory restricted ([`RESTRICTED`]): HL7's `R` confidentiality for
+/// other readers and our own tag for our importer, beside whatever `meta` it has.
+pub fn mark_restricted(resource: &mut Value) {
+    if !resource["meta"].is_object() {
+        resource["meta"] = json!({});
+    }
+    let meta = &mut resource["meta"];
+    for (key, label) in [
+        ("security", json!({"system": CONFIDENTIALITY, "code": "R"})),
+        ("tag", json!({"system": SENSITIVITY_TAG, "code": RESTRICTED})),
+    ] {
+        if !meta[key].is_array() {
+            meta[key] = json!([]);
+        }
+        if let Some(list) = meta[key].as_array_mut()
+            && !list.contains(&label)
+        {
+            list.push(label);
+        }
+    }
+}
+
 /// The FamilyMemberHistory we store for a version we create. The export adds `patient` and `meta`.
 pub fn fhir(m: &MemberIn) -> Result<Value> {
     let cat = catalog()?;
@@ -1439,17 +1480,30 @@ pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: 
         .fetch_all(&mut *conn)
         .await?;
     let ancestors: Vec<Uuid> = rows.iter().filter_map(|m| m.ancestor_id).collect();
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::checkpoint("family.list.selected", profile_id).await;
     let resolved = shared::current(&mut *conn, &ancestors).await?;
+    // The first statement chose the links; a file may have left or turned sensitive before the
+    // resolver read the facts. As direct hydration does, each shared relative's link and present
+    // sensitivity are read again in one statement after the resolver, so a link that went dormant
+    // meanwhile is dropped and a sensitivity that arrived meanwhile counts (#305 review round 4).
+    let shared_members: Vec<Uuid> = rows.iter().filter(|m| m.ancestor_id.is_some()).map(|m| m.id).collect();
+    let access = shared::endpoint_access_many(&mut *conn, &shared_members).await?;
     let mut visible = Vec::with_capacity(rows.len());
     for mut member in rows {
         if let Some(ancestor) = member.ancestor_id {
             let Some((r, loaded)) = resolved.get(&ancestor) else {
                 continue;
             };
-            if r.sensitive && !include_sensitive {
+            let Some(&(true, sensitive_now)) = access.get(&member.id) else {
+                continue;
+            };
+            let sensitive = r.sensitive || sensitive_now;
+            if sensitive && !include_sensitive {
                 continue;
             }
             shared::hydrate(&mut member, r, loaded);
+            member.shared_sensitive = sensitive;
         }
         if include_sensitive || !member.is_sensitive() {
             visible.push(member);

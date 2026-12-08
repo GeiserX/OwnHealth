@@ -52,6 +52,30 @@ pub fn disarm(name: &'static str, key: uuid::Uuid) {
     }
 }
 
+/// Wait until a call reaches pause point `name` for `key` (armed as `cp`), and fail instead of
+/// hanging when the call `task` ends first or `limit` passes: the point is disarmed, a call still
+/// running is stopped, and the error says which happened and what the call returned.
+pub async fn reached<T: std::fmt::Debug>(
+    name: &'static str,
+    key: uuid::Uuid,
+    cp: &Checkpoint,
+    task: &mut tokio::task::JoinHandle<T>,
+    limit: std::time::Duration,
+) -> anyhow::Result<()> {
+    tokio::select! {
+        () = cp.arrived.notified() => Ok(()),
+        done = &mut *task => {
+            disarm(name, key);
+            anyhow::bail!("{name}: the call ended before its pause point: {done:?}")
+        }
+        () = tokio::time::sleep(limit) => {
+            disarm(name, key);
+            task.abort();
+            anyhow::bail!("{name}: no call reached its pause point within {limit:?}")
+        }
+    }
+}
+
 /// Called by production code at pause point `name` for `key`: waits there while a test holds it.
 pub(crate) async fn checkpoint(name: &'static str, key: uuid::Uuid) {
     let armed = CHECKPOINTS.lock().ok().and_then(|all| all.get(&(name, key)).cloned());
@@ -156,5 +180,46 @@ impl Drop for TestDb {
             });
         })
         .join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A call that ends before its pause point, or never reaches it, fails the wait at once or at
+    /// the limit, instead of hanging the test; a call that reaches it passes (#305 review round 4).
+    #[tokio::test]
+    async fn a_wait_for_a_pause_point_never_hangs() {
+        const POINT: &str = "testing.reached";
+        let key = uuid::Uuid::new_v4();
+        let cp = arm(POINT, key);
+        let mut ended = tokio::spawn(async { "failed early" });
+        let err = reached(POINT, key, &cp, &mut ended, Duration::from_secs(30))
+            .await
+            .expect_err("the call ended first");
+        assert!(err.to_string().contains("failed early"), "{err}");
+        assert!(
+            CHECKPOINTS.lock().expect("lock").get(&(POINT, key)).is_none(),
+            "disarmed"
+        );
+
+        let cp = arm(POINT, key);
+        let mut idle = tokio::spawn(std::future::pending::<()>());
+        let err = reached(POINT, key, &cp, &mut idle, Duration::from_millis(50))
+            .await
+            .expect_err("nothing reached the point");
+        assert!(err.to_string().contains("within"), "{err}");
+        assert!(idle.await.expect_err("stopped").is_cancelled());
+
+        let cp = arm(POINT, key);
+        let mut call = tokio::spawn(async move { checkpoint(POINT, key).await });
+        reached(POINT, key, &cp, &mut call, Duration::from_secs(30))
+            .await
+            .expect("the call reached its point");
+        cp.resume.notify_one();
+        call.await.expect("the call finishes");
+        disarm(POINT, key);
     }
 }

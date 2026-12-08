@@ -1119,3 +1119,71 @@ async fn mutant_canary_database_answers() -> anyhow::Result<()> {
     assert_eq!(one, 1);
     Ok(())
 }
+
+/// A shared relative that is sensitive only because its file holds a sensitive record exports with a
+/// generic restricted marker, and restores sensitive: a reader without sensitive access never sees
+/// it in the restored household (#305 review round 4).
+#[tokio::test]
+async fn a_relative_sensitive_through_its_file_restores_sensitive() -> anyhow::Result<()> {
+    use serde_json::json;
+    ownhealth_ingest_structured::register();
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let demo = ownhealth_core::demo::create_rivera_family(&mut c, "Saltmere family").await?;
+    let alex = demo.profile("alex");
+    let person = get_profile(&mut c, alex).await?.expect("alex");
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": Uuid::new_v4().to_string(), "entry": [
+        {"fullUrl": "https://fhir.synthetic.example/r4/Patient/subject", "resource": {
+            "resourceType": "Patient", "id": "subject", "name": [{"text": person.display_name}],
+            "birthDate": person.birth_date,
+            "identifier": [{"system": "urn:synthetic-register", "value": "synthetic-saltmere"}]}},
+        {"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas", "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": "1951",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}},
+        {"fullUrl": "https://fhir.synthetic.example/r4/Condition/c1", "resource": {
+            "resourceType": "Condition", "id": "c1",
+            "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIV"}]},
+            "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "86406008"}]},
+            "subject": {"reference": "Patient/subject"}}}]});
+    let bytes = serde_json::to_vec(&bundle)?;
+    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &bytes)?;
+    let doc = create_document(
+        &mut c,
+        &NewDocument {
+            filename: Some("relatives.json"),
+            ..NewDocument::upload(
+                demo.household_id,
+                Some(alex),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    ownhealth_ingest_structured::fhir::import_fhir(&mut c, &blobs, doc.id).await?;
+    let rows = family::list(&mut c, alex, true).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].sensitivity.is_empty(), "positive control: no label of its own");
+    assert!(
+        family::list(&mut c, alex, false).await?.is_empty(),
+        "positive control: sensitive by its file"
+    );
+    drop(c);
+
+    let (patient, relatives) = export_family(&db, &blobs, alex).await?;
+    let mut c = db.pool.acquire().await?;
+    let (restored, summary) =
+        import_fresh(&mut c, &blobs, alex, "Saltmere restore", &[patient, relatives].concat()).await?;
+    assert_eq!(family::list(&mut c, restored, true).await?.len(), 1, "{summary:?}");
+    assert!(
+        family::list(&mut c, restored, false).await?.is_empty(),
+        "the restored relative is readable without sensitive access"
+    );
+    Ok(())
+}
