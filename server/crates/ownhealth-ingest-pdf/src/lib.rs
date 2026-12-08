@@ -100,6 +100,8 @@ fn import_pdf_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::Handler
 /// Register lane B's job handler (`import.pdf`) and accept handlers (`amended_report`,
 /// `document_identity`).
 pub fn register() {
+    // the judge every review-queue accept runs a lab row through (lane A)
+    ownhealth_normalize::register();
     jobs::register_handler("import.pdf", import_pdf_job);
     register_accept_handler("amended_report", |conn, item, user, edits| {
         Box::pin(import::accept_amended(conn, item, user, edits))

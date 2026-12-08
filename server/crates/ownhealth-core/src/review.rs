@@ -500,7 +500,7 @@ fn fhir_parts(column: &str) -> &'static [&'static str] {
 
 /// Keep a received resource, but rebuild the parts an edited column feeds, so the export never
 /// disagrees with the stored columns.
-fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> ObservationIn {
+fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>, timing: &EffectiveTiming) -> ObservationIn {
     let Some(Value::Object(received)) = obs.fhir.clone() else {
         return obs;
     };
@@ -508,13 +508,18 @@ fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> Observat
     if parts.is_empty() {
         return obs;
     }
-    let built = crate::fhir::observation(
+    // the edited parts are built with the timing the row is stored with, so a date-only row keeps
+    // a date-only `effectiveDateTime`
+    let built = crate::fhir::observation_with_date(
         &ObservationIn {
             fhir: None,
             ..obs.clone()
         },
         "",
-        crate::observations::EffectivePrecision::Unspecified,
+        timing.precision(),
+        timing
+            .stored_date()
+            .filter(|_| timing.precision() == EffectivePrecision::Date),
     );
     let mut resource: Map<String, Value> = received
         .into_iter()
@@ -568,7 +573,8 @@ async fn accept_candidate(
         .filter(|(k, v)| received.get(k.as_str()) != Some(*v))
         .map(|(k, _)| k.clone())
         .collect();
-    let obs = reconcile_fhir(obs, &edited);
+    let timing = payload_timing(payload, &obs, edited.contains("effective_at"));
+    let obs = reconcile_fhir(obs, &edited, &timing);
     let mut src_json = payload
         .get("src")
         .and_then(Value::as_object)
@@ -608,9 +614,11 @@ async fn accept_candidate(
         Version::New => None,
         Version::Changed(old) => Some(old),
     };
+    // judged again as it is stored, with any reviewer edits: the range, flag and basis every other
+    // writer and rederive give it
+    let obs = crate::observations::judged(&mut *conn, obs, timing, src.kind == "fhir_import").await?;
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
-    let timing = payload_timing(payload, &obs, edited.contains("effective_at"));
     let options = CommitOptions {
         status: if provisional { "provisional" } else { "current" },
         reviewed_by: Some(user_id),

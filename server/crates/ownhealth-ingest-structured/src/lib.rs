@@ -27,6 +27,8 @@ pub const DOCUMENT_IMPORT_JOBS: [&str; 3] = [ccda::JOB, "import.fhir_bundle", "i
 /// (`fhir_unmapped`), the SMART poller (source kind `smart`), demo hook (`apple_fhir`, order 300) and the US
 /// endpoint directory poller (`brands`, no default-sources hook).
 pub fn register() {
+    // the judge every review-queue accept runs a lab row through (lane A)
+    ownhealth_normalize::register();
     register_handler("import.fhir_bundle", |ctx, job| {
         Box::pin(jobs::import_fhir_job(ctx, job))
     });

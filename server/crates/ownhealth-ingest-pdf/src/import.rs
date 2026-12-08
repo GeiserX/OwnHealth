@@ -1204,6 +1204,9 @@ pub(crate) async fn accept_amended(
 ) -> Result<Vec<Uuid>> {
     let p = &item.payload;
     let obs = ObservationIn::from_json(merge(&p["observation"], edits))?;
+    // judged again on the date and value it is stored with, edits included, as rederive judges it
+    let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
+    let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, false).await?;
     let src_v = merge(
         &p["src"],
         Some(&json!({"actor_kind": "user", "actor_id": user_id.to_string()})),
@@ -1815,6 +1818,7 @@ mod same_value_tests {
             ref_low: None,
             ref_high: None,
             ref_applies: None,
+            ref_basis: None,
             specimen: None,
             loinc: None,
             alias_group: "test".into(),
