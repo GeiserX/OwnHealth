@@ -556,7 +556,7 @@ async fn accept_candidate(
         .cloned()
         .unwrap_or_default();
     // The resource is what arrived; a reviewer edits columns, never the resource itself.
-    let edits: Map<String, Value> = edits
+    let mut edits: Map<String, Value> = edits
         .and_then(Value::as_object)
         .map(|m| {
             m.iter()
@@ -565,6 +565,14 @@ async fn accept_candidate(
                 .collect()
         })
         .unwrap_or_default();
+    // the same instant written at another offset is not an edit, so a date-only row keeps its date
+    let instant = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    };
+    edits.retain(|k, v| {
+        k != "effective_at" || instant(Some(v)).is_none() || instant(Some(v)) != instant(received.get(k.as_str()))
+    });
     let mut data = received.clone();
     data.extend(edits.clone());
     let obs = ObservationIn::from_json(Value::Object(data))?;
@@ -574,7 +582,7 @@ async fn accept_candidate(
         .map(|(k, _)| k.clone())
         .collect();
     let timing = payload_timing(payload, &obs, edited.contains("effective_at"));
-    let obs = reconcile_fhir(obs, &edited, &timing);
+    let obs = crate::observations::typed_bounds(obs, &edited)?;
     let mut src_json = payload
         .get("src")
         .and_then(Value::as_object)
@@ -617,6 +625,9 @@ async fn accept_candidate(
     // judged again as it is stored, with any reviewer edits: the range, flag and basis every other
     // writer and rederive give it
     let obs = crate::observations::judged(&mut *conn, obs, timing, src.kind == "fhir_import").await?;
+    // the edited parts of the resource are built from the judged columns, so the export never
+    // carries a flag or range the row does not store; the parts nobody edited stay as received
+    let obs = reconcile_fhir(obs, &edited, &timing);
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
     let options = CommitOptions {

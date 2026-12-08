@@ -1204,6 +1204,17 @@ pub(crate) async fn accept_amended(
 ) -> Result<Vec<Uuid>> {
     let p = &item.payload;
     let obs = ObservationIn::from_json(merge(&p["observation"], edits))?;
+    // bounds the reviewer typed are a typed range, as on the form
+    let edited: BTreeSet<String> = edits
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter(|(k, v)| p["observation"].get(k.as_str()) != Some(*v))
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let obs = ownhealth_core::observations::typed_bounds(obs, &edited)?;
     // judged again on the date and value it is stored with, edits included, as rederive judges it
     let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
     let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, false).await?;

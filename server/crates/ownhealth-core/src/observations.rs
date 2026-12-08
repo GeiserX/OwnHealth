@@ -529,6 +529,40 @@ pub async fn judged(
     }
 }
 
+/// `obs` with the bounds a reviewer typed on an accept stored as a typed range, as hand entry stores
+/// typed bounds: the range text is written from them (`lo - hi`, `≤ hi`, `≥ lo`) and read on a typed
+/// basis, which reads the same in every unit. A no-op unless `edited` names a bound and not the
+/// range text. Bounds out of order, or on a text value, are refused, as on the form.
+pub fn typed_bounds(mut obs: ObservationIn, edited: &std::collections::BTreeSet<String>) -> Result<ObservationIn> {
+    let bounds = edited.contains("ref_low") || edited.contains("ref_high");
+    if !bounds || edited.contains("printed_ref_range") {
+        return Ok(obs);
+    }
+    if let (Some(lo), Some(hi)) = (obs.ref_low, obs.ref_high)
+        && lo >= hi
+    {
+        return Err(Error::Invalid("Reference low is not lower than reference high.".into()));
+    }
+    if obs.value_num.is_none() && (obs.ref_low.is_some() || obs.ref_high.is_some()) {
+        return Err(Error::Invalid(
+            "Numeric reference bounds require a numeric value.".into(),
+        ));
+    }
+    obs.printed_ref_range = match (obs.ref_low, obs.ref_high) {
+        (Some(lo), Some(hi)) => Some(format!("{lo} - {hi}")),
+        (None, Some(hi)) => Some(format!("≤ {hi}")),
+        (Some(lo), None) => Some(format!("≥ {lo}")),
+        (None, None) => None,
+    };
+    obs.ref_applies = None;
+    obs.ref_basis = Some(RefBasis {
+        source: BoundsSource::Typed,
+        unit: obs.printed_unit.clone(),
+        lang: "en".into(),
+    });
+    Ok(obs)
+}
+
 /// Insert one observation with its provenance. Use `supersede_observation` for corrections.
 pub async fn commit_observation(
     conn: &mut PgConnection,
