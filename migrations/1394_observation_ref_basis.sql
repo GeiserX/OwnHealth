@@ -8,8 +8,9 @@ alter table observation
   add column ref_basis jsonb
     check (
       ref_basis is null
+      -- `is true`, so an object missing `source` or `lang` (a null predicate) is refused
       or (jsonb_typeof(ref_basis) = 'object'
           and ref_basis->>'source' in ('received', 'typed', 'printed')
           and jsonb_typeof(ref_basis->'lang') = 'string'
-          and jsonb_typeof(coalesce(ref_basis->'unit', 'null'::jsonb)) in ('string', 'null'))
+          and jsonb_typeof(coalesce(ref_basis->'unit', 'null'::jsonb)) in ('string', 'null')) is true
     );
