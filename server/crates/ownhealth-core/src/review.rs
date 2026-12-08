@@ -12,7 +12,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, RwLock};
 
-use crate::review_locks::{self, Decision};
+use crate::review_locks::{self, Decision, DocumentState, LockedDecision};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -135,10 +135,13 @@ static ACCEPT_HANDLERS: LazyLock<RwLock<HashMap<String, AcceptHandler>>> = LazyL
 
 /// An [`AcceptHandler`] that also gets the blob store, for a kind whose accept moves files to another
 /// profile's key (`document_identity`): [`accept_with`] runs it, [`accept`] refuses it.
+/// The handler gets the move's locks, which the decision took before the review item: it moves the
+/// document under them and takes no lock of a lower step after the item.
 pub type MovingAcceptHandler = for<'c> fn(
     &'c mut PgConnection,
     &'c BlobStore,
     &'c ReviewItem,
+    Option<&'c DocumentState>,
     Uuid,
     Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>>;
@@ -423,16 +426,28 @@ pub async fn get_item(conn: &mut PgConnection, item_id: Uuid) -> Result<Option<R
 }
 
 async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str, decision: Decision<'_>) -> Result<ReviewItem> {
-    let item = review_locks::lock_review_decision(conn, item_id, decision)
+    Ok(lock_item_with(conn, item_id, want, decision, None).await?.item)
+}
+
+/// [`lock_item`] that answers an accepted move's locks too. `prelocked` is what a route that locked the
+/// move itself holds.
+async fn lock_item_with(
+    conn: &mut PgConnection,
+    item_id: Uuid,
+    want: &str,
+    decision: Decision<'_>,
+    prelocked: Option<&DocumentState>,
+) -> Result<LockedDecision> {
+    let locked = review_locks::lock_review_decision(conn, item_id, decision, prelocked)
         .await?
         .ok_or_else(|| Error::Review(format!("review item {item_id} not found")))?;
-    if item.status != want {
+    if locked.item.status != want {
         return Err(Error::Review(format!(
             "review item {item_id} is {}, not {want}",
-            item.status
+            locked.item.status
         )));
     }
-    Ok(item)
+    Ok(locked)
 }
 
 /// Which parts of a FHIR Observation each column feeds (`fhir::observation` builds them).
@@ -601,7 +616,7 @@ async fn accept_candidate(
 /// Accept an open item (with optional edits). Returns the ids of the rows it created. A kind whose
 /// accept moves files needs the blob store: [`accept_with`].
 pub async fn accept(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
-    accept_in(conn, None, item_id, user_id, edits).await
+    accept_in(conn, None, item_id, user_id, edits, None).await
 }
 
 /// [`accept`] with the blob store, which a `document_identity` accept needs to move the document's
@@ -612,8 +627,9 @@ pub async fn accept_with(
     item_id: Uuid,
     user_id: Uuid,
     edits: Option<&Value>,
+    prelocked: Option<&DocumentState>,
 ) -> Result<Vec<Uuid>> {
-    accept_in(conn, Some(blobs), item_id, user_id, edits).await
+    accept_in(conn, Some(blobs), item_id, user_id, edits, prelocked).await
 }
 
 /// Returns the profile id to lock `FOR NO KEY UPDATE` before locking `review_item` for family
@@ -657,10 +673,12 @@ async fn accept_in(
     item_id: Uuid,
     user_id: Uuid,
     edits: Option<&Value>,
+    prelocked: Option<&DocumentState>,
 ) -> Result<Vec<Uuid>> {
     let mut decision = conn.begin().await?;
     let conn = &mut *decision;
-    let item = lock_item(&mut *conn, item_id, "open", Decision::Accept(edits)).await?;
+    let LockedDecision { item, change } =
+        lock_item_with(&mut *conn, item_id, "open", Decision::Accept(edits), prelocked).await?;
     let moving = MOVING_HANDLERS.read().ok().and_then(|m| m.get(&item.kind).copied());
     let handler = accept_handler(&item.kind);
     if moving.is_none() && handler.is_none() {
@@ -685,7 +703,7 @@ async fn accept_in(
         }
     }
     let created = match (moving, handler, blobs) {
-        (Some(h), _, Some(blobs)) => h(&mut *conn, blobs, &item, user_id, edits).await?,
+        (Some(h), _, Some(blobs)) => h(&mut *conn, blobs, &item, change.as_ref(), user_id, edits).await?,
         (Some(_), _, None) => {
             return Err(Error::Other(anyhow::anyhow!(
                 "items of kind {} move files: accept them with the blob store",

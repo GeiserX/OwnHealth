@@ -20,6 +20,8 @@ use crate::blobs::{BlobError, BlobOwner, BlobStore, sha256_hex_to_bytes};
 use crate::error::{Error, Result};
 use crate::ids::token_hex;
 use crate::jobs::{EnqueueOptions, enqueue};
+use crate::lock_set::{BlobMode, LockSet};
+use crate::review_locks::DocumentState;
 
 /// pdf | image | apple_health_zip | fhir_json | fhir_ndjson | genome_facts | vcf | tbi | gadgetbridge_db |
 /// libreview_csv | dexcom_clarity_csv | garmin_zip | strava_zip | fitbit_takeout | broken_zip | zip_directory_limit |
@@ -80,6 +82,41 @@ pub fn stored_mime(kind: &str) -> Option<&'static str> {
         "fitbit_takeout" => Some(FITBIT_READINGS_MIME),
         _ => mime(kind),
     }
+}
+
+/// The upload kinds whose other exports are imported again when one is retracted, with the flag their
+/// import writes: Gadgetbridge (samples adopted with `Conflict::Adopt`), the LibreView and Clarity
+/// CSV exports (one job for both; readings kept by the first file with `Conflict::Keep`) and Garmin,
+/// Strava and Fitbit Takeout account exports (readings kept by the first export, from the readings
+/// document each one stores). The other active exports of one of these kinds on the same profile are
+/// its peers: a retraction locks them with the export (`review_locks::DocumentState::peers`).
+pub const REIMPORTED_EXPORTS: [(&str, &str); 5] = [
+    ("gadgetbridge_db", "gadgetbridge"),
+    ("libreview_csv", "cgm_csv"),
+    ("garmin_zip", "garmin"),
+    ("strava_zip", "strava"),
+    ("fitbit_takeout", "fitbit_takeout"),
+];
+
+/// The other active exports of the same reimported kind and profile as each of `documents`, by id: the
+/// rows a retraction of one of them imports again (`retract::reimport_kind`).
+pub(crate) async fn export_peers(conn: &mut PgConnection, documents: &[Uuid]) -> Result<Vec<Uuid>> {
+    let (mimes, flags): (Vec<&str>, Vec<&str>) = REIMPORTED_EXPORTS
+        .iter()
+        .map(|(kind, flag)| (stored_mime(kind).unwrap_or_default(), *flag))
+        .unzip();
+    Ok(sqlx::query_scalar(
+        "select distinct o.id from document d \
+         join unnest($2::text[], $3::text[]) k(mime, flag) on k.mime = d.mime \
+         join document o on o.profile_id = d.profile_id and o.mime = d.mime and o.id <> d.id \
+         and o.flags ? k.flag and o.status = 'active' \
+         where d.id = any($1) order by o.id",
+    )
+    .bind(documents)
+    .bind(&mimes)
+    .bind(&flags)
+    .fetch_all(conn)
+    .await?)
 }
 
 /// The flag and lock key for imports that release their original archive.
@@ -850,7 +887,10 @@ fn job_id_json(id: Option<i64>) -> Value {
 ///
 /// Returns `{"items": [{filename, kind, sha256, document_id?, duplicate?, job_id?, attached_to?}]}`
 /// in the key order Python wrote. A genome-facts file takes the .vcf.gz and .tbi uploaded with
-/// it; those alone are refused (`Error::Upload`).
+/// it; those alone are refused (`Error::Upload`). Test helper: it takes none of the upload's locks, so
+/// only tests (and the `testing` feature) see it; the upload route locks with
+/// `review_locks::lock_upload_profiles` and files with [`dispatch_classified_upload_in_zone`].
+#[cfg(any(test, feature = "testing"))]
 pub async fn dispatch_upload(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -864,7 +904,8 @@ pub async fn dispatch_upload(
 
 /// [`dispatch_upload`] with the time zone the browser sent (an IANA name the caller checked): a CGM
 /// export's job carries it (`timezone`), to read the export's wall-clock times when the server has no
-/// `OWNHEALTH_TIMEZONE`, or one Postgres does not know.
+/// `OWNHEALTH_TIMEZONE`, or one Postgres does not know. A test helper, as [`dispatch_upload`].
+#[cfg(any(test, feature = "testing"))]
 pub async fn dispatch_upload_in_zone(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -874,8 +915,8 @@ pub async fn dispatch_upload_in_zone(
     _actor_user: Option<Uuid>,
     zone: Option<&str>,
 ) -> Result<Value> {
-    // Filing takes its own blob lock per document. A caller that runs beside other writers of these
-    // documents takes `review_locks::lock_upload_profiles` first, as the upload route does.
+    // A test that runs beside other writers of these documents takes
+    // `review_locks::lock_upload_profiles` first, as the upload route does.
     let kinds = classify_uploads(blobs, profile_id, files).await?;
     dispatch_classified_upload_in_zone(conn, household_id, profile_id, files, &kinds, zone).await
 }
@@ -901,7 +942,7 @@ pub async fn classify_uploads(blobs: &BlobStore, profile_id: Uuid, files: &[Stor
     Ok(kinds)
 }
 
-/// [`dispatch_upload_in_zone`] for files [`classify_uploads`] already classified; `kinds` follows
+/// `dispatch_upload_in_zone` (a test helper) for files [`classify_uploads`] already classified; `kinds` follows
 /// `files`. The caller holds the upload's locks (`review_locks::lock_upload_profiles`).
 pub async fn dispatch_classified_upload_in_zone(
     conn: &mut PgConnection,
@@ -1548,6 +1589,80 @@ async fn inbox_raw_owners(
     Ok(rows.into_iter().map(|(s, e, sha, o)| ((s, e), (sha, o))).collect())
 }
 
+/// One copy a move makes: the hash, the owners to read it from in order, the owner to store it for,
+/// and what it is.
+type MoveCopy = (String, Vec<BlobOwner>, BlobOwner, &'static str);
+
+/// What a move of `document_id` from `from` to `to` copies: every blob of the document, and the raw file
+/// of each live inbox row whose owner changes with the move. Read under the mail-move locks of the
+/// document's released mails, the rows' owners cannot change before the move commits.
+async fn move_copies(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    from: Option<Uuid>,
+    to: Option<Uuid>,
+) -> Result<Vec<MoveCopy>> {
+    let old = BlobOwner::of_document(from, document_id);
+    let files: Vec<String> = sqlx::query_scalar(
+        "select distinct encode(h, 'hex') from (select blob_sha256 as h from document where id = $1 \
+         union all select words_blob from document_page where document_id = $1 \
+         union all select image_blob from document_page where document_id = $1 \
+         union all select words_blob from ocr_run where document_id = $1) x where h is not null",
+    )
+    .bind(document_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let new = BlobOwner::of_document(to, document_id);
+    let mut copies: Vec<MoveCopy> = files.into_iter().map(|sha| (sha, vec![old], new, "a blob")).collect();
+    let before = inbox_raw_owners(&mut *conn, document_id, from).await?;
+    for (row, (sha, after)) in inbox_raw_owners(&mut *conn, document_id, to).await? {
+        let was = before.get(&row).and_then(|(_, owner)| *owner);
+        // no profile reads it after the move, or the same one as before
+        let Some(after) = after.filter(|p| was != Some(*p)) else {
+            continue;
+        };
+        let read_from = was.map(BlobOwner::Profile).into_iter().chain([old]).collect();
+        copies.push((sha, read_from, BlobOwner::Profile(after), "an inbox item's raw file"));
+    }
+    Ok(copies)
+}
+
+/// The released mails whose inbox rows' owners depend on where `document_id` is.
+async fn released_mails(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(
+        sqlx::query_scalar("select id from quarantine_item where $1 = any(released_document_ids) order by id")
+            .bind(document_id)
+            .fetch_all(conn)
+            .await?,
+    )
+}
+
+/// The locks a move of `document_id` from `from` to `to` takes before the document row, added to `set`:
+/// the mail-move lock of each released mail of the document, so moves of documents that share a mail
+/// run one at a time and each reads where the others left the mail's documents, and the shared blob lock
+/// of each copy the move stores for a profile. A removal an earlier move queued for a copy this move
+/// reuses takes that blob lock exclusively, so it waits for this move to end and then sees its rows.
+pub(crate) async fn add_move_locks(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    from: Option<Uuid>,
+    to: Option<Uuid>,
+    set: &mut LockSet,
+) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    for mail in released_mails(&mut *conn, document_id).await? {
+        set.mail(mail);
+    }
+    for (sha, _, owner, _) in move_copies(&mut *conn, document_id, from, to).await? {
+        if let BlobOwner::Profile(profile) = owner {
+            set.blob(profile, &sha, BlobMode::Shared);
+        }
+    }
+    Ok(())
+}
+
 /// After document `document_id` moved from profile `from` to `to` (`None`: no profile, where only a
 /// document that had none stays; a move back there is refused): every blob of
 /// the document (the file, its page layers and images, its OCR layers) is stored for `to` as well, so
@@ -1556,11 +1671,15 @@ async fn inbox_raw_owners(
 /// through the document and changes with the move is stored for the row's new owner, read from the
 /// owner it had before, else as the document's files (`seal-legacy` reads a linked row so). A
 /// document that had no profile was sealed under its own item key: that key
-/// is shredded here, in the move's transaction. Run it in the transaction of the move, with `from` read under the document's
-/// row lock, before the commit: the re-import the move queues reads them as `to`'s.
+/// is shredded here, in the move's transaction. Run it in the transaction of the move, with `from` read
+/// under the document's row lock, before the commit: the re-import the move queues reads them as `to`'s.
+/// `locked` is the move's plan (`review_locks::lock_document_for_change` with `to` as destination): it
+/// holds the mail-move and blob locks this needs, taken before the document row. A copy it does not
+/// cover is refused rather than locked here, after the row, out of order.
 pub async fn rekey_document(
     conn: &mut PgConnection,
     blobs: &BlobStore,
+    locked: &DocumentState,
     document_id: Uuid,
     from: Option<Uuid>,
     to: Option<Uuid>,
@@ -1580,59 +1699,20 @@ pub async fn rekey_document(
             "a document on a profile cannot move back to no profile".into(),
         ));
     }
-    let files: Vec<String> = sqlx::query_scalar(
-        "select distinct encode(h, 'hex') from (select blob_sha256 as h from document where id = $1 \
-         union all select words_blob from document_page where document_id = $1 \
-         union all select image_blob from document_page where document_id = $1 \
-         union all select words_blob from ocr_run where document_id = $1) x where h is not null",
-    )
-    .bind(document_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let new = BlobOwner::of_document(to, document_id);
-    // (sha, the owners to read it from in order, the owner to store it for, what it is)
-    let mut copies: Vec<(String, Vec<BlobOwner>, BlobOwner, &'static str)> =
-        files.into_iter().map(|sha| (sha, vec![old], new, "a blob")).collect();
-    // The owner of a released mail's inbox rows depends on where every document of the mail is. So
-    // moves of documents that share a released mail run one at a time from here, and the second reads
-    // the first one's result. Each move holds only its own document's row here, and nothing after
-    // this waits on another document's row, so two moves cannot wait on each other.
-    sqlx::query(
-        "select pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('ownhealth.mail_move'), \
-         pg_catalog.hashtext(id::text)) from (select id from quarantine_item \
-         where $1 = any(released_document_ids) order by id) m",
-    )
-    .bind(document_id)
-    .execute(&mut *conn)
-    .await?;
-    let before = inbox_raw_owners(&mut *conn, document_id, from).await?;
-    for (row, (sha, after)) in inbox_raw_owners(&mut *conn, document_id, to).await? {
-        let was = before.get(&row).and_then(|(_, owner)| *owner);
-        // no profile reads it after the move, or the same one as before
-        let Some(after) = after.filter(|p| was != Some(*p)) else {
-            continue;
-        };
-        let read_from = was.map(BlobOwner::Profile).into_iter().chain([old]).collect();
-        copies.push((sha, read_from, BlobOwner::Profile(after), "an inbox item's raw file"));
+    let mut wanted = LockSet::new();
+    add_move_locks(&mut *conn, document_id, from, to, &mut wanted).await?;
+    if !locked.set.covers(&wanted) {
+        return Err(Error::Lifecycle(format!(
+            "the files of document {document_id} changed while its move held its locks"
+        )));
     }
+    let copies = move_copies(&mut *conn, document_id, from, to).await?;
     let shas: Vec<String> = copies
         .iter()
         .map(|(sha, ..)| sha.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // A removal an earlier move queued for a copy this move reuses takes this lock exclusively, so it
-    // waits for this move to end and then sees the move's rows: taken before the copy is looked for.
-    let destinations: BTreeSet<(Uuid, &str)> = copies
-        .iter()
-        .filter_map(|(sha, _, to, _)| match to {
-            BlobOwner::Profile(p) => Some((*p, sha.as_str())),
-            _ => None,
-        })
-        .collect();
-    for (profile, sha) in destinations {
-        crate::lock_set::lock_blob(&mut *conn, profile, sha, crate::lock_set::BlobMode::Shared).await?;
-    }
     let blobs = blobs.clone();
     let moved = tokio::task::spawn_blocking(move || {
         'copies: for (sha, read_from, to, what) in &copies {

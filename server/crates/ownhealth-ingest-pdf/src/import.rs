@@ -22,6 +22,7 @@ use ownhealth_core::review::{
     CandidateIn, ReviewItem, ReviewItemIn, create_extraction_run, create_item, dismiss, finish_extraction_run,
     submit_candidate,
 };
+use ownhealth_core::review_locks::DocumentState;
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
 use rust_decimal::Decimal;
@@ -1251,6 +1252,7 @@ pub(crate) async fn accept_identity(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     item: &ReviewItem,
+    locked: Option<&DocumentState>,
     user_id: Uuid,
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
@@ -1259,7 +1261,8 @@ pub(crate) async fn accept_identity(
     let document_id = item
         .document_id
         .ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
-    assign_document(conn, blobs, document_id, target, user_id, Some(item.id)).await?;
+    let locked = locked.ok_or_else(|| Error::Review("document_identity item without a document".into()))?;
+    assign_locked_document(conn, blobs, locked, document_id, target, user_id, Some(item.id)).await?;
     Ok(Vec::new())
 }
 
@@ -1298,6 +1301,27 @@ pub async fn assign_document(
     skip_item: Option<Uuid>,
 ) -> Result<Option<i64>> {
     let locked = ownhealth_core::review_locks::lock_document_for_change(conn, document_id, Some(profile_id)).await?;
+    assign_locked_document(conn, blobs, &locked, document_id, profile_id, user_id, skip_item).await
+}
+
+/// [`assign_document`] for a caller that already locked the move
+/// (`review_locks::lock_document_for_change` or `try_lock_document_change` with `profile_id` as the
+/// destination, or a review decision's move): `locked` is what it holds. The move takes no lock of a
+/// lower step after them; a child that became active since is not in them and stays as it is.
+pub async fn assign_locked_document(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    locked: &DocumentState,
+    document_id: Uuid,
+    profile_id: Uuid,
+    user_id: Uuid,
+    skip_item: Option<Uuid>,
+) -> Result<Option<i64>> {
+    if !locked.is_move_of(document_id, Some(profile_id)) {
+        return Err(Error::Other(anyhow::anyhow!(
+            "the locks passed for moving document {document_id} are not that move's"
+        )));
+    }
     let doc = get_document(&mut *conn, document_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("document {document_id} not found")))?;
@@ -1370,20 +1394,15 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
-    retract_locked_document_facts(
-        &mut *conn,
-        document_id,
-        "document moved to another profile",
-        &locked.tree,
-    )
-    .await?;
+    retract_locked_document_facts(&mut *conn, document_id, "document moved to another profile", locked).await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
     // the new profile's key must open the files before the re-import reads them
-    ownhealth_core::documents::rekey_document(&mut *conn, blobs, document_id, doc.profile_id, Some(profile_id)).await?;
+    ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))
+        .await?;
     let key = format!("{kind}:{document_id}:{profile_id}");
     // a run of an earlier move to this profile that is still marked running may have read the document
     // before this move (its work commits before it is marked done): one more run is queued after it

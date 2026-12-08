@@ -5,9 +5,9 @@
 //!
 //! | Step | Lock |
 //! | --- | --- |
-//! | 0 | Orthanc study advisory lock by StudyInstanceUID, first on paths that take it (`orthanc.rs`) |
-//! | 1 | Profiles in ascending UUID order, each in the strongest mode needed, then the caller's grant on it |
-//! | 2 | Export advisory locks, by profile and kind |
+//! | 0 | A path's own turn, first on paths that take it: the Orthanc study advisory lock by StudyInstanceUID (`orthanc.rs`), a connector pull's `source.pull` key, an Open Wearables user's key |
+//! | 1 | Profiles in ascending UUID order, each in the strongest mode needed, then the callers' grants on it |
+//! | 2 | Export advisory locks, by profile and kind, then the mail-move advisory locks of released mails, by mail id |
 //! | 3 | The shared side of the blob copy lock, then blob advisory locks by profile and hash, then document rows by id |
 //! | 4 | `imaging_import` rows, then `candidate_row` rows, by id |
 //! | 5 | Dependent rows by id: `source`, `genome_dataset`, then `imaging_study` |
@@ -27,6 +27,12 @@
 //!
 //! Profile deletion locks the profile exclusively before any dependent rows. Its foreign-key passes can
 //! then visit those tables in another order.
+//!
+//! In a debug build, [`LockSet::acquire`] also checks the order across calls: it records each lock it
+//! takes in a transaction-local setting (`ownhealth.held_locks`, which a rollback to a savepoint undoes
+//! together with the locks), and refuses a lock that ranks below one the transaction already holds,
+//! unless it holds that lock already in at least the mode asked. So a path that takes a second set out
+//! of order fails its tests instead of deadlocking once in production.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,10 +81,11 @@ pub enum CopyLock {
     Wait,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ProfileLock {
     mode: RowMode,
-    grant: Option<Uuid>,
+    /// The users whose grant on the profile the set locks `FOR SHARE`, in id order.
+    grants: BTreeSet<Uuid>,
 }
 
 /// Every lock of the review order that a write path takes, keyed so that a set iterates in lock order.
@@ -86,6 +93,7 @@ struct ProfileLock {
 pub struct LockSet {
     profiles: BTreeMap<Uuid, ProfileLock>,
     exports: BTreeSet<(Uuid, String)>,
+    mails: BTreeSet<Uuid>,
     copy: Option<CopyLock>,
     blobs: BTreeMap<(Uuid, String), BlobMode>,
     documents: BTreeMap<Uuid, RowMode>,
@@ -116,21 +124,32 @@ impl LockSet {
         self.profiles
             .entry(id)
             .and_modify(|lock| lock.mode = lock.mode.max(mode))
-            .or_insert(ProfileLock { mode, grant: None });
+            .or_insert(ProfileLock {
+                mode,
+                grants: BTreeSet::new(),
+            });
         self
     }
 
-    /// A profile row in `mode` and `user`'s grant on it `FOR SHARE` ([`Held::granted`]).
+    /// A profile row in `mode` and `user`'s grant on it `FOR SHARE` ([`Held::granted`]). Several users'
+    /// grants on one profile are all locked, in user id order.
     pub fn profile_with_grant(&mut self, id: Uuid, mode: RowMode, user: Uuid) -> &mut Self {
         self.profile(id, mode);
         if let Some(lock) = self.profiles.get_mut(&id) {
-            lock.grant = Some(user);
+            lock.grants.insert(user);
         }
         self
     }
 
     pub fn export(&mut self, profile: Uuid, kind: &str) -> &mut Self {
         self.exports.insert((profile, kind.to_owned()));
+        self
+    }
+
+    /// The mail-move lock of a released mail: moves of documents that share the mail run one at a time,
+    /// and each reads where the others left the mail's documents (`documents::rekey_document`).
+    pub fn mail(&mut self, quarantine_item: Uuid) -> &mut Self {
+        self.mails.insert(quarantine_item);
         self
     }
 
@@ -184,6 +203,21 @@ impl LockSet {
         self.documents.keys().copied()
     }
 
+    /// The blob locks of the set, by (profile, lowercase hash), in lock order.
+    pub fn blobs(&self) -> impl Iterator<Item = (Uuid, &str)> + '_ {
+        self.blobs.keys().map(|(profile, sha)| (*profile, sha.as_str()))
+    }
+
+    /// The imaging studies of the set, in lock order.
+    pub fn studies(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.studies.iter().copied()
+    }
+
+    /// The mail-move locks of the set, in lock order.
+    pub fn mails(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.mails.iter().copied()
+    }
+
     /// The profiles of the set, in lock order.
     pub fn profiles(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.profiles.keys().copied()
@@ -206,11 +240,12 @@ impl LockSet {
     pub fn merge(&mut self, other: &LockSet) {
         for (id, lock) in &other.profiles {
             self.profile(*id, lock.mode);
-            if let Some(user) = lock.grant {
-                self.profile_with_grant(*id, lock.mode, user);
+            for user in &lock.grants {
+                self.profile_with_grant(*id, lock.mode, *user);
             }
         }
         self.exports.extend(other.exports.iter().cloned());
+        self.mails.extend(&other.mails);
         if let Some(lock) = other.copy {
             self.copy(lock);
         }
@@ -237,8 +272,9 @@ impl LockSet {
         other.profiles.iter().all(|(id, want)| {
             self.profiles
                 .get(id)
-                .is_some_and(|have| have.mode >= want.mode && (want.grant.is_none() || have.grant == want.grant))
+                .is_some_and(|have| have.mode >= want.mode && want.grants.is_subset(&have.grants))
         }) && other.exports.is_subset(&self.exports)
+            && other.mails.is_subset(&self.mails)
             && other.copy <= self.copy
             && covered(&self.blobs, &other.blobs)
             && covered(&self.documents, &other.documents)
@@ -250,12 +286,38 @@ impl LockSet {
             && other.review_items.is_subset(&self.review_items)
     }
 
-    /// Take every lock of the set in the global order, in `conn`'s open transaction. Locks this
-    /// transaction already holds are taken again at once. Stops after a refused [`CopyLock::Try`]
-    /// ([`Held::copy_free`]) and takes nothing after it.
+    /// Take every lock of the set in the global order, in `conn`'s open transaction (an error when it
+    /// has none: each lock would end with its statement). Locks this transaction already holds are taken
+    /// again at once. Stops after a refused [`CopyLock::Try`] ([`Held::copy_free`]) and takes nothing
+    /// after it. A debug build refuses a set that ranks below a lock the transaction holds (see the
+    /// module notes).
     pub async fn acquire(&self, conn: &mut PgConnection) -> Result<Held> {
+        if !conn.is_in_transaction() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "locks of the review order are taken inside a transaction"
+            )));
+        }
+        let mut order = if cfg!(debug_assertions) {
+            Some(HeldOrder::read(&mut *conn).await?)
+        } else {
+            None
+        };
+        let held = self.take(&mut *conn, order.as_mut()).await;
+        if let Some(order) = order {
+            // What was taken before an error stays held until the rollback that follows it.
+            order.write(&mut *conn).await?;
+        }
+        held
+    }
+
+    async fn take(&self, conn: &mut PgConnection, mut order: Option<&mut HeldOrder>) -> Result<Held> {
+        let mut note = |rank: Rank, mode: u8| match order.as_deref_mut() {
+            Some(order) => order.take(rank, mode),
+            None => Ok(()),
+        };
         let mut held = Held::default();
         for (&id, lock) in &self.profiles {
+            note(Rank::Profile(id, None), lock.mode as u8)?;
             let sql = match lock.mode {
                 RowMode::KeyShare => "select id from profile where id = $1 for key share",
                 RowMode::Share => "select id from profile where id = $1 for share",
@@ -267,7 +329,8 @@ impl LockSet {
                 held.missing_profiles.insert(id);
                 continue;
             }
-            if let Some(user) = lock.grant {
+            for &user in &lock.grants {
+                note(Rank::Profile(id, Some(user)), 0)?;
                 let grant: Option<i32> =
                     sqlx::query_scalar("select 1 from profile_grant where profile_id = $1 and user_id = $2 for share")
                         .bind(id)
@@ -275,23 +338,36 @@ impl LockSet {
                         .fetch_optional(&mut *conn)
                         .await?;
                 if grant.is_some() {
-                    held.granted.insert(id);
+                    held.granted.insert((id, user));
                 }
             }
         }
         for (profile, kind) in &self.exports {
+            note(Rank::Export(*profile, kind.clone()), 0)?;
             sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(export_key(*profile, kind))
                 .execute(&mut *conn)
                 .await?;
         }
-        if let Some(copy) = self.copy
-            && !removal_side(&mut *conn, copy == CopyLock::Wait).await?
-        {
-            held.copy_refused = true;
-            return Ok(held);
+        for &mail in &self.mails {
+            note(Rank::Mail(mail), 0)?;
+            sqlx::query(
+                "select pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('ownhealth.mail_move'), \
+                 pg_catalog.hashtext($1::text))",
+            )
+            .bind(mail)
+            .execute(&mut *conn)
+            .await?;
+        }
+        if let Some(copy) = self.copy {
+            if !removal_side(&mut *conn, copy == CopyLock::Wait).await? {
+                held.copy_refused = true;
+                return Ok(held);
+            }
+            note(Rank::Copy, 0)?;
         }
         for ((profile, sha), mode) in &self.blobs {
+            note(Rank::Blob(*profile, sha.clone()), *mode as u8)?;
             let sql = match mode {
                 BlobMode::Shared => "select pg_advisory_xact_lock_shared(hashtextextended($1, 0))",
                 BlobMode::Exclusive => "select pg_advisory_xact_lock(hashtextextended($1, 0))",
@@ -301,14 +377,160 @@ impl LockSet {
                 .execute(&mut *conn)
                 .await?;
         }
-        lock_rows(&mut *conn, "document", &self.documents).await?;
-        lock_rows(&mut *conn, "imaging_import", &self.imaging_imports).await?;
-        lock_rows(&mut *conn, "candidate_row", &updates(&self.candidate_rows)).await?;
-        lock_rows(&mut *conn, "source", &self.sources).await?;
-        lock_rows(&mut *conn, "genome_dataset", &updates(&self.datasets)).await?;
-        lock_rows(&mut *conn, "imaging_study", &updates(&self.studies)).await?;
-        lock_rows(&mut *conn, "review_item", &updates(&self.review_items)).await?;
+        let (candidates, datasets) = (updates(&self.candidate_rows), updates(&self.datasets));
+        let (studies, items) = (updates(&self.studies), updates(&self.review_items));
+        let rows: [(&'static str, Step, &BTreeMap<Uuid, RowMode>); 7] = [
+            ("document", Step::Document, &self.documents),
+            ("imaging_import", Step::ImagingImport, &self.imaging_imports),
+            ("candidate_row", Step::CandidateRow, &candidates),
+            ("source", Step::Source, &self.sources),
+            ("genome_dataset", Step::Dataset, &datasets),
+            ("imaging_study", Step::Study, &studies),
+            ("review_item", Step::ReviewItem, &items),
+        ];
+        for (table, step, ids) in rows {
+            for (&id, &mode) in ids {
+                note(Rank::Row(step, id), mode as u8)?;
+            }
+            lock_rows(&mut *conn, table, ids).await?;
+        }
         Ok(held)
+    }
+}
+
+/// The steps of row locks after the blobs, in lock order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Document,
+    ImagingImport,
+    CandidateRow,
+    Source,
+    Dataset,
+    Study,
+    ReviewItem,
+}
+
+/// One lock of the review order, ordered as [`LockSet::acquire`] takes them. A grant sorts right after
+/// its profile.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Profile(Uuid, Option<Uuid>),
+    Export(Uuid, String),
+    Mail(Uuid),
+    Copy,
+    Blob(Uuid, String),
+    Row(Step, Uuid),
+}
+
+impl Rank {
+    fn key(&self) -> String {
+        match self {
+            Rank::Profile(id, None) => format!("profile {id}"),
+            Rank::Profile(id, Some(user)) => format!("grant {id} {user}"),
+            Rank::Export(id, kind) => format!("export {id} {kind}"),
+            Rank::Mail(id) => format!("mail {id}"),
+            Rank::Copy => "copy".into(),
+            Rank::Blob(id, sha) => format!("blob {id} {sha}"),
+            Rank::Row(step, id) => format!("{step:?} {id}"),
+        }
+    }
+
+    fn parse(key: &str) -> Option<Rank> {
+        let mut words = key.split(' ');
+        let kind = words.next()?;
+        let mut id = || words.next().and_then(|w| Uuid::parse_str(w).ok());
+        let rank = match kind {
+            "profile" => Rank::Profile(id()?, None),
+            "grant" => Rank::Profile(id()?, Some(id()?)),
+            "export" => Rank::Export(id()?, words_rest(key, 2)?),
+            "mail" => Rank::Mail(id()?),
+            "copy" => Rank::Copy,
+            "blob" => Rank::Blob(id()?, words_rest(key, 2)?),
+            step => Rank::Row(
+                match step {
+                    "Document" => Step::Document,
+                    "ImagingImport" => Step::ImagingImport,
+                    "CandidateRow" => Step::CandidateRow,
+                    "Source" => Step::Source,
+                    "Dataset" => Step::Dataset,
+                    "Study" => Step::Study,
+                    "ReviewItem" => Step::ReviewItem,
+                    _ => return None,
+                },
+                id()?,
+            ),
+        };
+        Some(rank)
+    }
+}
+
+/// The words of `key` after the first `skip`.
+fn words_rest(key: &str, skip: usize) -> Option<String> {
+    key.splitn(skip + 1, ' ').nth(skip).map(str::to_owned)
+}
+
+/// The locks of the review order this transaction holds, as [`LockSet::acquire`] recorded them, with
+/// the strength of each mode.
+struct HeldOrder {
+    held: BTreeMap<Rank, u8>,
+    changed: bool,
+}
+
+const HELD_SETTING: &str = "ownhealth.held_locks";
+
+impl HeldOrder {
+    async fn read(conn: &mut PgConnection) -> Result<HeldOrder> {
+        let text: Option<String> = sqlx::query_scalar("select pg_catalog.current_setting($1, true)")
+            .bind(HELD_SETTING)
+            .fetch_one(&mut *conn)
+            .await?;
+        let mut held = BTreeMap::new();
+        for line in text.as_deref().unwrap_or_default().lines() {
+            let parsed = line
+                .rsplit_once('=')
+                .and_then(|(key, mode)| Some((Rank::parse(key)?, mode.parse().ok()?)));
+            let Some((rank, mode)) = parsed else {
+                return Err(Error::Other(anyhow::anyhow!("unreadable held lock {line:?}")));
+            };
+            held.insert(rank, mode);
+        }
+        Ok(HeldOrder { held, changed: false })
+    }
+
+    /// Record `rank` in `mode`, or refuse it when the transaction holds a later lock and not this one.
+    fn take(&mut self, rank: Rank, mode: u8) -> Result<()> {
+        if self.held.get(&rank).is_some_and(|held| *held >= mode) {
+            return Ok(());
+        }
+        if let Some((last, _)) = self.held.last_key_value()
+            && *last >= rank
+        {
+            return Err(Error::Other(anyhow::anyhow!(
+                "lock order: {} asked while this transaction holds {}",
+                rank.key(),
+                last.key()
+            )));
+        }
+        self.held.insert(rank, mode);
+        self.changed = true;
+        Ok(())
+    }
+
+    async fn write(self, conn: &mut PgConnection) -> Result<()> {
+        if !self.changed {
+            return Ok(());
+        }
+        let text: Vec<String> = self
+            .held
+            .iter()
+            .map(|(rank, mode)| format!("{}={mode}", rank.key()))
+            .collect();
+        sqlx::query("select pg_catalog.set_config($1, $2, true)")
+            .bind(HELD_SETTING)
+            .bind(text.join("\n"))
+            .execute(conn)
+            .await?;
+        Ok(())
     }
 }
 
@@ -348,7 +570,7 @@ fn export_key(profile: Uuid, kind: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     missing_profiles: BTreeSet<Uuid>,
-    granted: BTreeSet<Uuid>,
+    granted: BTreeSet<(Uuid, Uuid)>,
     copy_refused: bool,
 }
 
@@ -358,9 +580,9 @@ impl Held {
         !self.missing_profiles.contains(&id)
     }
 
-    /// Whether the caller's grant on `id` exists (only for a profile locked with its grant).
-    pub fn granted(&self, id: Uuid) -> bool {
-        self.granted.contains(&id)
+    /// Whether `user`'s grant on profile `id` exists (only for a profile locked with that grant).
+    pub fn granted(&self, id: Uuid, user: Uuid) -> bool {
+        self.granted.contains(&(id, user))
     }
 
     /// False when a backup copies the files and the set asked for [`CopyLock::Try`].
@@ -389,6 +611,15 @@ pub trait LockPlan: Send {
 /// found. None, holding nothing, when the subject is gone. The locks of a covered attempt stay held
 /// until the caller's transaction ends.
 pub async fn lock_planned<P: LockPlan>(conn: &mut PgConnection, plan: &mut P) -> Result<Option<(P::Out, Held)>> {
+    // Each attempt is a savepoint of the caller's transaction. A rollback to it releases every lock the
+    // attempt took, row locks and transaction advisory locks alike, so the next attempt starts holding
+    // only what the caller held before. Outside a transaction an attempt would be a transaction of its
+    // own, and its commit would release the locks before the caller writes.
+    if !conn.is_in_transaction() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "lock_planned runs inside the caller's transaction"
+        )));
+    }
     let Some((mut want, _)) = plan.gather(&mut *conn, None).await? else {
         return Ok(None);
     };
@@ -417,6 +648,12 @@ pub async fn lock_planned<P: LockPlan>(conn: &mut PgConnection, plan: &mut P) ->
 pub async fn lock_profile(conn: &mut PgConnection, id: Uuid, mode: RowMode) -> Result<bool> {
     let held = LockSet::new().profile(id, mode).acquire(conn).await?;
     Ok(held.has_profile(id))
+}
+
+/// A source row alone, in `mode`. A missing row takes no lock; the caller's read under it finds nothing.
+pub async fn lock_source(conn: &mut PgConnection, id: Uuid, mode: RowMode) -> Result<()> {
+    LockSet::new().source(id, mode).acquire(conn).await?;
+    Ok(())
 }
 
 /// Serialize import, replay, retraction and move for a profile's exports of this kind.
@@ -522,6 +759,64 @@ mod tests {
             RowMode::Update,
             "a merge keeps the stronger mode"
         );
+    }
+
+    #[test]
+    fn grants_of_several_users_on_one_profile_all_stay_in_the_set() {
+        let mut first = LockSet::new();
+        first.profile_with_grant(id(1), RowMode::Share, id(8));
+        let mut second = LockSet::new();
+        second.profile_with_grant(id(1), RowMode::Share, id(9));
+        let mut both = first.clone();
+        both.merge(&second);
+        assert!(both.covers(&first) && both.covers(&second));
+        assert!(!first.covers(&second), "one user's grant does not cover another's");
+        assert_eq!(both.profiles[&id(1)].grants, BTreeSet::from([id(8), id(9)]));
+    }
+
+    #[test]
+    fn the_order_check_refuses_a_lock_below_one_held_unless_it_is_held_already() {
+        let mut order = HeldOrder {
+            held: BTreeMap::new(),
+            changed: false,
+        };
+        order
+            .take(Rank::Profile(id(2), None), RowMode::Share as u8)
+            .expect("the order allows it");
+        order
+            .take(Rank::Row(Step::Document, id(1)), RowMode::Update as u8)
+            .expect("the order allows it");
+        // taken again, in the same or a weaker mode: held already
+        order
+            .take(Rank::Profile(id(2), None), RowMode::KeyShare as u8)
+            .expect("the order allows it");
+        order
+            .take(Rank::Row(Step::Document, id(1)), RowMode::Share as u8)
+            .expect("the order allows it");
+        // a profile after a document, a stronger mode of a held profile, a lower document id
+        for (rank, mode) in [
+            (Rank::Profile(id(3), None), RowMode::Share),
+            (Rank::Profile(id(2), None), RowMode::NoKeyUpdate),
+            (Rank::Blob(id(2), "ab".into()), RowMode::KeyShare),
+        ] {
+            let refused = order.take(rank.clone(), mode as u8);
+            assert!(refused.is_err(), "{rank:?} should be refused");
+        }
+        order
+            .take(Rank::Row(Step::ReviewItem, id(1)), RowMode::Update as u8)
+            .expect("the order allows it");
+        for rank in order.held.keys() {
+            assert_eq!(Rank::parse(&rank.key()).as_ref(), Some(rank), "{}", rank.key());
+        }
+        for rank in [
+            Rank::Profile(id(2), Some(id(9))),
+            Rank::Export(id(2), "cgm_csv".into()),
+            Rank::Mail(id(4)),
+            Rank::Copy,
+            Rank::Blob(id(2), "ab".into()),
+        ] {
+            assert_eq!(Rank::parse(&rank.key()), Some(rank));
+        }
     }
 
     #[test]

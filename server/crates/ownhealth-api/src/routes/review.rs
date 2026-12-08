@@ -458,6 +458,8 @@ async fn accept(
     // one reads the owner
     let mut source_document = None;
     let mut locked_destination = None;
+    // The move's locks, which the approval below takes as they are instead of reading the move again.
+    let mut locked_move = None;
     if let Some(item) = &found
         && item.kind == "document_identity"
         && let Some(d) = item.document_id
@@ -515,11 +517,15 @@ async fn accept(
                 break;
             }
             let missing_doc_owner = doc_owner_hint.is_some_and(|pid| !held.has_profile(pid));
-            let grant_locked = destination.is_some_and(|pid| held.granted(pid));
-            if missing_doc_owner
-                || !try_lock_document_change(&mut sp, d, doc_owner_hint, needs_profile_write, destination, &modes)
-                    .await?
-            {
+            let grant_locked = destination
+                .zip(principal.user_id)
+                .is_some_and(|(pid, uid)| held.granted(pid, uid));
+            let change = if missing_doc_owner {
+                None
+            } else {
+                try_lock_document_change(&mut sp, d, doc_owner_hint, needs_profile_write, destination, &modes).await?
+            };
+            let Some(change) = change else {
                 sp.rollback().await?;
                 attempts += 1;
                 if attempts >= ownhealth_ingest_structured::jobs::MAX_REASSIGN_RETRIES {
@@ -530,11 +536,12 @@ async fn accept(
                 }
                 hint = document_hint(&mut tx).await?;
                 continue;
-            }
+            };
             if doc_owner_hint.is_some() {
                 source_document = Some(d);
             }
             locked_destination = destination.filter(|_| grant_locked);
+            locked_move = Some(change);
             sp.commit().await?;
             break;
         }
@@ -595,6 +602,7 @@ async fn accept(
         item_id,
         principal.user_id.unwrap_or_default(),
         edits.as_ref(),
+        locked_move.as_ref(),
     )
     .await?;
     audit(&mut tx, principal, &item, "review_accept").await?;

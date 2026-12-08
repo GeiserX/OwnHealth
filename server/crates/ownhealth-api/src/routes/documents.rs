@@ -886,7 +886,7 @@ pub async fn reassign_document(
         if !target_perm.can("import") {
             return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
         }
-        if !try_lock_document_change(
+        let Some(locked) = try_lock_document_change(
             &mut sp,
             document_id,
             Some(source_id),
@@ -895,20 +895,23 @@ pub async fn reassign_document(
             &modes,
         )
         .await?
-        {
+        else {
             sp.rollback().await?;
             continue;
-        }
+        };
         // Classification and scope flags may have changed while we waited for the locks.
         let mut doc = visible_document(&mut sp, principal, document_id, None, false).await?;
         doc.perm = source_perm;
         doc.may_change("import", "import on this profile")?;
         sp.commit().await?;
-        break target_perm;
+        break (target_perm, locked);
     };
-    let job_id = ownhealth_ingest_pdf::assign_document(
+    let (target, locked) = target;
+    // The move uses the locks taken above, and takes none of a lower step after them.
+    let job_id = ownhealth_ingest_pdf::assign_locked_document(
         &mut *conn,
         blobs,
+        &locked,
         document_id,
         target.profile.id,
         principal.user_id.unwrap_or_default(),
@@ -1022,11 +1025,15 @@ pub async fn retract_document(
     // (`restore_studies`). A move of the report (assign) leaves its studies on their own profile, so
     // each study's profile needs the caller's write and read:records there, the report's own profile
     // too; one that lacks it refuses the retraction.
+    // The retraction's plan locked these studies with the report, in the lock order; a study linked
+    // after that is not locked and stays as it is.
+    let locked_studies: Vec<Uuid> = locked.studies().collect();
     let linked: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "select id, profile_id from imaging_study where report_document_id = $1 \
-         and status in ('current', 'provisional') order by id for update",
+         and status in ('current', 'provisional') and id = any($2) order by id",
     )
     .bind(document_id)
+    .bind(&locked_studies)
     .fetch_all(&mut *conn)
     .await?;
     let study_profiles: BTreeSet<Uuid> = linked.iter().map(|(_, p)| *p).collect();
@@ -1034,13 +1041,9 @@ pub async fn retract_document(
         may_retract_study(&mut *conn, principal, *profile_id).await?;
     }
     let why = format!("{}{reason}", ownhealth_core::documents::RETRACTED_WITH_DOCUMENT);
-    let mut out = ownhealth_ingest_structured::retract::retract_locked_document_facts(
-        &mut *conn,
-        document_id,
-        &why,
-        &locked.tree,
-    )
-    .await?;
+    let mut out =
+        ownhealth_ingest_structured::retract::retract_locked_document_facts(&mut *conn, document_id, &why, &locked)
+            .await?;
     let ids: Vec<Uuid> = linked.iter().map(|(id, _)| *id).collect();
     let studies: Vec<Uuid> = sqlx::query_scalar(
         "update imaging_study set status = 'retracted', status_reason = $2, retracted_from = status \

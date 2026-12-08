@@ -1116,7 +1116,7 @@ async fn a_move_back_to_no_profile_before_the_item_folder_goes_loses_no_file() -
     tx.commit().await?;
     // back to no profile, as a move would run it, while the item folder's removal waits
     let mut tx = a.rt.pool.begin().await?;
-    ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, None).await?;
+    let locked = ownhealth_core::review_locks::lock_document_for_change(&mut tx, doc, None).await?;
     let from: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
         .bind(doc)
         .fetch_one(&mut *tx)
@@ -1126,7 +1126,7 @@ async fn a_move_back_to_no_profile_before_the_item_folder_goes_loses_no_file() -
         .bind(doc)
         .execute(&mut *tx)
         .await?;
-    let back = ownhealth_core::documents::rekey_document(&mut tx, &a.rt.blobs, doc, from, None).await;
+    let back = ownhealth_core::documents::rekey_document(&mut tx, &a.rt.blobs, &locked, doc, from, None).await;
     if back.is_ok() {
         tx.commit().await?;
     } else {

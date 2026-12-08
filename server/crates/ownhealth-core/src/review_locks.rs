@@ -154,6 +154,27 @@ pub struct DocumentState {
     /// brought in, each locked with it, by id. A change withdraws only these: a child that becomes
     /// active after the locks were taken is not locked, and stays as it is.
     pub tree: BTreeMap<Uuid, Vec<Uuid>>,
+    /// The other active exports of the same reimported kind and profile as a document of the tree
+    /// (`documents::REIMPORTED_EXPORTS`), locked with it: a retraction imports these again, and only
+    /// these (`retract::reimport_kind`).
+    pub peers: BTreeSet<Uuid>,
+    /// Everything the plan locked, a move's destination files and mail-move locks included
+    /// (`documents::rekey_document` checks those).
+    pub(crate) set: LockSet,
+}
+
+impl DocumentState {
+    /// The imaging studies the plan locked with the document (a retraction's live linked studies), by id.
+    pub fn studies(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.set.studies()
+    }
+
+    /// Whether these are the locks of a change of `document` with `destination`: the document is the
+    /// root of the tree and the destination's profile is locked, or the plan found no document.
+    pub fn is_move_of(&self, document: Uuid, destination: Option<Uuid>) -> bool {
+        self.owner.is_none()
+            || (self.tree.contains_key(&document) && destination.is_none_or(|to| self.set.profiles().any(|p| p == to)))
+    }
 }
 
 /// A change of one document: its owner and export key, any destination (and the destination's lock on
@@ -176,6 +197,8 @@ impl DocumentChange {
                 owner: None,
                 needs_profile_write: false,
                 tree: BTreeMap::new(),
+                peers: BTreeSet::new(),
+                set: set.clone(),
             };
             return Ok((set, state));
         };
@@ -183,11 +206,24 @@ impl DocumentChange {
         if let Some(destination) = self.destination
             && row.profile_id != Some(destination)
         {
-            set.blob(destination, &row.sha, BlobMode::Shared);
+            // The move's copies for the destination (the file, its page images and OCR layers, inbox
+            // raw files) and the mail-move locks, before any document row.
+            crate::documents::add_move_locks(conn, self.id, row.profile_id, Some(destination), &mut set).await?;
         }
         if self.with_studies {
             for profile in linked_study_profiles(conn, self.id).await? {
                 set.profile(profile, RowMode::Share);
+            }
+            // The live studies the report's retraction takes with it.
+            let studies: Vec<Uuid> = sqlx::query_scalar(
+                "select id from imaging_study where report_document_id = $1 \
+                 and status in ('current', 'provisional') order by id",
+            )
+            .bind(self.id)
+            .fetch_all(&mut *conn)
+            .await?;
+            for study in studies {
+                set.study(study);
             }
         }
         let mut tree = BTreeMap::new();
@@ -205,10 +241,22 @@ impl DocumentChange {
             frontier.extend(children.iter().copied());
             tree.insert(parent, children);
         }
+        // A retraction that removes samples imports the profile's other exports of the kind again,
+        // which writes their rows: they are locked with the tree, in the same id order.
+        let members: Vec<Uuid> = tree.keys().copied().collect();
+        let peers: BTreeSet<Uuid> = crate::documents::export_peers(conn, &members)
+            .await?
+            .into_iter()
+            .collect();
+        for &peer in &peers {
+            set.document(peer, RowMode::NoKeyUpdate);
+        }
         let state = DocumentState {
             owner: Some(row.profile_id),
             needs_profile_write: row.needs_profile_write(),
             tree,
+            peers,
+            set: set.clone(),
         };
         Ok((set, state))
     }
@@ -292,10 +340,11 @@ pub async fn document_change_profiles(
 }
 
 /// After a route locked its profiles (`locked`, each in the mode [`document_change_profiles`] named or
-/// stronger) and its grants, take the rest of a document change: the export keys, the destination's
-/// lock on the bytes, the document and the documents it brought in. False when the document's owner or
-/// its need for a profile write is not what the route expected, or when the change now needs a profile
-/// the route did not lock: the caller rolls back its savepoint and tries again.
+/// stronger) and its grants, take the rest of a document change: the export keys, a move's destination
+/// files and mail-move locks, the document, the documents it brought in and their peers. Returns what it
+/// locked, for the change to use instead of locking again. None when the document's owner or its need
+/// for a profile write is not what the route expected, or when the change now needs a profile the route
+/// did not lock: the caller rolls back its savepoint and tries again.
 pub async fn try_lock_document_change(
     conn: &mut PgConnection,
     id: Uuid,
@@ -303,7 +352,7 @@ pub async fn try_lock_document_change(
     needs_profile_write: bool,
     destination: Option<Uuid>,
     locked: &BTreeMap<Uuid, RowMode>,
-) -> Result<bool> {
+) -> Result<Option<DocumentState>> {
     let plan = DocumentChange {
         id,
         destination,
@@ -319,11 +368,16 @@ pub async fn try_lock_document_change(
     };
     let (want, state) = plan.read(conn).await?;
     if !fits(&want, &state) {
-        return Ok(false);
+        return Ok(None);
     }
     want.without_profiles().acquire(conn).await?;
-    let (now, state) = plan.read(conn).await?;
-    Ok(fits(&now, &state) && want.covers(&now))
+    let (now, mut state) = plan.read(conn).await?;
+    if !(fits(&now, &state) && want.covers(&now)) {
+        return Ok(None);
+    }
+    // The route holds the profiles; the set records them with what this took.
+    state.set = want;
+    Ok(Some(state))
 }
 
 /// With the document locked, lock its open `pending_document` item and return the item's payload as
@@ -437,6 +491,61 @@ impl LockPlan for ImagingUpload {
     }
 }
 
+/// An export's import: its owner and the owner's export key of `kind`, the document, and its peers (the
+/// other active exports of its kind on the profile, which the import may queue again). A run queued for
+/// a profile the export has left takes no profile lock: it reads the row and stops.
+struct ExportImport<'k> {
+    id: Uuid,
+    kind: &'k str,
+    queued_for: Option<Uuid>,
+}
+
+impl LockPlan for ExportImport<'_> {
+    type Out = (Option<Uuid>, BTreeSet<Uuid>);
+
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Self::Out> {
+        Box::pin(async move {
+            let Some(owner) = document_owner(conn, self.id).await? else {
+                return Ok(None);
+            };
+            let mut set = LockSet::new();
+            if let Some(owner) = owner.filter(|owner| self.queued_for.is_none_or(|p| p == *owner)) {
+                set.profile(owner, RowMode::Share).export(owner, self.kind);
+            }
+            set.document(self.id, RowMode::NoKeyUpdate);
+            let peers: BTreeSet<Uuid> = crate::documents::export_peers(conn, &[self.id])
+                .await?
+                .into_iter()
+                .collect();
+            for &peer in &peers {
+                set.document(peer, RowMode::NoKeyUpdate);
+            }
+            Ok(Some((set, (owner, peers))))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(format!(
+            "document {} was reassigned repeatedly during its import",
+            self.id
+        ))
+    }
+}
+
+/// Lock an export for its import job, in the order a move or a retraction takes the same rows: the
+/// owner, its export key of `kind`, then the document with its peers by id. Answers the owner under the
+/// locks and the peers locked (`retract::reimport_kind` changes only those). None when the document is
+/// gone.
+pub async fn lock_export_import(
+    conn: &mut PgConnection,
+    id: Uuid,
+    kind: &str,
+    queued_for: Option<Uuid>,
+) -> Result<Option<(Option<Uuid>, BTreeSet<Uuid>)>> {
+    let mut plan = ExportImport { id, kind, queued_for };
+    Ok(lock_planned(conn, &mut plan).await?.map(|(out, _)| out))
+}
+
 /// Lock an upload before accepting, settling or removing its held studies.
 pub async fn lock_imaging_import(conn: &mut PgConnection, id: Uuid) -> Result<Option<LockedImagingImport>> {
     Ok(lock_planned(conn, &mut ImagingUpload(id))
@@ -544,20 +653,77 @@ fn decision_profiles(item: &ReviewItem, decision: Decision<'_>) -> (Option<Uuid>
 
 /// A decision on a review item: the item's profile, its document's owner (with the whole document
 /// change when accepting a move), its imaging upload, a family approval's profile written, its
-/// candidate row and the item itself.
+/// candidate row and the item itself. A route that locked the move itself passes what it locked
+/// (`prelocked`), and the plan takes those locks as they are instead of reading the move again: a child
+/// that became active since is not in them, and the move leaves it alone.
 struct ReviewDecision<'d> {
     first: ReviewItem,
     decision: Decision<'d>,
+    prelocked: Option<&'d DocumentState>,
+}
+
+/// What a decision locked: the item as it is under the locks, and for an accepted move, the move's locks.
+pub struct LockedDecision {
+    pub item: ReviewItem,
+    pub change: Option<DocumentState>,
+}
+
+/// What a decision on `item` takes besides a move of its document: the document's owner (`owner`, read
+/// once by the caller) and row, the item's profile, a family approval's profile, its imaging upload, its
+/// candidate row and the item.
+async fn add_decision(
+    conn: &mut PgConnection,
+    set: &mut LockSet,
+    item: &ReviewItem,
+    decision: Decision<'_>,
+    owner: Option<Option<Uuid>>,
+) -> Result<()> {
+    let (family, destination) = decision_profiles(item, decision);
+    if let (Some(document), Some(owner)) = (item.document_id, owner) {
+        if let Some(owner) = owner {
+            set.profile(owner, RowMode::Share);
+        }
+        set.document(document, RowMode::KeyShare);
+    }
+    if let Some(profile) = item.profile_id {
+        set.profile(profile, RowMode::Share);
+    }
+    if let Some(profile) = family {
+        set.profile(profile, RowMode::NoKeyUpdate);
+    }
+    if let Some(profile) = destination {
+        set.profile(profile, RowMode::Share);
+    }
+    if let Some(id) = upload_id(item)
+        && let Some(row) = imaging_import(conn, id).await?
+    {
+        set.profile(row.profile_id, RowMode::Share);
+        add_imaging_import(set, id, &row);
+    }
+    if let Some(candidate) = item.candidate_row_id {
+        set.candidate_row(candidate);
+    }
+    set.review_item(item.id);
+    Ok(())
+}
+
+/// Whether a profile the decision on `item` needs is gone under the locks.
+fn decision_lost_profile(held: &Held, item: &ReviewItem, decision: Decision<'_>) -> bool {
+    let (family, _) = decision_profiles(item, decision);
+    [item.profile_id, family]
+        .into_iter()
+        .flatten()
+        .any(|profile| !held.has_profile(profile))
 }
 
 impl LockPlan for ReviewDecision<'_> {
-    type Out = Option<ReviewItem>;
+    type Out = Option<LockedDecision>;
 
     fn gather<'a>(
         &'a mut self,
         conn: &'a mut PgConnection,
         held: Option<&'a Held>,
-    ) -> Gathered<'a, Option<ReviewItem>> {
+    ) -> Gathered<'a, Option<LockedDecision>> {
         Box::pin(async move {
             let item = match held {
                 None => self.first.clone(),
@@ -571,51 +737,38 @@ impl LockPlan for ReviewDecision<'_> {
                 return Ok(None);
             }
             let moving = item.kind == "document_identity" && matches!(self.decision, Decision::Accept(_));
-            let (family, destination) = decision_profiles(&item, self.decision);
             let mut set = LockSet::new();
-            if let Some(document) = item.document_id {
-                if moving {
-                    let change = DocumentChange {
-                        id: document,
-                        destination,
-                        with_studies: false,
+            let mut change = None;
+            match (item.document_id, moving) {
+                (Some(document), true) => {
+                    let (_, destination) = decision_profiles(&item, self.decision);
+                    let state = match self.prelocked {
+                        Some(state) => state.clone(),
+                        None => {
+                            let read = DocumentChange {
+                                id: document,
+                                destination,
+                                with_studies: false,
+                            };
+                            read.read(conn).await?.1
+                        }
                     };
-                    set.merge(&change.read(conn).await?.0);
-                } else if let Some(owner) = document_owner(conn, document).await? {
-                    if let Some(owner) = owner {
-                        set.profile(owner, RowMode::Share);
-                    }
-                    set.document(document, RowMode::KeyShare);
+                    set.merge(&state.set);
+                    add_decision(conn, &mut set, &item, self.decision, None).await?;
+                    change = Some(state);
                 }
+                (Some(document), false) => {
+                    let owner = document_owner(conn, document).await?;
+                    add_decision(conn, &mut set, &item, self.decision, owner).await?;
+                }
+                (None, _) => add_decision(conn, &mut set, &item, self.decision, None).await?,
             }
-            if let Some(profile) = item.profile_id {
-                set.profile(profile, RowMode::Share);
-            }
-            if let Some(profile) = family {
-                set.profile(profile, RowMode::NoKeyUpdate);
-            }
-            if let Some(profile) = destination {
-                set.profile(profile, RowMode::Share);
-            }
-            if let Some(id) = upload_id(&item)
-                && let Some(row) = imaging_import(conn, id).await?
-            {
-                set.profile(row.profile_id, RowMode::Share);
-                add_imaging_import(&mut set, id, &row);
-            }
-            if let Some(candidate) = item.candidate_row_id {
-                set.candidate_row(candidate);
-            }
-            set.review_item(item.id);
             if let Some(held) = held
-                && [item.profile_id, family]
-                    .into_iter()
-                    .flatten()
-                    .any(|profile| !held.has_profile(profile))
+                && decision_lost_profile(held, &item, self.decision)
             {
                 return Ok(None);
             }
-            Ok(Some((set, Some(item))))
+            Ok(Some((set, Some(LockedDecision { item, change }))))
         })
     }
 
@@ -631,13 +784,31 @@ pub async fn lock_review_item(
     hint: ReviewItem,
     decision: Decision<'_>,
 ) -> Result<Option<ReviewItem>> {
-    let mut plan = ReviewDecision { first: hint, decision };
-    Ok(lock_planned(conn, &mut plan).await?.and_then(|(item, _)| item))
+    Ok(lock_decision(conn, hint, decision, None)
+        .await?
+        .map(|locked| locked.item))
+}
+
+/// [`lock_review_item`] that also answers an accepted move's locks. `prelocked` is what a route that
+/// locked the move itself holds ([`try_lock_document_change`]).
+pub async fn lock_decision(
+    conn: &mut PgConnection,
+    hint: ReviewItem,
+    decision: Decision<'_>,
+    prelocked: Option<&DocumentState>,
+) -> Result<Option<LockedDecision>> {
+    let mut plan = ReviewDecision {
+        first: hint,
+        decision,
+        prelocked,
+    };
+    Ok(lock_planned(conn, &mut plan).await?.and_then(|(locked, _)| locked))
 }
 
 /// Every open candidate of a document that bulk approval may accept, in one set: what a decision on
 /// each takes, candidate rows and review items by id. Under the locks it answers those still eligible,
-/// in queue order (`created_at`, `id`), the order bulk decides and answers in.
+/// in queue order (`created_at`, `id`), the order bulk decides and answers in. The document's owner is
+/// read once per pass, and the locked pass decides on the rows its own query read under the locks.
 struct BulkCandidates<'k> {
     document: Uuid,
     profile: Uuid,
@@ -659,20 +830,19 @@ impl LockPlan for BulkCandidates<'_> {
             .bind(self.profile)
             .fetch_all(&mut *conn)
             .await?;
+            let owner = document_owner(&mut *conn, self.document).await?;
             let mut set = LockSet::new();
             let mut eligible = Vec::new();
             for item in items {
                 if !(self.keep)(&item) {
                     continue;
                 }
-                let mut decision = ReviewDecision {
-                    first: item.clone(),
-                    decision: Decision::Accept(None),
-                };
-                if let Some((each, _)) = decision.gather(&mut *conn, held).await? {
-                    set.merge(&each);
-                    eligible.push(item);
+                let decision = Decision::Accept(None);
+                if held.is_some_and(|held| decision_lost_profile(held, &item, decision)) {
+                    continue;
                 }
+                add_decision(&mut *conn, &mut set, &item, decision, owner).await?;
+                eligible.push(item);
             }
             Ok(Some((set, eligible)))
         })
@@ -710,9 +880,10 @@ pub(crate) async fn lock_review_decision(
     conn: &mut PgConnection,
     id: Uuid,
     decision: Decision<'_>,
-) -> Result<Option<ReviewItem>> {
+    prelocked: Option<&DocumentState>,
+) -> Result<Option<LockedDecision>> {
     match get_item(conn, id).await? {
-        Some(hint) => lock_review_item(conn, hint, decision).await,
+        Some(hint) => lock_decision(conn, hint, decision, prelocked).await,
         None => Ok(None),
     }
 }
@@ -1124,6 +1295,25 @@ pub(crate) async fn lock_source_for_review(
         deleting,
     };
     Ok(lock_planned(conn, &mut plan).await?.is_some())
+}
+
+/// A connector's profile in `profile_mode`, then its source row in `source_mode`, in the lock order:
+/// profile deletion locks the profile first and then reaches the source through its foreign key, so a
+/// pull that held the source while it waited for the profile would wait in a cycle with it. False when
+/// the profile is gone. The caller checks the source still belongs to the profile, under these locks.
+pub async fn lock_connector_source(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    profile_mode: RowMode,
+    source: Uuid,
+    source_mode: RowMode,
+) -> Result<bool> {
+    let held = LockSet::new()
+        .profile(profile, profile_mode)
+        .source(source, source_mode)
+        .acquire(conn)
+        .await?;
+    Ok(held.has_profile(profile))
 }
 
 /// Keep the profile alive before taking the shared lock on its copy of an upload.

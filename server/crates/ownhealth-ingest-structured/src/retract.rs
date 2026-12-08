@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::BoxFuture;
 use ownhealth_core::Result;
+use ownhealth_core::documents::REIMPORTED_EXPORTS;
 use ownhealth_core::lifecycle::{self, LIFECYCLE_TABLES};
+use ownhealth_core::review_locks::DocumentState;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use uuid::Uuid;
@@ -37,22 +39,22 @@ pub fn retract_document_facts<'c>(
         // the documents it brought in with it (a child can sit on another profile once it moved), each
         // profile in its order.
         let locked = ownhealth_core::review_locks::lock_document_for_change(&mut *conn, document_id, None).await?;
-        retract_locked_document_facts(conn, document_id, reason, &locked.tree).await
+        retract_locked_document_facts(conn, document_id, reason, &locked).await
     })
 }
 
 /// [`retract_document_facts`] for a caller that already locked the document's change
-/// (`review_locks::lock_document_for_change` or `lock_document_for_retraction`): `tree` is what those
-/// locked. Only children in it are retracted: one that became active after the locks were taken is not
-/// locked, and stays as it is.
+/// (`review_locks::lock_document_for_change` or `lock_document_for_retraction`): `state` is what those
+/// locked. Only children in its tree are retracted, and only its peers are imported again: a child or a
+/// peer that became active after the locks were taken is not locked, and stays as it is.
 pub fn retract_locked_document_facts<'c>(
     conn: &'c mut PgConnection,
     document_id: Uuid,
     reason: &'c str,
-    tree: &'c BTreeMap<Uuid, Vec<Uuid>>,
+    state: &'c DocumentState,
 ) -> BoxFuture<'c, Result<Value>> {
     Box::pin(async move {
-        let locked = tree.get(&document_id).cloned().unwrap_or_default();
+        let locked = state.tree.get(&document_id).cloned().unwrap_or_default();
         let mut observations: Vec<Value> = Vec::new();
         let mut records = Map::new();
         let children: Vec<Uuid> = sqlx::query_scalar(
@@ -65,7 +67,7 @@ pub fn retract_locked_document_facts<'c>(
         .fetch_all(&mut *conn)
         .await?;
         for child in &children {
-            retract_locked_document_facts(&mut *conn, *child, reason, tree).await?;
+            retract_locked_document_facts(&mut *conn, *child, reason, state).await?;
         }
         let mut tables: Vec<&str> = LIFECYCLE_TABLES.to_vec();
         tables.sort_unstable();
@@ -142,7 +144,7 @@ pub fn retract_locked_document_facts<'c>(
             .execute(&mut *conn)
             .await?;
         if !gone.is_empty() {
-            reimport_cumulative(&mut *conn, document_id).await?;
+            reimport_cumulative(&mut *conn, document_id, &state.peers).await?;
         }
         Ok(json!({
             "observations": observations,
@@ -153,24 +155,12 @@ pub fn retract_locked_document_facts<'c>(
     })
 }
 
-/// The upload kinds whose other exports are imported again when one is retracted, with the flag their
-/// import writes: Gadgetbridge (samples adopted with `Conflict::Adopt`), the LibreView and Clarity
-/// CSV exports (one job for both; readings kept by the first file with `Conflict::Keep`) and Garmin,
-/// Strava and Fitbit Takeout account exports (readings kept by the first export, from the readings
-/// document each one stores).
-const REIMPORTED: [(&str, &str); 5] = [
-    ("gadgetbridge_db", "gadgetbridge"),
-    ("libreview_csv", "cgm_csv"),
-    ("garmin_zip", "garmin"),
-    ("strava_zip", "strava"),
-    ("fitbit_takeout", "fitbit_takeout"),
-];
-
-/// The exports of the same kind and profile that are still active are imported again, so the samples
-/// the retracted export held in their place come back with them.
-async fn reimport_cumulative(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
-    for (kind, flag) in REIMPORTED {
-        reimport_kind(&mut *conn, document_id, kind, flag).await?;
+/// The exports of the same kind and profile that are still active, and locked with the retraction
+/// (`peers`), are imported again, so the samples the retracted export held in their place come back with
+/// them.
+async fn reimport_cumulative(conn: &mut PgConnection, document_id: Uuid, peers: &BTreeSet<Uuid>) -> Result<()> {
+    for (kind, flag) in REIMPORTED_EXPORTS {
+        reimport_kind(&mut *conn, document_id, kind, flag, peers).await?;
     }
     Ok(())
 }
@@ -178,20 +168,30 @@ async fn reimport_cumulative(conn: &mut PgConnection, document_id: Uuid) -> Resu
 /// Queue the profile's other active exports of `kind` (those whose flags hold `flag`) for import again,
 /// with their import summary cleared. A CGM export also calls it when its own readings are replaced.
 /// A CGM export keeps `cgm_csv` from its first import on, so one whose last run again died (its
-/// summary still cleared) is queued too; a Gadgetbridge export needs its summary.
-pub async fn reimport_kind(conn: &mut PgConnection, document_id: Uuid, kind: &str, flag: &str) -> Result<()> {
+/// summary still cleared) is queued too; a Gadgetbridge export needs its summary. Only exports among
+/// `peers` change: the caller locked those with the document, before its row
+/// (`review_locks::DocumentState::peers`, `review_locks::lock_export_import`).
+pub async fn reimport_kind(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    kind: &str,
+    flag: &str,
+    peers: &BTreeSet<Uuid>,
+) -> Result<()> {
     let Some(job) = ownhealth_core::documents::job_kind(kind) else {
         return Ok(());
     };
     let mime = ownhealth_core::documents::stored_mime(kind).unwrap_or_default();
+    let peers: Vec<Uuid> = peers.iter().copied().collect();
     let others: Vec<Uuid> = sqlx::query_scalar(
         "update document o set flags = o.flags - 'import' from document d where d.id = $1 and d.mime = $2 \
          and o.mime = $2 and o.profile_id = d.profile_id and o.id <> d.id and o.status = 'active' \
-         and o.flags ? $3 and (o.flags ? 'import' or $3 = 'cgm_csv') returning o.id",
+         and o.flags ? $3 and (o.flags ? 'import' or $3 = 'cgm_csv') and o.id = any($4) returning o.id",
     )
     .bind(document_id)
     .bind(mime)
     .bind(flag)
+    .bind(&peers)
     .fetch_all(&mut *conn)
     .await?;
     for id in others {
