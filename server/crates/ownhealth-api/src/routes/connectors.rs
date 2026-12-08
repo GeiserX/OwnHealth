@@ -722,13 +722,17 @@ async fn in_use_elsewhere(conn: &mut PgConnection, p: &Principal, household: Uui
     // A claim takes a profile out of its guardians' management by updating its row: holding the rows
     // of the profiles this client connects makes a claim wait for the caller's transaction, or this
     // check see the claim.
-    sqlx::query(
-        "select id from profile where id in (select profile_id from source where connector_client_id = $1) \
-         order by id for share",
+    let connected: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct profile_id from source where connector_client_id = $1 and profile_id is not null",
     )
     .bind(client)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
+    let mut profiles = ownhealth_core::lock_set::LockSet::new();
+    for profile in connected {
+        profiles.profile(profile, ownhealth_core::lock_set::RowMode::Share);
+    }
+    profiles.acquire(&mut *conn).await?;
     let mine: Vec<Uuid> = accessible_profiles(&mut *conn, p)
         .await?
         .iter()

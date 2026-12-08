@@ -151,8 +151,10 @@ pub async fn get_source(conn: &mut PgConnection, id: Uuid) -> Result<Option<Sour
 }
 
 async fn query_source(conn: &mut PgConnection, id: Uuid, for_update: bool) -> Result<Option<Source>> {
-    let lock = if for_update { " for update" } else { "" };
-    let sql = format!("select {COLS} from source where id = $1{lock}");
+    if for_update {
+        crate::lock_set::lock_source(&mut *conn, id, crate::lock_set::RowMode::Update).await?;
+    }
+    let sql = format!("select {COLS} from source where id = $1");
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(conn)
@@ -422,10 +424,13 @@ pub async fn finish_run(
     // Lock the source before its run, in the order a source delete takes them (the source, then its
     // runs by cascade) and begin_run writes them, so a delete never waits on this run while it waits on
     // the source.
-    sqlx::query("select 1 from source where id = (select source_id from source_run where id = $1) for no key update")
+    let source: Option<Uuid> = sqlx::query_scalar("select source_id from source_run where id = $1")
         .bind(run_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+    if let Some(source) = source {
+        crate::lock_set::lock_source(&mut tx, source, crate::lock_set::RowMode::NoKeyUpdate).await?;
+    }
     let (source_id, grant_id): (Uuid, Option<Uuid>) = sqlx::query_as(
         "update source_run set finished_at = now(), status = $2, items_seen = $3, items_new = $4, \
          items_duplicate = $5, items_quarantined = $6, errors = $7, error = $8, skipped = $9 where id = $1 \

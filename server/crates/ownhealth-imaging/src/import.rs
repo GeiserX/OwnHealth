@@ -987,9 +987,21 @@ async fn import_study(
     if complete_cleanup(&mut tx, orthanc, import.id, uid).await? {
         return hold(tx, import, profile, uid, study, reason::UID_CONFLICT).await;
     }
+    // The study row after the import's, in the lock order. A study's UID never changes, so the row the
+    // lookup finds is the one the read below sees, or that row is gone.
+    let study_id: Option<Uuid> = sqlx::query_scalar("select id from imaging_study where study_instance_uid = $1")
+        .bind(uid)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(id) = study_id {
+        ownhealth_core::lock_set::LockSet::new()
+            .study(id)
+            .acquire(&mut tx)
+            .await?;
+    }
     let record: Option<RecordRow> = sqlx::query_as(
         "select profile_id, status, orthanc_id, study_date, description, report_document_id, fhir \
-         from imaging_study where study_instance_uid = $1 for update",
+         from imaging_study where study_instance_uid = $1",
     )
     .bind(uid)
     .fetch_optional(&mut *tx)
