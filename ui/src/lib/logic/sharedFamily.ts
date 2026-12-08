@@ -30,8 +30,16 @@ export function fieldValue(field: string, value: unknown, word: Word): string {
 		return parts.join(' · ') || word('i2_mc_empty');
 	}
 	if (field.startsWith('condition:')) {
-		const name = String(v.text ?? v.kind ?? '');
-		return v.onset_age !== undefined && v.onset_age !== null ? `${name} · ${word('i2_fs_age', { n: Number(v.onset_age) })}` : name;
+		// every attribute two files may differ in shows, so two choices never read the same
+		const parts = [String(v.text ?? v.kind ?? '')];
+		if (v.onset_age !== undefined && v.onset_age !== null) {
+			const age = word('i2_fs_age', { n: Number(v.onset_age) });
+			parts.push(v.onset_approx ? `~${age}` : age);
+		}
+		if (v.contributed_to_death === true) parts.push(word('i2_fs_contributed'));
+		if (v.contributed_to_death === false) parts.push(word('i2_fs_not_contributed'));
+		if (typeof v.source_note === 'string' && v.source_note) parts.push(`“${v.source_note}”`);
+		return parts.join(' · ');
 	}
 	return JSON.stringify(value) ?? '';
 }
@@ -43,6 +51,20 @@ export const defaultChoices = (p: FamilyPreview | null): Record<string, FieldCho
 /** A conflict starts on the value the relative shows now. */
 export const defaultConflictChoices = (p: FamilyPreview | null): Record<string, FieldChoice> =>
 	Object.fromEntries((p?.conflicts ?? []).map((c) => [c.field, 'keep' as FieldChoice]));
+
+/** The choices after a preview reloads: the reviewer's own when the preview is the same decision
+ * (the same target and digest), else the defaults of the new one. A queue reload after another row's
+ * action never resets a choice the reviewer made. */
+export function choicesAfterReload(
+	before: FamilyPreview | null,
+	next: FamilyPreview,
+	choices: Record<string, FieldChoice>,
+	conflict: boolean
+): Record<string, FieldChoice> {
+	const same = !!before && !!next.digest && before.digest === next.digest && before.ancestor_id === next.ancestor_id;
+	if (same) return choices;
+	return conflict ? defaultConflictChoices(next) : defaultChoices(next);
+}
 
 /** The approval of a link or change item: the choices, the digest the reviewer saw and the target. */
 export function acceptEdits(p: FamilyPreview, choices: Record<string, FieldChoice>): Record<string, unknown> {
@@ -67,12 +89,14 @@ export function showsTargetPicker(p: FamilyPreview | null): boolean {
 }
 
 /** What the reviewer reads before approving, in order: the warning that the approval brings back a
- * relative the profile unlinked comes first and whatever the fields are, then the note that the
- * approval restores a relative nobody holds (its details show after), or that no field changes. */
+ * relative the profile unlinked comes first and whatever the fields are, then the warning that the
+ * approval hides the relative from readers without sensitive access, then the note that the approval
+ * restores a relative nobody holds (its details show after), or that no field changes. */
 export function previewNotices(p: FamilyPreview | null): string[] {
 	if (!p || p.unavailable || !p.ancestor_id) return [];
 	const out: string[] = [];
 	if (p.relinks) out.push('i2_fs_relinks');
+	if (p.restricts_access) out.push('i2_fs_restricts');
 	if (p.restores) out.push('i2_fs_restores');
 	else if (!(p.fields ?? []).length) out.push('i2_fs_no_fields');
 	return out;

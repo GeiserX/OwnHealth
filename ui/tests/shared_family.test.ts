@@ -11,6 +11,7 @@ import {
 	acceptEdits,
 	adoptEdits,
 	approvable,
+	choicesAfterReload,
 	conflictEdits,
 	defaultChoices,
 	defaultConflictChoices,
@@ -144,4 +145,56 @@ test('a stale approval asks for the preview again and still reports the error', 
 	await assert.rejects(reloadOnStale(() => Promise.reject(Object.assign(new Error('no'), { status: 403 })), () => reloads++)());
 	assert.equal(await reloadOnStale(() => Promise.resolve('ok'), () => reloads++)(), 'ok');
 	assert.equal(reloads, 1);
+});
+
+// #305 review round 4: the attributes two files may differ in all show; a reload of the same
+// decision keeps the reviewer's choices; an approval that hides the relative from some readers says
+// so; every new line has its words in every language.
+test('a condition shows every attribute two files may differ in', () => {
+	const mi = { kind: 'mi', text: 'Heart attack', onset_age: 60 };
+	assert.equal(fieldValue('condition:mi', { ...mi, onset_approx: true }, word), 'Heart attack · ~age 60');
+	assert.equal(fieldValue('condition:mi', { ...mi, contributed_to_death: true }, word), `Heart attack · age 60 · ${en.i2_fs_contributed}`);
+	assert.equal(fieldValue('condition:mi', { ...mi, contributed_to_death: false }, word), `Heart attack · age 60 · ${en.i2_fs_not_contributed}`);
+	assert.equal(fieldValue('condition:mi', { kind: 'mi', text: 'Heart attack', source_note: 'per aunt' }, word), 'Heart attack · “per aunt”');
+	assert.notEqual(
+		fieldValue('condition:mi', { ...mi, contributed_to_death: true }, word),
+		fieldValue('condition:mi', mi, word),
+		'two values that differ only in contributed_to_death read differently'
+	);
+});
+
+test('a reload of the same decision keeps the choices, a new one starts over', () => {
+	const field = { field: 'death', current: null, incoming: { date: '1952' }, after: { date: '1952' } };
+	const a: FamilyPreview = { ancestor_id: 'a', digest: 'd1', fields: [field] };
+	const kept = { death: 'keep' as const };
+	assert.equal(choicesAfterReload(a, { ...a }, kept, false), kept, 'same target and digest');
+	assert.deepEqual(choicesAfterReload(a, { ...a, digest: 'd2' }, kept, false), { death: 'take' }, 'the state changed');
+	assert.deepEqual(choicesAfterReload(a, { ...a, ancestor_id: 'b' }, kept, false), { death: 'take' }, 'another target');
+	assert.deepEqual(choicesAfterReload(null, a, kept, false), { death: 'take' }, 'the first preview');
+	const c: FamilyPreview = { digest: 'c1', conflicts: [{ field: 'death', current: null, values: [1, 2] }] };
+	const picked = { death: { value: 2 } };
+	assert.equal(choicesAfterReload(c, { ...c }, picked, true), picked);
+	assert.deepEqual(choicesAfterReload(c, { ...c, digest: 'c2' }, picked, true), { death: 'keep' });
+	// control: a preview without a digest is never the same decision
+	assert.deepEqual(choicesAfterReload({ fields: [field] }, { fields: [field] }, kept, false), { death: 'take' });
+});
+
+test('an approval that makes the relative sensitive says so, with or without fields', () => {
+	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', restricts_access: true, fields: [] }), ['i2_fs_restricts', 'i2_fs_no_fields']);
+	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', relinks: true, restricts_access: true, fields: [] }), [
+		'i2_fs_relinks',
+		'i2_fs_restricts',
+		'i2_fs_no_fields'
+	]);
+	assert.deepEqual(previewNotices({ ancestor_id: 'a', digest: 'd', restricts_access: false, fields: [] }), ['i2_fs_no_fields']);
+});
+
+test('the new review lines have words in every language', () => {
+	for (const key of ['i2_fs_failed', 'i2_fs_restricts', 'i2_fs_withheld_by', 'i2_fs_contributed', 'i2_fs_not_contributed', 'retry']) {
+		for (const l of LANGS) {
+			const table = l.table as unknown as Record<string, string>;
+			assert.ok(table[key], `${l.code} ${key}`);
+		}
+	}
+	assert.ok(en.i2_fs_withheld_by.includes('{field}') && en.i2_fs_withheld_by.includes('{value}'));
 });

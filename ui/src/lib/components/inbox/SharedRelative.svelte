@@ -14,9 +14,8 @@
 		acceptEdits,
 		adoptEdits,
 		approvable,
+		choicesAfterReload,
 		conflictEdits,
-		defaultChoices,
-		defaultConflictChoices,
 		fieldKey,
 		fieldValue,
 		keepLocalEdits,
@@ -53,8 +52,9 @@
 		try {
 			const next = await getFamilyPreview(item.id, ancestor);
 			if (!newest()) return;
+			// a reload of the same decision keeps the reviewer's choices
+			choices = choicesAfterReload(preview, next, choices, kind === 'family_conflict');
 			preview = next;
-			choices = kind === 'family_conflict' ? defaultConflictChoices(next) : defaultChoices(next);
 		} catch {
 			if (newest()) failed = true;
 		} finally {
@@ -64,10 +64,11 @@
 	$effect(() => {
 		load(target);
 	});
-	const unavailable = $derived(failed || !!preview?.unavailable);
+	// a request that failed is not an answer: it offers a retry, never the "not yours to open" notice
+	const unavailable = $derived(!failed && !!preview?.unavailable);
 	const candidates = $derived(preview?.candidates ?? []);
 	// the preview of the selected target, once it has arrived; nothing to approve before that
-	const ready = $derived(approvable(preview, target, pending));
+	const ready = $derived(failed ? null : approvable(preview, target, pending));
 	const keep = $derived(pending ? null : keepLocalEdits(preview));
 	const notices = $derived(previewNotices(ready));
 	// a stale approval leaves the item in place: its preview is asked for again
@@ -87,15 +88,29 @@
 		if (keep) send(keep);
 	};
 	const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+	const chose = (field: string, v: unknown) => {
+		const c = choices[field];
+		return typeof c === 'object' && sameValue(c.value, v);
+	};
+	const warns = (n: string) => n === 'i2_fs_relinks' || n === 'i2_fs_restricts';
 </script>
+
+{#snippet retry()}
+	<div class="dim" style="font-size:11.5px;color:var(--watch)">
+		{t('i2_fs_failed')}
+		<button class="btn sm" disabled={busy || pending} onclick={() => load(target)}>{t('retry')}</button>
+	</div>
+{/snippet}
 
 <div class="sr">
 	<div class="dim" style="font-size:11.5px">{t('i2_fs_' + kind.slice('family_'.length) + '_d')}</div>
 	{#if kind === 'family_adopt'}
-		{#if unavailable}
+		{#if failed}
+			{@render retry()}
+		{:else if unavailable}
 			<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_fs_unavailable')}</div>
 		{:else if ready}
-			{#each notices as n (n)}<div class="dim" style="font-size:11.5px{n === 'i2_fs_relinks' ? ';color:var(--watch)' : ''}">{t(n)}</div>{/each}
+			{#each notices as n (n)}<div class="dim" style="font-size:11.5px{warns(n) ? ';color:var(--watch)' : ''}">{t(n)}</div>{/each}
 			{#if (ready.fields ?? []).length}
 				<table class="t fs">
 					<thead><tr><th></th><th>{t('i2_fs_current')}</th><th>{t('i2_fs_incoming')}</th></tr></thead>
@@ -112,25 +127,32 @@
 			{/if}
 		{/if}
 		<div class="acts">
-			{#if !unavailable && preview}<button class="btn sm ok" disabled={busy || !adoptEdits(ready)} onclick={acceptAdopt}>{t('i2_accept')}</button>{/if}
+			{#if !failed && !unavailable && preview}<button class="btn sm ok" disabled={busy || !adoptEdits(ready)} onclick={acceptAdopt}>{t('i2_accept')}</button>{/if}
 			<button class="btn sm" disabled={busy} onclick={() => onact(() => dismissReview(item.id))}>{t('i2_dismiss')}</button>
 		</div>
 	{:else if kind === 'family_conflict'}
-		{#if unavailable}
+		{#if failed}
+			{@render retry()}
+		{:else if unavailable}
 			<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_fs_unavailable')}</div>
 		{:else if ready}
+			<!-- the relative's name, from the preview the reviewer may read; an unavailable one stays anonymous -->
+			{#if ready.display_name}<div style="font-size:12px">{ready.display_name}</div>{/if}
 			{#each ready.conflicts ?? [] as c (c.field)}
 				<fieldset>
 					<legend>{t(fieldKey(c.field))}</legend>
 					<label><input type="radio" name="{item.id}-{c.field}" checked={choices[c.field] === 'keep'} disabled={busy} onchange={() => (choices[c.field] = 'keep')} /> {t('i2_fs_current')} · {fieldValue(c.field, c.current, word)}</label>
 					{#each c.values.filter((v) => !sameValue(v, c.current)) as v, i (i)}
-						<label><input type="radio" name="{item.id}-{c.field}" disabled={busy} onchange={() => (choices[c.field] = { value: v })} /> {fieldValue(c.field, v, word)}</label>
+						<label><input type="radio" name="{item.id}-{c.field}" checked={chose(c.field, v)} disabled={busy} onchange={() => (choices[c.field] = { value: v })} /> {fieldValue(c.field, v, word)}</label>
 					{/each}
+					{#if c.withheld_by}
+						<div class="dim" style="font-size:11.5px">{word('i2_fs_withheld_by', { field: t(fieldKey(c.withheld_by.field)), value: fieldValue(c.withheld_by.field, c.withheld_by.value, word) })}</div>
+					{/if}
 				</fieldset>
 			{/each}
 		{/if}
 		<div class="acts">
-			{#if !unavailable && preview}<button class="btn sm ok" disabled={busy || !ready} onclick={acceptConflict}>{t('i2_accept')}</button>{/if}
+			{#if !failed && !unavailable && preview}<button class="btn sm ok" disabled={busy || !ready} onclick={acceptConflict}>{t('i2_accept')}</button>{/if}
 			<button class="btn sm" disabled={busy} onclick={() => onact(() => dismissReview(item.id))}>{t('i2_dismiss')}</button>
 		</div>
 	{:else}
@@ -145,14 +167,16 @@
 				</select>
 			</label>
 		{/if}
-		{#if unavailable}
+		{#if failed}
+			{@render retry()}
+		{:else if unavailable}
 			<div class="dim" style="font-size:11.5px;color:var(--watch)">{t('i2_fs_unavailable')}</div>
 		{:else if preview && !preview.ancestor_id}
 			<div class="dim" style="font-size:11.5px">{t('i2_fs_choose')}</div>
 		{:else if !ready}
 			<!-- the selected target's preview is on its way -->
 		{:else}
-			{#each notices as n (n)}<div class="dim" style="font-size:11.5px{n === 'i2_fs_relinks' ? ';color:var(--watch)' : ''}">{t(n)}</div>{/each}
+			{#each notices as n (n)}<div class="dim" style="font-size:11.5px{warns(n) ? ';color:var(--watch)' : ''}">{t(n)}</div>{/each}
 			{#if (ready.fields ?? []).length}
 			<table class="t fs">
 				<thead><tr><th></th><th>{t('i2_fs_current')}</th><th>{t('i2_fs_incoming')}</th><th></th></tr></thead>
@@ -173,7 +197,7 @@
 			{/if}
 		{/if}
 		<div class="acts">
-			{#if !unavailable && preview?.ancestor_id}<button class="btn sm ok" disabled={busy || !ready} onclick={accept}>{t('i2_accept')}</button>{/if}
+			{#if !failed && !unavailable && preview?.ancestor_id}<button class="btn sm ok" disabled={busy || !ready} onclick={accept}>{t('i2_accept')}</button>{/if}
 			<button class="btn sm" disabled={busy || !keep} onclick={keepLocal}>{t('i2_fs_keep_local')}</button>
 			<button class="btn sm no" disabled={busy} onclick={() => onact(() => rejectReview(item.id, 'rejected in review'))}>{t('i2_reject')}</button>
 		</div>

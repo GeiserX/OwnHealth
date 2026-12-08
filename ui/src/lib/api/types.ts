@@ -125,11 +125,14 @@ export interface FamilyPreview {
 	relinks?: boolean;
 	/** The approval restores a relative nobody holds; its retained details stay out of the preview. */
 	restores?: boolean;
+	/** The approval makes the relative sensitive: readers without sensitive access lose it. */
+	restricts_access?: boolean;
 	display_name?: string | null;
 	unavailable?: boolean;
 	fields?: { field: string; current: unknown; incoming: unknown; after: unknown }[];
 	candidates?: { id: Uuid; display_name: string | null }[];
-	conflicts?: { field: string; current: unknown; values: unknown[] }[];
+	/** `withheld_by`: the other field's value that withholds this one, a reason and never a choice. */
+	conflicts?: { field: string; current: unknown; values: unknown[]; withheld_by?: { field: string; value: unknown } | null }[];
 }
 
 export interface ReviewItem {
