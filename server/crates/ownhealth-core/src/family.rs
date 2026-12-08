@@ -1356,6 +1356,8 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
     withdraw_member(&mut tx, member_id, reason).await?;
     if let Some((ancestor, household)) = shared {
         ancestors::prune_links(&mut tx, &[ancestor], household).await?;
+        // a conflict asked on this profile can no longer open there (#305 review round 5)
+        intake::close_unshown_conflicts(&mut tx, ancestor).await?;
     }
     tx.commit().await?;
     Ok(())

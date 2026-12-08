@@ -1469,7 +1469,7 @@ pub async fn preview(conn: &mut PgConnection, item: &ReviewItem, user: Uuid, cho
 pub async fn preview_conflict(conn: &mut PgConnection, item: &ReviewItem, user: Uuid) -> Result<Value> {
     let (ancestor, household) = conflict_target(item)?;
     let viewer = Viewer::load(&mut *conn, user, household, item.profile_id).await?;
-    let Some((now, _)) = viewer.shown(&mut *conn, ancestor, &[], Uuid::nil()).await? else {
+    let Some((now, _)) = conflict_shown(&mut *conn, &viewer, item, ancestor).await? else {
         return Ok(json!({"unavailable": true}));
     };
     let conflicts: Vec<Value> = now
@@ -1736,13 +1736,65 @@ async fn approver_opens(conn: &mut PgConnection, user: Uuid, household: Uuid) ->
     Ok(out)
 }
 
+/// Whether `profile` shows shared relative `ancestor` now: a visible link of the profile to it.
+async fn profile_shows(conn: &mut PgConnection, profile: Uuid, ancestor: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from family_link_visible where profile_id = $1 and ancestor_id = $2)",
+    )
+    .bind(profile)
+    .bind(ancestor)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The one rule for a `family_conflict` item, which [`item_opens`], [`preview_conflict`] and
+/// [`accept_conflict`] all call: the item opens only while its own profile shows the relative now
+/// (an unlink or a link that went dormant hides it, whatever other profile the reader sees the
+/// relative through), and the relative shows to the reader ([`Viewer::shown`]). Its current inputs,
+/// resolved, when it opens (#305 review round 5, finding 1).
+async fn conflict_shown(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    item: &ReviewItem,
+    ancestor: Uuid,
+) -> Result<Option<(Resolved, shared::Loaded)>> {
+    let Some(profile) = item.profile_id else {
+        return Ok(None);
+    };
+    if !profile_shows(&mut *conn, profile, ancestor).await? {
+        return Ok(None);
+    }
+    viewer.shown(&mut *conn, ancestor, &[], Uuid::nil()).await
+}
+
+/// The reason a conflict item closes when its profile stops showing the relative.
+pub const NO_LONGER_SHOWN: &str = "the relative no longer shows on this profile";
+
+/// Close every open `family_conflict` item about `ancestor` whose profile no longer shows it (an
+/// unlink, or a link whose last file left): it could no longer open ([`conflict_shown`]), and an open
+/// item would keep [`flag_conflicts`] from asking that profile again once it shows the relative.
+pub async fn close_unshown_conflicts(conn: &mut PgConnection, ancestor: Uuid) -> Result<u64> {
+    Ok(sqlx::query(
+        "update review_item i set status = 'rejected', decided_at = now(), decision_reason = $2
+          where i.kind = 'family_conflict' and i.status = 'open' and i.payload->>'ancestor_id' = $1::text
+            and not exists (select 1 from family_link_visible v
+                             where v.profile_id = i.profile_id and v.ancestor_id = $1)",
+    )
+    .bind(ancestor)
+    .bind(NO_LONGER_SHOWN)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Whether a family review item may show to `perm`, the one check every read, count, preview and
 /// change of a family item goes through (#305 review rounds 1 and 2, findings 1, 2 and 8). The item
 /// must name the reader's profile. A file-backed item shows only while its file shows to the
 /// reader's own grant there ([`file_shows`], sensitivity included) on the placement it was made for:
 /// a file that moved, left or became sensitive hides the relative it carries. A conflict shows only
-/// while its shared relative shows to the reader ([`Viewer::shown`]): a hidden and a missing
-/// relative hide the item alike, and neither its fields nor its count reach the reader.
+/// while its own profile shows the relative and the relative shows to the reader ([`conflict_shown`],
+/// which the preview and the approval call too): a hidden and a missing relative hide the item
+/// alike, and neither its fields nor its count reach the reader.
 pub async fn item_opens(conn: &mut PgConnection, item: &ReviewItem, perm: &crate::access::Permission) -> Result<bool> {
     let own = perm.own_only();
     let Some(profile) = item.profile_id.filter(|p| *p == own.profile.id) else {
@@ -1756,7 +1808,7 @@ pub async fn item_opens(conn: &mut PgConnection, item: &ReviewItem, perm: &crate
             return Ok(false);
         }
         let viewer = Viewer::of(&mut *conn, &own).await?;
-        return Ok(viewer.shown(&mut *conn, ancestor, &[], Uuid::nil()).await?.is_some());
+        return Ok(conflict_shown(&mut *conn, &viewer, item, ancestor).await?.is_some());
     }
     let Some(doc) = item.document_id else {
         return Ok(false);
@@ -2500,6 +2552,11 @@ pub async fn observation_of_member(conn: &mut PgConnection, member: Uuid) -> Res
 /// Deciding one of them closes the others ([`DECIDED_ELSEWHERE`]).
 pub async fn flag_conflicts(conn: &mut PgConnection, household: Uuid, ancestors_: &[Uuid]) -> Result<Vec<Uuid>> {
     let mut out = Vec::new();
+    // an item whose profile stopped showing the relative closes first, so that profile is asked
+    // again when it shows the relative once more
+    for ancestor in ancestors_ {
+        close_unshown_conflicts(&mut *conn, *ancestor).await?;
+    }
     let resolved = shared::current(&mut *conn, ancestors_).await?;
     for (ancestor, (r, _)) in resolved {
         if r.conflicts.is_empty() {
@@ -2558,7 +2615,7 @@ pub async fn accept_conflict(
     shared::lock_history(&mut *conn, household).await?;
     ancestors::lock(&mut *conn, &[ancestor]).await?;
     let viewer = Viewer::load(&mut *conn, user, household, item.profile_id).await?;
-    let Some((now, loaded)) = viewer.shown(&mut *conn, ancestor, &[], Uuid::nil()).await? else {
+    let Some((now, loaded)) = conflict_shown(&mut *conn, &viewer, item, ancestor).await? else {
         return Err(Error::Review(
             "the relative's files are closed to you; leave this for someone who can open them".into(),
         ));

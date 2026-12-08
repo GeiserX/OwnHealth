@@ -895,9 +895,13 @@ async fn a_conflict_takes_only_a_value_its_current_preview_offered() -> R {
     }
     // the file that decided leaves: 1951 and 1950 disagree and nobody chose between them
     retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
-    let id: Uuid = sqlx::query_scalar("select id from review_item where kind = 'family_conflict' and status = 'open'")
-        .fetch_one(&mut *tx)
-        .await?;
+    // the item on Alex's profile, which keeps showing the relative while Lucía's file leaves below
+    let id: Uuid = sqlx::query_scalar(
+        "select id from review_item where kind = 'family_conflict' and status = 'open' and profile_id = $1",
+    )
+    .bind(fam.profile("alex"))
+    .fetch_one(&mut *tx)
+    .await?;
     let item = review::get_item(&mut tx, id).await?.expect("conflict");
     let preview = intake::preview_conflict(&mut tx, &item, user).await?;
     assert_eq!(preview["conflicts"][0]["field"], json!("death"), "{preview}");
@@ -980,6 +984,75 @@ async fn a_conflict_asks_on_every_profile_that_shows_the_relative() -> R {
     assert_eq!(
         (status.as_str(), reason.as_deref()),
         ("rejected", Some(intake::DECIDED_ELSEWHERE))
+    );
+    Ok(())
+}
+
+/// Round 5 of the #305 review, finding 1: a conflict item opens only while its own profile shows the
+/// relative. After Alex unlinks Tomás, the item asked on Alex's profile neither opens, previews nor
+/// accepts for a reader who still sees him through Lucía's, and it closes; Lucía's item stays.
+#[tokio::test]
+async fn a_conflict_item_closes_when_its_profile_stops_showing_the_relative() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, lucia, user) = (fam.profile("alex"), fam.profile("lucia"), fam.user("alex"));
+    upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let mut docs = Vec::new();
+    for (slug, patient, died) in [
+        ("lucia", "synthetic-lucia", "1950"),
+        ("alex", "synthetic-alex-b", "1949"),
+    ] {
+        let (doc, _) = upload(&mut tx, &env, &fam, slug, Some(patient), &[Rel { died, ..TOMAS }]).await?;
+        let item = one_item(&mut tx, doc, intake::LINK).await?;
+        approve(&mut tx, &item, user, json!({"choices": {"death": "take"}})).await?;
+        docs.push(doc);
+    }
+    retract_document_facts(&mut tx, docs[1], "synthetic withdrawal").await?;
+    let item_on = async |tx: &mut PgConnection, profile: Uuid| -> anyhow::Result<ReviewItem> {
+        let id: Uuid = sqlx::query_scalar(
+            "select id from review_item where kind = 'family_conflict' and status = 'open' and profile_id = $1",
+        )
+        .bind(profile)
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok(review::get_item(&mut *tx, id).await?.expect("conflict"))
+    };
+    let on_alex = item_on(&mut tx, alex).await?;
+    let on_lucia = item_on(&mut tx, lucia).await?;
+    let principal = Principal::session(user, fam.household_id);
+    let alex_perm = effective_permission(&mut tx, &principal, alex).await?;
+    let lucia_perm = effective_permission(&mut tx, &principal, lucia).await?;
+    assert!(
+        intake::item_opens(&mut tx, &on_alex, &alex_perm).await?,
+        "positive control: Alex's item opens while Alex shows Tomás"
+    );
+
+    let endpoint = the_shared(&mut tx, alex).await?.id;
+    family::retract(&mut tx, endpoint, "unlinked in a synthetic test").await?;
+    assert!(
+        !intake::item_opens(&mut tx, &on_alex, &alex_perm).await?,
+        "Alex no longer shows Tomás, so the item asked there does not open"
+    );
+    let preview = intake::preview_conflict(&mut tx, &on_alex, user).await?;
+    assert_eq!(preview, json!({"unavailable": true}));
+    let mut sp = sqlx::Connection::begin(&mut *tx).await?;
+    let refused = intake::accept_conflict(&mut sp, &on_alex, user, Some(&json!({"digest_seen": Uuid::nil()}))).await;
+    sp.rollback().await?;
+    assert!(matches!(refused, Err(Error::Review(_))), "{refused:?}");
+    let (status, reason): (String, Option<String>) =
+        sqlx::query_as("select status, decision_reason from review_item where id = $1")
+            .bind(on_alex.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(
+        (status.as_str(), reason.as_deref()),
+        ("rejected", Some(intake::NO_LONGER_SHOWN))
+    );
+    assert!(
+        intake::item_opens(&mut tx, &on_lucia, &lucia_perm).await?,
+        "Lucía still shows Tomás: her item stays"
     );
     Ok(())
 }
