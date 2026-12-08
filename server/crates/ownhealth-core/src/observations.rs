@@ -138,6 +138,34 @@ impl EffectiveTiming {
     }
 }
 
+/// Where a lab row's numeric reference bounds come from. It decides whether a band picked from the
+/// printed range may replace them and whether a text value keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoundsSource {
+    /// Sent by the source (FHIR `referenceRange.low/high`), or none sent. They are stored exactly as
+    /// received whatever the value is, never re-picked from the printed text, and they judge only a
+    /// number in their own unit when they are in order.
+    Received,
+    /// Typed by hand as a range on a hand-entry or agent form.
+    Typed,
+    /// Picked by us from the printed range. They follow the band the row is judged on, and a text
+    /// value carries none.
+    Printed,
+}
+
+/// What a lab row's reference range is read with, stored on the row so that every writer and
+/// rederive read it the same way: where its bounds come from, the unit the range and its bounds
+/// belong to (none when the row printed no unit), and the language its text is read in. A correction
+/// that keeps the range keeps its basis; a new range brings its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefBasis {
+    pub source: BoundsSource,
+    #[serde(default)]
+    pub unit: Option<String>,
+    pub lang: String,
+}
+
 fn laboratory() -> String {
     "laboratory".into()
 }
@@ -181,6 +209,9 @@ pub struct ObservationIn {
     pub ref_high: Option<Decimal>,
     #[serde(default)]
     pub ref_applies: Option<Value>,
+    /// What the reference range is read with ([`RefBasis`]); lane A sets it on every lab row it judges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_basis: Option<RefBasis>,
     #[serde(default)]
     pub specimen: Option<String>,
     // derived
@@ -278,6 +309,10 @@ pub struct Observation {
     #[serde(serialize_with = "row::decimal")]
     pub ref_high: Option<Decimal>,
     pub ref_applies: Option<Value>,
+    /// What the reference range is read with; none on rows stored before migration 1394.
+    #[serde(skip_serializing)]
+    #[sqlx(default)]
+    pub ref_basis: Option<sqlx::types::Json<RefBasis>>,
     pub specimen: Option<String>,
     pub loinc: Option<String>,
     pub alias_group: String,
@@ -331,6 +366,7 @@ impl Observation {
             ref_low: self.ref_low,
             ref_high: self.ref_high,
             ref_applies: self.ref_applies.clone(),
+            ref_basis: self.basis().cloned(),
             specimen: self.specimen.clone(),
             loinc: self.loinc.clone(),
             alias_group: self.alias_group.clone(),
@@ -350,6 +386,11 @@ impl Observation {
 
     pub fn precision(&self) -> EffectivePrecision {
         EffectivePrecision::parse(&self.effective_precision).unwrap_or(EffectivePrecision::Unspecified)
+    }
+
+    /// The stored [`RefBasis`], or none for a row stored before migration 1394.
+    pub fn basis(&self) -> Option<&RefBasis> {
+        self.ref_basis.as_ref().map(|b| &b.0)
     }
 
     /// The entered local calendar date when known, falling back to the UTC date of `effective_at`
@@ -451,6 +492,43 @@ impl<'a> CommitOptions<'a> {
     }
 }
 
+/// Lane A's judge (see [`register_judge`]): the lab row as it will be stored with `timing`, with the
+/// reference range, flag and [`RefBasis`] rederive would give it. `received` marks a row from a
+/// structured source, for a row that carries no basis yet.
+pub type Judge = for<'c> fn(
+    &'c mut PgConnection,
+    ObservationIn,
+    EffectiveTiming,
+    bool,
+) -> futures::future::BoxFuture<'c, Result<ObservationIn>>;
+
+static JUDGE: std::sync::RwLock<Option<Judge>> = std::sync::RwLock::new(None);
+
+/// Install lane A's judge. Core commits rows it cannot judge itself (a review-queue accept, an
+/// amended report); it runs them through this before they are stored.
+pub fn register_judge(judge: Judge) {
+    if let Ok(mut j) = JUDGE.write() {
+        *j = Some(judge);
+    }
+}
+
+/// `obs` judged as it will be committed with `timing`: a lab row goes through lane A's judge, so a
+/// row committed from the review queue, with or without a reviewer's edits, is stored as every
+/// other writer and rederive store it. Without a judge installed, or for another category, `obs`
+/// is returned as it is.
+pub async fn judged(
+    conn: &mut PgConnection,
+    obs: ObservationIn,
+    timing: EffectiveTiming,
+    received: bool,
+) -> Result<ObservationIn> {
+    let judge = JUDGE.read().ok().and_then(|j| *j);
+    match judge {
+        Some(judge) if obs.category == "laboratory" => judge(conn, obs, timing, received).await,
+        _ => Ok(obs),
+    }
+}
+
 /// Insert one observation with its provenance. Use `supersede_observation` for corrections.
 pub async fn commit_observation(
     conn: &mut PgConnection,
@@ -511,9 +589,10 @@ pub async fn commit_observation(
          ref_applies, specimen, loinc, alias_group, unit_ucum, value_canonical, unit_canonical, interpretation, \
          derivation_version, effective_at, effective_precision, effective_date, effective_offset_minutes, \
          document_id, candidate_row_id, report_key, sensitivity, src_id, \
-         accepted_by, status, reviewed_by, supersedes, fhir, reviewed_at) values ($1, $2, $3, $4, $5, $6, $7, $8, \
-         $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, \
-         $30, $31, $32, $33, $34, $35, $36, $37, $38, case when $36::uuid is null then null else now() end) returning id",
+         accepted_by, status, reviewed_by, supersedes, fhir, reviewed_at, ref_basis) values ($1, $2, $3, $4, $5, $6, \
+         $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, \
+         $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, case when $36::uuid is null then null else now() end, $39) \
+         returning id",
     )
     .bind(obs.profile_id)
     .bind(&obs.category)
@@ -553,6 +632,7 @@ pub async fn commit_observation(
     .bind(opts.reviewed_by)
     .bind(opts.supersedes)
     .bind(&resource)
+    .bind(obs.ref_basis.as_ref().map(sqlx::types::Json))
     .fetch_one(conn)
     .await?;
     Ok(Committed { id, src_id })
