@@ -160,7 +160,8 @@ pub(crate) fn interpret_titre_with_code(
     printed_range: &str,
     expected_code: Option<&str>,
 ) -> Option<&'static str> {
-    let v = parse_titre(unannotated_result(printed_value))?;
+    // read by the one titre rule, so `1/320 (AC-4) H` is the titre 1/320
+    let v = printed_titre(printed_value)?;
     let (v_cmp, v_den) = (v.comparator, v.denominator);
     if let Some(expected) = expected_code.or_else(|| manual_text_code(printed_range)) {
         if let Some(label) = v.label {
@@ -271,10 +272,10 @@ pub fn known_text_code(value_code: Option<&str>, value: Option<Decimal>, printed
 /// The result code a text value is judged on: the known result it reads as
 /// ([`known_text_code`]), else its stored code as it is. Import, corrections and rederive all judge
 /// through this, so a text result is judged the same whoever stored it. A number is never judged
-/// by a text code.
+/// by a text code, so a number judges on no code.
 pub fn judged_text_code(value_code: Option<&str>, value: Option<Decimal>, printed: Option<&str>) -> Option<String> {
     if value.is_some() {
-        return value_code.map(String::from);
+        return None;
     }
     known_text_code(value_code, value, printed).or_else(|| value_code.map(String::from))
 }
@@ -834,6 +835,12 @@ pub fn interpret(
         return None;
     }
     let (lo, hi) = (r.low, r.high);
+    if let (Some(lo), Some(hi)) = (lo, hi)
+        && lo >= hi
+    {
+        // bounds out of order judge nothing, whoever stored them
+        return None;
+    }
     let below = lo.is_some_and(|lo| value < lo || (value == lo && !r.low_inclusive));
     let above = hi.is_some_and(|hi| value > hi || (value == hi && !r.high_inclusive));
     if matches!(comparator, Some("<" | "<=")) {
