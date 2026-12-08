@@ -121,6 +121,10 @@ Logins use passkeys. Every read through MCP goes to an append-only audit log. A 
 - A security problem: follow the [security policy](https://github.com/GeiserX/OwnHealth/blob/main/SECURITY.md), never a public issue.
 - What changed: the [changelog](https://github.com/GeiserX/OwnHealth/blob/main/CHANGELOG.md). What comes next: the [roadmap](https://github.com/GeiserX/OwnHealth/blob/main/docs/ROADMAP.md).
 
+## Useful tools & discounts
+
+Looking for a 30X WGS kit (10% off with code `OWNGENOME` or `SERGIO`) or encrypted off-site storage for your health files? See [Tools & Discounts](tools.md).
+
 ## License
 
 OwnHealth is released under the [AGPL-3.0-or-later](https://github.com/GeiserX/OwnHealth/blob/main/LICENSE) license.

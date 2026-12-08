@@ -895,6 +895,7 @@ export const ca: Table = {
 	st_grant_new: "Nou permís",
 	st_grant_add: "Concedir",
 	st_data: "Dades del perfil",
+	st_project_support: "Eines i descomptes",
 	st_export: "Exportar-ho tot",
 	st_export_d: "Un zip: FHIR R4 NDJSON i tots els fitxers originals.",
 	st_export_btn: "Exportar (zip)",

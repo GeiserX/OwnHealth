@@ -119,6 +119,7 @@ nav = [
     { "Shared ancestors from imported files" = "design/shared-ancestor-sources.md" },
     { "Security, privacy and regulation" = "design/security-privacy.md" },
   ] },
+  { "Tools & Discounts" = "tools.md" },
 ]
 
 # Both are Zensical's defaults; written out so a future default change cannot
