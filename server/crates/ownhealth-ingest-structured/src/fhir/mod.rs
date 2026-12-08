@@ -756,7 +756,7 @@ async fn import_with(
         Some(i) => i.to_string(),
         None => mapping::match_patient(identity_patient, &profile.display_name, profile.birth_date).to_string(),
     };
-    let patients: Vec<&Entry> = entries.iter().filter(|e| e.rtype() == "Patient").collect();
+    let patients = Patients::of(entries.iter().filter(|e| e.rtype() == "Patient").collect());
 
     let mut report_keys: HashMap<String, String> = HashMap::new();
     for e in entries.iter().filter(|e| e.rtype() == "DiagnosticReport") {
@@ -985,7 +985,7 @@ struct Run<'a> {
     /// The Patient the bundle's `identity` was read from, and every Patient of the bundle: a
     /// relative's own subject is checked against them ([`Run::family_subject`]).
     identity_patient: Option<&'a Value>,
-    patients: Vec<&'a Entry>,
+    patients: Patients<'a>,
     /// A person placed the file on this profile ([`family::intake::mark_placed`]).
     placed: bool,
 }
@@ -1624,15 +1624,72 @@ enum Named {
     Nothing,
 }
 
-/// The Patient a relative's `patient.reference` names, by exact match only (#305 review round 4,
-/// findings 5 and 8). A reference that is a Patient's `fullUrl` names that Patient; an absolute,
-/// `urn:` or `resource:n` reference names nothing else. A relative `Patient/id` names the one Patient with that id; when several share it, the
-/// one whose `fullUrl` is the reference against the base of the relative's own `fullUrl` (how FHIR
-/// resolves a relative reference inside a bundle). A version suffix (`/_history/n`) is ignored.
-/// Nothing ever matches by suffix, so `https://two.example/fhir/Patient/p` never names
+/// The bundle's Patients, indexed once per bundle (#305 review round 5): by `fullUrl` and by id, each
+/// key with every Patient that has it, so a key two Patients share stays ambiguous.
+pub(crate) struct Patients<'a> {
+    entries: Vec<&'a Entry>,
+    by_url: HashMap<&'a str, Vec<usize>>,
+    by_id: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> Patients<'a> {
+    pub(crate) fn of(entries: Vec<&'a Entry>) -> Self {
+        let mut by_url: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, p) in entries.iter().enumerate() {
+            if let Some(url) = p.full_url.as_deref() {
+                by_url.entry(url).or_default().push(i);
+            }
+            if let Some(id) = py::get_truthy(Some(&p.resource), "id") {
+                by_id.entry(py::py_str(Some(id))).or_default().push(i);
+            }
+        }
+        Patients { entries, by_url, by_id }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn url(&self, url: &str) -> &[usize] {
+        self.by_url.get(url).map_or(&[], Vec::as_slice)
+    }
+
+    fn id(&self, id: &str) -> &[usize] {
+        self.by_id.get(id).map_or(&[], Vec::as_slice)
+    }
+}
+
+impl std::ops::Index<usize> for Patients<'_> {
+    type Output = Entry;
+    fn index(&self, i: usize) -> &Entry {
+        self.entries[i]
+    }
+}
+
+/// A reference without its version: `<head>/_history/<version>` with a version that is one
+/// non-empty path segment gives `<head>`; a reference with no `/_history/` is itself. None for a
+/// malformed version (empty, or with more segments after it), which names nothing.
+fn unversioned(reference: &str) -> Option<&str> {
+    match reference.split_once("/_history/") {
+        None => Some(reference),
+        Some((head, version)) if !version.is_empty() && !version.contains('/') => Some(head),
+        Some(_) => None,
+    }
+}
+
+/// The Patient a relative's `patient.reference` names, by exact match only (#305 review rounds 4 and
+/// 5), total over every reference shape. A reference that is a Patient's `fullUrl` names that
+/// Patient; an absolute, `urn:` or `resource:n` reference names nothing else. A relative
+/// `Patient/id` resolves against the base of the relative's own `fullUrl`, as FHIR resolves a
+/// relative reference inside a bundle: when the relative has a base it names only the Patient whose
+/// `fullUrl` is `{base}/Patient/id`, even when one Patient alone has that id (a Patient at another
+/// base is another server's), and without a base it names the one Patient with that id. A version
+/// suffix is ignored only as `/_history/<one non-empty segment>`; any other `/_history/` names
+/// nothing. Nothing ever matches by suffix, so `https://two.example/fhir/Patient/p` never names
 /// `https://one.example/fhir/Patient/p`, and a reference to a Patient the file left out names
 /// nothing even when the file holds no Patient at all. No reference names the only Patient.
-fn named_patient(relative: &Entry, patients: &[&Entry]) -> Named {
+fn named_patient(relative: &Entry, patients: &Patients<'_>) -> Named {
     let reference = relative
         .resource
         .get("patient")
@@ -1646,20 +1703,14 @@ fn named_patient(relative: &Entry, patients: &[&Entry]) -> Named {
             _ => Named::Nothing,
         };
     };
-    let r = r.split_once("/_history/").map_or(r, |(head, _)| head);
-    let one = |hits: Vec<usize>| match hits[..] {
-        [i] => Named::Patient(i),
+    let Some(r) = unversioned(r) else {
+        return Named::Nothing;
+    };
+    let one = |hits: &[usize]| match hits {
+        [i] => Named::Patient(*i),
         _ => Named::Nothing,
     };
-    let hits = |keep: &dyn Fn(&Entry) -> bool| -> Vec<usize> {
-        patients
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| keep(p))
-            .map(|(i, _)| i)
-            .collect()
-    };
-    let by_url = hits(&|p| p.full_url.as_deref() == Some(r));
+    let by_url = patients.url(r);
     // an absolute, `urn:` or SMART Health Card `resource:n` reference names a `fullUrl` and nothing else
     if !by_url.is_empty() || r.contains(':') {
         return one(by_url);
@@ -1670,22 +1721,27 @@ fn named_patient(relative: &Entry, patients: &[&Entry]) -> Named {
     else {
         return Named::Nothing;
     };
-    let same_id = hits(&|p| {
-        py::get_truthy(Some(&p.resource), "id")
-            .map(|v| py::py_str(Some(v)))
-            .as_deref()
-            == Some(id)
-    });
-    if same_id.len() < 2 {
-        return one(same_id);
+    let same_id = patients.id(id);
+    match full_url_base(relative) {
+        // the reference against the relative's own base: the Patient at that `fullUrl`, never one at
+        // another base, even when it is the only one with the id; a Patient with no `fullUrl` sits at
+        // no other base, so it stands when it is the only one with the id
+        Some(base) => {
+            let want = format!("{base}/{r}");
+            let at = |url: Option<&str>| -> Vec<usize> {
+                same_id
+                    .iter()
+                    .copied()
+                    .filter(|&i| patients[i].full_url.as_deref() == url)
+                    .collect()
+            };
+            match at(Some(&want)).as_slice() {
+                [] => one(&at(None)),
+                hits => one(hits),
+            }
+        }
+        None => one(same_id),
     }
-    let Some(want) = full_url_base(relative).map(|base| format!("{base}/{r}")) else {
-        return Named::Nothing;
-    };
-    one(same_id
-        .into_iter()
-        .filter(|&i| patients[i].full_url.as_deref() == Some(want.as_str()))
-        .collect())
 }
 
 impl Run<'_> {
@@ -2353,7 +2409,10 @@ mod inherit_tests {
         let q = patient(Some("urn:uuid:7d1c0a52-1f0e-4c1a-9a8e-2b8c1f0e4c1a"), "q");
         let bare = patient(None, "b");
         let card = patient(Some("resource:0"), "c");
+        let p3 = patient(Some("https://three.example/fhir/Patient/p"), "p");
+        let unplaced = patient(None, "p");
         let rel_one = format!("{one}/FamilyMemberHistory/r");
+        let rel_two = format!("{two}/FamilyMemberHistory/r");
         // what the case shows, the relative's fullUrl, its reference, the file's Patients, the answer
         type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Vec<&'a Entry>, Named);
         let cases: Vec<Case<'_>> = vec![
@@ -2480,9 +2539,101 @@ mod inherit_tests {
                 vec![&p1, &p1],
                 Named::Nothing,
             ),
+            // round 5: a relative reference binds across bases only when the bases match
+            (
+                "one Patient with the id, at another base",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&p2],
+                Named::Nothing,
+            ),
+            (
+                "one Patient with the id, at the relative's base",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&p1],
+                Named::Patient(0),
+            ),
+            (
+                "one Patient with the id and no fullUrl, relative with a base",
+                Some(rel_one.as_str()),
+                Some("Patient/b"),
+                vec![&bare],
+                Named::Patient(0),
+            ),
+            (
+                "one with no fullUrl beside one at another base",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&p2, &unplaced],
+                Named::Patient(1),
+            ),
+            (
+                "two with the id and no fullUrl",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&unplaced, &unplaced],
+                Named::Nothing,
+            ),
+            (
+                "several share the id, none at the relative's base",
+                Some(rel_two.as_str()),
+                Some("Patient/p"),
+                vec![&p1, &p3],
+                Named::Nothing,
+            ),
+            (
+                "versioned, at the relative's base",
+                Some(rel_one.as_str()),
+                Some("Patient/p/_history/2"),
+                vec![&p2, &p1],
+                Named::Patient(1),
+            ),
+            // round 5: only `/_history/<one non-empty segment>` is a version
+            (
+                "empty version",
+                None,
+                Some("Patient/b/_history/"),
+                vec![&bare],
+                Named::Nothing,
+            ),
+            (
+                "version with more segments",
+                None,
+                Some("Patient/b/_history/1/extra"),
+                vec![&bare],
+                Named::Nothing,
+            ),
+            (
+                "absolute, empty version",
+                None,
+                Some("https://one.example/fhir/Patient/p/_history/"),
+                vec![&p1],
+                Named::Nothing,
+            ),
+            (
+                "absolute, version with more segments",
+                None,
+                Some("https://one.example/fhir/Patient/p/_history/1/x"),
+                vec![&p1],
+                Named::Nothing,
+            ),
+            (
+                "history without a version",
+                None,
+                Some("Patient/b/_history"),
+                vec![&bare],
+                Named::Nothing,
+            ),
+            ("trailing slash", None, Some("Patient/b/"), vec![&bare], Named::Nothing),
+            ("contained", None, Some("#b"), vec![&bare], Named::Nothing),
         ];
         for (shape, url, reference, patients, want) in cases {
-            assert_eq!(named_patient(&relative(url, reference), &patients), want, "{shape}");
+            assert_eq!(
+                named_patient(&relative(url, reference), &Patients::of(patients)),
+                want,
+                "{shape}"
+            );
         }
     }
 }
