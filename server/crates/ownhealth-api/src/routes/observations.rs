@@ -988,6 +988,13 @@ async fn trend(
             continue;
         }
         let ucum = r.unit_ucum.as_deref();
+        // stored bounds that cannot judge the value (another scale, out of order) are not drawn
+        let (ref_low, ref_high) =
+            if normalize::bounds_judge(r.ref_low, r.ref_high, r.basis(), r.printed_unit.as_deref()) {
+                (r.ref_low, r.ref_high)
+            } else {
+                (None, None)
+            };
         let (value, lo, hi) = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => {
                 converted.insert(u.to_string());
@@ -997,9 +1004,9 @@ async fn trend(
                         None => Ok(None),
                     }
                 };
-                (conv(Some(num))?, conv(r.ref_low)?, conv(r.ref_high)?)
+                (conv(Some(num))?, conv(ref_low)?, conv(ref_high)?)
             }
-            _ if target.is_none() || ucum == target.as_deref() => (Some(num), r.ref_low, r.ref_high),
+            _ if target.is_none() || ucum == target.as_deref() => (Some(num), ref_low, ref_high),
             _ => (None, None, None),
         };
         let Some(value) = value else {
@@ -1011,7 +1018,7 @@ async fn trend(
         };
         let day = day_of(r);
         // Share the exact same unassessed policy and prior-exact definition with ownhealth-rules.
-        let has_ref_bounds = r.ref_low.is_some() || r.ref_high.is_some();
+        let has_ref_bounds = ref_low.is_some() || ref_high.is_some();
         let has_flag =
             ownhealth_rules::normalized_flag(r.interpretation.as_deref(), r.printed_flag.as_deref()).is_some();
         let mut has_prior_exact = prior_exact.contains(&(r.alias_group.as_str(), p_unit_owned.clone()));
