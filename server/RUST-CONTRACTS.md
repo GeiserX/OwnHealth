@@ -141,8 +141,13 @@ BlobStore::for_settings(&settings) / ::new(root) (plain) / ::with_keys(root, Arc
         .forget_settled(conn, slot)   // a settled item's or deleted profile's folder, unless a backup copies
         .files / .copy_into / .key_of / .place, blobs::tree_files(root)   // backup and restore
 // the copy lock: a backup holds it from before its snapshot until its blob copy ends; a removal of files
-// a snapshot row may name takes the other side, waits (jobs) or leaves the files for later (routes, sweep)
-blobs::hold_for_copy(conn) / blobs::end_copy(conn) / blobs::removal_lock(tx, wait) -> bool
+// a snapshot row may name tries the other side and never waits: a job runs again after the copy, a route
+// or sweep leaves the files for later
+blobs::hold_for_copy(conn) / blobs::end_copy(conn) / blobs::claim_folders(tx) -> bool / blobs::wait_for_copy(conn)
+// blob lifetime has one entry point: a writer claims its file shared from before the bytes land until its
+// transaction commits; a file is unlinked only under an exclusive claim of its owner copy and plain copy
+blobs::claim(tx, owner, sha, ClaimMode::{Write, WriteAlone, Remove, RemoveForgotten}) -> Claim::{Write, Remove, BackupCopying}
+blobs::land_claimed / land_all_claimed / store_claimed (tx, ..); blobs::queue_removal(tx, household, profile, sha)
 // keys: KEK = HKDF-SHA256(OWNHEALTH_SECRETS_KEY); a random DEK per profile, wrapped in profile_key, and per
 // pending item (Slot::Pending), wrapped in pending_key
 Kek::from_settings / .fingerprint(); Keyring::new(kek, url) .dek(profile, create) .dek_for(slot, create);
@@ -485,7 +490,7 @@ schedule_due(conn) -> Result<Vec<i64>> / enqueue_poll(conn, source_id) -> Result
 // A poller saves its own cursor in RunOutcome.cursor; it must be idempotent.
 
 // core::arrive: the one entry point for every inbox
-store_bytes(&BlobStore, Vec<u8>) -> Result<(sha256_hex, size)>        // spawn_blocking
+store_bytes(tx, &BlobStore, owner, Vec<u8>) -> Result<(sha256_hex, size)>   // lands under the writer claim
 arrive(conn, &BlobStore, &Arrival) -> Result<Arrived>
 //   Arrival::new(household_id, profile_id, channel, sha256, size) + source_id, external_id, source_ref,
 //   filename, derived_from. Steps: source_item seen (AlreadySeen) -> sniff -> file hash for the profile
