@@ -666,8 +666,8 @@ async fn add(
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
     let member = member_in(perm.profile.id, &body, None)?;
     let own = perm.own_only();
-    // gate: labels the new version asks for, not a read
-    if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
+    // the new version's own sensitivity, labels or restriction: the caller must be able to read it
+    if member.is_sensitive() && !own.may_read_sensitive("read:records") {
         return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
     }
     lock_profile(&mut tx, perm.profile.id).await?;
@@ -746,8 +746,8 @@ async fn update(
     // Nothing of a version the caller may not read decides the new one.
     let member = member_in(perm.profile.id, &body, keep.then_some(&old))?;
     let own = perm.own_only();
-    // gate: labels the new version asks for, not a read
-    if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
+    // the new version's own sensitivity, labels or restriction: the caller must be able to read it
+    if member.is_sensitive() && !own.may_read_sensitive("read:records") {
         return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
     }
     let reason = body
@@ -1757,8 +1757,9 @@ async fn list_shares(State(rt): State<Runtime>, caller: Caller, Path(p): Path<St
         } else {
             sqlx::query_scalar(
                 "select m.relationship from family_member m join family_member_link l on l.family_member_id = m.id \
+             join family_member_access access on access.id = m.id \
              where m.profile_id = $1 and m.status = 'current' and l.linked_profile_id = $2 \
-             and ($3 or (m.sensitivity = '{}' and not m.restricted)) limit 1",
+             and ($3 or not access.sensitive) limit 1",
             )
             .bind(t.id)
             .bind(perm.profile.id)

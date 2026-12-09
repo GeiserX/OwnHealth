@@ -2014,7 +2014,7 @@ pub fn file_sensitive(file: &Read, profile: Uuid) -> i64 {
 fn mapped_sensitive(m: Option<&Mapped>) -> bool {
     match m {
         Some(Mapped::Record { record, .. }) => !record.common().sensitivity.is_empty(),
-        Some(Mapped::Family { member, .. }) => !member.sensitivity.is_empty(),
+        Some(Mapped::Family { member, .. }) => member.is_sensitive(),
         _ => false,
     }
 }

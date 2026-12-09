@@ -1476,8 +1476,8 @@ async fn prepare_member(
                 other => super::Fail::from(other),
             })?;
     }
-    // gate: labels the new version asks for, with the old version's full sensitivity
-    let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || !sensitivity.is_empty();
+    // the new version's own sensitivity, with the old version's full sensitivity
+    let is_sensitive = member_change_needs_sensitive(draft) || was_sensitive || member.is_sensitive();
     // Every field as approval stores it, after normalization: names, places, notes and condition
     // details trimmed or emptied to null, a default sex for the relationship, a year-precision
     // birth date for a birth year (and the year for a date), a death age the dates set or drop, and

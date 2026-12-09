@@ -1113,7 +1113,8 @@ async fn load_hint_sources(
         "select m.id, s.source_profile_id, s.categories, m.relationship from family_share s \
          join family_member_link l on l.linked_profile_id = s.source_profile_id \
          join family_member m on m.id = l.family_member_id \
-         where s.target_profile_id = $1 and m.profile_id = $1 and ($3 or m.sensitivity = '{{}}') and {} \
+         join family_member_access access on access.id = m.id \
+         where s.target_profile_id = $1 and m.profile_id = $1 and ($3 or not access.sensitive) and {} \
          and ($4::uuid[] is null or (m.id = any($4) and s.granted_at <= $2)) \
          order by m.relationship, s.source_profile_id",
         ownhealth_core::lifecycle::visible_sql("m", "$2")

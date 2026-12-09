@@ -275,6 +275,7 @@ pub fn units_of(m: &MemberIn) -> Vec<(Unit, Value)> {
     if let Some(v) = text(&m.notes) {
         f.push((Unit::Notes, v));
     }
+    // gate: labels, the units a version states, not a read
     if !m.sensitivity.is_empty() {
         let tags: BTreeSet<&String> = m.sensitivity.iter().collect();
         f.push((Unit::Sensitivity, json!(tags)));

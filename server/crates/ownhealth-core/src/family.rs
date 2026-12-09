@@ -496,6 +496,14 @@ pub struct MemberIn {
 }
 
 impl MemberIn {
+    /// Whether a reader of this version needs `read:sensitive`: its own labels or the generic
+    /// restriction. The same rule as [`Member::is_sensitive`] for a version not stored yet, and the
+    /// local branch of `family_member_access.sensitive` in SQL.
+    pub fn is_sensitive(&self) -> bool {
+        // gate: labels, the one place they join the restriction
+        !self.sensitivity.is_empty() || self.restricted
+    }
+
     pub fn new(profile_id: Uuid, relationship: &str) -> MemberIn {
         MemberIn {
             profile_id,
@@ -773,6 +781,7 @@ impl Member {
     /// its own on the relative). Every access check on a relative reads this, never the labels alone
     /// ([`gate`]).
     pub fn is_sensitive(&self) -> bool {
+        // gate: labels, the one place they join the restriction and the inputs
         !self.sensitivity.is_empty() || self.restricted || self.shared_sensitive
     }
 
@@ -1516,9 +1525,10 @@ async fn list_once(conn: &mut PgConnection, profile_id: Uuid, include_sensitive:
     let sql = format!(
         "select {MEMBER_COLUMNS}
          from family_member m left join family_member_link l on l.family_member_id = m.id
+         join family_member_access access on access.id = m.id
          join profile p on p.id = m.profile_id
          left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
-         where m.profile_id = $1 and m.status = 'current' and ($2 or (m.sensitivity = '{{}}' and not m.restricted))
+         where m.profile_id = $1 and m.status = 'current' and ($2 or not access.sensitive)
            and (m.ancestor_id is null
                 or (a.id is not null and exists (select 1 from family_link_visible v where v.member_id = m.id)))
          order by m.recorded_at, m.id"
