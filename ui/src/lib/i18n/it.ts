@@ -895,6 +895,7 @@ export const it: Table = {
 	st_grant_new: "Nuovo permesso",
 	st_grant_add: "Concedi",
 	st_data: "Dati del profilo",
+	st_project_support: "Strumenti e sconti",
 	st_export: "Esporta tutto",
 	st_export_d: "Uno zip: FHIR R4 NDJSON e tutti i file originali.",
 	st_export_btn: "Esporta (zip)",
