@@ -29,8 +29,7 @@
       "kind": {
         "|": [
           "=agent_proposal",
-          "=candidate_row",
-          "=rederive_diff"
+          "=candidate_row"
         ]
       },
       "observation_id": "null",
@@ -99,12 +98,6 @@
                 }
               }
             }
-          ]
-        },
-        "derivation_version": {
-          "|": [
-            "absent",
-            "string"
           ]
         },
         "identity": {
@@ -201,41 +194,6 @@
             "float"
           ]
         },
-        "rows": {
-          "|": [
-            "absent",
-            {
-              "[]": {
-                "changed": {
-                  "method": {
-                    "|": [
-                      "absent",
-                      {
-                        "[]": {
-                          "|": [
-                            "=ckd-epi-2021",
-                            "null"
-                          ]
-                        }
-                      }
-                    ]
-                  },
-                  "unit_canonical": {
-                    "|": [
-                      "absent",
-                      {
-                        "[]": "string"
-                      }
-                    ]
-                  }
-                },
-                "new": "uuid",
-                "old": "uuid",
-                "src": "src_id"
-              }
-            }
-          ]
-        },
         "src": {
           "|": [
             "absent",
@@ -304,7 +262,6 @@
   "open": "int",
   "open_by_kind": {
     "agent_proposal": "int",
-    "candidate_row": "int",
-    "rederive_diff": "int"
+    "candidate_row": "int"
   }
 }

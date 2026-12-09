@@ -66,8 +66,13 @@ async fn accept_with_an_edit_writes_the_corrected_fact() -> anyhow::Result<()> {
         r.json["detail"]["message"],
         "edits cannot change profile_id"
     );
+    // an internal column is not an edit
     let r = c
-        .post(&format!("/api/review/{item}/accept"), &json!({"edits": {"value_num": "6.8", "printed_value": "6.8", "value_canonical": "6.8"}}))
+        .post(&format!("/api/review/{item}/accept"), &json!({"edits": {"value_num": "6.8", "value_canonical": "6.8"}}))
+        .await?;
+    assert_eq!((r.status, r.code()), (400, Some("bad_request")));
+    let r = c
+        .post(&format!("/api/review/{item}/accept"), &json!({"edits": {"value_num": "6.8", "printed_value": "6.8"}}))
         .await?
         .expect(200)?;
     assert_eq!(r.json["id"], json!(item));
