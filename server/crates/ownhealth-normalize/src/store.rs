@@ -817,10 +817,11 @@ pub fn read_basis(source: BoundsSource, unit: Option<&str>, lang: &str) -> RefBa
 
 /// The basis of a row stored before migration 1394, as its writers read it: received bounds when
 /// it or a row it corrects came from a structured import, typed when its range was typed on a
-/// form, else printed; the range printed for the row's unit; the text in the language its received
-/// FHIR resource names, else its report's (`doc_lang`).
-fn legacy_basis(row: &Observation, received: bool, doc_lang: &str) -> RefBasis {
-    let source = if received {
+/// form, else printed; the range printed for the row's unit, read as every writer reads a stored
+/// value's unit (`units::unit_of` of the code its source sent, `source`, and its display unit); the
+/// text in the language its received FHIR resource names, else its report's (`doc_lang`).
+fn legacy_basis(row: &Observation, received: bool, doc_lang: &str, source: Option<&str>) -> RefBasis {
+    let bounds = if received {
         BoundsSource::Received
     } else if is_manual_range_source(row) {
         BoundsSource::Typed
@@ -829,12 +830,17 @@ fn legacy_basis(row: &Observation, received: bool, doc_lang: &str) -> RefBasis {
     };
     // every committed row carries a FHIR resource; only a received one that names its language says
     // what the range text is written in
-    let lang = if received && row.fhir.get("language").is_some() {
-        resource_language(&row.fhir)
+    let resource = row.source_resource();
+    let lang = if received && resource.get("language").is_some() {
+        resource_language(resource)
     } else {
         doc_lang
     };
-    read_basis(source, row.printed_unit.as_deref(), lang)
+    read_basis(
+        bounds,
+        crate::units::unit_of(source, row.printed_unit.as_deref()).as_deref(),
+        lang,
+    )
 }
 
 /// The basis a stored row's range is read with: the one it stores, else [`legacy_basis`]. A
@@ -845,7 +851,13 @@ pub async fn stored_basis(conn: &mut PgConnection, row: &Observation) -> Result<
     }
     let received = has_fhir_bounds(&mut *conn, row.id).await?;
     let doc_lang = range_language(&mut *conn, row.document_id).await?;
-    Ok(legacy_basis(row, received, doc_lang))
+    let fhir_import: bool =
+        sqlx::query_scalar("select coalesce(bool_or(kind = 'fhir_import'), false) from src where id = $1")
+            .bind(&row.src_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let source = source_ucum(fhir_import, Some(row.source_resource()), row.loinc.as_deref());
+    Ok(legacy_basis(row, received, doc_lang, source.as_deref()))
 }
 
 /// The columns of a row, as it will be stored, that decide its reference range: the range truth it
@@ -1520,18 +1532,19 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let lang = known_lang(row.doc_lang.as_deref());
         // a structured source's LOINC, UCUM code, and ref bounds are truth: keep them
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
+        // the value's unit as every writer reads it: the code its source sent, else its display
+        let source = source_ucum(fhir_import, Some(r.source_resource()), r.loinc.as_deref());
         // the range is read on the basis the row stores, as its writer read it
         let basis = match r.basis() {
             Some(basis) => basis.clone(),
             None => {
                 let received_bounds =
                     fhir_import || (r.supersedes.is_some() && has_fhir_bounds(&mut *conn, r.id).await?);
-                legacy_basis(r, received_bounds, lang)
+                legacy_basis(r, received_bounds, lang, source.as_deref())
             }
         };
         // rederive stores the row's own timing again, so it judges on that timing's date
         let ctx = JudgingContext::new(r.timing(), row.sex_at_birth.as_deref(), row.birth_date);
-        let source = source_ucum(fhir_import, Some(&r.fhir), r.loinc.as_deref());
         let resolved = resolve_stored_range(&RangeInput::stored(r, &basis, source.as_deref()), &ctx)?;
         let received = r.accepted_by == "import" || fhir_import;
         let Some(derived) = derived_layer(
