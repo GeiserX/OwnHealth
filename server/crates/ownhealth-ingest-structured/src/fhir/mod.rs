@@ -1694,10 +1694,6 @@ impl<'a> Patients<'a> {
         self.entries.len()
     }
 
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     fn url(&self, url: &str) -> &[usize] {
         self.by_url.get(url).map_or(&[], Vec::as_slice)
     }
