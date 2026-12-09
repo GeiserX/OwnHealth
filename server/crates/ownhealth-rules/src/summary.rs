@@ -336,7 +336,8 @@ fn markers(
                         m.extend(p);
                         m.insert(
                             "range".into(),
-                            json!(range(last, lang, sex, ev.profile.age_on(last.date))),
+                            // a date before the birth date has no age, as the judge reads it
+                            json!(range(last, lang, sex, ev.profile.age_on(last.date).filter(|a| *a >= 0))),
                         );
                         m.insert("previous".into(), before.last().map_or(Value::Null, |b| point(b, lang)));
                     }

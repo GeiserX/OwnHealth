@@ -616,7 +616,7 @@ fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
             // an age the importer cannot read (an unknown unit) makes the range one it cannot pick
             if let Some(q) = age.get(end).filter(|q| truthy(Some(q))) {
                 let (key, n) = age_bound(key, q)?;
-                applies.insert(key, serde_json::json!(n));
+                applies.insert(key, n);
             }
         }
     }
@@ -1250,24 +1250,42 @@ fn age_years(v: Option<&Value>) -> Option<(f64, bool)> {
     (0.0..=130.0).contains(&years).then_some((years, in_years))
 }
 
-/// One end of a range's `age`, as a `ref_applies` key with the precision it is compared at: whole
-/// years as `age_min`/`age_max`, months as `age_min_months`/`age_max_months`, anything smaller as
-/// `age_min_days`/`age_max_days` (`normalize::pick_range_at`). None for an age it cannot read.
-fn age_bound(key: &str, q: &Value) -> Option<(String, f64)> {
-    let (years, in_years) = age_years(Some(q))?;
-    let n = q.get("value")?.as_f64()?;
+/// One end of a range's `age`, as a `ref_applies` key and the exact number it stores
+/// (`normalize::pick_range_at` compares it in that key's unit). Each bound keeps its own unit, read
+/// as the decimal it is written as: whole years as `age_min`/`age_max`, months as `_months`, days
+/// as `_days` (a week is 7 days), hours as `_hours`, minutes as `_minutes`. A fraction of a year is
+/// counted in months when it is a whole number of months, else in days (a UCUM year is 365.25 d).
+/// None for an age it cannot read.
+fn age_bound(key: &str, q: &Value) -> Option<(String, Value)> {
+    use normalize::AgeUnit;
+    // the same checks as every other age: a known unit, not negative, at most 130 years
+    age_years(Some(q))?;
+    let n = normalize::exact_decimal(q.get("value")?)?;
     let unit = q
         .get("code")
         .or_else(|| q.get("unit"))
         .and_then(Value::as_str)
         .unwrap_or("a");
-    Some(if in_years && n.fract() == 0.0 {
-        (key.to_string(), n)
-    } else if matches!(unit, "mo" | "month" | "months") || (in_years && (n * 12.0).fract() == 0.0) {
-        (format!("{key}_months"), if in_years { n * 12.0 } else { n })
-    } else {
-        (format!("{key}_days"), years * 365.25)
-    })
+    let (n, unit) = match unit {
+        "a" | "yr" | "year" | "years" if n.fract().is_zero() => (n, AgeUnit::Years),
+        "a" | "yr" | "year" | "years" if (n * Decimal::from(12)).fract().is_zero() => {
+            (n * Decimal::from(12), AgeUnit::Months)
+        }
+        "a" | "yr" | "year" | "years" => (n * Decimal::new(36525, 2), AgeUnit::Days),
+        "mo" | "month" | "months" => (n, AgeUnit::Months),
+        "wk" | "week" | "weeks" => (n * Decimal::from(7), AgeUnit::Days),
+        "d" | "day" | "days" => (n, AgeUnit::Days),
+        "h" | "hour" | "hours" => (n, AgeUnit::Hours),
+        "min" | "minute" | "minutes" => (n, AgeUnit::Minutes),
+        _ => return None,
+    };
+    Some((format!("{key}{}", unit.suffix()), exact_number(n)?))
+}
+
+/// A decimal as the JSON number written with the same digits, so it reads back as the same
+/// decimal (`normalize::exact_decimal`).
+fn exact_number(n: Decimal) -> Option<Value> {
+    serde_json::from_str(&n.normalize().to_string()).ok()
 }
 
 fn years_f64(v: Option<&Value>) -> Option<f64> {
@@ -1684,6 +1702,90 @@ mod tests {
         assert_eq!(map_age(json!({"value": -1, "unit": "a", "code": "a"})), (true, None));
         assert_eq!(map_age(json!({"value": -6, "unit": "mo", "code": "mo"})), (true, None));
         assert_eq!(map_age(json!({"value": -10, "unit": "d", "code": "d"})), (true, None));
+    }
+
+    /// Neonatal bands sent in days, weeks, hours and fractional years land each of the first 60 days
+    /// of life in the band its count says: `28 d` and `4 wk` both hold on day 28 and not on day 29,
+    /// `1 wk` on day 7, `2 wk` on day 14. The bounds are stored exactly, never through years.
+    #[test]
+    fn neonatal_age_bands_place_every_day_of_the_first_sixty_exactly() {
+        use chrono::Days;
+        let q = |value: Value, code: &str| json!({"value": value, "unit": code, "system": "http://unitsofmeasure.org", "code": code});
+        let band = |low: Option<Value>, high: Option<Value>, n: i64| {
+            let mut age = json!({});
+            if let Some(l) = low {
+                age["low"] = l;
+            }
+            if let Some(h) = high {
+                age["high"] = h;
+            }
+            let applies = sent_applies(&json!({"age": age})).expect("readable ages");
+            normalize::RefRange {
+                low: None,
+                high: Some(Decimal::from(n)),
+                text: String::new(),
+                applies_to: Value::Object(applies),
+                low_inclusive: true,
+                high_inclusive: true,
+                text_code: None,
+            }
+        };
+        // a named set of bands, and the band each day of life falls in
+        type Set = (&'static str, Vec<normalize::RefRange>, fn(u64) -> i64);
+        let sets: [Set; 4] = [
+            (
+                "days",
+                vec![
+                    band(None, Some(q(json!(28), "d")), 1),
+                    band(Some(q(json!(29), "d")), None, 2),
+                ],
+                |n| if n <= 28 { 1 } else { 2 },
+            ),
+            (
+                "weeks",
+                vec![
+                    band(None, Some(q(json!(1), "wk")), 1),
+                    band(Some(q(json!(8), "d")), Some(q(json!(2), "wk")), 2),
+                    band(Some(q(json!(15), "d")), Some(q(json!(4), "wk")), 3),
+                    band(Some(q(json!(29), "d")), Some(q(json!(9), "wk")), 4),
+                ],
+                |n| match n {
+                    0..=7 => 1,
+                    8..=14 => 2,
+                    15..=28 => 3,
+                    _ => 4,
+                },
+            ),
+            (
+                "hours",
+                vec![
+                    band(None, Some(q(json!(48), "h")), 1),
+                    band(Some(q(json!(49), "h")), None, 2),
+                ],
+                |n| if n <= 2 { 1 } else { 2 },
+            ),
+            (
+                // 0.1 a is 36.525 days
+                "fraction of a year",
+                vec![
+                    band(None, Some(q(json!(0.1), "a")), 1),
+                    band(Some(q(json!(37), "d")), None, 2),
+                ],
+                |n| if n <= 36 { 1 } else { 2 },
+            ),
+        ];
+        let born = NaiveDate::from_ymd_opt(2026, 1, 31).expect("date");
+        for (name, bands, want) in &sets {
+            for n in 0..=60u64 {
+                let age = normalize::Age::on(born, born + Days::new(n)).expect("born before the date");
+                let picked = normalize::pick_range_at(bands, None, Some(&age)).and_then(|r| r.high);
+                assert_eq!(picked, Some(Decimal::from(want(n))), "{name} band on day {n}");
+            }
+        }
+        // the stored keys and numbers, exactly as sent
+        let applies = sent_applies(&json!({"age": {"low": q(json!(29), "d"), "high": q(json!(4), "wk")}}))
+            .expect("readable ages");
+        assert_eq!(Value::Object(applies), json!({"age_min_days": 29, "age_max_days": 28}));
     }
 
     /// FHIR R4's common age units include weeks, hours and minutes: the same age in any of them

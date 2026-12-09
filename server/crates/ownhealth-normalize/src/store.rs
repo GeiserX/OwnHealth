@@ -84,7 +84,8 @@ impl JudgingContext {
         JudgingContext {
             timing,
             sex: known_sex(sex_at_birth),
-            age: birth_date.map(|b| Age::on(b, timing.calendar_date())),
+            // a birth date after the stored date is an unknown age, as a missing one is
+            age: birth_date.and_then(|b| Age::on(b, timing.calendar_date())),
         }
     }
 

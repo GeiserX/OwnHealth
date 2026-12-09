@@ -355,8 +355,8 @@ pub fn interpret(
 }
 
 pub use text::{
-    AGE_KEYS, Age, ParsedTitre, interpret_titre, is_meaningful_text, normalize_comparator, parse_manual_decimal,
-    parse_manual_range, parse_titre,
+    AGE_KEYS, Age, AgeUnit, ParsedTitre, exact_decimal, interpret_titre, is_meaningful_text, normalize_comparator,
+    parse_manual_decimal, parse_manual_range, parse_titre,
 };
 
 // ----------------------------------------------------------------- resolution ----
@@ -916,6 +916,7 @@ mod tests {
             superseded_at: None,
             sensitivity: Vec::new(),
             fhir: serde_json::Value::Null,
+            source_fhir: None,
         };
 
         // 1. Renamed observation (no LOINC): must refresh/clear units instead of keeping old analyte values.
