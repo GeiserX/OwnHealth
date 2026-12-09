@@ -1205,9 +1205,7 @@ async fn test_a_restricted_relative_held_in_review_needs_read_sensitive() -> R {
         json!({"projection": null, "note": "relationship not mapped", "resource_type": "FamilyMemberHistory",
                "json_pointer": "/entry/1/resource", "src": {"import_ref": "familia#1"}, "resource": resource})
     };
-    let held_member = |restricted: bool| {
-        json!({"projection": null, "member": {"relationship": "PGRFTH", "sensitivity": [], "restricted": restricted}})
-    };
+    let held_member = |restricted: bool| json!({"projection": null, "member": {"relationship": "PGRFTH", "sensitivity": [], "restricted": restricted}});
     let mut ids = Vec::new();
     let mut docs = Vec::new();
     for (name, payload) in [
@@ -1241,7 +1239,11 @@ async fn test_a_restricted_relative_held_in_review_needs_read_sensitive() -> R {
                     .flatten()
                     .any(|item| item["id"] == json!(id));
                 let one = a.get("alex", &format!("/review/{id}")).await?.0;
-                assert_eq!(in_list, one == StatusCode::OK, "{grant:?}: list and item disagree on {i}");
+                assert_eq!(
+                    in_list,
+                    one == StatusCode::OK,
+                    "{grant:?}: list and item disagree on {i}"
+                );
                 if in_list {
                     listed.push(i);
                 }
@@ -1275,7 +1277,10 @@ async fn test_a_restricted_relative_held_in_review_needs_read_sensitive() -> R {
         sensitive(docs[2]).await?,
         "the document of a restricted held relative is not sensitive"
     );
-    assert!(!sensitive(docs[3]).await?, "control: the plain held relative's document");
+    assert!(
+        !sensitive(docs[3]).await?,
+        "control: the plain held relative's document"
+    );
     Ok(())
 }
 

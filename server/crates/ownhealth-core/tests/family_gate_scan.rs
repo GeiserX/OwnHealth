@@ -109,9 +109,7 @@ fn decode(literal: &str) -> String {
             .unwrap_or_default()
             .to_string();
     }
-    let body = literal
-        .get(1..literal.len().saturating_sub(1))
-        .unwrap_or_default();
+    let body = literal.get(1..literal.len().saturating_sub(1)).unwrap_or_default();
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
@@ -390,7 +388,11 @@ fn every_family_reader_goes_through_the_gate() {
     }
     assert!(files.len() > 50, "the scan found only {} files", files.len());
     let migrations = migrations();
-    assert!(migrations.len() > 50, "the scan found only {} migrations", migrations.len());
+    assert!(
+        migrations.len() > 50,
+        "the scan found only {} migrations",
+        migrations.len()
+    );
     let mut found = violations(&files);
     found.extend(migration_label_filters(&migrations));
     assert!(
@@ -452,10 +454,7 @@ fn the_scan_catches_a_label_check_in_any_file_about_relatives() {
     std::fs::write(&other, "fn g(o: &Obs) -> bool { o.sensitivity.is_empty() }\n").expect("probe file");
     let found = violations(&[shown, other]);
     std::fs::remove_dir_all(&dir).ok();
-    let lines: Vec<&str> = found
-        .iter()
-        .filter_map(|f| f.split(':').nth(1))
-        .collect();
+    let lines: Vec<&str> = found.iter().filter_map(|f| f.split(':').nth(1)).collect();
     assert_eq!(lines, ["2", "3", "4"], "{found:#?}");
 }
 
@@ -536,7 +535,10 @@ fn the_scan_catches_a_live_migration_that_filters_relatives_on_labels() {
                 and jsonb_array_length(r.payload->'member'->'sensitivity') > 0); -- not the end\n$$;\n";
     let view = "create view v as select m.id from family_member m where cardinality(m.sensitivity) = 0;\n";
     let migrations = |files: &[(&str, &str)]| -> Vec<(String, String)> {
-        files.iter().map(|(f, s)| ((*f).to_string(), (*s).to_string())).collect()
+        files
+            .iter()
+            .map(|(f, s)| ((*f).to_string(), (*s).to_string()))
+            .collect()
     };
     let found = migration_label_filters(&migrations(&[("1.sql", held), ("2.sql", view)]));
     assert_eq!(found.len(), 2, "{found:#?}");

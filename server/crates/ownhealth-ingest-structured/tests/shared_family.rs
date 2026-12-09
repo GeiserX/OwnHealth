@@ -1417,7 +1417,10 @@ async fn an_adoption_never_closes_a_cycle_in_the_pedigree() -> R {
             broken.push(format!("endpoint is parent: {endpoint_is_parent}: reason {reason:?}"));
         }
     }
-    assert!(broken.is_empty(), "an adoption closed a cycle in the pedigree: {broken:#?}");
+    assert!(
+        broken.is_empty(),
+        "an adoption closed a cycle in the pedigree: {broken:#?}"
+    );
     Ok(())
 }
 
@@ -2197,9 +2200,10 @@ async fn a_relative_of_another_patient_never_takes_the_files_identity() -> R {
         .bind(rel)
         .fetch_one(&mut *conn)
         .await?;
-        let asks = open_items(conn, doc).await?.into_iter().any(|i| {
-            i.profile_id == Some(lucia) && i.kind == intake::LINK && i.payload.to_string().contains(rel)
-        });
+        let asks = open_items(conn, doc)
+            .await?
+            .into_iter()
+            .any(|i| i.profile_id == Some(lucia) && i.kind == intake::LINK && i.payload.to_string().contains(rel));
         Ok(published > 0 || asks)
     }
 

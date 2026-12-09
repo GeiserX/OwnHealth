@@ -2914,7 +2914,11 @@ mod inherit_tests {
         let null_subject = composition(None, Some(Value::Null));
         let pipe = composition(None, Some(json!({"identifier": {"system": "a|b", "value": "c"}})));
         let cases: Vec<Case<'_>> = vec![
-            ("an identifier-only subject", vec![&lucia, &alex, &by_identifier], Some(1)),
+            (
+                "an identifier-only subject",
+                vec![&lucia, &alex, &by_identifier],
+                Some(1),
+            ),
             (
                 "the same Patient.id at two bases, read at the Composition's base",
                 vec![&p_one, &p_two, &by_reference],
@@ -2926,13 +2930,21 @@ mod inherit_tests {
                 Some(1),
             ),
             ("no Composition, two Patients", vec![&alex, &lucia], None),
-            ("a Composition with no subject, two Patients", vec![&alex, &lucia, &no_subject], None),
+            (
+                "a Composition with no subject, two Patients",
+                vec![&alex, &lucia, &no_subject],
+                None,
+            ),
             ("a null subject, two Patients", vec![&alex, &lucia, &null_subject], None),
             ("a subject the file does not hold", vec![&lucia, &absent], None),
             ("a `|` inside a system", vec![&pipe_value, &pipe_system, &pipe], Some(1)),
             // controls: the only Patient of a file with no subject; no Patient at all
             ("no Composition, one Patient", vec![&alex], Some(0)),
-            ("a Composition with no subject, one Patient", vec![&no_subject, &lucia], Some(0)),
+            (
+                "a Composition with no subject, one Patient",
+                vec![&no_subject, &lucia],
+                Some(0),
+            ),
             ("no Patient", vec![&no_subject], None),
         ];
         for (shape, entries, want) in cases {
