@@ -448,8 +448,31 @@ pub async fn import_pull(
     import_pull_with_identity(conn, blobs, source_id, document_id, None).await
 }
 
-/// A SMART caller can supply its verified match after locking and checking the profile.
+/// A SMART caller can supply its verified match after locking and checking the profile. The pull runs
+/// in a transaction of its own: a savepoint under the caller's, a transaction under a bare connection,
+/// so a write that fails leaves nothing of the pull behind.
 pub(crate) async fn import_pull_with_identity(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    source_id: Uuid,
+    document_id: Uuid,
+    identity: Option<&str>,
+) -> Result<PullSummary> {
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    match import_pull_in(&mut tx, blobs, source_id, document_id, identity).await {
+        Ok(summary) => {
+            tx.commit().await?;
+            Ok(summary)
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            Err(e)
+        }
+    }
+}
+
+async fn import_pull_in(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     source_id: Uuid,

@@ -3039,3 +3039,60 @@ async fn an_unreadable_first_day_of_a_vendor_with_no_sync_time_starts_its_stalen
     );
     Ok(())
 }
+
+/// A pull locks the profile before its source, as a profile deletion does: while a profile writer
+/// holds the profile, the pull waits for it holding nothing of the source.
+#[tokio::test]
+async fn a_pull_locks_the_profile_before_its_source() -> anyhow::Result<()> {
+    let env = Env::new().await?;
+    let source = env.setup().await?;
+    let found = binding(&env.ctx.pool, source)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no binding for the source"))?;
+    let mut writer = env.ctx.pool.begin().await?;
+    let writer_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await?;
+    sqlx::query("select id from profile where id = $1 for update")
+        .bind(env.profile)
+        .execute(&mut *writer)
+        .await?;
+    let pool = env.ctx.pool.clone();
+    let pulling = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let cursor = found.cursor.clone();
+        let live = lock_live_binding(&mut tx, source, &found, cursor.as_ref())
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        tx.rollback().await?;
+        Ok::<_, anyhow::Error>(live)
+    });
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database()
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(writer_pid)
+            .fetch_one(&env.ctx.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await;
+    let mut probe = env.ctx.pool.begin().await?;
+    let source_free = sqlx::query("select id from source where id = $1 for update nowait")
+        .bind(source)
+        .execute(&mut *probe)
+        .await
+        .is_ok();
+    probe.rollback().await?;
+    writer.rollback().await?;
+    waited.map_err(|_| anyhow::anyhow!("the pull did not wait for the profile writer"))??;
+    assert!(source_free, "the pull held its source while it waited for the profile");
+    assert!(pulling.await??, "the binding is live once the writer is done");
+    Ok(())
+}

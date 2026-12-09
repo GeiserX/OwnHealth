@@ -698,7 +698,7 @@ fn care_correct(kind: &str, target: &serde_json::Value, fields: serde_json::Valu
 #[tokio::test]
 async fn sensitive_care_links_hide_proposals_and_prevent_review_acceptance() -> R {
     use ownhealth_core::access::{effective_permission, set_grant};
-    use ownhealth_core::review::lock_mcp_change;
+    use ownhealth_core::review::get_item;
 
     let w = world().await?;
     let owner = Principal::session(w.user("alex"), w.family.household_id);
@@ -767,7 +767,9 @@ async fn sensitive_care_links_hide_proposals_and_prevent_review_acceptance() -> 
         ];
         for (op, proposal) in proposals {
             let mut tx = w.db.pool.begin().await?;
-            let item = lock_mcp_change(&mut tx, proposal).await?;
+            let item = get_item(&mut tx, proposal)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing queued change"))?;
             if ownhealth_mcp::review_shown::visible(&item, &perm) {
                 disclosed.push(format!("{kind} {op} visible"));
             }
@@ -1289,7 +1291,7 @@ async fn propose_care_clearing_lab_link(w: &World, mcp: &Client) -> anyhow::Resu
 #[tokio::test]
 async fn review_queue_requires_live_access_to_care_plan_sources() -> R {
     use ownhealth_core::access::{effective_permission, set_grant};
-    use ownhealth_core::review::{MCP_CHANGE_KIND, lock_mcp_change};
+    use ownhealth_core::review::{MCP_CHANGE_KIND, get_item};
     use ownhealth_mcp::review_shown::{count_shown_by_kind, opens_document, visible};
 
     let w = world().await?;
@@ -1331,7 +1333,9 @@ async fn review_queue_requires_live_access_to_care_plan_sources() -> R {
     assert_eq!(lab_counts.get(MCP_CHANGE_KIND), Some(&2));
     for (proposal, link, linked_id) in proposals {
         let mut tx = w.db.pool.begin().await?;
-        let item = lock_mcp_change(&mut tx, proposal).await?;
+        let item = get_item(&mut tx, proposal)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued change"))?;
         assert_eq!(item.payload["previous_fields"][link], json!(linked_id));
         assert!(visible(&item, &full) && opens_document(&mut tx, &item, &full).await?);
         assert!(!(visible(&item, &limited) && opens_document(&mut tx, &item, &limited).await?));
@@ -1345,7 +1349,9 @@ async fn review_queue_requires_live_access_to_care_plan_sources() -> R {
         .await?;
     for (proposal, link, _) in propose_care_clearing_lab_link(&w, &records_only).await? {
         let mut tx = w.db.pool.begin().await?;
-        let item = lock_mcp_change(&mut tx, proposal).await?;
+        let item = get_item(&mut tx, proposal)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing queued change"))?;
         assert!(item.payload["previous_fields"].get(link).is_none());
         assert_eq!(item.payload["sensitive"], false);
         assert!(visible(&item, &lab_reader) && opens_document(&mut tx, &item, &lab_reader).await?);
@@ -1716,7 +1722,7 @@ async fn protect_source(conn: &mut sqlx::PgConnection, profile: Uuid, source: &S
 #[tokio::test]
 async fn source_hidden_links_are_omitted_refused_and_require_sensitive_review() -> R {
     use ownhealth_core::access::{effective_permission, set_grant};
-    use ownhealth_core::review::lock_mcp_change;
+    use ownhealth_core::review::get_item;
 
     let w = world().await?;
     let pid = w.pid("alex");
@@ -1799,7 +1805,9 @@ async fn source_hidden_links_are_omitted_refused_and_require_sensitive_review() 
         let inherited = proposed_id(&limited, care_correct(kind, &target, unrelated_patch(kind))).await?;
         for (operation, proposal) in [("add", privileged_add), ("inherited correction", inherited)] {
             let mut tx = w.db.pool.begin().await?;
-            let item = lock_mcp_change(&mut tx, proposal).await?;
+            let item = get_item(&mut tx, proposal)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing queued change"))?;
             if ownhealth_mcp::review_shown::visible(&item, &reviewer_perm) {
                 failures.push(format!("{kind} {operation}: proposal visible to limited reviewer"));
             }

@@ -32,7 +32,9 @@ use ownhealth_core::access::get_profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
+use ownhealth_core::lock_set::{LockSet, RowMode};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
+use ownhealth_core::review_locks;
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -437,8 +439,12 @@ pub(crate) async fn import_apple_health_for_profile(
     if let Some(done) = flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
         if queued_profile.is_some() {
             ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
+            LockSet::new()
+                .document(document_id, RowMode::Update)
+                .acquire(&mut *conn)
+                .await?;
             let current: Option<Value> = sqlx::query_scalar(
-                "select flags from document where id = $1 and profile_id = $2 and status = 'active' for update",
+                "select flags from document where id = $1 and profile_id = $2 and status = 'active'",
             )
             .bind(document_id)
             .bind(profile_id)
@@ -474,8 +480,9 @@ pub(crate) async fn import_apple_health_for_profile(
 }
 
 /// Apply a pre-parsed Apple Health export after the caller has acquired `profile_id`'s lock.
-/// Re-reads and locks the document row so a concurrent retraction, move, or duplicate import
-/// stops cleanly before writing.
+/// Locks the ECG files the import will file, the documents the profile holds for them and the export's
+/// row in the lock order, then reads the row again, so a concurrent retraction, move, or duplicate
+/// import stops cleanly before writing, and filing an ECG waits for no lock while the row is held.
 pub(crate) async fn import_apple_health_parsed(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -483,8 +490,12 @@ pub(crate) async fn import_apple_health_parsed(
     locked_profile_id: Uuid,
     mut parsed: ParsedExport,
 ) -> Result<ImportSummary> {
+    let ecg_files = ecg_hashes(&parsed).await?;
+    if !review_locks::lock_export_with_files(&mut *conn, document_id, locked_profile_id, &ecg_files).await? {
+        return Ok(not_assigned_or_retracted(document_id));
+    }
     let locked: Option<(Option<Uuid>, Uuid, String, String, Value)> = sqlx::query_as(
-        "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags          from document where id = $1 for update",
+        "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags from document where id = $1",
     )
     .bind(document_id)
     .fetch_optional(&mut *conn)
@@ -694,6 +705,24 @@ async fn commit_samples(conn: &mut PgConnection, profile_id: Uuid, document_id: 
 }
 
 // ---------------------------------------------------------- clinical, ECG ----
+
+/// The SHA-256 of each spooled ECG CSV, as the blob store names the file `store_ecg` puts.
+async fn ecg_hashes(parsed: &ParsedExport) -> Result<Vec<String>> {
+    use sha2::Digest as _;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    if parsed.ecgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut spool = tokio::fs::File::open(parsed.ecg_file.path()).await?;
+    let mut hashes = Vec::with_capacity(parsed.ecgs.len());
+    for (_, offset, len) in &parsed.ecgs {
+        let mut data = vec![0; *len];
+        spool.seek(std::io::SeekFrom::Start(*offset)).await?;
+        spool.read_exact(&mut data).await?;
+        hashes.push(hex::encode(sha2::Sha256::digest(&data)));
+    }
+    Ok(hashes)
+}
 
 /// One ECG CSV as its own document, owned by the export that brought it (`flags.parent_document`),
 /// so retracting or moving the export takes it along. An ECG document that already existed on its

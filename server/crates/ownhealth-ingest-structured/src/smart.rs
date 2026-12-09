@@ -45,6 +45,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::connector_oauth::{self as oauth, OAuthError, SourceHttp};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::jobs::{JobContext, JobError};
+use ownhealth_core::lock_set::RowMode;
 use ownhealth_core::net::{Egress, Fetched, NetError};
 use ownhealth_core::secrets::{SecretBox, SecretString};
 use ownhealth_core::sources::{RunOutcome, RunProblem, Source};
@@ -810,7 +811,7 @@ fn bundle(base: &str, entries: Vec<(Option<String>, Value)>) -> (Vec<u8>, i64) {
     (serde_json::to_vec(&doc).unwrap_or_default(), repeated)
 }
 
-/// Why this run must import nothing now: the source row as it is (locked `for share` inside the
+/// Why this run must import nothing now: the source row as it is (locked `for share`, after its profile, inside the
 /// import transaction, so a disconnect waits for the import or the import sees it), or `None` when it
 /// is still the connection the run started with.
 async fn changed(conn: &mut PgConnection, source: &Source, patient: &str) -> Result<Option<&'static str>, JobError> {
@@ -825,7 +826,7 @@ async fn changed(conn: &mut PgConnection, source: &Source, patient: &str) -> Res
 
     let row: Option<LockedSource> = sqlx::query_as(
         "select enabled, reconsent_needed_at is not null as reconsent_needed, profile_id, \
-         config->>'patient' as patient, oauth_grant_id from source where id = $1 for share",
+         config->>'patient' as patient, oauth_grant_id from source where id = $1",
     )
     .bind(source.id)
     .fetch_optional(conn)
@@ -1076,12 +1077,22 @@ pub async fn pull_with(
         .bind(format!("source.pull:{}", source.id))
         .execute(&mut *tx)
         .await?;
+    // The profile before the source, as profile deletion takes them: the identity check below reads it
+    // for writing, and the document filed next holds it.
+    ownhealth_core::review_locks::lock_connector_source(
+        &mut tx,
+        profile_id,
+        RowMode::NoKeyUpdate,
+        source.id,
+        RowMode::Share,
+    )
+    .await?;
     if let Some(stop) = changed(&mut tx, source, &patient).await? {
         tx.rollback().await?;
         return Err(JobError::permanent(stop));
     }
     let current: Option<(String, Option<NaiveDate>)> =
-        sqlx::query_as("select display_name, birth_date from profile where id = $1 for no key update")
+        sqlx::query_as("select display_name, birth_date from profile where id = $1")
             .bind(profile_id)
             .fetch_optional(&mut *tx)
             .await?;

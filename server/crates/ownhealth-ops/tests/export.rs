@@ -583,8 +583,12 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
     let blobs = BlobStore::new(dir.path())?;
     let mut tx = db.pool.begin().await?;
     let family = create_rivera_family(&mut tx, "Rivera (note quote export)").await?;
+    tx.commit().await?;
     let mut alex_quotes = Vec::new();
+    // One transaction per person, as their requests run: filing Sam's report after Alex's note locked
+    // Alex's document would be out of the lock order.
     for name in ["alex", "sam"] {
+        let mut tx = db.pool.begin().await?;
         let profile_id = family.profile(name);
         let user = family.user(name);
         let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), profile_id).await?;
@@ -639,8 +643,8 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
             .await?;
             alex_quotes.extend(corrected.quotes);
         }
+        tx.commit().await?;
     }
-    tx.commit().await?;
 
     let mut out = Cursor::new(Vec::new());
     let manifest = export_profile(

@@ -10,18 +10,24 @@ use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
-use crate::access::{Permission, Principal, live_mcp_principal, lock_own_permission, review_mcp_principal};
+use crate::access::{
+    Permission, Principal, effective_permission, live_mcp_principal, lock_own_permission, lock_profile_for_share,
+    review_mcp_principal, review_mcp_principal_hint,
+};
 use crate::audit::{AuditEvent, write_audit};
-use crate::blobs::{BlobOwner, BlobStore, create_spool};
-use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer};
-use crate::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
+use crate::blobs::{BlobOwner, BlobStore, create_locked_private, upload_holders};
+use crate::jobs::{EnqueueOptions, JobError, enqueue, register_handler};
+use crate::keys::{Dek, HEADER, RECORD, SealedReader, Sealer, Slot};
+use crate::review::{
+    ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItem, ReviewItemIn, create_item, shows_mcp_change,
+};
 use crate::{Error, Result};
 
-use super::{IntakePolicy, StoredFile, dispatch_upload_with_policy, file_opens, lock_blob};
+use super::{IntakePolicy, StoredFile, UploadKind, dispatch_classified_uploads, file_opens};
 
 pub const CHUNK_BYTES_MAX: usize = 512 * 1024;
 pub const FILE_BYTES_MAX: i64 = 4 * 1024 * 1024 * 1024;
@@ -32,6 +38,7 @@ pub const STAGED_BYTES_PER_HOUSEHOLD: i64 = 12 * 1024 * 1024 * 1024;
 
 pub const REVIEW_RECORD_KIND: &str = "inbox_import";
 pub const REF_TABLE: &str = "import_transfer";
+const CLEANUP_JOB: &str = "blobs.settle_reviewed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,7 +136,7 @@ pub struct BeginImport<'a> {
     pub timezone: Option<&'a str>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(PartialEq, sqlx::FromRow)]
 struct Transfer {
     id: Uuid,
     kind: String,
@@ -207,13 +214,18 @@ fn associated_data(id: Uuid, offset: Option<i64>) -> String {
     }
 }
 
-async fn profile_key(blobs: &BlobStore, profile_id: Uuid, create: bool) -> Result<Arc<Dek>> {
+async fn lookup_profile_key(blobs: &BlobStore, profile_id: Uuid, create: bool) -> Result<Option<Arc<Dek>>> {
     let keys = blobs
         .keyring()
         .ok_or_else(|| Error::Other(anyhow::anyhow!("Encrypted import staging needs a keyring")))?;
-    tokio::task::spawn_blocking(move || keys.dek(profile_id, create))
+    Ok(tokio::task::spawn_blocking(move || keys.dek(profile_id, create))
         .await
-        .map_err(|error| Error::Other(error.into()))??
+        .map_err(|error| Error::Other(error.into()))??)
+}
+
+async fn profile_key(blobs: &BlobStore, profile_id: Uuid, create: bool) -> Result<Arc<Dek>> {
+    lookup_profile_key(blobs, profile_id, create)
+        .await?
         .ok_or_else(|| Error::Other(anyhow::anyhow!("The import transfer profile key is unavailable")))
 }
 
@@ -430,8 +442,8 @@ pub async fn status(conn: &mut PgConnection, access: &TransferAccess, id: Uuid) 
     Ok(status)
 }
 
-/// Verify the file before creating a proposal. Approval must claim it and recheck the detected
-/// category under the same transaction as dispatch.
+/// Verify the file before creating a proposal. Approval verifies the submitted bytes again,
+/// then claims the proposal and confirms the transfer before dispatch.
 pub async fn queue(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -519,9 +531,56 @@ impl Drop for SniffFile {
     }
 }
 
+#[cfg(feature = "testing")]
+mod filing_pause {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{LazyLock, Mutex};
+
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
+
+    type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+    static PAUSES: LazyLock<Mutex<HashMap<Uuid, Pause>>> = LazyLock::new(Mutex::default);
+
+    pub fn arm(profile: Uuid) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, arrival) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        if let Ok(mut pauses) = PAUSES.lock() {
+            pauses.insert(profile, (arrived, released));
+        }
+        (arrival, release)
+    }
+
+    pub(super) async fn wait(profile: Uuid) {
+        let pause = PAUSES.lock().ok().and_then(|mut pauses| pauses.remove(&profile));
+        if let Some((arrived, released)) = pause {
+            let _ = arrived.send(());
+            let _ = released.await;
+        }
+    }
+
+    static FAILS: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Mutex::default);
+
+    /// Make the next file preparation for `profile` fail with an I/O error after its pause.
+    pub fn fail(profile: Uuid) {
+        if let Ok(mut fails) = FAILS.lock() {
+            fails.insert(profile);
+        }
+    }
+
+    pub(super) fn failing(profile: Uuid) -> bool {
+        FAILS.lock().is_ok_and(|mut fails| fails.remove(&profile))
+    }
+}
+
+#[cfg(feature = "testing")]
+pub use filing_pause::{arm as pause_staged_filing, fail as fail_staged_filing};
+
 struct VerifiedFile {
     path: SniffFile,
     sha: [u8; 32],
+    publication: Publication,
+    file: tokio::fs::File,
 }
 
 impl VerifiedFile {
@@ -536,18 +595,81 @@ impl VerifiedFile {
         .map_err(|error| Error::Other(error.into()))?
         .map_err(Into::into)
     }
+}
 
-    async fn store(self, blobs: &BlobStore, key: Arc<Dek>, profile_id: Uuid) -> Result<()> {
-        let blobs = blobs.clone();
-        tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(&self.path.0)?;
-            let reader = SealedReader::open(file, &key, profile_id, &self.sha)?;
-            blobs.put_reader(BlobOwner::Profile(profile_id), reader)?;
-            Ok(())
-        })
-        .await
-        .map_err(|error| Error::Other(error.into()))?
+#[derive(Clone, Serialize, Deserialize)]
+struct Publication {
+    profile_id: Uuid,
+    sha: String,
+    seal: [u8; 32],
+    spool: Uuid,
+}
+
+impl Publication {
+    fn spool_path(blobs: &BlobStore, spool: Uuid) -> Result<PathBuf> {
+        Ok(blobs.staging_path(&format!("copy-import-transfer-{spool}"))?)
     }
+
+    // The database and filesystem commit separately. The job survives a lost request or a crash.
+    async fn reserve(&self, conn: &mut PgConnection, key: &Dek) -> Result<i64> {
+        let sealed = key.seal_value(&serde_json::to_vec(self)?, CLEANUP_JOB.as_bytes())?;
+        enqueue(
+            conn,
+            CLEANUP_JOB,
+            &json!({"profile_id": self.profile_id, "sealed": hex::encode(sealed)}),
+            EnqueueOptions {
+                run_after: Some(Utc::now() + chrono::Duration::minutes(1)),
+                ..EnqueueOptions::default()
+            },
+        )
+        .await?
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("Could not reserve staged blob cleanup")))
+    }
+
+    async fn settle(&self, conn: &mut PgConnection, blobs: &BlobStore) -> Result<bool> {
+        let mut tx = conn.begin().await?;
+        if !crate::lock_set::lock_blob_removal(&mut tx, self.profile_id, &self.sha, false).await? {
+            return Ok(false);
+        }
+        if Self::spool_path(blobs, self.spool)?.try_exists()? {
+            return Ok(false);
+        }
+        let (mine, _) = upload_holders(&mut tx, self.profile_id, &self.sha).await?;
+        self.finish(blobs, mine)?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    fn finish(&self, blobs: &BlobStore, keep: bool) -> Result<()> {
+        Ok(blobs.settle_reviewed(BlobOwner::Profile(self.profile_id), &self.sha, &self.seal, keep)?)
+    }
+}
+
+/// Register recovery for an approval that stopped between publishing its file and committing.
+pub fn register_cleanup() {
+    register_handler(CLEANUP_JOB, |ctx, job| {
+        Box::pin(async move {
+            let profile_id = job.uuid("profile_id")?;
+            let Some(key) = lookup_profile_key(&ctx.blobs, profile_id, false).await? else {
+                // The unkeyed blob sweep takes care of deleted profiles.
+                return Ok(None);
+            };
+            let sealed = job
+                .str("sealed")
+                .and_then(|sealed| hex::decode(sealed).ok())
+                .ok_or_else(|| JobError::permanent("Invalid reviewed upload cleanup payload"))?;
+            let decoded = key.open_value(&sealed, CLEANUP_JOB.as_bytes()).map_err(Error::from)?;
+            let publication: Publication = serde_json::from_slice(&decoded).map_err(Error::from)?;
+            let mut conn = ctx.pool.acquire().await?;
+            if !publication.settle(&mut conn, &ctx.blobs).await? {
+                return Err(JobError {
+                    waits: true,
+                    ..JobError::retry("A review or backup still holds the upload")
+                });
+            }
+            Ok(None)
+        })
+    });
 }
 
 /// A seekable, encrypted copy keeps the digest pass bounded and lets the dispatcher sniff ZIPs.
@@ -559,14 +681,11 @@ async fn verify(
     profile_id: Uuid,
     metadata: &Metadata,
 ) -> TransferResult<VerifiedFile> {
-    let path = SniffFile(
-        blobs
-            .staging_path(&format!("upload-transfer-sniff-{}", Uuid::new_v4()))
-            .map_err(Error::from)?,
-    );
-    let mut file = create_spool(&path.0).await.map_err(Error::from)?;
+    let spool = Uuid::new_v4();
+    let path = SniffFile(Publication::spool_path(blobs, spool)?);
+    let mut file = tokio::fs::File::from_std(create_locked_private(&path.0).map_err(Error::from)?);
     file.write_all(&[0; HEADER]).await.map_err(Error::from)?;
-    let mut sealer = Sealer::new(key, profile_id);
+    let mut sealer = Sealer::new(key, Slot::Profile(profile_id).id());
     let mut digest = Sha256::new();
     let mut record = zeroize::Zeroizing::new(Vec::with_capacity(RECORD));
     let mut position = 0;
@@ -606,11 +725,20 @@ async fn verify(
         return Err(TransferError::Checksum);
     }
     file.seek(SeekFrom::Start(0)).await.map_err(Error::from)?;
-    file.write_all(&sealer.header(&sha)).await.map_err(Error::from)?;
+    let header = sealer.header(&sha);
+    file.write_all(&header).await.map_err(Error::from)?;
     file.flush().await.map_err(Error::from)?;
-    drop(file);
-
-    Ok(VerifiedFile { path, sha })
+    Ok(VerifiedFile {
+        path,
+        sha,
+        publication: Publication {
+            profile_id,
+            sha: hex::encode(sha),
+            seal: Sha256::digest(header).into(),
+            spool,
+        },
+        file,
+    })
 }
 
 fn format_scope(format: &str, kind: ImportKind, permission: &Permission) -> Option<&'static str> {
@@ -625,19 +753,64 @@ fn unavailable() -> Error {
     Error::NotFound("No such review item.".into())
 }
 
-async fn own_permission(
+async fn approval_permission(
     conn: &mut PgConnection,
     principal: &Principal,
     profile: Uuid,
     denied: fn() -> Error,
+    lock: bool,
 ) -> Result<Permission> {
-    lock_own_permission(conn, principal, profile).await.map_err(|error| {
-        if matches!(error, Error::AccessDenied { .. }) {
-            denied()
-        } else {
-            error
-        }
-    })
+    let permission = if lock {
+        lock_own_permission(conn, principal, profile).await
+    } else {
+        effective_permission(conn, principal, profile).await
+    }
+    .map_err(|error| match error {
+        Error::AccessDenied { .. } => denied(),
+        other => other,
+    })?;
+    if !permission.has_ordinary_grant {
+        return Err(denied());
+    }
+    Ok(permission.own_only())
+}
+
+async fn reviewer_permission(
+    conn: &mut PgConnection,
+    reviewer: &Principal,
+    item: &ReviewItem,
+    lock: bool,
+) -> Result<Permission> {
+    let profile = item.profile_id.ok_or_else(unavailable)?;
+    let permission = approval_permission(conn, reviewer, profile, unavailable, lock).await?;
+    if reviewer.token_id.is_some()
+        || !permission.can("review")
+        || !permission.can("import")
+        || !shows_mcp_change(item, &permission)
+    {
+        return Err(unavailable());
+    }
+    Ok(permission)
+}
+
+async fn proposer_permission(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    profile: Uuid,
+    lock: bool,
+) -> Result<Permission> {
+    let token = item.proposed_by_token.ok_or_else(approval_conflict)?;
+    let proposer = if lock {
+        review_mcp_principal(conn, token).await
+    } else {
+        review_mcp_principal_hint(conn, token).await
+    }?
+    .ok_or_else(approval_conflict)?;
+    let permission = approval_permission(conn, &proposer, profile, approval_conflict, lock).await?;
+    if !permission.can("import") || !permission.has("write:propose") || !shows_mcp_change(item, &permission) {
+        return Err(approval_conflict());
+    }
+    Ok(permission)
 }
 
 fn approval_conflict() -> Error {
@@ -651,37 +824,270 @@ fn verify_error(error: TransferError) -> Error {
     }
 }
 
-/// Approve a typed import through the browser review transaction. A duplicate stays opaque in the
-/// review response, including when the matching document has since moved or become sensitive.
-pub async fn approve(
+async fn approval_transfer(conn: &mut PgConnection, item: &ReviewItem, lock: bool) -> Result<Option<Transfer>> {
+    let sql = if lock {
+        "select t.*, false as expired, 'open'::text as review_status from import_transfer t
+         where t.id = $1 and t.proposal_id = $2 and t.profile_id = $3 and t.token_id = $4 for update of t"
+    } else {
+        "select t.*, false as expired, 'open'::text as review_status from import_transfer t
+         where t.id = $1 and t.proposal_id = $2 and t.profile_id = $3 and t.token_id = $4"
+    };
+    Ok(sqlx::query_as(sql)
+        .bind(item.ref_id)
+        .bind(item.id)
+        .bind(item.profile_id)
+        .bind(item.proposed_by_token)
+        .fetch_optional(conn)
+        .await?)
+}
+
+struct VerifiedTransfer {
+    transfer: Transfer,
+    key: Arc<Dek>,
+    metadata: Metadata,
+    upload: VerifiedFile,
+    format: UploadKind,
+    cleanup_job: i64,
+}
+
+fn approval_format<'a>(
+    item: &'a ReviewItem,
+    transfer: &Transfer,
+    reviewer: &Permission,
+    proposer: &Permission,
+) -> Result<&'a str> {
+    let kind = ImportKind::parse(&transfer.kind)?;
+    let format = item
+        .payload
+        .pointer("/draft/fields/format")
+        .and_then(Value::as_str)
+        .ok_or_else(approval_conflict)?;
+    if ImportKind::for_format(format) != Some(kind)
+        || format_scope(format, kind, proposer).is_none()
+        || format_scope(format, kind, reviewer).is_none()
+    {
+        return Err(approval_conflict());
+    }
+    Ok(format)
+}
+
+async fn verify_for_approval(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    item: &ReviewItem,
+    reviewer: &Permission,
+    proposer: &Permission,
+) -> Result<VerifiedTransfer> {
+    let transfer = approval_transfer(conn, item, false)
+        .await?
+        .filter(|transfer| !transfer.metadata.is_empty())
+        .ok_or_else(approval_conflict)?;
+    let format = approval_format(item, &transfer, reviewer, proposer)?;
+    let profile_id = reviewer.profile.id;
+    let key = profile_key(blobs, profile_id, false).await?;
+    let metadata = transfer.metadata(&key)?;
+    let upload = verify(conn, blobs, &transfer, &key, profile_id, &metadata)
+        .await
+        .map_err(verify_error)?;
+    let sniffed = upload
+        .format(&key, profile_id, &metadata.filename)
+        .await
+        .map_err(verify_error)?;
+    if sniffed != format {
+        return Err(verify_error(TransferError::Unsupported));
+    }
+    #[cfg(feature = "testing")]
+    {
+        filing_pause::wait(profile_id).await;
+        if filing_pause::failing(profile_id) {
+            return Err(std::io::Error::other("injected file preparation failure").into());
+        }
+    }
+    upload.file.sync_all().await?;
+    let cleanup_job = upload.publication.reserve(conn, &key).await?;
+    Ok(VerifiedTransfer {
+        transfer,
+        key,
+        metadata,
+        upload,
+        format: sniffed,
+        cleanup_job,
+    })
+}
+
+/// One approval of a proposal verifies its upload at a time. Each verification spools a full copy
+/// of the upload, so queued requests wait here instead of spooling their own, and then read the
+/// proposal again: once the first approval commits they replay it. The turn is held until the
+/// decision is settled and is released when the request ends, also when it is cancelled.
+mod verifying {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+
+    use tokio::sync::{Mutex as Turn, OwnedMutexGuard};
+    use uuid::Uuid;
+
+    static TURNS: LazyLock<Mutex<HashMap<Uuid, Weak<Turn<()>>>>> = LazyLock::new(Mutex::default);
+
+    fn turn(proposal: Uuid) -> Arc<Turn<()>> {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(&proposal).and_then(Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(Turn::new(()));
+        turns.insert(proposal, Arc::downgrade(&turn));
+        turn
+    }
+
+    pub(super) async fn wait(proposal: Uuid) -> OwnedMutexGuard<()> {
+        turn(proposal).lock_owned().await
+    }
+
+    /// How many requests wait for the proposal's current verification to end.
+    #[cfg(feature = "testing")]
+    pub fn waiting(proposal: Uuid) -> usize {
+        let turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns
+            .get(&proposal)
+            .map_or(0, |turn| turn.strong_count().saturating_sub(1))
+    }
+}
+
+#[cfg(feature = "testing")]
+pub use verifying::waiting as approvals_waiting_to_verify;
+
+pub struct PreparedApproval {
+    item: ReviewItem,
+    verified: Result<Option<VerifiedTransfer>>,
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Check visibility and verify the submitted bytes on a connection outside the decision transaction.
+pub async fn prepare_approval(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     reviewer: &Principal,
-    proposal_id: Uuid,
+    item: &ReviewItem,
     edits: Option<&Value>,
-) -> Result<Vec<Uuid>> {
-    use crate::review::{get_item, lock_mcp_change, mark_mcp_change_accepted, shows_mcp_change};
-
-    let hint = get_item(conn, proposal_id).await?.ok_or_else(unavailable)?;
-    let profile_id = hint.profile_id.ok_or_else(unavailable)?;
-    let user_id = reviewer.user_id.ok_or_else(unavailable)?;
-    // Profile deletion takes the profile before deleting its proposals.
-    let reviewer_permission = own_permission(conn, reviewer, profile_id, unavailable).await?;
-    let item = lock_mcp_change(conn, proposal_id).await?;
-    if reviewer.token_id.is_some()
-        || item.profile_id != Some(profile_id)
-        || item.ref_table.as_deref() != Some(REF_TABLE)
-        || !reviewer_permission.can("review")
-        || !reviewer_permission.can("import")
-        || !shows_mcp_change(&item, &reviewer_permission)
-    {
+) -> Result<PreparedApproval> {
+    if item.kind != MCP_CHANGE_KIND || item.ref_table.as_deref() != Some(REF_TABLE) {
         return Err(unavailable());
     }
+    let reviewer = reviewer_permission(conn, reviewer, item, false).await?;
     if edits.is_some_and(|edits| edits.as_object().is_none_or(|fields| !fields.is_empty())) {
         return Err(Error::Invalid(
             "A staged upload cannot be edited during approval.".into(),
         ));
     }
+    let (turn, item) = if item.status == "open" {
+        let turn = verifying::wait(item.id).await;
+        // Read the proposal again: an approval that held the turn may have decided it.
+        let current = crate::review::get_item(conn, item.id)
+            .await?
+            .filter(|current| current.kind == MCP_CHANGE_KIND && current.ref_table.as_deref() == Some(REF_TABLE))
+            .ok_or_else(unavailable)?;
+        (Some(turn), current)
+    } else {
+        (None, item.clone())
+    };
+    let verified = match item.status.as_str() {
+        "accepted" => Ok(None),
+        // Any refusal here, the proposer's lost access too, waits for the locked proposal in
+        // `approve_locked`: an approval that committed meanwhile makes this request its replay.
+        "open" => match proposer_permission(conn, &item, reviewer.profile.id, false).await {
+            // A concurrent decision may clear the bytes or delete the profile key.
+            Ok(proposer) => verify_for_approval(conn, blobs, &item, &reviewer, &proposer)
+                .await
+                .map(Some),
+            Err(error) => Err(error),
+        },
+        _ => return Err(Error::Review("This proposal is no longer open.".into())),
+    };
+    Ok(PreparedApproval { item, verified, turn })
+}
+
+/// Apply a prepared import in the browser review transaction. A duplicate stays opaque in the
+/// review response, including when the matching document has since moved or become sensitive.
+pub async fn approve(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    reviewer: &Principal,
+    mut prepared: PreparedApproval,
+) -> Result<Vec<Uuid>> {
+    // Keep this request's verification turn until its upload is settled, after the decision.
+    let _turn = prepared.turn.take();
+    let cleanup = prepared
+        .verified
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|verified| (verified.cleanup_job, verified.upload.publication.clone()));
+    let mut tx = conn.begin().await?;
+    let decision = approve_locked(&mut tx, blobs, reviewer, prepared).await;
+    let result = match decision {
+        Ok(ids) => tx.commit().await.map(|()| ids),
+        Err(error) => {
+            tx.rollback().await?;
+            if let Some((job, publication)) = cleanup {
+                settle_after_decision(conn, blobs, job, publication, false).await;
+            }
+            return Err(error);
+        }
+    };
+    if let Some((job, publication)) = cleanup {
+        settle_after_decision(conn, blobs, job, publication, result.is_ok()).await;
+    }
+    result.map_err(Into::into)
+}
+
+async fn settle_after_decision(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    job: i64,
+    publication: Publication,
+    committed: bool,
+) {
+    let result = async {
+        let settled = if committed {
+            publication.finish(blobs, true)?;
+            true
+        } else {
+            // A lost COMMIT response is ambiguous. Consult committed holders under the blob lock.
+            publication.settle(conn, blobs).await?
+        };
+        if settled {
+            sqlx::query("delete from job where id = $1 and state = 'queued'")
+                .bind(job)
+                .execute(conn)
+                .await?;
+        }
+        Ok::<_, Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "Reviewed upload cleanup will be retried by its job");
+    }
+}
+
+async fn approve_locked(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    reviewer: &Principal,
+    prepared: PreparedApproval,
+) -> Result<Vec<Uuid>> {
+    use crate::review::mark_mcp_change_accepted;
+    use crate::review_locks::{
+        lock_mcp_change_after_dependencies, lock_mcp_import_after_dependencies, lock_upload_duplicate,
+    };
+
+    let PreparedApproval { item, verified, .. } = prepared;
+    let profile_id = item.profile_id.ok_or_else(unavailable)?;
+    let user_id = reviewer.user_id.ok_or_else(unavailable)?;
+    if !lock_profile_for_share(conn, profile_id).await? {
+        return Err(unavailable());
+    }
+    let reviewer_permission = reviewer_permission(conn, reviewer, &item, true).await?;
+    let proposal_id = item.id;
     let event = |action| {
         let mut event = AuditEvent::new("user", "ui", action);
         event.actor_id = Some(user_id);
@@ -691,68 +1097,53 @@ pub async fn approve(
         event.resource_ids = Some(vec![proposal_id.to_string()]);
         event
     };
+    let verified = match verified {
+        Ok(None) => {
+            lock_mcp_change_after_dependencies(conn, &item).await?;
+            write_audit(conn, &event("mcp_change_accept_replay")).await?;
+            return Ok(Vec::new());
+        }
+        Ok(Some(verified)) => Ok(verified),
+        Err(error) => Err(error),
+    };
+    // A conflict here waits for the locked proposal: an approval that committed meanwhile makes this
+    // request a replay, which needs no proposer permission. Only filing the upload needs it.
+    let proposer_permission = match proposer_permission(conn, &item, profile_id, true).await {
+        Ok(permission) => Ok(permission),
+        Err(error @ Error::Review(_)) => Err(error),
+        Err(error) => return Err(error),
+    };
+    // Lock the blob and any duplicate before the proposal. Rejection locks the proposal
+    // before its trigger clears the transfer, so the transfer row must come last.
+    let prepared = match (verified, proposer_permission) {
+        (Ok(verified), Ok(proposer)) => {
+            let sha = verified.upload.publication.sha.clone();
+            let existing = lock_upload_duplicate(conn, profile_id, &verified.upload.sha, &sha).await?;
+            Ok((verified, proposer, sha, existing))
+        }
+        // Any verification error, an I/O error too, waits for the proposal's status: an approval that
+        // committed meanwhile settled the upload, and this request is its replay.
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+    };
+    let item = lock_mcp_import_after_dependencies(conn, &item).await?;
+    // A concurrent acceptance may already have cleared the transfer or its chunks.
     if item.status == "accepted" {
         write_audit(conn, &event("mcp_change_accept_replay")).await?;
         return Ok(Vec::new());
     }
-    if item.status != "open" {
-        return Err(Error::Review("This proposal is no longer open.".into()));
-    }
-    let token_id = item.proposed_by_token.ok_or_else(approval_conflict)?;
-    let proposer = review_mcp_principal(conn, token_id)
-        .await?
-        .ok_or_else(approval_conflict)?;
-    let proposer_permission = own_permission(conn, &proposer, profile_id, approval_conflict).await?;
-    if !proposer_permission.can("import")
-        || !proposer_permission.has("write:propose")
-        || !shows_mcp_change(&item, &proposer_permission)
-    {
+    let (verified, proposer_permission, sha, existing) = prepared?;
+    let VerifiedTransfer {
+        transfer,
+        key,
+        metadata,
+        upload,
+        format,
+        ..
+    } = verified;
+    if approval_transfer(conn, &item, true).await?.as_ref() != Some(&transfer) {
         return Err(approval_conflict());
     }
-    let transfer = sqlx::query_as::<_, Transfer>(
-        "select t.*, false as expired, 'open'::text as review_status from import_transfer t
-         where t.id = $1 and t.proposal_id = $2 and t.profile_id = $3 and t.token_id = $4 for update",
-    )
-    .bind(item.ref_id)
-    .bind(proposal_id)
-    .bind(profile_id)
-    .bind(token_id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or_else(approval_conflict)?;
-    let kind = ImportKind::parse(&transfer.kind)?;
-    let format = item
-        .payload
-        .pointer("/draft/fields/format")
-        .and_then(Value::as_str)
-        .ok_or_else(approval_conflict)?;
-    if ImportKind::for_format(format) != Some(kind)
-        || format_scope(format, kind, &proposer_permission).is_none()
-        || format_scope(format, kind, &reviewer_permission).is_none()
-    {
-        return Err(approval_conflict());
-    }
-    let key = profile_key(blobs, profile_id, false).await?;
-    let metadata = transfer.metadata(&key)?;
-    let upload = verify(conn, blobs, &transfer, &key, profile_id, &metadata)
-        .await
-        .map_err(verify_error)?;
-    if upload
-        .format(&key, profile_id, &metadata.filename)
-        .await
-        .map_err(verify_error)?
-        != format
-    {
-        return Err(verify_error(TransferError::Unsupported));
-    }
-    let sha = hex::encode(upload.sha);
-    lock_blob(conn, profile_id, &sha, true).await?;
-    let existing: Option<Uuid> =
-        sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2 for update")
-            .bind(profile_id)
-            .bind(&upload.sha[..])
-            .fetch_optional(&mut *conn)
-            .await?;
+    approval_format(&item, &transfer, &reviewer_permission, &proposer_permission)?;
     let visible = match existing {
         Some(id) => {
             file_opens(conn, &proposer_permission, id).await? && file_opens(conn, &reviewer_permission, id).await?
@@ -760,18 +1151,16 @@ pub async fn approve(
         None => true,
     };
     let (document_id, job_id) = if visible {
-        upload.store(blobs, key, profile_id).await?;
         let stored = StoredFile {
             filename: metadata.filename,
             sha256: sha,
             size: transfer.expected_bytes,
         };
-        let dispatched = dispatch_upload_with_policy(
+        let dispatched = dispatch_classified_uploads(
             conn,
-            blobs,
             reviewer_permission.profile.household_id,
             profile_id,
-            &[stored],
+            &[(&stored, format)],
             metadata.timezone.as_deref(),
             IntakePolicy::Reviewed { existing },
         )
@@ -811,6 +1200,10 @@ pub async fn approve(
             .collect(),
     );
     write_audit(conn, &applied).await?;
+    if visible {
+        // Publish only after every decision write. The job for this exact spool is already durable.
+        blobs.land_reviewed(&upload.path.0, Slot::Profile(profile_id), &key, &upload.sha)?;
+    }
     Ok(Vec::new())
 }
 

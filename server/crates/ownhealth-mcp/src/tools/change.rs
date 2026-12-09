@@ -1,5 +1,7 @@
 //! Reviewed MCP changes. Domain providers validate and apply on the caller's transaction.
 
+use std::collections::BTreeSet;
+
 use futures::future::BoxFuture;
 use ownhealth_core::access::{Permission, Principal};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange, ReviewItem};
@@ -21,6 +23,7 @@ pub struct ReviewContext<'a> {
     pub reviewer: &'a Principal,
     pub reviewer_permission: &'a Permission,
     pub proposal_id: Uuid,
+    pub(super) locked_documents: &'a BTreeSet<Uuid>,
 }
 
 pub type AuthorizeChange =
@@ -567,29 +570,18 @@ pub async fn accept_queued(
     edits: Option<&Value>,
 ) -> ToolResult<Vec<Uuid>> {
     use ownhealth_core::access::{lock_own_permission, review_mcp_principal};
-    use ownhealth_core::review::{lock_mcp_change, mark_mcp_change_accepted, shows_mcp_change};
+    use ownhealth_core::review::{mark_mcp_change_accepted, shows_mcp_change};
+    use ownhealth_core::review_locks::{
+        lock_mcp_change_after_dependencies, lock_mcp_change_documents, lock_mcp_change_profile,
+    };
 
     use crate::v2_contract as v2;
     if edits.is_some_and(|edits| edits.as_object().is_none_or(|map| !map.is_empty())) {
         return Err(v2::bad_input().into());
     }
-    // Lock the profile in the mode mutations need before locking the proposal row, matching
-    // delete_profile (profile -> review_item) so concurrent approvals and profile deletion never deadlock.
-    let profile_id: Option<Uuid> = sqlx::query_scalar("select profile_id from review_item where id = $1 and kind = $2")
-        .bind(item_id)
-        .bind(ownhealth_core::review::MCP_CHANGE_KIND)
-        .fetch_optional(&mut *conn)
+    let item = lock_mcp_change_profile(conn, item_id)
         .await?
         .ok_or_else(|| ownhealth_core::Error::NotFound("No such proposal.".into()))?;
-    let profile_id = profile_id.ok_or_else(unknown)?;
-    let profile_exists: Option<Uuid> = sqlx::query_scalar("select id from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if profile_exists.is_none() {
-        return Err(ownhealth_core::Error::NotFound("No such proposal.".into()).into());
-    }
-    let item = lock_mcp_change(&mut *conn, item_id).await?;
     let profile_id = item.profile_id.ok_or_else(unknown)?;
     let user_id = reviewer.user_id.ok_or_else(v2::scope_missing)?;
     let permission = lock_own_permission(&mut *conn, reviewer, profile_id)
@@ -618,6 +610,7 @@ pub async fn accept_queued(
         e
     };
     if item.status == "accepted" {
+        lock_mcp_change_after_dependencies(conn, &item).await?;
         ownhealth_core::audit::write_audit(conn, &event("mcp_change_accept_replay")).await?;
         return Ok(item.result_ids.unwrap_or_default());
     }
@@ -663,11 +656,15 @@ pub async fn accept_queued(
     {
         return Err(v2::scope_missing().into());
     }
+    let locked_documents = super::records::label_documents_for_approval(conn, &proposer_context, &change.draft).await?;
+    lock_mcp_change_documents(conn, profile_id, &locked_documents).await?;
+    let item = lock_mcp_change_after_dependencies(conn, &item).await?;
     let review_context = ReviewContext {
         proposer: proposer_context,
         reviewer,
         reviewer_permission: &permission,
         proposal_id: item_id,
+        locked_documents: &locked_documents,
     };
     let result = (domain.apply)(&mut *conn, &review_context, &change).await?;
     mark_mcp_change_accepted(&mut *conn, &item, user_id, &result.ids).await?;

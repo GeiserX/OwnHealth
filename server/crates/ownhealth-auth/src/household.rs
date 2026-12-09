@@ -14,10 +14,13 @@ use ownhealth_core::access::{
     set_grant,
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
-use ownhealth_core::blobs::{BlobOwner, BlobStore, removal_lock, sha256_hex_to_bytes};
-use ownhealth_core::documents::{DROP_MOVED_JOB, Moved, lock_blob};
+use ownhealth_core::blobs::{
+    BlobOwner, BlobStore, REMOVE_UPLOAD_JOB, removal_lock, remove_unheld_upload, sha256_hex_to_bytes,
+};
+use ownhealth_core::documents::{DROP_MOVED_JOB, Moved};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
 use ownhealth_core::keys;
+use ownhealth_core::lock_set::lock_blob_removal;
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -802,10 +805,10 @@ async fn profile_blobs(conn: &mut PgConnection, profile_id: Uuid) -> Result<BTre
 /// Once a document's move committed: the copies of its files stored for the profile it left, unless
 /// a row of that profile still names the same bytes. A copy left behind would stay readable under the
 /// old profile's key after the new profile is deleted. Each check and removal holds the lock an upload
-/// of the same bytes to that profile takes (`documents::lock_blob`), so an upload in flight keeps its
-/// file. Each removal waits while a backup copies the files (`blobs::removal_lock`): the backup's
-/// snapshot may still show the document under the profile it left. Returns how many files went. The
-/// move queues this as [`DROP_MOVED_JOB`].
+/// of the same bytes to that profile takes, so an upload in flight keeps its file. Each removal waits
+/// while a backup copies the files, taking that copy lock before the blob lock
+/// (`lock_set::lock_blob_removal`): the backup's snapshot may still show the document under the
+/// profile it left. Returns how many files went. The move queues this as [`DROP_MOVED_JOB`].
 pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved: Moved) -> Result<usize> {
     let profile_id = match moved.from {
         BlobOwner::Profile(p) => p,
@@ -826,8 +829,7 @@ pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved
     let mut gone = 0;
     for sha in &moved.shas {
         let mut tx = conn.begin().await?;
-        removal_lock(&mut tx, true).await?;
-        lock_blob(&mut tx, profile_id, sha, false).await?;
+        lock_blob_removal(&mut tx, profile_id, sha, true).await?;
         if !held_by(&mut tx, profile_id, sha).await? && blobs.drop_sealed(moved.from, sha)? {
             gone += 1;
         }
@@ -1259,9 +1261,36 @@ async fn drop_moved_job(ctx: JobContext, job: Job) -> HandlerResult {
     }
 }
 
+/// [`REMOVE_UPLOAD_JOB`]: a duplicate arrival's copy that a backup kept from going. A failure waits for
+/// the next attempt; the removal checks the holders again each time.
+async fn remove_upload_job(ctx: JobContext, job: Job) -> HandlerResult {
+    let profile = job.uuid("profile_id")?;
+    let Some(sha) = job.str("blob").filter(|s| !s.is_empty()).map(str::to_string) else {
+        return Err(JobError::permanent("the job names no file"));
+    };
+    let mut conn = ctx.pool.acquire().await?;
+    // a transaction that holds nothing else, so it may wait while a backup copies the files
+    let removed = async {
+        let mut tx = conn.begin().await?;
+        remove_unheld_upload(&mut tx, &ctx.blobs, profile, &sha).await?;
+        tx.commit().await?;
+        Ok::<_, Error>(())
+    }
+    .await;
+    match removed {
+        Ok(()) => Ok(Some(json!({"removed": true}))),
+        Err(e) => {
+            tracing::warn!(error = %e, "removing a duplicate upload's copy failed");
+            Err(JobError::retry("a duplicate upload's copy could not be removed yet"))
+        }
+    }
+}
+
 pub fn register() {
+    ownhealth_core::documents::import_transfer::register_cleanup();
     register_handler(UNLINK_JOB, |ctx, job| Box::pin(unlink_job(ctx, job)));
     register_handler(DROP_MOVED_JOB, |ctx, job| Box::pin(drop_moved_job(ctx, job)));
+    register_handler(REMOVE_UPLOAD_JOB, |ctx, job| Box::pin(remove_upload_job(ctx, job)));
 }
 
 /// Slugs of profiles nobody else could manage once this login closes (no other owner or guardian;

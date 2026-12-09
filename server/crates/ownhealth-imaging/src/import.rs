@@ -43,7 +43,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use futures::future::BoxFuture;
 use ownhealth_core::blobs::{BlobOwner, BlobReader, BlobStore};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{NewDocument, create_document_on_locked_profile};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue};
 use ownhealth_core::orthanc::lock_study;
 use ownhealth_core::provenance::{SrcIn, create_src};
@@ -981,21 +981,27 @@ async fn import_study(
     let mut tx = ctx.pool.begin().await?;
     lock_study(&mut tx, uid).await?;
     recover_posts(&mut tx, journal, &ctx.pool, orthanc, uid).await?;
-    // Profile deletion removes the import before the study. Keep that order and keep the
-    // import alive until the study transaction ends.
-    let active: Option<Uuid> = sqlx::query_scalar("select id from imaging_import where id = $1 for key share")
-        .bind(import.id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if active.is_none() {
+    if !ownhealth_core::review_locks::lock_imaging_import_for_job(&mut tx, import.id, import.profile_id).await? {
         return Ok(Outcome::Retracted);
     }
     if complete_cleanup(&mut tx, orthanc, import.id, uid).await? {
         return hold(tx, import, profile, uid, study, reason::UID_CONFLICT).await;
     }
+    // The study row after the import's, in the lock order. A study's UID never changes, so the row the
+    // lookup finds is the one the read below sees, or that row is gone.
+    let study_id: Option<Uuid> = sqlx::query_scalar("select id from imaging_study where study_instance_uid = $1")
+        .bind(uid)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(id) = study_id {
+        ownhealth_core::lock_set::LockSet::new()
+            .study(id)
+            .acquire(&mut tx)
+            .await?;
+    }
     let record: Option<RecordRow> = sqlx::query_as(
         "select profile_id, status, orthanc_id, study_date, description, report_document_id, fhir \
-         from imaging_study where study_instance_uid = $1 for update",
+         from imaging_study where study_instance_uid = $1",
     )
     .bind(uid)
     .fetch_optional(&mut *tx)
@@ -1295,7 +1301,7 @@ async fn record_report(
 ) -> Result<Uuid, JobError> {
     let size = i64::try_from(size).unwrap_or(i64::MAX);
     let name = report_name(study);
-    let r = create_document(
+    let r = create_document_on_locked_profile(
         &mut *conn,
         &NewDocument {
             filename: Some(&name),
@@ -1524,13 +1530,11 @@ pub async fn accept(
     ) else {
         return Err(Error::Review("this item names no upload and study".into()));
     };
-    // A shared lock: the removal of the upload (crate::remove) waits for this accept, or this accept
-    // sees the upload gone.
-    let upload: Option<Option<String>> =
-        sqlx::query_scalar("select filename from imaging_import where id = $1 for share")
-            .bind(import_id)
-            .fetch_optional(&mut *conn)
-            .await?;
+    // The decision already locked the upload, and removal may have won that lock first.
+    let upload: Option<Option<String>> = sqlx::query_scalar("select filename from imaging_import where id = $1")
+        .bind(import_id)
+        .fetch_optional(&mut *conn)
+        .await?;
     let Some(filename) = upload else {
         return Err(Error::Review(UPLOAD_REMOVED.into()));
     };

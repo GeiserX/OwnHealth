@@ -18,6 +18,7 @@ use ownhealth_core::records::{
     MedicationIn, RecordIn, RecordOptions, active_medications, add_record, get_record, supersede_record,
 };
 use ownhealth_core::review::{ReviewItem, ReviewItemIn, create_item, register_accept_handler};
+use ownhealth_core::review_locks::{lock_document_for_profile, lock_open_agent_proposal};
 use ownhealth_core::text::untrusted;
 use ownhealth_core::{Error, Result};
 use regex::Regex;
@@ -31,6 +32,8 @@ use crate::envelope::{ToolError, dumps, py_float};
 use crate::gate::{self, READ_SCOPES};
 use crate::limits::MAX_PROPOSAL_ROWS;
 use crate::services::ProposedRow;
+
+pub const PROPOSAL_SOURCE_MISMATCH: &str = "the proposal row cites a different document";
 
 const LIMITATION: &str = "Nothing is saved until a person confirms it in the review queue.";
 
@@ -590,6 +593,15 @@ async fn observations(call: &mut Call<'_>, p: &ObservationsPayload) -> ToolResul
     let g = call.gate()?;
     let pid = perm.profile.id;
     let mut doc = find_document(call, &p.doc_id).await?;
+    if let Some(found) = &doc {
+        // A move can finish while this call waits. Re-read the active document and its owner
+        // before resolving any rows and before the proposal acquires its review item lock.
+        doc = if lock_document_for_profile(call.conn, found.id, pid).await? {
+            find_document(call, &found.id.to_string()).await?
+        } else {
+            None
+        };
+    }
     if let Some(d) = &doc
         && (!perm.has("read:documents_text")
             || (!perm.may_read_sensitive("read:documents_text")
@@ -972,6 +984,15 @@ async fn agent_context(
     })
 }
 
+fn proposal_cap() -> super::Fail {
+    ToolError::fix(
+        "propose_cap",
+        "This token reached its proposals for today.",
+        "It resets at 00:00.",
+    )
+    .into()
+}
+
 pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     if !READ_SCOPES.iter().any(|s| call.has(s)) {
         return Err(ToolError::fix(
@@ -1007,23 +1028,22 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     let phash = hex::encode(Sha256::digest(
         dumps(&json!({"p": pid.to_string(), "k": kind, "x": dumped, "b": based_on})).as_bytes(),
     ));
-    let existing: Option<(Uuid, Option<Uuid>, Option<Value>)> = sqlx::query_as(
-        "select id, document_id, payload->'rows' from review_item \
-         where kind = 'agent_proposal' and proposed_by_token = $1 \
-         and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open' limit 1 for update",
-    )
-    .bind(call.principal.token_id)
-    .bind(&phash)
-    .bind(pid)
-    .fetch_optional(&mut *call.conn)
-    .await?;
-    if existing.is_none() && call.usage.proposals >= call.limits.proposals_per_day {
-        return Err(ToolError::fix(
-            "propose_cap",
-            "This token reached its proposals for today.",
-            "It resets at 00:00.",
+    if !ownhealth_core::access::lock_profile_for_share(call.conn, pid).await? {
+        return Err(Error::NotFound("No such profile.".into()).into());
+    }
+    if call.usage.proposals >= call.limits.proposals_per_day {
+        let has_duplicate: bool = sqlx::query_scalar(
+            "select exists (select 1 from review_item where kind = 'agent_proposal' and proposed_by_token = $1
+             and payload->>'payload_hash' = $2 and profile_id = $3 and status = 'open')",
         )
-        .into());
+        .bind(call.principal.token_id)
+        .bind(&phash)
+        .bind(pid)
+        .fetch_one(&mut *call.conn)
+        .await?;
+        if !has_duplicate {
+            return Err(proposal_cap());
+        }
     }
 
     let mut limitations = vec![json!(LIMITATION)];
@@ -1035,6 +1055,10 @@ pub async fn propose(call: &mut Call<'_>) -> ToolResult<Answer> {
     };
     limitations.extend(out.limitations.iter().map(|l| json!(l)));
 
+    let existing = lock_open_agent_proposal(call.conn, call.principal.token_id, &phash, pid).await?;
+    if existing.is_none() && call.usage.proposals >= call.limits.proposals_per_day {
+        return Err(proposal_cap());
+    }
     let mut counters = crate::limits::Usage::default();
     let unchanged = existing.as_ref().filter(|(_, document, rows)| {
         kind != "observations" || (*document == out.document_id && rows.as_ref() == out.stored.get("rows"))
@@ -1229,6 +1253,13 @@ pub async fn accept_proposal(
                 let Some(obs_v) = row.get("observation").filter(|o| crate::envelope::truthy(o)) else {
                     continue;
                 };
+                let source = obs_v
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok());
+                if source.is_some() && source != item.document_id {
+                    return Err(Error::Lifecycle(PROPOSAL_SOURCE_MISMATCH.into()));
+                }
                 if !keep.contains(&i) {
                     continue;
                 }

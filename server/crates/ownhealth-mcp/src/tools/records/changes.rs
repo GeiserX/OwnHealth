@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, FixedOffset, NaiveTime, TimeZone, Utc};
 use ownhealth_core::access::Permission;
 use ownhealth_core::observations::{
@@ -689,6 +691,37 @@ fn proposal_source(ctx: &ReviewContext<'_>) -> SrcIn {
     }
 }
 
+/// Resolve label references before locking the proposal. The apply path rechecks the set
+/// after locking the record it changes.
+pub(in crate::tools) async fn label_documents_for_approval(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext<'_>,
+    draft: &ChangeDraft,
+) -> ToolResult<BTreeSet<Uuid>> {
+    let mut documents = BTreeSet::new();
+    if draft.record_kind != "medication" {
+        return Ok(documents);
+    }
+    if let Some(document) = label_document(conn, ctx, draft).await? {
+        documents.insert(document);
+    } else if draft
+        .fields
+        .as_ref()
+        .and_then(|fields| fields.get("label_document_id"))
+        .is_some_and(Value::is_null)
+        && let Some(old) = target(conn, ctx, draft).await?
+    {
+        for (_, ids) in records::labels_of(conn, &[old.id()]).await? {
+            for document in ids {
+                if document_visible(conn, ctx.permission, document).await? {
+                    documents.insert(document);
+                }
+            }
+        }
+    }
+    Ok(documents)
+}
+
 async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpChange) -> ToolResult<AppliedChange> {
     let draft = &proposal.draft;
     let proposer = &ctx.proposer;
@@ -717,13 +750,12 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     {
         return Err(v2::scope_missing().into());
     }
-    if let Some(label) = auth.label {
-        ownhealth_core::documents::lock_owner(conn, label).await?;
-        if label_document(conn, proposer, draft).await? != Some(label)
-            || label_document(conn, &reviewer, draft).await? != reviewer_auth.label
-        {
-            return Err(unknown().into());
-        }
+    if let Some(label) = auth.label
+        && (!ctx.locked_documents.contains(&label)
+            || label_document(conn, proposer, draft).await? != Some(label)
+            || label_document(conn, &reviewer, draft).await? != reviewer_auth.label)
+    {
+        return Err(unknown().into());
     }
     let reason = draft.reason.as_deref().unwrap_or_default();
     let source = proposal_source(ctx);
@@ -794,7 +826,7 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
             if let Some(label) = auth.label {
                 records::add_label(conn, saved.id, label).await?;
             } else if fields.get("label_document_id").is_some_and(Value::is_null) {
-                clear_visible_labels(conn, proposer.permission, saved.id).await?;
+                clear_visible_labels(conn, proposer.permission, saved.id, ctx.locked_documents).await?;
             }
             saved
         }
@@ -806,27 +838,27 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     })
 }
 
-async fn clear_visible_labels(conn: &mut PgConnection, perm: &Permission, medication: Uuid) -> ToolResult<()> {
-    for (_, mut documents) in records::labels_of(conn, &[medication]).await? {
-        documents.sort_unstable();
+async fn clear_visible_labels(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    medication: Uuid,
+    locked_documents: &BTreeSet<Uuid>,
+) -> ToolResult<()> {
+    for (_, documents) in records::labels_of(conn, &[medication]).await? {
         for document in documents {
             if !document_visible(conn, perm, document).await? {
                 continue;
             }
-            // Keep visibility stable through the delete without blocking foreign-key checks
-            // while another correction copies links to the same document.
-            let active =
-                sqlx::query_scalar::<_, Uuid>("select id from document where id = $1 and status = 'active' for share")
-                    .bind(document)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            if active.is_some() && document_visible(conn, perm, document).await? {
-                sqlx::query("delete from medication_label where medication_id = $1 and document_id = $2")
-                    .bind(medication)
-                    .bind(document)
-                    .execute(&mut *conn)
-                    .await?;
+            if !locked_documents.contains(&document) {
+                return Err(
+                    ownhealth_core::Error::Lifecycle(ownhealth_core::review_locks::SOURCE_CHANGED.into()).into(),
+                );
             }
+            sqlx::query("delete from medication_label where medication_id = $1 and document_id = $2")
+                .bind(medication)
+                .bind(document)
+                .execute(&mut *conn)
+                .await?;
         }
     }
     Ok(())
