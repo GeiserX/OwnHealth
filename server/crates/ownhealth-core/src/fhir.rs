@@ -495,3 +495,49 @@ pub fn received_ucum(resource: Option<&Value>, loinc: Option<&str>) -> Option<St
         None
     }
 }
+
+#[cfg(test)]
+mod observation_export_tests {
+    use super::*;
+
+    fn lab(basis: Value) -> ObservationIn {
+        ObservationIn::from_json(json!({
+            "profile_id": "00000000-0000-0000-0000-000000000001",
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Creatinine",
+            "printed_value": "0.9",
+            "printed_unit": "mg/dL",
+            "unit_ucum": "mg/dL",
+            "value_num": "0.9",
+            "ref_low": "0.6",
+            "ref_high": "1.2",
+            "ref_basis": basis,
+            "alias_group": "creatinine",
+            "derivation_version": "test",
+            "effective_at": "2026-12-07T12:00:00+00:00",
+        }))
+        .expect("observation")
+    }
+
+    fn endpoint_units(o: &ObservationIn) -> (Value, Value) {
+        let r = observation(o, "current", EffectivePrecision::Unspecified);
+        let range = &r["referenceRange"][0];
+        (range["low"]["unit"].clone(), range["high"]["unit"].clone())
+    }
+
+    /// Bounds whose basis has no unit are exported with no unit, whatever unit the value has; a
+    /// row stored before the basis existed still exports the value's display unit, and a basis in
+    /// another unit exports that unit.
+    #[test]
+    fn a_unitless_basis_exports_unitless_endpoints() {
+        let unitless = lab(json!({"source": "received", "unit": null, "lang": "en"}));
+        assert_eq!(endpoint_units(&unitless), (Value::Null, Value::Null));
+        let legacy = lab(Value::Null);
+        assert_eq!(endpoint_units(&legacy), (json!("mg/dL"), json!("mg/dL")));
+        let same = lab(json!({"source": "received", "unit": "mg/dL", "lang": "en"}));
+        assert_eq!(endpoint_units(&same), (json!("mg/dL"), json!("mg/dL")));
+        let other = lab(json!({"source": "received", "unit": "mmol/L", "lang": "en"}));
+        assert_eq!(endpoint_units(&other), (json!("mmol/L"), json!("mmol/L")));
+    }
+}

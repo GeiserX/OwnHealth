@@ -4992,6 +4992,8 @@ enum Seed {
         unit: Option<&'static str>,
         /// the UCUM code the value is sent with (its `unit` is then only the display)
         code: Option<&'static str>,
+        /// the `interpretation` code the source sends with the value
+        interpretation: Option<&'static str>,
     },
     /// rows an agent proposed from a report (`propose` kind `observations`), accepted from the queue
     McpProposal {
@@ -5022,6 +5024,8 @@ enum Via {
     QueueRefused(Value),
     /// these edits are refused (400) on the amended report, then it is accepted as it came
     AmendedRefused(Value),
+    /// committed, then stored as before migration 1394: its basis is cleared
+    Legacy,
 }
 
 /// One correction. `fixer` overrides the writer under test (a typed range is HTTP only).
@@ -5616,6 +5620,7 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 value: "90",
                 unit: Some("mg/dL"),
                 code: None,
+                interpretation: None,
             },
             via: Via::Commit,
             at: AT18,
@@ -5651,6 +5656,7 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 value: "60",
                 unit: None,
                 code: None,
+                interpretation: None,
             },
             via: Via::Commit,
             at: AT18,
@@ -5686,6 +5692,7 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 value: "50",
                 unit: None,
                 code: None,
+                interpretation: None,
             },
             via: Via::Queue(json!({"effective_at": "2026-12-06T19:00:00-05:00"})),
             at: AT18,
@@ -5764,6 +5771,7 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 value: "120",
                 unit: Some("milligram per decilitre"),
                 code: Some("mg/dL"),
+                interpretation: None,
             },
             via: Via::Commit,
             at: AT18,
@@ -5802,6 +5810,7 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 value: "120",
                 unit: Some("mg/dL"),
                 code: None,
+                interpretation: None,
             },
             via: Via::Commit,
             at: AT18,
@@ -5974,6 +5983,7 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 value: "50",
                 unit: None,
                 code: None,
+                interpretation: None,
             },
             via: Via::Queue(json!({"effective_at": "2026-12-07T13:00:00+01:00"})),
             at: AT18,
@@ -6070,6 +6080,7 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 value: "60",
                 unit: None,
                 code: None,
+                interpretation: None,
             },
             via: Via::Commit,
             at: "2026-10-01T12:00:00+00:00",
@@ -6261,6 +6272,216 @@ fn fixpoint_cases() -> Vec<FixpointCase> {
                 },
             ],
         },
+        // ---- round 6: exact ages, results dated before birth, legacy rows, derived FHIR (Gemini recheck 4)
+        FixpointCase {
+            // day 28 of life: `0–28 d` and `>= 29 d` meet exactly at day 28
+            label: "fhir_neonatal_day_28",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([
+                    {"high": {"value": 10}, "age": {"high": {"value": 28, "unit": "d", "system": "http://unitsofmeasure.org", "code": "d"}}},
+                    {"high": {"value": 20}, "age": {"low": {"value": 29, "unit": "d", "system": "http://unitsofmeasure.org", "code": "d"}}},
+                ]),
+                effective: None,
+                value: "15",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: "2026-02-28T12:00:00+00:00",
+            seed_flag: Some(Some("H")),
+            born: Some("2026-01-31"),
+            check: Some(|row| {
+                (row.ref_high != Some(rust_decimal::Decimal::from(10)))
+                    .then(|| format!("day 28: ref_high {:?}", row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "8",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    want_high: Some(Some(10)),
+                    ..FIX
+                },
+                Fix {
+                    value: "15",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    want_high: Some(Some(10)),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // day 14 of life against a band given in weeks: `<= 2 wk` holds on day 14
+            label: "fhir_neonatal_weeks",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([
+                    {"high": {"value": 10}, "age": {"high": {"value": 2, "unit": "wk", "system": "http://unitsofmeasure.org", "code": "wk"}}},
+                    {"high": {"value": 20}, "age": {"low": {"value": 15, "unit": "d", "system": "http://unitsofmeasure.org", "code": "d"}}},
+                ]),
+                effective: None,
+                value: "15",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: "2026-01-15T12:00:00+00:00",
+            seed_flag: Some(Some("H")),
+            born: Some("2026-01-01"),
+            check: Some(|row| {
+                (row.ref_high != Some(rust_decimal::Decimal::from(10)))
+                    .then(|| format!("day 14: ref_high {:?}", row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "8",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    want_high: Some(Some(10)),
+                    ..FIX
+                },
+                Fix {
+                    value: "15",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    want_high: Some(Some(10)),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // the birth date is after the result's date: the age is unknown, so no age band applies
+            label: "printed_result_before_birth",
+            sex: "female",
+            seed: adult_band(),
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(None),
+            born: Some("2027-01-01"),
+            check: Some(|row| {
+                (row.ref_high.is_some() || row.ref_low.is_some())
+                    .then(|| format!("before birth: bounds {:?} - {:?}", row.ref_low, row.ref_high))
+            }),
+            fixes: [
+                Fix {
+                    value: "55",
+                    unit: None,
+                    want_flag: Some(None),
+                    want_high: Some(None),
+                    ..FIX
+                },
+                Fix {
+                    value: "30",
+                    unit: None,
+                    want_flag: Some(None),
+                    want_high: Some(None),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // stored before migration 1394 (no basis), sent with a display unit that is not its UCUM
+            // code: rederive reads its unit as every writer does and keeps its flag
+            label: "fhir_legacy_display_unit_with_ucum_code",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{
+                    "low": {"value": 70, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                    "high": {"value": 100, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+                }]),
+                effective: None,
+                value: "120",
+                unit: Some("milligram per decilitre"),
+                code: Some("mg/dL"),
+                interpretation: None,
+            },
+            via: Via::Legacy,
+            at: AT18,
+            seed_flag: Some(Some("H")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "90",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+                Fix {
+                    value: "120",
+                    unit: Some("mg/dL"),
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // a FHIR candidate sent with its own flag, accepted with an edited range: the stored
+            // resource carries the flag the row is judged with, not the one received
+            label: "fhir_queue_range_edit_with_received_flag",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{"text": "Children: <40; Adults: <80"}]),
+                effective: None,
+                value: "50",
+                unit: None,
+                code: None,
+                interpretation: Some("H"),
+            },
+            via: Via::Queue(json!({"printed_ref_range": "70 - 100"})),
+            at: AT18,
+            seed_flag: Some(Some("L")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "120",
+                    unit: None,
+                    want_flag: Some(Some("H")),
+                    ..FIX
+                },
+                Fix {
+                    value: "90",
+                    unit: None,
+                    want_flag: Some(Some("N")),
+                    ..FIX
+                },
+            ],
+        },
+        FixpointCase {
+            // received bounds sent with no unit stay unitless when the value is corrected to a unit
+            label: "fhir_unitless_bounds_unit_correction",
+            sex: "female",
+            seed: Seed::Fhir {
+                references: json!([{"low": {"value": 0.6}, "high": {"value": 1.2}}]),
+                effective: None,
+                value: "0.9",
+                unit: None,
+                code: None,
+                interpretation: None,
+            },
+            via: Via::Commit,
+            at: AT18,
+            seed_flag: Some(Some("N")),
+            born: None,
+            check: None,
+            fixes: [
+                Fix {
+                    value: "0.9",
+                    unit: Some("mg/dL"),
+                    ..FIX
+                },
+                Fix {
+                    value: "1.5",
+                    unit: Some("mg/dL"),
+                    ..FIX
+                },
+            ],
+        },
     ]
 }
 
@@ -6308,7 +6529,7 @@ async fn fixpoint_row(a: &App, pid: Uuid) -> anyhow::Result<ownhealth_core::obse
 async fn fixpoint_accept(a: &App, item: Uuid, via: &Via, what: &str) -> R {
     let path = format!("/review/{item}/accept");
     let edits = match via {
-        Via::Commit => json!({}),
+        Via::Commit | Via::Legacy => json!({}),
         Via::Queue(e) | Via::Amended(e) => e.clone(),
         Via::QueueRefused(refused) | Via::AmendedRefused(refused) => {
             let (s, out) = post(a, "alex", &path, json!({"edits": refused})).await?;
@@ -6387,7 +6608,7 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
                 ..SrcIn::new("document_region")
             };
             match &tc.via {
-                Via::Commit => {
+                Via::Commit | Via::Legacy => {
                     commit_observation(&mut conn, &obs, &SrcRef::New(src), CommitOptions::new("auto")).await?;
                 }
                 Via::Queue(_) | Via::QueueRefused(_) => {
@@ -6431,7 +6652,7 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
             }
         }
         Seed::Received { .. } | Seed::Fhir { .. } => {
-            let (language, references, effective, value, unit, code) = match &tc.seed {
+            let (language, references, effective, value, unit, code, interpretation) = match &tc.seed {
                 Seed::Received {
                     language,
                     range,
@@ -6450,7 +6671,7 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
                     if let Some(h) = high {
                         reference["high"] = json!({"value": h});
                     }
-                    (*language, json!([reference]), tc.at, value, unit, &None)
+                    (*language, json!([reference]), tc.at, value, unit, &None, &None)
                 }
                 Seed::Fhir {
                     references,
@@ -6458,7 +6679,16 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
                     value,
                     unit,
                     code,
-                } => (None, references.clone(), effective.unwrap_or(tc.at), value, unit, code),
+                    interpretation,
+                } => (
+                    None,
+                    references.clone(),
+                    effective.unwrap_or(tc.at),
+                    value,
+                    unit,
+                    code,
+                    interpretation,
+                ),
                 _ => unreachable!("a FHIR seed"),
             };
             let profile = ownhealth_core::access::get_profile(&mut conn, pid)
@@ -6490,6 +6720,11 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
             if let Some(l) = language {
                 resource["language"] = json!(l);
             }
+            if let Some(i) = interpretation {
+                resource["interpretation"] = json!([{"coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": i,
+                }]}]);
+            }
             let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
                 {"resource": {"resourceType": "Patient", "id": "alex-rivera", "name": [{"text": profile.display_name}],
                               "birthDate": tc.born.unwrap_or("2008-12-07")}},
@@ -6514,7 +6749,7 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
             .await?;
             match (queued, &tc.via) {
                 (Some(item), via) => fixpoint_accept(a, item, via, "fhir accept").await?,
-                (None, Via::Commit) => {}
+                (None, Via::Commit | Via::Legacy) => {}
                 (None, _) => anyhow::bail!("the FHIR seed was not queued, so its edits never applied"),
             }
         }
@@ -6567,7 +6802,37 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
             anyhow::ensure!(s == StatusCode::CREATED, "typed seed: {out}");
         }
     }
+    if matches!(tc.via, Via::Legacy) {
+        // the row as a writer before migration 1394 stored it: no basis
+        sqlx::query(
+            "update observation set ref_basis = null where profile_id = $1 and printed_name = $2 \
+             and superseded_at is null and status = 'current'",
+        )
+        .bind(pid)
+        .bind(FIXPOINT_NAME)
+        .execute(&a.rt.pool)
+        .await?;
+    }
     Ok(())
+}
+
+/// The parts of the stored resource a reader takes the row's judgment from must say what the row
+/// says: its interpretation, and no unit on the endpoints of a range whose basis has none.
+fn fixpoint_fhir_failure(row: &ownhealth_core::observations::Observation) -> Option<String> {
+    let flag = row.fhir["interpretation"][0]["coding"][0]["code"].as_str();
+    if flag != row.interpretation.as_deref() {
+        return Some(format!(
+            "fhir interpretation {flag:?}, row {:?}",
+            row.interpretation
+        ));
+    }
+    if row.basis().is_some_and(|b| b.unit.is_none()) {
+        let range = &row.fhir["referenceRange"][0];
+        if range["low"].get("unit").is_some() || range["high"].get("unit").is_some() {
+            return Some(format!("unitless bounds exported with a unit: {range}"));
+        }
+    }
+    None
 }
 
 async fn fixpoint_fix(a: &App, token: &str, pid: Uuid, uid: Uuid, fixer: Fixer, fix: &Fix) -> R {
@@ -6705,9 +6970,10 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
             {
                 failures.push(format!("{what} seed: flag {:?}, want {flag:?}", row.interpretation));
             }
-            if row.basis().is_none() {
+            if row.basis().is_none() && !matches!(tc.via, Via::Legacy) {
                 failures.push(format!("{what} seed: no stored basis"));
             }
+            failures.extend(fixpoint_fhir_failure(&row).map(|f| format!("{what} seed: {f}")));
             failures.extend(fixpoint_failure(&a, pid, &format!("{what} seed")).await?);
             for (n, fix) in tc.fixes.iter().enumerate() {
                 if let Some(sex) = fix.sex {
@@ -6735,6 +7001,7 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
                 if row.basis().is_none() {
                     failures.push(format!("{what} fix {n}: no stored basis"));
                 }
+                failures.extend(fixpoint_fhir_failure(&row).map(|f| format!("{what} fix {n}: {f}")));
                 failures.extend(fixpoint_failure(&a, pid, &format!("{what} fix {n}")).await?);
             }
         }
