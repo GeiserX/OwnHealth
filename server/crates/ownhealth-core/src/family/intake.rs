@@ -2533,6 +2533,10 @@ pub async fn accept_adopt(
         "person",
     )
     .await?;
+    // the local row's profile documents and pedigree edges follow the relative, as a promotion's do
+    // (#305 review round 6)
+    super::carry_documents(&mut *conn, local, member).await?;
+    super::repoint_edges_for_member(&mut *conn, ctx.profile, local, member, "shared").await?;
     Ok(vec![member])
 }
 

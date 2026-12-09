@@ -1346,7 +1346,8 @@ async fn carry_documents(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Resul
          select $2, l.document_id from family_member_document l
          join family_member m on m.id = l.family_member_id
          join document d on d.id = l.document_id and d.profile_id = m.profile_id
-         where l.family_member_id = $1",
+         where l.family_member_id = $1
+         on conflict do nothing",
     )
     .bind(from)
     .bind(to)
@@ -1915,7 +1916,9 @@ pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) 
 }
 
 /// Re-point current edges when a relative is superseded by a new version so current edges stay
-/// attached to current member IDs.
+/// attached to current member IDs. When the new member already holds the same edge (an adoption into
+/// an endpoint that has its own), or the edge would join the member to itself, the old edge ends with
+/// no successor instead of a duplicate.
 async fn repoint_edges_for_member(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1947,6 +1950,19 @@ async fn repoint_edges_for_member(
         .bind(reason)
         .execute(&mut *conn)
         .await?;
+        let merged: bool = sqlx::query_scalar(
+            "select exists (select 1 from family_edge where profile_id = $1 and status = 'current' \
+             and from_member_id = $2 and to_member_id is not distinct from $3 and relationship = $4)",
+        )
+        .bind(row.profile_id)
+        .bind(from_id)
+        .bind(to_id)
+        .bind(&row.relationship)
+        .fetch_one(&mut *conn)
+        .await?;
+        if merged || to_id == Some(from_id) {
+            continue;
+        }
         sqlx::query(
             "insert into family_edge (profile_id, from_member_id, to_member_id, relationship,              src_id, accepted_by, supersedes)              values ($1, $2, $3, $4, $5, $6, $7)",
         )

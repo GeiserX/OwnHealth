@@ -1265,6 +1265,64 @@ async fn a_moved_file_asks_again_about_its_shared_relatives() -> R {
     Ok(())
 }
 
+/// An adoption carries the local relative's own links to the shared relative, as a promotion does:
+/// its parent edges point at the endpoint, and the profile documents attached to it stay attached
+/// (#305 review round 6). An endpoint that already holds the same document keeps one link.
+#[tokio::test]
+async fn an_adoption_keeps_the_local_relatives_edges_and_documents() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+    let (tagged, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+    let endpoint = the_shared(&mut tx, alex).await?.id;
+    let plain = Rel { tag: None, ..TOMAS };
+    let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex-b"), &[plain]).await?;
+    let adopt = one_item(&mut tx, doc, intake::ADOPT).await?;
+    let local: Uuid = adopt.payload["member_id"]
+        .as_str()
+        .expect("the local relative")
+        .parse()?;
+    let src = SrcRef::New(SrcIn {
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(user))
+    });
+    // the local relative is the parent of a grandfather Alex typed, and has two profile documents,
+    // one of them already on the endpoint
+    let grandfather = family::add(&mut tx, &family::MemberIn::new(alex, "PGRFTH"), &src, "person", None, None)
+        .await?
+        .id;
+    let edge = family::EdgeIn {
+        profile_id: alex,
+        from_member_id: local,
+        to_member_id: Some(grandfather),
+        relationship: "parent_of".into(),
+    };
+    family::add_edge(&mut tx, &edge, &src, "person", None).await?;
+    family::change_documents(&mut tx, local, &[doc, tagged], &[], true).await?;
+    family::change_documents(&mut tx, endpoint, &[tagged], &[], true).await?;
+    approve(&mut tx, &adopt, user, json!({})).await?;
+    assert_eq!(the_shared(&mut tx, alex).await?.id, endpoint, "positive control: the same endpoint");
+    let edges: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select from_member_id, to_member_id from family_edge where profile_id = $1 and status = 'current'",
+    )
+    .bind(alex)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(edges, [(endpoint, Some(grandfather))], "the parent edge stays on the local row");
+    let mut docs: Vec<Uuid> =
+        sqlx::query_scalar("select document_id from family_member_document where family_member_id = $1")
+            .bind(endpoint)
+            .fetch_all(&mut *tx)
+            .await?;
+    docs.sort();
+    let mut want = vec![doc, tagged];
+    want.sort();
+    assert_eq!(docs, want, "the local row's documents stay behind");
+    Ok(())
+}
+
 /// Finding 5 of the #305 review: a shared relative nobody holds any more takes no change from
 /// someone who is not its editor. Another profile's file that would change it waits; only a
 /// restoration of the same version from the same profile needs no editor.
