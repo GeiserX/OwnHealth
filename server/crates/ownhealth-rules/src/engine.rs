@@ -423,7 +423,8 @@ async fn load_points(
          nullif(to_jsonb(o) -> 'ref_basis', 'null') as ref_basis, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
          cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, d.provider_name as lab, \
-         case when s.kind = 'fhir_import' then o.fhir end as source_fhir \
+         case when s.kind = 'fhir_import' \
+              then coalesce(nullif(to_jsonb(o) -> 'source_fhir', 'null'), o.fhir) end as source_fhir \
          from observation o join src s on s.id = o.src_id left join document d on d.id = o.document_id \
          where {} order by o.effective_at, o.recorded_at, o.id",
         where_.join(" and ")

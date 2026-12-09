@@ -483,23 +483,24 @@ async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str) -> Result
     Ok(item)
 }
 
-/// Which parts of a FHIR Observation each column feeds (`fhir::observation` builds them).
+/// Which parts of a FHIR Observation an edited column feeds that the row's judgment does not
+/// decide (`fhir::observation` builds them). The judged parts (`interpretation`, `referenceRange`,
+/// the quantity's unit and code, the effective time) are built from the judged row by every commit
+/// (`fhir::stored_observation`), whatever was edited.
 fn fhir_parts(column: &str) -> &'static [&'static str] {
     const VALUE_X: &[&str] = &["valueQuantity", "valueCodeableConcept", "valueString"];
     match column {
-        "value_num" | "value_cmp" | "value_code" | "value_text" | "printed_value" => VALUE_X,
-        "printed_unit" | "unit_ucum" => &["valueQuantity", "valueCodeableConcept", "valueString", "referenceRange"],
-        "ref_low" | "ref_high" | "printed_ref_range" => &["referenceRange"],
+        "value_num" | "value_cmp" | "value_code" | "value_text" | "printed_value" | "printed_unit" | "unit_ucum" => {
+            VALUE_X
+        }
         "loinc" | "printed_name" => &["code"],
-        "effective_at" => &["effectiveDateTime"],
-        "interpretation" => &["interpretation"],
         "category" => &["category"],
         _ => &[],
     }
 }
 
-/// Keep a received resource, but rebuild the parts an edited column feeds, so the export never
-/// disagrees with the stored columns.
+/// Keep a received resource, but rebuild the value and code parts an edited column feeds; the
+/// commit builds the judged parts from the row.
 fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>, timing: &EffectiveTiming) -> ObservationIn {
     let Some(Value::Object(received)) = obs.fhir.clone() else {
         return obs;
@@ -607,8 +608,9 @@ async fn accept_candidate(
     // judged again as it is stored, with any reviewer edits: the range, flag and basis every other
     // writer and rederive give it
     let obs = crate::observations::judged(&mut *conn, obs, timing, src.kind == "fhir_import", &reread).await?;
-    // the edited parts of the resource are built from the judged columns, so the export never
-    // carries a flag or range the row does not store; the parts nobody edited stay as received
+    // the edited value and code parts of the resource are built from the edited columns; the
+    // commit builds the flag, range, unit and date from the judged row, so the export never carries
+    // one the row does not store; the parts nobody edited stay as received
     let obs = reconcile_fhir(obs, &edited, &timing);
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);

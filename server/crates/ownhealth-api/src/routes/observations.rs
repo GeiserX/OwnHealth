@@ -1009,7 +1009,11 @@ async fn trend(
         }
         let ucum = r.unit_ucum.as_deref();
         // stored bounds that cannot judge the value (another scale, out of order) are not drawn
-        let source = normalize::source_ucum(fhir_srcs.contains(&r.src_id), Some(&r.fhir), r.loinc.as_deref());
+        let source = normalize::source_ucum(
+            fhir_srcs.contains(&r.src_id),
+            Some(r.source_resource()),
+            r.loinc.as_deref(),
+        );
         let (ref_low, ref_high) = if normalize::bounds_judge(
             r.ref_low,
             r.ref_high,

@@ -238,7 +238,9 @@ pub struct ObservationIn {
     pub report_key: Option<String>,
     #[serde(default)]
     pub sensitivity: Vec<String>,
-    /// The received resource for imports; built from the columns otherwise.
+    /// The resource a structured source sent (with a reviewer's edits of its value or code); none
+    /// for a row built from its columns. The stored resource is built from it and the row
+    /// (`fhir::stored_observation`), and it is kept as the row's `source_fhir`.
     #[serde(default)]
     pub fhir: Option<Value>,
 }
@@ -342,7 +344,15 @@ pub struct Observation {
     #[serde(serialize_with = "row::opt_ts")]
     pub superseded_at: Option<DateTime<Utc>>,
     pub sensitivity: Vec<String>,
+    /// The resource as exported: built from the row, or what a source sent with the parts the
+    /// row's judgment decides built from the row (`fhir::stored_observation`).
     pub fhir: Value,
+    /// The resource as its source sent it (with a reviewer's edits of its value or code), for a
+    /// row from a structured source written since migration 1395; none for a row built from its
+    /// columns. Read it through [`Observation::source_resource`].
+    #[serde(skip_serializing)]
+    #[sqlx(default)]
+    pub source_fhir: Option<Value>,
 }
 
 impl Observation {
@@ -391,6 +401,13 @@ impl Observation {
     /// The stored [`RefBasis`], or none for a row stored before migration 1394.
     pub fn basis(&self) -> Option<&RefBasis> {
         self.ref_basis.as_ref().map(|b| &b.0)
+    }
+
+    /// The resource as its source sent it: `source_fhir`, else (a row stored before migration
+    /// 1395, whose `fhir` was stored as received) `fhir`. The source's UCUM code, language and
+    /// version identity are read from this, never from the exported resource.
+    pub fn source_resource(&self) -> &Value {
+        self.source_fhir.as_ref().unwrap_or(&self.fhir)
     }
 
     /// The entered local calendar date when known, falling back to the UTC date of `effective_at`
@@ -813,19 +830,20 @@ pub async fn commit_observation(
         other => other.clone(),
     };
     let src_id = ensure_src(&mut *conn, &src, Some(obs.profile_id)).await?;
-    let resource = obs.fhir.clone().unwrap_or_else(|| {
-        crate::fhir::observation_with_date(obs, opts.status, opts.effective_precision, effective_date)
-    });
+    // the resource is derived from the row as judged: a received one keeps what it sent apart from
+    // the parts the row's judgment decides, which are built from the row; what arrived is kept as
+    // `source_fhir`, the evidence version identity and the source's UCUM code are read from
+    let resource = crate::fhir::stored_observation(obs, opts.status, timing);
     let id: Uuid = sqlx::query_scalar(
         "insert into observation (profile_id, category, source_kind, printed_name, printed_value, printed_unit, \
          printed_ref_range, printed_flag, value_num, value_cmp, value_text, value_code, method, ref_low, ref_high, \
          ref_applies, specimen, loinc, alias_group, unit_ucum, value_canonical, unit_canonical, interpretation, \
          derivation_version, effective_at, effective_precision, effective_date, effective_offset_minutes, \
          document_id, candidate_row_id, report_key, sensitivity, src_id, \
-         accepted_by, status, reviewed_by, supersedes, fhir, reviewed_at, ref_basis) values ($1, $2, $3, $4, $5, $6, \
-         $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, \
-         $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, case when $36::uuid is null then null else now() end, $39) \
-         returning id",
+         accepted_by, status, reviewed_by, supersedes, fhir, reviewed_at, ref_basis, source_fhir) values ($1, $2, $3, \
+         $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, \
+         $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, case when $36::uuid is null then null else now() \
+         end, $39, $40) returning id",
     )
     .bind(obs.profile_id)
     .bind(&obs.category)
@@ -866,6 +884,7 @@ pub async fn commit_observation(
     .bind(opts.supersedes)
     .bind(&resource)
     .bind(obs.ref_basis.as_ref().map(sqlx::types::Json))
+    .bind(obs.fhir.as_ref().filter(|r| r.is_object()))
     .fetch_one(conn)
     .await?;
     Ok(Committed { id, src_id })

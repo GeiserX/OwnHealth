@@ -8,7 +8,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 
-use crate::observations::{EffectivePrecision, ObservationIn};
+use crate::observations::{EffectivePrecision, EffectiveTiming, Observation, ObservationIn, RefBasis};
 use crate::pyjson::{py_date, py_isoformat, py_num};
 use crate::records::{AllergyIn, ConditionIn, ImmunizationIn, MedicationIn, ProcedureIn, VisitIn};
 
@@ -85,26 +85,23 @@ pub fn observation_with_date(
     precision: EffectivePrecision,
     effective_date: Option<NaiveDate>,
 ) -> Value {
-    let unit = o.printed_unit.as_deref();
+    let timing = match precision {
+        EffectivePrecision::Date => EffectiveTiming::date_only(
+            o.effective_at,
+            effective_date.unwrap_or_else(|| o.effective_at.date_naive()),
+        ),
+        EffectivePrecision::Exact => EffectiveTiming::exact(o.effective_at),
+        EffectivePrecision::Unspecified => EffectiveTiming::unspecified(o.effective_at),
+    };
+    let judged = Judged::of_new(o, timing);
     let mut value: Vec<(&str, Value)> = Vec::new();
     if o.value_num.is_some() {
-        value.push((
-            "valueQuantity",
-            drop_none(vec![
-                ("value", num(o.value_num.as_ref())),
-                ("comparator", s(o.value_cmp.as_deref())),
-                ("unit", s(unit)),
-                (
-                    "system",
-                    if o.unit_ucum.as_deref().is_some_and(|u| !u.is_empty()) {
-                        s(Some(UCUM))
-                    } else {
-                        Value::Null
-                    },
-                ),
-                ("code", s(o.unit_ucum.as_deref())),
-            ]),
-        ));
+        let mut quantity = vec![
+            ("value", num(o.value_num.as_ref())),
+            ("comparator", s(o.value_cmp.as_deref())),
+        ];
+        quantity.extend(judged.quantity_unit());
+        value.push(("valueQuantity", drop_none(quantity)));
     } else if let Some(c) = &o.value_code {
         value.push(("valueCodeableConcept", json!({"text": c})));
     } else {
@@ -115,29 +112,6 @@ pub fn observation_with_date(
             .unwrap_or(&o.printed_value);
         value.push(("valueString", s(Some(text))));
     }
-    // stored bounds are in the unit their basis names (received bounds kept through a unit
-    // correction stay in their own unit); a basis in the value's unit, or none, exports the value's
-    // display unit
-    let bounds_unit = match o.ref_basis.as_ref().and_then(|b| b.unit.as_deref()) {
-        Some(b) if Some(b) != o.unit_ucum.as_deref() => Some(b),
-        _ => unit,
-    };
-    let reference = drop_none(vec![
-        (
-            "low",
-            drop_none(vec![("value", num(o.ref_low.as_ref())), ("unit", s(bounds_unit))]),
-        ),
-        (
-            "high",
-            drop_none(vec![("value", num(o.ref_high.as_ref())), ("unit", s(bounds_unit))]),
-        ),
-        ("text", s(o.printed_ref_range.as_deref())),
-    ]);
-    let empty_ref = reference.as_object().is_none_or(Map::is_empty);
-    let effective = match precision {
-        EffectivePrecision::Date => py_date(&effective_date.unwrap_or_else(|| o.effective_at.date_naive())),
-        EffectivePrecision::Exact | EffectivePrecision::Unspecified => py_isoformat(&o.effective_at),
-    };
     let mut pairs: Vec<(&str, Value)> = vec![
         ("resourceType", json!("Observation")),
         (
@@ -156,24 +130,11 @@ pub fn observation_with_date(
             "code",
             code(Some("http://loinc.org"), o.loinc.as_deref(), &o.printed_name),
         ),
-        ("effectiveDateTime", Value::String(effective)),
+        ("effectiveDateTime", judged.effective()),
     ];
     pairs.extend(value);
-    pairs.push((
-        "interpretation",
-        match o.interpretation.as_deref().filter(|i| !i.is_empty()) {
-            Some(i) => json!([{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": i}]}]),
-            None => Value::Null,
-        },
-    ));
-    pairs.push((
-        "referenceRange",
-        if empty_ref {
-            Value::Null
-        } else {
-            Value::Array(vec![reference])
-        },
-    ));
+    pairs.push(("interpretation", judged.interpretation()));
+    pairs.push(("referenceRange", judged.reference_range()));
     pairs.push((
         "method",
         o.method
@@ -182,6 +143,245 @@ pub fn observation_with_date(
             .map_or(Value::Null, |m| json!({"text": m})),
     ));
     drop_none(pairs)
+}
+
+/// The unit the stored bounds are exported in. A basis keeps three cases apart, and so does this
+/// match: a row stored before migration 1394 has no basis, and its bounds were read in the value's
+/// unit; a basis with no unit holds unitless bounds, exported with no unit whatever unit the value
+/// has; a basis with a unit holds bounds in that unit (the value's display unit when it is the
+/// value's UCUM unit).
+fn bounds_unit<'a>(basis: Option<&'a RefBasis>, display: Option<&'a str>, ucum: Option<&str>) -> Option<&'a str> {
+    match basis {
+        None => display,
+        Some(RefBasis { unit: None, .. }) => None,
+        Some(RefBasis { unit: Some(u), .. }) if Some(u.as_str()) == ucum => display,
+        Some(RefBasis { unit: Some(u), .. }) => Some(u.as_str()),
+    }
+}
+
+/// The columns of a lab row, as it is stored, that the judgment-dependent parts of its FHIR
+/// Observation are built from: the flag, the bounds with their basis and printed text, the value's
+/// unit and UCUM code, and the timing. Every stored resource carries exactly the parts these build
+/// ([`stored_observation`], [`rederived_observation`]), so no reader of the resource sees a flag,
+/// range, unit or date the row does not store.
+#[derive(Debug, Clone, Copy)]
+pub struct Judged<'a> {
+    interpretation: Option<&'a str>,
+    ref_low: Option<&'a Decimal>,
+    ref_high: Option<&'a Decimal>,
+    printed_ref_range: Option<&'a str>,
+    printed_unit: Option<&'a str>,
+    unit_ucum: Option<&'a str>,
+    basis: Option<&'a RefBasis>,
+    loinc: Option<&'a str>,
+    timing: EffectiveTiming,
+}
+
+impl<'a> Judged<'a> {
+    /// A row about to be committed with `timing`.
+    pub fn of_new(o: &'a ObservationIn, timing: EffectiveTiming) -> Self {
+        Judged {
+            interpretation: o.interpretation.as_deref(),
+            ref_low: o.ref_low.as_ref(),
+            ref_high: o.ref_high.as_ref(),
+            printed_ref_range: o.printed_ref_range.as_deref(),
+            printed_unit: o.printed_unit.as_deref(),
+            unit_ucum: o.unit_ucum.as_deref(),
+            basis: o.ref_basis.as_ref(),
+            loinc: o.loinc.as_deref(),
+            timing,
+        }
+    }
+
+    /// A stored row, with the timing it is stored with.
+    pub fn of_stored(o: &'a Observation) -> Self {
+        Judged {
+            interpretation: o.interpretation.as_deref(),
+            ref_low: o.ref_low.as_ref(),
+            ref_high: o.ref_high.as_ref(),
+            printed_ref_range: o.printed_ref_range.as_deref(),
+            printed_unit: o.printed_unit.as_deref(),
+            unit_ucum: o.unit_ucum.as_deref(),
+            basis: o.basis(),
+            loinc: o.loinc.as_deref(),
+            timing: o.timing(),
+        }
+    }
+
+    /// `interpretation`: the row's flag, or none.
+    fn interpretation(&self) -> Value {
+        match self.interpretation.filter(|i| !i.is_empty()) {
+            Some(i) => {
+                json!([{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ObservationInterpretation", "code": i}]}])
+            }
+            None => Value::Null,
+        }
+    }
+
+    /// `referenceRange`: the stored bounds, each endpoint in the unit of its basis, and the printed
+    /// text; none when the row stores neither.
+    fn reference_range(&self) -> Value {
+        let unit = bounds_unit(self.basis, self.printed_unit, self.unit_ucum);
+        let reference = drop_none(vec![
+            ("low", drop_none(vec![("value", num(self.ref_low)), ("unit", s(unit))])),
+            (
+                "high",
+                drop_none(vec![("value", num(self.ref_high)), ("unit", s(unit))]),
+            ),
+            ("text", s(self.printed_ref_range)),
+        ]);
+        if reference.as_object().is_none_or(Map::is_empty) {
+            Value::Null
+        } else {
+            Value::Array(vec![reference])
+        }
+    }
+
+    /// `valueQuantity` `unit`, `system` and `code`: the display unit, and the UCUM code when the row
+    /// stores one.
+    fn quantity_unit(&self) -> [(&'static str, Value); 3] {
+        [
+            ("unit", s(self.printed_unit)),
+            (
+                "system",
+                if self.unit_ucum.is_some_and(|u| !u.is_empty()) {
+                    s(Some(UCUM))
+                } else {
+                    Value::Null
+                },
+            ),
+            ("code", s(self.unit_ucum)),
+        ]
+    }
+
+    /// `effectiveDateTime` as the row is stored: its date for a date-only row, its instant at its
+    /// own offset for an exact one, and its instant in UTC when the precision is unspecified (no
+    /// offset is stored then).
+    fn effective(&self) -> Value {
+        let at = self.timing.at();
+        Value::String(match self.timing.precision() {
+            EffectivePrecision::Date => py_date(&self.timing.calendar_date()),
+            EffectivePrecision::Exact => py_isoformat(&at),
+            EffectivePrecision::Unspecified => py_isoformat(&at.with_timezone(&chrono::Utc).fixed_offset()),
+        })
+    }
+
+    /// `resource` with every part this builds set from the row: the effective time on the resource,
+    /// the flag, range and quantity unit on the part the row's value came from (the resource, or the
+    /// one component coded with the row's LOINC). A part the row stores none of is removed. When
+    /// the part cannot be told (several valued components, none coded with the row's LOINC), only
+    /// the effective time is set.
+    pub fn apply(&self, mut resource: Map<String, Value>) -> Map<String, Value> {
+        for k in [
+            "effectiveDateTime",
+            "effectiveInstant",
+            "effectivePeriod",
+            "effectiveTiming",
+        ] {
+            resource.shift_remove(k);
+        }
+        resource.insert("effectiveDateTime".into(), self.effective());
+        let Some(part) = value_part(&mut resource, self.loinc) else {
+            return resource;
+        };
+        put(part, "interpretation", self.interpretation());
+        put(part, "referenceRange", self.reference_range());
+        if let Some(Value::Object(q)) = part.get_mut("valueQuantity") {
+            for (k, v) in self.quantity_unit() {
+                put(q, k, v);
+            }
+        }
+        resource
+    }
+}
+
+/// Set `key` to `v`, or remove it when `v` is null, an empty list or an empty object.
+fn put(m: &mut Map<String, Value>, key: &str, v: Value) {
+    let empty = match &v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    };
+    if empty {
+        m.shift_remove(key);
+    } else {
+        m.insert(key.to_string(), v);
+    }
+}
+
+/// The part of an Observation a row's value came from: the resource itself when no component has
+/// a value; else the one valued part (the resource or a component) coded with `loinc`; else the
+/// only valued part. None when it cannot be told.
+fn value_part<'r>(resource: &'r mut Map<String, Value>, loinc: Option<&str>) -> Option<&'r mut Map<String, Value>> {
+    const VALUE_X: [&str; 3] = ["valueQuantity", "valueCodeableConcept", "valueString"];
+    let valued = |m: &Map<String, Value>| VALUE_X.iter().any(|k| m.contains_key(*k));
+    let components: Vec<(usize, Option<String>)> = resource
+        .get("component")
+        .and_then(Value::as_array)
+        .map(|cs| {
+            cs.iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    c.as_object()
+                        .filter(|c| valued(c))
+                        .map(|c| (i, loinc_of(c.get("code"))))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if components.is_empty() {
+        return Some(resource);
+    }
+    let top = valued(resource).then(|| loinc_of(resource.get("code")));
+    // None: the resource; Some(i): component i
+    let mut parts: Vec<(Option<usize>, Option<String>)> = top.into_iter().map(|c| (None, c)).collect();
+    parts.extend(components.into_iter().map(|(i, c)| (Some(i), c)));
+    let coded: Vec<Option<usize>> = parts
+        .iter()
+        .filter(|(_, c)| loinc.is_some() && c.as_deref() == loinc)
+        .map(|(i, _)| *i)
+        .collect();
+    let pick = match (coded.as_slice(), parts.as_slice()) {
+        ([one], _) => *one,
+        ([], [(only, _)]) => *only,
+        _ => return None,
+    };
+    match pick {
+        None => Some(resource),
+        Some(i) => resource
+            .get_mut("component")
+            .and_then(Value::as_array_mut)
+            .and_then(|cs| cs.get_mut(i))
+            .and_then(Value::as_object_mut),
+    }
+}
+
+/// The resource a row is stored with: a received resource (`o.fhir`) with every judgment-dependent
+/// part built from the row ([`Judged::apply`]), else the resource built from the row. Every writer
+/// stores this through `commit_observation`, after the row was judged.
+pub fn stored_observation(o: &ObservationIn, status: &str, timing: EffectiveTiming) -> Value {
+    match &o.fhir {
+        Some(Value::Object(received)) => Value::Object(Judged::of_new(o, timing).apply(received.clone())),
+        _ => observation_with_date(
+            o,
+            status,
+            timing.precision(),
+            timing
+                .stored_date()
+                .filter(|_| timing.precision() == EffectivePrecision::Date),
+        ),
+    }
+}
+
+/// A stored row's resource with its judgment-dependent parts built again from its columns. A row
+/// written through `commit_observation` stores exactly this; a different value means a writer
+/// stored a part the row does not say (a stale flag, range, unit or date).
+pub fn rederived_observation(o: &Observation) -> Value {
+    match &o.fhir {
+        Value::Object(stored) => Value::Object(Judged::of_stored(o).apply(stored.clone())),
+        other => other.clone(),
+    }
 }
 
 pub fn condition(c: &ConditionIn) -> Value {

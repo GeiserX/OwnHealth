@@ -1594,7 +1594,12 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             candidate_row_id: r.candidate_row_id,
             report_key: r.report_key.clone(),
             sensitivity: r.sensitivity.clone(),
-            fhir: if received { Some(r.fhir.clone()) } else { None },
+            // the resource its source sent; the stored one is built from it and this row
+            fhir: if received {
+                Some(r.source_resource().clone())
+            } else {
+                None
+            },
         };
         let committed = supersede_observation_with_options(
             &mut *conn,

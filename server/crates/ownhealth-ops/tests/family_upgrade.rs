@@ -16,8 +16,8 @@ const V030: i32 = 1052;
 
 /// Later migrations the seed's code writes to: 1310 the `effective_precision`, `effective_date` and
 /// `effective_offset_minutes` that `observations::insert` writes for every seeded observation, and
-/// 1394 its `ref_basis`.
-const SEED_NEEDS: &[i32] = &[1310, 1394];
+/// 1394 its `ref_basis` and 1395 its `source_fhir`.
+const SEED_NEEDS: &[i32] = &[1310, 1394, 1395];
 
 async fn hashes(
     conn: &mut PgConnection,
