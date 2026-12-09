@@ -483,55 +483,17 @@ async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str) -> Result
     Ok(item)
 }
 
-/// Which parts of a FHIR Observation an edited column feeds that the row's judgment does not
-/// decide (`fhir::observation` builds them). The judged parts (`interpretation`, `referenceRange`,
-/// the quantity's unit and code, the effective time) are built from the judged row by every commit
-/// (`fhir::stored_observation`), whatever was edited.
-fn fhir_parts(column: &str) -> &'static [&'static str] {
-    const VALUE_X: &[&str] = &["valueQuantity", "valueCodeableConcept", "valueString"];
-    match column {
-        "value_num" | "value_cmp" | "value_code" | "value_text" | "printed_value" | "printed_unit" | "unit_ucum" => {
-            VALUE_X
-        }
-        "loinc" | "printed_name" => &["code"],
-        "category" => &["category"],
-        _ => &[],
+/// Record on a received resource the parts an edited column feeds that the row's judgment does not
+/// decide (its value, code, category, effective time): the commit builds them from the edited row on
+/// the part of the resource the row's value came from (`fhir::stored_observation`), and the judged
+/// parts (`interpretation`, `referenceRange`, the quantity's unit and code) from the judged row,
+/// whatever was edited. The resource as sent is never changed: it is the row's `source_fhir`.
+fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> ObservationIn {
+    let mut parts = crate::fhir::Rebuilt::default();
+    for column in edited {
+        parts.of_column(column);
     }
-}
-
-/// Keep a received resource, but rebuild the value and code parts an edited column feeds; the
-/// commit builds the judged parts from the row.
-fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>, timing: &EffectiveTiming) -> ObservationIn {
-    let Some(Value::Object(received)) = obs.fhir.clone() else {
-        return obs;
-    };
-    let parts: BTreeSet<&str> = edited.iter().flat_map(|c| fhir_parts(c).iter().copied()).collect();
-    if parts.is_empty() {
-        return obs;
-    }
-    // the edited parts are built with the timing the row is stored with, so a date-only row keeps
-    // a date-only `effectiveDateTime`
-    let built = crate::fhir::observation_with_date(
-        &ObservationIn {
-            fhir: None,
-            ..obs.clone()
-        },
-        "",
-        timing.precision(),
-        timing
-            .stored_date()
-            .filter(|_| timing.precision() == EffectivePrecision::Date),
-    );
-    let mut resource: Map<String, Value> = received
-        .into_iter()
-        .filter(|(k, _)| !parts.contains(k.as_str()))
-        .collect();
-    for part in &parts {
-        if let Some(v) = built.get(*part) {
-            resource.insert((*part).to_string(), v.clone());
-        }
-    }
-    obs.fhir = Some(Value::Object(resource));
+    obs.fhir = obs.fhir.map(|received| received.rebuilding(parts));
     obs
 }
 
@@ -611,7 +573,7 @@ async fn accept_candidate(
     // the edited value and code parts of the resource are built from the edited columns; the
     // commit builds the flag, range, unit and date from the judged row, so the export never carries
     // one the row does not store; the parts nobody edited stay as received
-    let obs = reconcile_fhir(obs, &edited, &timing);
+    let obs = reconcile_fhir(obs, &edited);
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
     let options = CommitOptions {

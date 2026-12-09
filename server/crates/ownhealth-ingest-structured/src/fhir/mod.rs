@@ -1305,7 +1305,7 @@ impl Run<'_> {
         obs.document_id = Some(self.document_id);
         obs.report_key = self.report_keys.get(tail).cloned();
         obs.sensitivity = mapping::sensitivity(resource);
-        obs.fhir = Some(resource.clone());
+        obs.fhir = Some(ownhealth_core::fhir::Received::new(resource.clone()));
         if received_loinc.is_some() {
             obs.loinc = received_loinc;
         }

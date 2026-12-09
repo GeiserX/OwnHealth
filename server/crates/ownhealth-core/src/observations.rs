@@ -238,11 +238,12 @@ pub struct ObservationIn {
     pub report_key: Option<String>,
     #[serde(default)]
     pub sensitivity: Vec<String>,
-    /// The resource a structured source sent (with a reviewer's edits of its value or code); none
-    /// for a row built from its columns. The stored resource is built from it and the row
-    /// (`fhir::stored_observation`), and it is kept as the row's `source_fhir`.
+    /// The resource a structured source sent, as sent ([`crate::fhir::Received`]: a reviewer's
+    /// edits are recorded beside it); none for a row built from its columns. The stored resource is
+    /// built from it and the row (`fhir::stored_observation`), and it is kept as the row's
+    /// `source_fhir` exactly as sent.
     #[serde(default)]
-    pub fhir: Option<Value>,
+    pub fhir: Option<crate::fhir::Received>,
 }
 
 impl ObservationIn {
@@ -347,8 +348,8 @@ pub struct Observation {
     /// The resource as exported: built from the row, or what a source sent with the parts the
     /// row's judgment decides built from the row (`fhir::stored_observation`).
     pub fhir: Value,
-    /// The resource as its source sent it (with a reviewer's edits of its value or code), for a
-    /// row from a structured source written since migration 1395; none for a row built from its
+    /// The resource exactly as its source sent it, for a row from a structured source written
+    /// since migration 1395; none for a row built from its
     /// columns. Read it through [`Observation::source_resource`].
     #[serde(skip_serializing)]
     #[sqlx(default)]
@@ -521,6 +522,10 @@ pub struct Edited {
     pub range: bool,
     /// Numeric bounds were typed (stored as a typed range).
     pub bounds: bool,
+    /// One bound was typed and the other kept: the unit of the basis the kept bound was read in
+    /// (`Some(None)` for unitless bounds). The judge refuses the pair when that unit is not on the
+    /// value's scale, since the kept bound would be stored and judged in the value's unit.
+    pub kept_bound_unit: Option<Option<String>>,
 }
 
 /// The columns of a lab row a reviewer may change when accepting it from the review queue or as an
@@ -598,12 +603,18 @@ fn required(name: &str, edit: &Option<Option<String>>, current: &str) -> Result<
 }
 
 impl ObservationEdit {
-    /// Read an accept's `edits`. A key outside the struct is refused (HTTP 400).
+    /// Read an accept's `edits`. A key outside the struct is refused (HTTP 400); a value a column
+    /// it names cannot hold is an invalid edit (HTTP 422).
     pub fn from_json(edits: Option<&Value>) -> Result<ObservationEdit> {
         match edits {
             None | Some(Value::Null) => Ok(ObservationEdit::default()),
-            Some(v @ Value::Object(_)) => {
-                serde_json::from_value(v.clone()).map_err(|e| Error::BadRequest(e.to_string()))
+            Some(Value::Object(m)) => {
+                // the keys alone first (every column takes null), so an unknown key is told apart
+                // from a bad value whatever order they come in
+                let keys: Map<String, Value> = m.keys().map(|k| (k.clone(), Value::Null)).collect();
+                serde_json::from_value::<ObservationEdit>(Value::Object(keys))
+                    .map_err(|e| Error::BadRequest(e.to_string()))?;
+                serde_json::from_value(Value::Object(m.clone())).map_err(|e| Error::Invalid(e.to_string()))
             }
             Some(_) => Err(Error::BadRequest("edits must be an object".into())),
         }
@@ -698,6 +709,14 @@ impl ObservationEdit {
         let low = changed(&self.ref_low, &obs.ref_low);
         let high = changed(&self.ref_high, &obs.ref_high);
         if low.is_some() || high.is_some() {
+            // a bound kept beside a typed one was read in its basis's unit
+            let kept = if low.is_none() { obs.ref_low } else { obs.ref_high };
+            if (low.is_none() || high.is_none())
+                && kept.is_some()
+                && let Some(basis) = &obs.ref_basis
+            {
+                edited.kept_bound_unit = Some(basis.unit.clone());
+            }
             obs.ref_low = low.unwrap_or(obs.ref_low);
             obs.ref_high = high.unwrap_or(obs.ref_high);
             if let (Some(lo), Some(hi)) = (obs.ref_low, obs.ref_high)
@@ -836,7 +855,20 @@ pub async fn commit_observation(
     // the resource is derived from the row as judged: a received one keeps what it sent apart from
     // the parts the row's judgment decides, which are built from the row; what arrived is kept as
     // `source_fhir`, the evidence version identity and the source's UCUM code are read from
-    let resource = crate::fhir::stored_observation(obs, opts.status, timing);
+    // the part of a received resource the row's value came from, as its importer named it
+    let part = match (&obs.fhir, &src) {
+        (None, _) => crate::fhir::ValuePart::Unknown,
+        (Some(_), SrcRef::New(s)) => crate::fhir::ValuePart::of_import_ref(s.import_ref.as_deref()),
+        (Some(_), SrcRef::Id(_)) => {
+            let import_ref: Option<String> = sqlx::query_scalar("select import_ref from src where id = $1")
+                .bind(&src_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten();
+            crate::fhir::ValuePart::of_import_ref(import_ref.as_deref())
+        }
+    };
+    let resource = crate::fhir::stored_observation(obs, opts.status, timing, part);
     let id: Uuid = sqlx::query_scalar(
         "insert into observation (profile_id, category, source_kind, printed_name, printed_value, printed_unit, \
          printed_ref_range, printed_flag, value_num, value_cmp, value_text, value_code, method, ref_low, ref_high, \
@@ -887,7 +919,12 @@ pub async fn commit_observation(
     .bind(opts.supersedes)
     .bind(&resource)
     .bind(obs.ref_basis.as_ref().map(sqlx::types::Json))
-    .bind(obs.fhir.as_ref().filter(|r| r.is_object()))
+    .bind(
+        obs.fhir
+            .as_ref()
+            .map(crate::fhir::Received::sent)
+            .filter(|r| r.is_object()),
+    )
     .fetch_one(conn)
     .await?;
     Ok(Committed { id, src_id })
@@ -1204,5 +1241,23 @@ mod tests {
         let (obs, columns, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
         assert!(!edited.unit && columns.is_empty());
         assert_eq!(obs.unit_ucum.as_deref(), Some("mg/dL"));
+    }
+
+    /// An accept's edits name only columns a reviewer may change (HTTP 400 for any other key); a
+    /// value one of those columns cannot hold is an invalid edit (HTTP 422).
+    #[test]
+    fn a_bad_value_of_an_editable_column_is_invalid() {
+        let bad = ObservationEdit::from_json(Some(&serde_json::json!({"value_num": "not a number"})));
+        assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
+        let bad = ObservationEdit::from_json(Some(&serde_json::json!({"loinc": 7})));
+        assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
+        let unknown = ObservationEdit::from_json(Some(&serde_json::json!({"interpretation": "H"})));
+        assert!(matches!(unknown, Err(Error::BadRequest(_))), "{unknown:?}");
+        let mixed = ObservationEdit::from_json(Some(&serde_json::json!({"fhir": {}, "value_num": "x"})));
+        assert!(matches!(mixed, Err(Error::BadRequest(_))), "{mixed:?}");
+        assert!(matches!(
+            ObservationEdit::from_json(Some(&serde_json::json!([]))),
+            Err(Error::BadRequest(_))
+        ));
     }
 }

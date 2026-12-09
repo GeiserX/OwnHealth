@@ -456,10 +456,16 @@ async fn load_points(
         // stored bounds that cannot judge the value (another scale, out of order) assess nothing; the
         // basis is read through the row so a schema from before migration 1394 reads as no basis
         let basis: Option<sqlx::types::Json<ownhealth_normalize::RefBasis>> = r.try_get("ref_basis")?;
-        // the value's unit is read as its writer read it: the code a FHIR source sent, else the display
+        // the value's unit is read as its writer read it: the code a FHIR source (or its reviewer)
+        // gave, else the display
         let unit: Option<String> = r.try_get("printed_unit")?;
         let source_fhir: Option<Value> = r.try_get("source_fhir")?;
-        let source = ownhealth_normalize::source_ucum(source_fhir.is_some(), source_fhir.as_ref(), loinc.as_deref());
+        let unit_ucum: Option<String> = r.try_get("unit_ucum")?;
+        let source = ownhealth_normalize::stored_unit_code(
+            ownhealth_normalize::source_ucum(source_fhir.is_some(), source_fhir.as_ref(), loinc.as_deref()),
+            unit_ucum.as_deref(),
+            unit.as_deref(),
+        );
         let value_num: Option<Decimal> = r.try_get("value_num")?;
         let (ref_low, ref_high): (Option<Decimal>, Option<Decimal>) = (r.try_get("ref_low")?, r.try_get("ref_high")?);
         // numeric bounds assess a number only: a text result keeps received bounds as stored, and

@@ -47,7 +47,7 @@ pub use store::{
     AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, add_alias, age_at,
     has_fhir_bounds, judge, known_sex, normalize_correction, normalize_pdf_row, normalize_received_row, normalize_row,
     range_language, read_basis, rederive, register, report_provider, resolve_stored_range, resource_language,
-    source_ucum, stored_basis,
+    source_ucum, stored_basis, stored_source_ucum, stored_unit_code,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";

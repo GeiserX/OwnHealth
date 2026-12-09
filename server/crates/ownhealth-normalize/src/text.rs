@@ -943,11 +943,21 @@ pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<
     let first = top[0];
     let bounds = |r: &RefRange| (r.low, r.high, r.low_inclusive, r.high_inclusive);
     let first_titre = range_titre(&first.text);
-    if top
-        .iter()
-        .skip(1)
-        .any(|r| bounds(r) != bounds(first) || r.text_code != first.text_code || range_titre(&r.text) != first_titre)
-    {
+    // a band with no numbers and no code judges by its text, read as a range is typed (`< 50`);
+    // text that does not read as one is compared as written
+    let text_reading = |r: &RefRange| {
+        (r.low.is_none() && r.high.is_none() && r.text_code.is_none()).then(|| match parse_manual_range(&r.text) {
+            Some(p) => Ok((bounds(&p), p.text_code)),
+            None => Err(r.text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()),
+        })
+    };
+    let first_reading = text_reading(first);
+    if top.iter().skip(1).any(|r| {
+        bounds(r) != bounds(first)
+            || r.text_code != first.text_code
+            || range_titre(&r.text) != first_titre
+            || text_reading(r) != first_reading
+    }) {
         return None;
     }
     Some(first)
@@ -1434,5 +1444,25 @@ mod tests {
         assert_eq!(exact_decimal(&json!(0.5)), Some(Decimal::new(5, 1)));
         assert_eq!(exact_decimal(&json!(36.525)), Some(Decimal::new(36525, 3)));
         assert_eq!(exact_decimal(&json!("28")), None);
+    }
+
+    /// Ranges with no numbers and no code are judged by their text: two that apply and read
+    /// differently are not picked, as bands with different numbers are not; the same range written
+    /// twice still is.
+    #[test]
+    fn text_ranges_that_read_differently_are_not_picked() {
+        let band = |text: &str| RefRange {
+            low: None,
+            high: None,
+            text: text.into(),
+            applies_to: serde_json::json!({"age_min": 0}),
+            low_inclusive: true,
+            high_inclusive: true,
+            text_code: None,
+        };
+        let child = Age::years(9);
+        assert!(pick_range_at(&[band("< 50"), band("< 80")], None, Some(&child)).is_none());
+        assert!(pick_range_at(&[band("< 50"), band("<50")], None, Some(&child)).is_some());
+        assert!(pick_range_at(&[band("< 50"), band("< 50")], None, Some(&child)).is_some());
     }
 }

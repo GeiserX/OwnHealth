@@ -479,7 +479,7 @@ async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
         "code": {"text": "Synthetic imported observation"},
         "effectiveDateTime": "2026-11",
     });
-    input.fhir = Some(supplied.clone());
+    input.fhir = Some(ownhealth_core::fhir::Received::new(supplied.clone()));
     // the importer reads "2026-11" as an unspecified time at its first instant; while the row says
     // that, the resource keeps its own partial date
     input.effective_at = chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00+00:00")?;

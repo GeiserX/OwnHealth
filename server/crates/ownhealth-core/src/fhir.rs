@@ -146,25 +146,152 @@ pub fn observation_with_date(
     drop_none(pairs)
 }
 
-/// The unit the stored bounds are exported in. A basis keeps three cases apart, and so does this
-/// match: a row stored before migration 1394 has no basis, and its bounds were read in the value's
-/// unit; a basis with no unit holds unitless bounds, exported with no unit whatever unit the value
-/// has; a basis with a unit holds bounds in that unit (the value's display unit when it is the
-/// value's UCUM unit).
-fn bounds_unit<'a>(basis: Option<&'a RefBasis>, display: Option<&'a str>, ucum: Option<&str>) -> Option<&'a str> {
+/// The unit the stored bounds are exported in, as a display unit and a UCUM code. A basis keeps
+/// three cases apart, and so does this match: a row stored before migration 1394 has no basis, and
+/// its bounds were read in the value's unit; a basis with no unit holds unitless bounds, exported
+/// with no unit whatever unit the value has; a basis with a unit holds bounds in that unit. Bounds
+/// in the value's UCUM unit carry its code with the display unit the value shows (the code alone
+/// when the value has no display unit), so a reader takes them on the value's scale whatever the
+/// display says.
+fn bounds_unit<'a>(
+    basis: Option<&'a RefBasis>,
+    display: Option<&'a str>,
+    ucum: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let ucum = ucum.filter(|u| !u.is_empty());
     match basis {
-        None => display,
-        Some(RefBasis { unit: None, .. }) => None,
-        Some(RefBasis { unit: Some(u), .. }) if Some(u.as_str()) == ucum => display,
-        Some(RefBasis { unit: Some(u), .. }) => Some(u.as_str()),
+        None => (display.or(ucum), ucum),
+        Some(RefBasis { unit: None, .. }) => (None, None),
+        Some(RefBasis { unit: Some(u), .. }) if Some(u.as_str()) == ucum => (display.or(ucum), ucum),
+        Some(RefBasis { unit: Some(u), .. }) => (Some(u.as_str()), None),
+    }
+}
+
+/// The parts of a received resource a reviewer's edit replaced: each is built from the row when
+/// the row is stored ([`stored_observation`]), on the part of the resource the row's value came
+/// from. The resource as sent stays as sent ([`Received::sent`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rebuilt {
+    /// `value[x]`: the value, its comparator and its unit.
+    pub value: bool,
+    /// `code`: the analyte's LOINC and name.
+    pub code: bool,
+    /// `category`.
+    pub category: bool,
+    /// The effective time.
+    pub effective: bool,
+}
+
+impl Rebuilt {
+    /// The parts an edited column feeds.
+    pub fn of_column(&mut self, column: &str) {
+        match column {
+            "value_num" | "value_cmp" | "value_code" | "value_text" | "printed_value" | "printed_unit"
+            | "unit_ucum" => {
+                self.value = true;
+            }
+            "loinc" | "printed_name" => self.code = true,
+            "category" => self.category = true,
+            "effective_at" => self.effective = true,
+            _ => {}
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.value || self.code || self.category || self.effective
+    }
+}
+
+/// A resource a structured source sent, exactly as it sent it: what a row keeps as `source_fhir`,
+/// and reads its version identity, its UCUM code and its language from. It cannot be changed in
+/// place. A reviewer's edit is recorded beside it ([`Received::rebuilding`]) and lands only in the
+/// stored resource, which [`stored_observation`] builds from it and the row. Serialized, it is the
+/// resource as sent and nothing else.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Received {
+    sent: Value,
+    /// The resource a stored row carries (its reviewer's edits included), which a row stored
+    /// again from it continues; none for a resource just received.
+    #[serde(skip)]
+    stored: Option<Value>,
+    #[serde(skip)]
+    rebuilt: Rebuilt,
+}
+
+impl Received {
+    /// A resource as a source sent it.
+    pub fn new(sent: Value) -> Self {
+        Received {
+            sent,
+            stored: None,
+            rebuilt: Rebuilt::default(),
+        }
+    }
+
+    /// A stored row's resource, to store the row again (rederive): as sent (`source_fhir`, else for
+    /// a row stored before migration 1395 its `fhir`), continuing the resource the row is stored
+    /// with, so a reviewer's earlier edit stays.
+    pub fn of_row(o: &Observation) -> Self {
+        Received {
+            sent: o.source_resource().clone(),
+            stored: Some(o.fhir.clone()),
+            rebuilt: Rebuilt::default(),
+        }
+    }
+
+    /// The resource as its source sent it.
+    pub fn sent(&self) -> &Value {
+        &self.sent
+    }
+
+    /// This resource with `parts` built from the row when it is stored, as a reviewer edited them.
+    pub fn rebuilding(mut self, parts: Rebuilt) -> Self {
+        self.rebuilt = parts;
+        self
+    }
+
+    /// The resource the stored one is built from.
+    fn base(&self) -> &Value {
+        self.stored.as_ref().unwrap_or(&self.sent)
+    }
+}
+
+/// The part of a received Observation a row's value came from, as its importer named it in the
+/// row's `import_ref` (`<bundle>/Observation/<id>` for the resource's own value,
+/// `...#component<n>` for a component).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ValuePart {
+    /// Not named: told by the row's LOINC ([`Judged::apply`]).
+    #[default]
+    Unknown,
+    /// The resource's own value.
+    Resource,
+    /// Component `n`.
+    Component(usize),
+}
+
+impl ValuePart {
+    pub fn of_import_ref(import_ref: Option<&str>) -> Self {
+        let Some(reference) = import_ref.filter(|r| !r.is_empty()) else {
+            return ValuePart::Unknown;
+        };
+        match reference.rsplit_once('#') {
+            None => ValuePart::Resource,
+            Some((_, fragment)) => fragment
+                .strip_prefix("component")
+                .and_then(|n| n.parse().ok())
+                .map_or(ValuePart::Unknown, ValuePart::Component),
+        }
     }
 }
 
 /// The columns of a lab row, as it is stored, that the judgment-dependent parts of its FHIR
 /// Observation are built from: the flag, the bounds with their basis and printed text, the value's
-/// unit and UCUM code, and the timing. Every stored resource carries exactly the parts these build
-/// ([`stored_observation`], [`rederived_observation`]), so no reader of the resource sees a flag,
-/// range, unit or date the row does not store.
+/// unit and UCUM code, and the timing; and the part of a received resource the row's value came
+/// from. Every stored resource carries exactly the parts these build ([`stored_observation`],
+/// [`rederived_observation`]), so no reader of the resource sees a flag, range, unit or date the
+/// row does not store.
 #[derive(Debug, Clone, Copy)]
 pub struct Judged<'a> {
     interpretation: Option<&'a str>,
@@ -176,6 +303,7 @@ pub struct Judged<'a> {
     basis: Option<&'a RefBasis>,
     loinc: Option<&'a str>,
     timing: EffectiveTiming,
+    part: ValuePart,
 }
 
 impl<'a> Judged<'a> {
@@ -191,6 +319,7 @@ impl<'a> Judged<'a> {
             basis: o.ref_basis.as_ref(),
             loinc: o.loinc.as_deref(),
             timing,
+            part: ValuePart::Unknown,
         }
     }
 
@@ -206,7 +335,13 @@ impl<'a> Judged<'a> {
             basis: o.basis(),
             loinc: o.loinc.as_deref(),
             timing: o.timing(),
+            part: ValuePart::Unknown,
         }
+    }
+
+    /// The row whose value came from `part` of its received resource.
+    pub fn from_part(self, part: ValuePart) -> Self {
+        Judged { part, ..self }
     }
 
     /// `interpretation`: the row's flag, or none.
@@ -219,13 +354,18 @@ impl<'a> Judged<'a> {
         }
     }
 
-    /// `referenceRange`: the stored bounds, each endpoint in the unit of its basis, and the printed
-    /// text; none when the row stores neither.
+    /// `referenceRange`: the stored bounds, each endpoint in the unit of its basis ([`bounds_unit`]),
+    /// and the printed text; none when the row stores neither.
     fn reference_range(&self) -> Value {
-        let unit = bounds_unit(self.basis, self.printed_unit, self.unit_ucum);
+        let (unit, code) = bounds_unit(self.basis, self.printed_unit, self.unit_ucum);
         // an endpoint is written only with its value: a unit alone states no bound
         let endpoint = |v: Option<&Decimal>| match v {
-            Some(_) => drop_none(vec![("value", num(v)), ("unit", s(unit))]),
+            Some(_) => drop_none(vec![
+                ("value", num(v)),
+                ("unit", s(unit)),
+                ("system", s(code.map(|_| UCUM))),
+                ("code", s(code)),
+            ]),
             None => Value::Null,
         };
         let reference = drop_none(vec![
@@ -269,40 +409,80 @@ impl<'a> Judged<'a> {
         })
     }
 
+    /// Write the row's effective time on `resource`, in place of any it has.
+    fn put_effective(&self, resource: &mut Map<String, Value>) {
+        for k in EFFECTIVE_X {
+            resource.shift_remove(k);
+        }
+        resource.insert("effectiveDateTime".into(), self.effective());
+    }
+
     /// `resource` with every part this builds set from the row: the effective time on the resource,
-    /// the flag, range and quantity unit on the part the row's value came from (the resource, or the
-    /// one component coded with the row's LOINC). A part the row stores none of is removed. When
-    /// the part cannot be told (several valued components, none coded with the row's LOINC), only
-    /// the effective time is set.
-    pub fn apply(&self, mut resource: Map<String, Value>) -> Map<String, Value> {
+    /// and the flag, range and quantity unit on the part the row's value came from ([`Judged::part`]).
+    /// A part the row stores none of is removed. See [`Judged::try_apply`] for a part that cannot be
+    /// told.
+    pub fn apply(&self, resource: Map<String, Value>) -> Map<String, Value> {
+        match self.try_apply(resource) {
+            Ok(r) | Err((r, _)) => r,
+        }
+    }
+
+    /// [`Judged::apply`], telling when the part the row's value came from cannot be told (no part
+    /// named, several valued parts, none coded with the row's LOINC): then no part states the row's
+    /// judgment, so none keeps a flag or range either, and the error says so.
+    pub fn try_apply(
+        &self,
+        mut resource: Map<String, Value>,
+    ) -> std::result::Result<Map<String, Value>, (Map<String, Value>, String)> {
         // the resource's own time (a partial date, a period, an instant at its offset) stays while
-        // it states the row's timing, read as the importer reads it; the row's is written otherwise
-        let states_row = time::resource_timing(&resource)
-            .is_some_and(|t| Judged { timing: t, ..*self }.effective() == self.effective());
-        if !states_row {
-            for k in [
-                "effectiveDateTime",
-                "effectiveInstant",
-                "effectivePeriod",
-                "effectiveTiming",
-            ] {
-                resource.shift_remove(k);
-            }
-            resource.insert("effectiveDateTime".into(), self.effective());
-        }
-        let Some(part) = value_part(&mut resource, self.loinc) else {
-            return resource;
-        };
-        put(part, "interpretation", self.interpretation());
-        put(part, "referenceRange", self.reference_range());
-        if let Some(Value::Object(q)) = part.get_mut("valueQuantity") {
-            for (k, v) in self.quantity_unit() {
-                put(q, k, v);
+        // it states the row's timing, at the row's precision, read as the importer reads it; the
+        // row's is written otherwise. A resource that sent no time gets none: the row's is then a
+        // storage fallback, the import clock, unless a reviewer gave one (`Rebuilt::effective`)
+        if let Some(sent) = time::resource_timing(&resource) {
+            let states_row = sent.precision() == self.timing.precision()
+                && Judged { timing: sent, ..*self }.effective() == self.effective();
+            if !states_row {
+                self.put_effective(&mut resource);
             }
         }
-        resource
+        match locate(&resource, self.part, self.loinc) {
+            Ok(at) => {
+                if let Some(part) = part_mut(&mut resource, at) {
+                    put(part, "interpretation", self.interpretation());
+                    put(part, "referenceRange", self.reference_range());
+                    if let Some(Value::Object(q)) = part.get_mut("valueQuantity") {
+                        for (k, v) in self.quantity_unit() {
+                            put(q, k, v);
+                        }
+                    }
+                }
+                Ok(resource)
+            }
+            Err(candidates) => {
+                for at in &candidates {
+                    if let Some(part) = part_mut(&mut resource, *at) {
+                        part.shift_remove("interpretation");
+                        part.shift_remove("referenceRange");
+                    }
+                }
+                let why = format!(
+                    "the part of the resource the row's value came from cannot be told ({:?}, LOINC {:?}, {} valued parts)",
+                    self.part,
+                    self.loinc,
+                    candidates.len()
+                );
+                Err((resource, why))
+            }
+        }
     }
 }
+
+const EFFECTIVE_X: [&str; 4] = [
+    "effectiveDateTime",
+    "effectiveInstant",
+    "effectivePeriod",
+    "effectiveTiming",
+];
 
 /// Set `key` to `v`, or remove it when `v` is null, an empty list or an empty object.
 fn put(m: &mut Map<String, Value>, key: &str, v: Value) {
@@ -319,15 +499,29 @@ fn put(m: &mut Map<String, Value>, key: &str, v: Value) {
     }
 }
 
-/// The part of an Observation a row's value came from: the resource itself when no component has
-/// a value; else the one valued part (the resource or a component) coded with `loinc`; else the
-/// only valued part. None when it cannot be told.
-fn value_part<'r>(resource: &'r mut Map<String, Value>, loinc: Option<&str>) -> Option<&'r mut Map<String, Value>> {
-    const VALUE_X: [&str; 3] = ["valueQuantity", "valueCodeableConcept", "valueString"];
-    let valued = |m: &Map<String, Value>| VALUE_X.iter().any(|k| m.contains_key(*k));
-    let components: Vec<(usize, Option<String>)> = resource
-        .get("component")
-        .and_then(Value::as_array)
+/// A part of an Observation holds a value: any `value[x]`.
+fn valued(m: &Map<String, Value>) -> bool {
+    m.keys().any(|k| k.starts_with("value"))
+}
+
+/// Where in an Observation a row's value came from: `Ok(None)` the resource itself, `Ok(Some(i))`
+/// component `i`. The part the importer named ([`ValuePart`]) when the resource has it; else the
+/// resource itself when no component has a value; else the one valued part coded with `loinc`;
+/// else the only valued part. `Err` with every valued part when it cannot be told.
+fn locate(
+    resource: &Map<String, Value>,
+    part: ValuePart,
+    loinc: Option<&str>,
+) -> std::result::Result<Option<usize>, Vec<Option<usize>>> {
+    let components = resource.get("component").and_then(Value::as_array);
+    match part {
+        ValuePart::Component(n) if components.and_then(|cs| cs.get(n)).is_some_and(Value::is_object) => {
+            return Ok(Some(n));
+        }
+        ValuePart::Resource if valued(resource) => return Ok(None),
+        _ => {}
+    }
+    let valued_components: Vec<(usize, Option<String>)> = components
         .map(|cs| {
             cs.iter()
                 .enumerate()
@@ -339,24 +533,27 @@ fn value_part<'r>(resource: &'r mut Map<String, Value>, loinc: Option<&str>) -> 
                 .collect()
         })
         .unwrap_or_default();
-    if components.is_empty() {
-        return Some(resource);
+    if valued_components.is_empty() {
+        return Ok(None);
     }
     let top = valued(resource).then(|| loinc_of(resource.get("code")));
-    // None: the resource; Some(i): component i
     let mut parts: Vec<(Option<usize>, Option<String>)> = top.into_iter().map(|c| (None, c)).collect();
-    parts.extend(components.into_iter().map(|(i, c)| (Some(i), c)));
+    parts.extend(valued_components.into_iter().map(|(i, c)| (Some(i), c)));
     let coded: Vec<Option<usize>> = parts
         .iter()
         .filter(|(_, c)| loinc.is_some() && c.as_deref() == loinc)
         .map(|(i, _)| *i)
         .collect();
-    let pick = match (coded.as_slice(), parts.as_slice()) {
-        ([one], _) => *one,
-        ([], [(only, _)]) => *only,
-        _ => return None,
-    };
-    match pick {
+    match (coded.as_slice(), parts.as_slice()) {
+        ([one], _) => Ok(*one),
+        ([], [(only, _)]) => Ok(*only),
+        _ => Err(parts.into_iter().map(|(i, _)| i).collect()),
+    }
+}
+
+/// The part [`locate`] found: the resource, or component `i`.
+fn part_mut(resource: &mut Map<String, Value>, at: Option<usize>) -> Option<&mut Map<String, Value>> {
+    match at {
         None => Some(resource),
         Some(i) => resource
             .get_mut("component")
@@ -366,31 +563,82 @@ fn value_part<'r>(resource: &'r mut Map<String, Value>, loinc: Option<&str>) -> 
     }
 }
 
-/// The resource a row is stored with: a received resource (`o.fhir`) with every judgment-dependent
-/// part built from the row ([`Judged::apply`]), else the resource built from the row. Every writer
-/// stores this through `commit_observation`, after the row was judged.
-pub fn stored_observation(o: &ObservationIn, status: &str, timing: EffectiveTiming) -> Value {
-    match &o.fhir {
-        Some(Value::Object(received)) => Value::Object(Judged::of_new(o, timing).apply(received.clone())),
-        _ => observation_with_date(
-            o,
-            status,
-            timing.precision(),
-            timing
-                .stored_date()
-                .filter(|_| timing.precision() == EffectivePrecision::Date),
-        ),
+/// The resource a row is stored with. For a received resource (`o.fhir`): the resource it
+/// continues ([`Received`]), with the parts a reviewer edited built from the row on the part its
+/// value came from (`part`), and every judgment-dependent part built from the row
+/// ([`Judged::apply`]). Else the resource built from the row. Every writer stores this through
+/// `commit_observation`, after the row was judged.
+pub fn stored_observation(o: &ObservationIn, status: &str, timing: EffectiveTiming, part: ValuePart) -> Value {
+    let Some((received, Value::Object(base))) = o.fhir.as_ref().map(|r| (r, r.base())) else {
+        return built_observation(o, status, timing);
+    };
+    let mut resource = base.clone();
+    let rebuilt = received.rebuilt;
+    if rebuilt.any() {
+        let Value::Object(built) = built_observation(o, status, timing) else {
+            unreachable!("an Observation is built as an object");
+        };
+        if rebuilt.category {
+            put(
+                &mut resource,
+                "category",
+                built.get("category").cloned().unwrap_or(Value::Null),
+            );
+        }
+        if rebuilt.effective {
+            Judged::of_new(o, timing).put_effective(&mut resource);
+        }
+        // the value and code edits go on the part the row's value came from; when it cannot be
+        // told they stay on the row's columns only, and the commit removes the flag and range the
+        // candidates carry (`Judged::try_apply`)
+        if (rebuilt.value || rebuilt.code)
+            && let Ok(at) = locate(&resource, part, o.loinc.as_deref())
+            && let Some(target) = part_mut(&mut resource, at)
+        {
+            if rebuilt.value {
+                target.retain(|k, _| !k.starts_with("value"));
+                for (k, v) in built.iter().filter(|(k, _)| k.starts_with("value")) {
+                    target.insert(k.clone(), v.clone());
+                }
+            }
+            if rebuilt.code {
+                put(target, "code", built.get("code").cloned().unwrap_or(Value::Null));
+            }
+        }
     }
+    Value::Object(Judged::of_new(o, timing).from_part(part).apply(resource))
 }
 
-/// A stored row's resource with its judgment-dependent parts built again from its columns. A row
-/// written through `commit_observation` stores exactly this; a different value means a writer
-/// stored a part the row does not say (a stale flag, range, unit or date).
-pub fn rederived_observation(o: &Observation) -> Value {
-    match &o.fhir {
-        Value::Object(stored) => Value::Object(Judged::of_stored(o).apply(stored.clone())),
-        other => other.clone(),
+/// The resource built from a row's columns alone.
+fn built_observation(o: &ObservationIn, status: &str, timing: EffectiveTiming) -> Value {
+    observation_with_date(
+        o,
+        status,
+        timing.precision(),
+        timing
+            .stored_date()
+            .filter(|_| timing.precision() == EffectivePrecision::Date),
+    )
+}
+
+/// A stored row's resource with its judgment-dependent parts built again from its columns, the
+/// row's value read from the part of the resource its `import_ref` names. A row written through
+/// `commit_observation` stores exactly this; a different value means a writer stored a part the row
+/// does not say (a stale flag, range, unit or date). An error when the stored resource is no
+/// Observation, or the part the row's value came from cannot be told, so no check passes on a
+/// resource it could not read.
+pub fn rederived_observation(o: &Observation, import_ref: Option<&str>) -> std::result::Result<Value, String> {
+    let Value::Object(stored) = &o.fhir else {
+        return Err(format!("the stored resource is not an object: {}", o.fhir));
+    };
+    if stored.get("resourceType").and_then(Value::as_str) != Some("Observation") {
+        return Err(format!("the stored resource is not an Observation: {}", o.fhir));
     }
+    Judged::of_stored(o)
+        .from_part(ValuePart::of_import_ref(import_ref))
+        .try_apply(stored.clone())
+        .map(Value::Object)
+        .map_err(|(_, why)| why)
 }
 
 pub fn condition(c: &ConditionIn) -> Value {
@@ -770,7 +1018,7 @@ mod tests {
         assert!(!kept.contains_key("effectiveDateTime"));
         assert_eq!(
             kept["referenceRange"],
-            json!([{"high": {"value": 1.2, "unit": "mg/dL"}}])
+            json!([{"high": {"value": 1.2, "unit": "mg/dL", "system": UCUM, "code": "mg/dL"}}])
         );
         let day = at("2026-12-08T12:00:00+00:00");
         let moved = Judged::of_new(&o, EffectiveTiming::date_only(day, day.date_naive())).apply(sent);
@@ -781,5 +1029,155 @@ mod tests {
         };
         let first = EffectiveTiming::unspecified(at("2026-11-01T00:00:00+00:00"));
         assert_eq!(Judged::of_new(&o, first).apply(month)["effectiveDateTime"], "2026-11");
+    }
+
+    /// The endpoints of a range in the value's UCUM unit carry that code with the display unit the
+    /// value shows, so the range is read in the value's unit wherever the resource goes; with no
+    /// display unit the code is the unit.
+    #[test]
+    fn endpoints_in_the_values_ucum_unit_carry_its_code() {
+        let mut o = lab(json!({"source": "received", "unit": "mg/dL", "lang": "en"}));
+        o.printed_unit = Some("milligrams per deciliter".into());
+        let r = observation(&o, "current", EffectivePrecision::Unspecified);
+        for end in ["low", "high"] {
+            let q = &r["referenceRange"][0][end];
+            assert_eq!(q["unit"], "milligrams per deciliter", "{q}");
+            assert_eq!((&q["system"], &q["code"]), (&json!(UCUM), &json!("mg/dL")), "{q}");
+        }
+        o.printed_unit = None;
+        let r = observation(&o, "current", EffectivePrecision::Unspecified);
+        let q = &r["referenceRange"][0]["low"];
+        assert_eq!((&q["unit"], &q["code"]), (&json!("mg/dL"), &json!("mg/dL")), "{q}");
+        let legacy = lab(Value::Null);
+        let q = &observation(&legacy, "current", EffectivePrecision::Unspecified)["referenceRange"][0]["high"];
+        assert_eq!((&q["unit"], &q["code"]), (&json!("mg/dL"), &json!("mg/dL")), "{q}");
+    }
+
+    /// A partial date states only a time of that precision: an exact instant at its first moment is
+    /// another timing, and is written.
+    #[test]
+    fn an_exact_instant_replaces_the_partial_date_it_falls_on() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).expect("instant");
+        let o = lab(json!({"source": "received", "unit": "mg/dL", "lang": "en"}));
+        for partial in ["2026-11", "2026"] {
+            let Value::Object(sent) = json!({"resourceType": "Observation", "effectiveDateTime": partial}) else {
+                return;
+            };
+            let first = if partial == "2026" {
+                "2026-01-01T00:00:00+00:00"
+            } else {
+                "2026-11-01T00:00:00+00:00"
+            };
+            let exact = Judged::of_new(&o, EffectiveTiming::exact(at(first))).apply(sent);
+            assert_eq!(exact["effectiveDateTime"], first, "{partial}");
+        }
+    }
+
+    /// A resource that sent no time gets none from the row: the time the row holds is a storage
+    /// fallback (the import clock), which no source or reviewer gave.
+    #[test]
+    fn a_resource_with_no_time_is_given_none() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-09T10:11:12+00:00").expect("instant");
+        let o = lab(json!({"source": "received", "unit": "mg/dL", "lang": "en"}));
+        let Value::Object(sent) = json!({"resourceType": "Observation", "valueQuantity": {"value": 0.9}}) else {
+            return;
+        };
+        let stored = Judged::of_new(&o, EffectiveTiming::unspecified(at)).apply(sent);
+        assert!(
+            ["effectiveDateTime", "effectiveInstant", "effectivePeriod"]
+                .iter()
+                .all(|k| !stored.contains_key(*k)),
+            "{stored:?}"
+        );
+    }
+
+    fn panel() -> Map<String, Value> {
+        let flag = |c: &str| json!([{"coding": [{"code": c}]}]);
+        let Value::Object(m) = json!({
+            "resourceType": "Observation",
+            "effectiveDateTime": "2026-12-07T12:00:00+00:00",
+            "component": [
+                {"code": {"coding": [{"system": "http://loinc.org", "code": "2160-0"}]},
+                 "valueQuantity": {"value": 0.9, "unit": "mg/dL"}, "interpretation": flag("L")},
+                {"code": {"coding": [{"system": "http://loinc.org", "code": "2160-0"}]},
+                 "valueQuantity": {"value": 1.9, "unit": "mg/dL"}, "interpretation": flag("L")},
+                {"code": {"coding": [{"system": "http://loinc.org", "code": "5821-4"}]},
+                 "valueInteger": 9, "interpretation": flag("L")},
+            ],
+        }) else {
+            unreachable!()
+        };
+        m
+    }
+
+    /// The importer names the part a row's value came from; that part takes the row's judgment
+    /// whatever its code (two components with one LOINC) or value type, and no other part changes.
+    #[test]
+    fn the_named_component_takes_the_rows_judgment() {
+        assert_eq!(
+            ValuePart::of_import_ref(Some("b/Observation/x#component2")),
+            ValuePart::Component(2)
+        );
+        assert_eq!(ValuePart::of_import_ref(Some("b/Observation/x")), ValuePart::Resource);
+        assert_eq!(ValuePart::of_import_ref(None), ValuePart::Unknown);
+        let mut o = lab(json!({"source": "received", "unit": "mg/dL", "lang": "en"}));
+        o.interpretation = Some("H".into());
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T12:00:00+00:00").expect("instant");
+        let timing = EffectiveTiming::unspecified(at);
+        for n in 0..3 {
+            let sent = panel();
+            let stored = Judged::of_new(&o, timing)
+                .from_part(ValuePart::Component(n))
+                .try_apply(sent.clone())
+                .expect("the named part");
+            for (i, c) in stored["component"].as_array().expect("components").iter().enumerate() {
+                if i == n {
+                    assert_eq!(c["interpretation"][0]["coding"][0]["code"], "H", "component {n}");
+                    assert_eq!(c["referenceRange"][0]["high"]["value"], 1.2, "component {n}");
+                } else {
+                    assert_eq!(c, &sent["component"][i], "component {n} changed component {i}");
+                }
+            }
+        }
+    }
+
+    /// When the part a row's value came from cannot be told, no part keeps a flag or range the row
+    /// may not store, and the rederive check is told so instead of passing.
+    #[test]
+    fn an_untold_part_keeps_no_flag_and_fails_the_check() {
+        let mut o = lab(json!({"source": "received", "unit": "mg/dL", "lang": "en"}));
+        o.interpretation = Some("H".into());
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T12:00:00+00:00").expect("instant");
+        let Err((stored, why)) = Judged::of_new(&o, EffectiveTiming::unspecified(at)).try_apply(panel()) else {
+            panic!("two components coded with the row's LOINC were told apart");
+        };
+        assert!(why.contains("cannot be told"), "{why}");
+        for c in stored["component"].as_array().expect("components").iter().take(2) {
+            assert!(
+                c.get("interpretation").is_none() && c.get("referenceRange").is_none(),
+                "{c}"
+            );
+        }
+    }
+
+    /// A reviewer's edit of a component's value is built on that component of the stored resource;
+    /// the resource as sent is kept as sent, and serializes as nothing else.
+    #[test]
+    fn an_edit_lands_on_its_component_and_never_on_the_resource_as_sent() {
+        let mut o = lab(json!({"source": "received", "unit": "mg/dL", "lang": "en"}));
+        o.value_num = Some(Decimal::new(25, 1));
+        o.printed_value = "2.5".into();
+        let sent = Value::Object(panel());
+        let mut parts = Rebuilt::default();
+        parts.of_column("value_num");
+        o.fhir = Some(Received::new(sent.clone()).rebuilding(parts));
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T12:00:00+00:00").expect("instant");
+        let stored = stored_observation(&o, "current", EffectiveTiming::unspecified(at), ValuePart::Component(1));
+        assert_eq!(stored["component"][1]["valueQuantity"]["value"], 2.5, "{stored}");
+        assert!(stored.get("valueQuantity").is_none(), "{stored}");
+        assert_eq!(stored["component"][0], sent["component"][0]);
+        let received = o.fhir.as_ref().expect("received");
+        assert_eq!(received.sent(), &sent);
+        assert_eq!(serde_json::to_value(received).expect("json"), sent);
     }
 }

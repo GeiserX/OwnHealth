@@ -6838,9 +6838,24 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
 /// The stored resource is the one its row derives (`fhir::rederived_observation`), so the parts a
 /// reader takes the row's judgment from say what the row says: its interpretation, and no unit on
 /// the endpoints of a range whose basis has none.
-fn fixpoint_fhir_failure(row: &ownhealth_core::observations::Observation) -> Option<String> {
-    // the stored resource is the one its row derives: every judged part built from the columns
-    let derived = ownhealth_core::fhir::rederived_observation(row);
+async fn fixpoint_fhir_failure(
+    a: &App,
+    row: &ownhealth_core::observations::Observation,
+) -> anyhow::Result<Option<String>> {
+    // the stored resource is the one its row derives: every judged part built from the columns, on
+    // the part of the resource its import reference names; a resource the check cannot read fails
+    let import_ref: Option<String> = sqlx::query_scalar("select import_ref from src where id = $1")
+        .bind(&row.src_id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    Ok(fhir_fixpoint_failure(row, import_ref.as_deref()))
+}
+
+fn fhir_fixpoint_failure(row: &ownhealth_core::observations::Observation, import_ref: Option<&str>) -> Option<String> {
+    let derived = match ownhealth_core::fhir::rederived_observation(row, import_ref) {
+        Ok(derived) => derived,
+        Err(why) => return Some(format!("stored fhir {} cannot be rederived: {why}", row.fhir)),
+    };
     if derived != row.fhir {
         return Some(format!("stored fhir {} is not the row's {derived}", row.fhir));
     }
@@ -6998,7 +7013,11 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
             // a row stored before migration 1395 keeps the resource it was stored with until a
             // writer stores it again
             if !matches!(tc.via, Via::Legacy) {
-                failures.extend(fixpoint_fhir_failure(&row).map(|f| format!("{what} seed: {f}")));
+                failures.extend(
+                    fixpoint_fhir_failure(&a, &row)
+                        .await?
+                        .map(|f| format!("{what} seed: {f}")),
+                );
             }
             failures.extend(fixpoint_failure(&a, pid, &format!("{what} seed")).await?);
             for (n, fix) in tc.fixes.iter().enumerate() {
@@ -7027,7 +7046,11 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
                 if row.basis().is_none() {
                     failures.push(format!("{what} fix {n}: no stored basis"));
                 }
-                failures.extend(fixpoint_fhir_failure(&row).map(|f| format!("{what} fix {n}: {f}")));
+                failures.extend(
+                    fixpoint_fhir_failure(&a, &row)
+                        .await?
+                        .map(|f| format!("{what} fix {n}: {f}")),
+                );
                 failures.extend(fixpoint_failure(&a, pid, &format!("{what} fix {n}")).await?);
             }
         }

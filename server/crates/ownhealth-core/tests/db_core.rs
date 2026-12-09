@@ -983,7 +983,7 @@ async fn an_edit_keeps_the_received_resource_in_step_with_the_columns() -> R {
         "valueQuantity": {"value": 97, "unit": "mg/dL"}, "meta": {"source": "synthetic"},
     });
     let o = ObservationIn {
-        fhir: Some(received.clone()),
+        fhir: Some(ownhealth_core::fhir::Received::new(received.clone())),
         ..obs(f.profile("alex"), "97")
     };
     let src = manual_src();

@@ -4,7 +4,7 @@
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
-use ownhealth_core::fhir::received_ucum;
+use ownhealth_core::fhir::{Received, received_ucum};
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
 pub use ownhealth_core::observations::{BoundsSource, RefBasis};
 use ownhealth_core::observations::{
@@ -856,7 +856,7 @@ pub async fn stored_basis(conn: &mut PgConnection, row: &Observation) -> Result<
             .bind(&row.src_id)
             .fetch_one(&mut *conn)
             .await?;
-    let source = source_ucum(fhir_import, Some(row.source_resource()), row.loinc.as_deref());
+    let source = stored_source_ucum(fhir_import, row);
     Ok(legacy_basis(row, received, doc_lang, source.as_deref()))
 }
 
@@ -981,6 +981,25 @@ impl<'a> RangeInput<'a> {
 /// [`crate::units::unit_of`].
 pub fn source_ucum(fhir_import: bool, fhir: Option<&Value>, loinc: Option<&str>) -> Option<String> {
     fhir_import.then(|| received_ucum(fhir, loinc)).flatten()
+}
+
+/// The UCUM code a stored row's value is read with, as the writer that stored it read it: the code
+/// its source sent ([`source_ucum`] of the resource as sent), unless a reviewer corrected the unit.
+/// A corrected unit is the one the row stores: its source's code then names another unit than the
+/// row's columns, and the code the row stores is the reviewer's (none when they gave only a display
+/// unit).
+pub fn stored_source_ucum(fhir_import: bool, row: &Observation) -> Option<String> {
+    let sent = source_ucum(fhir_import, Some(row.source_resource()), row.loinc.as_deref());
+    stored_unit_code(sent, row.unit_ucum.as_deref(), row.printed_unit.as_deref())
+}
+
+/// [`stored_source_ucum`] from its parts: `sent`, the code the source sent, and the row's stored
+/// `unit_ucum` and display unit.
+pub fn stored_unit_code(sent: Option<String>, unit_ucum: Option<&str>, display: Option<&str>) -> Option<String> {
+    if sent.is_some() && crate::units::unit_of(sent.as_deref(), display) != crate::units::unit_of(unit_ucum, display) {
+        return unit_ucum.map(str::to_string);
+    }
+    sent
 }
 
 /// Resolve the judging range and persisted bounds for a row.
@@ -1378,11 +1397,25 @@ pub fn judge<'c>(
             }
             edited.ucum.clone()
         } else {
-            source_ucum(received, obs.fhir.as_ref(), obs.loinc.as_deref())
+            source_ucum(received, obs.fhir.as_ref().map(Received::sent), obs.loinc.as_deref())
         };
         let value_unit = crate::units::unit_of(source.as_deref(), obs.printed_unit.as_deref());
+        // a bound kept beside a typed one is stored and judged in the value's unit with it: it must
+        // have been read on the value's scale
+        if let Some(kept) = &edited.kept_bound_unit
+            && !crate::units::same_scale(kept.as_deref(), value_unit.as_deref())
+        {
+            return Err(Error::Invalid(format!(
+                "The kept reference bound is in {}, not in the value's unit: type both bounds, or clear the other one.",
+                kept.as_deref().unwrap_or("no unit")
+            )));
+        }
         // the language the range is read in: the one its basis names, else its resource's or report's
-        let resource = obs.fhir.as_ref().filter(|r| received && r.get("language").is_some());
+        let resource = obs
+            .fhir
+            .as_ref()
+            .map(Received::sent)
+            .filter(|r| received && r.get("language").is_some());
         let lang = match (&obs.ref_basis, resource) {
             (Some(basis), _) => known_lang(Some(&basis.lang)),
             (None, Some(resource)) => resource_language(resource),
@@ -1532,8 +1565,9 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let lang = known_lang(row.doc_lang.as_deref());
         // a structured source's LOINC, UCUM code, and ref bounds are truth: keep them
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
-        // the value's unit as every writer reads it: the code its source sent, else its display
-        let source = source_ucum(fhir_import, Some(r.source_resource()), r.loinc.as_deref());
+        // the value's unit as every writer reads it: the code its source (or its reviewer) gave,
+        // else its display
+        let source = stored_source_ucum(fhir_import, r);
         // the range is read on the basis the row stores, as its writer read it
         let basis = match r.basis() {
             Some(basis) => basis.clone(),
@@ -1608,11 +1642,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             report_key: r.report_key.clone(),
             sensitivity: r.sensitivity.clone(),
             // the resource its source sent; the stored one is built from it and this row
-            fhir: if received {
-                Some(r.source_resource().clone())
-            } else {
-                None
-            },
+            fhir: received.then(|| Received::of_row(r)),
         };
         let committed = supersede_observation_with_options(
             &mut *conn,
