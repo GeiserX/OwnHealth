@@ -2064,7 +2064,11 @@ mod tests {
             // subject, and the relinked row lost that edge and would sit at its catalog depth, 3
             // (#305 review round 6)
             assert_eq!(key(&first, 1), key(&relinked, 3), "{mode}");
-            assert_eq!(key(&first, 1).0, 3, "{mode}: a shared relative's depth is its relationship's");
+            assert_eq!(
+                key(&first, 1).0,
+                3,
+                "{mode}: a shared relative's depth is its relationship's"
+            );
             let handle = v2::record_handle("synthetic secret", &principal, "family_member", local.id);
             assert_eq!(key(&local, 2), (2, handle), "{mode}");
             assert_ne!(key(&first, 3), key(&local, 3), "{mode}");

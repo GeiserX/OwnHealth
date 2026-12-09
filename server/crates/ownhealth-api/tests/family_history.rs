@@ -4615,11 +4615,17 @@ async fn an_unlink_and_a_profile_delete_move_the_history_head() -> R {
     let mut snapshot = Snapshot::begin(&mut read, &[a.family.household_id]).await?;
     assert!(snapshot.settled().await?, "positive control: nothing wrote");
     family::retract(&mut c, endpoint, "synthetic unlink").await?;
-    assert!(!snapshot.settled().await?, "an unlink left the history head where it was");
+    assert!(
+        !snapshot.settled().await?,
+        "an unlink left the history head where it was"
+    );
     let mut delete = sqlx::Connection::begin(&mut *c).await?;
     ownhealth_auth::household::delete_profile(&mut delete, lucia).await?;
     delete.commit().await?;
-    assert!(!snapshot.settled().await?, "a profile delete left the history head where it was");
+    assert!(
+        !snapshot.settled().await?,
+        "a profile delete left the history head where it was"
+    );
     snapshot.finish().await?;
     read.rollback().await?;
     Ok(())
