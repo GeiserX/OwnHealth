@@ -1,0 +1,1 @@
+- **Security.** serde, serde_core and serde_derive are now 1.0.230. Version 1.0.229 was yanked from crates.io, so the `cargo deny` CI check failed while the lockfiles still pinned it.
