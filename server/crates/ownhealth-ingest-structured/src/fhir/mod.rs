@@ -757,10 +757,11 @@ async fn import_with(
         None => mapping::match_patient(identity_patient, &profile.display_name, profile.birth_date).to_string(),
     };
     let patients = Patients::of(entries.iter().filter(|e| e.rtype() == "Patient").collect());
-    // the Patient a person's placement of the file vouches for: the Composition's subject by exact
-    // reference only, as a relative names its own (#305 review round 6), or the first Patient of a
-    // file with no Composition subject. A subject the file does not hold, or holds ambiguously, vouches
-    // for no one, even when the identity above fell back to another Patient.
+    // the Patient the file is about, for its relatives: the Composition's subject by exact reference
+    // only, as a relative names its own (#305 review round 6), or the first Patient of a file with no
+    // Composition subject. The bundle's identity and a person's placement of the file hold only for a
+    // relative of this Patient. A subject the file does not hold, or holds ambiguously, is no one's, even
+    // when the document identity above fell back to another Patient.
     let composition = entries.iter().find(|e| e.rtype() == "Composition");
     let vouched = match composition.and_then(|c| c.resource.get("subject").map(|s| (c, s))) {
         Some((c, subject)) => match name_patient(Some(subject), full_url_base(c), &patients) {
@@ -821,7 +822,6 @@ async fn import_with(
         tally: Tally::default(),
         family_ns,
         family_patient,
-        identity_patient,
         patients,
         vouched,
         placed,
@@ -1006,12 +1006,12 @@ struct Run<'a> {
     tally: Tally,
     family_ns: FamilyNs,
     family_patient: Option<String>,
-    /// The Patient the bundle's `identity` was read from, and every Patient of the bundle: a
-    /// relative's own subject is checked against them ([`Run::family_subject`]).
-    identity_patient: Option<&'a Value>,
+    /// Every Patient of the bundle: a relative's own subject is checked against them
+    /// ([`Run::family_subject`]).
     patients: Patients<'a>,
-    /// The index in `patients` of the Patient a person's placement of the file vouches for: the
-    /// Composition's subject resolved exactly, or the first Patient when no Composition names one.
+    /// The index in `patients` of the Patient the file is about, resolved exactly: the Composition's
+    /// subject, or the first Patient when no Composition names one. The bundle's `identity` and a
+    /// person's placement of the file hold for a relative of this Patient only.
     vouched: Option<usize>,
     /// A person placed the file on this profile ([`family::intake::mark_placed`]).
     placed: bool,
@@ -1820,8 +1820,8 @@ fn name_patient(subject: Option<&Value>, base: Option<String>, patients: &Patien
 
 impl Run<'_> {
     /// Whose family history the relative `e` is, from its own `patient.reference` (#305 review round
-    /// 2, finding 1): the bundle's identity holds only for a relative of the Patient it was read
-    /// from. A relative of another Patient in the bundle is checked against the profile on its own,
+    /// 2, finding 1): the bundle's identity holds only for a relative of the Patient the file is
+    /// about, resolved exactly (`vouched`, #305 review round 6). A relative of another Patient in the bundle is checked against the profile on its own,
     /// and its stream lives under that Patient's identifier. [`named_patient`] reads the reference
     /// by exact match; one that names no Patient of the bundle, or none when the bundle has several,
     /// is held (`missing`), whether the file was uploaded or a person moved it here; a pull's
@@ -1852,7 +1852,7 @@ impl Run<'_> {
             Named::Nothing => return held("missing"),
         };
         let bundle = self.vouched == Some(index);
-        let identity = if self.identity_patient.is_some_and(|p| std::ptr::eq(p, subject)) {
+        let identity = if bundle {
             self.identity.to_string()
         } else {
             mapping::match_patient(Some(subject), &self.profile.display_name, self.profile.birth_date).to_string()
