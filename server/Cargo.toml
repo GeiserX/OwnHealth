@@ -57,6 +57,8 @@ rust_decimal = { version = "1.43", features = ["serde-with-str", "maths"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 jsonschema = { version = "0.60", default-features = false }
 regex = "1"
+# PostgreSQL's own parser (libpg_query), for the review lock guard test only (crates/ownhealth)
+pg_query = "6.2"
 indexmap = { version = "2", features = ["serde"] }
 ipnet = "2"
 num-bigint = "0.4"
