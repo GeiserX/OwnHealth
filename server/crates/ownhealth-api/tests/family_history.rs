@@ -4505,13 +4505,16 @@ async fn a_file_move_asks_about_the_conflict_it_leaves_behind() -> R {
         .await?;
         let item = review::get_item(&mut c, id).await?.expect("link item");
         let digest = intake::preview(&mut c, &item, user, None).await?["digest"].clone();
+        // each approval in its own transaction, as the review route runs it: the caller owns it
+        let mut tx = sqlx::Connection::begin(&mut *c).await?;
         review::accept(
-            &mut c,
+            &mut tx,
             id,
             user,
             Some(&json!({"digest_seen": digest, "choices": {"death": "take"}})),
         )
         .await?;
+        tx.commit().await?;
         decided = Some(doc);
     }
     let decided = decided.expect("the deciding file");
@@ -4529,8 +4532,31 @@ async fn a_file_move_asks_about_the_conflict_it_leaves_behind() -> R {
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let after: i64 = sqlx::query_scalar(conflicts).fetch_one(&mut *c).await?;
-    assert!(after > 0, "1951 and 1950 disagree and nobody chose between them");
+    // a death conflict about Tomás on each profile that still shows him, and nothing else
+    let ancestor: Uuid = sqlx::query_scalar(
+        "select distinct ancestor_id from family_member where profile_id = $1 and ancestor_id is not null",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    let showing: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct profile_id from family_link_visible where ancestor_id = $1 order by profile_id",
+    )
+    .bind(ancestor)
+    .fetch_all(&mut *c)
+    .await?;
+    assert!(!showing.is_empty(), "positive control: Tomás still shows somewhere");
+    let asked: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "select profile_id, payload->>'ancestor_id', payload->'fields' from review_item \
+         where kind = 'family_conflict' and status = 'open' order by profile_id",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    let want: Vec<(Uuid, String, Value)> = showing
+        .iter()
+        .map(|p| (*p, ancestor.to_string(), json!(["death"])))
+        .collect();
+    assert_eq!(asked, want, "1951 and 1950 disagree and nobody chose between them");
     Ok(())
 }
 
