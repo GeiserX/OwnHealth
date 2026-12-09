@@ -16,10 +16,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use ownhealth_core::Error;
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::arrive::{OCR_JOB, enqueue_ocr, set_ocr_state};
-use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::blobs::{BlobOwner, BlobStore, Claim};
 use ownhealth_core::config::Settings;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
-use ownhealth_core::review_locks::{lock_files_owner, lock_pending_pages};
+use ownhealth_core::review_locks::{lock_document_writing, lock_files_owner, lock_pending_pages};
 use ownhealth_ingest_pdf::textlayer::{PWord, PageModel, injection_hits};
 use ownhealth_ingest_pdf::{OcrPages, Word, add_pending_pages, decode_image, import_ocr, render_page_png};
 use serde_json::{Map, Value, json};
@@ -279,9 +279,29 @@ fn row_check(pages: &[OcrPage]) -> ownhealth_ingest_pdf::OcrRowCheck {
     })
 }
 
+/// The words layer a read page stores, as the bytes that land in the blob store.
+fn layer_bytes(p: &OcrPage) -> Result<Vec<u8>, Error> {
+    let layer = json!({"engine": format!("{} {}", p.engine, p.engine_version), "width": p.width_pt,
+                       "height": p.height_pt, "words": p.words});
+    Ok(serde_json::to_vec(&layer)?)
+}
+
+/// The sha256 of each words layer `read` stores: what the run claims before its document row.
+fn layer_shas(read: &[PageRead]) -> Result<Vec<String>, Error> {
+    let mut shas = Vec::new();
+    for (_, page) in read {
+        if let Ok(p) = page {
+            shas.push(ownhealth_core::blobs::sha256_of(&layer_bytes(p)?));
+        }
+    }
+    Ok(shas)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn record_run(
     conn: &mut PgConnection,
     blobs: &BlobStore,
+    claim: &Claim,
     owner: BlobOwner,
     document_id: Uuid,
     page_no: i32,
@@ -290,9 +310,7 @@ async fn record_run(
 ) -> Result<(), Error> {
     let (status, blob, count, mean, seconds, error) = match page {
         Ok(p) => {
-            let layer = json!({"engine": format!("{} {}", p.engine, p.engine_version), "width": p.width_pt,
-                               "height": p.height_pt, "words": p.words});
-            let sha = blobs.put_bytes(owner, &serde_json::to_vec(&layer)?)?;
+            let sha = blobs.put_bytes(claim, owner, &layer_bytes(p)?)?;
             (
                 "done",
                 Some(hex::decode(sha).map_err(|e| Error::Other(e.into()))?),
@@ -380,7 +398,7 @@ pub async fn ocr_document(ctx: &JobContext, document_id: Uuid, pages: &[i32]) ->
     let mut read = Vec::<PageRead>::new();
     let mut pages_now = todo.clone();
     let mut rounds = 0;
-    let (mut tx, owner, models_sha256) = loop {
+    let (mut tx, owner, claim, models_sha256) = loop {
         let (settings, blobs, sha, pdf) = (
             Arc::clone(&ctx.settings),
             ctx.blobs.clone(),
@@ -403,8 +421,10 @@ pub async fn ocr_document(ctx: &JobContext, document_id: Uuid, pages: &[i32]) ->
         // The layers are stored for the owner the document has now, read under its row lock: a move
         // that committed while the pages were read re-keyed only the files it listed, so a layer stored
         // for the owner read above would open for nobody. A move waits on this lock until the layers are
-        // recorded.
-        let Some(owner) = lock_files_owner(&mut tx, document_id).await? else {
+        // recorded. The layers' write claims are part of the same plan, before the row, so no removal of
+        // the same bytes can take them between landing and commit.
+        let shas = layer_shas(&read)?;
+        let Some((owner, claim)) = lock_document_writing(&mut tx, document_id, &shas).await?.1 else {
             return Err(JobError::permanent(format!("document {document_id} not found")));
         };
         let failed: Vec<i32> = read.iter().filter(|(_, p)| p.is_err()).map(|(n, _)| *n).collect();
@@ -414,7 +434,7 @@ pub async fn ocr_document(ctx: &JobContext, document_id: Uuid, pages: &[i32]) ->
         // lock; a page that fails again waits as before. Each round needs another move, and a few
         // rounds bound a document that keeps moving.
         if owner == read_as || failed.is_empty() || rounds > 3 {
-            break (tx, owner, models);
+            break (tx, owner, claim, models);
         }
         drop(tx);
         read_as = owner;
@@ -426,7 +446,17 @@ pub async fn ocr_document(ctx: &JobContext, document_id: Uuid, pages: &[i32]) ->
         _ => None,
     };
     for (page_no, page) in &read {
-        record_run(&mut tx, &ctx.blobs, owner, document_id, *page_no, &models_sha256, page).await?;
+        record_run(
+            &mut tx,
+            &ctx.blobs,
+            &claim,
+            owner,
+            document_id,
+            *page_no,
+            &models_sha256,
+            page,
+        )
+        .await?;
         if let Err(e) = page {
             tracing::warn!(%document_id, page_no, error = %e, "OCR could not read a page");
         }
@@ -656,7 +686,7 @@ mod tests {
         photo.extend(&jpeg[2..]);
         let dir = tempfile::tempdir()?;
         let blobs = BlobStore::new(dir.path())?;
-        let sha = blobs.put_bytes(BlobOwner::Reference, &photo)?;
+        let sha = blobs.put_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, &photo)?;
         let (rgb, w, h, _) = page_image(&blobs, BlobOwner::Profile(Uuid::nil()), &sha, false, 1)?;
         assert_eq!((w, h, rgb.len()), (200, 300, 200 * 300 * 3));
         Ok(())

@@ -24,8 +24,8 @@
 use std::collections::HashMap;
 
 use ownhealth_core::Runtime;
-use ownhealth_core::arrive::{Arrival, Arrived, arrive, store_bytes};
-use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::arrive::{Arrival, Arrived, arrive, store_arrival};
+use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::config::Settings;
 use ownhealth_core::dedup::seen_item;
 use ownhealth_core::error::{Error, Result};
@@ -273,13 +273,13 @@ async fn pull(
     let data = client.original(meta.id).await?;
     // the bytes land under this transaction's write claim, which holds until the rows that name them commit
     let mut tx = pool.begin().await?;
-    let (sha, size) = store_bytes(&mut tx, blobs, BlobOwner::Profile(profile_id), data).await?;
     let fallback = format!("paperless-{}", meta.id);
     let filename = meta
         .original_file_name
         .as_deref()
         .filter(|f| !f.trim().is_empty())
         .unwrap_or(&fallback);
+    let (sha, size) = store_arrival(&mut tx, blobs, profile_id, Some(filename), data).await?;
     let arrived = arrive(
         &mut tx,
         blobs,

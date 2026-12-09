@@ -73,6 +73,12 @@ jobs:
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/restic.bz2 https://github.com/restic/restic/releases/download/v0.18.0/restic_0.18.0_linux_amd64.bz2
           echo "98f6dd8bf5b59058d04bfd8dab58e196cc2a680666ccee90275a3b722374438e  /tmp/restic.bz2" | sha256sum -c -
           bunzip2 /tmp/restic.bz2 && sudo install -m 0755 /tmp/restic /usr/local/bin/restic
+      - name: libclang (pg_query builds libpg_query with bindgen for the review lock guard test)
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev
+          ls /usr/lib/llvm-*/lib/libclang*.so* || { echo "::error::libclang is missing: the lock guard cannot build"; exit 1; }
       - name: PDFium (pinned, sha256-checked)
         working-directory: .
         run: bash scripts/fetch-pdfium.sh linux-x64
@@ -162,6 +168,12 @@ jobs:
         working-directory: .
         run: bash scripts/fetch-ocr-models.sh
       - run: mkdir -p static
+      - name: libclang (pg_query builds libpg_query with bindgen for the review lock guard test)
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev
+          ls /usr/lib/llvm-*/lib/libclang*.so* || { echo "::error::libclang is missing: the lock guard cannot build"; exit 1; }
       - run: cargo clippy -p ownhealth --features ocr --all-targets --locked -- -D warnings
       - run: cargo test -p ownhealth-ocr --features engine --release --locked -- --include-ignored
 

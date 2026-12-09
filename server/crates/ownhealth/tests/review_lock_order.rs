@@ -369,7 +369,8 @@ async fn review_lock_order_study_restore_and_profile_delete() -> Result<()> {
     // The upload route: lock the profiles its reports link, then restore under those locks.
     let restore = async {
         let mut tx = f.db.pool.begin().await?;
-        let locked = ownhealth_core::review_locks::lock_upload_profiles(&mut tx, sam, &[sha.as_str()]).await?;
+        let (locked, _claim) =
+            ownhealth_core::review_locks::lock_upload_profiles(&mut tx, sam, &[sha.as_str()]).await?;
         let complete = ownhealth_api::routes::documents::restore_studies(&mut tx, &principal, document, &locked)
             .await
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -420,7 +421,8 @@ async fn review_lock_order_upload_locks_its_documents_before_filing() -> Result<
     let hashes: Vec<&str> = stored.iter().map(|file| file.sha256.as_str()).collect();
     let principal = Principal::session(f.family.user("alex"), f.family.household_id);
     let (mut upload, upload_pid) = transaction(&f.db.pool).await?;
-    let locked = ownhealth_core::review_locks::lock_upload_profiles(&mut upload, f.profile(), &hashes).await?;
+    let (locked, _claim) =
+        ownhealth_core::review_locks::lock_upload_profiles(&mut upload, f.profile(), &hashes).await?;
     // The retraction starts as soon as the upload holds its locks, before dispatch writes anything.
     let retraction = async {
         let (mut tx, _) = transaction(&f.db.pool).await?;
@@ -632,6 +634,7 @@ async fn review_lock_order_upload_removal_never_waits_for_a_backup() -> Result<(
     let f = Fixture::new().await?;
     let profile = f.profile();
     let sha = f.jobs.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         BlobOwner::Profile(profile),
         b"synthetic upload removed while a backup copies",
     )?;
@@ -646,10 +649,17 @@ async fn review_lock_order_upload_removal_never_waits_for_a_backup() -> Result<(
     tx.rollback().await?;
     end_copy(&mut backup).await?;
     let removed = removed.context("the removal waited for the backup")??;
-    assert!(!removed, "a removal ran while a backup copied the files");
+    assert_eq!(
+        removed,
+        ownhealth_core::blobs::Removed::BackupCopying,
+        "a removal ran while a backup copied the files"
+    );
     assert!(f.jobs.blobs.exists(BlobOwner::Profile(profile), &sha));
     let mut tx = f.db.pool.begin().await?;
-    assert!(remove_unheld_upload(&mut tx, &f.jobs.blobs, profile, &sha).await?);
+    assert_eq!(
+        remove_unheld_upload(&mut tx, &f.jobs.blobs, profile, &sha).await?,
+        ownhealth_core::blobs::Removed::Done
+    );
     tx.commit().await?;
     assert!(!f.jobs.blobs.exists(BlobOwner::Profile(profile), &sha));
     Ok(())
@@ -667,7 +677,7 @@ async fn review_lock_order_document_move_waits_for_an_upload_of_the_same_bytes()
     let document = documents::create_document(&mut conn, &upload(sam)).await?.id;
     drop(conn);
     let (mut uploading, upload_pid) = transaction(&f.db.pool).await?;
-    ownhealth_core::review_locks::lock_upload_profiles(&mut uploading, f.profile(), &[&sha]).await?;
+    let _ = ownhealth_core::review_locks::lock_upload_profiles(&mut uploading, f.profile(), &[&sha]).await?;
     let moving = async {
         let mut tx = f.db.pool.begin().await?;
         let moved = ownhealth_ingest_pdf::assign_document(
@@ -851,7 +861,7 @@ async fn review_lock_order_upload_queues_imports_in_request_order() -> Result<()
         .collect();
     let hashes: Vec<&str> = sent.iter().map(String::as_str).collect();
     let mut tx = f.db.pool.begin().await?;
-    ownhealth_core::review_locks::lock_upload_profiles(&mut tx, f.profile(), &hashes).await?;
+    let _ = ownhealth_core::review_locks::lock_upload_profiles(&mut tx, f.profile(), &hashes).await?;
     dispatch_classified_upload_in_zone(
         &mut tx,
         f.family.household_id,
@@ -1049,14 +1059,16 @@ async fn review_lock_order_document_move_takes_the_page_image_lock_before_the_ro
     use ownhealth_core::blobs::BlobOwner;
     let f = Fixture::new().await?;
     let sam = f.family.profile("sam");
-    let pdf = f
-        .jobs
-        .blobs
-        .put_bytes(BlobOwner::Profile(sam), b"%PDF page image move")?;
-    let png = f
-        .jobs
-        .blobs
-        .put_bytes(BlobOwner::Profile(sam), b"PNG page of the moved report")?;
+    let pdf = f.jobs.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(sam),
+        b"%PDF page image move",
+    )?;
+    let png = f.jobs.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(sam),
+        b"PNG page of the moved report",
+    )?;
     let mut conn = f.db.pool.acquire().await?;
     let document = documents::create_document(
         &mut conn,
@@ -1074,7 +1086,7 @@ async fn review_lock_order_document_move_takes_the_page_image_lock_before_the_ro
     .await?;
     drop(conn);
     let (mut uploading, upload_pid) = transaction(&f.db.pool).await?;
-    ownhealth_core::review_locks::lock_upload_profiles(&mut uploading, f.profile(), &[&png]).await?;
+    let _ = ownhealth_core::review_locks::lock_upload_profiles(&mut uploading, f.profile(), &[&png]).await?;
     let moving = async {
         let mut tx = f.db.pool.begin().await?;
         ownhealth_ingest_pdf::assign_document(
@@ -1368,7 +1380,7 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
     )
     .await?;
     assert!(
-        matches!(claimed, ownhealth_core::blobs::Claim::Remove(_)),
+        matches!(claimed, ownhealth_core::blobs::Claimed::Remove(_)),
         "{claimed:?}"
     );
     let mut attempt = (*tx).begin().await?;
@@ -1519,5 +1531,30 @@ async fn review_lock_order_a_failed_lock_answers_its_own_error() -> Result<()> {
     holder.rollback().await?;
     let error = failed.expect_err("the profile row is held for update");
     assert!(lock_timed_out(&error), "the lock answered another error: {error:?}");
+    Ok(())
+}
+
+/// A file claim ranks after every export key: a debug build refuses an export key asked after one,
+/// before the statement that would wait for it.
+#[tokio::test]
+async fn review_lock_order_an_export_key_after_a_file_claim_is_refused() -> Result<()> {
+    use ownhealth_core::blobs::{BlobOwner, ClaimMode, claim};
+    let f = Fixture::new().await?;
+    let sha = "cd".repeat(32);
+    let mut tx = f.db.pool.begin().await?;
+    let _claim = claim(&mut tx, BlobOwner::Profile(f.profile()), &sha, ClaimMode::Write).await?;
+    let asked = ownhealth_core::documents::lock_exports(&mut tx, f.profile(), "garmin").await;
+    if cfg!(debug_assertions) {
+        let error = asked.expect_err("an export key after a file claim");
+        assert!(error.to_string().contains("lock order"), "{error}");
+    } else {
+        asked?;
+    }
+    tx.rollback().await?;
+    // The other way round is the order.
+    let mut tx = f.db.pool.begin().await?;
+    ownhealth_core::documents::lock_exports(&mut tx, f.profile(), "garmin").await?;
+    let _claim = claim(&mut tx, BlobOwner::Profile(f.profile()), &sha, ClaimMode::Write).await?;
+    tx.rollback().await?;
     Ok(())
 }

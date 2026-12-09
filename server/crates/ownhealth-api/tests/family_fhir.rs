@@ -104,7 +104,11 @@ async fn import_fresh(
         },
     )
     .await?;
-    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, ndjson)?;
+    let sha = blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        ndjson,
+    )?;
     let doc = create_document(
         &mut *c,
         &NewDocument {
@@ -274,7 +278,11 @@ async fn the_rivera_pedigree_exports_and_imports_back_with_nothing_dropped() -> 
     assert_eq!(essence(&back), essence(&now));
     // importing the same file again adds nothing
     let profile = get_profile(&mut c, fresh).await?.expect("fresh");
-    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &ndjson)?;
+    let sha = blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &ndjson,
+    )?;
     let doc2 = create_document(
         &mut c,
         &NewDocument {
@@ -453,7 +461,11 @@ async fn an_edit_made_in_review_is_what_the_export_carries() -> anyhow::Result<(
     // no Patient in the file: the identity is not matched, so the relative waits in review
     let fmh = br#"{"resourceType":"FamilyMemberHistory","id":"uncle-1","status":"completed","patient":{"reference":"Patient/x"},"relationship":{"coding":[{"system":"http://terminology.hl7.org/CodeSystem/v3-RoleCode","code":"PUNCLE"}]},"bornDate":"1948"}"#;
     let profile = get_profile(&mut c, alex).await?.expect("alex");
-    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, fmh)?;
+    let sha = blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        fmh,
+    )?;
     let doc = create_document(
         &mut c,
         &NewDocument {
@@ -512,7 +524,11 @@ async fn family_vital_details_and_sources_round_trip_through_a_profile_archive()
     });
     let member = family::add(&mut c, &m, &SrcRef::New(SrcIn::manual(None)), "person", None, None).await?;
     let bytes = b"Fernfield certificate fixture";
-    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, bytes)?;
+    let sha = blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        bytes,
+    )?;
     let document = create_document(
         &mut c,
         &NewDocument {

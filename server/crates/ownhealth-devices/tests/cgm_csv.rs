@@ -25,7 +25,11 @@ fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
 
 /// Upload one file to a profile as the app does: sniff, enqueue. Returns (kind, job id).
 async fn upload(env: &Env, slug: &str, name: &str, bytes: &[u8]) -> anyhow::Result<(String, Option<i64>)> {
-    let sha = env.blobs.put_bytes(BlobOwner::Profile(env.fam.profile(slug)), bytes)?;
+    let sha = env.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(env.fam.profile(slug)),
+        bytes,
+    )?;
     let mut c = env.db.pool.acquire().await?;
     let out = documents::dispatch_upload(
         &mut c,
@@ -426,7 +430,11 @@ fn every_5(day: &str, h0: u32, h1: u32) -> Vec<String> {
 
 /// Store the bytes as a document of `slug` and import it with the given install time zone.
 async fn import_in_zone(env: &Env, slug: &str, bytes: &[u8], zone: Option<&str>) -> anyhow::Result<Value> {
-    let sha = env.blobs.put_bytes(BlobOwner::Profile(env.fam.profile(slug)), bytes)?;
+    let sha = env.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(env.fam.profile(slug)),
+        bytes,
+    )?;
     let mut c = env.db.pool.acquire().await?;
     let payload = json!({
         "profile_id": env.fam.profile(slug).to_string(),
@@ -661,7 +669,11 @@ async fn a_file_cut_inside_its_last_reading_counts_it_as_cut() -> R {
 
 /// Enqueue the upload job of a stored blob as the upload route does, with the browser's zone.
 async fn upload_in_zone(env: &Env, slug: &str, name: &str, bytes: &[u8], zone: &str) -> anyhow::Result<Value> {
-    let sha = env.blobs.put_bytes(BlobOwner::Profile(env.fam.profile(slug)), bytes)?;
+    let sha = env.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(env.fam.profile(slug)),
+        bytes,
+    )?;
     let mut c = env.db.pool.acquire().await?;
     let id = jobs::enqueue(
         &mut c,
@@ -1016,7 +1028,11 @@ async fn a_run_again_that_waited_for_a_moved_export_takes_its_new_owners_lock() 
         .fetch_one(&env.db.pool)
         .await?;
     // the file under Alex's key too, as a move re-keys it
-    env.blobs.put_bytes(BlobOwner::Profile(alex), &b)?;
+    env.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        &b,
+    )?;
     // its run again is queued, as after another export's retraction, and its readings are gone
     sqlx::query("delete from wearable_sample where document_id = $1")
         .bind(doc)
@@ -1318,9 +1334,11 @@ async fn a_retraction_after_a_zone_change_reads_the_others_in_their_own_zone() -
     let mut docs = Vec::new();
     for (name, h0, h1) in [("a.csv", 10, 11), ("b.csv", 11, 12)] {
         let bytes = clarity_at(&every_5("2026-11-14", h0, h1));
-        let sha = env
-            .blobs
-            .put_bytes(BlobOwner::Profile(env.fam.profile("lucia")), &bytes)?;
+        let sha = env.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Profile(env.fam.profile("lucia")),
+            &bytes,
+        )?;
         let doc = ownhealth_ingest_structured::jobs::document_of_type(
             &mut c,
             &env.blobs,
@@ -1524,7 +1542,11 @@ async fn a_retraction_that_waited_for_a_move_takes_the_new_owners_lock_too() -> 
         .bind(lucia)
         .fetch_one(&env.db.pool)
         .await?;
-    env.blobs.put_bytes(BlobOwner::Profile(alex), &b)?;
+    env.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        &b,
+    )?;
     // a move of the export holds Lucía's export lock (the assign route takes lock_export_of first)
     let mut moving = env.db.pool.begin().await?;
     ownhealth_ingest_structured::retract::lock_exports(&mut moving, lucia, "cgm_csv").await?;
@@ -1687,9 +1709,11 @@ async fn send_in_zone(env: &Env, sha: &str, size: usize, zone: &str) -> anyhow::
 async fn the_same_file_sent_again_in_another_zone_before_its_job_runs_is_read_in_that_zone() -> R {
     let env = Env::new().await?;
     let bytes = fixture("clarity-en-mgdl.csv")?;
-    let sha = env
-        .blobs
-        .put_bytes(BlobOwner::Profile(env.fam.profile("lucia")), &bytes)?;
+    let sha = env.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(env.fam.profile("lucia")),
+        &bytes,
+    )?;
     let mut ids = Vec::new();
     for zone in ["UTC", "Europe/Madrid", "Europe/Madrid"] {
         ids.push(send_in_zone(&env, &sha, bytes.len(), zone).await?);

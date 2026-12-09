@@ -965,6 +965,16 @@ pub async fn classify_uploads(blobs: &BlobStore, profile_id: Uuid, files: &[Stor
     Ok(kinds)
 }
 
+/// The kind of an upload that is not in the blob store yet, read from the file its request spooled: the
+/// same bytes [`classify_uploads`] reads once they land, read before the upload takes any lock.
+pub async fn classify_spooled(filename: &str, path: &Path) -> Result<UploadKind> {
+    let (name, path) = (filename.to_string(), path.to_path_buf());
+    let kind = tokio::task::spawn_blocking(move || sniff_reader(&name, std::fs::File::open(&path)?))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(kind)
+}
+
 /// `dispatch_upload_in_zone` (a test helper) for files [`classify_uploads`] already classified; `kinds` follows
 /// `files`. The caller holds the upload's locks (`review_locks::lock_upload_profiles`).
 pub async fn dispatch_classified_upload_in_zone(
@@ -1599,15 +1609,19 @@ pub struct Moved {
 pub const DROP_MOVED_JOB: &str = "blobs.drop_moved";
 
 /// The raw files of the live inbox rows whose owner resolves through document `document_id` (the row
-/// links it, or its released mail released it), with the owner `blobs::HOLDERS` resolves for each row
+/// links it, or its released mail released it), with the owner `blobs::BLOB_COLUMNS` resolves for each row
 /// while the document is on `profile`: `(source_id, external_id) -> (sha256 hex, owner)`.
 async fn inbox_raw_owners(
     conn: &mut PgConnection,
     document_id: Uuid,
     profile: Option<Uuid>,
 ) -> Result<BTreeMap<(Uuid, String), (String, Option<Uuid>)>> {
-    let Some((_, _, owner, live)) = crate::blobs::HOLDERS.iter().find(|(table, ..)| *table == "source_item") else {
-        return Err(Error::Other(anyhow::anyhow!("blobs::HOLDERS lists no source_item")));
+    let Some(crate::blobs::BlobColumns { owner, live, .. }) =
+        crate::blobs::BLOB_COLUMNS.iter().find(|c| c.table == "source_item")
+    else {
+        return Err(Error::Other(anyhow::anyhow!(
+            "blobs::BLOB_COLUMNS lists no source_item"
+        )));
     };
     // the CTE stands in for the document table in the owner expression, with this document on `profile`
     let sql = format!(
@@ -1714,7 +1728,7 @@ async fn add_copy_locks(
 /// document that had none stays; a move back there is refused): every blob of
 /// the document (the file, its page layers and images, its OCR layers) is stored for `to` as well, so
 /// the new profile's key opens them, and the removal of `from`'s copies is queued
-/// ([`DROP_MOVED_JOB`]). The raw file of a live inbox row whose owner in `blobs::HOLDERS` resolves
+/// ([`DROP_MOVED_JOB`]). The raw file of a live inbox row whose owner in `blobs::BLOB_COLUMNS` resolves
 /// through the document and changes with the move is stored for the row's new owner, read from the
 /// owner it had before, else as the document's files (`seal-legacy` reads a linked row so). A
 /// document that had no profile was sealed under its own item key: that key
@@ -1762,11 +1776,13 @@ pub async fn rekey_document(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    // the copies land under the plan's claims of the destination's copies, taken before the row
+    let claim = crate::blobs::Claim::of_set(&locked.set, copies.iter().map(|(sha, _, to, _)| (*to, sha.as_str())))?;
     let blobs = blobs.clone();
     let moved = tokio::task::spawn_blocking(move || {
         'copies: for (sha, read_from, to, what) in &copies {
             for from in read_from {
-                match blobs.rekey(*from, *to, sha) {
+                match blobs.rekey(&claim, *from, *to, sha) {
                     Ok(_) => continue 'copies,
                     Err(BlobError::NotFound) => {}
                     Err(e) => return Err(Error::from(e)),

@@ -417,10 +417,18 @@ fn routed(route: &Route, url: &str) -> (String, Egress) {
 /// the blocking pool, off the async workers.
 async fn put_blocking(blobs: &BlobStore, profile: Uuid, bytes: Vec<u8>) -> std::result::Result<String, Error> {
     let blobs = blobs.clone();
-    tokio::task::spawn_blocking(move || blobs.put_bytes(BlobOwner::Profile(profile), &bytes))
-        .await
-        .map_err(|e| Error::Other(e.into()))?
-        .map_err(|e| Error::Other(e.into()))
+    tokio::task::spawn_blocking(move || {
+        blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed(
+                "a Smart Health Link's encrypted files, kept across its approval round trip: no row names them",
+            ),
+            BlobOwner::Profile(profile),
+            &bytes,
+        )
+    })
+    .await
+    .map_err(|e| Error::Other(e.into()))?
+    .map_err(|e| Error::Other(e.into()))
 }
 
 /// A file of the link as it arrived, not stored yet: its bytes and the content type the manifest

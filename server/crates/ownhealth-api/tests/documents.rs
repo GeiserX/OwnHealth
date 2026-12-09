@@ -76,9 +76,11 @@ fn labnorte() -> Vec<u8> {
 /// document id.
 async fn imported(a: &App) -> anyhow::Result<Uuid> {
     let pdf = labnorte();
-    let sha =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(a.fam.profile("alex")), &pdf)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(a.fam.profile("alex")),
+        &pdf,
+    )?;
     let mut tx = a.rt.pool.begin().await?;
     let doc = create_document(
         &mut tx,
@@ -388,7 +390,11 @@ async fn assign_and_retract() -> R {
 }
 
 async fn upload(a: &App, pdf: &[u8]) -> anyhow::Result<Value> {
-    let sha = a.rt.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, pdf)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        pdf,
+    )?;
     let mut tx = a.rt.pool.begin().await?;
     let out = dispatch_upload(
         &mut tx,
@@ -485,9 +491,11 @@ async fn doc_with(a: &App, who: &str, sensitivity: &[&str]) -> anyhow::Result<Uu
     use ownhealth_core::provenance::{SrcIn, SrcRef};
     let pid = a.fam.profile(who);
     let bytes = [SLIP, format!("{sensitivity:?}").as_bytes()].concat();
-    let sha =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &bytes,
+    )?;
     let mut tx = a.rt.pool.begin().await?;
     let doc = create_document(
         &mut tx,
@@ -906,7 +914,11 @@ async fn a_document_with_no_profile_is_sealed_under_its_own_key_and_re_keyed_on_
     let a = app().await?;
     let pdf = labnorte();
     let scratch = tempfile::tempdir()?;
-    let sha = BlobStore::new(scratch.path())?.put_bytes(BlobOwner::Reference, &pdf)?;
+    let sha = BlobStore::new(scratch.path())?.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        &pdf,
+    )?;
     let mut c = a.rt.pool.acquire().await?;
     let doc = create_document(
         &mut c,
@@ -919,7 +931,14 @@ async fn a_document_with_no_profile_is_sealed_under_its_own_key_and_re_keyed_on_
     .await?
     .id;
     drop(c);
-    assert_eq!(a.rt.blobs.put_bytes(BlobOwner::Pending(doc), &pdf)?, sha);
+    assert_eq!(
+        a.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Pending(doc),
+            &pdf
+        )?,
+        sha
+    );
     let keys: Vec<String> = tree_files(&a.rt.settings.blobs_path())?.into_keys().collect();
     let item_prefix = format!("pending/{}/", doc.simple());
     assert_eq!(keys.len(), 1, "{keys:?}");
@@ -1017,7 +1036,9 @@ async fn removing_an_old_copy_waits_for_an_upload_of_the_same_bytes() -> R {
     let bytes = b"%PDF-1.7 synthetic LabNorte report Lucia uploads again".to_vec();
     let owner = ownhealth_core::blobs::BlobOwner::Profile(lucia);
     // her copy from a document that moved to someone else
-    let sha = a.rt.blobs.put_bytes(owner, &bytes)?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &bytes)?;
     // her new upload of the same bytes: the row is written, not committed yet
     let mut up = a.rt.pool.begin().await?;
     create_document(
@@ -1096,7 +1117,11 @@ async fn a_move_back_to_no_profile_before_the_item_folder_goes_loses_no_file() -
     let a = app().await?;
     let pdf = labnorte();
     let scratch = tempfile::tempdir()?;
-    let sha = BlobStore::new(scratch.path())?.put_bytes(BlobOwner::Reference, &pdf)?;
+    let sha = BlobStore::new(scratch.path())?.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        &pdf,
+    )?;
     let mut c = a.rt.pool.acquire().await?;
     let doc = create_document(
         &mut c,
@@ -1109,7 +1134,14 @@ async fn a_move_back_to_no_profile_before_the_item_folder_goes_loses_no_file() -
     .await?
     .id;
     drop(c);
-    assert_eq!(a.rt.blobs.put_bytes(BlobOwner::Pending(doc), &pdf)?, sha);
+    assert_eq!(
+        a.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Pending(doc),
+            &pdf
+        )?,
+        sha
+    );
     let alex = a.fam.profile("alex");
     let mut tx = a.rt.pool.begin().await?;
     ownhealth_ingest_pdf::assign_document(&mut tx, &a.rt.blobs, doc, alex, a.fam.user("alex"), None).await?;
@@ -1157,7 +1189,11 @@ async fn a_document_with_no_profile_waiting_two_days_keeps_its_key_through_the_s
     let a = app().await?;
     let pdf = labnorte();
     let scratch = tempfile::tempdir()?;
-    let sha = BlobStore::new(scratch.path())?.put_bytes(BlobOwner::Reference, &pdf)?;
+    let sha = BlobStore::new(scratch.path())?.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        &pdf,
+    )?;
     let mut c = a.rt.pool.acquire().await?;
     let doc = create_document(
         &mut c,
@@ -1169,7 +1205,14 @@ async fn a_document_with_no_profile_waiting_two_days_keeps_its_key_through_the_s
     )
     .await?
     .id;
-    assert_eq!(a.rt.blobs.put_bytes(BlobOwner::Pending(doc), &pdf)?, sha);
+    assert_eq!(
+        a.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Pending(doc),
+            &pdf
+        )?,
+        sha
+    );
     sqlx::query("update pending_key set created_at = now() - interval '2 days' where item_id = $1")
         .bind(doc)
         .execute(&mut *c)
@@ -1358,9 +1401,11 @@ async fn assign_opposite_direction_cgm_moves_never_deadlock_on_advisory_export_l
     let alex = a.fam.profile("alex");
     let lucia = a.fam.profile("lucia");
     let mut tx = a.rt.pool.begin().await?;
-    let sha_a =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), b"cgm-a-bytes")?;
+    let sha_a = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(alex),
+        b"cgm-a-bytes",
+    )?;
     let doc_a = create_document(
         &mut tx,
         &NewDocument {
@@ -1372,9 +1417,11 @@ async fn assign_opposite_direction_cgm_moves_never_deadlock_on_advisory_export_l
     )
     .await?
     .id;
-    let sha_b =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(lucia), b"cgm-b-bytes")?;
+    let sha_b = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(lucia),
+        b"cgm-b-bytes",
+    )?;
     let doc_b = create_document(
         &mut tx,
         &NewDocument {
@@ -1452,9 +1499,11 @@ async fn assign_rechecks_document_scope_after_concurrent_classification_as_lab_r
     let a = app().await?;
     let alex = a.fam.profile("alex");
     let mut tx = a.rt.pool.begin().await?;
-    let sha =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), b"untyped-pdf-bytes")?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(alex),
+        b"untyped-pdf-bytes",
+    )?;
     let doc = create_document(
         &mut tx,
         &NewDocument {
@@ -1550,6 +1599,7 @@ async fn assign_checks_document_scope_on_the_classification_the_import_commits()
     let lucia = a.fam.profile("lucia");
     let mut tx = a.rt.pool.begin().await?;
     let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Profile(alex),
         b"untyped-lab-pdf-bytes",
     )?;
@@ -1633,6 +1683,7 @@ async fn smart_health_card(a: &App) -> anyhow::Result<Uuid> {
     let alex = a.fam.profile("alex");
     let mut tx = a.rt.pool.begin().await?;
     let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Profile(alex),
         b"shc:/5676290952432060",
     )?;
@@ -1835,9 +1886,11 @@ async fn a_fhir_file_with_relatives_moves_without_touching_a_shared_relative() -
     let alex = a.fam.profile("alex");
     let user = a.fam.user("alex");
     let bytes = br#"{"resourceType": "Bundle", "type": "collection", "entry": []}"#;
-    let sha =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(alex),
+        bytes,
+    )?;
     let doc = create_document(
         &mut *a.rt.pool.acquire().await?,
         &NewDocument {

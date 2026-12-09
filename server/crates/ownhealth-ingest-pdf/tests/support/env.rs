@@ -65,9 +65,11 @@ impl Env {
         mime: &str,
         filename: &str,
     ) -> anyhow::Result<Uuid> {
-        let sha = self
-            .blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(self.fam.profile(slug)), data)?;
+        let sha = self.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            ownhealth_core::blobs::BlobOwner::Profile(self.fam.profile(slug)),
+            data,
+        )?;
         let d = NewDocument {
             filename: Some(filename),
             ..NewDocument::upload(

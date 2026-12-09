@@ -149,7 +149,11 @@ async fn cli_seal_legacy_dry_run_then_run_then_nothing_left() -> R {
     let dir = tempfile::tempdir()?;
     let (db, s) = seeded(dir.path()).await?;
     let bytes = format!("%PDF-1.4 LabNorte report stored by 0.4.0 {}", uuid::Uuid::new_v4());
-    let sha = BlobStore::new(s.blobs_path())?.put_bytes(BlobOwner::Reference, bytes.as_bytes())?;
+    let sha = BlobStore::new(s.blobs_path())?.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        bytes.as_bytes(),
+    )?;
     let (alex, household): (uuid::Uuid, uuid::Uuid) =
         sqlx::query_as("select id, household_id from profile where slug = 'alex'")
             .fetch_one(&db.pool)
@@ -195,7 +199,11 @@ async fn cli_seal_legacy_exits_1_when_a_file_cannot_be_sealed() -> R {
     let dir = tempfile::tempdir()?;
     let (db, s) = seeded(dir.path()).await?;
     let bytes = format!("%PDF-1.4 LabNorte report stored by 0.4.0 {}", uuid::Uuid::new_v4());
-    let sha = BlobStore::new(s.blobs_path())?.put_bytes(BlobOwner::Reference, bytes.as_bytes())?;
+    let sha = BlobStore::new(s.blobs_path())?.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        bytes.as_bytes(),
+    )?;
     let (alex, household): (uuid::Uuid, uuid::Uuid) =
         sqlx::query_as("select id, household_id from profile where slug = 'alex'")
             .fetch_one(&db.pool)

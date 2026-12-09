@@ -626,9 +626,11 @@ async fn upload_dispatch_runs_the_job() -> R {
         birth_date: d(1981, 2, 2),
         ..spec(3)
     });
-    let sha = env
-        .blobs
-        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(fam.profile("sam")), &data)?;
+    let sha = env.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(fam.profile("sam")),
+        &data,
+    )?;
     let mut tx = env.tx().await?;
     let out = dispatch_upload(
         &mut tx,
@@ -1091,7 +1093,7 @@ async fn apple_health_import_and_an_upload_of_its_files_meet_at_the_profile() ->
             .execute(&mut *tx)
             .await?;
         let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        ownhealth_core::review_locks::lock_upload_profiles(&mut tx, alex, &files).await?;
+        let _ = ownhealth_core::review_locks::lock_upload_profiles(&mut tx, alex, &files).await?;
         tx.commit().await?;
         Ok::<_, anyhow::Error>(())
     });

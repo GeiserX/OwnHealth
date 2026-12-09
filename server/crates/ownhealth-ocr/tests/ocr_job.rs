@@ -922,7 +922,14 @@ async fn moved_and_dropped_while_ocr_reads(from: Option<&str>) -> anyhow::Result
             )
             .await?
             .id;
-            assert_eq!(e.blobs.put_bytes(BlobOwner::Pending(doc), &data)?, sha);
+            assert_eq!(
+                e.blobs.put_bytes(
+                    &ownhealth_core::blobs::Claim::unclaimed("test"),
+                    BlobOwner::Pending(doc),
+                    &data
+                )?,
+                sha
+            );
             ownhealth_core::arrive::enqueue_ocr(&mut c, doc, &[1, 2, 3], "no_text_layer").await?;
             (doc, BlobOwner::Pending(doc))
         }

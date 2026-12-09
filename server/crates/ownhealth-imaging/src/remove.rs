@@ -11,7 +11,7 @@
 //! settles any upload such a close left ([`settle_left_behind`]). The upload row
 //! goes at once; the `imaging.release_upload` job then removes the zip, once no row of the profile
 //! names those bytes (and the plain copy once no row names them at all: the same check as a profile
-//! delete, `household::BLOB_COLUMNS`), under the removal claim of the zip (`blobs::claim`); while a
+//! delete, `blobs::holders`), under the removal claim of the zip (`blobs::claim`); while a
 //! backup copies the files it runs again after the copy, holding no worker meanwhile. A held study of a removed upload that is reopened refuses Accept with
 //! [`crate::import::UPLOAD_REMOVED`].
 //!
@@ -22,12 +22,11 @@
 use std::collections::HashSet;
 
 use futures::future::BoxFuture;
-use ownhealth_auth::household::{held_by, still_referenced};
-use ownhealth_core::blobs::{BlobOwner, Claim, ClaimMode, claim, sha256_hex_to_bytes};
+use ownhealth_core::Result;
+use ownhealth_core::blobs::{BlobOwner, ClaimMode, Claimed, claim, unlink_unheld};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue};
 use ownhealth_core::review::ReviewItem;
 use ownhealth_core::review_locks::lock_imaging_import;
-use ownhealth_core::{Error, Result};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -239,21 +238,22 @@ pub async fn release(ctx: JobContext, job: Job) -> HandlerResult {
     // the removal claim: it waits for an upload of the same bytes to the profile (upload::record), and
     // answers at once while a backup copies the files
     let owner = BlobOwner::Profile(profile_id);
-    let Claim::Remove(removal) = claim(&mut tx, owner, &sha, ClaimMode::Remove).await? else {
+    let Claimed::Remove(removal) = claim(&mut tx, owner, &sha, ClaimMode::Remove).await? else {
         return Err(JobError {
             waits: true,
             ..JobError::retry("a backup is copying the files; the zip goes after it")
         });
     };
-    // every blob column a profile delete checks (household::BLOB_COLUMNS), with the same ownership
-    let bytes = sha256_hex_to_bytes(&sha).map_err(Error::from)?;
-    let gone = if !still_referenced(&mut tx, &bytes).await? {
-        ctx.blobs.unlink(&removal).map_err(Error::from)?
-    } else if !held_by(&mut tx, profile_id, &sha).await? {
-        ctx.blobs.unlink_owned(&removal).map_err(Error::from)?
-    } else {
-        false
-    };
+    // who holds the bytes: the one holders query every removal reads (blobs::unlink_unheld)
+    let unlinked = unlink_unheld(&mut tx, &ctx.blobs, &removal).await?;
+    let gone = unlinked.gone;
     tx.commit().await?;
+    if unlinked.plain_busy {
+        // another writer or removal holds the plain copy's claim: run again for it, spending no attempt
+        return Err(JobError {
+            waits: true,
+            ..JobError::retry("another transaction claims the plain copy; the zip goes after it")
+        });
+    }
     Ok(Some(json!({"released": gone})))
 }

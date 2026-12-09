@@ -184,6 +184,9 @@ struct DocumentChange {
     id: Uuid,
     destination: Option<Uuid>,
     with_studies: bool,
+    /// Files the change writes for the document's owner (its OCR or PDF word layers): their write claims
+    /// join the plan, before the row ([`lock_document_writing`]).
+    writes: Vec<String>,
 }
 
 impl DocumentChange {
@@ -203,6 +206,11 @@ impl DocumentChange {
             return Ok((set, state));
         };
         row.add_to(&mut set, self.id);
+        // the owner's copies of the files this change writes, claimed with the rest of the plan
+        let owner_key = row.profile_id.unwrap_or(self.id);
+        for sha in &self.writes {
+            set.blob(owner_key, sha, BlobMode::Shared);
+        }
         if let Some(destination) = self.destination
             && row.profile_id != Some(destination)
         {
@@ -308,9 +316,37 @@ async fn lock_document_change(
         id,
         destination,
         with_studies,
+        writes: Vec::new(),
     };
     let (state, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     Ok(state)
+}
+
+/// [`lock_document_for_change`] of a change that writes `files` (hex sha256s) for the document's owner:
+/// its OCR or PDF word layers. Their write claims are part of the plan, taken before the document row
+/// in the lock order, and come back as the [`crate::blobs::Claim`] its writer needs, with the owner they
+/// are for. None for the claim when the document does not exist.
+pub async fn lock_document_writing(
+    conn: &mut PgConnection,
+    id: Uuid,
+    files: &[String],
+) -> Result<(DocumentState, Option<(BlobOwner, crate::blobs::Claim)>)> {
+    let mut plan = DocumentChange {
+        id,
+        destination: None,
+        with_studies: false,
+        writes: files.to_vec(),
+    };
+    let (state, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    let claim = match state.owner {
+        Some(profile) => {
+            let owner = BlobOwner::of_document(profile, id);
+            let claim = crate::blobs::Claim::of_set(&state.set, files.iter().map(|sha| (owner, sha.as_str())))?;
+            Some((owner, claim))
+        }
+        None => None,
+    };
+    Ok((state, claim))
 }
 
 /// Lock the owner and any destination before changing a document, with the documents it brought in.
@@ -346,6 +382,7 @@ pub async fn document_change_profiles(
         id,
         destination,
         with_studies: false,
+        writes: Vec::new(),
     };
     let (set, _) = plan.read(conn).await?;
     Ok(set.profile_modes())
@@ -369,6 +406,7 @@ pub async fn try_lock_document_change(
         id,
         destination,
         with_studies: false,
+        writes: Vec::new(),
     };
     let fits = |set: &LockSet, state: &DocumentState| {
         state.owner.flatten() == owner
@@ -856,6 +894,7 @@ impl LockPlan for ReviewDecision<'_> {
                                 id: document,
                                 destination,
                                 with_studies: false,
+                                writes: Vec::new(),
                             };
                             read.read(conn).await?.1
                         }
@@ -1023,9 +1062,13 @@ struct UploadFiles<'h> {
 }
 
 impl LockPlan for UploadFiles<'_> {
-    type Out = BTreeSet<Uuid>;
+    type Out = (BTreeSet<Uuid>, LockSet);
 
-    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, held: Option<&'a Held>) -> Gathered<'a, BTreeSet<Uuid>> {
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        held: Option<&'a Held>,
+    ) -> Gathered<'a, (BTreeSet<Uuid>, LockSet)> {
         Box::pin(async move {
             let documents: Vec<Uuid> = sqlx::query_scalar(
                 "select id from document where profile_id = $1 and encode(blob_sha256, 'hex') = any($2) order by id",
@@ -1052,7 +1095,8 @@ impl LockPlan for UploadFiles<'_> {
             }
             let locked = set.profiles().filter(|p| held.is_none_or(|held| held.has_profile(*p)));
             let locked = locked.collect();
-            Ok(Some((set, locked)))
+            let out = (locked, set.clone());
+            Ok(Some((set, out)))
         })
     }
 
@@ -1064,16 +1108,26 @@ impl LockPlan for UploadFiles<'_> {
 /// Fence deletion of the upload owner and the profiles of any studies it may restore. Then lock the
 /// owner's copies of the files and the documents it holds for them, in one order, and read them again:
 /// a document that moved onto the owner meanwhile is locked too, before anything is written. Filing,
-/// reactivating and restoring then wait for no lock, so they keep the request's order.
-pub async fn lock_upload_profiles(conn: &mut PgConnection, owner: Uuid, hashes: &[&str]) -> Result<BTreeSet<Uuid>> {
+/// reactivating and restoring then wait for no lock, so they keep the request's order. Returns the
+/// profiles it locked and the write claim of the owner's copies (`blobs::Claim`), which the upload
+/// lands its files under: the claim is part of the plan, after the profiles, never before them.
+pub async fn lock_upload_profiles(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    hashes: &[&str],
+) -> Result<(BTreeSet<Uuid>, crate::blobs::Claim)> {
     let hashes: BTreeSet<String> = hashes.iter().map(|sha| sha.to_ascii_lowercase()).collect();
     let hashes: Vec<String> = hashes.into_iter().collect();
     let mut plan = UploadFiles { owner, hashes: &hashes };
-    let (locked, _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    let ((locked, set), _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
     if !locked.contains(&owner) {
         return Err(Error::NotFound("The upload profile is unavailable.".into()));
     }
-    Ok(locked)
+    let owner_copies = hashes
+        .iter()
+        .map(|sha| (crate::blobs::BlobOwner::Profile(owner), sha.as_str()));
+    let claim = crate::blobs::Claim::of_set(&set, owner_copies)?;
+    Ok((locked, claim))
 }
 
 /// Lock the studies to restore after locking every involved profile. A new link to an
@@ -1547,9 +1601,13 @@ struct UploadDuplicate<'d> {
 }
 
 impl LockPlan for UploadDuplicate<'_> {
-    type Out = Option<Uuid>;
+    type Out = (Option<Uuid>, LockSet);
 
-    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Option<Uuid>> {
+    fn gather<'a>(
+        &'a mut self,
+        conn: &'a mut PgConnection,
+        _: Option<&'a Held>,
+    ) -> Gathered<'a, (Option<Uuid>, LockSet)> {
         Box::pin(async move {
             let existing: Option<Uuid> =
                 sqlx::query_scalar("select id from document where profile_id = $1 and blob_sha256 = $2")
@@ -1562,7 +1620,8 @@ impl LockPlan for UploadDuplicate<'_> {
             if let Some(id) = existing {
                 set.document(id, RowMode::Update);
             }
-            Ok(Some((set, existing)))
+            let out = (existing, set.clone());
+            Ok(Some((set, out)))
         })
     }
 
@@ -1572,13 +1631,16 @@ impl LockPlan for UploadDuplicate<'_> {
 }
 
 /// With the profile held, lock the blob before checking for a duplicate. The exclusive
-/// lock keeps another upload from creating a duplicate between this check and dispatch.
+/// lock keeps another upload from creating a duplicate between this check and dispatch. Returns the
+/// duplicate, and the write claim of the profile's copy that the lock is (`blobs::Claim`).
 pub(crate) async fn lock_upload_duplicate(
     conn: &mut PgConnection,
     profile: Uuid,
     digest: &[u8],
     sha: &str,
-) -> Result<Option<Uuid>> {
+) -> Result<(Option<Uuid>, crate::blobs::Claim)> {
     let mut plan = UploadDuplicate { profile, digest, sha };
-    Ok(lock_planned(conn, &mut plan).await?.and_then(|(existing, _)| existing))
+    let ((existing, set), _) = lock_planned(conn, &mut plan).await?.ok_or_else(|| plan.exhausted())?;
+    let claim = crate::blobs::Claim::of_set(&set, [(crate::blobs::BlobOwner::Profile(profile), sha)])?;
+    Ok((existing, claim))
 }

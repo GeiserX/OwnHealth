@@ -2,7 +2,10 @@
 //! share target, iOS Shortcut), ingestion.md 2 and 3.
 //!
 //! The bytes are already in the blob store, landed under the caller's write claim in the same
-//! transaction (`store_bytes`, `blobs::land_claimed`). `arrive` then runs, in that transaction:
+//! transaction (`store_arrival`, `store_bytes`, `blobs::land_claimed`). An account export (a Garmin,
+//! Strava or Fitbit archive) also needs its export key, which the caller takes before the claim
+//! (`export_of`, `lock_arrival`): a file claim comes after every export key in the lock order
+//! (`lock_set`). `arrive` then runs, in that transaction:
 //!
 //! 1. the source's own id (Message-ID, Paperless id, path) seen before: stop (`AlreadySeen`), and when
 //!    the earlier copy was released, queue the removal of this one (`blobs::queue_removal`);
@@ -89,6 +92,66 @@ pub enum Arrived {
     Unsupported { kind: UploadKind },
 }
 
+/// The export kind an arrival of these bytes imports as (`garmin`, `strava`, `fitbit_takeout`), read
+/// the way `arrive` reads them. Only zip archives are exports.
+pub fn export_of(filename: &str, reader: impl std::io::Read + std::io::Seek) -> Result<Option<&'static str>> {
+    Ok(projected_export(sniff_reader(filename, reader)?))
+}
+
+/// Take the export keys of arrivals to `profile`, under the profile row in share mode, before the
+/// transaction claims their bytes: the lock order puts export keys before file claims, so an import
+/// that holds its key and asks for the claim of the same file cannot wait for this transaction while
+/// it waits for that import. `arrive` then finds the key held and never waits for it.
+pub async fn lock_arrival<'f>(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    exports: impl IntoIterator<Item = &'f str>,
+) -> Result<()> {
+    let mut set = crate::lock_set::LockSet::new();
+    let mut any = false;
+    for flag in exports {
+        set.export(profile, flag);
+        any = true;
+    }
+    if any {
+        set.profile(profile, crate::lock_set::RowMode::Share)
+            .acquire(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// [`lock_arrival`] for an item of a source that names it (`source_item.external_id`): an item the
+/// source handed over before arrives as `AlreadySeen`, which reads no export key, so it takes none and
+/// never waits for a running import. A source item is never forgotten while its source lives, so
+/// `arrive` finds it seen too.
+pub async fn lock_arrival_unless_seen<'f>(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    source_id: Uuid,
+    external_id: &str,
+    exports: impl IntoIterator<Item = &'f str>,
+) -> Result<()> {
+    if seen_item(&mut *conn, source_id, external_id).await?.is_some() {
+        return Ok(());
+    }
+    lock_arrival(conn, profile, exports).await
+}
+
+/// Store bytes that arrive for `profile`: their export key first (`lock_arrival`), then the bytes under
+/// this transaction's write claim (`store_bytes`). Returns `(sha256 hex, size)`.
+pub async fn store_arrival(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile: Uuid,
+    filename: Option<&str>,
+    data: Vec<u8>,
+) -> Result<(String, u64)> {
+    let export = export_of(filename.unwrap_or(""), std::io::Cursor::new(&data[..]))?;
+    lock_arrival(&mut *conn, profile, export).await?;
+    store_bytes(conn, blobs, BlobOwner::Profile(profile), data).await
+}
+
 /// Put `owner`'s bytes in the blob store, in the transaction whose rows will name them: they are staged
 /// off the async runtime, then land under this transaction's write claim (`blobs::land_claimed`), which
 /// holds until it ends. Returns `(sha256 hex, size)`.
@@ -169,15 +232,16 @@ async fn export_duplicate(conn: &mut PgConnection, a: &Arrival<'_>) -> Result<Op
     }))
 }
 
-/// An export kind's key of `profile`, under the profile row in share mode, as an upload takes them. A
-/// duplicate arrival queues the removal of its raw copy (`blobs::queue_removal`): it holds a write claim
-/// of the bytes, and the removal runs in a transaction of its own.
-async fn lock_export(conn: &mut PgConnection, profile: Uuid, flag: &str) -> Result<()> {
-    crate::lock_set::LockSet::new()
-        .profile(profile, crate::lock_set::RowMode::Share)
-        .export(profile, flag)
-        .acquire(conn)
-        .await?;
+/// The export key of `profile` that the caller took before it claimed the bytes (`lock_arrival`). This
+/// transaction already claims them, so it never waits for the key here: a key it does not hold is an
+/// error, not a wait. A duplicate arrival queues the removal of its raw copy (`blobs::queue_removal`):
+/// it holds a write claim of the bytes, and the removal runs in a transaction of its own.
+async fn require_export(conn: &mut PgConnection, profile: Uuid, flag: &str) -> Result<()> {
+    if !crate::lock_set::holds_export(conn, profile, flag).await? {
+        return Err(Error::Other(anyhow::anyhow!(
+            "a {flag} export arrived without its export key: take it before the bytes (arrive::lock_arrival)"
+        )));
+    }
     Ok(())
 }
 
@@ -210,7 +274,7 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
     if let Some(flag) = projected_export(kind) {
         // Hold the import's lock while registering the raw hash, so a duplicate arrival that
         // shares the running job cannot register a new holder after that job releases the hash.
-        lock_export(&mut *conn, a.profile_id, flag).await?;
+        require_export(&mut *conn, a.profile_id, flag).await?;
         if let Some(duplicate) = export_duplicate(&mut *conn, a).await? {
             return Ok(duplicate);
         }

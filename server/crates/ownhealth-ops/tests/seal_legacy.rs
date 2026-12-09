@@ -84,7 +84,13 @@ async fn mixed() -> anyhow::Result<Mixed> {
         .await?;
     // what 0.4.0 wrote: the plain layout, whoever the file was for
     let plain = BlobStore::new(settings.blobs_path())?;
-    let put = |b: &[u8]| plain.put_bytes(BlobOwner::Reference, b);
+    let put = |b: &[u8]| {
+        plain.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Reference,
+            b,
+        )
+    };
     let (report, scan, held, shared, orphan) = (put(REPORT)?, put(SCAN)?, put(MAIL)?, put(SHARED)?, put(ORPHAN)?);
     let (words, image, ocr, facts, vcf) = (put(WORDS)?, put(IMAGE)?, put(OCR)?, put(FACTS)?, put(VCF)?);
     let (inbox_sha, push, eml) = (put(INBOX)?, put(PUSH)?, put(EML)?);
@@ -436,12 +442,24 @@ async fn a_dry_run_counts_what_a_run_does_and_changes_nothing() -> R {
 async fn a_run_stopped_halfway_is_finished_by_the_next() -> R {
     let m = mixed().await?;
     // the report sealed for Alex only, the scan sealed with its plain copy left, the held mail done
-    m.store
-        .rekey(BlobOwner::Reference, BlobOwner::Profile(m.alex), &m.report)?;
-    m.store
-        .rekey(BlobOwner::Reference, BlobOwner::Pending(m.scan_doc), &m.scan)?;
-    m.store
-        .rekey(BlobOwner::Reference, BlobOwner::Pending(m.mail), &m.held)?;
+    m.store.rekey(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        BlobOwner::Profile(m.alex),
+        &m.report,
+    )?;
+    m.store.rekey(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        BlobOwner::Pending(m.scan_doc),
+        &m.scan,
+    )?;
+    m.store.rekey(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        BlobOwner::Pending(m.mail),
+        &m.held,
+    )?;
     assert!(m.store.drop_plain(&m.held)?);
     std::fs::write(m.settings.blobs_path().join("tmp").join("0".repeat(32)), b"half a seal")?;
     let r = m.run(false).await?;
@@ -682,7 +700,11 @@ async fn a_local_copy_of_a_plain_file_outlives_the_job() -> R {
 #[tokio::test]
 async fn an_imaging_upload_is_sealed_under_its_profile() -> R {
     let m = mixed().await?;
-    let zip = BlobStore::new(m.settings.blobs_path())?.put_bytes(BlobOwner::Reference, CD)?;
+    let zip = BlobStore::new(m.settings.blobs_path())?.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        CD,
+    )?;
     sqlx::query(
         "insert into imaging_import (profile_id, zip_blob, filename, size_bytes, files) \
          values ($1, decode($2, 'hex'), 'cd.zip', $3, 1)",
@@ -707,7 +729,11 @@ async fn an_imaging_upload_is_sealed_under_its_profile() -> R {
 async fn ancestor_evidence_is_sealed_under_its_item_key() -> R {
     let m = mixed().await?;
     let evidence = b"synthetic household evidence";
-    let sha = BlobStore::new(m.settings.blobs_path())?.put_bytes(BlobOwner::Reference, evidence)?;
+    let sha = BlobStore::new(m.settings.blobs_path())?.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        evidence,
+    )?;
     let id: Uuid = sqlx::query_scalar(
         "insert into family_ancestor_document (staged_profile_id, blob_sha256, mime, size_bytes)
          values ($1, decode($2, 'hex'), 'application/octet-stream', $3) returning id",
@@ -737,7 +763,7 @@ fn the_job_reads_every_blob_column() {
         .collect();
     let all: BTreeSet<(String, String)> = BLOB_COLUMNS
         .iter()
-        .flat_map(|(t, cols, _)| cols.iter().map(|c| ((*t).to_string(), (*c).to_string())))
+        .flat_map(|c| c.columns.iter().map(|col| (c.table.to_string(), (*col).to_string())))
         .chain(
             HOUSEHOLD_BLOB_COLUMNS
                 .iter()
@@ -747,18 +773,18 @@ fn the_job_reads_every_blob_column() {
     assert_eq!(ours, all);
 }
 
-/// The removal check of an upload (`ownhealth_core::blobs::HOLDERS`) counts every blob column the job
-/// counts, which is every blob column a backup lists: a column it leaves out would let the removal of
-/// an upload delete bytes that row still names.
+/// The holders query every removal reads (`ownhealth_core::blobs::holders`, built from `BLOB_COLUMNS`)
+/// counts every blob column the job counts, which is every blob column a backup lists: a column it
+/// leaves out would let a removal delete bytes that row still names.
 #[test]
 fn the_upload_removal_check_counts_every_blob_column() {
     let ours: BTreeSet<(String, String)> = ownhealth_ops::seal::COLUMNS
         .iter()
         .flat_map(|(t, cols)| cols.iter().map(|c| ((*t).to_string(), (*c).to_string())))
         .collect();
-    let removal: BTreeSet<(String, String)> = ownhealth_core::blobs::HOLDERS
+    let removal: BTreeSet<(String, String)> = ownhealth_core::blobs::BLOB_COLUMNS
         .iter()
-        .flat_map(|(t, cols, _, _)| cols.iter().map(|c| ((*t).to_string(), (*c).to_string())))
+        .flat_map(|c| c.columns.iter().map(|col| (c.table.to_string(), (*col).to_string())))
         .collect();
     assert_eq!(removal, ours);
 }

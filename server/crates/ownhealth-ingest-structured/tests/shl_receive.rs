@@ -783,7 +783,11 @@ async fn a_link_server_that_never_answers_stops_at_the_fetch_limit() -> R {
 /// A received file stored for the profile, as `fetch` leaves it.
 fn stored(env: &Env, profile: uuid::Uuid, file: &str, content_type: &str) -> anyhow::Result<Held> {
     Ok(Held {
-        sha: env.blobs.put_bytes(BlobOwner::Profile(profile), file.as_bytes())?,
+        sha: env.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Profile(profile),
+            file.as_bytes(),
+        )?,
         content_type: content_type.into(),
     })
 }

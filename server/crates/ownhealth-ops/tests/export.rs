@@ -62,7 +62,11 @@ async fn lab_document(
             LabRow::new("Vitamina D", &ownhealth_core::ids::token_hex(3), "ng/mL", "30 - 100").flagged("L"),
         ]],
     });
-    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &pdf)?;
+    let sha = blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &pdf,
+    )?;
     let doc = create_document(
         c,
         &NewDocument {
@@ -320,6 +324,7 @@ async fn a_large_export_does_not_stall_the_runtime() -> R {
     let size = 128u64 << 20;
     let bytes = ownhealth_core::ids::token_hex(8).into_bytes();
     let (sha, n) = blobs.put_reader(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Reference,
         bytes.as_slice().chain(std::io::repeat(7).take(size)),
     )?;
@@ -593,7 +598,11 @@ async fn profile_export_includes_quotes_from_its_own_note_versions() -> R {
         let user = family.user(name);
         let perm = effective_permission(&mut tx, &Principal::session(user, family.household_id), profile_id).await?;
         let pdf = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
-        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), pdf)?;
+        let sha = blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            ownhealth_core::blobs::BlobOwner::Profile(profile_id),
+            pdf,
+        )?;
         let mut new_doc = NewDocument::upload(
             family.household_id,
             Some(profile_id),
@@ -687,7 +696,11 @@ async fn profile_export_excludes_note_quotes_after_document_move() -> R {
     for idx in 0..3u8 {
         let mut pdf = base_pdf.to_vec();
         pdf.extend_from_slice(format!("\n%synthetic-{idx}\n").as_bytes());
-        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &pdf)?;
+        let sha = blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            ownhealth_core::blobs::BlobOwner::Profile(alex),
+            &pdf,
+        )?;
         let mut new_doc = NewDocument::upload(
             family.household_id,
             Some(alex),
@@ -869,7 +882,11 @@ async fn export_scrubs_moved_review_items_src_labels_and_medication_labels() -> 
     for (idx, label) in [(0u8, "LabSur · 2026-09-10 · p1"), (1u8, "LabNorte · 2026-09-14 · p2")] {
         let mut pdf = base_pdf.to_vec();
         pdf.extend_from_slice(format!("\n%synthetic-scrub-{idx}\n").as_bytes());
-        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &pdf)?;
+        let sha = blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            ownhealth_core::blobs::BlobOwner::Profile(alex),
+            &pdf,
+        )?;
         let mut new_doc = NewDocument::upload(
             family.household_id,
             Some(alex),
@@ -1047,7 +1064,11 @@ async fn an_export_omits_family_proposals_whose_evidence_moved_away() -> R {
     let mut docs = Vec::new();
     for idx in 0..2u8 {
         let bytes = format!("%PDF-1.4\n%synthetic family evidence {idx}\n");
-        let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), bytes.as_bytes())?;
+        let sha = blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            ownhealth_core::blobs::BlobOwner::Profile(alex),
+            bytes.as_bytes(),
+        )?;
         let new_doc = NewDocument::upload(
             household.household_id,
             Some(alex),

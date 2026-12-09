@@ -31,7 +31,7 @@ use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::import_transfer::review_details;
-use ownhealth_core::documents::{StoredFile, classify_uploads, dispatch_classified_upload_in_zone};
+use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
@@ -183,48 +183,52 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     e.done()?;
     let profile = profile.unwrap_or_default();
 
-    let mut tx = rt.pool.begin().await?;
-    let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
-    // never a refusal: a zone Postgres does not know, even by its current name, is no zone
-    let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
-    // Stage every file, then land them all under the upload's claims, held exclusively until this
-    // transaction ends (`blobs::land_all_claimed`): a removal queued for the same bytes before (a
-    // duplicate arrival's) waits for this upload, then sees its rows, and the files the
-    // classification below reads are the ones the importer opens.
-    let owner = BlobOwner::Profile(perm.profile.id);
-    let mut staged = Vec::with_capacity(files.len());
-    for f in &files {
-        let blobs = rt.blobs.clone();
-        let path = f.path.clone();
-        let one = tokio::task::spawn_blocking(move || blobs.stage(owner, std::fs::File::open(&path)?))
-            .await
-            .map_err(|e| Error::Other(e.into()))?
-            .map_err(Error::from)?;
-        staged.push(one);
-    }
-    let landed =
-        ownhealth_core::blobs::land_all_claimed(&mut tx, owner, staged, ownhealth_core::blobs::ClaimMode::WriteAlone)
-            .await?;
-    let stored: Vec<StoredFile> = files
-        .iter()
-        .zip(landed)
-        .map(|(f, (sha256, size))| StoredFile {
-            filename: f.filename.clone(),
-            sha256,
-            size: i64::try_from(size).unwrap_or(i64::MAX),
-        })
-        .collect();
-    drop(files);
     use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
-    // Read the files before any profile lock, and once for every attempt below.
-    let kinds = classify_uploads(&rt.blobs, perm.profile.id, &stored).await?;
-    let hashes: Vec<&str> = stored.iter().map(|file| file.sha256.as_str()).collect();
-    let mut result = None;
+    // Read the files before any lock, once for every attempt below, from the spooled bytes the attempts
+    // land.
+    let mut kinds = Vec::with_capacity(files.len());
+    for f in &files {
+        kinds.push(ownhealth_core::documents::classify_spooled(&f.filename, &f.path).await?);
+    }
+    // Each attempt is a transaction of its own. It stages the files, then takes the upload's plan
+    // (`lock_upload_profiles`): the owner and the profiles of the studies it may restore, then the owner's
+    // copies of the files exclusively, which are the write claim the files land under, then its
+    // documents. A file claim comes after every profile in the lock order, so the claim is never taken
+    // before the plan. A removal queued for the same bytes before (a duplicate arrival's) waits for this
+    // upload, then sees its rows. An attempt whose studies moved to a profile it did not lock rolls back
+    // whole, claim and files' rows with it, and the next one lands the files again.
+    let mut done = None;
     for _ in 0..MAX_REASSIGN_RETRIES {
-        let mut attempt = sqlx::Connection::begin(&mut *tx).await?;
-        let locked = lock_upload_profiles(&mut attempt, perm.profile.id, &hashes).await?;
-        let result_for_attempt = match dispatch_classified_upload_in_zone(
-            &mut attempt,
+        let mut tx = rt.pool.begin().await?;
+        let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
+        // never a refusal: a zone Postgres does not know, even by its current name, is no zone
+        let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
+        let owner = BlobOwner::Profile(perm.profile.id);
+        let mut staged = Vec::with_capacity(files.len());
+        for f in &files {
+            let blobs = rt.blobs.clone();
+            let path = f.path.clone();
+            let one = tokio::task::spawn_blocking(move || blobs.stage(owner, std::fs::File::open(&path)?))
+                .await
+                .map_err(|e| Error::Other(e.into()))?
+                .map_err(Error::from)?;
+            staged.push(one);
+        }
+        let hashes: Vec<String> = staged.iter().map(|one| one.sha256().to_string()).collect();
+        let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
+        let (locked, claim) = lock_upload_profiles(&mut tx, perm.profile.id, &hashes).await?;
+        let landed = ownhealth_core::blobs::land_all(claim, staged).await?;
+        let stored: Vec<StoredFile> = files
+            .iter()
+            .zip(landed)
+            .map(|(f, (sha256, size))| StoredFile {
+                filename: f.filename.clone(),
+                sha256,
+                size: i64::try_from(size).unwrap_or(i64::MAX),
+            })
+            .collect();
+        let result = match dispatch_classified_upload_in_zone(
+            &mut tx,
             perm.profile.household_id,
             perm.profile.id,
             &stored,
@@ -244,7 +248,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             Err(e) => return Err(e.into()),
         };
         // a report uploaded again brings back the studies retracted with it that the caller may change
-        let documents: Vec<Uuid> = result_for_attempt
+        let documents: Vec<Uuid> = result
             .get("items")
             .and_then(Value::as_array)
             .into_iter()
@@ -254,19 +258,20 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
             .collect();
         let mut complete = true;
         for document_id in documents {
-            if !crate::routes::documents::restore_studies(&mut attempt, principal, document_id, &locked).await? {
+            if !crate::routes::documents::restore_studies(&mut tx, principal, document_id, &locked).await? {
                 complete = false;
                 break;
             }
         }
         if complete {
-            attempt.commit().await?;
-            result = Some(result_for_attempt);
+            done = Some((tx, perm.profile.id, result));
             break;
         }
-        attempt.rollback().await?;
+        tx.rollback().await?;
     }
-    let result = result.ok_or_else(|| Error::Lifecycle("The upload's linked studies changed repeatedly.".into()))?;
+    drop(files);
+    let (mut tx, profile_id, result) =
+        done.ok_or_else(|| Error::Lifecycle("The upload's linked studies changed repeatedly.".into()))?;
     let shas: Vec<String> = result
         .get("items")
         .and_then(Value::as_array)
@@ -280,7 +285,7 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "import");
     audit.actor_id = principal.user_id;
     audit.tool = Some("POST /api/imports".into());
-    audit.profile_id = Some(perm.profile.id);
+    audit.profile_id = Some(profile_id);
     audit.resource_type = Some("upload".into());
     audit.resource_ids = Some(shas);
     write_audit(&mut tx, &audit).await?;

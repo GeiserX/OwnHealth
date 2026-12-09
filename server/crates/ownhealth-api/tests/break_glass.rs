@@ -1464,7 +1464,11 @@ async fn lab_document(b: &Bg) -> anyhow::Result<Uuid> {
 async fn document(b: &Bg, doc_type: &'static str) -> anyhow::Result<Uuid> {
     let bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf");
     let profile = b.alex_id();
-    let sha = b.env.rt.blobs.put_bytes(BlobOwner::Profile(profile), bytes)?;
+    let sha = b.env.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(profile),
+        bytes,
+    )?;
     let mut conn = b.env.pool().acquire().await?;
     let doc = create_document(
         &mut conn,
@@ -3112,7 +3116,11 @@ async fn note_genome_quotes_need_a_fresh_browser_session() -> R {
         let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
         bytes.extend_from_slice(format!("\n% Synthetic {kind} fixture\n").as_bytes());
         let profile = b.alex_id();
-        let sha = b.env.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+        let sha = b.env.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Profile(profile),
+            &bytes,
+        )?;
         let doc = create_document(
             &mut *b.env.pool().acquire().await?,
             &NewDocument {

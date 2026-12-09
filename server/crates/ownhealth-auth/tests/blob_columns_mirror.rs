@@ -21,7 +21,7 @@ async fn every_blob_column_in_the_schema_is_registered_for_profile_delete() -> a
     let schema: BTreeSet<(String, String)> = schema.into_iter().collect();
     let registered: BTreeSet<(String, String)> = BLOB_COLUMNS
         .iter()
-        .flat_map(|(t, cols, _)| cols.iter().map(move |c| (t.to_string(), c.to_string())))
+        .flat_map(|c| c.columns.iter().map(move |col| (c.table.to_string(), col.to_string())))
         .chain(
             HOUSEHOLD_BLOB_COLUMNS
                 .iter()

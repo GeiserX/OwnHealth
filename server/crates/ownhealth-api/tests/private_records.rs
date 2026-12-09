@@ -1666,9 +1666,11 @@ async fn quoted_note_of_kind(a: &App, doc_type: &str, flags: Value, kind: &str) 
     let profile_id = a.family.profile("alex");
     let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
     bytes.extend_from_slice(format!("\n% Synthetic fixture {}\n", Uuid::new_v4()).as_bytes());
-    let sha =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), &bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(profile_id),
+        &bytes,
+    )?;
     let doc_id: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status, flags) \
          values ($1, $2, decode($3, 'hex'), 'synthetic-quote.pdf', 'application/pdf', $6, 1, $4, 'active', $5) returning id",
@@ -2839,9 +2841,11 @@ async fn note_quotes_validate_page_number_and_page_text() -> R {
 
     let mut bytes_layered = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
     bytes_layered.extend_from_slice(b"\n% layered quote validation fixture\n");
-    let sha_layered =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), &bytes_layered)?;
+    let sha_layered = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(profile_id),
+        &bytes_layered,
+    )?;
     let layered_doc: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
          values ($1, $2, decode($3, 'hex'), 'layered.pdf', 'application/pdf', $4, 2, 'other', 'active') returning id",
@@ -2876,9 +2880,11 @@ async fn note_quotes_validate_page_number_and_page_text() -> R {
 
     let mut bytes_scan = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
     bytes_scan.extend_from_slice(b"\n% no-layer scan quote fixture\n");
-    let sha_scan =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), &bytes_scan)?;
+    let sha_scan = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(profile_id),
+        &bytes_scan,
+    )?;
     let scan_doc: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
          values ($1, $2, decode($3, 'hex'), 'scan.pdf', 'application/pdf', $4, 1, 'other', 'active') returning id",
@@ -3522,9 +3528,11 @@ async fn note_quotes_require_page_evidence_on_create_and_correct() -> R {
     let profile_id = a.family.profile("alex");
     let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
     bytes.extend_from_slice(b"\n% unparsed null-pages fixture\n");
-    let sha =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile_id), &bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(profile_id),
+        &bytes,
+    )?;
     let doc_id: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
          values ($1, $2, decode($3, 'hex'), 'unparsed.pdf', 'application/pdf', $4, null, 'other', 'active') returning id",
@@ -3604,9 +3612,11 @@ async fn clinical_detail_and_history_redact_moved_successor_reason() -> R {
     for idx in 0..2u8 {
         let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
         bytes.extend_from_slice(format!("\n%synthetic-fhir-bundle-{idx}\n").as_bytes());
-        let sha =
-            a.rt.blobs
-                .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &bytes)?;
+        let sha = a.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            ownhealth_core::blobs::BlobOwner::Profile(alex),
+            &bytes,
+        )?;
         let doc_id: Uuid = sqlx::query_scalar(
             "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
              values ($1, $2, decode($3, 'hex'), $4, 'application/pdf', $5, 1, 'other', 'active') returning id",
@@ -3841,6 +3851,7 @@ async fn bounded_quotes_must_match_visible_words_inside_the_box() -> R {
         {"text": "Invisible", "x0": 70, "top": 51, "x1": 95, "bottom": 59, "hidden": "tiny"}
     ]});
     let hash = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         BlobOwner::Profile(a.family.profile("alex")),
         &serde_json::to_vec(&words)?,
     )?;
@@ -3938,6 +3949,7 @@ async fn bounded_ocr_quote_accepts_the_rounded_source_box() -> R {
         {"text": "23,5", "x0": 98.125, "top": 104.216, "x1": 119.464, "bottom": 114.584}
     ]});
     let hash = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         BlobOwner::Profile(a.family.profile("alex")),
         &serde_json::to_vec(&words)?,
     )?;
@@ -4233,6 +4245,7 @@ async fn cr287_notes_limit_the_resolved_text_of_each_quote_and_all_quotes() -> R
         {"text": "zz", "x0": 11, "top": 81, "x1": 33, "bottom": 89}
     ]});
     let hash = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         BlobOwner::Profile(a.family.profile("alex")),
         &serde_json::to_vec(&words)?,
     )?;
@@ -4339,9 +4352,11 @@ async fn page_only_note_quotes_compute_clipped_and_enforce_rules() -> R {
     // Seed a 2-page document for Alex: page 1 has a PDF text layer, page 2 has an OCR layer.
     let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
     bytes.extend_from_slice(b"\n% page-only quote clipping fixture\n");
-    let sha =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(alex),
+        &bytes,
+    )?;
     let doc_id: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
          values ($1, $2, decode($3, 'hex'), 'page-only.pdf', 'application/pdf', $4, 2, 'other', 'active') returning id",
@@ -4377,9 +4392,11 @@ async fn page_only_note_quotes_compute_clipped_and_enforce_rules() -> R {
     // Seed a scanned page without a text or OCR layer.
     let mut scan_bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
     scan_bytes.extend_from_slice(b"\n% page-only scan fixture\n");
-    let scan_sha =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &scan_bytes)?;
+    let scan_sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(alex),
+        &scan_bytes,
+    )?;
     let scan_doc: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
          values ($1, $2, decode($3, 'hex'), 'page-only-scan.pdf', 'application/pdf', $4, 1, 'other', 'active') returning id",
@@ -4412,9 +4429,11 @@ async fn page_only_note_quotes_compute_clipped_and_enforce_rules() -> R {
     // Seed a document belonging to Sam (not visible on Alex's profile).
     let mut other_bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
     other_bytes.extend_from_slice(b"\n% sam hidden doc fixture\n");
-    let other_sha =
-        a.rt.blobs
-            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(sam), &other_bytes)?;
+    let other_sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(sam),
+        &other_bytes,
+    )?;
     let other_doc: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
          values ($1, $2, decode($3, 'hex'), 'sam-doc.pdf', 'application/pdf', $4, 1, 'other', 'active') returning id",
@@ -4644,7 +4663,11 @@ async fn page_only_note_quotes_ignore_hidden_words_and_fall_back_without_word_bl
 
     let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
     bytes.extend_from_slice(b"\n% page-only hidden words fixture\n");
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), &bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        &bytes,
+    )?;
     let doc_id: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
          values ($1, $2, decode($3, 'hex'), 'hidden-words.pdf', 'application/pdf', $4, 2, 'other', 'active') returning id",
@@ -4664,9 +4687,11 @@ async fn page_only_note_quotes_ignore_hidden_words_and_fall_back_without_word_bl
         {"text": "mg/dL", "x0": 75, "top": 20, "x1": 110, "bottom": 30},
         {"text": "HiddenPrompt", "x0": 120, "top": 20, "x1": 180, "bottom": 30, "hidden": "white_on_white"}
     ]});
-    let words_hash =
-        a.rt.blobs
-            .put_bytes(BlobOwner::Profile(alex), &serde_json::to_vec(&words)?)?;
+    let words_hash = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        &serde_json::to_vec(&words)?,
+    )?;
     sqlx::query(
         "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, word_layer, words_blob, text_content) \
          values ($1, 1, 595, 842, true, 'text_layer', $2, 'Glucose 92 mg/dL HiddenPrompt'), \
@@ -4784,7 +4809,11 @@ async fn page_only_note_quote_unopenable_sensitive_doc_returns_identical_404() -
 
     let mut bytes = include_bytes!("../../ownhealth-core/tests/fixtures/demo-report.pdf").to_vec();
     bytes.extend_from_slice(b"\n% sensitive doc quote 404 fixture\n");
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), &bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        &bytes,
+    )?;
     let doc_id: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, status) \
          values ($1, $2, decode($3, 'hex'), 'sensitive-quote.pdf', 'application/pdf', $4, 1, 'other', 'active') returning id",

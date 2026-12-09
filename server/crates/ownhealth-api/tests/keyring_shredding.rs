@@ -38,7 +38,11 @@ struct Doc {
 /// A document of `profile`, its file sealed under the profile's key.
 async fn stored(env: &Env, profile: Uuid, text: &str) -> anyhow::Result<Doc> {
     let bytes = text.as_bytes().to_vec();
-    let sha = env.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+    let sha = env.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(profile),
+        &bytes,
+    )?;
     let mut c = env.pool().acquire().await?;
     let id = create_document(
         &mut c,
@@ -60,7 +64,11 @@ async fn stored(env: &Env, profile: Uuid, text: &str) -> anyhow::Result<Doc> {
 async fn through_the_inbox(env: &Env, profile: Uuid, text: &str) -> anyhow::Result<Doc> {
     let bytes = text.as_bytes().to_vec();
     let scratch = BlobStore::new(env.dir.path().join("scratch"))?;
-    let sha = scratch.put_bytes(BlobOwner::Reference, &bytes)?;
+    let sha = scratch.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        &bytes,
+    )?;
     let mut c = env.pool().acquire().await?;
     let id = create_document(
         &mut c,
@@ -75,7 +83,14 @@ async fn through_the_inbox(env: &Env, profile: Uuid, text: &str) -> anyhow::Resu
     .await?
     .id;
     drop(c);
-    assert_eq!(env.rt.blobs.put_bytes(BlobOwner::Pending(id), &bytes)?, sha);
+    assert_eq!(
+        env.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Pending(id),
+            &bytes
+        )?,
+        sha
+    );
     let mut tx = env.pool().begin().await?;
     ownhealth_ingest_pdf::assign_document(&mut tx, &env.rt.blobs, id, profile, env.user("sam"), None).await?;
     tx.commit().await?;

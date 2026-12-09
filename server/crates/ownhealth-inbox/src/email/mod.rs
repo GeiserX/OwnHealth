@@ -24,7 +24,7 @@ pub mod pdf_password;
 
 use chrono::{DateTime, Utc};
 use mail_parser::MessageParser;
-use ownhealth_core::arrive::{Arrival, Arrived, arrive, store_bytes};
+use ownhealth_core::arrive::{Arrival, Arrived, arrive, export_of, lock_arrival, store_bytes};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::dedup::{record_item, seen_item};
 use ownhealth_core::documents::{NewDocument, create_document};
@@ -810,8 +810,20 @@ pub async fn ingest_message(
             }
         },
     };
-    let (raw_sha, _) = store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile_id), owned.clone()).await?;
-    let parts = blocking(move || Ok(parse(&owned, true)?.parts)).await?;
+    // The account exports among the attachments take their export keys before any byte of the message
+    // is claimed (`arrive::lock_arrival`): the lock order puts export keys before file claims.
+    let (parts, exports, owned) = blocking(move || {
+        let parts = parse(&owned, true)?.parts;
+        let mut exports = std::collections::BTreeSet::new();
+        for part in &parts {
+            let name = part.filename.as_deref().unwrap_or("");
+            exports.extend(export_of(name, std::io::Cursor::new(&part.bytes[..]))?);
+        }
+        Ok((parts, exports, owned))
+    })
+    .await?;
+    lock_arrival(&mut *conn, profile_id, exports).await?;
+    let (raw_sha, _) = store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile_id), owned).await?;
     let target = Target {
         source,
         profile_id,
@@ -1202,7 +1214,16 @@ async fn seed_demo(conn: &mut PgConnection, ctx: &mut ownhealth_core::demo::Demo
     let raw = demo_message();
     let blobs = ctx.blobs.clone();
     let id = Uuid::new_v4();
-    let sha = blocking(move || blobs.put_bytes(BlobOwner::Pending(id), &raw).map_err(Error::from)).await?;
+    let sha = blocking(move || {
+        blobs
+            .put_bytes(
+                &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
+                BlobOwner::Pending(id),
+                &raw,
+            )
+            .map_err(Error::from)
+    })
+    .await?;
     let source = ownhealth_core::sources::get_source(&mut *conn, source_id)
         .await?
         .ok_or_else(|| Error::NotFound("demo mailbox".into()))?;

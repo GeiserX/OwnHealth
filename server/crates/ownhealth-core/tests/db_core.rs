@@ -1264,7 +1264,11 @@ async fn cr287_upgrade_scrubs_non_region_sources_with_detached_quote_evidence() 
     let profile = f.profile("alex");
     let user = f.user("alex");
     let bytes = include_bytes!("fixtures/demo-report.pdf");
-    let sha = blobs.put_bytes(BlobOwner::Profile(profile), bytes)?;
+    let sha = blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(profile),
+        bytes,
+    )?;
     let mut doc = NewDocument::upload(
         f.household_id,
         Some(profile),

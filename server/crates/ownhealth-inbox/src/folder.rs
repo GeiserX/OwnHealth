@@ -503,7 +503,13 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
 /// Stage a scanned file in the blob store from one open handle; it lands under the arrival's write
 /// claim (`blobs::land_claimed`). None when the handle is not the file the scan saw (swapped, for a
 /// link or anything else) or the file changed while we read it.
-fn read_stable(blobs: &BlobStore, owner: BlobOwner, f: &Ready) -> std::io::Result<Option<Staged>> {
+/// The staged bytes come with the export kind they arrive as (`arrive::export_of`), read from the same
+/// handle, so the arrival can take its export key before it claims them.
+fn read_stable(
+    blobs: &BlobStore,
+    owner: BlobOwner,
+    f: &Ready,
+) -> std::io::Result<Option<(Staged, Option<&'static str>)>> {
     let file = match open_no_follow(&f.path) {
         Ok(file) => file,
         // a link put in its place (O_NOFOLLOW), or the file is gone: not the file the scan saw
@@ -520,7 +526,12 @@ fn read_stable(blobs: &BlobStore, owner: BlobOwner, f: &Ready) -> std::io::Resul
     if staged.size() != f.size || !same(&file.metadata()?)? {
         return Ok(None);
     }
-    Ok(Some(staged))
+    std::io::Seek::rewind(&mut &file)?;
+    let export = ownhealth_core::arrive::export_of(&f.name, &file).map_err(std::io::Error::other)?;
+    if staged.size() != f.size || !same(&file.metadata()?)? {
+        return Ok(None);
+    }
+    Ok(Some((staged, export)))
 }
 
 /// The metadata of one directory entry, without following a link; None when the entry went away
@@ -713,11 +724,12 @@ async fn take(pool: &PgPool, blobs: &BlobStore, source: &Source, f: &Ready) -> R
     };
     let (b, g) = (blobs.clone(), f.clone());
     let owner = BlobOwner::Profile(profile_id);
-    let Some(staged) = blocking(move || read_stable(&b, owner, &g)).await? else {
+    let Some((staged, export)) = blocking(move || read_stable(&b, owner, &g)).await? else {
         return Ok(Taken::Left);
     };
     let key = f.key();
     let mut tx = pool.begin().await?;
+    ownhealth_core::arrive::lock_arrival_unless_seen(&mut tx, profile_id, source.id, &key, export).await?;
     let (sha, size) = land_claimed(&mut tx, owner, staged).await?;
     let a = arrive(
         &mut tx,

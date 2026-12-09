@@ -414,6 +414,16 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
             tries -= 1;
             continue;
         }
+        // The write claims of the copies this run seals, one for each owner, before the owners' rows: the
+        // copies land under them ([`BlobStore::rekey`]), and an owner that came later is not covered, so
+        // the run looks again.
+        let writes: Vec<(BlobOwner, &str)> = before
+            .owners
+            .iter()
+            .filter(|owner| !matches!(owner, BlobOwner::Reference))
+            .map(|owner| (*owner, sha))
+            .collect();
+        let write = blobs::claim_writes(&mut tx, &writes, blobs::ClaimMode::Write).await?;
         lock_owner_rows(&mut tx, &before.rows).await?;
         let now = owners(&mut tx, &bytes, true).await?;
         // A row that names the file came after the lookup (a move, a new link): lock it too, and an owner
@@ -427,7 +437,7 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
         // The removal claim of the plain copy, last of this transaction's locks: it never waits, and
         // while a writer of any owner claims the same bytes the plain copy stays, for the next run.
         let removal = match blobs::claim(&mut tx, BlobOwner::Reference, sha, blobs::ClaimMode::RemoveForgotten).await? {
-            blobs::Claim::Remove(removal) => removal,
+            blobs::Claimed::Remove(removal) => removal,
             _ => continue,
         };
         let claimed = !now.claims.is_empty();
@@ -438,11 +448,11 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
             let removal = (|| -> Result<bool> {
                 for owner in owners_now {
                     // Verify the plain file against its sha256 before placing each copy.
-                    if store.rekey(BlobOwner::Reference, owner, &sha_owned)? {
+                    if store.rekey(&write, BlobOwner::Reference, owner, &sha_owned)? {
                         sealed += 1;
                     }
                 }
-                Ok(removed_plain && store.unlink(&removal)?)
+                Ok(removed_plain && store.retire_plain(&removal)?)
             })();
             (sealed, removal)
         })

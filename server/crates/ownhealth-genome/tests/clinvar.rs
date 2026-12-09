@@ -534,6 +534,7 @@ async fn unsort_alex_calls(e: &Env, c: &mut PgConnection) -> anyhow::Result<()> 
         ));
     }
     let sha = e.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Profile(e.profile("alex")),
         text.as_bytes(),
     )?;
@@ -595,9 +596,11 @@ async fn a_legacy_plain_calls_vcf_is_checked_off_the_runtime() -> R {
         &alex_calls(),
         &format!("AR-01-{}", Uuid::new_v4().simple()),
     )?;
-    let sha = e
-        .blobs
-        .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &raw.data)?;
+    let sha = e.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Reference,
+        &raw.data,
+    )?;
     sqlx::query("update genome_dataset set vcf_blob = decode($1, 'hex') where profile_id = $2 and status = 'current'")
         .bind(&sha)
         .bind(e.profile("alex"))

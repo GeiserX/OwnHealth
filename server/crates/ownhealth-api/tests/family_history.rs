@@ -1304,7 +1304,11 @@ async fn family_documents_hide_existing_sensitive_attachments() -> R {
     let update = format!("{uri}/{member_id}");
 
     let bytes = b"Fernfield synthetic certificate fixture";
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        bytes,
+    )?;
     let mut c = a.db.pool.acquire().await?;
     let doc = create_document(
         &mut c,
@@ -1451,7 +1455,11 @@ async fn promotion_keeps_a_private_document_on_the_originating_link_only() -> R 
     let a = app().await?;
     let alex = a.family.profile("alex");
     let bytes = b"Synthetic burial register extract";
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Reference,
+        bytes,
+    )?;
     let mut c = a.db.pool.acquire().await?;
     let doc = create_document(
         &mut c,
@@ -1505,9 +1513,11 @@ async fn promotion_keeps_a_private_document_on_the_originating_link_only() -> R 
 
     // Evidence attached to the ancestor itself is what Sam's link shows.
     let evidence = Uuid::new_v4();
-    let evidence_sha =
-        a.rt.blobs
-            .put_bytes(BlobOwner::Pending(evidence), b"Synthetic parish page")?;
+    let evidence_sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Pending(evidence),
+        b"Synthetic parish page",
+    )?;
     sqlx::query(
         "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
          values ($1, $2, $3, decode($4, 'hex'), 'application/octet-stream', 21)",
@@ -1866,7 +1876,11 @@ async fn a_promoted_attachment_moved_to_another_profile_leaves_the_shared_link()
     let alex = a.family.profile("alex");
     let_alex_import_for_sam(&a).await?;
     let bytes = b"Synthetic family register fixture";
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        bytes,
+    )?;
     let doc = create_document(
         &mut *a.db.pool.acquire().await?,
         &NewDocument::upload(
@@ -1943,7 +1957,11 @@ async fn a_document_moved_before_a_new_version_is_not_carried_to_it() -> R {
     let alex = a.family.profile("alex");
     let_alex_import_for_sam(&a).await?;
     let bytes = b"Synthetic moved register fixture";
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        bytes,
+    )?;
     let doc = create_document(
         &mut *a.db.pool.acquire().await?,
         &NewDocument::upload(
@@ -2035,7 +2053,11 @@ async fn detaching_a_hidden_profile_document_answers_like_an_unknown_one() -> R 
     .await?;
     let mut docs = Vec::new();
     for bytes in [&b"Synthetic attached letter"[..], &b"Synthetic unattached letter"[..]] {
-        let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+        let sha = a.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Profile(alex),
+            bytes,
+        )?;
         docs.push(
             create_document(
                 &mut *a.db.pool.acquire().await?,
@@ -2112,7 +2134,11 @@ async fn shared_ancestor_download_and_corrections_follow_the_descendant_link_and
     let bytes = b"Thimble Reach fictional certificate TR-9";
     let sha =
         a.rt.blobs
-            .put_async(BlobOwner::Pending(doc), std::io::Cursor::new(bytes))
+            .put_async(
+                &ownhealth_core::blobs::Claim::unclaimed("test"),
+                BlobOwner::Pending(doc),
+                std::io::Cursor::new(bytes),
+            )
             .await?
             .0;
     sqlx::query(
@@ -2287,8 +2313,19 @@ async fn shared_with_evidence(a: &App) -> anyhow::Result<(Value, Uuid, String)> 
     use ownhealth_core::blobs::BlobOwner;
     let id = Uuid::new_v4();
     let bytes = b"Fictional family register page";
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Pending(id), bytes)?;
-    assert_eq!(a.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?, sha);
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Pending(id),
+        bytes,
+    )?;
+    assert_eq!(
+        a.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Reference,
+            bytes
+        )?,
+        sha
+    );
     sqlx::query(
         "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
          values ($1, $2, $3, decode($4, 'hex'), 'application/octet-stream', $5)",
@@ -2366,8 +2403,19 @@ async fn manual_ancestor_with_evidence(a: &App) -> anyhow::Result<(Uuid, Uuid, U
     let ancestor = row.ancestor_id.expect("shared ancestor");
     let evidence = Uuid::new_v4();
     let bytes = b"Fictional registry page for the shared relative";
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Pending(evidence), bytes)?;
-    assert_eq!(a.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?, sha);
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Pending(evidence),
+        bytes,
+    )?;
+    assert_eq!(
+        a.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Reference,
+            bytes
+        )?,
+        sha
+    );
     sqlx::query(
         "insert into family_ancestor_document (id, ancestor_id, blob_sha256, mime, size_bytes)
          values ($1, $2, decode($3, 'hex'), 'application/octet-stream', $4)",
@@ -3536,7 +3584,11 @@ async fn approving_family_item_and_held_fhir_condition_on_same_profile_does_not_
         ]
     });
     let bytes = serde_json::to_vec(&bundle)?;
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(profile),
+        &bytes,
+    )?;
     let mut tx_setup = a.db.pool.begin().await?;
     let doc = create_document(
         &mut tx_setup,
@@ -3646,7 +3698,11 @@ async fn importing_fhir_file_while_deleting_profile_does_not_deadlock() -> R {
         ]
     });
     let bytes = serde_json::to_vec(&bundle)?;
-    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+    let sha = a.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(profile),
+        &bytes,
+    )?;
     let mut tx_setup = a.db.pool.begin().await?;
     let doc = create_document(
         &mut tx_setup,

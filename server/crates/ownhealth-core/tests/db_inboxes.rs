@@ -449,6 +449,7 @@ async fn near_duplicates_are_found_by_page_fingerprints_and_flagged_once() -> R 
     let (a, _) = lab_document(&mut c, &blobs, &f, "alex").await?;
     // a second, different file (a portal re-download) with near-identical pages
     let sha = blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Reference,
         b"%PDF-1.4 the same report downloaded again",
     )?;

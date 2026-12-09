@@ -129,10 +129,26 @@ async fn the_sweep_removes_what_lands_after_a_delete_and_keeps_every_live_folder
     let (app, worker) = (store(&kek)?, store(&kek)?);
     let (alex, sam) = (Uuid::new_v4(), Uuid::new_v4());
     let (held, settled) = (Uuid::new_v4(), Uuid::new_v4());
-    let page = app.put_bytes(BlobOwner::Profile(alex), b"Alex Rivera, LabNorte page 1")?;
-    app.put_bytes(BlobOwner::Profile(sam), b"Sam Rivera, lipid panel")?;
-    let held_sha = app.put_bytes(BlobOwner::Pending(held), b"From: LabNorte, held mail")?;
-    app.put_bytes(BlobOwner::Pending(settled), b"From: promo, deleted mail")?;
+    let page = app.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        b"Alex Rivera, LabNorte page 1",
+    )?;
+    app.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(sam),
+        b"Sam Rivera, lipid panel",
+    )?;
+    let held_sha = app.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Pending(held),
+        b"From: LabNorte, held mail",
+    )?;
+    app.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Pending(settled),
+        b"From: promo, deleted mail",
+    )?;
     // the worker opens Alex's file, so it holds Alex's key in memory
     assert_eq!(
         worker.get_bytes(BlobOwner::Profile(alex), &page)?,
@@ -146,7 +162,11 @@ async fn the_sweep_removes_what_lands_after_a_delete_and_keeps_every_live_folder
     tx.commit().await?;
     assert!(app.forget_profile(alex)?);
     // the worker, still holding the key, lands an OCR layer for Alex after the delete
-    let late = worker.put_bytes(BlobOwner::Profile(alex), b"{\"words\": \"Alex Rivera\"}")?;
+    let late = worker.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        b"{\"words\": \"Alex Rivera\"}",
+    )?;
     let alex_dir = dir.path().join("enc").join(alex.simple().to_string());
     assert!(alex_dir.is_dir(), "the late write did not land");
     // nothing that starts after the delete opens it
@@ -190,8 +210,16 @@ async fn an_item_key_with_no_item_is_shredded_after_a_day_and_its_folder_swept()
     let kek = Kek::from_base64(&random_secrets_key())?;
     let app = BlobStore::with_keys(dir.path(), Arc::new(Keyring::new(kek, db.url.clone())))?;
     let (old, young) = (Uuid::new_v4(), Uuid::new_v4());
-    app.put_bytes(BlobOwner::Pending(old), b"a mail whose hold rolled back")?;
-    app.put_bytes(BlobOwner::Pending(young), b"a mail being held right now")?;
+    app.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Pending(old),
+        b"a mail whose hold rolled back",
+    )?;
+    app.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Pending(young),
+        b"a mail being held right now",
+    )?;
     sqlx::query("update pending_key set created_at = now() - interval '2 days' where item_id = $1")
         .bind(old)
         .execute(&db.pool)
@@ -214,7 +242,11 @@ async fn the_sweep_waits_for_a_backups_copy_and_the_next_one_removes_the_folder(
     let kek = Kek::from_base64(&random_secrets_key())?;
     let app = BlobStore::with_keys(dir.path(), Arc::new(Keyring::new(kek, db.url.clone())))?;
     let settled = Uuid::new_v4();
-    app.put_bytes(BlobOwner::Pending(settled), b"From: LabNorte, released mail")?;
+    app.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Pending(settled),
+        b"From: LabNorte, released mail",
+    )?;
     let mut tx = db.pool.begin().await?;
     shred_pending(&mut tx, &[settled]).await?;
     tx.commit().await?;
@@ -266,10 +298,15 @@ async fn a_folder_the_sweep_cannot_remove_leaves_the_next_one_to_go() -> anyhow:
     let app = BlobStore::with_keys(dir.path(), Arc::new(Keyring::new(kek, db.url.clone())))?;
     let (deleted, settled) = (Uuid::new_v4(), Uuid::new_v4());
     app.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
         BlobOwner::Profile(deleted),
         b"Alex Rivera, lipid panel of a deleted profile",
     )?;
-    app.put_bytes(BlobOwner::Pending(settled), b"From: LabNorte, released mail")?;
+    app.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Pending(settled),
+        b"From: LabNorte, released mail",
+    )?;
     let mut tx = db.pool.begin().await?;
     shred(&mut tx, deleted).await?;
     shred_pending(&mut tx, &[settled]).await?;

@@ -920,7 +920,7 @@ async fn delete_profile_now(rt: &Runtime, p: &Principal, profile_id: Uuid, slug:
         let removal =
             match ownhealth_core::blobs::claim(tx, owner, sha, ownhealth_core::blobs::ClaimMode::RemoveForgotten).await
             {
-                Ok(ownhealth_core::blobs::Claim::Remove(removal)) => removal,
+                Ok(ownhealth_core::blobs::Claimed::Remove(removal)) => removal,
                 Ok(_) => {
                     stuck.push(Value::from(sha.as_str()));
                     continue;
@@ -932,18 +932,14 @@ async fn delete_profile_now(rt: &Runtime, p: &Principal, profile_id: Uuid, slug:
                 }
             };
         // a row of another profile that came after the delete keeps the plain copy
-        let unlinked = match ownhealth_auth::household::still_referenced(tx, &sha_bytes(sha)).await {
-            Ok(false) => rt.blobs.unlink(&removal),
-            Ok(true) => rt.blobs.unlink_owned(&removal),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read a blob's holders: a job retries it");
-                stuck.push(Value::from(sha.as_str()));
-                continue;
+        match ownhealth_core::blobs::unlink_unheld(tx, &rt.blobs, &removal).await {
+            Ok(unlinked) => {
+                removed += usize::from(unlinked.gone);
+                // another writer or removal holds the plain copy's claim: the retry job comes back for it
+                if unlinked.plain_busy {
+                    stuck.push(Value::from(sha.as_str()));
+                }
             }
-        };
-        match unlinked {
-            Ok(true) => removed += 1,
-            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "blob delete failed: a job retries it");
                 stuck.push(Value::from(sha.as_str()));
@@ -1027,10 +1023,6 @@ async fn rewrite_keyring(rt: &Runtime) -> Result<(), ownhealth_core::Error> {
     let mut conn = rt.pool.acquire().await?;
     ownhealth_core::keyfile::rewrite(&mut conn, &rt.settings).await?;
     Ok(())
-}
-
-fn sha_bytes(sha: &str) -> Vec<u8> {
-    ownhealth_core::blobs::sha256_hex_to_bytes(sha).unwrap_or_default()
 }
 
 /// The removal side of the blob copy lock, in a transaction of its own: None while a backup copies

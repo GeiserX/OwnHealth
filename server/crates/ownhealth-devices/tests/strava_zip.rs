@@ -47,7 +47,11 @@ fn zip(members: &[(&str, &[u8])]) -> anyhow::Result<Vec<u8>> {
 
 async fn upload(env: &Env, archive: &[u8]) -> anyhow::Result<(Value, String)> {
     let profile = env.fam.profile("lucia");
-    let sha = env.blobs.put_bytes(BlobOwner::Profile(profile), archive)?;
+    let sha = env.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(profile),
+        archive,
+    )?;
     let mut conn = env.db.pool.acquire().await?;
     let answer = dispatch_upload(
         &mut conn,
@@ -173,7 +177,9 @@ async fn an_inbox_drops_the_raw_strava_archive_and_links_a_second_arrival() -> R
     let profile = env.fam.profile("lucia");
     let owner = BlobOwner::Profile(profile);
     let inbox = env.source("folder", Some("lucia"), json!({}), None).await?;
-    let sha = env.blobs.put_bytes(owner, &archive)?;
+    let sha = env
+        .blobs
+        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
     let arrival = Arrival {
         source_id: Some(inbox.id),
         external_id: Some("first"),
@@ -181,6 +187,7 @@ async fn an_inbox_drops_the_raw_strava_archive_and_links_a_second_arrival() -> R
         ..Arrival::new(env.fam.household_id, profile, "folder", &sha, archive.len() as i64)
     };
     let mut tx = env.db.pool.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, env.fam.profile("lucia"), Some("strava")).await?;
     assert!(matches!(
         arrive(&mut tx, &env.blobs, &arrival).await?,
         Arrived::Queued {
@@ -206,8 +213,10 @@ async fn an_inbox_drops_the_raw_strava_archive_and_links_a_second_arrival() -> R
             document_id: Some(document_id),
         },
     ] {
-        env.blobs.put_bytes(owner, &archive)?;
+        env.blobs
+            .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
         let mut tx = env.db.pool.begin().await?;
+        ownhealth_core::arrive::lock_arrival(&mut tx, env.fam.profile("lucia"), Some("strava")).await?;
         assert_eq!(arrive(&mut tx, &env.blobs, &second).await?, expected);
         tx.commit().await?;
         jobs::drain(&env.ctx, "core", 5, None).await?; // the queued removal of the copy runs
@@ -245,8 +254,11 @@ async fn an_inbox_releases_a_refused_strava_archive() -> R {
     let archive = writer.finish()?.into_inner();
     let owner = BlobOwner::Profile(env.fam.profile("lucia"));
     let inbox = env.source("folder", Some("lucia"), serde_json::json!({}), None).await?;
-    let sha = env.blobs.put_bytes(owner, &archive)?;
+    let sha = env
+        .blobs
+        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
     let mut tx = env.db.pool.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, env.fam.profile("lucia"), Some("strava")).await?;
     let job = match arrive(
         &mut tx,
         &env.blobs,
@@ -296,9 +308,12 @@ async fn an_already_seen_strava_arrival_queues_its_removal_without_the_export_lo
     let profile = env.fam.profile("lucia");
     let owner = BlobOwner::Profile(profile);
     let inbox = env.source("folder", Some("lucia"), serde_json::json!({}), None).await?;
-    let sha = env.blobs.put_bytes(owner, &archive)?;
+    let sha = env
+        .blobs
+        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
     let arrival = inbox_arrival(&env, inbox.id, "first", &sha, archive.len());
     let mut tx = env.db.pool.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, env.fam.profile("lucia"), Some("strava")).await?;
     arrive(&mut tx, &env.blobs, &arrival).await?;
     tx.commit().await?;
     jobs::drain(&env.ctx, "core", 5, None).await?;
@@ -307,11 +322,13 @@ async fn an_already_seen_strava_arrival_queues_its_removal_without_the_export_lo
         .fetch_one(&env.db.pool)
         .await?;
 
-    env.blobs.put_bytes(owner, &archive)?;
+    env.blobs
+        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
     let mut barrier = env.db.pool.begin().await?;
     lock_exports(&mut barrier, profile, "strava").await?;
     let again = async {
         let mut tx = env.db.pool.begin().await?;
+        ownhealth_core::arrive::lock_arrival_unless_seen(&mut tx, profile, inbox.id, "first", Some("strava")).await?;
         let arrived = arrive(&mut tx, &env.blobs, &arrival).await?;
         tx.commit().await?;
         anyhow::Ok(arrived)
@@ -376,7 +393,9 @@ async fn removal_jobs_hold_no_worker_while_a_backup_copies() -> R {
         ("alex", &b"second synthetic upload"[..]),
     ] {
         let owner = BlobOwner::Profile(env.fam.profile(who));
-        let sha = env.blobs.put_bytes(owner, body)?;
+        let sha = env
+            .blobs
+            .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, body)?;
         sqlx::query(
             "insert into job (kind, payload) values ($1, jsonb_build_object('household_id', $2::text, \
              'profile_id', $3::text, 'blob', $4::text))",
@@ -448,17 +467,22 @@ async fn an_already_seen_arrival_queues_its_removal_while_a_backup_copies() -> R
     ])?;
     let owner = BlobOwner::Profile(env.fam.profile("lucia"));
     let inbox = env.source("folder", Some("lucia"), serde_json::json!({}), None).await?;
-    let sha = env.blobs.put_bytes(owner, &archive)?;
+    let sha = env
+        .blobs
+        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
     let arrival = inbox_arrival(&env, inbox.id, "first", &sha, archive.len());
     let mut tx = env.db.pool.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, env.fam.profile("lucia"), Some("strava")).await?;
     arrive(&mut tx, &env.blobs, &arrival).await?;
     tx.commit().await?;
     jobs::drain(&env.ctx, "core", 5, None).await?;
 
-    env.blobs.put_bytes(owner, &archive)?;
+    env.blobs
+        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
     let mut backup = env.db.pool.acquire().await?;
     hold_for_copy(&mut backup).await?;
     let mut tx = env.db.pool.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, env.fam.profile("lucia"), Some("strava")).await?;
     let arrived = tokio::time::timeout(Duration::from_secs(10), arrive(&mut tx, &env.blobs, &arrival)).await;
     let arrived = match arrived {
         Ok(arrived) => arrived?,
@@ -472,6 +496,7 @@ async fn an_already_seen_arrival_queues_its_removal_while_a_backup_copies() -> R
     tx.commit().await?;
     // the same item again while the copy runs: one removal waits in the queue
     let mut tx = env.db.pool.begin().await?;
+    ownhealth_core::arrive::lock_arrival(&mut tx, env.fam.profile("lucia"), Some("strava")).await?;
     let again = arrive(&mut tx, &env.blobs, &arrival).await?;
     assert!(matches!(again, Arrived::AlreadySeen { .. }), "{again:?}");
     tx.commit().await?;

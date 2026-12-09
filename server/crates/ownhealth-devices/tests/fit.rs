@@ -527,9 +527,11 @@ fn exists_for(env: &Env, who: &str, sha: &str) -> bool {
 
 /// Store bytes for one profile, as the upload route does.
 fn put(env: &Env, who: &str, bytes: &[u8]) -> anyhow::Result<String> {
-    Ok(env
-        .blobs
-        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(env.fam.profile(who)), bytes)?)
+    Ok(env.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        ownhealth_core::blobs::BlobOwner::Profile(env.fam.profile(who)),
+        bytes,
+    )?)
 }
 
 #[tokio::test]

@@ -29,6 +29,7 @@ use ownhealth_core::{Error, Runtime, ids};
 use ownhealth_inbox::{paperless, share};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
@@ -157,16 +158,25 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
 
 /// Put the spooled files in the blob store: staged off the async threads, then landed under the write
 /// claims of `conn`'s transaction, which the arrivals of the same transaction hold until they commit.
-async fn store(rt: &Runtime, conn: &mut sqlx::PgConnection, owner: BlobOwner, files: &[Spool]) -> R<Vec<StoredFile>> {
+/// The export keys of the account exports among them come first (`arrive::lock_arrival`): the lock
+/// order puts them before file claims.
+async fn store(rt: &Runtime, conn: &mut sqlx::PgConnection, profile: Uuid, files: &[Spool]) -> R<Vec<StoredFile>> {
+    let owner = BlobOwner::Profile(profile);
     let mut staged = Vec::with_capacity(files.len());
+    let mut exports = std::collections::BTreeSet::new();
     for f in files {
-        let (blobs, path) = (rt.blobs.clone(), f.path.clone());
-        let one = tokio::task::spawn_blocking(move || blobs.stage(owner, std::fs::File::open(&path)?))
-            .await
-            .map_err(|e| Error::Other(e.into()))?
-            .map_err(Error::from)?;
+        let (blobs, path, name) = (rt.blobs.clone(), f.path.clone(), f.filename.clone());
+        let (one, export) = tokio::task::spawn_blocking(move || -> ownhealth_core::error::Result<_> {
+            let one = blobs.stage(owner, std::fs::File::open(&path)?)?;
+            let export = ownhealth_core::arrive::export_of(&name, std::fs::File::open(&path)?)?;
+            Ok((one, export))
+        })
+        .await
+        .map_err(|e| Error::Other(e.into()))??;
         staged.push(one);
+        exports.extend(export);
     }
+    ownhealth_core::arrive::lock_arrival(&mut *conn, profile, exports).await?;
     let landed =
         ownhealth_core::blobs::land_all_claimed(conn, owner, staged, ownhealth_core::blobs::ClaimMode::Write).await?;
     Ok(files
@@ -202,7 +212,7 @@ async fn share_target(State(rt): State<Runtime>, caller: Caller, headers: Header
         .unwrap_or_else(|| "me".into());
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, profile.trim(), None, Some("import")).await?;
-    let stored = store(&rt, &mut tx, BlobOwner::Profile(perm.profile.id), &form.files).await?;
+    let stored = store(&rt, &mut tx, perm.profile.id, &form.files).await?;
     drop(form);
     let arrived = share::ingest_files(
         &mut tx,
@@ -238,7 +248,7 @@ async fn shortcut_push(rt: &Runtime, source: &Source, req: Request) -> R<(RunOut
     })?;
     let form = read_form(rt, req, &["file", "files"]).await?;
     let mut tx = rt.pool.begin().await?;
-    let stored = store(rt, &mut tx, BlobOwner::Profile(profile_id), &form.files).await?;
+    let stored = store(rt, &mut tx, profile_id, &form.files).await?;
     drop(form);
     let arrived = share::ingest_files(
         &mut tx,

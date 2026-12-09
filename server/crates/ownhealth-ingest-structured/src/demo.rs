@@ -57,9 +57,11 @@ async fn document(
     filename: &str,
     mime: &str,
 ) -> Result<Uuid> {
-    let sha = ctx
-        .blobs
-        .put_bytes(BlobOwner::Profile(ctx.family.profile(slug)), data)?;
+    let sha = ctx.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
+        BlobOwner::Profile(ctx.family.profile(slug)),
+        data,
+    )?;
     let doc = create_document(
         conn,
         &NewDocument {

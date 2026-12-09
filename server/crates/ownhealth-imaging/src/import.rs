@@ -1255,14 +1255,21 @@ async fn record_reports(
             .await
             .map_err(retry)?;
         let blobs = ctx.blobs.clone();
-        let stored = tokio::task::spawn_blocking(move || {
+        let staged = tokio::task::spawn_blocking(move || {
             report_pdf(file)?
-                .map(|p| blobs.put_reader(owner, p))
+                .map(|p| blobs.stage(owner, p))
                 .transpose()
                 .map_err(|e| JobError::from(Error::from(e)))
         })
         .await
         .map_err(|e| JobError::retry(format!("storing a report stopped: {e}")))??;
+        // the report lands under its write claim, which holds until the document that names it commits
+        let stored = match staged {
+            Some(staged) => {
+                Some(ownhealth_core::blobs::land_imaging_report(&mut *conn, import.profile_id, staged).await?)
+            }
+            None => None,
+        };
         if let Some((sha, size)) = stored {
             let id = record_report(conn, import, profile, study, &sha, size).await?;
             first.get_or_insert(id);

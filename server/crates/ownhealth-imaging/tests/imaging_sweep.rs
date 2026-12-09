@@ -72,7 +72,11 @@ impl Env {
     async fn upload(&self, slug: &str, files: &[(String, Vec<u8>)]) -> anyhow::Result<(Recorded, String)> {
         let zip = zip_files(files);
         let profile = self.fam.profile(slug);
-        let sha = self.rt.blobs.put_bytes(BlobOwner::Profile(profile), &zip)?;
+        let sha = self.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            BlobOwner::Profile(profile),
+            &zip,
+        )?;
         let mut tx = self.rt.pool.begin().await?;
         let r = upload::record(
             &mut tx,
@@ -927,7 +931,14 @@ async fn a_rebuild_retries_when_the_stored_zip_returns() -> R {
     let (state, result) = e.result(rebuild::JOB).await?;
     assert_eq!(state, "queued", "{result}");
 
-    assert_eq!(e.rt.blobs.put_bytes(owner, &zip_files(&files))?, sha);
+    assert_eq!(
+        e.rt.blobs.put_bytes(
+            &ownhealth_core::blobs::Claim::unclaimed("test"),
+            owner,
+            &zip_files(&files)
+        )?,
+        sha
+    );
     sqlx::query("update job set run_after = now() where kind = $1 and state = 'queued'")
         .bind(rebuild::JOB)
         .execute(&e.rt.pool)
@@ -1484,7 +1495,9 @@ async fn an_upload_whose_stored_zip_went_before_it_was_recorded_records_nothing(
     let files = study_files(&Study::new(U1, ALEX), "DICOM");
     let zip = zip_files(&files);
     let owner = BlobOwner::Profile(alex);
-    let sha = e.rt.blobs.put_bytes(owner, &zip)?;
+    let sha =
+        e.rt.blobs
+            .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &zip)?;
     // the release of a removed upload of the same bytes deletes them after the route stored them
     assert!(e.rt.blobs.delete(owner, &sha)?);
     let mut tx = e.rt.pool.begin().await?;
@@ -1643,7 +1656,9 @@ async fn the_sweep_completes_legacy_links_when_an_entry_is_cut_short() -> R {
         "{read:?}"
     );
     let owner = BlobOwner::Profile(e.fam.profile("alex"));
-    let damaged = e.rt.blobs.put_bytes(owner, &zip)?;
+    let damaged =
+        e.rt.blobs
+            .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &zip)?;
     let point_to = "update imaging_import set zip_blob = $2 where id = $1";
     sqlx::query(point_to)
         .bind(later.import_id)
@@ -1674,7 +1689,11 @@ async fn the_sweep_completes_legacy_links_when_an_entry_has_a_bad_crc() -> R {
     let mut zip = zip_files(&fields);
     support::damage_last_zip_entry_crc(&mut zip)?;
     let alex = e.fam.profile("alex");
-    let sha = e.rt.blobs.put_bytes(BlobOwner::Profile(alex), &zip)?;
+    let sha = e.rt.blobs.put_bytes(
+        &ownhealth_core::blobs::Claim::unclaimed("test"),
+        BlobOwner::Profile(alex),
+        &zip,
+    )?;
     let mut tx = e.rt.pool.begin().await?;
     let upload = upload::record(
         &mut tx,
