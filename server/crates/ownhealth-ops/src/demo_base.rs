@@ -12,7 +12,7 @@ use ownhealth_core::demo::DemoContext;
 use ownhealth_core::demo_pdf::{LabReport, LabRow, PAGE_H, PAGE_W, lab_report_pdf};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ids::new_src_id;
-use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+use ownhealth_core::observations::{CommitOptions, Edited, EffectiveTiming, ObservationIn, commit_observation};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
 use ownhealth_core::review::{CandidateIn, ReviewItemIn, create_extraction_run, create_item, submit_candidate};
@@ -766,6 +766,9 @@ async fn seed_reports(
                     "document_id": doc,
                     "report_key": report_id,
                 }))?;
+                // the row as every other writer and rederive store it: range basis, bounds and flag
+                let timing = EffectiveTiming::unspecified(obs.effective_at);
+                let obs = ownhealth_normalize::judge(&mut *conn, obs, timing, false, &Edited::default()).await?;
                 let done = commit_observation(conn, &obs, &SrcRef::New(src), CommitOptions::new("auto")).await?;
                 if let Some(lit) = wanted {
                     assigned.insert(lit, done.src_id);
