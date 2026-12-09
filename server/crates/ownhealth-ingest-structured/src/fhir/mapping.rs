@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use ownhealth_core::acceptance::Check;
 use ownhealth_core::family::{self, FamilyCondition, MemberIn};
 use ownhealth_core::fhir::loinc_of;
@@ -220,41 +220,7 @@ pub fn first_coding(cc: Option<&Value>, prefer: Option<&str>) -> (Option<String>
     (system, c.get("code").map(text_of))
 }
 
-/// FHIR date or dateTime. A date alone becomes 00:00 UTC; a time without zone is invalid FHIR.
-pub fn parse_datetime(v: Option<&Value>) -> Option<DateTime<FixedOffset>> {
-    let v = v?.as_str().filter(|s| !s.is_empty())?;
-    let utc = |d: NaiveDate| -> Option<DateTime<FixedOffset>> {
-        if chrono::Datelike::year(&d) < 1 {
-            return None;
-        }
-        Some(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?).fixed_offset())
-    };
-    let n = v.chars().count();
-    match n {
-        4 => utc(NaiveDate::from_ymd_opt(v.trim().parse().ok()?, 1, 1)?),
-        7 => utc(NaiveDate::from_ymd_opt(
-            v.get(..4)?.trim().parse().ok()?,
-            v.get(5..7)?.trim().parse().ok()?,
-            1,
-        )?),
-        10 => utc(py::fromisoformat_date(v)?),
-        _ => py::fromisoformat_aware(&v.replace('Z', "+00:00")),
-    }
-}
-
-/// The timing a FHIR date or dateTime is stored with. A full date is a date-only row of that day. A
-/// dateTime keeps its instant and its offset, so its local date is the row's date. A year or a month
-/// alone, or an offset the store cannot keep, keeps the unspecified precision (the UTC date).
-pub fn parse_timing(v: Option<&Value>) -> Option<EffectiveTiming> {
-    let at = parse_datetime(v)?;
-    let offset = at.offset().local_minus_utc();
-    Some(match v?.as_str()?.chars().count() {
-        10 => EffectiveTiming::date_only(at, at.date_naive()),
-        4 | 7 => EffectiveTiming::unspecified(at),
-        _ if offset % 60 == 0 && offset.abs() <= 14 * 3_600 => EffectiveTiming::exact(at),
-        _ => EffectiveTiming::unspecified(at),
-    })
-}
+pub use ownhealth_core::fhir::time::{parse_datetime, parse_timing};
 
 pub fn parse_date(v: Option<&Value>) -> Option<NaiveDate> {
     parse_datetime(v).map(|d| d.date_naive())
@@ -766,10 +732,7 @@ pub fn observation(r: &Value) -> Mapped {
         return skip(&format!("status_{s}"));
     }
     let cat = observation_category(r);
-    let effective = get_truthy(Some(r), "effectiveDateTime")
-        .or_else(|| get_truthy(Some(r), "effectiveInstant"))
-        .or_else(|| get_truthy(r.get("effectivePeriod"), "start"));
-    let when = parse_timing(effective).or_else(|| parse_timing(r.get("issued")));
+    let when = ownhealth_core::fhir::time::observation_timing(r);
     let mut rows = Vec::new();
     if let Some(main) = obs_row("", cat, r.get("code"), r, when) {
         rows.push(main);

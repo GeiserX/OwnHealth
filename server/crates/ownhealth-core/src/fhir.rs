@@ -12,6 +12,7 @@ use crate::observations::{EffectivePrecision, EffectiveTiming, Observation, Obse
 use crate::pyjson::{py_date, py_isoformat, py_num};
 use crate::records::{AllergyIn, ConditionIn, ImmunizationIn, MedicationIn, ProcedureIn, VisitIn};
 
+pub mod time;
 pub mod versions;
 
 pub const UCUM: &str = "http://unitsofmeasure.org";
@@ -222,12 +223,14 @@ impl<'a> Judged<'a> {
     /// text; none when the row stores neither.
     fn reference_range(&self) -> Value {
         let unit = bounds_unit(self.basis, self.printed_unit, self.unit_ucum);
+        // an endpoint is written only with its value: a unit alone states no bound
+        let endpoint = |v: Option<&Decimal>| match v {
+            Some(_) => drop_none(vec![("value", num(v)), ("unit", s(unit))]),
+            None => Value::Null,
+        };
         let reference = drop_none(vec![
-            ("low", drop_none(vec![("value", num(self.ref_low)), ("unit", s(unit))])),
-            (
-                "high",
-                drop_none(vec![("value", num(self.ref_high)), ("unit", s(unit))]),
-            ),
+            ("low", endpoint(self.ref_low)),
+            ("high", endpoint(self.ref_high)),
             ("text", s(self.printed_ref_range)),
         ]);
         if reference.as_object().is_none_or(Map::is_empty) {
@@ -272,15 +275,21 @@ impl<'a> Judged<'a> {
     /// the part cannot be told (several valued components, none coded with the row's LOINC), only
     /// the effective time is set.
     pub fn apply(&self, mut resource: Map<String, Value>) -> Map<String, Value> {
-        for k in [
-            "effectiveDateTime",
-            "effectiveInstant",
-            "effectivePeriod",
-            "effectiveTiming",
-        ] {
-            resource.shift_remove(k);
+        // the resource's own time (a partial date, a period, an instant at its offset) stays while
+        // it states the row's timing, read as the importer reads it; the row's is written otherwise
+        let states_row = time::resource_timing(&resource)
+            .is_some_and(|t| Judged { timing: t, ..*self }.effective() == self.effective());
+        if !states_row {
+            for k in [
+                "effectiveDateTime",
+                "effectiveInstant",
+                "effectivePeriod",
+                "effectiveTiming",
+            ] {
+                resource.shift_remove(k);
+            }
+            resource.insert("effectiveDateTime".into(), self.effective());
         }
-        resource.insert("effectiveDateTime".into(), self.effective());
         let Some(part) = value_part(&mut resource, self.loinc) else {
             return resource;
         };
@@ -697,7 +706,7 @@ pub fn received_ucum(resource: Option<&Value>, loinc: Option<&str>) -> Option<St
 }
 
 #[cfg(test)]
-mod observation_export_tests {
+mod tests {
     use super::*;
 
     fn lab(basis: Value) -> ObservationIn {
@@ -739,5 +748,38 @@ mod observation_export_tests {
         assert_eq!(endpoint_units(&same), (json!("mg/dL"), json!("mg/dL")));
         let other = lab(json!({"source": "received", "unit": "mmol/L", "lang": "en"}));
         assert_eq!(endpoint_units(&other), (json!("mmol/L"), json!("mmol/L")));
+    }
+
+    /// A received resource keeps its own time while it states the row's timing (a period, a
+    /// partial date); a row dated otherwise writes its own date. An endpoint with no value is not
+    /// written.
+    #[test]
+    fn a_received_time_stays_while_it_states_the_rows_timing() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).expect("instant");
+        let mut o = lab(json!({"source": "received", "unit": "mg/dL", "lang": "en"}));
+        o.ref_low = None;
+        let period = json!({"start": "2026-12-07T13:00:00+01:00", "end": "2026-12-07T14:00:00+01:00"});
+        let Value::Object(sent) = json!({"resourceType": "Observation", "effectivePeriod": period,
+                                        "valueQuantity": {"value": 0.9}})
+        else {
+            return;
+        };
+        let exact = EffectiveTiming::exact(at("2026-12-07T13:00:00+01:00"));
+        let kept = Judged::of_new(&o, exact).apply(sent.clone());
+        assert_eq!(kept["effectivePeriod"], period);
+        assert!(!kept.contains_key("effectiveDateTime"));
+        assert_eq!(
+            kept["referenceRange"],
+            json!([{"high": {"value": 1.2, "unit": "mg/dL"}}])
+        );
+        let day = at("2026-12-08T12:00:00+00:00");
+        let moved = Judged::of_new(&o, EffectiveTiming::date_only(day, day.date_naive())).apply(sent);
+        assert_eq!(moved["effectiveDateTime"], "2026-12-08");
+        assert!(!moved.contains_key("effectivePeriod"));
+        let Value::Object(month) = json!({"resourceType": "Observation", "effectiveDateTime": "2026-11"}) else {
+            return;
+        };
+        let first = EffectiveTiming::unspecified(at("2026-11-01T00:00:00+00:00"));
+        assert_eq!(Judged::of_new(&o, first).apply(month)["effectiveDateTime"], "2026-11");
     }
 }

@@ -1155,7 +1155,7 @@ pub async fn latest_per_group(
 }
 
 #[cfg(test)]
-mod edit_tests {
+mod tests {
     use super::*;
 
     fn queued() -> ObservationIn {

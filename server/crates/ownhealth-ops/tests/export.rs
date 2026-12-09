@@ -480,7 +480,28 @@ async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
         "effectiveDateTime": "2026-11",
     });
     input.fhir = Some(supplied.clone());
+    // the importer reads "2026-11" as an unspecified time at its first instant; while the row says
+    // that, the resource keeps its own partial date
+    input.effective_at = chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00+00:00")?;
     let imported = commit_observation(
+        &mut c,
+        &input,
+        &manual,
+        CommitOptions {
+            effective_precision: EffectivePrecision::Unspecified,
+            ..CommitOptions::new("import")
+        },
+    )
+    .await?;
+    let (sent, stored): (Value, Value) = sqlx::query_as("select source_fhir, fhir from observation where id = $1")
+        .bind(imported.id)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(sent, supplied);
+    assert_eq!(stored["effectiveDateTime"], "2026-11", "{stored}");
+    // a row dated otherwise than its resource stores its own date
+    input.effective_at = chrono::DateTime::parse_from_rfc3339("2026-11-06T12:00:00+00:00")?;
+    let redated = commit_observation(
         &mut c,
         &input,
         &manual,
@@ -490,11 +511,6 @@ async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
         },
     )
     .await?;
-    let stored: Value = sqlx::query_scalar("select fhir from observation where id = $1")
-        .bind(imported.id)
-        .fetch_one(&mut *c)
-        .await?;
-    assert_eq!(stored, supplied);
 
     let mut out = Cursor::new(Vec::new());
     export_profile(&mut c, &blobs, pid, &mut out, "zip").await?;
@@ -504,6 +520,7 @@ async fn observation_fhir_keeps_its_effective_time_in_profile_export() -> R {
         (dated.id, "2026-11-06"),
         (timed.id, "2026-11-06T00:30:00+02:00"),
         (imported.id, "2026-11"),
+        (redated.id, "2026-11-06"),
     ] {
         let id = id.to_string();
         let resource = exported

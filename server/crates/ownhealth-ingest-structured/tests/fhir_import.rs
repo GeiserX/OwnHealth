@@ -1268,8 +1268,14 @@ async fn reviewed_fhir_projection_versions(table: &str, resource: Value, changed
         .find(|e| e["resource"]["resourceType"] == "Patient")
         .expect("synthetic Patient");
     let rows = resource["component"].as_array().map_or(1, Vec::len);
+    // an observation keeps the resource as sent in source_fhir; its fhir is built from the row
+    let sent = if table == "observation" {
+        "coalesce(f.source_fhir, f.fhir)"
+    } else {
+        "f.fhir"
+    };
     let current_sql = format!(
-        "select f.id, f.supersedes, f.fhir from {table} f join src s on f.src_id = s.id
+        "select f.id, f.supersedes, {sent} from {table} f join src s on f.src_id = s.id
          where f.status = 'current' order by s.import_ref, f.id"
     );
     let mut new = changed.clone();
@@ -1556,11 +1562,14 @@ async fn reviewed_fhir_reexport_preserves_observation_correction() -> R {
     changed["valueQuantity"]["value"] = json!(6.1);
     let update = hold_reviewed_resource(&mut tx, &env, &fam, "changed-export", issuer, &changed).await?;
     let newer = review::accept(&mut tx, update.id, reviewer, None).await?[0];
-    let (parent, fhir): (Uuid, Value) = sqlx::query_as("select supersedes, fhir from observation where id = $1")
-        .bind(newer)
-        .fetch_one(&mut *tx)
-        .await?;
-    assert_eq!((parent, fhir), (fixed, changed));
+    let (parent, sent, fhir): (Uuid, Value, Value) =
+        sqlx::query_as("select supersedes, source_fhir, fhir from observation where id = $1")
+            .bind(newer)
+            .fetch_one(&mut *tx)
+            .await?;
+    // the resource as sent is kept; the stored one is built from the new row
+    assert_eq!((parent, &sent), (fixed, &changed));
+    assert_eq!(fhir["valueQuantity"]["value"].as_f64(), Some(6.1));
     Ok(())
 }
 
