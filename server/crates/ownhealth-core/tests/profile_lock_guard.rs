@@ -9,7 +9,8 @@
 //! - a `profile` relation that a lock clause locks: a relation after `FROM`, `JOIN` or a comma of a
 //!   `FROM` list, at any depth (a join, a derived table, a subquery, a CTE), with a row lock clause after
 //!   it (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, or `FOR {mode}` after a
-//!   `SELECT`), or named by `LOCK TABLE`. The scan does not work out which relation a clause locks: every
+//!   `SELECT`), or named by `LOCK TABLE` (or by `LOCK` alone at the start of a statement: `TABLE` is
+//!   optional). The scan does not work out which relation a clause locks: every
 //!   relation before it counts, so no alias, `OF` list or nesting hides one;
 //! - a literal with a lock clause that is no whole statement: without `FROM` or `LOCK TABLE`, with a
 //!   `{...}` piece that `format!` fills in as a relation (`public.{table}` too) or in an `OF` list, or with
@@ -415,11 +416,16 @@ impl Statement {
                         in_list[depth] = true;
                         expect = true;
                     }
-                    "lock" if word(i + 1) == Some("table") => {
+                    // `LOCK [ TABLE ] [ ONLY ] name`: `TABLE` is optional, so a `LOCK` that starts a
+                    // statement locks what follows it whether or not `TABLE` comes next (#305 review
+                    // round 6); elsewhere only `LOCK TABLE` counts, as prose says "lock" too
+                    "lock" if word(i + 1) == Some("table") || starts_statement(tokens, i) => {
                         out.lock_table = true;
                         in_list[depth] = true;
                         expect = true;
-                        i += 1;
+                        if word(i + 1) == Some("table") {
+                            i += 1;
+                        }
                     }
                     "for" => {
                         in_list[depth] = false;
@@ -440,6 +446,11 @@ impl Statement {
         }
         out
     }
+}
+
+/// Whether the token at `i` starts a statement: the first of the literal, or after a `;`.
+fn starts_statement(tokens: &[Token], i: usize) -> bool {
+    i == 0 || tokens.get(i - 1) == Some(&Token::Punct(';'))
 }
 
 /// The relation at `i` and the index after it; None for a function call.
@@ -631,6 +642,10 @@ fn a_lock_clause_beside_profile_anywhere_in_the_literal_fails() -> anyhow::Resul
         "select j.id from job j, public.profile p where p.id = j.id for update of j",
         "select j.id from job j join (note n join profile p on p.id = n.id) on j.id = n.id for update of j",
         "lock table job, profile in share mode",
+        // `TABLE` is optional in PostgreSQL's `LOCK`
+        "lock profile in share mode",
+        "LOCK ONLY public.profile IN ROW EXCLUSIVE MODE NOWAIT",
+        "select 1; lock job, profile",
         "select id from profile where id = $1 for /* lock */ update",
         "select id from profile where id = $1 for -- the lock\n no key update",
         "select id from note where body = 'it''s' or id in (select id from profile) for share",
@@ -672,6 +687,9 @@ fn locks_of_other_tables_and_lock_words_in_comments_and_constants_pass() -> anyh
         let _ = "select j.profile from job j where j.id = $1 for update";
         // a relation after the lock clause is not locked by it
         let _ = "select id from job for update skip locked";
+        // "lock" in prose, not at the start of a statement, is no lock
+        let _ = "could not lock profile rows in time";
+        let _ = "lock job in share mode";
     "#;
     let found = scan.source_locks(source);
     assert!(found.is_empty(), "{found:#?}");
