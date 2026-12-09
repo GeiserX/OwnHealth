@@ -773,8 +773,92 @@ fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
+/// A person's age on a date, counted in completed years, completed months and days. A band's age
+/// bound is compared at its own precision: a printed band and a FHIR age in years in completed
+/// years, a FHIR age in months in completed months, an age in weeks, days or hours in days. An age
+/// known only in years (`Age::years`) cannot place a bound given in months or days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Age {
+    years: i32,
+    months: Option<i32>,
+    days: Option<i64>,
+}
+
+impl Age {
+    /// The age of someone born on `birth` on `date`, at every precision.
+    pub fn on(birth: chrono::NaiveDate, date: chrono::NaiveDate) -> Age {
+        use chrono::Datelike;
+        let early = (date.month(), date.day()) < (birth.month(), birth.day());
+        let years = date.year() - birth.year() - i32::from(early);
+        let months = (date.year() - birth.year()) * 12 + date.month() as i32
+            - birth.month() as i32
+            - i32::from(date.day() < birth.day());
+        Age {
+            years,
+            months: Some(months),
+            days: Some((date - birth).num_days()),
+        }
+    }
+
+    /// An age known in completed years only.
+    pub fn years(years: i32) -> Age {
+        Age {
+            years,
+            months: None,
+            days: None,
+        }
+    }
+
+    /// Completed years.
+    pub fn in_years(&self) -> i32 {
+        self.years
+    }
+}
+
+/// The `ref_applies` keys of an age bound, each with the precision it is compared at.
+pub const AGE_KEYS: [&str; 6] = [
+    "age_min",
+    "age_max",
+    "age_min_months",
+    "age_max_months",
+    "age_min_days",
+    "age_max_days",
+];
+
+/// True when the age fits every age bound of `a`; false when it does not, or when a bound is given
+/// at a precision the age is not known in.
+fn age_fits(a: &Map<String, Value>, age: Option<&Age>) -> bool {
+    for key in AGE_KEYS {
+        let Some(bound) = a.get(key) else { continue };
+        let Some(age) = age else { return false };
+        let here = match key {
+            "age_min" | "age_max" => Some(f64::from(age.years)),
+            "age_min_months" | "age_max_months" => age.months.map(f64::from),
+            _ => age.days.map(|d| d as f64),
+        };
+        let (Some(here), Some(bound)) = (here, bound.as_f64()) else {
+            return false;
+        };
+        let fits = if key.starts_with("age_min") {
+            here >= bound
+        } else {
+            here <= bound
+        };
+        if !fits {
+            return false;
+        }
+    }
+    true
+}
+
 /// The range that applies to this person; None when none does or two equally specific disagree.
 pub fn pick_range<'r>(ranges: &'r [RefRange], sex: Option<&str>, age_years: Option<i32>) -> Option<&'r RefRange> {
+    pick_range_at(ranges, sex, age_years.map(Age::years).as_ref())
+}
+
+/// [`pick_range`] with the age at every precision, so a band whose age is given in months or days
+/// is placed by the age in months or days.
+pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<&Age>) -> Option<&'r RefRange> {
     let empty = Map::new();
     let applies = |r: &'r RefRange| r.applies_to.as_object().unwrap_or(&empty).clone();
     let mut fits: Vec<(&RefRange, usize)> = Vec::new();
@@ -788,17 +872,8 @@ pub fn pick_range<'r>(ranges: &'r [RefRange], sex: Option<&str>, age_years: Opti
         {
             continue;
         }
-        let min = a.get("age_min");
-        let max = a.get("age_max");
-        if min.is_some() || max.is_some() {
-            let Some(age) = age_years else { continue };
-            let age = f64::from(age);
-            if min.is_some_and(|m| m.as_f64().is_none_or(|m| age < m)) {
-                continue;
-            }
-            if max.is_some_and(|m| m.as_f64().is_none_or(|m| age > m)) {
-                continue;
-            }
+        if !age_fits(&a, age) {
+            continue;
         }
         fits.push((r, a.len()));
     }
@@ -1122,5 +1197,52 @@ mod tests {
         assert_eq!(p2.value, None);
         assert_eq!(p2.comparator, None);
         assert_eq!(p2.text_code, None);
+    }
+
+    #[test]
+    fn a_band_in_months_is_placed_by_the_age_in_months() {
+        use chrono::NaiveDate;
+        use serde_json::json;
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("date");
+        use rust_decimal::Decimal;
+        let band = |applies: Value, high: i64| {
+            let applies = applies.as_object().cloned().unwrap_or_default();
+            range(None, Some(Decimal::from(high)), "", applies)
+        };
+        let ranges = [
+            band(json!({"age_max_months": 6}), 40),
+            band(json!({"age_min_months": 6, "age_max_months": 12}), 80),
+            band(json!({"age_min": 1}), 100),
+        ];
+        // nine months old: zero completed years, nine completed months
+        let infant = Age::on(day(2026, 1, 1), day(2026, 10, 1));
+        assert_eq!(infant.in_years(), 0);
+        assert_eq!(
+            pick_range_at(&ranges, None, Some(&infant)).and_then(|r| r.high),
+            Some(Decimal::from(80))
+        );
+        let newborn = Age::on(day(2026, 1, 1), day(2026, 3, 31));
+        assert_eq!(
+            pick_range_at(&ranges, None, Some(&newborn)).and_then(|r| r.high),
+            Some(Decimal::from(40))
+        );
+        let toddler = Age::on(day(2025, 1, 31), day(2026, 3, 1));
+        assert_eq!(
+            pick_range_at(&ranges, None, Some(&toddler)).and_then(|r| r.high),
+            Some(Decimal::from(100))
+        );
+        // an age known in years only places no band given in months
+        assert!(pick_range_at(&ranges[..2], None, Some(&Age::years(0))).is_none());
+        assert!(pick_range(&ranges[..2], None, Some(0)).is_none());
+        // days, and a month that has not come round yet on the day of the month
+        let days = [
+            band(json!({"age_max_days": 28}), 10),
+            band(json!({"age_min_days": 29}), 20),
+        ];
+        assert_eq!(
+            pick_range_at(&days, None, Some(&Age::on(day(2026, 1, 1), day(2026, 1, 20)))).and_then(|r| r.high),
+            Some(Decimal::from(10))
+        );
+        assert_eq!(Age::on(day(2026, 1, 31), day(2026, 2, 28)).months, Some(0));
     }
 }

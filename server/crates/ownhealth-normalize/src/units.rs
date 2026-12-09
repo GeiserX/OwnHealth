@@ -483,6 +483,26 @@ pub fn same_scale(range_unit: Option<&str>, value_unit: Option<&str>) -> bool {
     }
 }
 
+/// The unit of a value, or of one reference bound, as every scale decision reads it: the UCUM code
+/// its source gave when we can read it, else its display unit read as UCUM, else the display unit as
+/// printed, so two units we cannot read stay two units. None when neither names a unit. Each endpoint
+/// of a range has a unit of its own.
+///
+/// This is the one place a unit is chosen for a scale decision: writers, the review judge, rederive,
+/// the trend view and the rules engine pass their units through it and compare them with
+/// [`same_scale`], and never read a display unit or a stored `unit_ucum` for a scale by themselves.
+pub fn unit_of(ucum: Option<&str>, display: Option<&str>) -> Option<String> {
+    let code = ucum.map(str::trim).filter(|c| !is_absent_unit(Some(c)));
+    if let Some(code) = code.and_then(|c| to_ucum(Some(c))).filter(|c| parse_ucum(c).is_ok()) {
+        return Some(code);
+    }
+    if is_absent_unit(display) {
+        return None;
+    }
+    let display = display?.trim();
+    Some(to_ucum(Some(display)).unwrap_or_else(|| display.to_string()))
+}
+
 /// The UCUM code for a unit as printed, or None when we cannot read it.
 pub fn to_ucum(printed: Option<&str>) -> Option<String> {
     if is_absent_unit(printed) {
@@ -677,5 +697,57 @@ mod tests {
         assert!(!same_scale(Some("/uL"), Some("10^3/uL")));
         assert!(!same_scale(Some("mg/dL"), Some("mmol/L")));
         assert!(!same_scale(Some("mg/dL"), Some("g/L")));
+    }
+
+    #[test]
+    fn a_unit_is_its_ucum_code_first_then_its_display() {
+        // a code we read wins over any display, readable or not
+        assert_eq!(
+            unit_of(Some("mg/dL"), Some("milligrams per deciliter")).as_deref(),
+            Some("mg/dL")
+        );
+        assert_eq!(unit_of(Some("g/L"), Some("mg/dL")).as_deref(), Some("g/L"));
+        // no code, or one we cannot read: the display read as UCUM, else as printed
+        assert_eq!(unit_of(None, Some("mg/dl")), unit_of(Some("mg/dL"), None));
+        assert_eq!(unit_of(Some("not a unit"), Some("mmol/L")).as_deref(), Some("mmol/L"));
+        assert_eq!(
+            unit_of(None, Some(" milligrams per deciliter ")).as_deref(),
+            Some("milligrams per deciliter")
+        );
+        // a blank or a placeholder names no unit
+        assert_eq!(unit_of(Some(" "), Some("-")), None);
+        assert_eq!(unit_of(None, None), None);
+        // the scale rule reads the identities
+        assert!(same_scale(
+            unit_of(Some("mg/dL"), Some("milligrams per deciliter")).as_deref(),
+            unit_of(None, Some("mg/dL")).as_deref()
+        ));
+        assert!(!same_scale(
+            unit_of(Some("mmol/L"), Some("mg/dL")).as_deref(),
+            unit_of(None, Some("mg/dL")).as_deref()
+        ));
+    }
+
+    #[test]
+    fn a_stored_unit_identity_reads_back_as_itself() {
+        // a basis stores the identity; reading it again as a display gives the same identity
+        for unit in [
+            "10*3/uL",
+            "/uL",
+            "mg/dL",
+            "mmol/L",
+            "ng/mL",
+            "%",
+            "{INR}",
+            "milligrams per deciliter",
+        ] {
+            let once = unit_of(None, Some(unit));
+            assert_eq!(unit_of(None, once.as_deref()), once, "{unit}");
+            assert_eq!(
+                unit_of(once.as_deref(), None),
+                once.filter(|u| parse_ucum(u).is_ok()),
+                "{unit}"
+            );
+        }
     }
 }
