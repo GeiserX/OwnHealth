@@ -1290,9 +1290,16 @@ async fn an_adoption_keeps_the_local_relatives_edges_and_documents() -> R {
     });
     // the local relative is the parent of a grandfather Alex typed, and has two profile documents,
     // one of them already on the endpoint
-    let grandfather = family::add(&mut tx, &family::MemberIn::new(alex, "PGRFTH"), &src, "person", None, None)
-        .await?
-        .id;
+    let grandfather = family::add(
+        &mut tx,
+        &family::MemberIn::new(alex, "PGRFTH"),
+        &src,
+        "person",
+        None,
+        None,
+    )
+    .await?
+    .id;
     let edge = family::EdgeIn {
         profile_id: alex,
         from_member_id: local,
@@ -1303,14 +1310,22 @@ async fn an_adoption_keeps_the_local_relatives_edges_and_documents() -> R {
     family::change_documents(&mut tx, local, &[doc, tagged], &[], true).await?;
     family::change_documents(&mut tx, endpoint, &[tagged], &[], true).await?;
     approve(&mut tx, &adopt, user, json!({})).await?;
-    assert_eq!(the_shared(&mut tx, alex).await?.id, endpoint, "positive control: the same endpoint");
+    assert_eq!(
+        the_shared(&mut tx, alex).await?.id,
+        endpoint,
+        "positive control: the same endpoint"
+    );
     let edges: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "select from_member_id, to_member_id from family_edge where profile_id = $1 and status = 'current'",
     )
     .bind(alex)
     .fetch_all(&mut *tx)
     .await?;
-    assert_eq!(edges, [(endpoint, Some(grandfather))], "the parent edge stays on the local row");
+    assert_eq!(
+        edges,
+        [(endpoint, Some(grandfather))],
+        "the parent edge stays on the local row"
+    );
     let mut docs: Vec<Uuid> =
         sqlx::query_scalar("select document_id from family_member_document where family_member_id = $1")
             .bind(endpoint)
@@ -1961,6 +1976,74 @@ async fn a_relative_names_its_patient_only_by_exact_reference_even_after_a_move(
         !held.is_empty() && held.iter().all(|k| k == "fhir_unmapped"),
         "{held:?}"
     );
+    Ok(())
+}
+
+/// A file a person moved: its relatives' Patient is vouched for by the move only when it is the
+/// Composition's subject, resolved exactly. A Composition that names a Patient the file does not hold
+/// (here `Patient/subject` at the Composition's own server, while the file's Patient with that id
+/// is another server's) vouches for no one, so its relative waits for review on the new profile; the
+/// same file whose Composition names that Patient exactly routes it (#305 review round 6).
+#[tokio::test]
+async fn a_composition_subject_the_file_does_not_hold_vouches_for_no_relative_after_a_move() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
+    let other = "https://fhir.other.example/r4/Patient/subject";
+    for (exact, rel) in [(false, "tomas-composed"), (true, "tomas-composed-exact")] {
+        let tomas = Rel {
+            id: rel,
+            tag: Some(rel),
+            ..TOMAS
+        };
+        let mut file = bundle(&mut tx, &fam, "alex", Some("synthetic-alex"), &[tomas]).await?;
+        file["entry"][0]["fullUrl"] = json!(other);
+        file["entry"][1]["resource"]["patient"]["reference"] = json!(other);
+        let subject = if exact { other } else { "Patient/subject" };
+        file["entry"].as_array_mut().expect("entries").push(json!({
+            "fullUrl": format!("{BASE}/Composition/summary"),
+            "resource": {"resourceType": "Composition", "id": "summary", "status": "final",
+                         "type": {"text": "Summary"}, "date": "2026-01-01", "title": "Summary",
+                         "author": [{"display": "Synthetic clinic"}], "subject": {"reference": subject}},
+        }));
+        let (doc, _) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
+        // moved to Lucía by a person: the file's Patient is not Lucía
+        shared::lock_history(&mut tx, fam.household_id).await?;
+        intake::close(&mut tx, doc, "moved").await?;
+        retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
+        sqlx::query(
+            "update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2",
+        )
+        .bind(lucia)
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+        ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, doc, Some(alex), Some(lucia)).await?;
+        intake::mark_placed(&mut tx, doc, lucia).await?;
+        import_fhir(&mut tx, &env.blobs, doc).await?;
+        let published: i64 =
+            sqlx::query_scalar("select count(*) from family_publication where document_id = $1 and profile_id = $2")
+                .bind(doc)
+                .bind(lucia)
+                .fetch_one(&mut *tx)
+                .await?;
+        // vouched: the relative publishes on Lucía, or a link decision asks for it there (an ancestor
+        // of the same tag already exists from Alex's upload); never held for identity
+        let kinds = open_kinds(&mut tx, doc).await?;
+        let routed = published == 1 || kinds.iter().any(|k| k == intake::LINK);
+        if exact {
+            assert!(
+                routed && !kinds.iter().any(|k| k == "fhir_unmapped"),
+                "control: the exact subject's relative routes after the move: {published} {kinds:?}"
+            );
+        } else {
+            assert!(
+                !routed && kinds.iter().any(|k| k == "fhir_unmapped"),
+                "a Composition subject the file does not hold vouched for its relative: {published} {kinds:?}"
+            );
+        }
+    }
     Ok(())
 }
 
