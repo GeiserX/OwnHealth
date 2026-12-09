@@ -1133,6 +1133,9 @@ async fn retract(
     }
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    // a retraction of a shared relative advances the household's history head, which comes before
+    // the profile (#305 review round 6)
+    family::shared::lock_history_of_profile(&mut tx, perm.profile.id).await?;
     lock_profile(&mut tx, perm.profile.id).await?;
     check_edge_graph_visibility(&perm)?;
     let old = editable(&mut tx, &caller.0, &perm, &id, true).await?;

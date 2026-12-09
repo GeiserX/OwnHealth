@@ -2154,6 +2154,9 @@ async fn staged_upload_approval_waits_for_profile_deletion_before_locking_the_it
     .await?;
     setup.commit().await?;
     let mut deleting = a.rt.pool.begin().await?;
+    // the delete's own order: the household's history head, then the profile, as
+    // `household::delete_profile` takes them (#305 review round 6)
+    ownhealth_core::family::shared::lock_history_of_profile(&mut deleting, pid).await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
         .bind(pid)
         .fetch_one(&mut *deleting)

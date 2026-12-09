@@ -3221,6 +3221,9 @@ async fn approving_evidence_detach_while_deleting_descendant_profile_does_not_de
     // Hold the first lock delete_profile takes, wait for the concurrent approval to block behind it,
     // then run delete_profile (which deletes review_item rows) in the same transaction.
     let mut tx = a.db.pool.begin().await?;
+    // the delete's own order: the household's history head, then the profile, as
+    // `household::delete_profile` takes them (#305 review round 6)
+    ownhealth_core::family::shared::lock_history_of_profile(&mut tx, profile).await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
         .bind(profile)
         .fetch_one(&mut *tx)
@@ -3256,6 +3259,9 @@ async fn accept_queued_while_deleting_descendant_profile_does_not_deadlock() -> 
     let owner = Principal::session(a.family.user("alex"), a.family.household_id);
 
     let mut tx = a.db.pool.begin().await?;
+    // the delete's own order: the household's history head, then the profile, as
+    // `household::delete_profile` takes them (#305 review round 6)
+    ownhealth_core::family::shared::lock_history_of_profile(&mut tx, profile).await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
         .bind(profile)
         .fetch_one(&mut *tx)
@@ -3341,6 +3347,9 @@ async fn approving_fhir_family_item_while_deleting_profile_does_not_deadlock() -
     drop(conn);
 
     let mut tx = a.db.pool.begin().await?;
+    // the delete's own order: the household's history head, then the profile, as
+    // `household::delete_profile` takes them (#305 review round 6)
+    ownhealth_core::family::shared::lock_history_of_profile(&mut tx, profile).await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
         .bind(profile)
         .fetch_one(&mut *tx)
@@ -3400,6 +3409,9 @@ async fn approving_gedcom_proposal_while_deleting_profile_does_not_deadlock() ->
     drop(conn);
 
     let mut tx = a.db.pool.begin().await?;
+    // the delete's own order: the household's history head, then the profile, as
+    // `household::delete_profile` takes them (#305 review round 6)
+    ownhealth_core::family::shared::lock_history_of_profile(&mut tx, profile).await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
         .bind(profile)
         .fetch_one(&mut *tx)
@@ -3467,6 +3479,9 @@ async fn approving_agent_proposal_while_deleting_profile_does_not_deadlock() -> 
     // Hold the first lock delete_profile takes and wait for the approval to queue behind it. An
     // approval that already holds the proposal row would make delete_profile fail with 40P01.
     let mut tx = a.db.pool.begin().await?;
+    // the delete's own order: the household's history head, then the profile, as
+    // `household::delete_profile` takes them (#305 review round 6)
+    ownhealth_core::family::shared::lock_history_of_profile(&mut tx, profile).await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
         .bind(profile)
         .fetch_one(&mut *tx)
@@ -3674,6 +3689,9 @@ async fn importing_fhir_file_while_deleting_profile_does_not_deadlock() -> R {
     tx_setup.commit().await?;
 
     let mut tx_del = a.db.pool.begin().await?;
+    // the delete's own order: the household's history head, then the profile, as
+    // `household::delete_profile` takes them (#305 review round 6)
+    ownhealth_core::family::shared::lock_history_of_profile(&mut tx_del, profile).await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
         .bind(profile)
         .fetch_one(&mut *tx_del)
@@ -4557,6 +4575,53 @@ async fn a_file_move_asks_about_the_conflict_it_leaves_behind() -> R {
         .map(|p| (*p, ancestor.to_string(), json!(["death"])))
         .collect();
     assert_eq!(asked, want, "1951 and 1950 disagree and nobody chose between them");
+    Ok(())
+}
+
+/// Every write of the shared history advances the household's history head in its own transaction,
+/// so a family read inside a read committed transaction, which trusts equal heads before and after its
+/// statements, sees it: an unlink of a shared relative and a profile delete that takes that profile's
+/// link, placement and publication with it (#305 review round 6, finding 2).
+#[tokio::test]
+async fn an_unlink_and_a_profile_delete_move_the_history_head() -> R {
+    use ownhealth_core::family::shared::Snapshot;
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let (alex, lucia) = (a.family.profile("alex"), a.family.profile("lucia"));
+    let tomas = |server: &str| {
+        json!({"fullUrl": format!("https://fhir.{server}.example/r4/FamilyMemberHistory/tomas"), "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": "1951",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}})
+    };
+    upload_relatives(&a, alex, vec![tomas("one")]).await?;
+    upload_relatives(&a, lucia, vec![tomas("two")]).await?;
+    let mut c = a.db.pool.acquire().await?;
+    let placements: i64 = sqlx::query_scalar("select count(*) from family_document_placement where profile_id = $1")
+        .bind(lucia)
+        .fetch_one(&mut *c)
+        .await?;
+    assert!(placements > 0, "positive control: Lucía's file is part of the history");
+    let endpoint: Uuid = sqlx::query_scalar(
+        "select id from family_member where profile_id = $1 and ancestor_id is not null and status = 'current'",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+
+    let mut reader = a.db.pool.acquire().await?;
+    let mut read = sqlx::Connection::begin(&mut *reader).await?;
+    let mut snapshot = Snapshot::begin(&mut read, &[a.family.household_id]).await?;
+    assert!(snapshot.settled().await?, "positive control: nothing wrote");
+    family::retract(&mut c, endpoint, "synthetic unlink").await?;
+    assert!(!snapshot.settled().await?, "an unlink left the history head where it was");
+    let mut delete = sqlx::Connection::begin(&mut *c).await?;
+    ownhealth_auth::household::delete_profile(&mut delete, lucia).await?;
+    delete.commit().await?;
+    assert!(!snapshot.settled().await?, "a profile delete left the history head where it was");
+    snapshot.finish().await?;
+    read.rollback().await?;
     Ok(())
 }
 

@@ -27,10 +27,21 @@ const SNAPSHOT_TRIES: u8 = 8;
 /// facts (#305 review round 5). On a connection outside a transaction the read runs in its own
 /// repeatable read transaction. Inside a repeatable read or serializable transaction it borrows the
 /// caller's snapshot. Inside a read committed transaction it reads the history heads of `households`
-/// before and after: every family history write advances its household's head in the transaction
-/// that writes, so equal heads mean the statements between saw one state, and otherwise the read
-/// starts again. It takes no lock, so it fits any lock order. Use it as
+/// before and after, and otherwise the read starts again; PostgreSQL fixes a transaction's isolation
+/// at its first statement, so a read inside a caller's read committed transaction cannot take a
+/// snapshot of its own. It takes no lock, so it fits any lock order. Use it as
 /// `loop { read(snap.conn()); if snap.settled().await? { break } }`, then [`Snapshot::finish`].
+///
+/// Equal heads mean one state because every write of the history advances its household's head in
+/// the transaction that writes, and the database makes that so (#305 review round 6): a trigger on
+/// the history tables advances the head on every write that changes what a read sees, the link and
+/// unlink of a relative, a placement's open and close, a publication, an authored change and the
+/// delete of any of them (`oh_family_history_touch`, migration 1394). A writer cannot skip it, and
+/// one that locked a profile first fails the debug-build order check. A document's sensitivity is
+/// not history: it comes from the clinical rows of the file, read live. It never decides which
+/// inputs count, only whether a relative is sensitive, and each read that shows a relative
+/// (`family::list`, a relative's hydration) reads it again in one statement after the facts and keeps
+/// the union (`endpoint_access`), so a change during the read can only hide more.
 pub struct Snapshot<'c> {
     conn: SnapshotConn<'c>,
     households: Vec<Uuid>,

@@ -1395,6 +1395,11 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
             .await?;
     let mut shared = None;
     if let Some((profile, ancestor)) = link {
+        if ancestor.is_some() {
+            // an unlink ends a shared link, which advances the history head: the head comes before
+            // the profile (#305 review round 6)
+            shared::lock_history_of_profile(&mut tx, profile).await?;
+        }
         let household = crate::access::lock_profile(&mut tx, profile, crate::access::ProfileLock::NoKeyUpdate)
             .await?
             .ok_or_else(|| Error::NotFound("This profile is unavailable.".into()))?;

@@ -716,3 +716,58 @@ alter table review_item add constraint review_item_kind_check check (kind in ('c
   'restore_check_failed', 'pending_document', 'near_duplicate', 'encrypted_document', 'source_gap',
   'fhir_unmapped_summary', 'family_proposal', 'imaging_study', 'mcp_change', 'family_link', 'family_change',
   'family_conflict', 'family_adopt'));
+
+-- ------------------------------------------------------------- history head guard ----
+
+-- Every write to the shared history advances its household's head, in the transaction that writes
+-- (#305 review round 6): a link, an unlink, a placement, a publication, an authored change or an
+-- ancestor, whether it is inserted, ended or deleted (a profile delete removes its links and
+-- placements, a retraction ends a link). `family::shared::Snapshot` reads the heads before and after
+-- a read committed read and trusts equal heads, so no such write may leave them equal. The guard is
+-- the write itself: it advances the head, which locks it, so a path that took a profile lock first
+-- fails the debug-build order check (`oh_history_lock`) in its tests. A local relative (no ancestor)
+-- is no shared history: a read takes it in one statement. A row whose household is being deleted
+-- has no head to advance.
+create function oh_family_history_touch() returns trigger language plpgsql as $$
+declare
+  r record;
+  h uuid;
+begin
+  if tg_op = 'DELETE' then
+    r := old;
+  else
+    r := new;
+  end if;
+  if tg_table_name = 'family_member' then
+    if r.ancestor_id is null then
+      return null;
+    end if;
+    h := (select household_id from profile where id = r.profile_id);
+  elsif tg_table_name = 'family_authored_change' then
+    h := (select household_id from family_ancestor where id = r.ancestor_id);
+  else
+    h := r.household_id;
+  end if;
+  if h is not null and exists (select 1 from household where id = h) then
+    perform oh_history_advance(h);
+  end if;
+  return null;
+end $$;
+create trigger family_member_history_touch after insert or delete on family_member
+  for each row execute function oh_family_history_touch();
+create trigger family_member_history_lifecycle after update on family_member
+  for each row when (old.status is distinct from new.status or old.unlinked_at is distinct from new.unlinked_at)
+  execute function oh_family_history_touch();
+-- An insert of the rows below advances the head already (their version stamp); an update of a
+-- publication, an authored change or an ancestor changes attribution only (a deleted user's id goes),
+-- which no read of the history depends on.
+create trigger family_document_placement_history_close after update on family_document_placement
+  for each row when (old.closed_in is distinct from new.closed_in) execute function oh_family_history_touch();
+create trigger family_document_placement_history_touch after delete on family_document_placement
+  for each row execute function oh_family_history_touch();
+create trigger family_publication_history_touch after delete on family_publication
+  for each row execute function oh_family_history_touch();
+create trigger family_authored_change_history_touch after delete on family_authored_change
+  for each row execute function oh_family_history_touch();
+create trigger family_ancestor_history_touch after delete on family_ancestor
+  for each row execute function oh_family_history_touch();
