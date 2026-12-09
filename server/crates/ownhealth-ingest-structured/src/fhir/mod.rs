@@ -157,6 +157,7 @@ fn expand(res: Value, prefix: &str, out: &mut Read) -> Result<()> {
     // into its own `meta.security`, so its facts, its held review item and the document's
     // `sensitive` flag read them as the entry's own. The Bundle counts on its own too, so a labelled
     // Bundle with no entry still makes its file sensitive.
+    // gate: labels, a Bundle's category labels pass to its entries; a relative's restriction is its own
     let inherited: Vec<Value> = if mapping::sensitivity(&res).is_empty() {
         Vec::new()
     } else {
@@ -2091,6 +2092,7 @@ pub fn file_sensitive(file: &Read, profile: Uuid) -> i64 {
 
 fn mapped_sensitive(m: Option<&Mapped>) -> bool {
     match m {
+        // gate: labels, a clinical record has no restriction; a relative's is in `is_sensitive`
         Some(Mapped::Record { record, .. }) => !record.common().sensitivity.is_empty(),
         Some(Mapped::Family { member, .. }) => member.is_sensitive(),
         _ => false,

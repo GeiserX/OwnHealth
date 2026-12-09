@@ -181,6 +181,7 @@ impl NoteRow {
     }
 
     pub fn is_sensitive(&self) -> bool {
+        // gate: labels, a note's own labels; a relative it names is checked through `family::gate`
         !self.sensitivity.is_empty()
     }
 }
@@ -1109,6 +1110,7 @@ pub async fn add_note(
         ));
     }
     let (title, sensitivity, relative_ids) = validate_note_input(input, false)?;
+    // gate: labels, the note's own labels
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
     }
@@ -1238,6 +1240,7 @@ pub async fn correct_note(
     let allow_legacy = LEGACY_NOTE_KINDS.contains(&old.kind.as_str());
     let (title, sensitivity, relative_ids) = validate_note_input(&effective_input, allow_legacy)?;
 
+    // gate: labels, the note's own labels
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
     }

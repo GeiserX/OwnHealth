@@ -1162,6 +1162,9 @@ async fn authorize_member(conn: &mut PgConnection, ctx: &ChangeContext<'_>, draf
     if !ctx.permission.has("read:records") || !ctx.permission.can("write") {
         return Err(v2::scope_missing().into());
     }
+    // the stored relative is read with the caller's permission (`relatives::relative`, below), which
+    // checks its whole sensitivity
+    // gate: labels, the labels a draft sets
     let new_labels = draft.fields.as_ref().and_then(|fields| fields.get("sensitivity"));
     if (member_change_needs_sensitive(draft) || has_sensitivity_labels(new_labels))
         && !ctx.permission.may_read_sensitive("read:records")
@@ -1412,6 +1415,7 @@ async fn prepare_member(
             }
         }
     };
+    // gate: labels, the labels a patch writes, never an access check
     let sensitivity = match patch.get("sensitivity") {
         Some(Value::Array(arr)) => {
             let mut labels = Vec::with_capacity(arr.len());
