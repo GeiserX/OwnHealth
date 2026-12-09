@@ -514,6 +514,12 @@ struct ExportImport<'k> {
     queued_for: Option<Uuid>,
 }
 
+/// A test's step for one document's export import, run between the plan's owner read and its peer
+/// query: a move that commits there (`ExportImport`).
+#[cfg(any(test, feature = "testing"))]
+pub static BETWEEN_OWNER_AND_PEERS: std::sync::Mutex<Option<(Uuid, futures::future::BoxFuture<'static, ()>)>> =
+    std::sync::Mutex::new(None);
+
 impl LockPlan for ExportImport<'_> {
     type Out = (Option<Uuid>, BTreeSet<Uuid>);
 
@@ -528,14 +534,28 @@ impl LockPlan for ExportImport<'_> {
                 set.profile(owner, RowMode::Share).export(owner, self.kind);
             }
             set.document(self.id, RowMode::NoKeyUpdate);
-            let stale = current.is_none() && self.queued_for.is_some();
-            let peers: BTreeSet<Uuid> = if stale {
-                BTreeSet::new()
-            } else {
-                crate::documents::export_peers(conn, &[self.id])
+            #[cfg(any(test, feature = "testing"))]
+            {
+                let step = {
+                    let mut hook = BETWEEN_OWNER_AND_PEERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if hook.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                        hook.take().map(|(_, step)| step)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(step) = step {
+                    step.await;
+                }
+            }
+            // the peers of the owner this read found and the set locks, never of an owner a move
+            // committed after that read; a stale run, or a document with no owner, has none
+            let peers: BTreeSet<Uuid> = match current {
+                Some(owner) => crate::documents::export_peers_on(conn, &[self.id], Some(owner))
                     .await?
                     .into_iter()
-                    .collect()
+                    .collect(),
+                None => BTreeSet::new(),
             };
             for &peer in &peers {
                 set.document(peer, RowMode::NoKeyUpdate);
