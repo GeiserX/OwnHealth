@@ -1586,3 +1586,368 @@ async fn get_source_redacts_superseded_reason_when_successor_src_is_null() -> R 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn get_source_on_superseded_genome_dataset_returns_source() -> R {
+    use ownhealth_genome::synthetic;
+
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let first_facts = synthetic::alex_facts();
+    let mut second_facts = synthetic::alex_facts();
+    second_facts["provenance"]["db_versions"]["cpic"] = json!("2026-02");
+    {
+        let mut conn = w.conn().await?;
+        synthetic::seed_genome(
+            &mut conn,
+            &w.rt.blobs,
+            w.family.household_id,
+            alex,
+            &first_facts,
+            &[],
+            "genome-facts-v1.json",
+            None,
+        )
+        .await?;
+        synthetic::seed_genome(
+            &mut conn,
+            &w.rt.blobs,
+            w.family.household_id,
+            alex,
+            &second_facts,
+            &[],
+            "genome-facts-v2.json",
+            None,
+        )
+        .await?;
+    }
+    let superseded_src: String = sqlx::query_scalar(
+        "select src_id from genome_dataset where profile_id = $1 and status = 'superseded' order by imported_at asc limit 1",
+    )
+    .bind(alex)
+    .fetch_one(&w.db.pool)
+    .await?;
+
+    let mcp = w.connect(&w.tok_scopes(scopes(&["read:genome"])).await?).await?;
+    let res = mcp.call("get_source", json!({"src_id": superseded_src})).await?.ok();
+    assert_eq!(res["data"]["status"], "superseded", "{res}");
+    assert_eq!(res["data"]["fact"]["table"], "genome_dataset", "{res}");
+    assert_eq!(res["data"].get("superseded_by"), Some(&Value::Null), "{res}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_date_only_correction_updates_an_outdated_unmapped_alias_group() -> R {
+    use ownhealth_core::observations::get_observation;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
+    tx.commit().await?;
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    sqlx::query("update document set provider_name = 'LabNorte' where id = $1")
+        .bind(document)
+        .execute(&w.db.pool)
+        .await?;
+
+    for (name, bare_group, range) in [
+        (
+            "Synthetic rare factor",
+            "synthetic_rare_factor",
+            Some("Children: <40; Adults: <80"),
+        ),
+        ("Synthetic rare factor no range", "synthetic_rare_factor_no_range", None),
+    ] {
+        let mut fields = json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "document_id": document,
+            "printed_name": name,
+            "printed_value": "5",
+            "value_num": "5",
+            "printed_unit": "U/L",
+            "unit_ucum": "U/L",
+            "derivation_version": ownhealth_normalize::derivation_version(),
+            "alias_group": bare_group,
+        });
+        if let Some(r) = range {
+            fields["printed_ref_range"] = json!(r);
+        }
+        let row = observation(&w, fields, SrcIn::manual(Some(w.user("alex")))).await?;
+        let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2026-05-02"}}))
+            .await?
+            .ok();
+        let id = accept_correction(&w, queued).await?;
+        let saved = get_observation(&mut *w.conn().await?, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+        assert_eq!(
+            saved.alias_group,
+            format!("{bare_group}@labnorte"),
+            "date-only correction for {name} must update alias_group to include lab"
+        );
+    }
+    let mut tx = w.db.pool.begin().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_date_only_correction_refreshes_full_derived_identity_after_mapping_change() -> R {
+    use ownhealth_core::observations::get_observation;
+    use ownhealth_normalize::{AliasIn, add_alias};
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut tx = w.db.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?;
+    tx.commit().await?;
+
+    let document = synthetic_document(&w, "lab_report", json!({})).await?;
+    sqlx::query("update document set provider_name = 'LabNorte' where id = $1")
+        .bind(document)
+        .execute(&w.db.pool)
+        .await?;
+
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "document_id": document,
+            "printed_name": "Coles LDL hoja",
+            "printed_value": "110",
+            "value_num": "110",
+            "printed_unit": "mg/dL",
+            "unit_ucum": null,
+            "value_canonical": null,
+            "unit_canonical": null,
+            "loinc": null,
+            "derivation_version": "0",
+            "alias_group": "coles_ldl_hoja@labnorte",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    {
+        let mut conn = w.conn().await?;
+        add_alias(
+            &mut conn,
+            &AliasIn {
+                household_id: w.family.household_id,
+                alias: "Coles LDL hoja",
+                alias_group: "ldl_c",
+                lang: None,
+                added_by: Some(w.user("alex")),
+                unit: None,
+                specimen: None,
+                loinc: Some("13457-7"),
+            },
+        )
+        .await?;
+    }
+
+    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2026-05-02"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+
+    assert_eq!(saved.alias_group, "ldl_c");
+    assert_eq!(saved.loinc.as_deref(), Some("13457-7"));
+    assert_eq!(saved.unit_ucum.as_deref(), Some("mg/dL"));
+    assert!(
+        saved.value_canonical.is_some(),
+        "expected value_canonical to be populated after mapping change"
+    );
+    assert!(
+        saved.unit_canonical.is_some(),
+        "expected unit_canonical to be populated after mapping change"
+    );
+    assert_eq!(saved.derivation_version, ownhealth_normalize::derivation_version());
+
+    let mut tx = w.db.pool.begin().await?;
+    assert_eq!(
+        ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_timing_only_correction_preserves_stored_ucum_when_display_unit_differs() -> R {
+    use ownhealth_core::observations::get_observation;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "95",
+            "value_num": "95",
+            "printed_unit": "milligrams per deciliter",
+            "unit_ucum": "mg/dL",
+            "value_canonical": "5.27",
+            "unit_canonical": "mmol/L",
+            "loinc": "2345-7",
+            "alias_group": "glucose",
+            "derivation_version": "0",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2026-05-02"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+
+    assert_eq!(saved.unit_ucum.as_deref(), Some("mg/dL"));
+    assert_eq!(saved.value_canonical, Some(Decimal::from_str("5.27")?));
+    assert_eq!(saved.unit_canonical.as_deref(), Some("mmol/L"));
+    assert_eq!(saved.loinc.as_deref(), Some("2345-7"));
+    assert_eq!(saved.derivation_version, ownhealth_normalize::derivation_version());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_timing_only_correction_preserves_stored_ucum_when_display_unit_is_absent() -> R {
+    use ownhealth_core::observations::get_observation;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "95",
+            "value_num": "95",
+            "printed_unit": null,
+            "unit_ucum": "mg/dL",
+            "value_canonical": "5.27",
+            "unit_canonical": "mmol/L",
+            "loinc": "2345-7",
+            "alias_group": "glucose",
+            "derivation_version": "0",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    let queued = propose_correction(&mcp, row.id, json!({"timing": {"date": "2026-05-02"}}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+
+    assert_eq!(saved.unit_ucum.as_deref(), Some("mg/dL"));
+    assert_eq!(saved.value_canonical, Some(Decimal::from_str("5.27")?));
+    assert_eq!(saved.unit_canonical.as_deref(), Some("mmol/L"));
+    assert_eq!(saved.loinc.as_deref(), Some("2345-7"));
+    assert_eq!(saved.derivation_version, ownhealth_normalize::derivation_version());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rename_correction_with_same_value_and_unit_refreshes_canonical_units() -> R {
+    use ownhealth_core::observations::get_observation;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+
+    // Case 1: rename to an unmapped analyte (no LOINC, non-UCUM display unit) clears old canonical/UCUM units.
+    let row = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "95",
+            "value_num": "95",
+            "printed_unit": "milligrams per deciliter",
+            "unit_ucum": "mg/dL",
+            "value_canonical": "5.27",
+            "unit_canonical": "mmol/L",
+            "loinc": null,
+            "alias_group": "glucose",
+            "derivation_version": "0",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    let queued = propose_correction(&mcp, row.id, json!({"name": "Custom Unmapped Biomarker"}))
+        .await?
+        .ok();
+    let id = accept_correction(&w, queued).await?;
+    let saved = get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("renamed unmapped row"))?;
+
+    assert_eq!(saved.printed_name, "Custom Unmapped Biomarker");
+    assert_ne!(saved.alias_group, "glucose");
+    assert_eq!(saved.unit_ucum, None);
+    assert_eq!(saved.value_canonical, None);
+    assert_eq!(saved.unit_canonical, None);
+
+    // Case 2: rename to another known analyte with the same value and unit recomputes canonical value for the new analyte.
+    let row2 = observation(
+        &w,
+        json!({
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "95",
+            "value_num": "95",
+            "printed_unit": "mg/dL",
+            "unit_ucum": "mg/dL",
+            "value_canonical": "5.27",
+            "unit_canonical": "mmol/L",
+            "loinc": null,
+            "alias_group": "glucose",
+            "derivation_version": "0",
+        }),
+        SrcIn::manual(Some(w.user("alex"))),
+    )
+    .await?;
+
+    let queued2 = propose_correction(&mcp, row2.id, json!({"name": "Cholesterol"}))
+        .await?
+        .ok();
+    let id2 = accept_correction(&w, queued2).await?;
+    let saved2 = get_observation(&mut *w.conn().await?, id2)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("renamed known row"))?;
+
+    assert_eq!(saved2.printed_name, "Cholesterol");
+    assert_ne!(saved2.alias_group, "glucose");
+    assert_eq!(saved2.unit_ucum.as_deref(), Some("mg/dL"));
+    assert_eq!(saved2.unit_canonical.as_deref(), Some("mg/dL"));
+    assert_eq!(saved2.value_canonical, Some(Decimal::from_str("95")?));
+    Ok(())
+}

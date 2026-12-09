@@ -36,16 +36,17 @@ async fn bucket_refills() -> R {
     let w = world().await?;
     let tid = w.token_id(&w.tok().await?).await?;
     let t0 = Utc.with_ymd_and_hms(2026, 11, 7, 12, 0, 0).single();
-    let mut c = w.conn().await?;
+    let mut tx = w.db.pool.begin().await?;
     let mut results = Vec::new();
     for _ in 0..21 {
-        results.push(take_call(&mut c, tid, 60, t0).await?);
+        results.push(take_call(&mut tx, tid, 60, t0).await?);
     }
     assert!(results[..20].iter().all(Option::is_none));
     assert!(results[20].is_some());
     let t1 = t0.map(|t| t + Duration::seconds(1));
-    assert!(take_call(&mut c, tid, 60, t1).await?.is_none());
-    assert!(take_call(&mut c, tid, 60, t1).await?.is_some());
+    assert!(take_call(&mut tx, tid, 60, t1).await?.is_none());
+    assert!(take_call(&mut tx, tid, 60, t1).await?.is_some());
+    tx.commit().await?;
     Ok(())
 }
 
@@ -152,5 +153,64 @@ async fn propose_daily_cap() -> R {
     assert_eq!(again["data"]["duplicate_of_open_proposal"], true);
     let e = c.call_tool("propose", note("second")).await?.err();
     assert_eq!(e["code"], "propose_cap");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_first_calls_on_new_token_respect_rate_limit() -> R {
+    let w = world().await?;
+    let tid = w.token_id(&w.tok().await?).await?;
+    let t0 = Utc.with_ymd_and_hms(2026, 11, 7, 12, 0, 0).single();
+
+    // tx1 takes the single allowed call (rate_per_min = 1) and holds its transaction open.
+    let mut tx1 = w.db.pool.begin().await?;
+    assert!(
+        take_call(&mut tx1, tid, 1, t0).await?.is_none(),
+        "first call on a new token must be allowed"
+    );
+
+    // tx2 starts concurrently against the same brand-new token and must block on tx1's lock.
+    let pool = w.db.pool.clone();
+    let tx2_handle = tokio::spawn(async move {
+        let mut tx2 = pool.begin().await?;
+        let wait = take_call(&mut tx2, tid, 1, t0).await?;
+        tx2.commit().await?;
+        Ok::<Option<f64>, anyhow::Error>(wait)
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (
+                select 1 from pg_stat_activity
+                where datname = current_database()
+                  and pid != pg_backend_pid()
+                  and wait_event_type = 'Lock'
+                  and query like '%mcp_rate%'
+            )",
+        )
+        .fetch_one(&w.db.pool)
+        .await?;
+        if waiting {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for tx2 to block on mcp_rate lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    tx1.commit().await?;
+    let tx2_wait = tx2_handle.await??;
+    assert!(
+        tx2_wait.is_some_and(|wait| wait > 0.0),
+        "concurrent second first-call must be rate-limited, got {tx2_wait:?}"
+    );
+    let left: f64 = sqlx::query_scalar("select tokens from mcp_rate where token_id = $1")
+        .bind(tid)
+        .fetch_one(&w.db.pool)
+        .await?;
+    assert!(left.abs() < 1e-9, "bucket should be drained to 0, got {left}");
     Ok(())
 }

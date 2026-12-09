@@ -426,6 +426,491 @@ async fn a_reader_without_lab_access_sees_no_lab_name() -> R {
     Ok(())
 }
 
+/// The lab that issued a report reaches only a reader who may open the report, on every HTTP path:
+/// the row's lab, its source label, its alias group, the trend and the source itself. A vital sign
+/// read from a LabNorte report is the case: a read:vitals reader sees the value, never the lab.
+#[tokio::test]
+async fn a_vitals_reader_learns_no_lab_from_labels_groups_or_sources() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let doc: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, 'lab_report', 'LabNorte', 1) returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(a.family.profile("alex"))
+    .bind(b"synthetic LabNorte report".to_vec())
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content) \
+         values ($1, 1, 595, 842, true, 'LabNorte Informe Frecuencia cardiaca 62')",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    let n = normalize_row(
+        &mut tx,
+        &RowIn {
+            profile_id: a.family.profile("alex"),
+            printed_name: "Frecuencia cardiaca",
+            printed_value: "62",
+            printed_unit: Some("/min"),
+            printed_range: None,
+            printed_flag: None,
+            effective_at: Utc
+                .with_ymd_and_hms(2026, 3, 10, 8, 0, 0)
+                .single()
+                .ok_or_else(|| anyhow::anyhow!("date"))?
+                .fixed_offset(),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: Some(doc),
+        },
+    )
+    .await?;
+    let mut obs = n.observation;
+    obs.category = "vital-signs".into();
+    obs.document_id = Some(doc);
+    // an unmapped row of the report: its group carries the lab's slug
+    obs.alias_group = "frecuencia_cardiaca@labnorte".into();
+    let mut src = SrcIn::new("document_region");
+    src.profile_id = Some(a.family.profile("alex"));
+    src.document_id = Some(doc);
+    src.page_no = Some(1);
+    src.bbox = Some([10.0, 20.0, 30.0, 40.0]);
+    src.label = Some("LabNorte · 2026-03-10 · p1".into());
+    src.actor_kind = "system".into();
+    let committed = commit_observation(&mut tx, &obs, &SrcRef::New(src), CommitOptions::new("person")).await?;
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(vec!["read:vitals".to_string(), "read:documents_text".to_string()])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let paths = [
+        "/profiles/alex/observations?category=vital-signs".to_string(),
+        "/profiles/alex/trend?code=frecuencia_cardiaca@labnorte&window=all".to_string(),
+        format!("/sources/{}?include_text=true", committed.src_id),
+    ];
+    let mut leaks = Vec::new();
+    for uri in &paths {
+        let (s, own) = get(&a, "alex", uri).await?;
+        assert_eq!(s, StatusCode::OK, "{uri}: {own}");
+        assert!(
+            own.to_string().contains("LabNorte"),
+            "{uri} hides the lab from its owner: {own}"
+        );
+        // sam knows the group only as it is shown to sam: with the lab hidden
+        let theirs = uri.replace("@labnorte", "@provider");
+        let (s, other) = get(&a, "sam", &theirs).await?;
+        assert_eq!(s, StatusCode::OK, "{theirs}: {other}");
+        if other.to_string().to_lowercase().contains("labnorte") {
+            leaks.push((uri.as_str(), other));
+        }
+    }
+    assert!(leaks.is_empty(), "these answers name the lab: {leaks:#?}");
+    let (_, list) = get(&a, "sam", &paths[0]).await?;
+    assert_eq!(
+        list["items"][0]["src_label"],
+        json!("Lab report · 2026-03-10 · p1"),
+        "{list}"
+    );
+    assert_eq!(
+        list["items"][0]["alias_group"],
+        json!("frecuencia_cardiaca@provider"),
+        "{list}"
+    );
+    let (_, source) = get(&a, "sam", &paths[2]).await?;
+    assert_eq!(source["document"]["provider_name"], Value::Null, "{source}");
+    assert_eq!(source["label"], json!("Lab report · 2026-03-10 · p1"), "{source}");
+    assert_eq!(source["text"], Value::Null, "{source}");
+    Ok(())
+}
+
+/// A vital sign of alex's read from one document: a `doc_type` document from `provider`, cited by a
+/// source of `kind` labelled `label`, the row in alias group `group` on 2026-03-`day`.
+#[allow(clippy::too_many_arguments)]
+async fn cited_vital(
+    c: &mut PgConnection,
+    a: &App,
+    doc_type: Option<&str>,
+    provider: &str,
+    kind: &str,
+    label: &str,
+    group: &str,
+    day: u32,
+) -> anyhow::Result<ownhealth_core::observations::Committed> {
+    cited_row(c, a, doc_type, provider, kind, label, group, day, |_| {}).await
+}
+
+/// [`cited_vital`], with `edit` applied to the row before it is stored.
+#[allow(clippy::too_many_arguments)]
+async fn cited_row(
+    c: &mut PgConnection,
+    a: &App,
+    doc_type: Option<&str>,
+    provider: &str,
+    kind: &str,
+    label: &str,
+    group: &str,
+    day: u32,
+    edit: impl FnOnce(&mut ownhealth_core::observations::ObservationIn),
+) -> anyhow::Result<ownhealth_core::observations::Committed> {
+    let alex = a.family.profile("alex");
+    let doc: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, $4, $5, 1) returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(alex)
+    .bind(format!("synthetic {provider} {group} {day}").into_bytes())
+    .bind(doc_type)
+    .bind(provider)
+    .fetch_one(&mut *c)
+    .await?;
+    let n = normalize_row(
+        c,
+        &RowIn {
+            profile_id: alex,
+            printed_name: "Frecuencia cardiaca",
+            printed_value: "62",
+            printed_unit: Some("/min"),
+            printed_range: None,
+            printed_flag: None,
+            effective_at: Utc
+                .with_ymd_and_hms(2026, 3, day, 8, 0, 0)
+                .single()
+                .ok_or_else(|| anyhow::anyhow!("date"))?
+                .fixed_offset(),
+            lang: "es",
+            specimen: None,
+            provider: None,
+            loinc: None,
+            method: None,
+            document_id: Some(doc),
+        },
+    )
+    .await?;
+    let mut obs = n.observation;
+    obs.category = "vital-signs".into();
+    obs.document_id = Some(doc);
+    obs.alias_group = group.into();
+    edit(&mut obs);
+    let mut src = SrcIn::new(kind);
+    src.profile_id = Some(alex);
+    src.document_id = Some(doc);
+    if kind == "document_region" {
+        src.page_no = Some(1);
+        src.bbox = Some([10.0, 20.0, 30.0, 40.0]);
+    } else {
+        src.import_ref = Some(format!("bundle-{day}/Observation/hr-{day}"));
+    }
+    src.label = Some(label.into());
+    src.actor_kind = "system".into();
+    Ok(commit_observation(c, &obs, &SrcRef::New(src), CommitOptions::new("person")).await?)
+}
+
+/// Sam's grant on alex's profile.
+async fn grant_sam(c: &mut PgConnection, a: &App, role: &str, categories: &[&str]) -> R {
+    sqlx::query("update profile_grant set role = $3, categories = $4 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("alex"))
+        .bind(role)
+        .bind(categories.iter().map(|c| c.to_string()).collect::<Vec<_>>())
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// A FHIR import names the connection it came from in its source label. The connection is the
+/// issuer of the import, so a reader without the import's scope sees the resource type and day only.
+#[tokio::test]
+async fn a_vitals_reader_learns_no_connection_from_a_fhir_import_label() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let label = "Hospital Norte portal · Observation · 2026-03-10";
+    let committed = cited_vital(
+        &mut tx,
+        &a,
+        None,
+        "Hospital Norte portal",
+        "fhir_import",
+        label,
+        "heart_rate",
+        10,
+    )
+    .await?;
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let paths = [
+        "/profiles/alex/observations?category=vital-signs".to_string(),
+        format!("/sources/{}", committed.src_id),
+    ];
+    for uri in &paths {
+        let (s, own) = get(&a, "alex", uri).await?;
+        assert_eq!(s, StatusCode::OK, "{uri}: {own}");
+        assert!(
+            own.to_string().contains(label),
+            "{uri} hides the label from its owner: {own}"
+        );
+        let (s, other) = get(&a, "sam", uri).await?;
+        assert_eq!(s, StatusCode::OK, "{uri}: {other}");
+        assert!(
+            !other.to_string().contains("Hospital Norte"),
+            "{uri} names the connection: {other}"
+        );
+    }
+    let neutral = json!("FHIR import · Observation · 2026-03-10");
+    let (_, list) = get(&a, "sam", &paths[0]).await?;
+    assert_eq!(list["items"][0]["src_label"], neutral, "{list}");
+    let (_, source) = get(&a, "sam", &paths[1]).await?;
+    assert_eq!(source["label"], neutral, "{source}");
+    Ok(())
+}
+
+/// A reader shown `name@provider` for a lab it may not see can open that series: the list and the
+/// trend take the shown group and answer with every group behind it, as one series that names no lab.
+#[tokio::test]
+async fn a_vitals_reader_opens_a_group_whose_lab_is_hidden() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day) in [("LabNorte", 10), ("LabSur", 12)] {
+        let slug = provider.to_lowercase();
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("frecuencia_cardiaca@{slug}");
+        cited_vital(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, list) = get(
+        &a,
+        "sam",
+        "/profiles/alex/observations?alias_group=frecuencia_cardiaca@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().map_or(0, Vec::len), 2, "{list}");
+    let (s, trend) = get(
+        &a,
+        "sam",
+        "/profiles/alex/trend?code=frecuencia_cardiaca@provider&window=all",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["points"].as_array().map_or(0, Vec::len), 2, "{trend}");
+    assert_eq!(trend["alias_group"], json!("frecuencia_cardiaca@provider"), "{trend}");
+    for answer in [&list, &trend] {
+        let text = answer.to_string().to_lowercase();
+        assert!(!text.contains("labnorte") && !text.contains("labsur"), "{answer}");
+    }
+    // a reader of lab reports names the lab itself: `@provider` finds no group of a named lab
+    let (s, owner) = get(
+        &a,
+        "alex",
+        "/profiles/alex/observations?alias_group=frecuencia_cardiaca@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{owner}");
+    assert_eq!(owner["items"], json!([]), "{owner}");
+    Ok(())
+}
+
+/// A reader who may not see a lab cannot test lab names. A group that names a lab the reader may not
+/// see, or a hidden group whose only results the reader may not read, answers as a group that does
+/// not exist: the list is empty and the trend is not found, for a real lab and a made-up one alike.
+#[tokio::test]
+async fn a_vitals_reader_cannot_confirm_a_lab_by_naming_its_group() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let label = "LabNorte · 2026-03-10 · p1";
+    let lab = Some("lab_report");
+    cited_vital(
+        &mut tx,
+        &a,
+        lab,
+        "LabNorte",
+        "document_region",
+        label,
+        "frecuencia_x@labnorte",
+        10,
+    )
+    .await?;
+    cited_row(
+        &mut tx,
+        &a,
+        lab,
+        "LabNorte",
+        "document_region",
+        label,
+        "secreto_x@labnorte",
+        11,
+        |o| {
+            o.category = "laboratory".into();
+        },
+    )
+    .await?;
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    // (what names a real hidden group, the same with a made-up lab or name)
+    for (path, real, made_up) in [
+        (
+            "/profiles/alex/observations?alias_group=",
+            "frecuencia_x@labnorte",
+            "frecuencia_x@labsur",
+        ),
+        (
+            "/profiles/alex/trend?window=all&code=",
+            "frecuencia_x@labnorte",
+            "frecuencia_x@labsur",
+        ),
+        (
+            "/profiles/alex/trend?window=all&code=",
+            "secreto_x@labnorte",
+            "secreto_x@labsur",
+        ),
+        (
+            "/profiles/alex/trend?window=all&code=",
+            "secreto_x@provider",
+            "nada_x@provider",
+        ),
+        (
+            "/profiles/alex/observations?alias_group=",
+            "secreto_x@provider",
+            "nada_x@provider",
+        ),
+    ] {
+        let (s_real, got_real) = get(&a, "sam", &format!("{path}{real}")).await?;
+        let (s_made, got_made) = get(&a, "sam", &format!("{path}{made_up}")).await?;
+        assert_eq!(
+            (s_real, got_real.to_string().replace(real, made_up)),
+            (s_made, got_made.to_string()),
+            "{path}{real} answers apart from {made_up}"
+        );
+    }
+    // a reader of lab reports still opens the group by its lab
+    let (s, trend) = get(&a, "alex", "/profiles/alex/trend?window=all&code=frecuencia_x@labnorte").await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["points"].as_array().map_or(0, Vec::len), 1, "{trend}");
+    let (s, list) = get(&a, "alex", "/profiles/alex/observations?alias_group=secreto_x@labnorte").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().map_or(0, Vec::len), 1, "{list}");
+    Ok(())
+}
+
+/// Two labs the reader may not see print one unmapped vital sign in different units. The merged
+/// series has no unit to convert to, so it keeps the most common unit and says it skipped the other,
+/// as get_trend does, instead of drawing both on one axis.
+#[tokio::test]
+async fn a_merged_series_in_two_units_keeps_the_most_common_one() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day, value, unit) in [
+        ("LabA", 10, "50", "mg/dL"),
+        ("LabA", 11, "52", "mg/dL"),
+        ("LabB", 12, "2.5", "mmol/L"),
+    ] {
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("indice_q@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some(unit.into());
+                o.unit_ucum = Some(unit.into());
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, trend) = get(
+        &a,
+        "sam",
+        "/profiles/alex/trend?window=all&lang=en&code=indice_q@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["unit"], json!("mg/dL"), "{trend}");
+    let points = trend["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{trend}");
+    assert!(points.iter().all(|p| p["unit"] == json!("mg/dL")), "{trend}");
+    assert!(
+        trend["limitations"].as_array().is_some_and(|l| l
+            .iter()
+            .any(|x| x.as_str().is_some_and(|x| x.contains("does not convert to mg/dL")))),
+        "{trend}"
+    );
+    Ok(())
+}
+
+/// A caregiver who corrects a vital sign read from a lab report gets the corrected row back. Its
+/// unmapped group takes the lab's slug from the report, so the answer hides it as every read does.
+#[tokio::test]
+async fn a_vitals_writer_learns_no_lab_from_a_correction() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let committed = cited_vital(
+        &mut tx,
+        &a,
+        Some("lab_report"),
+        "LabNorte",
+        "document_region",
+        "LabNorte · 2026-03-10 · p1",
+        "frecuencia_cardiaca@labnorte",
+        10,
+    )
+    .await?;
+    grant_sam(&mut tx, &a, "caregiver", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let body = json!({
+        "name": "Indice sintetico Q",
+        "value": "61",
+        "unit": "/min",
+        "effective_at": "2026-03-10T08:00:00+00:00",
+        "category": "vital-signs",
+        "corrects": committed.id,
+        "reason": "typo",
+    });
+    let (s, out) = post(&a, "sam", "/profiles/alex/manual-observations", body).await?;
+    assert_eq!(s, StatusCode::CREATED, "{out}");
+    let group = out["alias_group"].as_str().unwrap_or_default();
+    assert!(group.ends_with("@provider"), "{out}");
+    assert!(!out.to_string().to_lowercase().contains("labnorte"), "{out}");
+    // the row itself keeps the report's slug: only the answer hides it
+    let stored: String = sqlx::query_scalar("select alias_group from observation where id = $1::uuid")
+        .bind(out["id"].as_str().unwrap_or_default())
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(stored.ends_with("@labnorte"), "{stored}");
+    Ok(())
+}
+
 /// Inside one lab the last change is judged against the RCV and the person's usual level; a switch
 /// to another lab is not judged, and the answer says why.
 #[tokio::test]
@@ -779,5 +1264,287 @@ async fn a_lang_outside_the_registry_is_refused_and_an_empty_one_reads_the_defau
         let (s, out) = get(&a, "alex", &format!("/profiles/alex/observations?q=LDL{tail}")).await?;
         assert_eq!(s, StatusCode::OK, "{tail}: {out}");
     }
+    Ok(())
+}
+
+/// A merged series (`name@provider`) draws the groups behind it. Each point carries its own group's
+/// status on its day, as that group's own trend shows it, never the status of another group that has
+/// a result on the same day.
+#[tokio::test]
+async fn a_merged_series_gives_each_point_its_own_groups_status() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, value, flag) in [("LabA", "150", Some("H")), ("LabB", "60", None)] {
+        let label = format!("{provider} · 2026-03-10 · p1");
+        let group = format!("indice_s@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            10,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some("mg/dL".into());
+                o.unit_ucum = Some("mg/dL".into());
+                o.printed_ref_range = Some("50 - 100".into());
+                o.ref_low = "50".parse().ok();
+                o.ref_high = "100".parse().ok();
+                o.interpretation = flag.map(String::from);
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    // each group's own status, from its owner, who opens each lab's group by its name
+    let mut own = std::collections::HashMap::new();
+    for slug in ["laba", "labb"] {
+        let (s, t) = get(
+            &a,
+            "alex",
+            &format!("/profiles/alex/trend?window=all&code=indice_s@{slug}"),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::OK, "{t}");
+        let p = &t["points"][0];
+        own.insert(p["value"].to_string(), p["status"].clone());
+    }
+    assert_ne!(own.get("150.0"), own.get("60.0"), "the two groups must differ: {own:?}");
+    let (s, merged) = get(&a, "sam", "/profiles/alex/trend?window=all&code=indice_s@provider").await?;
+    assert_eq!(s, StatusCode::OK, "{merged}");
+    let points = merged["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{merged}");
+    for p in &points {
+        assert_eq!(Some(&p["status"]), own.get(&p["value"].to_string()), "{merged}");
+    }
+    Ok(())
+}
+
+/// A row whose unit the normalizer could not read keeps the unit as printed. Two such units are two
+/// units, not one: a merged series keeps the most common one and skips the other, never drawing both
+/// on one axis, as it does for two units it can read.
+#[tokio::test]
+async fn printed_units_the_normalizer_could_not_read_stay_apart() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day, value, unit) in [
+        ("LabA", 10, "50", "u-alfa"),
+        ("LabA", 11, "52", "u-alfa"),
+        ("LabB", 12, "2.5", "u-beta"),
+    ] {
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("indice_u@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some(unit.into());
+                o.unit_ucum = None;
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, trend) = get(
+        &a,
+        "sam",
+        "/profiles/alex/trend?window=all&lang=en&code=indice_u@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["unit"], json!("u-alfa"), "{trend}");
+    let points = trend["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{trend}");
+    assert!(points.iter().all(|p| p["unit"] == json!("u-alfa")), "{trend}");
+    assert!(
+        trend["limitations"].as_array().is_some_and(|l| l
+            .iter()
+            .any(|x| x.as_str().is_some_and(|x| x.contains("does not convert to u-alfa")))),
+        "{trend}"
+    );
+    // the change is not computed across the two units
+    assert_eq!(trend["stats"]["last_vs_previous_pct"], json!(4.0), "{trend}");
+    Ok(())
+}
+
+/// One group can stand on reports of different kinds: `pulso_m@labnorte` on a lab report and on a
+/// discharge letter. A reader who may open the letter but not lab reports sees the group's lab hidden
+/// on every row, by the rule that also opens a group by name, so each name it is shown opens the
+/// series again and no row names a lab the rest of the answer hides.
+#[tokio::test]
+async fn every_row_shows_its_group_by_the_rule_that_reopens_it() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    cited_vital(
+        &mut tx,
+        &a,
+        Some("lab_report"),
+        "LabNorte",
+        "document_region",
+        "LabNorte · 2026-03-10 · p1",
+        "pulso_m@labnorte",
+        10,
+    )
+    .await?;
+    cited_vital(
+        &mut tx,
+        &a,
+        Some("discharge"),
+        "Hospital Norte",
+        "document_region",
+        "Hospital Norte · 2026-03-11 · p1",
+        "pulso_m@labnorte",
+        11,
+    )
+    .await?;
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals", "read:records"]).await?;
+    tx.commit().await?;
+    let (s, list) = get(&a, "sam", "/profiles/alex/observations?category=vital-signs").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 2, "{list}");
+    assert!(!list.to_string().to_lowercase().contains("labnorte"), "{list}");
+    for item in &items {
+        let group = item["alias_group"].as_str().unwrap_or_default();
+        let (s, again) = get(&a, "sam", &format!("/profiles/alex/observations?alias_group={group}")).await?;
+        assert_eq!(s, StatusCode::OK, "{again}");
+        assert_eq!(
+            again["items"].as_array().map_or(0, Vec::len),
+            2,
+            "{group} does not open: {again}"
+        );
+    }
+    // the owner, who may open lab reports, sees the lab on both rows
+    let (_, own) = get(&a, "alex", "/profiles/alex/observations?category=vital-signs").await?;
+    let groups: Vec<&Value> = own["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| &i["alias_group"])
+        .collect();
+    assert_eq!(groups, [&json!("pulso_m@labnorte"); 2], "{own}");
+    Ok(())
+}
+
+/// A merged series judges each group's points by that group's own history. A first result with no
+/// range and no lab flag stays unassessed even when another group behind the series was measured
+/// earlier, as it does in its own group's trend.
+#[tokio::test]
+async fn a_merged_series_keeps_each_groups_measurement_history_apart() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day, value, range) in [("LabA", 10, "150", true), ("LabB", 11, "60", false)] {
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("indice_h@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some("mg/dL".into());
+                o.unit_ucum = Some("mg/dL".into());
+                if range {
+                    o.printed_ref_range = Some("50 - 100".into());
+                    o.ref_low = "50".parse().ok();
+                    o.ref_high = "100".parse().ok();
+                    o.interpretation = Some("H".into());
+                } else {
+                    o.printed_ref_range = None;
+                    o.ref_low = None;
+                    o.ref_high = None;
+                    o.interpretation = None;
+                }
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, own) = get(&a, "alex", "/profiles/alex/trend?window=all&code=indice_h@labb").await?;
+    assert_eq!(s, StatusCode::OK, "{own}");
+    assert_eq!(own["points"][0]["status"], Value::Null, "{own}");
+    let (s, merged) = get(&a, "sam", "/profiles/alex/trend?window=all&code=indice_h@provider").await?;
+    assert_eq!(s, StatusCode::OK, "{merged}");
+    let points = merged["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{merged}");
+    assert_ne!(
+        points[0]["status"],
+        Value::Null,
+        "the measured group is judged: {merged}"
+    );
+    assert_eq!(points[1]["value"], json!(60.0), "{merged}");
+    assert_eq!(points[1]["status"], Value::Null, "{merged}");
+    Ok(())
+}
+
+/// Two units printed equally often: a merged series keeps the one seen first, the oldest.
+#[tokio::test]
+async fn a_tie_between_two_units_keeps_the_oldest() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    for (provider, day, value, unit) in [("LabA", 10, "50", "u-beta"), ("LabB", 12, "2.5", "u-alfa")] {
+        let label = format!("{provider} · 2026-03-{day} · p1");
+        let group = format!("indice_t@{}", provider.to_lowercase());
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            provider,
+            "document_region",
+            &label,
+            &group,
+            day,
+            |o| {
+                o.printed_value = value.into();
+                o.value_num = value.parse().ok();
+                o.printed_unit = Some(unit.into());
+                o.unit_ucum = None;
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+            },
+        )
+        .await?;
+    }
+    grant_sam(&mut tx, &a, "viewer", &["read:vitals"]).await?;
+    tx.commit().await?;
+    let (s, trend) = get(
+        &a,
+        "sam",
+        "/profiles/alex/trend?window=all&lang=en&code=indice_t@provider",
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    assert_eq!(trend["unit"], json!("u-beta"), "{trend}");
     Ok(())
 }

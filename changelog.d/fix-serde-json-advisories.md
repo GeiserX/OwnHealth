@@ -1,0 +1,1 @@
+- **Security.** serde_json is now 1.0.157. Earlier versions could skip JSON validation when reading a raw value from a map (RUSTSEC-2026-0649) and could overflow the stack on deeply nested untrusted input (RUSTSEC-2026-0650).

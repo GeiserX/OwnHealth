@@ -10,7 +10,7 @@ use ownhealth_core::access::{all_scopes, scope_set};
 use ownhealth_core::text::is_untrusted;
 use ownhealth_rules::pack::{build_pack, shipped_files};
 use ownhealth_rules::rendering::{convert, render_with};
-use ownhealth_rules::{build_state, render, state_hash};
+use ownhealth_rules::{build_state, groups_of, render, render_shown, state_hash};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
@@ -235,4 +235,42 @@ fn si_and_conventional_targets() {
         convert(Some("glucose"), Some("5.3"), Some("mmol/L"), "as_reported"),
         None
     );
+}
+
+/// A pending or corrected result of an unmapped group (`name@labnorte`) names the lab of its report.
+/// It shows as the caller's reader may see the group (`groups_of`, the rule every read of a group
+/// uses): to a reader of lab reports, whatever scopes trim the sections. Rendered without that view,
+/// it hides the lab.
+#[tokio::test]
+async fn a_pending_or_corrected_group_names_its_lab_only_to_a_lab_reader() -> R {
+    let s = seeded().await?;
+    let mut tx = s.pool().begin().await?;
+    let mut body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
+    body["pending"] = json!([{"group": "indice_q@labnorte", "date": "2025-09-01", "src": "src_pending"}]);
+    body["corrections"] = json!([{
+        "group": "indice_q@labnorte", "value": "5", "unit": "mg/dL", "date": "2025-09-01",
+        "status": "retracted", "reason": null, "on": "2025-09-02", "src": "src_corrected",
+    }]);
+    let pid = s.pid("alex");
+    let lab_reader = scope_set(["read:summary", "read:labs"]);
+    let summary_reader = scope_set(["read:summary"]);
+    for scopes in [None, Some(&lab_reader)] {
+        let blind = render(&body, "en", "as_reported", "full", scopes)?;
+        let shown = json!([blind["data"]["pending"], blind["data"]["corrections"]]).to_string();
+        assert!(!shown.contains("labnorte"), "{shown}");
+        assert!(shown.contains("indice_q@provider"), "{shown}");
+    }
+    // an MCP token renders every section (scopes None) and shows the groups as the token sees them
+    for (reader, scopes) in [(&lab_reader, None), (&lab_reader, Some(&lab_reader))] {
+        let groups = groups_of(&mut tx, reader, pid, &body, scopes).await?;
+        let labs = render_shown(&body, "en", "as_reported", "full", scopes, &groups)?;
+        let shown = json!([labs["data"]["pending"], labs["data"]["corrections"]]).to_string();
+        assert_eq!(shown.matches("indice_q@labnorte").count(), 2, "{shown}");
+    }
+    let groups = groups_of(&mut tx, &summary_reader, pid, &body, None).await?;
+    let hidden = render_shown(&body, "en", "as_reported", "full", None, &groups)?;
+    let shown = json!([hidden["data"]["pending"], hidden["data"]["corrections"]]).to_string();
+    assert!(!shown.contains("labnorte"), "{shown}");
+    assert!(shown.contains("indice_q@provider"), "{shown}");
+    Ok(())
 }

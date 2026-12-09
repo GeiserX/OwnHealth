@@ -33,7 +33,7 @@ use ownhealth_core::access::{Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
-    ResourceIdentity, Version, lock_versions, reference_pattern, resource_versions, reviewed_version,
+    ImportSource, ResourceIdentity, Version, lock_versions, resource_versions, reviewed_version,
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::ObservationIn;
@@ -531,6 +531,7 @@ async fn import_pull_in(
         identity,
         &label,
         file.labelled_bundles,
+        None,
         Some(pull),
     )
     .await?;
@@ -582,6 +583,7 @@ pub async fn import_resources(
         label,
         0,
         None,
+        None,
     )
     .await?;
     Ok((summary, identity))
@@ -597,6 +599,18 @@ pub async fn import_read(
     bundle_key: &str,
     label: &str,
 ) -> Result<(ImportSummary, String)> {
+    import_read_with_signer(conn, file, profile, document_id, bundle_key, label, None).await
+}
+
+pub(crate) async fn import_read_with_signer(
+    conn: &mut PgConnection,
+    file: &Read,
+    profile: &Profile,
+    document_id: Uuid,
+    bundle_key: &str,
+    label: &str,
+    signer: Option<&str>,
+) -> Result<(ImportSummary, String)> {
     let (summary, identity, _) = import_with(
         conn,
         &file.entries,
@@ -606,6 +620,7 @@ pub async fn import_read(
         None,
         label,
         file.labelled_bundles,
+        signer,
         None,
     )
     .await?;
@@ -624,6 +639,7 @@ async fn import_with(
     identity: Option<&str>,
     label: &str,
     labelled_bundles: i64,
+    signer: Option<&str>,
     pull: Option<Pull<'_>>,
 ) -> Result<(ImportSummary, String, Tally)> {
     if let Some(e) = entries
@@ -684,15 +700,8 @@ async fn import_with(
     }
 
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
-    let issuer = issuer_key(entries);
-    sqlx::query(
-        "update document set flags = flags || jsonb_build_object('fhir_issuer', cast($1 as text)) where id = $2",
-    )
-    .bind(&issuer)
-    .bind(document_id)
-    .execute(&mut *conn)
-    .await?;
     lock_versions(&mut *conn, profile.id).await?;
+    let source = ImportSource::register(conn, document_id, bundle_key, issuer_key(entries), signer).await?;
     let mut run = Run {
         profile,
         document_id,
@@ -702,7 +711,7 @@ async fn import_with(
         index: &run_index,
         smart_medications,
         report_keys,
-        issuer,
+        source,
         summary: ImportSummary::new(document_id.to_string()),
         reviewed_ingest: ownhealth_core::documents::reviewed_ingest(&mut *conn, document_id).await?,
         pull,
@@ -788,7 +797,7 @@ struct Run<'a> {
     index: &'a Index<'a>,
     smart_medications: Option<smart_medication::Index<'a>>,
     report_keys: HashMap<String, String>,
-    issuer: Option<String>,
+    source: ImportSource,
     summary: ImportSummary,
     reviewed_ingest: bool,
     /// Set for a connector pull: the `source_item` ledger and grouped unmapped resources.
@@ -819,30 +828,10 @@ impl Run<'_> {
             profile_id: Some(self.profile.id),
             document_id: Some(self.document_id),
             import_ref: Some(reference.to_string()),
+            fhir_bundle_key: Some(self.bundle_key.to_string()),
             label: Some(format!("{} · {rtype} · {day}", self.label)),
             ..SrcIn::new("fhir_import")
         }
-    }
-
-    /// An open review item of the same issuer already holds this type/id.
-    async fn pending(&self, conn: &mut PgConnection, tail: &str) -> Result<bool> {
-        let hit: Option<i32> = sqlx::query_scalar(
-            "select 1 from review_item ri left join document d on d.id = ri.document_id \
-             where ri.profile_id = $1 and ri.status = 'open' \
-             and ri.kind in ('candidate_row', 'fhir_unmapped') and ri.payload->'src'->>'import_ref' like $2 \
-             and (ri.document_id = $3 or (cast($4 as text) is not null and d.flags->>'fhir_issuer' = $4)) limit 1",
-        )
-        .bind(self.profile.id)
-        .bind(reference_pattern(tail))
-        .bind(self.document_id)
-        .bind(if self.reviewed_ingest {
-            None
-        } else {
-            self.issuer.as_deref()
-        })
-        .fetch_optional(conn)
-        .await?;
-        Ok(hit.is_some())
     }
 
     /// (skip, superseded candidate). Same JSON from the same issuer: skip. Changed at the same issuer: a
@@ -853,13 +842,20 @@ impl Run<'_> {
     async fn dedupe(
         &self,
         conn: &mut PgConnection,
-        table: &'static str,
-        tail: &str,
-        resource: &Value,
-        medicine: Option<(&str, Option<&str>)>,
+        identity: &ResourceIdentity<'_>,
         checks: &mut Vec<Check>,
     ) -> Result<(bool, Option<Uuid>)> {
-        if self.pending(&mut *conn, tail).await? {
+        if self
+            .source
+            .pending(
+                conn,
+                self.profile.id,
+                identity.tail,
+                identity.resource,
+                self.reviewed_ingest,
+            )
+            .await?
+        {
             return Ok((true, None));
         }
         // An assistant-supplied bundle cannot use a candidate's payload to discover a
@@ -867,20 +863,7 @@ impl Run<'_> {
         if self.reviewed_ingest {
             return Ok((false, None));
         }
-        let existing = resource_versions(
-            conn,
-            self.profile.id,
-            self.document_id,
-            self.issuer.as_deref(),
-            &ResourceIdentity {
-                table,
-                tail,
-                resource,
-                medicine,
-            },
-            false,
-        )
-        .await?;
+        let existing = resource_versions(conn, self.profile.id, &self.source, identity, false).await?;
         // the issuer's own versions decide first: another issuer's copy never hides its update
         if existing.iter().any(|version| version.same_issuer && version.same_json) {
             return Ok((true, None));
@@ -920,7 +903,7 @@ impl Run<'_> {
             "note": note,
             "resource_type": e.rtype(),
             "json_pointer": e.pointer,
-            "src": {"import_ref": reference},
+            "src": {"import_ref": reference, "fhir_bundle_key": self.bundle_key},
             "resource": e.resource,
         });
         create_item(
@@ -1161,7 +1144,12 @@ impl Run<'_> {
         let tail = format!("{}/{rid}", e.rtype());
         let reference = format!("{}/{tail}", self.bundle_key);
         let held = |here: bool| if here { Held::Here } else { Held::Elsewhere };
-        if matches!(m, None | Some(Mapped::Unmapped(_))) && self.pending(&mut *conn, &tail).await? {
+        if matches!(m, None | Some(Mapped::Unmapped(_)))
+            && self
+                .source
+                .pending(conn, self.profile.id, &tail, &e.resource, self.reviewed_ingest)
+                .await?
+        {
             self.skipped("duplicate");
             return Ok(Held::Elsewhere);
         }
@@ -1212,7 +1200,16 @@ impl Run<'_> {
         let resource = &e.resource;
         let mut checks = row.checks.clone();
         let (skip, previous) = self
-            .dedupe(&mut *conn, "observation", tail, resource, None, &mut checks)
+            .dedupe(
+                conn,
+                &ResourceIdentity {
+                    table: "observation",
+                    tail,
+                    resource,
+                    medicine: None,
+                },
+                &mut checks,
+            )
             .await?;
         if skip {
             self.skipped("duplicate");
@@ -1349,7 +1346,16 @@ impl Run<'_> {
         // Compare what review stores. Different invalid ends are equivalent if mapping drops both.
         let kept = record.common().fhir.as_ref().unwrap_or(&e.resource);
         let (skip, previous) = self
-            .dedupe(&mut *conn, record.table(), tail, kept, medicine, &mut checks)
+            .dedupe(
+                conn,
+                &ResourceIdentity {
+                    table: record.table(),
+                    tail,
+                    resource: kept,
+                    medicine,
+                },
+                &mut checks,
+            )
             .await?;
         if skip {
             self.skipped("duplicate");
@@ -1368,7 +1374,7 @@ impl Run<'_> {
             self.summary.accepted += 1;
             return Ok(true);
         }
-        let payload = json!({
+        let mut payload = json!({
             "projection": "record",
             "record_kind": record.kind(),
             "record": record_json(record)?,
@@ -1380,6 +1386,9 @@ impl Run<'_> {
             "resource_type": e.rtype(),
             "json_pointer": e.pointer,
         });
+        if record.kind() == "visit" && previous.is_some() {
+            payload[FOLLOW_VISIT_EDITS] = json!(true);
+        }
         create_item(
             conn,
             &ReviewItemIn {
@@ -1412,7 +1421,16 @@ impl Run<'_> {
         reference: &str,
     ) -> Result<bool> {
         let (skip, previous) = self
-            .dedupe(&mut *conn, family::TABLE, tail, &e.resource, None, &mut checks)
+            .dedupe(
+                conn,
+                &ResourceIdentity {
+                    table: family::TABLE,
+                    tail,
+                    resource: &e.resource,
+                    medicine: None,
+                },
+                &mut checks,
+            )
             .await?;
         if skip {
             self.skipped("duplicate");
@@ -1512,6 +1530,9 @@ fn record_medicine<'a>(record: &'a RecordIn, resource: &Value) -> Option<(&'a st
     }
 }
 
+// Older items keep their saved targets, even when a later edit superseded them.
+const FOLLOW_VISIT_EDITS: &str = "follow_visit_edits";
+
 async fn held_version(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -1522,9 +1543,13 @@ async fn held_version(
     edited: bool,
 ) -> Result<Version> {
     if let Some(old) = item.payload.get("supersedes").and_then(Value::as_str) {
-        return Ok(Version::Changed(
-            Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?,
-        ));
+        let saved = Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?;
+        let current = if table == "encounter" && item.payload[FOLLOW_VISIT_EDITS] == true {
+            visit_correction_target(conn, item, user_id, saved).await?
+        } else {
+            saved
+        };
+        return Ok(Version::Changed(current));
     }
     let Some(resource) = received else {
         return Ok(Version::New);
@@ -1539,6 +1564,65 @@ async fn held_version(
         medicine,
     };
     reviewed_version(conn, item, user_id, &identity, edited).await
+}
+
+/// Follow only manual successors. A newer imported Encounter has its own upstream version
+/// and must get its own review decision.
+async fn visit_correction_target(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    saved: Uuid,
+) -> Result<Uuid> {
+    let conflict = || Error::Lifecycle("the visit correction target is no longer available".into());
+    let (Some(profile), Some(household)) = (item.profile_id, item.household_id) else {
+        return Err(conflict());
+    };
+    let permission = ownhealth_core::access::lock_own_permission(
+        conn,
+        &ownhealth_core::access::Principal::session(user_id, household),
+        profile,
+    )
+    .await?;
+
+    // Filter the lineage's snapshot status so the lock returns the target even if its status
+    // changed while we waited. A fresh snapshot can then see a newly committed manual successor.
+    let (target, sensitive, source) = loop {
+        let targets: Vec<(Uuid, bool, Option<Uuid>, String)> = sqlx::query_as(
+            "with recursive lineage(id, status) as (
+                select id, status from encounter where id = $1 and profile_id = $2
+                union all
+                select e.id, e.status from lineage l
+                join encounter e on e.supersedes = l.id and e.profile_id = $2
+                join src s on s.id = e.src_id and s.kind = 'manual'
+                where l.status = 'superseded'
+             )
+             select e.id, cardinality(e.sensitivity) > 0, s.document_id, e.status
+             from lineage l join encounter e on e.id = l.id join src s on s.id = e.src_id
+             where l.status in ('current', 'provisional') for update of e",
+        )
+        .bind(saved)
+        .bind(profile)
+        .fetch_all(&mut *conn)
+        .await?;
+        let [(target, sensitive, source, status)] = targets.as_slice() else {
+            return Err(conflict());
+        };
+        match status.as_str() {
+            "superseded" => continue,
+            "current" | "provisional" => break (*target, *sensitive, *source),
+            _ => return Err(conflict()),
+        }
+    };
+    if !permission.has("read:records") || sensitive && !permission.may_read_sensitive("read:records") {
+        return Err(conflict());
+    }
+    if let Some(source) = source
+        && !ownhealth_core::documents::file_opens(conn, &permission, source).await?
+    {
+        return Err(conflict());
+    }
+    Ok(target)
 }
 
 /// A held record becomes a record (a correction when it changed upstream). A resource we do not

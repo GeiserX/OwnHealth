@@ -1455,6 +1455,11 @@ async fn manual_observation(
         .execute(&mut *tx)
         .await?;
     }
+    // a linked or corrected row may come from a lab report: its group names the report's lab, shown by
+    // the rule every read of the group uses
+    let groups =
+        ownhealth_core::issuer::shown_groups(&mut tx, &perm, perm.profile.id, [row.alias_group.as_str()]).await?;
+    let alias_group = groups.group_shown(&row.alias_group).into_owned();
     audit(
         &mut tx,
         &caller.0,
@@ -1473,7 +1478,7 @@ async fn manual_observation(
         "printed_name": row.printed_name,
         "printed_value": row.printed_value,
         "printed_unit": row.printed_unit,
-        "alias_group": row.alias_group,
+        "alias_group": alias_group,
         "effective_at": pydantic_datetime_utc(&row.effective_at),
     });
     if linked {

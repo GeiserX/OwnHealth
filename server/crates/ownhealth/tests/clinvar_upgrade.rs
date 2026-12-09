@@ -21,8 +21,9 @@ const CLINVAR: i32 = 1120;
 /// 1250 the `not_assessed_n` and `arg_bytes` that `audit::write_audit` writes (the demo's family
 /// share logs its consent change; 1250 also starts the audit chain, which links that event), and
 /// 1310 the `effective_precision`, `effective_date` and `effective_offset_minutes` that
-/// `observations::insert` writes for every seeded observation. The family seed needs the fields in 1381.
-const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1381];
+/// `observations::insert` writes for every seeded observation. The family seed needs the fields in 1381, and
+/// the FHIR demo import needs the bundle key column in 1392 and signer table in 1393.
+const SEED_NEEDS: &[i32] = &[1202, 1250, 1310, 1381, 1392, 1393];
 
 async fn hashes(
     conn: &mut PgConnection,

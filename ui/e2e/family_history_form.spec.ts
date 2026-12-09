@@ -350,6 +350,77 @@ test('a relative with multiple parent links can add a second link and clear a ch
 	await expect(form).toHaveCount(0);
 });
 
+test('after two saves whose link change failed, picking another parent link still saves', async ({ page }) => {
+	const c = CASES[0];
+	const url = '/api/profiles/alex/family';
+	const add = async (data: object) => {
+		const res = await page.request.post(url, { data });
+		expect(res.ok()).toBe(true);
+		return (await res.json()).id as string;
+	};
+	const child = await add({ relationship: 'SIB', sex_at_birth: 'female', display_name: 'FailedLinkChild' });
+	const parent = await add({ relationship: 'PRN', sex_at_birth: 'male', display_name: 'FailedLinkParent' });
+	for (const to_id of [null, child]) {
+		const res = await page.request.post(`${url}/edges`, { data: { from_id: parent, to_id, relationship: 'parent_of' } });
+		expect(res.ok()).toBe(true);
+	}
+	try {
+		await page.goto('/family?lang=en');
+		await page.locator('.mcard', { hasText: 'Alex Rivera' }).click();
+		await page.getByLabel('Hide names').uncheck();
+		const form = page.locator('form.drawer');
+		const relatives = page.getByRole('list', { name: c.list });
+		await relatives.getByRole('button', { name: /FailedLinkParent/ }).first().click();
+		const linkPicker = form.getByRole('combobox', { name: 'Parent link', exact: true });
+		const targetSel = form.getByLabel('→ this profile');
+		const nameInput = form.getByLabel('Name (optional)');
+
+		// The first two link deletions fail; each save still stores the relative, which gives its links new ids.
+		let deleteAttempts = 0;
+		await page.route('**/api/profiles/alex/family/edges/*', async (route) => {
+			if (route.request().method() === 'DELETE' && ++deleteAttempts <= 2) {
+				await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'boom', message: 'synthetic link failure' }) });
+				return;
+			}
+			await route.continue();
+		});
+		await linkPicker.selectOption({ label: '→ Alex Rivera' });
+		await targetSel.selectOption('');
+		for (const name of ['FailedLinkParent one', 'FailedLinkParent two']) {
+			await nameInput.fill(name);
+			const failed = page.waitForResponse((r) => r.request().method() === 'DELETE' && r.status() === 500);
+			await form.getByRole('button', { name: c.save, exact: true }).click();
+			await failed;
+			await expect(form.getByRole('alert')).toBeVisible();
+			await expect(nameInput).toBeEnabled();
+		}
+		expect(deleteAttempts).toBe(2);
+
+		// Picking the other link and clearing it resolves against the relative as it now stands.
+		await linkPicker.selectOption({ label: '→ Sibling · FailedLinkChild' });
+		await targetSel.selectOption('');
+		const refreshed = page.waitForResponse(
+			(r) => r.request().method() === 'GET' && /\/api\/profiles\/alex\/family$/.test(r.url()) && r.ok()
+		);
+		await form.getByRole('button', { name: c.save, exact: true }).click();
+		await expect(form).toHaveCount(0);
+		await refreshed;
+		expect(deleteAttempts).toBe(3);
+
+		// The link to Alex is untouched and the link to the sibling is gone.
+		await page.unrouteAll({ behavior: 'ignoreErrors' });
+		await relatives.getByRole('button', { name: /FailedLinkParent two/ }).first().click();
+		await expect(linkPicker).toHaveCount(0);
+		await expect(targetSel).toHaveValue('__self__');
+	} finally {
+		await page.unrouteAll({ behavior: 'ignoreErrors' });
+		const listed = await (await page.request.get(url)).json();
+		for (const row of listed.items ?? []) {
+			if (/^FailedLink/.test(row.display_name ?? '')) await page.request.delete(`${url}/${row.id}?reason=test`, { timeout: 5000 });
+		}
+	}
+});
+
 test('editing a shared relative submits the revision loaded with the relative', async ({ page }) => {
 	const url = '/api/profiles/alex/family';
 	const created = await page.request.post(url, {

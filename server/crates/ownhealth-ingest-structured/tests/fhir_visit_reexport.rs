@@ -5,7 +5,8 @@ mod common;
 
 use common::{Env, JSON, R, family, fhir_file, store_doc};
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::records::list_records;
+use ownhealth_core::provenance::{SrcIn, SrcRef};
+use ownhealth_core::records::{RecordIn, list_records, supersede_record};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_ingest_structured::fhir::import_fhir;
 use serde_json::{Value, json};
@@ -177,5 +178,276 @@ async fn the_same_visit_from_another_issuer_is_skipped() -> R {
     assert!(held_visits(&mut tx, doc).await?.is_empty());
     let visits = list_records(&mut tx, "visit", fam.profile("alex"), None, true).await?;
     assert_eq!(visits.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_manual_visit_edit_keeps_its_import_identity() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let current_id = manually_edited_visit(&mut tx, &env, &fam).await?;
+
+    let (again, summary) = import(&mut tx, &env, &fam, ISSUER, "reexport", encounter(BAD_END)?).await?;
+    assert_eq!(summary.reasons.get("duplicate"), Some(&1), "{summary:?}");
+    assert!(held_visits(&mut tx, again).await?.is_empty());
+    let current = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(current_id));
+    assert_eq!(current[0]["period_end"], "2026-05-12T07:45:00+00:00");
+
+    let (changed, _) = import(
+        &mut tx,
+        &env,
+        &fam,
+        ISSUER,
+        "changed",
+        encounter("2026-05-12T10:00:00+02:00")?,
+    )
+    .await?;
+    let held = held_visits(&mut tx, changed).await?;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].payload["supersedes"], json!(current_id));
+    let approved = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?[0];
+    let current = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(approved));
+    assert_eq!(current[0]["supersedes"], json!(current_id));
+    Ok(())
+}
+
+async fn manually_edited_visit(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &ownhealth_core::demo::Family,
+) -> anyhow::Result<Uuid> {
+    let profile = fam.profile("alex");
+    let (first, _) = import(&mut *conn, env, fam, ISSUER, "original", encounter(BAD_END)?).await?;
+    let held = held_visits(&mut *conn, first).await?;
+    let original = review::accept(&mut *conn, held[0].id, fam.user("alex"), None).await?[0];
+
+    let mut current_id = original;
+    for end in ["2026-05-12T07:15:00Z", "2026-05-12T07:45:00Z"] {
+        current_id = edit_visit_end(conn, profile, fam.user("alex"), current_id, end).await?;
+    }
+    Ok(current_id)
+}
+
+#[tokio::test]
+async fn reviewed_encounter_reexports_resolve_to_the_manual_visit_version() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let manual = manually_edited_visit(&mut tx, &env, &fam).await?;
+    for (export, end) in [
+        ("reviewed-unchanged", BAD_END),
+        ("reviewed-changed", "2026-05-12T10:00:00+02:00"),
+    ] {
+        let doc = store_doc(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            "alex",
+            &bundle(ISSUER, export, encounter(end)?)?,
+            "visit.json",
+            JSON,
+        )
+        .await?;
+        ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
+        let summary = import_fhir(&mut tx, &env.blobs, doc).await?;
+        assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+        let held = held_visits(&mut tx, doc).await?;
+        assert_eq!(held.len(), 1);
+        assert!(held[0].payload["supersedes"].is_null());
+
+        let ids = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+        let current = list_records(&mut tx, "visit", profile, None, true).await?;
+        assert_eq!(current.len(), 1, "approval added a second visit for {export}");
+        if end == BAD_END {
+            assert!(ids.is_empty());
+            assert_eq!(current[0]["id"], json!(manual));
+            assert_eq!(current[0]["period_end"], "2026-05-12T07:45:00+00:00");
+        } else {
+            assert_eq!(ids.len(), 1);
+            assert_eq!(current[0]["id"], json!(ids[0]));
+            assert_eq!(current[0]["supersedes"], json!(manual));
+            assert_eq!(current[0]["period_end"], "2026-05-12T08:00:00+00:00");
+        }
+    }
+    Ok(())
+}
+
+async fn edit_visit_end(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    user: Uuid,
+    current: Uuid,
+    end: &str,
+) -> anyhow::Result<Uuid> {
+    let mut fields = list_records(&mut *conn, "visit", profile, None, true)
+        .await?
+        .into_iter()
+        .find(|row| row["id"] == json!(current))
+        .expect("current visit");
+    fields.shift_remove("fhir");
+    fields.insert("period_end".into(), json!(end));
+    let record = RecordIn::from_json("visit", Value::Object(fields))?;
+    Ok(supersede_record(
+        conn,
+        current,
+        &record,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        "person",
+        "corrected",
+    )
+    .await?
+    .id)
+}
+
+#[tokio::test]
+async fn a_queued_visit_correction_follows_a_later_manual_edit() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let user = fam.user("alex");
+    let saved = manually_edited_visit(&mut tx, &env, &fam).await?;
+
+    let (doc, _) = import(
+        &mut tx,
+        &env,
+        &fam,
+        ISSUER,
+        "changed",
+        encounter("2026-05-12T10:00:00+02:00")?,
+    )
+    .await?;
+    let held = held_visits(&mut tx, doc).await?;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].payload["supersedes"], json!(saved));
+
+    let (reexport, skipped) = import(
+        &mut tx,
+        &env,
+        &fam,
+        ISSUER,
+        "newer-change",
+        encounter("2026-05-12T11:00:00+02:00")?,
+    )
+    .await?;
+    assert_eq!(skipped.reasons.get("duplicate"), Some(&1), "{skipped:?}");
+    assert!(held_visits(&mut tx, reexport).await?.is_empty());
+    assert_eq!(held_visits(&mut tx, doc).await?[0].payload, held[0].payload);
+
+    let latest = edit_visit_end(&mut tx, profile, user, saved, "2026-05-12T07:55:00Z").await?;
+    let item = held[0].id;
+
+    {
+        use sqlx::Connection as _;
+
+        // A correction queued before this feature still uses the saved version.
+        let mut legacy = tx.begin().await?;
+        sqlx::query("update review_item set payload = payload - 'follow_visit_edits' where id = $1")
+            .bind(item)
+            .execute(&mut *legacy)
+            .await?;
+        assert!(matches!(
+            review::accept(&mut legacy, item, user, None).await,
+            Err(ownhealth_core::Error::Lifecycle(_))
+        ));
+        legacy.rollback().await?;
+
+        // A removed lineage must not turn a correction into a new visit.
+        let mut removed = tx.begin().await?;
+        ownhealth_core::lifecycle::retract(&mut removed, "encounter", latest, "corrected in error").await?;
+        assert!(matches!(
+            review::accept(&mut removed, item, user, None).await,
+            Err(ownhealth_core::Error::Lifecycle(_))
+        ));
+        assert!(
+            list_records(&mut removed, "visit", profile, None, true)
+                .await?
+                .is_empty()
+        );
+        removed.rollback().await?;
+    }
+
+    let approved = review::accept(&mut tx, item, user, None).await?[0];
+    let current = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["id"], json!(approved));
+    assert_eq!(current[0]["supersedes"], json!(latest));
+    assert_eq!(current[0]["period_end"], "2026-05-12T08:00:00+00:00");
+    Ok(())
+}
+
+#[tokio::test]
+async fn visit_approval_follows_a_manual_edit_that_commits_while_it_waits() -> R {
+    use std::time::Duration;
+
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let profile = fam.profile("alex");
+    let user = fam.user("alex");
+    let saved = manually_edited_visit(&mut tx, &env, &fam).await?;
+    let (doc, _) = import(
+        &mut tx,
+        &env,
+        &fam,
+        ISSUER,
+        "changed",
+        encounter("2026-05-12T10:00:00+02:00")?,
+    )
+    .await?;
+    let held = held_visits(&mut tx, doc).await?.remove(0);
+    assert_eq!(held.payload["supersedes"], json!(saved));
+    tx.commit().await?;
+
+    let mut edit = env.tx().await?;
+    let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *edit)
+        .await?;
+    let latest = edit_visit_end(&mut edit, profile, user, saved, "2026-05-12T07:55:00Z").await?;
+    let mut approve = env.tx().await?;
+    let reviewer: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *approve)
+        .await?;
+    let (approved, ()) = tokio::try_join!(
+        async {
+            let ids = review::accept(&mut approve, held.id, user, None).await?;
+            approve.commit().await?;
+            Ok::<_, anyhow::Error>(ids)
+        },
+        async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists (select from pg_stat_activity where pid = $1
+                         and query like 'with recursive lineage%' and $2 = any(pg_blocking_pids(pid)))",
+                    )
+                    .bind(reviewer)
+                    .bind(blocker)
+                    .fetch_one(&env.db.pool)
+                    .await?;
+                    if waiting {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await??;
+            edit.commit().await?;
+            Ok(())
+        }
+    )?;
+
+    let mut tx = env.tx().await?;
+    let visits = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert_eq!(visits.len(), 1);
+    assert_eq!(visits[0]["id"], json!(approved[0]));
+    assert_eq!(visits[0]["supersedes"], json!(latest));
     Ok(())
 }

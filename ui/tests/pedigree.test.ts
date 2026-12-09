@@ -3,8 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { addEach, asksSex, conditionLabel, detailHint, detailMissing, fromHousehold, impliedSex, layout, needsDetail, patternWho, canEditParentLinks, parentLinksFor,
-	saveMemberAndParentLink,
-	selectParentLink, sexOnRelChange, type Words } from '../src/lib/logic/pedigree.ts';
+	pickParentLink, reconcileParentLinks, saveMemberAndParentLink,
+	selectParentLink, sexOnRelChange, type ParentLinkDraft, type PedigreeEdge, type Words } from '../src/lib/logic/pedigree.ts';
 import type { Pedigree, PedigreeNode } from '../src/lib/api/family.ts';
 
 const words: Words = {
@@ -436,6 +436,250 @@ test('saveMemberAndParentLink reports a conflict instead of editing another chil
 	);
 	assert.equal(conflicted, 1);
 	assert.deepEqual(deleted, []);
+});
+
+test('two member saves whose link writes fail leave link choices that a later pick can still resolve', async () => {
+	// Rivera grandfather m1 links to two children. Each member save gives his edges new ids.
+	const edgesByMember: Record<string, { id: string; from_id: string; to_id: string | null; relationship: string; supersedes?: string | null }[]> = {
+		m1: [
+			{ id: 'e1', from_id: 'm1', to_id: 'B', relationship: 'parent_of' },
+			{ id: 'f1', from_id: 'm1', to_id: 'C', relationship: 'parent_of' }
+		],
+		m2: [
+			{ id: 'e2', from_id: 'm2', to_id: 'B', relationship: 'parent_of', supersedes: 'e1' },
+			{ id: 'f2', from_id: 'm2', to_id: 'C', relationship: 'parent_of', supersedes: 'f1' }
+		],
+		m3: [
+			{ id: 'e3', from_id: 'm3', to_id: 'B', relationship: 'parent_of', supersedes: 'e2' },
+			{ id: 'f3', from_id: 'm3', to_id: 'C', relationship: 'parent_of', supersedes: 'f2' }
+		]
+	};
+	let current = 'm1';
+	let updateFails = true;
+	const updates: string[] = [];
+	let conflicts = 0;
+	let editing = { id: 'm1' };
+	const session = { edgeId: 'e1' as string | null, edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: null as string | null };
+	// what the drawer holds: the state Pedigree.svelte keeps in its draft
+	const drawer = { parent_of: 'B', memberEdges: parentLinksFor(edgesByMember.m1, 'm1'), selectedEdgeId: 'e1', initialMemberId: 'm1' as string | null, addingLink: false, linkSession: session };
+	const ops = {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => {
+			current = current === 'm1' ? 'm2' : 'm3';
+			return { id: current };
+		},
+		listEdges: async () => edgesByMember[current],
+		createEdge: async () => { throw new Error('unexpected create'); },
+		updateEdge: async (edgeId: string, from_id: string, to_id: string | null) => {
+			if (updateFails) throw new Error('temporary network error');
+			updates.push(`${edgeId}:${from_id}->${to_id}`);
+			return { id: `${edgeId}-next`, from_id, to_id, relationship: 'parent_of' };
+		},
+		deleteEdge: async () => { throw new Error('unexpected delete'); },
+		onMemberSaved: (m: { id: string }) => { editing = m; },
+		onEdgesListed: (fresh: PedigreeEdge[] | null, memberId: string) => reconcileParentLinks(drawer, fresh, memberId),
+		onConflict: () => { conflicts++; }
+	};
+	// the drawer's pick: the same helper Pedigree.svelte calls
+	const pick = (edgeId: string, d: ParentLinkDraft & { parent_of: string } = drawer) => pickParentLink(d, editing.id, edgeId);
+
+	// Save 1: member m1 -> m2 commits; moving the B link to D fails.
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"v1"}', 'D', ops), /temporary network error/);
+	// Save 2 with another member change: m2 -> m3 commits; the link write fails again.
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"v2"}', 'D', ops), /temporary network error/);
+	assert.equal(editing.id, 'm3');
+	assert.deepEqual(drawer.memberEdges.map((e) => e.id), ['e3', 'f3']);
+	assert.equal(drawer.selectedEdgeId, 'e3');
+	assert.equal(drawer.initialMemberId, 'm3');
+	assert.equal(drawer.addingLink, false);
+
+	// Control: the choices read when the drawer opened no longer resolve after two member saves.
+	const stale = { edgeId: null as string | null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: '{"n":"v2"}' as string | null };
+	const staleDrawer = { parent_of: 'B', memberEdges: parentLinksFor(edgesByMember.m1, 'm1'), selectedEdgeId: 'e1', initialMemberId: 'm1' as string | null, addingLink: false, linkSession: stale };
+	pick('e1', staleDrawer);
+	updateFails = false;
+	await assert.rejects(() => saveMemberAndParentLink(stale, editing, '{"n":"v2"}', 'D', ops), /concurrently/);
+	assert.equal(conflicts, 1);
+
+	// The other link, then back to the first: each pick resolves against m3's current edges.
+	assert.equal(pick('f3'), 'C');
+	assert.equal(drawer.selectedEdgeId, 'f3');
+	assert.equal(pick('e3'), 'B');
+	await saveMemberAndParentLink(session, editing, '{"n":"v2"}', 'D', ops);
+	assert.deepEqual(updates, ['e3:m3->D']);
+	assert.equal(conflicts, 1);
+	assert.equal(session.confirmedParentOf, 'D');
+});
+
+test('two member saves whose new-link writes fail leave link choices that a later pick can still resolve', async () => {
+	// Rivera grandfather m1 links to child B. Each member save gives his edge a new id.
+	const edgesByMember: Record<string, PedigreeEdge[]> = {
+		m1: [{ id: 'e1', from_id: 'm1', to_id: 'B', relationship: 'parent_of' } as PedigreeEdge],
+		m2: [{ id: 'e2', from_id: 'm2', to_id: 'B', relationship: 'parent_of', supersedes: 'e1' } as PedigreeEdge],
+		m3: [{ id: 'e3', from_id: 'm3', to_id: 'B', relationship: 'parent_of', supersedes: 'e2' } as PedigreeEdge]
+	};
+	let current = 'm1';
+	const updates: string[] = [];
+	let creates = 0;
+	let conflicts = 0;
+	let editing = { id: 'm1' };
+	const session = { edgeId: 'e1' as string | null, edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: null as string | null };
+	const drawer = { parent_of: 'B', memberEdges: parentLinksFor(edgesByMember.m1, 'm1'), selectedEdgeId: 'e1', initialMemberId: 'm1' as string | null, addingLink: false, linkSession: session };
+	const ops = {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => {
+			current = current === 'm1' ? 'm2' : 'm3';
+			return { id: current };
+		},
+		listEdges: async () => edgesByMember[current],
+		createEdge: async () => {
+			creates++;
+			throw new Error('temporary network error');
+		},
+		updateEdge: async (edgeId: string, from_id: string, to_id: string | null) => {
+			updates.push(`${edgeId}:${from_id}->${to_id}`);
+			return { id: `${edgeId}-next`, from_id, to_id, relationship: 'parent_of' };
+		},
+		deleteEdge: async () => { throw new Error('unexpected delete'); },
+		onMemberSaved: (m: { id: string }) => { editing = m; },
+		onEdgesListed: (fresh: PedigreeEdge[] | null, memberId: string) => reconcileParentLinks(drawer, fresh, memberId),
+		onConflict: () => { conflicts++; }
+	};
+	// the drawer's pick: the same helper Pedigree.svelte calls
+	const pick = (edgeId: string) => pickParentLink(drawer, editing.id, edgeId);
+
+	// "+ New link", then two saves with member changes: each member save commits, each link create fails.
+	assert.equal(pick(''), '');
+	assert.equal(drawer.addingLink, true);
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"v1"}', 'D', ops), /temporary network error/);
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"v2"}', 'D', ops), /temporary network error/);
+	assert.equal(creates, 2);
+	assert.equal(editing.id, 'm3');
+	assert.deepEqual(drawer.memberEdges.map((e) => e.id), ['e3']);
+	assert.equal(drawer.selectedEdgeId, '');
+	assert.equal(drawer.initialMemberId, 'm3');
+	assert.equal(drawer.addingLink, true);
+
+	// Pick the existing link in the selector and move it to C: it resolves against m3's current edge.
+	assert.equal(pick(drawer.memberEdges[0].id), 'B');
+	await saveMemberAndParentLink(session, editing, '{"n":"v2"}', 'C', ops);
+	assert.deepEqual(updates, ['e3:m3->C']);
+	assert.equal(conflicts, 0);
+	assert.equal(session.confirmedParentOf, 'C');
+});
+
+test('a failed edge read after a member save does not stop the new link create', async () => {
+	const session = { edgeId: null as string | null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null as string | null };
+	const created: string[] = [];
+	const listed: (PedigreeEdge[] | null)[] = [];
+	const saved = await saveMemberAndParentLink(session, { id: 'm1' }, '{"n":"v1"}', 'B', {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => ({ id: 'm2' }),
+		listEdges: async () => { throw new Error('temporary network error'); },
+		createEdge: async (from_id: string, to_id: string | null) => {
+			created.push(`${from_id}->${to_id}`);
+			return { id: 'n1', from_id, to_id, relationship: 'parent_of' };
+		},
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async () => { throw new Error('unexpected delete'); },
+		onEdgesListed: (fresh) => { listed.push(fresh); }
+	});
+	assert.equal(saved.id, 'm2');
+	assert.deepEqual(created, ['m2->B']);
+	assert.deepEqual(listed, [null]);
+	assert.equal(session.edgeId, 'n1');
+	assert.equal(session.confirmedParentOf, 'B');
+});
+
+test('when the edge read after a member save and the new link create both fail, the read failure is reported', async () => {
+	const session = { edgeId: null as string | null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: null as string | null };
+	const created: string[] = [];
+	const listed: (PedigreeEdge[] | null)[] = [];
+	await assert.rejects(
+		saveMemberAndParentLink(session, { id: 'm1' }, '{"n":"v1"}', 'B', {
+			createMember: async () => ({ id: 'unused' }),
+			updateMember: async () => ({ id: 'm2' }),
+			listEdges: async () => { throw new Error('edge read failed'); },
+			createEdge: async (from_id: string, to_id: string | null) => {
+				created.push(`${from_id}->${to_id}`);
+				throw new Error('link create failed');
+			},
+			updateEdge: async () => { throw new Error('unexpected update'); },
+			deleteEdge: async () => { throw new Error('unexpected delete'); },
+			onEdgesListed: (fresh) => { listed.push(fresh); }
+		}),
+		/edge read failed/
+	);
+	// the create was still tried, and the stale link choices were still dropped
+	assert.deepEqual(created, ['m2->B']);
+	assert.deepEqual(listed, [null]);
+	assert.equal(session.edgeId, null);
+	assert.equal(session.confirmedParentOf, '');
+	assert.equal(session.committedMemberKey, '{"n":"v1"}');
+});
+
+test('two member saves whose edge reads and new-link writes all fail offer no link id that would not resolve', async () => {
+	// Rivera grandfather m1 links to child B. Each member save gives his edge a new id.
+	const edgesByMember: Record<string, PedigreeEdge[]> = {
+		m1: [{ id: 'e1', from_id: 'm1', to_id: 'B', relationship: 'parent_of' } as PedigreeEdge],
+		m2: [{ id: 'e2', from_id: 'm2', to_id: 'B', relationship: 'parent_of', supersedes: 'e1' } as PedigreeEdge],
+		m3: [{ id: 'e3', from_id: 'm3', to_id: 'B', relationship: 'parent_of', supersedes: 'e2' } as PedigreeEdge]
+	};
+	let current = 'm1';
+	let failing = true;
+	const created: string[] = [];
+	let conflicts = 0;
+	let editing = { id: 'm1' };
+	const session = { edgeId: 'e1' as string | null, edgeNeedsSuccessor: false, confirmedParentOf: 'B', committedMemberKey: null as string | null };
+	const drawer = { parent_of: 'B', memberEdges: parentLinksFor(edgesByMember.m1, 'm1'), selectedEdgeId: 'e1', initialMemberId: 'm1' as string | null, addingLink: false, linkSession: session };
+	const ops = {
+		createMember: async () => ({ id: 'unused' }),
+		updateMember: async () => {
+			current = current === 'm1' ? 'm2' : 'm3';
+			return { id: current };
+		},
+		listEdges: async () => {
+			if (failing) throw new Error('temporary network error');
+			return edgesByMember[current];
+		},
+		createEdge: async (from_id: string, to_id: string | null) => {
+			if (failing) throw new Error('temporary network error');
+			created.push(`${from_id}->${to_id}`);
+			return { id: 'n1', from_id, to_id, relationship: 'parent_of' };
+		},
+		updateEdge: async () => { throw new Error('unexpected update'); },
+		deleteEdge: async () => { throw new Error('unexpected delete'); },
+		onMemberSaved: (m: { id: string }) => { editing = m; },
+		onEdgesListed: (fresh: PedigreeEdge[] | null, memberId: string) => reconcileParentLinks(drawer, fresh, memberId),
+		onConflict: () => { conflicts++; }
+	};
+
+	// "+ New link" to D, then two saves with member changes: every edge read and link create fails.
+	pickParentLink(drawer, editing.id, '');
+	drawer.parent_of = 'D';
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"v1"}', drawer.parent_of, ops), /temporary network error/);
+	await assert.rejects(() => saveMemberAndParentLink(session, editing, '{"n":"v2"}', drawer.parent_of, ops), /temporary network error/);
+	assert.equal(editing.id, 'm3');
+	// The drawer no longer offers e1, which no read can lead to from m3; the pending target stays.
+	assert.deepEqual(drawer.memberEdges, []);
+	assert.equal(drawer.selectedEdgeId, '');
+	assert.equal(drawer.addingLink, false);
+	assert.equal(drawer.initialMemberId, 'm3');
+	assert.equal(drawer.parent_of, 'D');
+
+	// Control: picking the e1 read when the drawer opened ends in a conflict once the network is back.
+	failing = false;
+	const stale = { edgeId: null as string | null, edgeNeedsSuccessor: false, confirmedParentOf: '', committedMemberKey: '{"n":"v2"}' as string | null };
+	const staleDrawer = { parent_of: 'D', memberEdges: parentLinksFor(edgesByMember.m1, 'm1'), selectedEdgeId: '', initialMemberId: 'm1' as string | null, addingLink: true, linkSession: stale };
+	pickParentLink(staleDrawer, editing.id, 'e1');
+	await assert.rejects(() => saveMemberAndParentLink(stale, editing, '{"n":"v2"}', 'C', ops), /concurrently/);
+	assert.equal(conflicts, 1);
+
+	// The retry sends only the pending link, from the member as it now stands.
+	await saveMemberAndParentLink(session, editing, '{"n":"v2"}', drawer.parent_of, ops);
+	assert.deepEqual(created, ['m3->D']);
+	assert.equal(conflicts, 1);
+	assert.equal(session.confirmedParentOf, 'D');
 });
 
 test('canEditParentLinks requires write role, read:records, read:sensitive, and no break-glass', () => {

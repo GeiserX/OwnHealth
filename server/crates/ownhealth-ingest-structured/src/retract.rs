@@ -151,10 +151,13 @@ pub fn retract_locked_document_facts<'c>(
             wearables::recompute_rollups(&mut samples, profile_id, Some(&metrics), Some(&sources)).await?;
         }
         samples.commit().await?;
-        sqlx::query("update document set flags = flags - 'import' - 'apple_health' - 'fhir_issuer' where id = $1")
-            .bind(document_id)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(
+            "update document set flags = flags - array['import', 'apple_health', 'fhir_issuer', 'fhir_bundles']
+             where id = $1",
+        )
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
         if !gone.is_empty() {
             reimport_cumulative(&mut *conn, document_id, &state.peers).await?;
         }

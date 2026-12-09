@@ -2801,3 +2801,167 @@ async fn matching_never_resolves_a_relative_to_a_shared_link() -> R {
     assert_eq!(local.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_held_observation_correction_matches_the_full_reference() -> R {
+    observation_correction(
+        "bundle-a",
+        "bundle-b",
+        "section-a/Observation/bp",
+        "section-b/Observation/bp",
+    )
+    .await?;
+    observation_correction("bundle-a/section-a", "bundle-b/section-b", "bp", "bp").await
+}
+
+async fn observation_correction(a_bundle: &str, b_bundle: &str, a_id: &str, b_id: &str) -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "urn:synthetic-path-collision";
+    let mut a = ips_resource("alex-rivera-hba1c")?;
+    a["id"] = json!(a_id);
+    let mut b = a.clone();
+    b["id"] = json!(b_id);
+    b["effectiveDateTime"] = json!("2026-05-13T08:00:00Z");
+    b["valueQuantity"]["value"] = json!(6.1);
+
+    tx.commit().await?;
+    let mut originals = Vec::new();
+    for (key, resource) in [(a_bundle, &a), (b_bundle, &b)] {
+        let mut tx = env.tx().await?;
+        let mut bundle = issued_bundle(&mut tx, &fam, issuer, &[resource]).await?;
+        bundle["id"] = json!(key);
+        let (doc, summary) = import_file(&mut tx, &env, &fam, &bundle, "synthetic.json").await?;
+        assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+        let id: Uuid = sqlx::query_scalar("select id from observation where document_id = $1")
+            .bind(doc)
+            .fetch_one(&mut *tx)
+            .await?;
+        originals.push(id);
+        tx.commit().await?;
+    }
+    // The second original sorts first in the old suffix lookup.
+    let mut tx = env.tx().await?;
+    a["valueQuantity"]["value"] = json!(6.4);
+    let held = hold_reviewed_resource(&mut tx, &env, &fam, a_bundle, issuer, &a).await?;
+    let replacement = review::accept(&mut tx, held.id, fam.user("alex"), None).await?[0];
+    let supersedes: Uuid = sqlx::query_scalar("select supersedes from observation where id = $1")
+        .bind(replacement)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(supersedes, originals[0]);
+    let unrelated: String = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(originals[1])
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(unrelated, "current");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_direct_observation_import_keeps_legacy_bundle_paths_separate() -> R {
+    direct_observation_with_legacy_source("bundle-a/section-a", "bundle-b/section-b", "bp", false).await
+}
+
+#[tokio::test]
+async fn a_direct_observation_import_keeps_legacy_resource_paths_separate() -> R {
+    direct_observation_with_legacy_source("bundle-a", "bundle-b", "section-b/Observation/bp", false).await
+}
+
+#[tokio::test]
+async fn a_direct_observation_import_still_matches_unpathed_legacy_reexports() -> R {
+    direct_observation_with_legacy_source("bundle-a", "bundle-b", "bp", true).await
+}
+
+async fn direct_observation_with_legacy_source(
+    incoming_bundle: &str,
+    legacy_bundle: &str,
+    legacy_id: &str,
+    same_observation: bool,
+) -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut observation = ips_resource("alex-rivera-hba1c")?;
+    observation["id"] = json!(legacy_id);
+    let mut bundle = issued_bundle(&mut tx, &fam, "urn:synthetic-legacy-path", &[&observation]).await?;
+    bundle["id"] = json!(legacy_bundle);
+    let (legacy, summary) = import_file(&mut tx, &env, &fam, &bundle, "legacy.json").await?;
+    assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+
+    // Recreate the source and document flags written before migration 1392.
+    sqlx::query("update document set flags = flags - 'fhir_bundles' where id = $1")
+        .bind(legacy)
+        .execute(&mut *tx)
+        .await?;
+    let legacy_ref: String =
+        sqlx::query_scalar("update src set fhir_bundle_key = null where document_id = $1 returning import_ref")
+            .bind(legacy)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(legacy_ref, format!("{legacy_bundle}/Observation/{legacy_id}"));
+    let original = obs(&mut tx, fam.profile("alex")).await?.remove(0).id;
+
+    observation["id"] = json!("bp");
+    observation["effectiveDateTime"] = json!("2026-05-13T08:00:00Z");
+    observation["valueQuantity"]["value"] = json!(6.4);
+    bundle["id"] = json!(incoming_bundle);
+    bundle["entry"][1]["resource"] = observation;
+    let (incoming, summary) = import_file(&mut tx, &env, &fam, &bundle, "incoming.json").await?;
+    let held = items(&mut tx, incoming, Some("candidate_row")).await?;
+    if same_observation {
+        assert_eq!((summary.accepted, summary.queued), (0, 1), "{summary:?}");
+        assert_eq!(held[0].payload["supersedes"], json!(original));
+        review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
+    } else {
+        assert!(
+            held.iter().all(|item| item.payload["supersedes"].is_null()),
+            "an unrelated Observation was queued as a correction of {legacy_ref}"
+        );
+        assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
+    }
+    let rows = obs(&mut tx, fam.profile("alex")).await?;
+    assert_eq!(rows.len(), 2);
+    let original = rows
+        .iter()
+        .find(|row| row.id == original)
+        .expect("original Observation");
+    assert_eq!(original.status, if same_observation { "superseded" } else { "current" });
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_observation_matches_a_numeric_id_reexported_as_text() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let mut observation = ips_resource("alex-rivera-hba1c")?;
+    observation["id"] = json!(42);
+    let mut bundle = issued_bundle(&mut tx, &fam, "urn:synthetic-numeric-id", &[&observation]).await?;
+    bundle["id"] = json!("original");
+    let (_, first) = import_file(&mut tx, &env, &fam, &bundle, "original.json").await?;
+    assert_eq!((first.accepted, first.queued), (1, 0), "{first:?}");
+    let original = obs(&mut tx, fam.profile("alex")).await?.remove(0).id;
+
+    bundle["id"] = json!("changed");
+    observation["valueQuantity"]["value"] = json!(6.4);
+    bundle["entry"][1]["resource"] = observation.clone();
+    let (doc, changed) = import_file(&mut tx, &env, &fam, &bundle, "changed.json").await?;
+    assert_eq!((changed.accepted, changed.queued), (0, 1), "{changed:?}");
+    let held = items(&mut tx, doc, Some("candidate_row")).await?.remove(0);
+    assert_eq!(held.payload["supersedes"], json!(original));
+    assert_eq!(held.payload["observation"]["fhir"]["id"], json!(42));
+
+    bundle["id"] = json!("reexport");
+    observation["id"] = json!("42");
+    observation["valueQuantity"]["value"] = json!(6.5);
+    bundle["entry"][1]["resource"] = observation;
+    let (doc, reexport) = import_file(&mut tx, &env, &fam, &bundle, "reexport.json").await?;
+    assert_eq!(reexport.reasons.get("duplicate"), Some(&1), "{reexport:?}");
+    assert!(items(&mut tx, doc, Some("candidate_row")).await?.is_empty());
+    let earlier = review::get_item(&mut tx, held.id).await?.expect("the first correction");
+    assert_eq!(earlier.status, "open");
+    assert_eq!(earlier.payload, held.payload);
+    Ok(())
+}

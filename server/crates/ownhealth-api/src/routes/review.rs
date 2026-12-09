@@ -83,6 +83,13 @@ fn item_out(item: &ReviewItem) -> R<Value> {
     {
         payload.shift_remove(ownhealth_mcp::tools::change::RECORD_SOURCE_ACCESS_FIELD);
     }
+    if let Some(src) = out
+        .get_mut("payload")
+        .and_then(|payload| payload.get_mut("src"))
+        .and_then(Value::as_object_mut)
+    {
+        src.shift_remove("fhir_bundle_key");
+    }
     // v0.2: the documents the proposing token read before the proposal; only on items that have them,
     // so the 0.2.0 item shape is unchanged everywhere else
     if let Some(docs) = full.get("context_documents").filter(|v| !v.is_null()) {

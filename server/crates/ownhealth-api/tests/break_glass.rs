@@ -2393,6 +2393,54 @@ async fn empty_document_text_search_audits_emergency_access() -> R {
     Ok(())
 }
 
+/// Opening a group whose lab is hidden (`name@provider`) looks at the groups behind it without
+/// reading them: a lab group the answer leaves out records no emergency use.
+#[tokio::test]
+async fn opening_a_hidden_lab_group_records_only_what_it_shows() -> R {
+    let mut b = setup().await?;
+    let report = lab_document(&b).await?;
+    let row = |category: &str, group: &str, value: &str| {
+        ObservationIn::from_json(json!({
+            "profile_id": b.alex_id(),
+            "category": category,
+            "printed_name": "Pulso X",
+            "printed_value": value,
+            "printed_unit": "/min",
+            "value_num": value,
+            "alias_group": group,
+            "unit_ucum": "/min",
+            "derivation_version": "test",
+            "effective_at": "2025-09-14T08:00:00+00:00",
+            "sensitivity": [],
+        }))
+    };
+    let mut tx = b.env.pool().begin().await?;
+    let src = SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))));
+    let mut from_report = row("laboratory", "pulso_x@labnorte", "70")?;
+    from_report.document_id = Some(report);
+    commit_observation(&mut tx, &from_report, &src, CommitOptions::new("person")).await?;
+    let typed = row("vital-signs", "pulso_x@provider", "64")?;
+    commit_observation(&mut tx, &typed, &src, CommitOptions::new("person")).await?;
+    tx.commit().await?;
+    b.grant_sam("viewer", &["read:vitals"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs"])).await?;
+    let before = b.uses(id).await?;
+    let r = sam
+        .get("/api/profiles/alex/observations?category=vital-signs&alias_group=pulso_x@provider")
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let values: Vec<&str> = r.json["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["printed"]["value"].as_str())
+        .collect();
+    assert_eq!(values, ["64"], "{:?}", r.json);
+    assert_eq!(b.uses(id).await?, before, "a lab group left out recorded emergency use");
+    Ok(())
+}
+
 async fn seed_labs(b: &Bg) -> R {
     let mut tx = b.env.pool().begin().await?;
     let src = SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))));
@@ -4079,5 +4127,189 @@ async fn a_relative_made_sensitive_during_the_patterns_read_is_left_out() -> R {
     .await?;
     committed?;
     assert!(!counted?, "a sensitive relative needs Sam's own read:sensitive");
+    Ok(())
+}
+
+/// A document list filtered by type reads only the scope that type needs, so it records no
+/// emergency use of a scope only the other types need, whether it lists or searches page text. A
+/// list that does show a document of an emergency scope records the use.
+#[tokio::test]
+async fn a_filtered_document_list_records_only_the_scope_it_used() -> R {
+    let mut b = setup().await?;
+    let lab = lab_document(&b).await?;
+    // other bytes than the lab report's, or the upload would find that document again
+    let mut others = Vec::new();
+    for doc_type in ["genomics", "discharge"] {
+        let id: Uuid = sqlx::query_scalar(
+            "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, pages) \
+             values ($1, $2, $3, 'application/pdf', 1, $4, 1) returning id",
+        )
+        .bind(b.env.fam().household_id)
+        .bind(b.alex_id())
+        .bind(format!("synthetic {doc_type} report").into_bytes())
+        .bind(doc_type)
+        .fetch_one(b.env.pool())
+        .await?;
+        others.push((doc_type, id));
+    }
+    for doc in std::iter::once(lab).chain(others.iter().map(|(_, id)| *id)) {
+        sqlx::query(
+            "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, text_content, fts)
+             values ($1, 1, 595, 842, true, 'Colesterol LDL 97 mg/dL', to_tsvector('simple', 'Colesterol LDL 97 mg/dL')) \
+             on conflict (document_id, page_no) do update \
+             set text_layer_ok = true, text_content = excluded.text_content, fts = excluded.fts",
+        )
+        .bind(doc)
+        .execute(b.env.pool())
+        .await?;
+    }
+    b.grant_sam("viewer", &["read:labs", "read:documents_text"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b
+        .open_for(b.env.user("sam"), &mut sam, json!(["read:genome", "read:records"]))
+        .await?;
+    let before = b.uses(id).await?;
+    for query in ["?type=lab_report", "?type=lab_report&q=Colesterol"] {
+        let r = sam.get(&format!("/api/profiles/alex/documents{query}")).await?;
+        assert_eq!(r.status, 200, "{query}: {:?}", r.json);
+        let ids: Vec<&str> = r.json["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert_eq!(ids, [lab.to_string()], "{query}: {:?}", r.json);
+        assert_eq!(b.uses(id).await?, before, "{query} recorded emergency use");
+    }
+    let mut uses = before;
+    for (doc_type, doc) in others {
+        let r = sam
+            .get(&format!("/api/profiles/alex/documents?type={doc_type}"))
+            .await?;
+        assert_eq!(r.status, 200, "{:?}", r.json);
+        assert_eq!(r.json["items"][0]["id"], json!(doc.to_string()), "{:?}", r.json);
+        uses += 1;
+        assert_eq!(b.uses(id).await?, uses, "{doc_type}");
+    }
+    Ok(())
+}
+
+/// A synthetic document of `doc_type` on Alex's profile, issued by `provider` on `day`.
+async fn issued_document(b: &Bg, doc_type: &str, provider: &str, day: &str) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, \
+         collected_at, pages) values ($1, $2, $3, 'application/pdf', 1, $4, $5, $6::date, 1) returning id",
+    )
+    .bind(b.env.fam().household_id)
+    .bind(b.alex_id())
+    .bind(format!("synthetic {doc_type} {provider} {day}").into_bytes())
+    .bind(doc_type)
+    .bind(provider)
+    .bind(day)
+    .fetch_one(b.env.pool())
+    .await?)
+}
+
+/// A trend shows a source's label and lab only on the points it draws. A result it leaves out (one in
+/// a minority unit) shows neither, so its genome report records no emergency use; a drawn one does.
+#[tokio::test]
+async fn a_trend_records_emergency_use_only_for_the_points_it_draws() -> R {
+    let mut b = setup().await?;
+    let report = issued_document(&b, "genomics", "GenLab", "2025-09-01").await?;
+    let mut tx = b.env.pool().begin().await?;
+    // (group, day, value, unit, cites the genome report)
+    for (group, day, value, unit, cited) in [
+        ("indice_bg", "2025-09-10", "64", "mg/dL", false),
+        ("indice_bg", "2025-09-11", "66", "mg/dL", false),
+        ("indice_bg", "2025-09-12", "3.5", "mmol/L", true),
+        ("indice_bh", "2025-09-12", "3.5", "mmol/L", true),
+    ] {
+        let mut o = ObservationIn::from_json(json!({
+            "profile_id": b.alex_id(),
+            "category": "vital-signs",
+            "printed_name": "Indice X",
+            "printed_value": value,
+            "printed_unit": unit,
+            "value_num": value,
+            "alias_group": group,
+            "unit_ucum": unit,
+            "derivation_version": "test",
+            "effective_at": format!("{day}T08:00:00+00:00"),
+            "sensitivity": [],
+        }))?;
+        let src = if cited {
+            o.document_id = Some(report);
+            let mut src = SrcIn::new("document_region");
+            src.profile_id = Some(b.alex_id());
+            src.document_id = Some(report);
+            src.page_no = Some(1);
+            src.bbox = Some([10.0, 20.0, 30.0, 40.0]);
+            src.label = Some(format!("GenLab · {day} · p1"));
+            src.actor_kind = "system".into();
+            SrcRef::New(src)
+        } else {
+            SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))))
+        };
+        commit_observation(&mut tx, &o, &src, CommitOptions::new("person")).await?;
+    }
+    tx.commit().await?;
+    b.grant_sam("viewer", &["read:vitals"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:genome"])).await?;
+    let before = b.uses(id).await?;
+    let r = sam.get("/api/profiles/alex/trend?code=indice_bg&window=all").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let printed: Vec<&str> = r.json["points"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["printed"].as_str())
+        .collect();
+    assert_eq!(printed, ["64 mg/dL", "66 mg/dL"], "{:?}", r.json);
+    assert!(!r.json.to_string().contains("GenLab"), "{:?}", r.json);
+    assert_eq!(b.uses(id).await?, before, "a point left out recorded emergency use");
+    // the control: a drawn point that cites the report shows its label, and records the use
+    let r = sam.get("/api/profiles/alex/trend?code=indice_bh&window=all").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(
+        r.json["points"][0]["src_label"],
+        json!("GenLab · 2025-09-12 · p1"),
+        "{:?}",
+        r.json
+    );
+    assert_eq!(b.uses(id).await?, before + 1, "a drawn point recorded no emergency use");
+    Ok(())
+}
+
+/// The timeline names a draw's lab (its report's issuer) only on the events it returns. A draw outside
+/// the from/to window shows no provider, so a report opened through emergency access records no use;
+/// the same draw inside the window does.
+#[tokio::test]
+async fn a_timeline_records_emergency_use_only_for_the_events_it_returns() -> R {
+    let mut b = setup().await?;
+    let letter = issued_document(&b, "discharge", "Hospital Norte", "2025-09-14").await?;
+    let mut o = lab(b.alex_id(), "111", false)?;
+    o.document_id = Some(letter);
+    let mut tx = b.env.pool().begin().await?;
+    let src = SrcRef::New(SrcIn::manual(Some(b.env.user("alex"))));
+    commit_observation(&mut tx, &o, &src, CommitOptions::new("person")).await?;
+    tx.commit().await?;
+    b.grant_sam("viewer", &["read:labs"]).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let before = b.uses(id).await?;
+    let r = sam.get("/api/profiles/alex/timeline?types=lab&from=2026-01-01").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["events"], json!([]), "{:?}", r.json);
+    assert_eq!(b.uses(id).await?, before, "an event left out recorded emergency use");
+    // the control: the draw inside the window names its lab, and records the use
+    let r = sam.get("/api/profiles/alex/timeline?types=lab").await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(r.json["events"][0]["provider"], json!("Hospital Norte"), "{:?}", r.json);
+    assert_eq!(
+        b.uses(id).await?,
+        before + 1,
+        "a returned event recorded no emergency use"
+    );
     Ok(())
 }

@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 
 use chrono::NaiveDate;
 use ownhealth_core::access::{Principal, Scopes};
+use ownhealth_core::issuer::{DocIssuer, src_label_shown};
 use ownhealth_core::records::list_records;
 use ownhealth_core::{Error, Result};
 use ownhealth_genome::{FindingsQuery, Gate};
@@ -487,8 +488,14 @@ fn is_code(label: &str, kind: &str) -> bool {
 
 /// src id -> what a reader can find: the document, its page and date (the src label), else the
 /// kind of source and the day it was recorded. Newest first, then provider and page, so the pages
-/// of one report sit together.
-async fn sources(conn: &mut PgConnection, ids: &[String], l: &Map<String, Value>) -> Result<Vec<Value>> {
+/// of one report sit together. The provider, in the label too, prints only with the scope the
+/// document itself needs (`ownhealth_core::issuer`), whatever the scope of the fact that cites it.
+async fn sources(
+    conn: &mut PgConnection,
+    ids: &[String],
+    l: &Map<String, Value>,
+    scopes: &Scopes,
+) -> Result<Vec<Value>> {
     type Row = (
         String,
         String,
@@ -497,16 +504,26 @@ async fn sources(conn: &mut PgConnection, ids: &[String], l: &Map<String, Value>
         Option<String>,
         Option<chrono::DateTime<chrono::Utc>>,
         chrono::DateTime<chrono::Utc>,
+        Option<String>,
+        Option<bool>,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "select s.id, s.kind, s.label, s.page_no, d.provider_name, d.collected_at, s.created_at \
+        "select s.id, s.kind, s.label, s.page_no, d.provider_name, d.collected_at, s.created_at, d.doc_type, \
+         case when d.id is not null then coalesce(d.flags ? 'cgm_csv', false) end \
          from src s left join document d on d.id = s.document_id where s.id = any($1)",
     )
     .bind(ids)
     .fetch_all(conn)
     .await?;
-    let mut out: Vec<(std::cmp::Reverse<NaiveDate>, String, i32, String, String)> = rows
+    let rows = rows
         .into_iter()
+        .map(|(id, kind, lbl, page, provider, collected, created, doc_type, cgm)| {
+            let issuer = cgm.map(|cgm| DocIssuer::new(provider, doc_type.as_deref(), cgm));
+            let lbl = lbl.map(|x| src_label_shown(issuer.as_ref(), scopes, &kind, &x).into_owned());
+            let provider = issuer.as_ref().and_then(|i| i.shown(scopes)).map(String::from);
+            (id, kind, lbl, page, provider, collected, created)
+        });
+    let mut out: Vec<(std::cmp::Reverse<NaiveDate>, String, i32, String, String)> = rows
         .map(|(id, kind, lbl, page, provider, collected, created)| {
             let lbl = lbl.map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
             // the date a reader knows the source by: the document's, the one its label names, else
@@ -968,7 +985,7 @@ pub async fn read_for(
         "withheld": {"by_scope": by_scope, "sensitive": w_sensitive, "minor_rule": w_minor},
     });
     let ids = cited(&model);
-    model["sources"] = json!(sources(&mut *conn, &ids, &l).await?);
+    model["sources"] = json!(sources(&mut *conn, &ids, &l, scopes).await?);
     model["labels"] = Value::Object(l);
     Ok((model, body))
 }
@@ -1063,7 +1080,6 @@ mod tests {
             method: None,
             lab: None,
             src: "src_x".into(),
-            src_label: None,
             src_kind: "lab".into(),
             derivation: "printed".into(),
         };
@@ -1103,7 +1119,6 @@ mod tests {
             method: None,
             lab: None,
             src: "src_x".into(),
-            src_label: None,
             src_kind: "lab".into(),
             derivation: "printed".into(),
         };
@@ -1235,7 +1250,6 @@ mod tests {
             method: None,
             lab: None,
             src: "src_1".into(),
-            src_label: None,
             src_kind: "manual".into(),
             derivation: String::new(),
         };

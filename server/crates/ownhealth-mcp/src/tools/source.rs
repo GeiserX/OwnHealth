@@ -9,7 +9,8 @@ use chrono::{DateTime, Utc};
 use ownhealth_core::Error;
 use ownhealth_core::access::{self, Permission, Principal, effective_permission};
 use ownhealth_core::documents::{document_is_sensitive, file_opens};
-use ownhealth_core::provenance::{FACT_TABLES, ResolvedSrc, resolve_src};
+use ownhealth_core::issuer;
+use ownhealth_core::provenance::{FACT_TABLES, ResolvedSrc, SUPERSEDABLE_FACT_TABLES, resolve_src};
 use ownhealth_core::pyjson::{py_date, row_to_json};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
@@ -231,8 +232,10 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
     if is_profile_source(src_id) {
         return super::profiles::resolve_source(call, src_id).await;
     }
-    let (resolved, perm, g) = authorize_source(call.conn, call.principal, src_id).await?;
+    let (mut resolved, perm, g) = authorize_source(call.conn, call.principal, src_id).await?;
     call.perm = Some(perm.clone());
+    // the provider shows only with the document's own scope, whatever the cited fact's scope
+    resolved.hide_issuer(&perm);
 
     let src = &resolved.src;
     let origin = origin_for_kind(src.get("kind").and_then(Value::as_str));
@@ -272,11 +275,15 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
         let status = fact.get("status").and_then(Value::as_str).unwrap_or_default();
         let mut successor_hidden = false;
         if status == "superseded" {
-            let sql = format!("select src_id from {table} where supersedes = $1");
-            let by: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(sql))
-                .bind(fid)
-                .fetch_optional(&mut *call.conn)
-                .await?;
+            let by: Option<Option<String>> = if SUPERSEDABLE_FACT_TABLES.contains(&table) {
+                let sql = format!("select src_id from {table} where supersedes = $1");
+                sqlx::query_scalar(AssertSqlSafe(sql))
+                    .bind(fid)
+                    .fetch_optional(&mut *call.conn)
+                    .await?
+            } else {
+                None
+            };
             match by {
                 None => {
                     data.insert("superseded_by".into(), Value::Null);
@@ -368,6 +375,9 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
         );
     }
     if let (Some(r), Some("observation")) = (row.as_ref(), fact_table) {
+        // the group's lab part by the rule every read of the group uses, so the name shown opens it
+        let group = r.get("alias_group").and_then(Value::as_str);
+        let groups = issuer::shown_groups(&mut *call.conn, &perm, perm.profile.id, group).await?;
         data.insert(
             "derived".into(),
             json!({
@@ -375,7 +385,10 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                 "ucum": r.get("unit_ucum").cloned().unwrap_or(Value::Null),
                 "canonical": integral(r.get("value_canonical")),
                 "canonical_unit": r.get("unit_canonical").cloned().unwrap_or(Value::Null),
-                "alias_group": r.get("alias_group").cloned().unwrap_or(Value::Null),
+                "alias_group": match r.get("alias_group") {
+                    Some(Value::String(group)) => json!(groups.group_shown(group)),
+                    group => group.cloned().unwrap_or(Value::Null),
+                },
             }),
         );
         let accepted = match r.get("accepted_by").and_then(Value::as_str) {
@@ -400,7 +413,9 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                     "method".into(),
                     json!(engine.filter(|e| !e.is_empty()).unwrap_or_else(|| "text_layer".into())),
                 );
-                extraction.insert("parser".into(), json!(format!("{extractor} {version}")));
+                // a vendor template is named after its lab: it shows with the document's scope only
+                let parser = issuer::parser_shown(resolved.issuer.as_ref(), &perm, &extractor, &version);
+                extraction.insert("parser".into(), json!(parser));
             }
         }
         if let Some(cand) = uuid_of(src.get("candidate_row_id")) {

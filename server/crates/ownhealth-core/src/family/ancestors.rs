@@ -6,7 +6,6 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use super::{Member, MemberIn, RevisionCitation, add_version};
-use crate::access::Permission;
 use crate::error::{Error, Result};
 use crate::jobs::{EnqueueOptions, enqueue};
 use crate::observations::Committed;
@@ -17,7 +16,6 @@ use crate::provenance::{SrcIn, SrcRef, ensure_src};
 pub const FHIR_TAG: &str = "urn:ownhealth:shared-ancestor";
 /// The shared record moved on after the caller read it (`Error::Lifecycle`).
 pub const SHARED_RELATIVE_CHANGED: &str = "the shared relative has changed";
-pub const PROMOTION_OWNER_REQUIRED_MESSAGE: &str = "Only the profile owner can resolve this promotion request.";
 /// A later import of the same file must still find the relative it imported on its profile, so an
 /// imported relative is never made shared.
 pub const PROMOTION_IMPORTED_MESSAGE: &str = "A relative from an imported file stays on this profile and cannot be shared. It can be added again as a new shared relative.";
@@ -200,15 +198,12 @@ pub async fn create(
     create_record(conn, member, src, accepted_by, actor, None).await
 }
 
-/// Refuse to make a local relative shared when it came from an imported file or still has profile
-/// documents attached. A relative came from a file when any version in its correction chain on this
-/// profile did. A local correction gives the new version a person's or an agent's source, but the
-/// relative is still the one the file sent.
-pub async fn ensure_promotion_preserves_documents(
-    conn: &mut PgConnection,
-    member: Uuid,
-    permission: &Permission,
-) -> Result<()> {
+/// Refuse to make a local relative shared when it came from an imported file. A relative came from
+/// a file when any version in its correction chain on this profile did. A local correction gives the
+/// new version a person's or an agent's source, but the relative is still the one the file sent.
+/// Profile documents attached to the relative stay private to this profile: promotion carries them
+/// to the profile's new link.
+pub async fn ensure_promotable(conn: &mut PgConnection, member: Uuid) -> Result<()> {
     let imported: bool = sqlx::query_scalar(
         "with recursive chain (id, profile_id, src_id, supersedes) as (
              select id, profile_id, src_id, supersedes from family_member where id = $1
@@ -224,26 +219,7 @@ pub async fn ensure_promotion_preserves_documents(
     if imported {
         return Err(Error::Invalid(PROMOTION_IMPORTED_MESSAGE.into()));
     }
-    // Moving a document to another profile leaves the old link behind.
-    let attached: Vec<Uuid> = sqlx::query_scalar(
-        "select d.id from family_member_document l
-         join family_member m on m.id = l.family_member_id
-         join document d on d.id = l.document_id and d.profile_id = m.profile_id
-         where l.family_member_id = $1",
-    )
-    .bind(member)
-    .fetch_all(&mut *conn)
-    .await?;
-    if attached.is_empty() {
-        return Ok(());
-    }
-    let opened = crate::documents::files_open(conn, permission, &attached).await?;
-    let message = if opened.len() == attached.len() {
-        "Detach this relative's profile documents before making them shared."
-    } else {
-        PROMOTION_OWNER_REQUIRED_MESSAGE
-    };
-    Err(Error::Invalid(message.into()))
+    Ok(())
 }
 
 pub async fn promote(
@@ -253,22 +229,13 @@ pub async fn promote(
     src: &SrcRef,
     actor: Uuid,
     reason: &str,
-    permission: &Permission,
 ) -> Result<Committed> {
     if old.profile_id != member.profile_id || old.ancestor_id.is_some() || old.linked_profile_id.is_some() {
         return Err(Error::Invalid(
             "only a local family entry can become a shared ancestor".into(),
         ));
     }
-    create_record(
-        conn,
-        member,
-        src,
-        "person",
-        Some(actor),
-        Some((old.id, reason, permission)),
-    )
-    .await
+    create_record(conn, member, src, "person", Some(actor), Some((old.id, reason))).await
 }
 
 async fn create_record(
@@ -277,7 +244,7 @@ async fn create_record(
     src: &SrcRef,
     accepted_by: &str,
     actor: Option<Uuid>,
-    replaces: Option<(Uuid, &str, &Permission)>,
+    replaces: Option<(Uuid, &str)>,
 ) -> Result<Committed> {
     let member = input.clone().normalized()?;
     if !member.deceased {
@@ -285,8 +252,8 @@ async fn create_record(
     }
     let mut tx = sqlx::Connection::begin(conn).await?;
     let household = lock_profile(&mut tx, member.profile_id).await?;
-    if let Some((old, _, permission)) = replaces {
-        ensure_promotion_preserves_documents(&mut tx, old, permission).await?;
+    if let Some((old, _)) = replaces {
+        ensure_promotable(&mut tx, old).await?;
     }
     let actor = match actor {
         Some(user) => Some(user),
@@ -320,7 +287,7 @@ async fn create_record(
     let src_id = ensure_src(&mut tx, &src, Some(member.profile_id)).await?;
     write_revision(&mut tx, id, actor, None, &member, None, None).await?;
     let src = SrcRef::Id(src_id);
-    if let Some((old, reason, _)) = replaces {
+    if let Some((old, reason)) = replaces {
         crate::lifecycle::lock_current(&mut tx, super::TABLE, old).await?;
         crate::lifecycle::mark_superseded(&mut tx, super::TABLE, old, Some(reason)).await?;
     }
@@ -334,7 +301,9 @@ async fn create_record(
         Some(id),
     )
     .await?;
-    if let Some((old, reason, _)) = replaces {
+    if let Some((old, reason)) = replaces {
+        // the local row's profile documents stay private to this profile, on its new link
+        super::carry_documents(&mut tx, old, link.id).await?;
         super::repoint_edges_for_member(&mut tx, member.profile_id, old, link.id, reason).await?;
     }
     tx.commit().await?;
@@ -596,17 +565,45 @@ pub async fn documents(
     sensitive: bool,
     cutoff: Option<DateTime<Utc>>,
 ) -> Result<Vec<super::FamilyDocument>> {
-    Ok(sqlx::query_as(
-        "select id, filename, null::timestamptz as collected_at
-         from family_ancestor_document where ancestor_id = $1 and revoked_at is null
+    Ok(documents_for(conn, &[ancestor], sensitive, cutoff)
+        .await?
+        .remove(&ancestor)
+        .unwrap_or_default())
+}
+
+/// [`documents`] for many shared ancestors in one query, keyed by ancestor id; an ancestor with no
+/// visible document has no entry.
+pub async fn documents_for(
+    conn: &mut PgConnection,
+    ancestors: &[Uuid],
+    sensitive: bool,
+    cutoff: Option<DateTime<Utc>>,
+) -> Result<std::collections::HashMap<Uuid, Vec<super::FamilyDocument>>> {
+    #[derive(sqlx::FromRow)]
+    struct Linked {
+        ancestor_id: Uuid,
+        #[sqlx(flatten)]
+        document: super::FamilyDocument,
+    }
+    let mut out = std::collections::HashMap::new();
+    if ancestors.is_empty() {
+        return Ok(out);
+    }
+    let rows: Vec<Linked> = sqlx::query_as(
+        "select ancestor_id, id, filename, null::timestamptz as collected_at
+         from family_ancestor_document where ancestor_id = any($1) and revoked_at is null
          and ($2 or not sensitivity) and ($3::timestamptz is null or coalesce(attached_at, created_at) <= $3)
-         order by created_at, id",
+         order by ancestor_id, created_at, id",
     )
-    .bind(ancestor)
+    .bind(ancestors)
     .bind(sensitive)
     .bind(cutoff)
     .fetch_all(conn)
-    .await?)
+    .await?;
+    for row in rows {
+        out.entry(row.ancestor_id).or_insert_with(Vec::new).push(row.document);
+    }
+    Ok(out)
 }
 
 pub async fn document(

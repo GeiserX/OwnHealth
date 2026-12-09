@@ -757,3 +757,140 @@ async fn confirmation_without_a_known_confirmer_is_generic() -> R {
     }
     Ok(())
 }
+
+/// A record cited from a lab report keeps the report as its source, but the report's lab reaches only
+/// a reader who may open lab reports: a records reader sees the medicine and the diagnosis, in the
+/// events and in the bars, with the label of a report that names no lab.
+#[tokio::test]
+async fn a_records_reader_learns_no_lab_from_a_records_source_label() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let doc: uuid::Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, provider_name, pages) \
+         values ($1, $2, $3, 'application/pdf', 1, 'lab_report', 'LabNorte', 1) returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(alex)
+    .bind(b"synthetic LabNorte report".to_vec())
+    .fetch_one(&mut *tx)
+    .await?;
+    let region = || {
+        let mut src = SrcIn::new("document_region");
+        src.profile_id = Some(alex);
+        src.document_id = Some(doc);
+        src.page_no = Some(1);
+        src.bbox = Some([10.0, 20.0, 30.0, 40.0]);
+        src.label = Some("LabNorte · 2026-03-10 · p1".into());
+        src.actor_kind = "system".into();
+        SrcRef::New(src)
+    };
+    for (kind, v) in [
+        (
+            "medication",
+            json!({"profile_id": alex, "name": "Atorvastatin", "strength": "20 mg", "started": "2025-01-01",
+                   "stopped": "2025-06-01"}),
+        ),
+        (
+            "condition",
+            json!({"profile_id": alex, "text": "Hypercholesterolaemia", "onset": "2025-01-01"}),
+        ),
+    ] {
+        add_record(
+            &mut tx,
+            &RecordIn::from_json(kind, v)?,
+            &region(),
+            RecordOptions::new("person"),
+        )
+        .await?;
+    }
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(alex)
+        .bind(vec!["read:records".to_string()])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let uri = "/profiles/alex/timeline?types=medication,diagnosis";
+    let (s, own) = a.get("alex", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{own}");
+    assert!(own.to_string().contains("LabNorte"), "the owner sees the lab: {own}");
+    let (s, out) = a.get("sam", uri).await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(events(&out).len(), 3, "{out}");
+    assert!(!out["spans"].as_array().is_none_or(Vec::is_empty), "{out}");
+    assert!(
+        !out.to_string().to_lowercase().contains("labnorte"),
+        "the timeline names the lab: {out}"
+    );
+    let neutral = json!("Lab report · 2026-03-10 · p1");
+    assert!(events(&out).iter().all(|e| e["src_label"] == neutral), "{out}");
+    let segments: Vec<Value> = out["spans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|s| s["segments"].as_array().cloned().unwrap_or_default())
+        .collect();
+    assert!(
+        !segments.is_empty() && segments.iter().all(|g| g["src_label"] == neutral),
+        "{out}"
+    );
+    Ok(())
+}
+
+/// A draw can stand on two documents, one naming no issuer (a local FHIR upload) and one naming
+/// its lab (a link import of the same bundle). The draw names the lab whichever document sorts
+/// first; a reader without lab reports still learns no lab.
+#[tokio::test]
+async fn a_draw_names_its_lab_when_one_of_its_documents_names_none() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let mut docs = Vec::new();
+    for n in 0..2u8 {
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes, doc_type, pages) \
+             values ($1, $2, $3, 'application/json', 1, 'lab_report', 1) returning id",
+        )
+        .bind(a.family.household_id)
+        .bind(alex)
+        .bind(format!("synthetic draw document {n}").into_bytes())
+        .fetch_one(&mut *tx)
+        .await?;
+        docs.push(id);
+    }
+    docs.sort();
+    // the first document in order names no lab; the second names it
+    sqlx::query("update document set provider_name = 'LabNorte' where id = $1")
+        .bind(docs[1])
+        .execute(&mut *tx)
+        .await?;
+    let person = || CommitOptions::new("person");
+    for (value, group, doc) in [("97", "ldl_c", docs[0]), ("24", "vitamin_d", docs[1])] {
+        let o = obs(
+            alex,
+            value,
+            json!({"alias_group": group, "report_key": "LN-9", "document_id": doc}),
+        );
+        commit_observation(&mut tx, &o, &SrcRef::New(manual_src()), person()).await?;
+    }
+    sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(alex)
+        .bind(vec!["read:vitals".to_string()])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (s, own) = a.get("alex", "/profiles/alex/timeline?lang=en&types=lab").await?;
+    assert_eq!(s, StatusCode::OK, "{own}");
+    let labs: Vec<Value> = events(&own).into_iter().filter(|e| e["type"] == "lab").collect();
+    assert_eq!(labs.len(), 1, "one draw: {own}");
+    assert_eq!(labs[0]["provider"], json!("LabNorte"), "{own}");
+    let (s, out) = a.get("sam", "/profiles/alex/timeline?lang=en").await?;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(
+        !out.to_string().contains("LabNorte"),
+        "a vitals reader learns the lab: {out}"
+    );
+    Ok(())
+}

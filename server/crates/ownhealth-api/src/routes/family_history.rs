@@ -177,6 +177,9 @@ struct Shown {
     /// `Some` when linked and readable; a linked row that is not readable is masked.
     linked: Option<(String, String)>,
     documents: Vec<FamilyDocument>,
+    /// A shared link's own profile documents, private to this profile (kept from the local
+    /// relative it was promoted from). A local relative's profile documents are `documents`.
+    profile_documents: Vec<FamilyDocument>,
     can_edit_shared: bool,
 }
 
@@ -200,7 +203,7 @@ impl Shown {
         let m = &self.member;
         let masked = self.masked() || !can_read;
         let hide = |v: Value| if masked { Value::Null } else { v };
-        json!({
+        let mut out = json!({
             "id": m.id,
             "relationship": m.relationship,
             "display_name": hide(json!(m.display_name)),
@@ -228,7 +231,11 @@ impl Shown {
             "src": m.citation(),
             "supersedes": m.supersedes,
             "recorded_at": m.recorded_at,
-        })
+        });
+        if m.ancestor_id.is_some() {
+            out["profile_documents"] = json!(self.profile_documents);
+        }
+        out
     }
 }
 
@@ -254,6 +261,7 @@ async fn shown(conn: &mut PgConnection, principal: &Principal, perm: &Permission
             member,
             linked,
             documents: Vec::new(),
+            profile_documents: Vec::new(),
             can_edit_shared,
         });
     }
@@ -423,18 +431,38 @@ async fn fill_documents(conn: &mut PgConnection, perm: &Permission, row: &mut Sh
     fill_all_documents(conn, perm, std::slice::from_mut(row)).await
 }
 
-/// Local members' files load in one batch; a shared ancestor's come from its own store.
+/// Local members' files, shared ancestors' evidence and shared links' private profile documents
+/// each load in one batch; a link's private documents come from the caller's own grant, as the
+/// shared relative itself does.
 async fn fill_all_documents(conn: &mut PgConnection, perm: &Permission, rows: &mut [Shown]) -> Result<(), ApiError> {
-    let local: Vec<Uuid> = rows
-        .iter()
-        .filter(|row| row.member.ancestor_id.is_none() && documents_shown(perm, row))
-        .map(|row| row.member.id)
-        .collect();
+    let ids = |shared: bool| -> Vec<Uuid> {
+        rows.iter()
+            .filter(|row| row.member.ancestor_id.is_some() == shared && documents_shown(perm, row))
+            .map(|row| row.member.id)
+            .collect()
+    };
+    let (local, links) = (ids(false), ids(true));
     let mut local = family::visible_documents_for(&mut *conn, perm, &local).await?;
+    let own = perm.own_only();
+    let mut private = if own.has("read:records") {
+        family::visible_documents_for(&mut *conn, &own, &links).await?
+    } else {
+        Default::default()
+    };
+    let shared: Vec<Uuid> = if perm.own_scopes.contains("read:records") {
+        rows.iter()
+            .filter(|row| documents_shown(perm, row))
+            .filter_map(|row| row.member.ancestor_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shared = ancestors::documents_for(&mut *conn, &shared, own.may_read_sensitive("read:records"), None).await?;
     for row in rows.iter_mut().filter(|row| documents_shown(perm, row)) {
         row.documents = match row.member.ancestor_id {
             Some(id) if perm.own_scopes.contains("read:records") => {
-                ancestors::documents(&mut *conn, id, perm.own_only().may_read_sensitive("read:records"), None).await?
+                row.profile_documents = private.remove(&row.member.id).unwrap_or_default();
+                shared.get(&id).cloned().unwrap_or_default()
             }
             Some(_) => Vec::new(),
             None => local.remove(&row.member.id).unwrap_or_default(),
@@ -459,6 +487,7 @@ async fn one(conn: &mut PgConnection, principal: &Principal, perm: &Permission, 
         member,
         linked,
         documents: Vec::new(),
+        profile_documents: Vec::new(),
         can_edit_shared,
     };
     let own = perm.own_only();
@@ -750,13 +779,24 @@ async fn update(
                 }
                 error => error.into(),
             })?;
+        // A detach names shared evidence or one of this link's own profile documents.
+        let mut detach = document_ids(&body, "detach_document_ids")?;
+        let private = if own.has("read:records") {
+            family::own_attached_documents(&mut tx, &own, old.id, &detach).await?
+        } else {
+            Vec::new()
+        };
+        if !private.is_empty() {
+            detach.retain(|id| !private.contains(id));
+            family::change_documents(&mut tx, old.id, &[], &private, true).await?;
+        }
         ancestors::change_documents(
             &mut tx,
             &own,
             ancestor,
             user,
             &document_ids(&body, "attach_document_ids")?,
-            &document_ids(&body, "detach_document_ids")?,
+            &detach,
         )
         .await?;
         audit(&mut tx, &caller.0, &perm, "correct", &[old.id.to_string()]).await?;
@@ -772,16 +812,7 @@ async fn update(
             return Err(bad_input(PROMOTION_SEPARATE_DETACH_MESSAGE));
         }
         let user = caller.0.user_id.ok_or_else(unknown)?;
-        let done = ancestors::promote(
-            &mut tx,
-            &old,
-            &member,
-            &src(&caller.0, perm.profile.id),
-            user,
-            &reason,
-            &own,
-        )
-        .await?;
+        let done = ancestors::promote(&mut tx, &old, &member, &src(&caller.0, perm.profile.id), user, &reason).await?;
         let ancestor = family::get(&mut tx, done.id)
             .await?
             .and_then(|row| row.ancestor_id)

@@ -14,7 +14,8 @@ use ownhealth_core::records::{
 use ownhealth_core::review::{ChangeDraft, McpChange};
 use ownhealth_ingest_structured::manual;
 use ownhealth_normalize::{
-    RowIn, SMOKING, SMOKING_LOINC, normalize_correction, normalize_row, parse_value, report_provider,
+    DerivedIdentity, RowIn, SMOKING, SMOKING_LOINC, apply_derived_identity, normalize_correction, normalize_row,
+    parse_value, report_provider,
 };
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -639,9 +640,16 @@ async fn observation_input(
                 && requested_code.is_none_or(|code| Some(code) == old_code) =>
         {
             let mut observation = old.correction_input(at);
+            let judged = normalize_correction(conn, &inputs, old, None).await?.observation;
+            apply_derived_identity(
+                &mut observation,
+                &DerivedIdentity::from_observation(&judged),
+                loinc,
+                false,
+                Some(old),
+            );
             // A different local date can select a different age-specific reference range.
             if at.date_naive() != old.local_date() && old.printed_ref_range.is_some() {
-                let judged = normalize_correction(conn, &inputs, old, None).await?.observation;
                 observation.ref_applies = judged.ref_applies;
                 observation.interpretation = judged.interpretation;
             }

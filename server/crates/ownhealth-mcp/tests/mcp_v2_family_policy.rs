@@ -2080,7 +2080,7 @@ async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() ->
 }
 
 #[tokio::test]
-async fn promotion_with_a_profile_document_is_refused_before_queueing() -> R {
+async fn promotion_keeps_a_profile_document_on_the_shared_link() -> R {
     let w = world().await?;
     let owner = Principal::session(w.user("alex"), w.family.household_id);
     let agent = w.connect(&w.tok().await?).await?;
@@ -2100,17 +2100,28 @@ async fn promotion_with_a_profile_document_is_refused_before_queueing() -> R {
         .map_err(|err| anyhow::anyhow!("{err:?}"))?;
     let visible = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
     let row = &visible["data"]["items"][0];
+    assert!(row["fields"]["documents"][0]["id"].is_string(), "{row}");
     let promotion = member_change("correct", Some(row), json!({"ancestor_record": true}));
-    let refused = agent.call("propose_change", promotion).await?.err();
-    assert_eq!(refused["code"], "bad_input", "{refused}");
-    assert_eq!(
-        refused["message"],
-        "Detach this relative's profile documents before making them shared."
-    );
+    let promoted = proposal(&agent, promotion).await?;
+    let ids = review(&w, &owner, promoted)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
     let current = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
-    assert_eq!(
-        current["data"]["items"][0]["fields"]["documents"],
-        row["fields"]["documents"]
+    let shared = &current["data"]["items"][0];
+    assert_eq!(shared["fields"]["shared"], true, "{shared}");
+    assert_eq!(shared["fields"]["documents"], row["fields"]["documents"], "{shared}");
+
+    // The private document can still be detached through the shared link.
+    let handle = shared["fields"]["documents"][0]["id"].clone();
+    let detach = member_change("correct", Some(shared), json!({"detach_document_ids": [handle]}));
+    let detached = proposal(&agent, detach).await?;
+    let ids = review(&w, &owner, detached)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let after = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
+    assert!(
+        after["data"]["items"][0]["fields"].get("documents").is_none(),
+        "{after}"
     );
     Ok(())
 }
@@ -2271,7 +2282,7 @@ async fn a_notes_correction_of_an_imported_living_relative_keeps_him_living() ->
 }
 
 #[tokio::test]
-async fn a_caregiver_cannot_see_detach_guidance_for_hidden_promotion_blockers() -> R {
+async fn a_caregiver_promotion_keeps_a_hidden_document_without_revealing_it() -> R {
     let w = world().await?;
     let owner = Principal::session(w.user("alex"), w.family.household_id);
     let agent = w.connect(&w.tok().await?).await?;
@@ -2319,14 +2330,78 @@ async fn a_caregiver_cannot_see_detach_guidance_for_hidden_promotion_blockers() 
     let hidden = family_view(&sam, view).await?;
     let row = &hidden["data"]["items"][0];
     assert!(row["fields"].get("documents").is_none(), "{row}");
+    // A document the caregiver cannot open neither blocks the promotion nor shows in its answer.
     let promotion = member_change("correct", Some(row), json!({"ancestor_record": true}));
-    let refused = sam.call("propose_change", promotion).await?.err();
-    assert_eq!(refused["code"], "bad_input", "{refused}");
-    assert_eq!(
-        refused["message"],
-        "Only the profile owner can resolve this promotion request."
+    let answer = sam.call("propose_change", promotion).await?.ok();
+    assert!(!answer.to_string().contains(&w.doc_id.to_string()), "{answer}");
+    let queued: Uuid = answer["data"]["proposal_id"].as_str().context("proposal id")?.parse()?;
+    let ids = review(&w, &owner, queued)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let shared = family::get(&mut *w.conn().await?, ids[0])
+        .await?
+        .expect("the shared link");
+    assert!(shared.ancestor_id.is_some());
+    let kept = family::attached_documents(&mut *w.conn().await?, shared.id, &[w.doc_id]).await?;
+    assert_eq!(kept, vec![w.doc_id], "the hidden document stays on the owner's link");
+
+    // Detaching the hidden document answers like detaching an id that does not exist.
+    let view = family_view(&sam, json!({"profile": "alex", "id": shared.id})).await?;
+    let link = &view["data"]["items"][0];
+    let mut answers = Vec::new();
+    for id in [w.doc_id, Uuid::new_v4()] {
+        let detach = member_change("correct", Some(link), json!({"detach_document_ids": [id]}));
+        answers.push(sam.call("propose_change", detach).await?.err());
+    }
+    assert_eq!(answers[0]["code"], "unknown", "{}", answers[0]);
+    assert_eq!(answers[0], answers[1]);
+    Ok(())
+}
+
+/// A database error while resolving a detached profile document is reported as an error, never
+/// taken for an unknown document.
+#[tokio::test]
+async fn a_database_error_resolving_a_detached_document_is_not_an_unknown_record() -> R {
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let add = proposal(
+        &agent,
+        member_change(
+            "add",
+            None,
+            json!({"relationship": "GGRFTH", "deceased": true, "attach_document_ids": [w.doc_id]}),
+        ),
+    )
+    .await?;
+    let ids = review(&w, &owner, add)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let local = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
+    let promotion = member_change(
+        "correct",
+        Some(&local["data"]["items"][0]),
+        json!({"ancestor_record": true}),
     );
-    assert_eq!(refused["fix"], Value::Null, "{refused}");
+    let promoted = proposal(&agent, promotion).await?;
+    let ids = review(&w, &owner, promoted)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let current = family_view(&agent, json!({"profile": "alex", "id": ids[0]})).await?;
+    let shared = current["data"]["items"][0].clone();
+    let handle = shared["fields"]["documents"][0]["id"].clone();
+    assert!(handle.is_string(), "{shared}");
+
+    // Break the column the file permission check reads, so resolving the document fails.
+    sqlx::query("alter table document rename column doc_type to doc_type_unavailable")
+        .execute(&w.db.pool)
+        .await?;
+    let detach = member_change("correct", Some(&shared), json!({"detach_document_ids": [handle]}));
+    let answer = agent.call("propose_change", detach).await;
+    if let Ok(res) = &answer {
+        assert!(res.is_error, "{answer:?}");
+        assert_ne!(res.sc["code"], "unknown", "{answer:?}");
+    }
     Ok(())
 }
 
@@ -2770,6 +2845,242 @@ async fn a_shared_relative_made_sensitive_during_a_paged_read_is_left_out() -> R
         (&page["data"], &page["withheld"]),
         (&after["data"], &after["withheld"]),
         "{page}"
+    );
+    Ok(())
+}
+
+/// A wearable file whose provider cannot be named stays out of every MCP read, the family view
+/// included: a local or a shared relative lists only its other files, and a proposal cannot name it.
+#[tokio::test]
+async fn a_wearable_file_with_no_known_provider_stays_out_of_the_family_view() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+
+    let w = world().await?;
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let agent = w.connect(&w.tok().await?).await?;
+    let bytes = b"Synthetic wearable export";
+    let sha = w.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
+    let upload = NewDocument::upload(
+        w.family.household_id,
+        Some(w.pid("alex")),
+        &sha,
+        "text/plain",
+        bytes.len() as i64,
+    );
+    let wearable = create_document(&mut *w.conn().await?, &upload).await?.id;
+    // a wearable file with no provider flag and no samples: the MCP document gate withholds it
+    sqlx::query("update document set doc_type = 'wearables', flags = '{}' where id = $1")
+        .bind(wearable)
+        .execute(&w.db.pool)
+        .await?;
+
+    let mut members = Vec::new();
+    for relationship in ["GGRFTH", "GGRMTH"] {
+        let add = member_change(
+            "add",
+            None,
+            json!({"relationship": relationship, "deceased": true, "attach_document_ids": [w.doc_id]}),
+        );
+        let add = proposal(&agent, add).await?;
+        let ids = review(&w, &owner, add)
+            .await?
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        members.push(ids[0]);
+    }
+    let local = family_view(&agent, json!({"profile": "alex", "id": members[1]})).await?;
+    let promotion = member_change(
+        "correct",
+        Some(&local["data"]["items"][0]),
+        json!({"ancestor_record": true}),
+    );
+    let promoted = proposal(&agent, promotion).await?;
+    members[1] = review(&w, &owner, promoted)
+        .await?
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?[0];
+
+    for (member, shared) in [(members[0], false), (members[1], true)] {
+        sqlx::query("insert into family_member_document values ($1, $2)")
+            .bind(member)
+            .bind(wearable)
+            .execute(&w.db.pool)
+            .await?;
+        let view = family_view(&agent, json!({"profile": "alex", "id": member})).await?;
+        let fields = &view["data"]["items"][0]["fields"];
+        assert_eq!(fields.get("shared").is_some(), shared, "{view}");
+        assert_eq!(fields["documents"].as_array().map(Vec::len), Some(1), "{view}");
+    }
+
+    let probe = member_change(
+        "add",
+        None,
+        json!({"relationship": "GGRFTH", "deceased": true, "attach_document_ids": [wearable]}),
+    );
+    let refused = agent.call("propose_change", probe).await?.err();
+    assert_eq!(refused["code"], "unknown", "{refused}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn family_members_page_batches_evidence_and_preserves_order_across_pages() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let user = w.user("alex");
+
+    // 8 shared ancestors (each with 2 visible docs; one also has a sensitive doc)
+    for i in 0..8 {
+        let member = shared_for_test(&w, "GGRFTH").await?;
+        let ancestor = member.ancestor_id.context("ancestor")?;
+        for j in 0..2 {
+            sqlx::query(
+                "insert into family_ancestor_document (ancestor_id, uploaded_by, blob_sha256, mime, size_bytes, filename, attached_at, sensitivity)
+                 select $1, $2, blob_sha256, mime, size_bytes, $4, clock_timestamp(), false from document where id = $3",
+            )
+            .bind(ancestor)
+            .bind(user)
+            .bind(w.doc_id)
+            .bind(format!("synth-anc-{i}-{j}.pdf"))
+            .execute(&w.db.pool)
+            .await?;
+        }
+        if i == 0 {
+            sqlx::query(
+                "insert into family_ancestor_document (ancestor_id, uploaded_by, blob_sha256, mime, size_bytes, filename, attached_at, sensitivity)
+                 select $1, $2, blob_sha256, mime, size_bytes, 'synth-anc-sensitive.pdf', clock_timestamp(), true from document where id = $3",
+            )
+            .bind(ancestor)
+            .bind(user)
+            .bind(w.doc_id)
+            .execute(&w.db.pool)
+            .await?;
+        }
+    }
+
+    // 8 local relatives (each linked to Alex's synthetic document)
+    for _ in 0..8 {
+        let mut m = MemberIn::new(alex, "MAUNT");
+        m.notes = Some("Synthetic local relative".into());
+        let mut conn = w.conn().await?;
+        let added = family::add(&mut conn, &m, &manual_src(alex), "person", None, None).await?;
+        sqlx::query("insert into family_member_document values ($1, $2)")
+            .bind(added.id)
+            .bind(w.doc_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    let token = w
+        .token(Tok {
+            scopes: scopes(&["read:records"]),
+            ..Tok::default()
+        })
+        .await?;
+    let agent = w.connect(&token).await?;
+
+    // PostgreSQL 15+ defers per-backend table-stat flushes for up to 1000 ms after a backend's
+    // previous flush (PGSTAT_MIN_INTERVAL). Sleeping >1.1 s, acquiring every open connection in the
+    // shared pool at once, and running a trivial statement on each forces every backend to flush
+    // its pending stats before pg_stat_clear_snapshot() reads the counters.
+    let flush_and_read_table_scans = |pool: sqlx::PgPool| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+        let count = pool.size().max(1) as usize;
+        let mut conns = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut conn = pool.acquire().await?;
+            sqlx::query("select 1").execute(&mut *conn).await?;
+            conns.push(conn);
+        }
+        drop(conns);
+        let mut conn = pool.acquire().await?;
+        sqlx::query("select pg_stat_clear_snapshot()")
+            .execute(&mut *conn)
+            .await?;
+        let anc: i64 = sqlx::query_scalar(
+            "select coalesce(seq_scan, 0) + coalesce(idx_scan, 0) from pg_stat_user_tables where relname = 'family_ancestor_document'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        let loc: i64 = sqlx::query_scalar(
+            "select coalesce(seq_scan, 0) + coalesce(idx_scan, 0) from pg_stat_user_tables where relname = 'family_member_document'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok::<(i64, i64), anyhow::Error>((anc, loc))
+    };
+
+    // Walk all pages with limit=6 (at least 3 pages across 16+ relatives).
+    let (anc_before, loc_before) = flush_and_read_table_scans(w.db.pool.clone()).await?;
+    let mut paged_items = Vec::new();
+    let mut cursor: Option<Value> = None;
+    let mut page_num = 0usize;
+    let mut expected_anc_scans = 0i64;
+    let mut expected_loc_scans = 0i64;
+    loop {
+        page_num += 1;
+        let mut args = json!({"profile": "alex", "limit": 6});
+        if let Some(c) = &cursor {
+            args["cursor"] = c.clone();
+        }
+        let page = family_view(&agent, args).await?;
+        let items = page["data"]["items"].as_array().context("page items")?;
+        if items.iter().any(|item| item["fields"]["shared"] == true) {
+            expected_anc_scans += 1;
+            // the shared links' own profile documents load in one batch of their own
+            expected_loc_scans += 1;
+        }
+        if items.iter().any(|item| item["fields"]["shared"] != true) {
+            expected_loc_scans += 1;
+        }
+        paged_items.extend(items.iter().cloned());
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        cursor = Some(page["next_cursor"].clone());
+    }
+    let (anc_after, loc_after) = flush_and_read_table_scans(w.db.pool.clone()).await?;
+    let total_anc_scans = anc_after - anc_before;
+    let total_loc_scans = loc_after - loc_before;
+    eprintln!(
+        "total across {page_num} pages: anc_scans={total_anc_scans} (expected {expected_anc_scans}), loc_scans={total_loc_scans} (expected {expected_loc_scans})"
+    );
+    assert!(page_num >= 3, "expected at least 3 pages, got {page_num}");
+    assert!(expected_anc_scans >= 2 && expected_loc_scans >= 2);
+    assert_eq!(
+        total_anc_scans, expected_anc_scans,
+        "expected exactly {expected_anc_scans} batched scans on family_ancestor_document, got {total_anc_scans}"
+    );
+    assert_eq!(
+        total_loc_scans, expected_loc_scans,
+        "expected exactly {expected_loc_scans} batched scans on family_member_document, got {total_loc_scans}"
+    );
+
+    // Compare against large-page output (following next_cursor on byte-budget trim)
+    let mut expected_items = Vec::new();
+    let mut ref_cursor: Option<Value> = None;
+    loop {
+        let mut args = json!({"profile": "alex", "limit": 50});
+        if let Some(c) = &ref_cursor {
+            args["cursor"] = c.clone();
+        }
+        let p = family_view(&agent, args).await?;
+        assert!(
+            !p.to_string().contains("synth-anc-sensitive.pdf"),
+            "sensitive ancestor evidence must stay hidden"
+        );
+        expected_items.extend(p["data"]["items"].as_array().context("all items")?.iter().cloned());
+        if p["next_cursor"].is_null() {
+            break;
+        }
+        ref_cursor = Some(p["next_cursor"].clone());
+    }
+    assert!(
+        expected_items.len() >= 16,
+        "expected >= 16 relatives, got {}",
+        expected_items.len()
+    );
+    assert_eq!(
+        paged_items, expected_items,
+        "paged items and ordering must match unpaged output identically"
     );
     Ok(())
 }

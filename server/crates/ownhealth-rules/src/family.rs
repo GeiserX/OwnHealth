@@ -1402,4 +1402,68 @@ mod shared_history_tests {
         assert!(authorized.iter().any(|row| row.id == link.id));
         Ok(())
     }
+
+    /// A pattern cites the shared revision that supplied its condition, as selected at the cutoff,
+    /// never the source of the descendant link. Another profile's revision source stays restricted.
+    #[tokio::test]
+    async fn a_pattern_cites_the_shared_revision_that_supplied_its_condition() -> anyhow::Result<()> {
+        let db = TestDb::new().await?;
+        let mut conn = db.pool.acquire().await?;
+        let household = ownhealth_core::demo::create_rivera_family(&mut conn, "Synthetic revision citations").await?;
+        let alex = household.profile("alex");
+        let sam = household.profile("sam");
+        let actor = household.user("sam");
+        let sam_reader = Principal::session(actor, household.household_id);
+        let alex_reader = Principal::session(household.user("alex"), household.household_id);
+        let day = ownhealth_core::access::today_utc().succ_opt().expect("next day");
+        let mut member = MemberIn::new(sam, "MGRMTH");
+        member.deceased = true;
+        let src = SrcRef::New(SrcIn::manual(Some(actor)));
+        let added = ancestors::create(&mut conn, &member, &src, "person", Some(actor)).await?;
+        let shared = family::get(&mut conn, added.id).await?.expect("shared relative");
+        ancestors::link_descendant(&mut conn, &shared, alex, "MGRMTH", false, actor, &src).await?;
+        member.conditions.push(family::FamilyCondition {
+            kind: "cancer_ovary".into(),
+            ..family::FamilyCondition::default()
+        });
+        let revision = ancestors::correct(&mut conn, &shared, &member, actor).await?;
+        let revision_src: String = sqlx::query_scalar("select src_id from family_ancestor_revision where id = $1")
+            .bind(revision)
+            .fetch_one(&mut *conn)
+            .await?;
+        assert_ne!(revision_src, shared.src_id);
+
+        let of = |rows: Vec<Relative>, id: Uuid| rows.into_iter().find(|row| row.id == id).expect("relative");
+        let on_sam = of(
+            relatives(&mut conn, &sam_reader, sam, true, day, LinkedAccess::Ordinary).await?,
+            shared.id,
+        );
+        assert_eq!(on_sam.conditions.len(), 1);
+        assert_eq!(on_sam.src.as_deref(), Some(revision_src.as_str()));
+        let link = family::list(&mut conn, alex, true)
+            .await?
+            .into_iter()
+            .find(|row| row.ancestor_id == shared.ancestor_id)
+            .expect("Alex's descendant link");
+        let on_alex = of(
+            relatives(&mut conn, &alex_reader, alex, true, day, LinkedAccess::Ordinary).await?,
+            link.id,
+        );
+        assert_eq!(on_alex.conditions.len(), 1);
+        assert_eq!(on_alex.src, None, "a revision from another profile is not cited there");
+
+        // Before the correction the condition is absent and the first revision cites its link.
+        sqlx::query("update family_ancestor_revision set recorded_at = $2 where id = $1")
+            .bind(revision)
+            .bind(day_end(day) + chrono::Duration::seconds(1))
+            .execute(&mut *conn)
+            .await?;
+        let before = of(
+            relatives(&mut conn, &sam_reader, sam, true, day, LinkedAccess::Ordinary).await?,
+            shared.id,
+        );
+        assert!(before.conditions.is_empty());
+        assert_eq!(before.src.as_deref(), Some(shared.src_id.as_str()));
+        Ok(())
+    }
 }

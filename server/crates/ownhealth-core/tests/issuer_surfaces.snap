@@ -1,0 +1,436 @@
+## Reviewed issuer surfaces, checked by tests/issuer_surfaces.rs.
+## Every line of server code that emits or reads an issuer (a document's provider, a source label,
+## the lab part of an alias group, a vendor template) and does not call an issuer helper is listed
+## here, as written, under the reason it is safe. `== <file>` opens a file, `-- <why>` a reason.
+## A new or changed line fails the test until it is shown through ownhealth_core::issuer or listed.
+
+== ownhealth-api/src/routes/core.rs
+-- GET /sources/{id}: the label comes from the resolved source after ResolvedSrc::hide_issuer
+"label": field("label"),
+
+== ownhealth-api/src/routes/documents.rs
+-- the document routes read a document's own provider name under the document's own scope
+const COLS: &str = "d.id, d.profile_id, d.filename, d.doc_type, d.provider_name, d.collected_at, d.pages, d.status, \
+for k in ["doc_type", "provider_name", "collected_at", "pages", "status"] {
+"select d.*, inspected.scopes as inspected_scopes from ( \
+-- the expected tests of a document the reader may open, under its own scope
+"alias_group": group,
+
+== ownhealth-api/src/routes/family_history.rs
+-- a relative's condition group and relationship label, not a document's issuer
+"kind": c.kind, "group": c.group,
+"group": k.map(|k| k.group.as_str()),
+"label": with_texts(json!({}), "", Some(&rel.names())),
+
+== ownhealth-api/src/routes/observations.rs
+-- the source label and lab come from Shown, built from the returned rows through issuer::src_labels and DocIssuer::shown
+"src_label": issuers.src_label(r),
+"lab": issuers.lab(&perm, r),
+point.insert("lab".into(), issuers.lab(&perm, r));
+point.insert("src_label".into(), issuers.src_label(r));
+-- a trend point's lab and source label start empty; Shown fills them once the points are chosen
+"lab": Value::Null,
+"lab": Value::Null,
+"src_label": Value::Null,
+"src_label": Value::Null,
+-- the raw lab only keys the method-change comparison; it is never shown
+let lab = r.document_id.and_then(|d| labs_before.get(&d)).and_then(DocIssuer::raw);
+let lab = r.document_id.and_then(|d| labs.get(&d)).and_then(DocIssuer::raw);
+-- shown_group comes from issuer::groups_shown
+"alias_group": shown_group,
+-- a medication annotation's own name and strength
+"label": label.join(" "),
+-- the group the caller asked for, opened through issuer::groups_named; or add_alias echoing the caller's own input
+let asked_group = non_empty(param(&q, "alias_group"));
+for k in ["profile", "alias", "alias_group"] {
+field("alias_group").unwrap_or_default(),
+json!({"id": alias_id, "alias_group": alias_group, "rederived": changed}),
+
+== ownhealth-api/src/routes/records.rs
+-- a visit's own provider, read under the visit's own scope; not a document's issuer
+"visit" => json!(s("reason_text").or(s("provider_name")).unwrap_or_default()),
+("provider_name", OptStr, false),
+-- the record kind's own label field
+.unwrap_or("label")
+-- alias_group is set above through issuer::shown_groups and GroupsShown::group_shown
+"alias_group": alias_group,
+
+== ownhealth-api/src/routes/shc.rs
+-- the label of a SMART Health Card link the owner made
+json!({"host": link.host, "label": link.label, "expires": link.exp, "passcode": link.needs_passcode(),
+
+== ownhealth-api/src/routes/timeline.rs
+-- the lab event type and its scope
+let mut e = event(day(&r, "day")?, "lab", title, Some(detail), text(&r, "src")?, None);
+"lab" => "read:labs",
+"lab",
+if want.contains("lab") {
+-- a visit's own provider, read under the visit's own scope; not a document's issuer
+"provider": provider,
+"select e.class, e.provider_name, e.reason_text, coalesce(e.period_start, e.effective_at)::date as day, \
+let provider = text(&r, "provider_name")?;
+-- a document's issuer, shown through DocIssuer::shown in show_issuers, on the returned events only
+e.json["provider"] = json!(provider);
+-- the source label comes from shown_labels(), which goes through issuer::src_labels; a visit event has none
+"src_label": null,
+"src_label": src_label,
+e.json["src_label"] = json!(shown);
+-- a bar's own label: a medication or condition name
+"label": self.label,
+"label": self.label,
+
+== ownhealth-core/src/connector_oauth.rs
+-- the label of an OAuth connection the owner named
+"kind": l.kind, "client": l.client.id, "profile_id": l.profile_id, "label": l.label,
+label: text("label").unwrap_or_default(),
+
+== ownhealth-core/src/dedup.rs
+-- compares labs to find a duplicate; never shown
+o.method, o.effective_at, o.printed_ref_range, o.interpretation, d.provider_name \
+let their_lab: Option<String> = r.try_get("provider_name")?;
+
+== ownhealth-core/src/documents.rs
+-- the document types the lab scope opens
+("read:labs", &["lab_report", "lab"]),
+
+== ownhealth-core/src/fhir.rs
+-- a visit's own provider in the owner's FHIR export
+v.provider_name
+
+== ownhealth-core/src/provenance.rs
+-- writes a region label when a value is read
+let provider: Option<Option<String>> = sqlx::query_scalar("select provider_name from document where id = $1")
+-- resolve_src reads the source and its document as stored; every caller that answers a reader hides the issuer with ResolvedSrc::hide_issuer
+let row = sqlx::query("select * from src where id = $1")
+pub async fn resolve_src(conn: &mut PgConnection, src_id: &str) -> Result<Option<ResolvedSrc>> {
+for row in sqlx::query("select * from src where id = any($1)")
+"select id, profile_id, doc_type, mime, pages, provider_name, report_status, collected_at, reported_at, \
+-- ResolvedSrc::hide_issuer itself, judged with DocIssuer::shown and issuer::src_label_shown
+&& issuer.is_none_or(|i| i.raw().is_some() && i.shown(reader).is_none())
+doc.insert("provider_name".into(), Value::Null);
+if let Some(Value::String(label)) = self.src.get("label") {
+self.src.insert("label".into(), Value::String(shown));
+
+== ownhealth-core/src/records.rs
+-- a visit's own provider field
+pub provider_name: Option<String>,
+"visit" => &["class", "provider_name", "period_start", "period_end", "reason_text"],
+
+== ownhealth-core/src/review.rs
+-- writes the extraction run
+extractor: &str,
+"insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash) \
+.bind(extractor)
+
+== ownhealth-ingest-pdf/src/extract.rs
+-- names the extractor of an extraction run when it is written
+pub fn extractor(&self) -> &str {
+.map_or(GENERIC.extractor.as_str(), |t| t.spec.extractor.as_str())
+
+== ownhealth-ingest-pdf/src/import.rs
+-- a guess kept in the document's flags; only the document routes read it, under the document's own scope
+"provider": ext.template.as_ref().map(|t| t.provider_name.clone()),
+-- writes the template's provider name to the document and the extraction run
+ext.extractor(),
+let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
+provider_name = coalesce(provider_name, $4), provider_fingerprint = $5, report_status = $6, \
+.bind(ext.template.as_ref().map(|t| t.provider_name.clone()))
+-- matches earlier extraction runs; never shown
+"select 1 from extraction_run where document_id = $1 and status = 'done' and extractor <> 'agent'",
+and c.state = 'confirmed' and r.status = 'done' and r.extractor <> 'agent' \
+where r.document_id = any($1) and r.status = 'done' and r.extractor <> 'agent' and r.config_hash = $2 \
+where r.document_id = d.id and r.status = 'done' and r.extractor <> 'agent' \
+-- groups old rows by series for a re-import; never shown
+out.entry(r.try_get("alias_group")?).or_default().push(old_obs(r)?);
+
+== ownhealth-ingest-pdf/src/tables.rs
+-- names the generic extractor
+pub extractor: String,
+extractor: "rules:generic-table".into(),
+
+== ownhealth-ingest-pdf/src/templates.rs
+-- loads a vendor template, named after its lab; shown only through issuer::parser_shown
+pub provider_name: String,
+for key in ["id", "version", "provider_name", "locale", "fingerprint", "columns"] {
+extractor: format!("template:{id}"),
+provider_name: text("provider_name"),
+
+== ownhealth-ingest-structured/src/fhir/mapping.rs
+-- maps a FHIR encounter's service provider to the visit's own provider
+let provider_name = get_truthy(r.get("serviceProvider"), "display")
+provider_name,
+
+== ownhealth-ingest-structured/src/fhir/mod.rs
+-- the label of the FHIR connection, on the import's own record
+let source = json!({"id": source_id.to_string(), "kind": pull.kind, "label": pull.label});
+
+== ownhealth-ingest-structured/src/shc.rs
+-- writes the provider of a received Health Card to its document
+provider_name = $2, reported_at = $3 where id = $4",
+
+== ownhealth-ingest-structured/src/shl_receive.rs
+-- writes the provider of a received Health Link to its document
+provider_name = coalesce(provider_name, $2) where id = $3",
+-- the label of a received SMART Health Link
+.field("label", &self.label)
+.get("label")
+let shl = json!({"host": link.host, "label": link.label, "content_type": held.content_type,
+
+== ownhealth-ingest-structured/src/wearables.rs
+-- the wearable vendor of a device import
+"provider": provider,
+
+== ownhealth-mcp/src/redact.rs
+-- redacts provider and lab keys in anonymized answers
+const PROVIDER_KEYS: [&str; 5] = ["provider", "provider_name", "lab", "clinician", "performer"];
+let role = if ["lab", "provider", "provider_name"].contains(&k.as_str()) {
+"lab"
+
+== ownhealth-mcp/src/text.rs
+-- an example answer in the MCP text format docs
+"resolved": {"alias_groups": ["ldl_c"], "codes": [], "method": "code"},
+
+== ownhealth-mcp/src/tools/activity.rs
+-- a visit's own provider, read under the visit's own scope; not a document's issuer
+"select e.id, e.reason_text, e.provider_name, coalesce(e.period_start, e.effective_at)::date as day, \
+let label = match non_empty(text(&r, "reason_text")?).or(non_empty(text(&r, "provider_name")?)) {
+-- the lab item kind, its scope and its handle
+"lab",
+"lab" => "read:labs",
+ctx.handle("lab", id),
+"lab",
+if want.contains("lab") {
+-- an activity item's own label
+"required": ["id", "kind", "date", "label"],
+"label": {"type": ["object", "string"]},
+("label".into(), label),
+
+== ownhealth-mcp/src/tools/care_plans.rs
+-- a care plan's own provider, read under the plan's own scope
+("provider", &self.provider),
+"provider",
+"provider": optional_text,
+"provider",
+"provider" | "location" => {
+
+== ownhealth-mcp/src/tools/change.rs
+-- checks a source's profile only
+let Some(source) = ownhealth_core::provenance::resolve_src(&mut *conn, id).await? else {
+
+== ownhealth-mcp/src/tools/mod.rs
+-- the observation category names
+.filter(|category| matches!(*category, "lab" | "vital" | "wearable"))
+
+== ownhealth-mcp/src/tools/observations.rs
+-- group comes from RowView::groups, built by issuer::shown_groups, through GroupsShown::group_shown
+insert_some(&mut out, "group", json!(group));
+-- lab comes from DocIssuer::shown, or a row of a draw whose lab already went through it
+insert_some(&mut out, "lab", lab);
+g.insert("lab".into(), m.get("lab").cloned().unwrap_or(Value::Null));
+.filter(|(k, _)| *k != "draw_id" && *k != "lab")
+-- shown comes from issuer::groups_shown
+resolved.insert("alias_groups".into(), json!(shown));
+-- the raw lab only keys the method-change comparison; it is never shown
+let lab = r.document_id.and_then(|d| docs.get(&d)).and_then(|d| d.issuer.raw());
+-- the observation category names
+_ => "lab",
+"category": {"enum": ["lab", "vital", "wearable", "any"], "default": "any"},
+vec!["lab", "vital", "wearable"]
+if !visible_rows(call, &groups, since_dt, None, &["lab", "vital"])
+let (mut rows, mut w) = visible_rows(call, &groups, since_dt, None, &["lab", "vital"]).await?;
+
+== ownhealth-mcp/src/tools/pending.rs
+-- the provider name goes through DocIssuer::shown before it is listed
+select d.id, d.collected_at, d.doc_type, d.mime, d.pages, d.ocr_state, d.provider_name,
+
+== ownhealth-mcp/src/tools/profiles.rs
+-- a profile's display name
+"label": {
+row.insert("label".into(), untrusted(Some(&profile.display_name), "person_note")?);
+
+== ownhealth-mcp/src/tools/propose.rs
+-- checks a source's profile and scopes; the label is not returned
+use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src, resolve_src};
+let res = resolve_src(&mut *call.conn, target).await?;
+
+== ownhealth-mcp/src/tools/records.rs
+-- the observation category names
+_ => "lab",
+-- the retention SQL of a record's history; reads no label
+"with recursive retained as ( \
+
+== ownhealth-mcp/src/tools/records/changes.rs
+-- the observation category names
+"category": {"enum": ["lab", "vital", "wearable"]},
+"lab" => Some("laboratory"),
+
+== ownhealth-mcp/src/tools/source.rs
+-- a visit's own provider, read under the visit's own scope; not a document's issuer
+for (key, col) in [("reason", "reason_text"), ("provider", "provider_name")] {
+-- the source is hidden with ResolvedSrc::hide_issuer before any field is read
+use ownhealth_core::provenance::{FACT_TABLES, ResolvedSrc, SUPERSEDABLE_FACT_TABLES, resolve_src};
+let Some(resolved) = resolve_src(&mut *conn, src_id).await? else {
+let provider = match d.get("provider_name") {
+"provider": provider,
+-- the alias group goes through issuer::shown_groups and GroupsShown::group_shown below
+let group = r.get("alias_group").and_then(Value::as_str);
+"alias_group": match r.get("alias_group") {
+-- the extractor goes through issuer::parser_shown
+sqlx::query_as("select extractor, extractor_version, engine from extraction_run where id = $1")
+if let Some((extractor, version, engine)) = run {
+extraction.insert("parser".into(), json!(parser));
+
+== ownhealth-normalize/src/resolve.rs
+-- the slug of a lab with no usable name
+slug.push_str(if ps.is_empty() { "provider" } else { ps });
+
+== ownhealth-normalize/src/store.rs
+-- the lab slug of an unmapped group when a value is stored
+Some(id) => sqlx::query_scalar("select provider_name from document where id = $1")
+provider_name: Option<String>,
+text("alias_group", &group, &Some(d.alias_group.clone()));
+let sql = "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, \
+provider: row.provider_name.as_deref(),
+
+== ownhealth-normalize/src/tables.rs
+-- the catalog's own groups
+alias_group: cell(&r, "alias_group").into(),
+alias_group: cell(&r, "alias_group").into(),
+alias_group: cell(&r, "alias_group").into(),
+(cell(r, "alias_group").to_string(), cell(r, "specimen").to_string()),
+alias_group: cell(&r, "alias_group").into(),
+
+== ownhealth-ops/src/demo_base.rs
+-- writes the demo profile
+"update document set language = 'es', provider_name = $1, provider_fingerprint = 'labnorte-es', \
+"alias_group": a.group,
+"alias_group": "bp_systolic",
+"alias_group": "smoking_status",
+"reason_text": "Right knee pain", "provider_name": "Traumatología · Hospital Norte",
+"update document set language = 'es', provider_name = 'Hospital Norte', collected_at = $1 where id = $2",
+"update document set language = 'es', provider_name = $1, report_status = 'final', collected_at = $2, \
+"alias_group": group,
+
+== ownhealth-ops/src/export.rs
+-- the owner's export drops a quote's label; the SQL reads note quotes
+obj.shift_remove("label");
+"select to_jsonb(q.*) from note_quote q join note n on n.id = q.note_id \
+
+== ownhealth-ops/src/ips.rs
+-- the IPS export reads the fact row and the source's import ref, never its label
+"select to_jsonb(t.*) || jsonb_build_object('import_ref', s.import_ref) from {table} t \
+
+== ownhealth-rules/src/calc/cardio.rs
+-- the calculator's own catalog groups (bp_systolic, egfr, smoking_status), never an unmapped name@lab group
+let group: String = r.try_get("alias_group")?;
+m.insert("group".into(), json!(group));
+"group": "bp_systolic",
+"group": "egfr",
+_ => return Err(("not_a_number", json!({"group": o.group, "printed": o.printed}))),
+.ok_or_else(|| ("unit_unsupported", json!({"group": o.group, "unit": unit})))?;
+json!({"group": "smoking_status", "value": s.value, "unit": null, "date": s.date.map(iso), "src": s.src});
+let why = json!({"group": "bp_systolic", "printed": match sbp { Sbp::Office(o) => o.printed.clone(), _ => String::new() }});
+let why = json!({"group": "bp_systolic", "unit": sbp_unit});
+json!({"group": group, "value": v, "unit": shown_unit(unit), "limit": num(&limit), "on": iso(on)});
+let why = json!({"group": group, "value": num(v), "unit": shown_unit(unit), "low": num(&lo), "high": num(&hi)});
+
+== ownhealth-rules/src/calc/mod.rs
+-- the calculator's own catalog groups, read with alias_group = any(groups of the rule pack)
+group: r.try_get("alias_group")?,
+m.insert("group".into(), json!(o.group));
+let why = json!({"group": o.group, "printed": o.printed});
+let why = json!({"group": o.group, "unit": unit});
+template(data, "group", group, lang).unwrap_or(group).to_string()
+("group", Value::String(g)) => group_name(data, g, lang),
+let g = i["group"].as_str().unwrap_or_default().to_string();
+
+== ownhealth-rules/src/drugs.rs
+-- lab keys of the rule pack, never an unmapped name@lab group
+let group = item.get("lab").map(text).unwrap_or_default();
+"alias_group": group,
+
+== ownhealth-rules/src/engine.rs
+-- marks a change of lab on a series; never shown
+cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, d.provider_name as lab \
+lab: r.try_get("lab")?,
+-- the raw group of a pending or corrected row; rendering.rs names it through GroupsShown::group_shown (groups_of)
+.map(|(g, at, src)| json!({"group": g, "date": iso(at.date_naive()), "src": src}))
+"group": g, "value": value, "unit": unit, "date": iso(at.date_naive()), "status": status,
+-- series keys: only pack markers and pack rules emit a group, so an unmapped group keys a series nothing emits
+let mut group: String = r.try_get("alias_group")?;
+s.insert("group".into(), json!(key));
+found.insert("group".into(), json!(key));
+f.insert("group".into(), json!(key));
+f.insert("group".into(), json!(key));
+f.insert("group".into(), json!(key));
+.any(|n| n.get("group").and_then(Value::as_str) == Some(group));
+n.insert("group".into(), json!(group));
+.any(|s| s.get("group").and_then(Value::as_str) == Some(&lab));
+s.insert("group".into(), json!(lab));
+.get("group")
+s.get("group").map(text).unwrap_or_default(),
+
+== ownhealth-rules/src/gaps.rs
+-- matches a visit's provider to a report; only the visit's own provider is shown
+"select coalesce(e.period_start, e.effective_at)::date as day, trim(e.provider_name), e.src_id \
+from encounter e where e.profile_id = $1 and {} and nullif(trim(e.provider_name), '') is not null \
+"select coalesce(d.collected_at, d.reported_at)::date, d.provider_name from document d \
+where d.profile_id = $1 and d.status = 'active' and nullif(trim(d.provider_name), '') is not null \
+"date": iso(day), "provider": provider, "src": [src], "letter": letter,
+("provider", f("provider")),
+
+== ownhealth-rules/src/glance.rs
+-- marker keys of the rule pack, never an unmapped name@lab group
+"alias_group": m.key,
+"alias_group": m.key,
+.map(|i| pack.name(str_of(i, "group").unwrap_or_default(), lang))
+"title": pack.name(str_of(n, "group").unwrap_or_default(), lang),
+-- a wearable source name and day, or the label from around.labels, which goes through issuer::src_labels
+"src_label": label,
+"src_label": around.labels.get(&p.src).cloned().flatten(),
+-- the lab item kind, or a genome finding's own label
+"kind": "lab",
+"kind": "lab",
+"label": format!("{} {}", f.gene.as_deref().unwrap_or("None"), crate::phenotype::short(f.phenotype.as_deref(), lang)),
+
+== ownhealth-rules/src/lib.rs
+-- a finding's group of the rule pack
+let group = f.get("group").and_then(Value::as_str).unwrap_or_default();
+
+== ownhealth-rules/src/next_draw.rs
+-- the lab area of a due item
+if it["area"] != "lab" || group.is_empty() {
+
+== ownhealth-rules/src/prevention.rs
+-- groups and areas of the rule pack
+alias_groups: strings(g.get("alias_groups")),
+let group = n.get("group").and_then(Value::as_str).filter(|group| !group.is_empty());
+"key": key, "rule": rule, "area": "lab", "kind": "never_measured",
+item["group"] = json!(group);
+let group = s.get("group").map(text).unwrap_or_default();
+"key": format!("stale:{rule}:{group}"), "rule": rule, "area": "lab", "kind": "recency",
+"status": "overdue", "group": group,
+let group = it.get("group").map(text).unwrap_or_default();
+.filter(|i| i["area"] != "lab" && i["area"] != "document" && visible(i, scopes))
+
+== ownhealth-rules/src/rendering.rs
+-- group_name goes through GroupsShown::group_shown, built by groups_of through issuer::shown_groups
+"name": group_name(s(p, "group").unwrap_or_default()),
+group_name(s(c, "group").unwrap_or_default()),
+.filter_map(|m| s(m, "group"))
+-- flag, stale and never-measured groups are marker keys of the rule pack
+let group = s(f, "group").unwrap_or_default();
+let name = pack.name(s(st, "group").unwrap_or_default(), lang);
+let name = pack.name(s(n, "group").unwrap_or_default(), lang);
+
+== ownhealth-rules/src/summary.rs
+-- the summary's lab area
+const DUE_AREAS: [&str; 3] = ["screening", "vaccine", "lab"];
+-- marker groups of the rule pack
+"group": group,
+if let Some(g) = str_of(b, "group") {
+-- the source label and lab are read here and shown through issuer::src_label_shown and DocIssuer::shown
+"select s.id, s.kind, s.label, s.page_no, d.provider_name, d.collected_at, s.created_at, d.doc_type, \
+-- a cited record's own name
+.map(|(_, _, _, what, id)| json!({"src": id, "label": what}))
+

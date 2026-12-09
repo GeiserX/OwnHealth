@@ -1170,17 +1170,59 @@ pub async fn supersede(
     };
     lifecycle::mark_superseded(&mut tx, TABLE, old_id, Some(reason)).await?;
     let committed = add(&mut tx, new, src, accepted_by, Some(old_id), linked).await?;
-    sqlx::query(
-        "insert into family_member_document (family_member_id, document_id)
-         select $2, document_id from family_member_document where family_member_id = $1",
-    )
-    .bind(old_id)
-    .bind(committed.id)
-    .execute(&mut *tx)
-    .await?;
+    carry_documents(&mut tx, old_id, committed.id).await?;
     repoint_edges_for_member(&mut tx, new.profile_id, old_id, committed.id, reason).await?;
     tx.commit().await?;
     Ok(committed)
+}
+
+/// A new version of a relative keeps the profile documents attached to the version it replaces,
+/// whether it stays local (a correction) or becomes this profile's link to a shared ancestor (a
+/// promotion). The links stay on this profile's rows, so no other profile sees them. A document
+/// since moved to another profile stays behind: its old link no longer shows anywhere.
+async fn carry_documents(conn: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
+    sqlx::query(
+        "insert into family_member_document (family_member_id, document_id)
+         select $2, l.document_id from family_member_document l
+         join family_member m on m.id = l.family_member_id
+         join document d on d.id = l.document_id and d.profile_id = m.profile_id
+         where l.family_member_id = $1",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The documents among `ids` attached to member `member_id` as profile documents (not shared
+/// evidence). A shared link can hold these after a promotion.
+pub async fn attached_documents(conn: &mut PgConnection, member_id: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "select document_id from family_member_document where family_member_id = $1 and document_id = any($2)
+         order by document_id",
+    )
+    .bind(member_id)
+    .bind(ids)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// The documents among `ids` that a detach on member `member_id` removes as this link's own profile
+/// documents: attached to it and openable by the caller. Any other id is taken as shared evidence,
+/// so a hidden attached document is refused exactly like one that is not attached or does not exist.
+pub async fn own_attached_documents(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    member_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    let attached = attached_documents(&mut *conn, member_id, ids).await?;
+    let open = crate::documents::files_open(conn, perm, &attached).await?;
+    Ok(attached.into_iter().filter(|id| open.contains(id)).collect())
 }
 
 /// Withdraw a relative (entered in error, removed by a person). Reason required; nothing is deleted.
@@ -1326,7 +1368,7 @@ pub async fn list(conn: &mut PgConnection, profile_id: Uuid, include_sensitive: 
 }
 
 /// A document's label is shown only on the same terms as its file.
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct FamilyDocument {
     pub id: Uuid,
     pub filename: Option<String>,
