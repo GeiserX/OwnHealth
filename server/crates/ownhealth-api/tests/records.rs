@@ -6835,15 +6835,18 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
     Ok(())
 }
 
-/// The parts of the stored resource a reader takes the row's judgment from must say what the row
-/// says: its interpretation, and no unit on the endpoints of a range whose basis has none.
+/// The stored resource is the one its row derives (`fhir::rederived_observation`), so the parts a
+/// reader takes the row's judgment from say what the row says: its interpretation, and no unit on
+/// the endpoints of a range whose basis has none.
 fn fixpoint_fhir_failure(row: &ownhealth_core::observations::Observation) -> Option<String> {
+    // the stored resource is the one its row derives: every judged part built from the columns
+    let derived = ownhealth_core::fhir::rederived_observation(row);
+    if derived != row.fhir {
+        return Some(format!("stored fhir {} is not the row's {derived}", row.fhir));
+    }
     let flag = row.fhir["interpretation"][0]["coding"][0]["code"].as_str();
     if flag != row.interpretation.as_deref() {
-        return Some(format!(
-            "fhir interpretation {flag:?}, row {:?}",
-            row.interpretation
-        ));
+        return Some(format!("fhir interpretation {flag:?}, row {:?}", row.interpretation));
     }
     if row.basis().is_some_and(|b| b.unit.is_none()) {
         let range = &row.fhir["referenceRange"][0];
@@ -7068,7 +7071,8 @@ async fn current_by_name(a: &App, name: &str) -> anyhow::Result<ownhealth_core::
 #[tokio::test]
 async fn an_edited_fhir_flag_is_exported_as_the_flag_the_row_stores() -> R {
     // CodeRabbit round 4: a FHIR candidate whose flag a reviewer tried to edit to H; the judge
-    // stores N (15 against 10-20), and the resource the export reads says N too
+    // stores N (15 against 10-20), and the resource the export reads says N too (round 6: the
+    // stored resource is built from the row)
     ownhealth_normalize::register();
     let a = app().await?;
     let pid = a.family.profile("alex");
@@ -7120,11 +7124,12 @@ async fn an_edited_fhir_flag_is_exported_as_the_flag_the_row_stores() -> R {
         .flat_map(|cc| cc["coding"].as_array().into_iter().flatten())
         .filter_map(|c| c["code"].as_str())
         .collect();
-    // the resource keeps what the source sent (no flag), never the refused H
+    // the stored resource says the row's flag, never the refused H; the resource as sent keeps no flag
+    assert_eq!(codes, ["N"], "the exported resource says the row's flag: {}", row.fhir);
     assert!(
-        codes.is_empty(),
-        "the exported resource is the one received: {}",
-        row.fhir
+        row.source_resource().get("interpretation").is_none(),
+        "the resource as sent: {}",
+        row.source_resource()
     );
     Ok(())
 }
