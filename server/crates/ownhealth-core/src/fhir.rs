@@ -115,14 +115,21 @@ pub fn observation_with_date(
             .unwrap_or(&o.printed_value);
         value.push(("valueString", s(Some(text))));
     }
+    // stored bounds are in the unit their basis names (received bounds kept through a unit
+    // correction stay in their own unit); a basis in the value's unit, or none, exports the value's
+    // display unit
+    let bounds_unit = match o.ref_basis.as_ref().and_then(|b| b.unit.as_deref()) {
+        Some(b) if Some(b) != o.unit_ucum.as_deref() => Some(b),
+        _ => unit,
+    };
     let reference = drop_none(vec![
         (
             "low",
-            drop_none(vec![("value", num(o.ref_low.as_ref())), ("unit", s(unit))]),
+            drop_none(vec![("value", num(o.ref_low.as_ref())), ("unit", s(bounds_unit))]),
         ),
         (
             "high",
-            drop_none(vec![("value", num(o.ref_high.as_ref())), ("unit", s(unit))]),
+            drop_none(vec![("value", num(o.ref_high.as_ref())), ("unit", s(bounds_unit))]),
         ),
         ("text", s(o.printed_ref_range.as_deref())),
     ]);

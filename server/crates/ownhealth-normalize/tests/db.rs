@@ -1743,13 +1743,13 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
     let prev_back_18 = get_observation(&mut tx, back_18.id).await?.expect("row back at 18");
     let printed_basis = read_basis(BoundsSource::Printed, Some("mg/dL"), "es");
     let received_basis = read_basis(BoundsSource::Received, Some("mg/dL"), "es");
-    let res_again = resolve_stored_range(&RangeInput::stored(&prev_back_18, &printed_basis), &aged(17))?;
+    let res_again = resolve_stored_range(&RangeInput::stored(&prev_back_18, &printed_basis, None), &aged(17))?;
     assert_eq!(res_again.ref_high(), Some(Decimal::from(170)), "no one-way ratchet");
     assert_eq!(res_again.ref_applies(), Some(json!({"age_min": 0, "age_max": 17})));
 
     // Negative controls: FHIR received bounds never re-pick; a row with no bounds never gains
     // bounds, and a printed one is judged by the band its printed range gives.
-    let res_fhir = resolve_stored_range(&RangeInput::stored(&prev_back_18, &received_basis), &aged(17))?;
+    let res_fhir = resolve_stored_range(&RangeInput::stored(&prev_back_18, &received_basis, None), &aged(17))?;
     assert_eq!(
         res_fhir.ref_high(),
         Some(Decimal::from(200)),
@@ -1761,10 +1761,10 @@ async fn unlabelled_band_repicks_in_both_directions() -> R {
     no_bounds.ref_low = None;
     no_bounds.ref_high = None;
     no_bounds.ref_applies = None;
-    let res_none = resolve_stored_range(&RangeInput::stored(&no_bounds, &received_basis), &aged(17))?;
+    let res_none = resolve_stored_range(&RangeInput::stored(&no_bounds, &received_basis, None), &aged(17))?;
     assert_eq!(res_none.ref_low(), None);
     assert_eq!(res_none.ref_high(), None);
-    let res_printed = resolve_stored_range(&RangeInput::stored(&no_bounds, &printed_basis), &aged(17))?;
+    let res_printed = resolve_stored_range(&RangeInput::stored(&no_bounds, &printed_basis, None), &aged(17))?;
     assert_eq!(res_printed.ref_high(), None, "never gains a bound");
     assert_eq!(res_printed.range().and_then(|r| r.high), Some(Decimal::from(170)));
     Ok(())
@@ -2146,7 +2146,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
 
     // At 18 the picked band is the text-only Adults: Negative, which cannot judge the number 50:
     // the stored numeric bound 40 is kept and is also the range that judges the value.
-    let at_18 = resolve_stored_range(&RangeInput::stored(&row, &printed), &aged(18))?;
+    let at_18 = resolve_stored_range(&RangeInput::stored(&row, &printed, None), &aged(18))?;
     assert!(matches!(
         at_18.outcome(),
         ownhealth_normalize::RangeOutcome::KeptStored(_)
@@ -2215,7 +2215,7 @@ async fn date_correction_to_non_numeric_band_keeps_stored_numeric_bounds() -> R 
     row.ref_low = at_18.ref_low();
     row.ref_high = at_18.ref_high();
     row.ref_applies = at_18.ref_applies();
-    let back_17 = resolve_stored_range(&RangeInput::stored(&row, &printed), &aged(17))?;
+    let back_17 = resolve_stored_range(&RangeInput::stored(&row, &printed, None), &aged(17))?;
     assert_eq!(back_17.range().and_then(|r| r.high), Some(Decimal::from(40)));
     assert_eq!(back_17.ref_high(), Some(Decimal::from(40)));
     assert_eq!(back_17.ref_applies(), Some(json!({"age_max": 17})));
@@ -2454,7 +2454,7 @@ async fn a_cleared_unit_reads_the_range_again_never_on_another_scale() -> R {
     stored.printed_unit = None;
     stored.ref_high = cleared.ref_high();
     stored.ref_applies = cleared.ref_applies();
-    let again = resolve_stored_range(&RangeInput::stored(&stored, cleared.basis()), &aged(18))?;
+    let again = resolve_stored_range(&RangeInput::stored(&stored, cleared.basis(), None), &aged(18))?;
     assert_eq!(again.ref_high(), cleared.ref_high());
     assert_eq!(again.basis(), cleared.basis());
     let restored = resolve_stored_range(

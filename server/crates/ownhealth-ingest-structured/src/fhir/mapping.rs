@@ -16,6 +16,7 @@ use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::records::{
     AllergyIn, Common, ConditionIn, ImmunizationIn, MedCode, MedicationIn, ProcedureIn, RecordIn, VisitIn,
 };
+use ownhealth_normalize as normalize;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -583,7 +584,9 @@ pub struct SentRange {
     pub text: Option<String>,
     pub low: Option<Decimal>,
     pub high: Option<Decimal>,
-    /// The unit sent with the bounds.
+    /// The unit of the bounds as the scale rule reads it (`normalize::units::unit_of` of each
+    /// endpoint's UCUM code and display unit). The two endpoints share it: a pair on two scales is
+    /// sent no numeric bounds here (they stay in the stored resource).
     pub unit: Option<String>,
     /// What the range applies to, as `ref_applies` keys (`sex`, `age_min`, `age_max` in years);
     /// empty for everyone. None when it applies to something the importer cannot read (an
@@ -593,9 +596,17 @@ pub struct SentRange {
     pub normal: bool,
 }
 
+/// The unit of a range endpoint: its UCUM code when `system` is UCUM, else its display unit
+/// (`unit`, else `code`), as `normalize::units::unit_of` reads them.
 fn quantity_unit(q: Option<&Value>) -> Option<String> {
-    q.and_then(|q| get_truthy(Some(q), "unit").or_else(|| get_truthy(Some(q), "code")))
-        .map(text_of)
+    let q = q?;
+    let code = (q.get("system").and_then(Value::as_str) == Some(UCUM))
+        .then(|| get_truthy(Some(q), "code").map(text_of))
+        .flatten();
+    let display = get_truthy(Some(q), "unit")
+        .or_else(|| get_truthy(Some(q), "code"))
+        .map(text_of);
+    normalize::units::unit_of(code.as_deref(), display.as_deref())
 }
 
 fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
@@ -604,7 +615,8 @@ fn sent_applies(rr: &Value) -> Option<serde_json::Map<String, Value>> {
         for (end, key) in [("low", "age_min"), ("high", "age_max")] {
             // an age the importer cannot read (an unknown unit) makes the range one it cannot pick
             if let Some(q) = age.get(end).filter(|q| truthy(Some(q))) {
-                applies.insert(key.into(), serde_json::json!(years_f64(Some(q))?));
+                let (key, n) = age_bound(key, q)?;
+                applies.insert(key, serde_json::json!(n));
             }
         }
     }
@@ -634,8 +646,22 @@ fn ref_ranges(src: &Value) -> Vec<SentRange> {
         .iter()
         .filter(|r| truthy(Some(r)))
         .map(|rr| {
-            let low = py::dec(rr.get("low").and_then(|l| l.get("value")));
-            let high = py::dec(rr.get("high").and_then(|h| h.get("value")));
+            let low_unit = quantity_unit(rr.get("low").filter(|q| truthy(Some(q))));
+            let high_unit = quantity_unit(rr.get("high").filter(|q| truthy(Some(q))));
+            // endpoints on two scales (70 mg/dL and 5.6 mmol/L) are no range of one scale: no
+            // numeric bounds are read from them
+            let one_scale = match (&low_unit, &high_unit) {
+                (Some(l), Some(h)) => normalize::units::same_scale(Some(l), Some(h)),
+                _ => true,
+            };
+            let (low, high) = if one_scale {
+                (
+                    py::dec(rr.get("low").and_then(|l| l.get("value"))),
+                    py::dec(rr.get("high").and_then(|h| h.get("value"))),
+                )
+            } else {
+                (None, None)
+            };
             let mut text = get_truthy(Some(rr), "text").map(text_of);
             if text.is_none() {
                 text = match (&low, &high) {
@@ -645,8 +671,7 @@ fn ref_ranges(src: &Value) -> Vec<SentRange> {
                     (None, None) => None,
                 };
             }
-            let unit = quantity_unit(rr.get("low").filter(|q| truthy(Some(q))))
-                .or_else(|| quantity_unit(rr.get("high").filter(|q| truthy(Some(q)))));
+            let unit = if one_scale { low_unit.or(high_unit) } else { None };
             let normal = rr.get("type").filter(|t| truthy(Some(t))).is_none_or(|t| {
                 list(Some(t), "coding")
                     .iter()
@@ -1223,6 +1248,26 @@ fn age_years(v: Option<&Value>) -> Option<(f64, bool)> {
         _ => return None,
     };
     (0.0..=130.0).contains(&years).then_some((years, in_years))
+}
+
+/// One end of a range's `age`, as a `ref_applies` key with the precision it is compared at: whole
+/// years as `age_min`/`age_max`, months as `age_min_months`/`age_max_months`, anything smaller as
+/// `age_min_days`/`age_max_days` (`normalize::pick_range_at`). None for an age it cannot read.
+fn age_bound(key: &str, q: &Value) -> Option<(String, f64)> {
+    let (years, in_years) = age_years(Some(q))?;
+    let n = q.get("value")?.as_f64()?;
+    let unit = q
+        .get("code")
+        .or_else(|| q.get("unit"))
+        .and_then(Value::as_str)
+        .unwrap_or("a");
+    Some(if in_years && n.fract() == 0.0 {
+        (key.to_string(), n)
+    } else if matches!(unit, "mo" | "month" | "months") || (in_years && (n * 12.0).fract() == 0.0) {
+        (format!("{key}_months"), if in_years { n * 12.0 } else { n })
+    } else {
+        (format!("{key}_days"), years * 365.25)
+    })
 }
 
 fn years_f64(v: Option<&Value>) -> Option<f64> {

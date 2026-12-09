@@ -492,14 +492,246 @@ impl<'a> CommitOptions<'a> {
     }
 }
 
+/// What a reviewer changed on an accept, as the judge reads it: which inputs of the range and the
+/// unit are new. A row with nothing edited is judged on the basis it carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Edited {
+    /// The value's unit changed: its display unit, its UCUM code or both.
+    pub unit: bool,
+    /// The UCUM code the reviewer gave for the value, when they gave one.
+    pub ucum: Option<String>,
+    /// The printed range text changed (re-read as printed).
+    pub range: bool,
+    /// Numeric bounds were typed (stored as a typed range).
+    pub bounds: bool,
+}
+
+/// The columns of a lab row a reviewer may change when accepting it from the review queue or as an
+/// amended report: the value, its unit and UCUM code, the date and its offset, the printed range
+/// and typed bounds, the name and the analyte identity. Nothing else can be set: an unknown key,
+/// a derived or internal column (`ref_basis`, `ref_applies`, `interpretation`, `fhir`, `src`,
+/// ...) is refused with [`Error::BadRequest`]. Every accept applies it with [`ObservationEdit::apply`]
+/// and runs the result through [`judged`], the path a correction takes.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationEdit {
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_value: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::decimal")]
+    value_num: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    value_cmp: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    value_text: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    value_code: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_unit: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    unit_ucum: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_ref_range: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::decimal")]
+    ref_low: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "edit::decimal")]
+    ref_high: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    printed_flag: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    effective_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    loinc: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    alias_group: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    method: Option<Option<String>>,
+    #[serde(default, deserialize_with = "edit::text")]
+    specimen: Option<Option<String>>,
+}
+
+/// Deserializers that tell a key left out (`None`) from a key set to null (`Some(None)`).
+mod edit {
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer};
+
+    pub fn text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+        Option::<String>::deserialize(d).map(Some)
+    }
+
+    pub fn decimal<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Decimal>>, D::Error> {
+        crate::pyjson::opt_decimal::deserialize(d).map(Some)
+    }
+}
+
+/// One edited column: the new value when it differs from the one the item carries.
+fn changed<T: PartialEq + Clone>(edit: &Option<Option<T>>, current: &Option<T>) -> Option<Option<T>> {
+    edit.as_ref().filter(|new| *new != current).cloned()
+}
+
+/// A text column that cannot be cleared.
+fn required(name: &str, edit: &Option<Option<String>>, current: &str) -> Result<Option<String>> {
+    match edit {
+        None => Ok(None),
+        Some(None) => Err(Error::Invalid(format!("{name} cannot be empty."))),
+        Some(Some(v)) if v.trim().is_empty() => Err(Error::Invalid(format!("{name} cannot be empty."))),
+        Some(Some(v)) => Ok((v != current).then(|| v.clone())),
+    }
+}
+
+impl ObservationEdit {
+    /// Read an accept's `edits`. A key outside the struct is refused (HTTP 400).
+    pub fn from_json(edits: Option<&Value>) -> Result<ObservationEdit> {
+        match edits {
+            None | Some(Value::Null) => Ok(ObservationEdit::default()),
+            Some(v @ Value::Object(_)) => {
+                serde_json::from_value(v.clone()).map_err(|e| Error::BadRequest(e.to_string()))
+            }
+            Some(_) => Err(Error::BadRequest("edits must be an object".into())),
+        }
+    }
+
+    /// `obs` with the edits applied, the columns that changed (by name, as the FHIR resource is
+    /// rebuilt from them), and what the judge reads again. `precision` is the precision the row is
+    /// stored with: the same instant written at another offset is no edit of a date-only row, and
+    /// is an edit of an exact one (its offset decides its date).
+    ///
+    /// A UCUM code given without a display unit is the value's unit: it is stored as the display
+    /// unit too, so the row and rederive read one unit. Bounds typed by the reviewer are a typed
+    /// range; bounds out of order, or on a text value, are refused as on the form.
+    pub fn apply(
+        &self,
+        mut obs: ObservationIn,
+        precision: EffectivePrecision,
+    ) -> Result<(ObservationIn, std::collections::BTreeSet<String>, Edited)> {
+        let mut columns = std::collections::BTreeSet::new();
+        let mut mark = |c: &str| {
+            columns.insert(c.to_string());
+        };
+        if let Some(v) = required("printed_name", &self.printed_name, &obs.printed_name)? {
+            obs.printed_name = v;
+            mark("printed_name");
+        }
+        if let Some(v) = required("printed_value", &self.printed_value, &obs.printed_value)? {
+            obs.printed_value = v;
+            mark("printed_value");
+        }
+        macro_rules! column {
+            ($field:ident) => {
+                if let Some(v) = changed(&self.$field, &obs.$field) {
+                    obs.$field = v;
+                    mark(stringify!($field));
+                }
+            };
+        }
+        column!(value_num);
+        column!(value_cmp);
+        column!(value_text);
+        column!(value_code);
+        column!(printed_flag);
+        column!(loinc);
+        column!(method);
+        column!(specimen);
+        if let Some(v) = required("alias_group", &self.alias_group, &obs.alias_group)? {
+            obs.alias_group = v;
+            mark("alias_group");
+        }
+        if let Some(c) = &obs.value_cmp
+            && !COMPARATORS.contains(&c.as_str())
+        {
+            return Err(Error::Invalid(format!("value_cmp: unknown value {c:?}")));
+        }
+        // the date: the same instant is no edit, except an exact row's new offset
+        if let Some(edit) = &self.effective_at {
+            let text = edit
+                .as_deref()
+                .ok_or_else(|| Error::Invalid("effective_at cannot be empty.".into()))?;
+            let at = pyjson::parse_datetime(text).map_err(|e| Error::Invalid(format!("effective_at: {e}")))?;
+            let same = match precision {
+                EffectivePrecision::Exact => at == obs.effective_at && at.offset() == obs.effective_at.offset(),
+                EffectivePrecision::Date | EffectivePrecision::Unspecified => at == obs.effective_at,
+            };
+            if !same {
+                obs.effective_at = at;
+                mark("effective_at");
+            }
+        }
+        // the unit: a code alone is the value's unit, so the display follows it
+        let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
+        let display = changed(&self.printed_unit, &obs.printed_unit);
+        let mut edited = Edited::default();
+        if ucum.is_some() || display.is_some() {
+            edited.unit = true;
+            edited.ucum = ucum.clone().flatten();
+            obs.printed_unit = match (display, &ucum) {
+                (Some(d), _) => d,
+                (None, Some(code)) => code.clone(),
+                (None, None) => obs.printed_unit,
+            };
+            obs.unit_ucum = edited.ucum.clone();
+            mark("printed_unit");
+            mark("unit_ucum");
+        }
+        // the range: typed bounds are a typed range, a new text is read as printed
+        let range = changed(&self.printed_ref_range, &obs.printed_ref_range);
+        let low = changed(&self.ref_low, &obs.ref_low);
+        let high = changed(&self.ref_high, &obs.ref_high);
+        if low.is_some() || high.is_some() {
+            obs.ref_low = low.unwrap_or(obs.ref_low);
+            obs.ref_high = high.unwrap_or(obs.ref_high);
+            if let (Some(lo), Some(hi)) = (obs.ref_low, obs.ref_high)
+                && lo >= hi
+            {
+                return Err(Error::Invalid("Reference low is not lower than reference high.".into()));
+            }
+            if obs.value_num.is_none() && (obs.ref_low.is_some() || obs.ref_high.is_some()) {
+                return Err(Error::Invalid(
+                    "Numeric reference bounds require a numeric value.".into(),
+                ));
+            }
+            let written = match (obs.ref_low, obs.ref_high) {
+                (Some(lo), Some(hi)) => Some(format!("{lo} - {hi}")),
+                (None, Some(hi)) => Some(format!("≤ {hi}")),
+                (Some(lo), None) => Some(format!("≥ {lo}")),
+                (None, None) => None,
+            };
+            obs.printed_ref_range = match range {
+                Some(text) => text,
+                None => written,
+            };
+            edited.bounds = true;
+            mark("ref_low");
+            mark("ref_high");
+            mark("printed_ref_range");
+        } else if let Some(text) = range {
+            obs.printed_ref_range = text;
+            edited.range = true;
+            mark("printed_ref_range");
+        }
+        if edited.range || edited.bounds {
+            // a range read now: the bounds and applicability of the old reading go
+            if !edited.bounds {
+                obs.ref_low = None;
+                obs.ref_high = None;
+            }
+            obs.ref_applies = None;
+            obs.ref_basis = None;
+        }
+        Ok((obs, columns, edited))
+    }
+}
+
 /// Lane A's judge (see [`register_judge`]): the lab row as it will be stored with `timing`, with the
 /// reference range, flag and [`RefBasis`] rederive would give it. `received` marks a row from a
-/// structured source, for a row that carries no basis yet.
+/// structured source, for a row that carries no basis yet; `edited` says which of its inputs a
+/// reviewer changed, so they are read again.
 pub type Judge = for<'c> fn(
     &'c mut PgConnection,
     ObservationIn,
     EffectiveTiming,
     bool,
+    &'c Edited,
 ) -> futures::future::BoxFuture<'c, Result<ObservationIn>>;
 
 static JUDGE: std::sync::RwLock<Option<Judge>> = std::sync::RwLock::new(None);
@@ -521,46 +753,13 @@ pub async fn judged(
     obs: ObservationIn,
     timing: EffectiveTiming,
     received: bool,
+    edited: &Edited,
 ) -> Result<ObservationIn> {
     let judge = JUDGE.read().ok().and_then(|j| *j);
     match judge {
-        Some(judge) if obs.category == "laboratory" => judge(conn, obs, timing, received).await,
+        Some(judge) if obs.category == "laboratory" => judge(conn, obs, timing, received, edited).await,
         _ => Ok(obs),
     }
-}
-
-/// `obs` with the bounds a reviewer typed on an accept stored as a typed range, as hand entry stores
-/// typed bounds: the range text is written from them (`lo - hi`, `≤ hi`, `≥ lo`) and read on a typed
-/// basis, which reads the same in every unit. A no-op unless `edited` names a bound and not the
-/// range text. Bounds out of order, or on a text value, are refused, as on the form.
-pub fn typed_bounds(mut obs: ObservationIn, edited: &std::collections::BTreeSet<String>) -> Result<ObservationIn> {
-    let bounds = edited.contains("ref_low") || edited.contains("ref_high");
-    if !bounds || edited.contains("printed_ref_range") {
-        return Ok(obs);
-    }
-    if let (Some(lo), Some(hi)) = (obs.ref_low, obs.ref_high)
-        && lo >= hi
-    {
-        return Err(Error::Invalid("Reference low is not lower than reference high.".into()));
-    }
-    if obs.value_num.is_none() && (obs.ref_low.is_some() || obs.ref_high.is_some()) {
-        return Err(Error::Invalid(
-            "Numeric reference bounds require a numeric value.".into(),
-        ));
-    }
-    obs.printed_ref_range = match (obs.ref_low, obs.ref_high) {
-        (Some(lo), Some(hi)) => Some(format!("{lo} - {hi}")),
-        (None, Some(hi)) => Some(format!("≤ {hi}")),
-        (Some(lo), None) => Some(format!("≥ {lo}")),
-        (None, None) => None,
-    };
-    obs.ref_applies = None;
-    obs.ref_basis = Some(RefBasis {
-        source: BoundsSource::Typed,
-        unit: obs.printed_unit.clone(),
-        lang: "en".into(),
-    });
-    Ok(obs)
 }
 
 /// Insert one observation with its provenance. Use `supersede_observation` for corrections.

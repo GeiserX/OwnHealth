@@ -1203,21 +1203,14 @@ pub(crate) async fn accept_amended(
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
     let p = &item.payload;
-    let obs = ObservationIn::from_json(merge(&p["observation"], edits))?;
-    // bounds the reviewer typed are a typed range, as on the form
-    let edited: BTreeSet<String> = edits
-        .and_then(Value::as_object)
-        .map(|m| {
-            m.iter()
-                .filter(|(k, v)| p["observation"].get(k.as_str()) != Some(*v))
-                .map(|(k, _)| k.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    let obs = ownhealth_core::observations::typed_bounds(obs, &edited)?;
-    // judged again on the date and value it is stored with, edits included, as rederive judges it
+    // a reviewer changes only the columns `ObservationEdit` lists, then the row is judged again on
+    // the date and value it is stored with, as every correction and rederive judge it
+    let edit = ownhealth_core::observations::ObservationEdit::from_json(edits)?;
+    let obs = ObservationIn::from_json(p["observation"].clone())?;
+    let precision = ownhealth_core::observations::EffectivePrecision::Unspecified;
+    let (obs, _, reread) = edit.apply(obs, precision)?;
     let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
-    let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, false).await?;
+    let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, false, &reread).await?;
     let src_v = merge(
         &p["src"],
         Some(&json!({"actor_kind": "user", "actor_id": user_id.to_string()})),

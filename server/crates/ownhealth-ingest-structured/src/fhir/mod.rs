@@ -1259,6 +1259,7 @@ impl Run<'_> {
             ref_low: sent.low,
             ref_high: sent.high,
             printed_unit: row.printed_unit.clone(),
+            value_ucum: received_ucum.clone(),
             bounds_unit: sent.unit.clone(),
             ref_applies: sent.applies.clone().filter(|a| !a.is_empty()).map(Value::Object),
         };
@@ -1856,7 +1857,8 @@ fn sent_range(row: &mapping::ObsRow, ctx: &normalize::JudgingContext) -> mapping
             text_code: None,
         })
         .collect();
-    normalize::pick_range(&bands, ctx.sex(), ctx.age())
+    // placed by the age at the precision each range gives its ages in (years, months or days)
+    normalize::pick_range_at(&bands, ctx.sex(), ctx.age_at_precision())
         .and_then(|picked| bands.iter().position(|b| std::ptr::eq(b, picked)))
         .map_or_else(mapping::SentRange::default, |i| candidates[i].clone())
 }

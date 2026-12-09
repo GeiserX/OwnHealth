@@ -330,7 +330,7 @@ pub async fn prepare_manual_observation(
     };
     let (basis, resolved, printed_range) = if let Some(text) = typed_range {
         let basis = normalize::read_basis(normalize::BoundsSource::Typed, unit, &lang);
-        let typed = normalize::RangeInput::fresh(Some(&text), value_num, unit, &basis);
+        let typed = normalize::RangeInput::fresh(Some(&text), value_num, None, unit, &basis);
         let resolved = normalize::resolve_stored_range(&typed, &ctx)?;
         (basis, Some(resolved), Some(text))
     } else if let Some(prev) = input.previous {

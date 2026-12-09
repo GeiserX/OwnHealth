@@ -45,9 +45,9 @@ pub mod units;
 
 pub use store::{
     AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, add_alias, age_at,
-    has_fhir_bounds, known_sex, normalize_correction, normalize_pdf_row, normalize_received_row, normalize_row,
+    has_fhir_bounds, judge, known_sex, normalize_correction, normalize_pdf_row, normalize_received_row, normalize_row,
     range_language, read_basis, rederive, register, report_provider, resolve_stored_range, resource_language,
-    stored_basis,
+    source_ucum, stored_basis,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
@@ -189,11 +189,14 @@ pub struct Received {
     pub value_code: Option<String>,
     pub ref_low: Option<Decimal>,
     pub ref_high: Option<Decimal>,
-    /// The unit the row stores as printed: its range is read in it, as corrections and rederive
-    /// read it.
+    /// The unit the row stores as printed (the display unit the source sent).
     pub printed_unit: Option<String>,
-    /// The unit the source sent with the numeric bounds, when it sent one: the bounds are on that
-    /// scale, and judge only a value on the same scale.
+    /// The UCUM code the source sent with the value, when it sent one: the value is on its scale
+    /// ([`units::unit_of`]), as rederive reads it from the stored resource.
+    pub value_ucum: Option<String>,
+    /// The unit the source sent with the numeric bounds ([`units::unit_of`] of the endpoints, which
+    /// share one scale), when it sent one: the bounds are on that scale, and judge only a value on
+    /// the same scale.
     pub bounds_unit: Option<String>,
     /// The sex and age the sent range applies to, when the source sent several ranges and one was
     /// picked for this row by them.
@@ -314,22 +317,31 @@ pub fn pick_range<'r>(ranges: &'r [RefRange], sex: Option<&str>, age_years: Opti
     text::pick_range(ranges, sex, age_years)
 }
 
+/// [`pick_range`] with the age at every precision (a FHIR band given in months or days).
+pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<&Age>) -> Option<&'r RefRange> {
+    text::pick_range_at(ranges, sex, age)
+}
+
 /// True when a row's stored bounds can judge its value: in order, and on the scale of the value's
 /// unit by the scale rule of [`resolve_stored_range`] (a row stored before migration 1394 has no
-/// basis and is read as before). Received bounds of another scale stay stored, but the trend view
-/// and the rules engine neither draw them on the value's axis nor count them as an assessment.
+/// basis and is read as before). The value's unit is read as every writer reads it
+/// ([`units::unit_of`] of the code its source sent, [`source_ucum`], and its display unit).
+/// Received bounds of another scale stay stored, but the trend view and the rules engine neither
+/// draw them on the value's axis nor count them as an assessment.
 pub fn bounds_judge(
     low: Option<Decimal>,
     high: Option<Decimal>,
     basis: Option<&RefBasis>,
-    value_unit: Option<&str>,
+    value_ucum: Option<&str>,
+    value_display: Option<&str>,
 ) -> bool {
     if let (Some(l), Some(h)) = (low, high)
         && l >= h
     {
         return false;
     }
-    basis.is_none_or(|b| units::same_scale(b.unit.as_deref(), value_unit))
+    let value_unit = units::unit_of(value_ucum, value_display);
+    basis.is_none_or(|b| units::same_scale(b.unit.as_deref(), value_unit.as_deref()))
 }
 
 /// HL7 ObservationInterpretation from the printed range only: L, N, H, A. None without a range.
@@ -343,8 +355,8 @@ pub fn interpret(
 }
 
 pub use text::{
-    ParsedTitre, interpret_titre, is_meaningful_text, normalize_comparator, parse_manual_decimal, parse_manual_range,
-    parse_titre,
+    AGE_KEYS, Age, ParsedTitre, interpret_titre, is_meaningful_text, normalize_comparator, parse_manual_decimal,
+    parse_manual_range, parse_titre,
 };
 
 // ----------------------------------------------------------------- resolution ----

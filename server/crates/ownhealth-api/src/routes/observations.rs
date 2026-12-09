@@ -265,6 +265,24 @@ impl Shown {
 }
 
 /// The documents rows were read from, once each.
+/// The ids of the sources of `rows` that are FHIR imports.
+async fn fhir_import_srcs(conn: &mut PgConnection, rows: &[Observation]) -> ApiResult<BTreeSet<String>> {
+    let ids: Vec<String> = rows
+        .iter()
+        .map(|r| r.src_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let found: Vec<(String,)> = sqlx::query_as("select id from src where kind = 'fhir_import' and id = any($1)")
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(found.into_iter().map(|(id,)| id).collect())
+}
+
 fn docs_of<'a>(rows: impl IntoIterator<Item = &'a Observation>) -> Vec<Uuid> {
     rows.into_iter()
         .filter_map(|r| r.document_id)
@@ -897,6 +915,8 @@ async fn trend(
     // issuer is resolved once the points are chosen ([`Shown`])
     let labs = document_issuers(&mut tx, &docs_of(&rows)).await?;
     let labs_before = document_issuers(&mut tx, &docs_of(&before_window)).await?;
+    // a FHIR source's value is in the code it sent; the bounds are checked against that unit
+    let fhir_srcs = fhir_import_srcs(&mut tx, &rows).await?;
     let mut points: Vec<Map<String, Value>> = Vec::new();
     // the row each point was drawn from, in step with `points`
     let mut drawn: Vec<&Observation> = Vec::new();
@@ -989,12 +1009,18 @@ async fn trend(
         }
         let ucum = r.unit_ucum.as_deref();
         // stored bounds that cannot judge the value (another scale, out of order) are not drawn
-        let (ref_low, ref_high) =
-            if normalize::bounds_judge(r.ref_low, r.ref_high, r.basis(), r.printed_unit.as_deref()) {
-                (r.ref_low, r.ref_high)
-            } else {
-                (None, None)
-            };
+        let source = normalize::source_ucum(fhir_srcs.contains(&r.src_id), Some(&r.fhir), r.loinc.as_deref());
+        let (ref_low, ref_high) = if normalize::bounds_judge(
+            r.ref_low,
+            r.ref_high,
+            r.basis(),
+            source.as_deref(),
+            r.printed_unit.as_deref(),
+        ) {
+            (r.ref_low, r.ref_high)
+        } else {
+            (None, None)
+        };
         let (value, lo, hi) = match (target_set, non_empty(ucum)) {
             (Some(t), Some(u)) if u != t => {
                 converted.insert(u.to_string());
