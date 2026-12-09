@@ -271,14 +271,15 @@ async fn pull(
     let profile_id = profile_for(&mut conn, source, cfg, &meta.tags).await?;
     drop(conn);
     let data = client.original(meta.id).await?;
-    let (sha, size) = store_bytes(blobs, BlobOwner::Profile(profile_id), data).await?;
+    // the bytes land under this transaction's write claim, which holds until the rows that name them commit
+    let mut tx = pool.begin().await?;
+    let (sha, size) = store_bytes(&mut tx, blobs, BlobOwner::Profile(profile_id), data).await?;
     let fallback = format!("paperless-{}", meta.id);
     let filename = meta
         .original_file_name
         .as_deref()
         .filter(|f| !f.trim().is_empty())
         .unwrap_or(&fallback);
-    let mut tx = pool.begin().await?;
     let arrived = arrive(
         &mut tx,
         blobs,

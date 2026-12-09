@@ -21,8 +21,10 @@
 //! A backup copies the files after its database snapshot, so a file a row of that snapshot names must
 //! stay until the copy has it. The backup holds the copy lock ([`hold_for_copy`]) from before the
 //! snapshot until its copy ends; every removal of a file that such a row may name takes the other side
-//! of it ([`removal_lock`]), and leaves the file for later while a backup holds it. The same bytes stored twice for one owner are kept once; two profiles that
-//! store the same bytes each get their own sealed copy. A blob is never modified after it lands.
+//! of it with a try ([`claim`], [`claim_folders`]), and leaves the file for later while a backup holds
+//! it. A file is unlinked only under its removal claim, and a writer claims the bytes it lands until
+//! its rows commit ([`claim`]). The same bytes stored twice for one owner are kept once; two profiles
+//! that store the same bytes each get their own sealed copy. A blob is never modified after it lands.
 //! Access control lives on the rows that reference a hash (document, genome_dataset); a hash on its
 //! own grants nothing.
 
@@ -521,17 +523,201 @@ pub async fn end_copy(conn: &mut sqlx::PgConnection) -> Result<(), BlobError> {
     crate::lock_set::end_copy(conn).await.map_err(lock_error)
 }
 
-/// Take the removal side of the copy lock in `conn`'s open transaction, before removing blob files
-/// that a row of a backup's snapshot may still name; it goes when the transaction ends. Removals do
-/// not wait on each other. With `wait`, wait while a backup copies the files (a job); without, answer
-/// false at once while one does, and leave the files for later: the sweep removes a folder whose key
-/// is gone, a retry the rest. A removal of one profile's copy of some bytes takes
-/// [`crate::lock_set::lock_blob_removal`] instead, which also takes the blob lock in the same order.
-pub async fn removal_lock(conn: &mut sqlx::PgConnection, wait: bool) -> Result<bool, BlobError> {
-    crate::lock_set::removal_lock(conn, wait).await.map_err(|e| match e {
-        crate::Error::Db(e) => lock_error(e),
-        other => BlobError::Io(io::Error::other(other.to_string())),
-    })
+/// What a claim of some bytes is for ([`claim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimMode {
+    /// A writer whose rows will name the bytes. Held from before the bytes land or are found
+    /// ([`store_claimed`], [`crate::arrive::arrive`]) until the transaction ends, on the owner's copy
+    /// and on the plain copy. Writers never wait for each other, only for a removal of the same copy.
+    Write,
+    /// `Write`, holding the owner's copy exclusively: an upload that files documents of the bytes keeps
+    /// every other writer of that copy out until it commits (`review_locks::lock_upload_profiles`).
+    WriteAlone,
+    /// A removal of the owner's copy, and of the plain copy when no writer of any owner claims it.
+    /// Never waits for a backup: while one copies the files the answer is [`Claim::BackupCopying`].
+    Remove,
+    /// A removal for a deleted profile, or of a legacy plain file (owner [`BlobOwner::Reference`]). A
+    /// deleted profile has no writer to wait for: a profile's writer holds its row in share mode
+    /// (`Write` above), which the deletion took exclusively. So its copy is unlinked without a claim of
+    /// its own, and the plain copy is claimed as in `Remove`.
+    RemoveForgotten,
+}
+
+/// What [`claim`] holds until the transaction ends.
+#[derive(Debug)]
+pub enum Claim {
+    Write,
+    Remove(Removal),
+    /// A backup copies the files: nothing is held, and the removal runs again after the copy.
+    BackupCopying,
+}
+
+/// The claim of `owner`'s copy of `sha` and of the plain copy, held exclusively, in the transaction that
+/// unlinks them. Only [`claim`] makes one, so a file is unlinked only under its claim
+/// ([`BlobStore::unlink`]).
+#[derive(Debug)]
+pub struct Removal {
+    owner: BlobOwner,
+    sha: String,
+    /// The owner's copy is claimed.
+    owned: bool,
+    /// The plain copy is claimed: no writer of any owner holds it.
+    plain: bool,
+}
+
+impl Removal {
+    /// Whether the plain copy may go: no writer of any owner claims those bytes.
+    pub fn plain(&self) -> bool {
+        self.plain
+    }
+}
+
+/// The one entry point of blob lifetime. A file is unlinked only under an exclusive claim that covers
+/// every path a row may read it from, and every writer whose rows name a file claims it shared from
+/// before the bytes land (or are found) until its transaction commits, so a removal either commits
+/// before the writer looks for the file (the writer lands it again) or waits for the writer and then
+/// sees its rows ([`upload_holders`] runs under the claim).
+///
+/// The keys: the owner's copy is `(owner id, sha)` (a profile's or a pending item's sealed folder; the
+/// lock order's blob step), the plain copy is `sha` alone (`blobs/sha256/..`, read by every owner of a
+/// store that does not seal). A shared claim holds both. An exclusive claim of the owner's copy waits
+/// for its writers; one of the plain copy never waits: while any writer holds it, the plain copy stays
+/// ([`Removal::plain`]), so a removal never waits on a writer of another owner while it holds its own
+/// claim. A removal never waits for a backup either: it takes the copy lock with a try.
+pub async fn claim(conn: &mut sqlx::PgConnection, owner: BlobOwner, sha: &str, mode: ClaimMode) -> crate::Result<Claim> {
+    sha256_hex(sha)?;
+    let id = match owner {
+        BlobOwner::Profile(id) | BlobOwner::Pending(id) => Some(id),
+        BlobOwner::Reference => None,
+    };
+    if matches!(mode, ClaimMode::Write | ClaimMode::WriteAlone) {
+        claim_writes(conn, owner, &[sha], mode).await?;
+        return Ok(Claim::Write);
+    }
+    let mut set = crate::lock_set::LockSet::new();
+    match (mode, id) {
+        (ClaimMode::Write | ClaimMode::WriteAlone, _) => unreachable!("claimed above"),
+        (ClaimMode::Remove, Some(id)) => {
+            set.copy(crate::lock_set::CopyLock::Try)
+                .blob(id, sha, crate::lock_set::BlobMode::Exclusive)
+                .plain(sha, crate::lock_set::BlobMode::Exclusive);
+        }
+        (ClaimMode::Remove | ClaimMode::RemoveForgotten, _) => {
+            set.copy(crate::lock_set::CopyLock::Try)
+                .plain(sha, crate::lock_set::BlobMode::Exclusive);
+        }
+    }
+    let held = set.acquire(conn).await?;
+    if !held.copy_free() {
+        return Ok(Claim::BackupCopying);
+    }
+    Ok(Claim::Remove(Removal {
+        owner,
+        sha: sha.to_ascii_lowercase(),
+        owned: match mode {
+            ClaimMode::Remove => id.is_some(),
+            _ => matches!(owner, BlobOwner::Profile(_)),
+        },
+        plain: held.plain_free(sha),
+    }))
+}
+
+/// The write claims of `owner`'s copies of `shas`, in one acquisition, so two writers of the same files
+/// take them in one order.
+async fn claim_writes(conn: &mut sqlx::PgConnection, owner: BlobOwner, shas: &[&str], mode: ClaimMode) -> crate::Result<()> {
+    let blob_mode = if mode == ClaimMode::WriteAlone {
+        crate::lock_set::BlobMode::Exclusive
+    } else {
+        crate::lock_set::BlobMode::Shared
+    };
+    let mut set = crate::lock_set::LockSet::new();
+    // a profile's writer holds its row in share mode too, as every upload does: the profile is not
+    // deleted under the rows it is about to write
+    if let BlobOwner::Profile(profile) = owner {
+        set.profile(profile, crate::lock_set::RowMode::Share);
+    }
+    for sha in shas {
+        sha256_hex(sha)?;
+        match owner {
+            BlobOwner::Profile(id) | BlobOwner::Pending(id) => set.blob(id, sha, blob_mode),
+            BlobOwner::Reference => set.plain(sha, crate::lock_set::BlobMode::Shared),
+        };
+    }
+    let held = set.acquire(conn).await?;
+    if let BlobOwner::Profile(profile) = owner
+        && !held.has_profile(profile)
+    {
+        return Err(crate::Error::NotFound("The upload profile is unavailable.".into()));
+    }
+    Ok(())
+}
+
+/// Land `staged` under its writer's claim, in the transaction whose rows will name it. Returns
+/// `(sha256 hex, size)`.
+pub async fn land_claimed(conn: &mut sqlx::PgConnection, owner: BlobOwner, staged: Staged) -> crate::Result<(String, u64)> {
+    let mut landed = land_all_claimed(conn, owner, vec![staged], ClaimMode::Write).await?;
+    Ok(landed.remove(0))
+}
+
+/// Land every staged file of `owner` under its writer's claims (`mode`: [`ClaimMode::Write`] or
+/// [`ClaimMode::WriteAlone`]), all taken in one acquisition before the first file lands. Returns
+/// `(sha256 hex, size)` of each, in order.
+pub async fn land_all_claimed(
+    conn: &mut sqlx::PgConnection,
+    owner: BlobOwner,
+    staged: Vec<Staged>,
+    mode: ClaimMode,
+) -> crate::Result<Vec<(String, u64)>> {
+    if !matches!(mode, ClaimMode::Write | ClaimMode::WriteAlone) {
+        return Err(crate::Error::Other(anyhow::anyhow!("staged files land under a write claim")));
+    }
+    let shas: Vec<String> = staged.iter().map(|s| s.sha.clone()).collect();
+    let refs: Vec<&str> = shas.iter().map(String::as_str).collect();
+    claim_writes(conn, owner, &refs, mode).await?;
+    let out: Vec<(String, u64)> = staged.iter().map(|s| (s.sha.clone(), s.size)).collect();
+    tokio::task::spawn_blocking(move || staged.into_iter().try_for_each(Staged::land))
+        .await
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("blob write task failed: {e}")))??;
+    Ok(out)
+}
+
+/// Stage `reader` off the async runtime and land it under its writer's claim ([`land_claimed`]).
+pub async fn store_claimed(
+    conn: &mut sqlx::PgConnection,
+    blobs: &BlobStore,
+    owner: BlobOwner,
+    reader: impl Read + Send + 'static,
+) -> crate::Result<(String, u64)> {
+    let store = blobs.clone();
+    let staged = tokio::task::spawn_blocking(move || store.stage(owner, reader))
+        .await
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("blob write task failed: {e}")))??;
+    land_claimed(conn, owner, staged).await
+}
+
+/// The removal side of the copy lock alone, in `conn`'s open transaction, for removals of whole sealed
+/// folders (a settled key, a deleted profile): false at once while a backup copies the files, and the
+/// folders stay for a later try. Never waits: a removal that has to wait does it in a transaction
+/// that holds nothing ([`wait_for_copy`]).
+pub async fn claim_folders(conn: &mut sqlx::PgConnection) -> crate::Result<bool> {
+    let held = crate::lock_set::LockSet::new()
+        .copy(crate::lock_set::CopyLock::Try)
+        .acquire(conn)
+        .await?;
+    Ok(held.copy_free())
+}
+
+/// Wait until no backup copies the files, in a transaction of its own that holds nothing else, then
+/// let go. For a command run by hand (`ownhealth seal-legacy`); a job queues itself again instead.
+pub async fn wait_for_copy(conn: &mut sqlx::PgConnection) -> crate::Result<()> {
+    use sqlx::Connection;
+    let mut tx = conn.begin().await?;
+    crate::lock_set::LockSet::new()
+        .copy(crate::lock_set::CopyLock::Wait)
+        .acquire(&mut tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Remove unreferenced blobs and pending folders through the auth worker.
@@ -623,68 +809,96 @@ fn holders_query() -> &'static str {
     })
 }
 
-/// Drop an upload's bytes after the importer or inbox has released its reference. The caller
-/// supplies a connection in an open transaction. Other consumers and backup snapshots can still
-/// hold the file, so check them before removing either copy: a row of any blob column in [`HOLDERS`]
-/// or a live job. A row of `profile` keeps both copies; a row of another profile, or of none, keeps the
-/// plain copy only. The check and the removal hold the profile's blob lock exclusively, taken after
-/// the copy lock as every removal takes them ([`crate::lock_set::lock_blob_removal`]): an upload of
-/// the same bytes for the profile commits its row first and is seen, and the removal never runs
-/// between a reviewed approval's file checks and its unlink. It waits while a backup copies the files:
-/// call it holding nothing else, or call [`remove_unheld_upload_or_defer`].
+/// The removal [`queue_removal`] leaves to a job.
+pub const REMOVE_UPLOAD_JOB: &str = "blobs.remove_upload";
+
+/// Queue the removal of `profile`'s copy of an upload whose reference the caller just released (a
+/// duplicate arrival, a FIT import that stored its own copy, an old push body). The removal runs in a
+/// job of its own ([`remove_queued_upload`]): the caller may hold a write claim of the same bytes, and a
+/// transaction never removes what it claims to write (the lock order refuses it).
+///
+/// One job per profile and file waits in the queue (its dedupe key), a backup copy included. A request
+/// that finds that job already queued or running holds the job's row until the caller commits, so the
+/// job reads the holders only after the caller's changes: it frees its key under its claim, before it
+/// reads them ([`remove_queued_upload`]), and that update waits for the row. A request after that is a
+/// job of its own.
+pub async fn queue_removal(conn: &mut sqlx::PgConnection, household: Uuid, profile: Uuid, sha: &str) -> crate::Result<()> {
+    let sha = sha256_hex(sha)?;
+    let key = format!("{REMOVE_UPLOAD_JOB}:{profile}:{sha}");
+    let queued = crate::jobs::enqueue(
+        conn,
+        REMOVE_UPLOAD_JOB,
+        &serde_json::json!({"household_id": household, "profile_id": profile, "blob": sha}),
+        crate::jobs::EnqueueOptions::dedupe(&key),
+    )
+    .await?;
+    if queued.is_none() {
+        sqlx::query(
+            "update job set run_after = least(run_after, clock_timestamp()) \
+             where dedupe_key = $1 and state in ('queued', 'running')",
+        )
+        .bind(&key)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Drop an upload's bytes after every caller released its reference, in `conn`'s open transaction,
+/// which must hold nothing else. Other consumers and backup snapshots can still hold the file, so it
+/// checks them first, under the removal claim ([`claim`]): a row of any blob column in [`HOLDERS`] or a
+/// live job. A row of `profile` keeps both copies; a row of another profile, or of none, keeps the
+/// plain copy only, and so does a writer of any owner that claims the bytes now. A writer of `profile`
+/// that claimed the bytes first is waited for, and its rows are seen. False, with nothing removed,
+/// while a backup copies the files: the job runs again later. It never waits for the backup, so
+/// cleanup jobs never hold the workers for the length of a copy.
 pub async fn remove_unheld_upload(
     conn: &mut sqlx::PgConnection,
     blobs: &BlobStore,
     profile: Uuid,
     sha: &str,
-) -> crate::Result<()> {
-    crate::lock_set::lock_blob_removal(conn, profile, sha, true).await?;
-    unlink_unheld(conn, blobs, profile, sha).await
+) -> crate::Result<bool> {
+    remove_upload(conn, blobs, profile, sha, None).await
 }
 
-/// The removal [`remove_unheld_upload_or_defer`] left to a job while a backup copied the files.
-pub const REMOVE_UPLOAD_JOB: &str = "blobs.remove_upload";
-
-/// [`remove_unheld_upload`] for a caller that holds other locks (an arrival holds its profile row and
-/// export key, which a wait would keep from a profile deletion for the whole copy): it never waits for a
-/// backup. While one copies the files, the removal is queued instead ([`REMOVE_UPLOAD_JOB`], shown in
-/// `household`'s review queue if it keeps failing), and the job reads the holders again once the copy is
-/// done, in a transaction that holds nothing else.
-pub async fn remove_unheld_upload_or_defer(
+/// [`remove_unheld_upload`] for the queued job `job` ([`REMOVE_UPLOAD_JOB`]): under the claim, before it
+/// reads the holders, it frees the job's dedupe key, which waits for any request [`queue_removal`]
+/// folded into this job until that request commits.
+pub async fn remove_queued_upload(
     conn: &mut sqlx::PgConnection,
     blobs: &BlobStore,
-    household: Uuid,
+    job: i64,
     profile: Uuid,
     sha: &str,
-) -> crate::Result<()> {
-    if !crate::lock_set::lock_blob_removal(conn, profile, sha, false).await? {
-        crate::jobs::enqueue(
-            conn,
-            REMOVE_UPLOAD_JOB,
-            &serde_json::json!({"household_id": household, "profile_id": profile, "blob": sha}),
-            crate::jobs::EnqueueOptions::default(),
-        )
-        .await?;
-        return Ok(());
+) -> crate::Result<bool> {
+    remove_upload(conn, blobs, profile, sha, Some(job)).await
+}
+
+async fn remove_upload(
+    conn: &mut sqlx::PgConnection,
+    blobs: &BlobStore,
+    profile: Uuid,
+    sha: &str,
+    job: Option<i64>,
+) -> crate::Result<bool> {
+    let removal = match claim(conn, BlobOwner::Profile(profile), sha, ClaimMode::Remove).await? {
+        Claim::Remove(removal) => removal,
+        Claim::BackupCopying => return Ok(false),
+        Claim::Write => unreachable!("a removal claim"),
+    };
+    if let Some(job) = job {
+        sqlx::query("update job set dedupe_key = null where id = $1")
+            .bind(job)
+            .execute(&mut *conn)
+            .await?;
     }
-    unlink_unheld(conn, blobs, profile, sha).await
-}
-
-/// Remove `profile`'s copies of `sha` that no row holds, under the locks of a removal.
-async fn unlink_unheld(
-    conn: &mut sqlx::PgConnection,
-    blobs: &BlobStore,
-    profile: Uuid,
-    sha: &str,
-) -> crate::Result<()> {
     let (mine, held) = upload_holders(conn, profile, sha).await?;
-    let owner = BlobOwner::Profile(profile);
     if !held {
-        blobs.delete(owner, sha)?;
+        blobs.unlink(&removal)?;
     } else if !mine {
-        blobs.drop_sealed(owner, sha)?;
+        blobs.unlink_owned(&removal)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) async fn upload_holders(
@@ -710,6 +924,44 @@ thread_local! {
     static BEFORE_REVIEWED_LOCK: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
         const { std::cell::RefCell::new(None) };
     static NO_NOCLOBBER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Bytes in the store's tmp folder, hashed and not yet in place ([`BlobStore::stage`]). Dropped without
+/// [`Staged::land`], the tmp file goes.
+#[must_use = "staged bytes land only through Staged::land"]
+#[derive(Debug)]
+pub struct Staged {
+    store: BlobStore,
+    tmp: Option<PathBuf>,
+    target: PathBuf,
+    sha: String,
+    size: u64,
+}
+
+impl Staged {
+    /// The sha256 hex of the plaintext.
+    pub fn sha256(&self) -> &str {
+        &self.sha
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Put the bytes in place, or keep the copy already there. Call it under the claim of the bytes
+    /// when a row will name them ([`store_claimed`]).
+    pub fn land(mut self) -> Result<(), BlobError> {
+        let tmp = self.tmp.take().expect("a staged file lands once");
+        self.store.land_at(&tmp, &self.target, false).map(|_| ())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
 }
 
 fn persist_noclobber(tmp: tempfile::TempPath, target: &Path) -> Result<(), tempfile::PathPersistError> {
@@ -1022,15 +1274,6 @@ impl BlobStore {
         Ok(true)
     }
 
-    fn land(&self, tmp: &Path, h: &str) -> Result<(), BlobError> {
-        self.land_at(tmp, &self.path(h)?, false).map(|_| ())
-    }
-
-    fn land_sealed(&self, tmp: &Path, slot: Slot, dek: &Dek, sha: &[u8; 32]) -> Result<(), BlobError> {
-        self.land_at(tmp, &self.sealed_path(slot, &dek.address(sha)), false)
-            .map(|_| ())
-    }
-
     /// Publish a spool already sealed and synced for this slot, read-only. Only its name changes.
     /// The approval holds the blob lock. Until it settles, its marker leaves the file to rollback
     /// cleanup ([`BlobStore::settle_reviewed`]).
@@ -1096,12 +1339,22 @@ impl BlobStore {
 
     /// `put_reader`, and with `expect` the bytes must hash to it: otherwise only the staging file goes
     /// and nothing lands, so a copy whose source holds other bytes never replaces or removes a file.
-    fn put_expecting(
-        &self,
-        owner: BlobOwner,
-        mut reader: impl Read,
-        expect: Option<&str>,
-    ) -> Result<(String, u64), BlobError> {
+    fn put_expecting(&self, owner: BlobOwner, reader: impl Read, expect: Option<&str>) -> Result<(String, u64), BlobError> {
+        let staged = self.stage_expecting(owner, reader, expect)?;
+        let out = (staged.sha.clone(), staged.size);
+        staged.land()?;
+        Ok(out)
+    }
+
+    /// Write `owner`'s bytes into the tmp folder and hash them, without putting them in place:
+    /// [`Staged::land`] does. A writer whose rows will name the bytes lands them under its claim
+    /// ([`store_claimed`]), so no removal can run between the file landing (or being found) and the
+    /// rows committing.
+    pub fn stage(&self, owner: BlobOwner, reader: impl Read) -> Result<Staged, BlobError> {
+        self.stage_expecting(owner, reader, None)
+    }
+
+    fn stage_expecting(&self, owner: BlobOwner, mut reader: impl Read, expect: Option<&str>) -> Result<Staged, BlobError> {
         let mismatch = |h: &str| {
             expect.is_some_and(|e| e != h).then(|| {
                 BlobError::Io(io::Error::new(
@@ -1115,7 +1368,7 @@ impl BlobStore {
         let result = (|| {
             let mut out = create_private(&tmp)?;
             let mut buf = vec![0u8; CHUNK];
-            let (h, size) = if let Some((slot, dek)) = &sealing {
+            let (h, size, target) = if let Some((slot, dek)) = &sealing {
                 let mut s = Sealing::new(dek, slot.id());
                 out.write_all(&[0u8; HEADER])?;
                 loop {
@@ -1134,8 +1387,7 @@ impl BlobStore {
                 out.write_all(&header)?;
                 out.flush()?;
                 out.sync_all()?;
-                self.land_sealed(&tmp, *slot, dek, &sha)?;
-                (hex::encode(sha), size)
+                (hex::encode(sha), size, self.sealed_path(*slot, &dek.address(&sha)))
             } else {
                 let mut digest = Sha256::new();
                 let mut size = 0u64;
@@ -1154,23 +1406,36 @@ impl BlobStore {
                 if let Some(e) = mismatch(&h) {
                     return Err(e);
                 }
-                self.land(&tmp, &h)?;
-                (h, size)
+                let target = self.path(&h)?;
+                (h, size, target)
             };
-            Ok((h, size))
+            Ok((h, size, target))
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+        match result {
+            Ok((sha, size, target)) => Ok(Staged {
+                store: self.clone(),
+                tmp: Some(tmp),
+                target,
+                sha,
+                size,
+            }),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
         }
-        result
     }
 
     /// The async twin of `put_reader`, for request bodies.
-    pub async fn put_async(
-        &self,
-        owner: BlobOwner,
-        mut reader: impl AsyncRead + Unpin,
-    ) -> Result<(String, u64), BlobError> {
+    pub async fn put_async(&self, owner: BlobOwner, reader: impl AsyncRead + Unpin) -> Result<(String, u64), BlobError> {
+        let staged = self.stage_async(owner, reader).await?;
+        let out = (staged.sha.clone(), staged.size);
+        staged.land()?;
+        Ok(out)
+    }
+
+    /// The async twin of [`BlobStore::stage`], for request bodies.
+    pub async fn stage_async(&self, owner: BlobOwner, mut reader: impl AsyncRead + Unpin) -> Result<Staged, BlobError> {
         let sealing = {
             let (store, owner) = (self.clone(), owner);
             // a key lookup may reach the database on a thread of its own
@@ -1198,8 +1463,7 @@ impl BlobStore {
                 out.write_all(&header).await?;
                 out.flush().await?;
                 out.sync_all().await?;
-                self.land_sealed(&tmp, *slot, dek, &sha)?;
-                return Ok((hex::encode(sha), size));
+                return Ok((hex::encode(sha), size, self.sealed_path(*slot, &dek.address(&sha))));
             }
             let mut digest = Sha256::new();
             let mut size = 0u64;
@@ -1215,14 +1479,23 @@ impl BlobStore {
             out.flush().await?;
             out.sync_all().await?;
             let h = hex::encode(digest.finalize());
-            self.land(&tmp, &h)?;
-            Ok((h, size))
+            let target = self.path(&h)?;
+            Ok((h, size, target))
         }
         .await;
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
+        match result {
+            Ok((sha, size, target)) => Ok(Staged {
+                store: self.clone(),
+                tmp: Some(tmp),
+                target,
+                sha,
+                size,
+            }),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                Err(e)
+            }
         }
-        result
     }
 
     pub fn put_bytes(&self, owner: BlobOwner, data: &[u8]) -> Result<String, BlobError> {
@@ -1460,44 +1733,69 @@ impl BlobStore {
         Ok(true)
     }
 
-    /// `owner`'s sealed copy and the plain copy of `sha256`. Only for a hard purge or the GC job,
-    /// after checking no row references the hash. True when a file went.
-    pub fn delete(&self, owner: BlobOwner, sha256: &str) -> Result<bool, BlobError> {
-        let mut gone = self.drop_sealed(owner, sha256)?;
-        let p = self.path(sha256)?;
-        if p.exists() {
-            // no chmod first: a backup's hard link shares the inode and keeps its 0440
-            fs::remove_file(p)?;
-            gone = true;
+    /// Unlink what `removal` claims: the owner's sealed copy, and the plain copy when no writer of any
+    /// owner claims it. True when a file went. A file already gone is no error: two removals of one
+    /// plain file may race.
+    pub fn unlink(&self, removal: &Removal) -> Result<bool, BlobError> {
+        let mut gone = self.unlink_owned(removal)?;
+        if removal.plain {
+            gone |= self.remove_plain(&removal.sha)?;
         }
         Ok(gone)
     }
 
-    /// `owner`'s sealed copy of `sha256` only: a moved document's file under the profile it left, once
-    /// no row of that profile names it. The plain copy stays. True when a file went.
-    pub fn drop_sealed(&self, owner: BlobOwner, sha256: &str) -> Result<bool, BlobError> {
+    /// Unlink the owner's sealed copy that `removal` claims, never the plain copy: a moved document's
+    /// file under the profile it left, a copy whose bytes another owner still reads. True when a file
+    /// went.
+    pub fn unlink_owned(&self, removal: &Removal) -> Result<bool, BlobError> {
+        if !removal.owned {
+            return Ok(false);
+        }
+        self.remove_sealed(removal.owner, &removal.sha)
+    }
+
+    fn remove_sealed(&self, owner: BlobOwner, sha256: &str) -> Result<bool, BlobError> {
         let Some(Found::Sealed { path, .. }) = self.find(owner, sha256)? else {
             return Ok(false);
         };
         // no chmod first: a backup's hard link shares the inode and keeps its 0440
-        fs::remove_file(path)?;
-        Ok(true)
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
-    /// Whether `owner` holds a sealed copy of `sha256` (never makes a key).
-    pub fn is_sealed(&self, owner: BlobOwner, sha256: &str) -> Result<bool, BlobError> {
-        Ok(matches!(self.find(owner, sha256)?, Some(Found::Sealed { .. })))
-    }
-
-    /// The plain copy of `sha256` only: a legacy file once every owner that reads it holds a sealed
-    /// copy (`ownhealth seal-legacy`). True when a file went.
-    pub fn drop_plain(&self, sha256: &str) -> Result<bool, BlobError> {
+    fn remove_plain(&self, sha256: &str) -> Result<bool, BlobError> {
         // no chmod first: a backup's hard link shares the inode and keeps its 0440
         match fs::remove_file(self.path(sha256)?) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// A test's stand-in for a lost file: `owner`'s sealed copy, with no claim.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn drop_sealed(&self, owner: BlobOwner, sha256: &str) -> Result<bool, BlobError> {
+        self.remove_sealed(owner, sha256)
+    }
+
+    /// A test's stand-in for a lost file: the plain copy, with no claim.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn drop_plain(&self, sha256: &str) -> Result<bool, BlobError> {
+        self.remove_plain(sha256)
+    }
+
+    /// A test's stand-in for lost files: `owner`'s sealed copy and the plain copy, with no claim.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn delete(&self, owner: BlobOwner, sha256: &str) -> Result<bool, BlobError> {
+        Ok(self.remove_sealed(owner, sha256)? | self.remove_plain(sha256)?)
+    }
+
+    /// Whether `owner` holds a sealed copy of `sha256` (never makes a key).
+    pub fn is_sealed(&self, owner: BlobOwner, sha256: &str) -> Result<bool, BlobError> {
+        Ok(matches!(self.find(owner, sha256)?, Some(Found::Sealed { .. })))
     }
 
     /// The sha256 of every file in the plain layout, where its name puts it, in name order.
@@ -1541,7 +1839,7 @@ impl BlobStore {
             keys.forget_slot(slot);
         }
         let mut tx = conn.begin().await.map_err(lock_error)?;
-        if !removal_lock(&mut tx, false).await? {
+        if !claim_folders(&mut tx).await.map_err(|e| BlobError::Io(io::Error::other(e.to_string())))? {
             return Ok(None);
         }
         let store = self.clone();
@@ -1586,7 +1884,7 @@ impl BlobStore {
     /// (`Keyring::dek_for` commits the key first), and a shredded key never comes back, so a live
     /// folder is never removed. Keys of pending items that no longer wait are shredded first
     /// (`keys::shred_pending_orphans`). While a backup copies the files, the sweep removes nothing
-    /// ([`removal_lock`]): the next one does. Only a store whose keys live in the database sweeps.
+    /// ([`claim_folders`]): the next one does. Only a store whose keys live in the database sweeps.
     /// Returns how many folders went, or the first folder that could not go, after it tried them all.
     pub async fn sweep_unkeyed(&self, conn: &mut sqlx::PgConnection) -> Result<usize, BlobError> {
         use sqlx::Connection;
@@ -1595,7 +1893,7 @@ impl BlobStore {
         };
         crate::keys::shred_pending_orphans(&mut *conn).await?;
         let mut tx = conn.begin().await.map_err(lock_error)?;
-        if !removal_lock(&mut tx, false).await? {
+        if !claim_folders(&mut tx).await.map_err(|e| BlobError::Io(io::Error::other(e.to_string())))? {
             return Ok(0);
         }
         let store = self.clone();

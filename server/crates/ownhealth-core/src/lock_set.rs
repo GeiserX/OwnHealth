@@ -8,7 +8,7 @@
 //! | 0 | A path's own turn, first on paths that take it: the Orthanc study advisory lock by StudyInstanceUID (`orthanc.rs`), a connector pull's `source.pull` key, an Open Wearables user's key |
 //! | 1 | Profiles in ascending UUID order, each in the strongest mode needed, then the callers' grants on it |
 //! | 2 | Export advisory locks, by profile and kind, then the mail-move advisory locks of released mails, by mail id |
-//! | 3 | The shared side of the blob copy lock, then blob advisory locks by profile and hash, then document rows by id |
+//! | 3 | The shared side of the blob copy lock, then blob advisory locks by profile and hash, then the plain-copy locks by hash, then document rows by id |
 //! | 4 | `imaging_import` rows, then `candidate_row` rows, by id |
 //! | 5 | Dependent rows by id: `source`, `genome_dataset`, then `imaging_study` |
 //! | 6 | Review items by id; a staged transfer after its proposal (`documents::import_transfer`) |
@@ -97,7 +97,8 @@ impl RowMode {
 }
 
 /// A blob advisory lock: an upload, a move or a filing takes it shared, a removal or an upload that
-/// checks for a duplicate takes it exclusively.
+/// checks for a duplicate takes it exclusively. Every blob lock also claims the plain copy of the same
+/// bytes ([`LockSet::plain`]), the one file every owner of an unsealed store reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BlobMode {
     Shared,
@@ -127,6 +128,7 @@ pub struct LockSet {
     mails: BTreeSet<Uuid>,
     copy: Option<CopyLock>,
     blobs: BTreeMap<(Uuid, String), BlobMode>,
+    plains: BTreeMap<String, BlobMode>,
     documents: BTreeMap<Uuid, RowMode>,
     imaging_imports: BTreeMap<Uuid, RowMode>,
     candidate_rows: BTreeSet<Uuid>,
@@ -189,8 +191,21 @@ impl LockSet {
         self
     }
 
+    /// The claim of `profile`'s copy of `sha256` (`blobs::claim` is its entry point). It also claims the
+    /// plain copy shared, so a removal of the plain copy for any owner leaves it meanwhile; a removal
+    /// asks for the plain copy exclusively on top ([`LockSet::plain`]).
     pub fn blob(&mut self, profile: Uuid, sha256: &str, mode: BlobMode) -> &mut Self {
         stronger(&mut self.blobs, (profile, sha256.to_ascii_lowercase()), mode);
+        self.plain(sha256, BlobMode::Shared);
+        self
+    }
+
+    /// The claim of the plain copy of `sha256` (`blobs/sha256/..`), which every owner of a store that
+    /// does not seal reads, and every legacy reader too. A writer holds it shared from before its bytes
+    /// land until its transaction ends; a removal of the plain copy asks for it exclusively and never
+    /// waits for it: while any writer holds it, [`Held::plain_free`] is false and the plain copy stays.
+    pub fn plain(&mut self, sha256: &str, mode: BlobMode) -> &mut Self {
+        stronger(&mut self.plains, sha256.to_ascii_lowercase(), mode);
         self
     }
 
@@ -283,6 +298,9 @@ impl LockSet {
         for (key, mode) in &other.blobs {
             stronger(&mut self.blobs, key.clone(), *mode);
         }
+        for (key, mode) in &other.plains {
+            stronger(&mut self.plains, key.clone(), *mode);
+        }
         for (id, mode) in &other.documents {
             self.document(*id, *mode);
         }
@@ -308,6 +326,7 @@ impl LockSet {
             && other.mails.is_subset(&self.mails)
             && other.copy <= self.copy
             && covered(&self.blobs, &other.blobs)
+            && covered(&self.plains, &other.plains)
             && covered(&self.documents, &other.documents)
             && covered(&self.imaging_imports, &other.imaging_imports)
             && other.candidate_rows.is_subset(&self.candidate_rows)
@@ -408,12 +427,12 @@ impl LockSet {
         }
         if let Some(copy) = self.copy {
             // checked before the wait: a removal that may not take it here never waits for a backup
-            order.check(&Rank::Copy, 0)?;
+            order.check(&Rank::Copy, copy as u8)?;
             if !removal_side(&mut *conn, copy == CopyLock::Wait).await? {
                 held.copy_refused = true;
                 return Ok(held);
             }
-            order.record(Rank::Copy, 0);
+            order.record(Rank::Copy, copy as u8);
         }
         for ((profile, sha), mode) in &self.blobs {
             let rank = Rank::Blob(*profile, sha.clone());
@@ -426,6 +445,31 @@ impl LockSet {
                 .bind(blob_key(*profile, sha))
                 .execute(&mut *conn)
                 .await?;
+            order.record(rank, *mode as u8);
+        }
+        for (sha, mode) in &self.plains {
+            let rank = Rank::Plain(sha.clone());
+            order.check(&rank, *mode as u8)?;
+            let key = plain_key(sha);
+            match mode {
+                BlobMode::Shared => {
+                    sqlx::query("select pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+                        .bind(key)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                // never waits: a writer that holds it keeps the plain copy
+                BlobMode::Exclusive => {
+                    let got: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+                        .bind(key)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    if !got {
+                        continue;
+                    }
+                    held.plain_held.insert(sha.clone());
+                }
+            }
             order.record(rank, *mode as u8);
         }
         let (candidates, datasets) = (updates(&self.candidate_rows), updates(&self.datasets));
@@ -443,9 +487,9 @@ impl LockSet {
             for (&id, &mode) in ids {
                 order.check(&Rank::Row(step, id), mode as u8)?;
             }
-            lock_rows(&mut *conn, table, ids).await?;
-            for (&id, &mode) in ids {
-                order.record(Rank::Row(step, id), mode as u8);
+            // a row that is gone takes no lock, so it is not recorded as held
+            for id in lock_rows(&mut *conn, table, ids).await? {
+                order.record(Rank::Row(step, id), ids[&id] as u8);
             }
         }
         Ok(held)
@@ -491,6 +535,7 @@ enum Rank {
     Mail(Uuid),
     Copy,
     Blob(Uuid, String),
+    Plain(String),
     Row(Step, Uuid),
 }
 
@@ -508,7 +553,7 @@ impl Rank {
     }
 
     /// The kind of lock, in the global order: profiles, export keys, mail-move keys, the copy lock,
-    /// blobs, then each row table in step order. Locks of one kind sort by id inside a plan.
+    /// blobs, plain copies, then each row table in step order. Locks of one kind sort by id inside a plan.
     fn tier(&self) -> u8 {
         match self {
             Rank::Profile(..) => 0,
@@ -516,7 +561,8 @@ impl Rank {
             Rank::Mail(_) => 2,
             Rank::Copy => 3,
             Rank::Blob(..) => 4,
-            Rank::Row(step, _) => 5 + *step as u8,
+            Rank::Plain(_) => 5,
+            Rank::Row(step, _) => 6 + *step as u8,
         }
     }
 
@@ -528,6 +574,7 @@ impl Rank {
             Rank::Mail(id) => format!("mail {id}"),
             Rank::Copy => "copy".into(),
             Rank::Blob(id, sha) => format!("blob {id} {sha}"),
+            Rank::Plain(sha) => format!("plain {sha}"),
             Rank::Row(step, id) => format!("{step:?} {id}"),
         }
     }
@@ -543,6 +590,7 @@ impl Rank {
             "mail" => Rank::Mail(id()?),
             "copy" => Rank::Copy,
             "blob" => Rank::Blob(id()?, words_rest(key, 2)?),
+            "plain" => Rank::Plain(words_rest(key, 1)?),
             step => Rank::Row(
                 match step {
                     "Document" => Step::Document,
@@ -664,6 +712,38 @@ impl HeldOrder {
         if self.held.get(rank).is_some_and(|held| *held >= mode) {
             return Ok(());
         }
+        // A plain-copy claim closes no cycle wherever it is asked: an exclusive one never waits (a
+        // try), and a shared one waits only for an exclusive one, which its holder takes last and holds
+        // while it waits for nothing more.
+        if matches!(rank, Rank::Plain(_)) {
+            return Ok(());
+        }
+        // A waiting copy lock waits for a whole backup copy: it must be the first lock of its
+        // transaction, so nothing another transaction wants is held meanwhile. Another lock first
+        // takes the copy lock with `CopyLock::Try` and rolls back while a backup copies.
+        if *rank == Rank::Copy
+            && mode == CopyLock::Wait as u8
+            && self.check != Check::Off
+            && let Some(other) = self.held.keys().find(|held| **held != Rank::Copy)
+        {
+            return Err(Error::Other(anyhow::anyhow!(
+                "lock order: a copy lock that waits for a backup asked while this transaction holds {}",
+                other.key()
+            )));
+        }
+        // A transaction that claims a file to write it never removes it: two such transactions would
+        // each wait for the other's shared claim. The removal goes to its own transaction instead
+        // (`blobs::queue_removal`).
+        if let Rank::Blob(..) = rank
+            && mode == BlobMode::Exclusive as u8
+            && self.check != Check::Off
+            && self.held.contains_key(rank)
+        {
+            return Err(Error::Other(anyhow::anyhow!(
+                "lock order: {} asked exclusively while this transaction claims it to write",
+                rank.key()
+            )));
+        }
         let checked = match self.check {
             Check::Plan => true,
             Check::Helper => matches!(rank, Rank::Blob(..) | Rank::Copy),
@@ -685,7 +765,7 @@ impl HeldOrder {
                 )));
             }
             if self.bare_exclusive(rank, mode)
-                && let Some(other) = self.held.keys().find(|held| **held != Rank::Copy)
+                && let Some(other) = self.held.keys().find(|held| **held != Rank::Copy && !matches!(held, Rank::Plain(_)))
             {
                 return Err(Error::Other(anyhow::anyhow!(
                     "lock order: {} asked exclusively without its profile row while this transaction holds {}",
@@ -744,8 +824,14 @@ fn updates(ids: &BTreeSet<Uuid>) -> BTreeMap<Uuid, RowMode> {
     ids.iter().map(|id| (*id, RowMode::Update)).collect()
 }
 
-/// Lock rows of `table` in id order, one statement for each run of rows that share a mode.
-async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap<Uuid, RowMode>) -> Result<()> {
+/// Lock rows of `table` in id order, one statement for each run of rows that share a mode. Returns the
+/// rows it found and locked; a row that is gone is not among them.
+async fn lock_rows(
+    conn: &mut PgConnection,
+    table: &'static str,
+    rows: &BTreeMap<Uuid, RowMode>,
+) -> Result<Vec<Uuid>> {
+    let mut locked = Vec::with_capacity(rows.len());
     let mut rows = rows.iter().peekable();
     while let Some((&first, &mode)) = rows.next() {
         let mut run = vec![first];
@@ -756,16 +842,21 @@ async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap
             "select id from {table} where id = any($1) order by id {}",
             mode.clause()
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        let found: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(&run)
-            .execute(&mut *conn)
+            .fetch_all(&mut *conn)
             .await?;
+        locked.extend(found);
     }
-    Ok(())
+    Ok(locked)
 }
 
 fn blob_key(profile: Uuid, sha256: &str) -> String {
     format!("ownhealth.blob:{}:{}", profile.simple(), sha256.to_ascii_lowercase())
+}
+
+fn plain_key(sha256: &str) -> String {
+    format!("ownhealth.blob_plain:{}", sha256.to_ascii_lowercase())
 }
 
 fn export_key(profile: Uuid, kind: &str) -> String {
@@ -778,6 +869,8 @@ pub struct Held {
     missing_profiles: BTreeSet<Uuid>,
     granted: BTreeSet<(Uuid, Uuid)>,
     copy_refused: bool,
+    /// Plain copies whose exclusive claim the set holds (no writer claimed them).
+    plain_held: BTreeSet<String>,
 }
 
 impl Held {
@@ -794,6 +887,12 @@ impl Held {
     /// False when a backup copies the files and the set asked for [`CopyLock::Try`].
     pub fn copy_free(&self) -> bool {
         !self.copy_refused
+    }
+
+    /// Whether the set holds the exclusive claim of the plain copy of `sha256`: false while a writer of
+    /// any owner claims those bytes, or when the set did not ask for it.
+    pub fn plain_free(&self, sha256: &str) -> bool {
+        self.plain_held.contains(&sha256.to_ascii_lowercase())
     }
 }
 
@@ -887,32 +986,10 @@ pub async fn lock_exports(conn: &mut PgConnection, profile: Uuid, kind: &str) ->
 }
 
 /// The lock an upload of `sha256` for `profile` takes shared, as does a move that stores the bytes for
-/// that profile; a removal of that profile's copy takes it exclusively ([`lock_blob_removal`]).
+/// that profile; a removal of that profile's copy takes it exclusively (`blobs::claim`).
 pub async fn lock_blob(conn: &mut PgConnection, profile: Uuid, sha256: &str, mode: BlobMode) -> Result<()> {
     LockSet::new().blob(profile, sha256, mode).acquire(conn).await?;
     Ok(())
-}
-
-/// The locks a removal of `profile`'s copy of `sha256` takes, in the one order every removal uses: the
-/// shared side of the copy lock (waiting while a backup copies the files), then the blob lock
-/// exclusively. Taking them the other way round can wait in a cycle with a backup that waits for
-/// another removal.
-pub async fn lock_blob_removal(conn: &mut PgConnection, profile: Uuid, sha256: &str, wait: bool) -> Result<bool> {
-    let held = LockSet::new()
-        .copy(if wait { CopyLock::Wait } else { CopyLock::Try })
-        .blob(profile, sha256, BlobMode::Exclusive)
-        .acquire(conn)
-        .await?;
-    Ok(held.copy_free())
-}
-
-/// The shared side of the copy lock alone, for removals of whole folders.
-pub async fn removal_lock(conn: &mut PgConnection, wait: bool) -> Result<bool> {
-    let held = LockSet::new()
-        .copy(if wait { CopyLock::Wait } else { CopyLock::Try })
-        .acquire(conn)
-        .await?;
-    Ok(held.copy_free())
 }
 
 const COPY_KEY: &str = "ownhealth.blob_copy";

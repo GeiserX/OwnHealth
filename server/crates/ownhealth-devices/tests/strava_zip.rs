@@ -210,6 +210,7 @@ async fn an_inbox_drops_the_raw_strava_archive_and_links_a_second_arrival() -> R
         let mut tx = env.db.pool.begin().await?;
         assert_eq!(arrive(&mut tx, &env.blobs, &second).await?, expected);
         tx.commit().await?;
+        jobs::drain(&env.ctx, "core", 5, None).await?; // the queued removal of the copy runs
         assert!(!env.blobs.exists(owner, &sha));
     }
     Ok(())
@@ -277,10 +278,13 @@ async fn an_inbox_releases_a_refused_strava_archive() -> R {
     Ok(())
 }
 
-/// An item seen before releases its new copy only under the profile's Strava export lock.
+/// An item seen before never waits for the profile's Strava export lock: it queues the removal of its
+/// new copy, and the removal job reads every holder (a live import's job included) under its removal
+/// claim, so it needs no export lock either.
 #[tokio::test]
-async fn an_already_seen_strava_arrival_waits_for_the_export_lock() -> R {
+async fn an_already_seen_strava_arrival_queues_its_removal_without_the_export_lock() -> R {
     use ownhealth_core::arrive::{Arrived, arrive};
+    use ownhealth_core::blobs::REMOVE_UPLOAD_JOB;
     use ownhealth_ingest_structured::retract::lock_exports;
     use std::time::Duration;
 
@@ -312,34 +316,28 @@ async fn an_already_seen_strava_arrival_waits_for_the_export_lock() -> R {
         tx.commit().await?;
         anyhow::Ok(arrived)
     };
-    let probe = async {
-        for _ in 0..100 {
-            let waiting: i64 = sqlx::query_scalar(
-                "select count(*) from pg_stat_activity where datname = current_database() \
-                 and wait_event_type = 'Lock' and wait_event = 'advisory'",
-            )
-            .fetch_one(&env.db.pool)
-            .await?;
-            if waiting == 1 {
-                return anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        anyhow::bail!("the second arrival did not wait for the Strava export lock")
+    let Ok(again) = tokio::time::timeout(Duration::from_secs(10), again).await else {
+        anyhow::bail!("the arrival waited for the Strava export lock");
     };
-    tokio::pin!(again);
-    tokio::select! {
-        settled = &mut again => anyhow::bail!("the arrival finished while the lock was held: {settled:?}"),
-        waited = probe => waited?,
-    }
-    barrier.rollback().await?;
     assert_eq!(
-        again.await?,
+        again?,
         Arrived::AlreadySeen {
             document_id: Some(document_id)
         }
     );
-    assert!(!env.blobs.exists(owner, &sha));
+    let queued: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = $1 and payload->>'blob' = $2 and state = 'queued'")
+            .bind(REMOVE_UPLOAD_JOB)
+            .bind(&sha)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(queued, 1, "the arrival queued no removal of its copy");
+    let Ok(ran) = tokio::time::timeout(Duration::from_secs(10), jobs::drain(&env.ctx, "core", 5, None)).await else {
+        anyhow::bail!("the removal job waited for the Strava export lock");
+    };
+    ran?;
+    assert!(!env.blobs.exists(owner, &sha), "the queued removal left the copy");
+    barrier.rollback().await?;
     Ok(())
 }
 
@@ -363,6 +361,69 @@ async fn an_export_without_activity_files_counts_its_rows() -> R {
     Ok(())
 }
 
+/// Removal jobs never hold a worker while a backup copies the files: each answers at once that it runs
+/// again after the copy, without spending an attempt, and the jobs queued after them run meanwhile.
+#[tokio::test]
+async fn removal_jobs_hold_no_worker_while_a_backup_copies() -> R {
+    use ownhealth_core::blobs::{REMOVE_UPLOAD_JOB, end_copy, hold_for_copy};
+    use std::time::Duration;
+
+    let env = Env::new().await?;
+    jobs::register_handler("test.after_removals", |_, _| Box::pin(async { Ok(None) }));
+    let mut copies = Vec::new();
+    for (who, body) in [("lucia", &b"first synthetic upload"[..]), ("alex", &b"second synthetic upload"[..])] {
+        let owner = BlobOwner::Profile(env.fam.profile(who));
+        let sha = env.blobs.put_bytes(owner, body)?;
+        sqlx::query(
+            "insert into job (kind, payload) values ($1, jsonb_build_object('household_id', $2::text, \
+             'profile_id', $3::text, 'blob', $4::text))",
+        )
+        .bind(REMOVE_UPLOAD_JOB)
+        .bind(env.fam.household_id.to_string())
+        .bind(env.fam.profile(who).to_string())
+        .bind(&sha)
+        .execute(&env.db.pool)
+        .await?;
+        copies.push((owner, sha));
+    }
+    let other: i64 = sqlx::query_scalar("insert into job (kind, payload) values ('test.after_removals', '{}') returning id")
+        .fetch_one(&env.db.pool)
+        .await?;
+    let mut backup = env.db.pool.acquire().await?;
+    hold_for_copy(&mut backup).await?;
+    let ran = tokio::time::timeout(Duration::from_secs(10), jobs::drain(&env.ctx, "core", 10, None)).await;
+    let Ok(ran) = ran else {
+        end_copy(&mut backup).await?;
+        anyhow::bail!("a removal job waited for the backup and held the worker");
+    };
+    ran?;
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(other)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(state, "done", "the job queued after the removals did not run");
+    let waiting: Vec<(String, i32, bool)> = sqlx::query_as(
+        "select state, attempts, run_after > now() + interval '30 minutes' from job where kind = $1 order by id",
+    )
+    .bind(REMOVE_UPLOAD_JOB)
+    .fetch_all(&env.db.pool)
+    .await?;
+    assert_eq!(waiting, vec![("queued".to_string(), 0, true); 2], "{waiting:?}");
+    for (owner, sha) in &copies {
+        assert!(env.blobs.exists(*owner, sha), "a copy went while the backup copied");
+    }
+    end_copy(&mut backup).await?;
+    sqlx::query("update job set run_after = now() where kind = $1")
+        .bind(REMOVE_UPLOAD_JOB)
+        .execute(&env.db.pool)
+        .await?;
+    jobs::drain(&env.ctx, "core", 10, None).await?;
+    for (owner, sha) in &copies {
+        assert!(!env.blobs.exists(*owner, sha), "a removal left its copy after the backup");
+    }
+    Ok(())
+}
+
 /// An item seen before removes its new copy without waiting for a backup: the arrival holds the
 /// profile row and its export key, which a wait would keep from a profile deletion for the whole copy.
 /// While a backup copies, the removal is queued; the job waits for the copy in a transaction of its own
@@ -374,7 +435,6 @@ async fn an_already_seen_arrival_queues_its_removal_while_a_backup_copies() -> R
     use std::time::Duration;
 
     let env = Env::new().await?;
-    ownhealth_auth::household::register();
     let archive = zip(&[
         ("activities.csv", b"File\nactivities/1.gpx\n"),
         ("activities/1.gpx", GPX),
@@ -403,13 +463,19 @@ async fn an_already_seen_arrival_queues_its_removal_while_a_backup_copies() -> R
     };
     assert!(matches!(arrived, Arrived::AlreadySeen { .. }), "{arrived:?}");
     tx.commit().await?;
+    // the same item again while the copy runs: one removal waits in the queue
+    let mut tx = env.db.pool.begin().await?;
+    let again = arrive(&mut tx, &env.blobs, &arrival).await?;
+    assert!(matches!(again, Arrived::AlreadySeen { .. }), "{again:?}");
+    tx.commit().await?;
     assert!(env.blobs.exists(owner, &sha), "the copy went while the backup copied");
-    let queued: i64 = sqlx::query_scalar("select count(*) from job where kind = $1 and payload->>'blob' = $2")
-        .bind(REMOVE_UPLOAD_JOB)
-        .bind(&sha)
-        .fetch_one(&env.db.pool)
-        .await?;
-    assert_eq!(queued, 1, "the removal was not queued");
+    let queued: i64 =
+        sqlx::query_scalar("select count(*) from job where kind = $1 and payload->>'blob' = $2 and state = 'queued'")
+            .bind(REMOVE_UPLOAD_JOB)
+            .bind(&sha)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!(queued, 1, "one removal per file and profile waits in the queue");
     end_copy(&mut backup).await?;
     jobs::drain(&env.ctx, "core", 5, None).await?;
     assert!(!env.blobs.exists(owner, &sha), "the queued removal left the copy");

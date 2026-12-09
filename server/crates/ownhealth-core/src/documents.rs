@@ -101,6 +101,12 @@ pub const REIMPORTED_EXPORTS: [(&str, &str); 5] = [
 /// The other active exports of the same reimported kind and profile as each of `documents`, by id: the
 /// rows a retraction of one of them imports again (`retract::reimport_kind`).
 pub(crate) async fn export_peers(conn: &mut PgConnection, documents: &[Uuid]) -> Result<Vec<Uuid>> {
+    export_peers_on(conn, documents, None).await
+}
+
+/// [`export_peers`] on profile `on` only: the peers of the owner a plan already read and locks, never
+/// those of an owner a move committed meanwhile.
+pub(crate) async fn export_peers_on(conn: &mut PgConnection, documents: &[Uuid], on: Option<Uuid>) -> Result<Vec<Uuid>> {
     let (mimes, flags): (Vec<&str>, Vec<&str>) = REIMPORTED_EXPORTS
         .iter()
         .map(|(kind, flag)| (stored_mime(kind).unwrap_or_default(), *flag))
@@ -110,11 +116,12 @@ pub(crate) async fn export_peers(conn: &mut PgConnection, documents: &[Uuid]) ->
          join unnest($2::text[], $3::text[]) k(mime, flag) on k.mime = d.mime \
          join document o on o.profile_id = d.profile_id and o.mime = d.mime and o.id <> d.id \
          and o.flags ? k.flag and o.status = 'active' \
-         where d.id = any($1) order by o.id",
+         where d.id = any($1) and ($4::uuid is null or o.profile_id = $4) order by o.id",
     )
     .bind(documents)
     .bind(&mimes)
     .bind(&flags)
+    .bind(on)
     .fetch_all(conn)
     .await?)
 }

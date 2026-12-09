@@ -328,10 +328,10 @@ async fn import_push_in(
         return Err(Error::Invalid("the push is larger than 50 MB".into()));
     }
     let owner = ownhealth_core::blobs::BlobOwner::Profile(profile_id);
-    let (sha, _) = ownhealth_core::arrive::store_bytes(blobs, owner, body.to_vec()).await?;
+    let (sha, _) = ownhealth_core::arrive::store_bytes(&mut *conn, blobs, owner, body.to_vec()).await?;
     let item = format!("push:{sha}");
     ownhealth_core::dedup::record_item(&mut *conn, source.id, &item, Some(&sha), None, None, Some(profile_id)).await?;
-    prune_pushes(&mut *conn, blobs, owner, source.id, &item).await?;
+    prune_pushes(&mut *conn, source, profile_id, &item).await?;
     let raw = body.to_vec();
     let parsed = tokio::task::spawn_blocking(move || parse(&raw))
         .await
@@ -395,53 +395,26 @@ async fn import_push_in(
     })
 }
 
-/// Remove this source's push bodies older than `PUSH_KEEP_DAYS`. The profile's own copy of a body goes
-/// once no row of that profile still names the same bytes (another of its inboxes, a document of it);
-/// the shared plain copy goes once no row at all does (another person's inbox, a held mail). While a
-/// backup copies the files the prune waits for a later push: the backup's snapshot may still name the
-/// old bodies (`blobs::removal_lock`, held until the caller's transaction ends).
-async fn prune_pushes(
-    conn: &mut PgConnection,
-    blobs: &BlobStore,
-    owner: ownhealth_core::blobs::BlobOwner,
-    source_id: uuid::Uuid,
-    current: &str,
-) -> Result<()> {
-    if !ownhealth_core::blobs::removal_lock(&mut *conn, false).await? {
-        return Ok(());
-    }
+/// Forget this source's push bodies older than `PUSH_KEEP_DAYS`, and queue the removal of each body's
+/// file (`blobs::queue_removal`). The removal job keeps the profile's copy while any row of the profile
+/// still names the same bytes (another of its inboxes, a document of it), and the shared plain copy
+/// while any row at all does (another person's inbox, a held mail). It runs after this push commits,
+/// in a transaction of its own: this push holds a write claim of its own body, which may be the same
+/// bytes as an old one, and a backup that copies the files meanwhile only delays it.
+async fn prune_pushes(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, current: &str) -> Result<()> {
     let gone: Vec<Option<String>> = sqlx::query_scalar(
         "delete from source_item where (source_id, external_id) in (select source_id, external_id \
          from source_item where source_id = $1 and external_id like 'push:%' and external_id <> $2 \
          and seen_at < now() - make_interval(days => $3) limit $4) returning encode(blob_sha256, 'hex')",
     )
-    .bind(source_id)
+    .bind(source.id)
     .bind(current)
     .bind(i32::try_from(PUSH_KEEP_DAYS).unwrap_or(i32::MAX))
     .bind(PRUNE_BATCH)
     .fetch_all(&mut *conn)
     .await?;
-    let profile = match owner {
-        ownhealth_core::blobs::BlobOwner::Profile(p) => Some(p),
-        _ => None,
-    };
     for sha in gone.into_iter().flatten() {
-        let (mine, held): (bool, bool) = sqlx::query_as(
-            "select exists (select 1 from source_item where blob_sha256 = decode($1, 'hex') and profile_id = $2) \
-             or exists (select 1 from document where blob_sha256 = decode($1, 'hex') and profile_id = $2), \
-             exists (select 1 from source_item where blob_sha256 = decode($1, 'hex')) \
-             or exists (select 1 from document where blob_sha256 = decode($1, 'hex')) \
-             or exists (select 1 from quarantine_item where raw_blob = decode($1, 'hex'))",
-        )
-        .bind(&sha)
-        .bind(profile)
-        .fetch_one(&mut *conn)
-        .await?;
-        if !held {
-            blobs.delete(owner, &sha)?;
-        } else if !mine {
-            blobs.drop_sealed(owner, &sha)?;
-        }
+        ownhealth_core::blobs::queue_removal(&mut *conn, source.household_id, profile, &sha).await?;
     }
     Ok(())
 }

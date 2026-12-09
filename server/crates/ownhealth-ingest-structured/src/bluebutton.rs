@@ -567,7 +567,7 @@ pub async fn pull(
     if current.as_ref() != Some(&who) {
         return Err(JobError::permanent(PROFILE_CHANGED));
     }
-    let (sha, size) = store_bytes(&ctx.blobs, BlobOwner::Profile(profile), bytes).await?;
+    let (sha, size) = store_bytes(&mut tx, &ctx.blobs, BlobOwner::Profile(profile), bytes).await?;
     let doc = create_document(
         &mut tx,
         &NewDocument {

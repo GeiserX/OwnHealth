@@ -628,7 +628,16 @@ impl Publication {
 
     async fn settle(&self, conn: &mut PgConnection, blobs: &BlobStore) -> Result<bool> {
         let mut tx = conn.begin().await?;
-        if !crate::lock_set::lock_blob_removal(&mut tx, self.profile_id, &self.sha, false).await? {
+        // the removal claim of the profile's copy: it waits for the copy's writers, and answers at once
+        // while a backup copies the files
+        let claimed = crate::blobs::claim(
+            &mut tx,
+            BlobOwner::Profile(self.profile_id),
+            &self.sha,
+            crate::blobs::ClaimMode::Remove,
+        )
+        .await?;
+        if !matches!(claimed, crate::blobs::Claim::Remove(_)) {
             return Ok(false);
         }
         if Self::spool_path(blobs, self.spool)?.try_exists()? {

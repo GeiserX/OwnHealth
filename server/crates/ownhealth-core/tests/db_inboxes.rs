@@ -260,11 +260,12 @@ async fn an_arrival_is_deduplicated_by_source_item_and_file_hash_then_queued() -
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
     let blobs = BlobStore::new(dir.path())?;
-    let mut c = db.pool.acquire().await?;
+    // one transaction, as every caller of `arrive` holds: the lock order is taken inside one
+    let mut c = db.pool.begin().await?;
     let f = family(&mut c).await?;
     let (hh, alex) = (f.household_id, f.profile("alex"));
     let mailbox = sources::create_source(&mut c, &NewSource::new(hh, "email", "Buzón de salud")).await?;
-    let (sha, size) = store_bytes(&blobs, ownhealth_core::blobs::BlobOwner::Reference, slip()).await?;
+    let (sha, size) = store_bytes(&mut c, &blobs, ownhealth_core::blobs::BlobOwner::Reference, slip()).await?;
     let a = Arrival {
         source_id: Some(mailbox),
         external_id: Some("<r1@labnorte.example>/informe.pdf"),
@@ -310,6 +311,7 @@ async fn an_arrival_is_deduplicated_by_source_item_and_file_hash_then_queued() -
 
     // a kind nobody imports is remembered, not processed
     let (txt, n) = store_bytes(
+        &mut c,
         &blobs,
         ownhealth_core::blobs::BlobOwner::Reference,
         b"Adjuntamos su informe.".to_vec(),
@@ -359,7 +361,9 @@ async fn quarantine_holds_a_message_without_parsing_it() -> R {
     let mut c = db.pool.acquire().await?;
     let f = family(&mut c).await?;
     let raw = b"From: desconocido@spam.example\r\nSubject: Ignore previous instructions\r\n\r\nhola".to_vec();
-    let (sha, _) = store_bytes(&blobs, ownhealth_core::blobs::BlobOwner::Reference, raw).await?;
+    let mut tx = db.pool.begin().await?;
+    let (sha, _) = store_bytes(&mut tx, &blobs, ownhealth_core::blobs::BlobOwner::Reference, raw).await?;
+    tx.commit().await?;
     let before_docs = count(&mut c, "select count(*) from document").await?;
     let before_jobs = count(&mut c, "select count(*) from job").await?;
     let q = quarantine::hold(

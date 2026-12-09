@@ -3180,6 +3180,42 @@ async fn staged_approval_replays_when_two_verified_requests_queue_for_the_blob()
     Ok(())
 }
 
+/// A manual upload lands its files under its claims, after it waits for the profile: a removal of the
+/// same bytes queued before (a duplicate arrival's) that runs while the upload waits finds no file of
+/// the upload to delete, and the upload's importer opens the file it filed.
+#[tokio::test]
+async fn a_manual_upload_keeps_its_file_from_a_removal_that_runs_while_it_waits() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let pdf = glucose_pdf("LN-UPLOAD-REMOVAL");
+    let sha = transfer_digest(&pdf);
+    // a write of Alex's profile holds the upload at its profile lock, after the perms check
+    let mut gate = a.rt.pool.begin().await?;
+    let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for no key update")
+        .bind(alex)
+        .fetch_one(&mut *gate)
+        .await?;
+    let remove = async {
+        transfer_lock_waiter(&a.rt.pool, gate_pid).await?;
+        let mut tx = a.rt.pool.begin().await?;
+        let _ = ownhealth_core::blobs::remove_unheld_upload(&mut tx, &a.rt.blobs, alex, &sha).await?;
+        tx.commit().await?;
+        gate.rollback().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let files = [("x.pdf", pdf.as_slice())];
+    let (uploaded, removed) = tokio::join!(a.upload("alex", &[("profile", "alex")], &files), remove);
+    removed?;
+    let (status, body) = uploaded?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        a.rt.blobs.exists(BlobOwner::Profile(alex), &sha),
+        "the upload filed a document and queued its importer for a file a removal had deleted"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn staged_approval_waits_for_profile_deletion_before_locking_the_item() -> R {
     let a = app().await?;

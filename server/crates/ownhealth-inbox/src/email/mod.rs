@@ -516,7 +516,7 @@ async fn arrive_bytes(
     bytes: Vec<u8>,
     derived_from: Option<Uuid>,
 ) -> Result<Arrived> {
-    let (sha, size) = store_bytes(blobs, BlobOwner::Profile(t.profile_id), bytes).await?;
+    let (sha, size) = store_bytes(&mut *conn, blobs, BlobOwner::Profile(t.profile_id), bytes).await?;
     arrive(
         conn,
         blobs,
@@ -635,7 +635,7 @@ async fn arrive_locked(
     let tried = passwords.len();
     let locked = part.bytes;
     let (unlock, locked) = blocking(move || Ok((pdf_password::unlock(&locked, &passwords)?, locked))).await?;
-    let (sha, size) = store_bytes(blobs, BlobOwner::Profile(t.profile_id), locked).await?;
+    let (sha, size) = store_bytes(&mut *conn, blobs, BlobOwner::Profile(t.profile_id), locked).await?;
     let original = create_document(
         &mut *conn,
         &NewDocument {
@@ -794,7 +794,7 @@ pub async fn ingest_message(
             }
             Routing::Quarantine { reason } => {
                 let id = Uuid::new_v4();
-                let (raw_sha, _) = store_bytes(blobs, BlobOwner::Pending(id), owned).await?;
+                let (raw_sha, _) = store_bytes(&mut *conn, blobs, BlobOwner::Pending(id), owned).await?;
                 out.quarantine_id = Some(hold(&mut *conn, id, source, &parsed, &raw_sha, reason).await?);
                 record_item(
                     &mut *conn,
@@ -810,7 +810,7 @@ pub async fn ingest_message(
             }
         },
     };
-    let (raw_sha, _) = store_bytes(blobs, BlobOwner::Profile(profile_id), owned.clone()).await?;
+    let (raw_sha, _) = store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile_id), owned.clone()).await?;
     let parts = blocking(move || Ok(parse(&owned, true)?.parts)).await?;
     let target = Target {
         source,
@@ -882,7 +882,7 @@ pub async fn hold_too_large(
         return Ok(out);
     }
     let id = Uuid::new_v4();
-    let (sha, _) = store_bytes(blobs, BlobOwner::Pending(id), owned).await?;
+    let (sha, _) = store_bytes(&mut *conn, blobs, BlobOwner::Pending(id), owned).await?;
     out.quarantine_id = Some(hold(&mut *conn, id, source, &parsed, &sha, "too_large").await?);
     record_item(&mut *conn, source.id, &ext, Some(&sha), None, out.quarantine_id, None).await?;
     Ok(out)

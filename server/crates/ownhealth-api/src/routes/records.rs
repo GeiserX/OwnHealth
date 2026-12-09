@@ -912,13 +912,10 @@ async fn add_label(
     owned(&mut tx, "medication", record_id, &perm).await?;
     // only the current version takes a new photo; older versions keep the ones they had
     ownhealth_core::lifecycle::lock_current(&mut tx, "medication_statement", record_id).await?;
-    let blobs = rt.blobs.clone();
     let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
     let owner = ownhealth_core::blobs::BlobOwner::Profile(perm.profile.id);
-    let sha = tokio::task::spawn_blocking(move || blobs.put_bytes(owner, &bytes))
-        .await
-        .map_err(|e| ownhealth_core::Error::Other(e.into()))?
-        .map_err(ownhealth_core::Error::from)?;
+    // lands under this transaction's write claim, held until the document row commits
+    let (sha, _) = ownhealth_core::arrive::store_bytes(&mut tx, &rt.blobs, owner, bytes).await?;
     let doc = ownhealth_core::documents::create_document(
         &mut tx,
         &ownhealth_core::documents::NewDocument {

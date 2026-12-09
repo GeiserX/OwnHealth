@@ -26,7 +26,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ownhealth_core::arrive::{Arrival, Arrived, arrive};
-use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::blobs::{BlobOwner, BlobStore, Staged, land_claimed};
 use ownhealth_core::config::Settings;
 use ownhealth_core::error::{Error, Result};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
@@ -500,9 +500,10 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
-/// Read a scanned file into the blob store from one open handle. None when the handle is not the
-/// file the scan saw (swapped, for a link or anything else) or the file changed while we read it.
-fn read_stable(blobs: &BlobStore, owner: BlobOwner, f: &Ready) -> std::io::Result<Option<(String, u64)>> {
+/// Stage a scanned file in the blob store from one open handle; it lands under the arrival's write
+/// claim (`blobs::land_claimed`). None when the handle is not the file the scan saw (swapped, for a
+/// link or anything else) or the file changed while we read it.
+fn read_stable(blobs: &BlobStore, owner: BlobOwner, f: &Ready) -> std::io::Result<Option<Staged>> {
     let file = match open_no_follow(&f.path) {
         Ok(file) => file,
         // a link put in its place (O_NOFOLLOW), or the file is gone: not the file the scan saw
@@ -515,11 +516,11 @@ fn read_stable(blobs: &BlobStore, owner: BlobOwner, f: &Ready) -> std::io::Resul
     if !same(&file.metadata()?)? {
         return Ok(None);
     }
-    let (sha, size) = blobs.put_reader(owner, &file).map_err(std::io::Error::other)?;
-    if size != f.size || !same(&file.metadata()?)? {
+    let staged = blobs.stage(owner, &file).map_err(std::io::Error::other)?;
+    if staged.size() != f.size || !same(&file.metadata()?)? {
         return Ok(None);
     }
-    Ok(Some((sha, size)))
+    Ok(Some(staged))
 }
 
 /// The metadata of one directory entry, without following a link; None when the entry went away
@@ -712,11 +713,12 @@ async fn take(pool: &PgPool, blobs: &BlobStore, source: &Source, f: &Ready) -> R
     };
     let (b, g) = (blobs.clone(), f.clone());
     let owner = BlobOwner::Profile(profile_id);
-    let Some((sha, size)) = blocking(move || read_stable(&b, owner, &g)).await? else {
+    let Some(staged) = blocking(move || read_stable(&b, owner, &g)).await? else {
         return Ok(Taken::Left);
     };
     let key = f.key();
     let mut tx = pool.begin().await?;
+    let (sha, size) = land_claimed(&mut tx, owner, staged).await?;
     let a = arrive(
         &mut tx,
         blobs,
@@ -965,7 +967,7 @@ mod tests {
         f.size = std::fs::metadata(&secret)?.len();
         std::fs::remove_file(&f.path)?;
         std::os::unix::fs::symlink(&secret, &f.path)?;
-        assert_eq!(read_stable(&blobs, BlobOwner::Reference, &f)?, None);
+        assert!(read_stable(&blobs, BlobOwner::Reference, &f)?.is_none());
         Ok(())
     }
 
@@ -989,12 +991,12 @@ mod tests {
         assert!(status.success(), "mkfifo");
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(read_stable(&blobs, BlobOwner::Reference, &f).map_err(|e| e.to_string()));
+            let _ = tx.send(read_stable(&blobs, BlobOwner::Reference, &f).map(|staged| staged.is_none()).map_err(|e| e.to_string()));
         });
         let got = rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| std::io::Error::other("the read hung on the FIFO"))?;
-        assert_eq!(got, Ok(None));
+        assert_eq!(got, Ok(true));
         Ok(())
     }
 

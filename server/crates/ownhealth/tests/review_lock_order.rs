@@ -624,59 +624,34 @@ async fn review_lock_order_ocr_backfill_reads_pages_added_while_it_waited() -> R
     Ok(())
 }
 
-/// A removal of an upload's bytes takes the copy lock before the blob lock, as every removal does. A
-/// removal that waits behind a backup holds no blob lock, so another removal that holds the copy lock
-/// can still take the blob lock and finish, and the backup then runs.
+/// A removal of an upload's bytes never waits for a backup: while one copies the files the removal
+/// answers at once that it must run again, holds nothing and leaves the file; after the copy it runs.
 #[tokio::test]
-async fn review_lock_order_upload_removal_waits_for_a_backup_before_its_blob_lock() -> Result<()> {
-    use ownhealth_core::blobs::{BlobOwner, end_copy, hold_for_copy, removal_lock, remove_unheld_upload};
-    use ownhealth_core::lock_set::{BlobMode, lock_blob};
+async fn review_lock_order_upload_removal_never_waits_for_a_backup() -> Result<()> {
+    use ownhealth_core::blobs::{BlobOwner, end_copy, hold_for_copy, remove_unheld_upload};
     let f = Fixture::new().await?;
     let profile = f.profile();
     let sha = f.jobs.blobs.put_bytes(
         BlobOwner::Profile(profile),
-        b"synthetic upload removed while a backup waits",
+        b"synthetic upload removed while a backup copies",
     )?;
-    // Postgres reorders a wait queue to break a cycle only after `deadlock_timeout`, so a slow check
-    // makes a cycle show as a lock timeout below.
-    let slow = "set deadlock_timeout = '30s'";
-    let (mut first, first_pid) = transaction(&f.db.pool).await?;
-    sqlx::query(slow).execute(&mut *first).await?;
-    removal_lock(&mut first, true).await?;
     let mut backup = f.db.pool.acquire().await?;
-    sqlx::query(slow).execute(&mut *backup).await?;
-    let backup_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *backup)
-        .await?;
-    let (mut second, _) = transaction(&f.db.pool).await?;
-    sqlx::query(slow).execute(&mut *second).await?;
-    let copying = async {
-        hold_for_copy(&mut backup).await?;
-        end_copy(&mut backup).await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let removing = async {
-        // The backup queues behind the first removal before the second removal starts.
-        wait_for_lock(&f.db.pool, first_pid).await?;
-        remove_unheld_upload(&mut second, &f.jobs.blobs, profile, &sha).await?;
-        second.commit().await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let finishing = async {
-        wait_for_lock(&f.db.pool, backup_pid)
-            .await
-            .context("the second removal did not queue behind the backup")?;
-        sqlx::query("set local lock_timeout = '2s'")
-            .execute(&mut *first)
-            .await?;
-        let locked = lock_blob(&mut first, profile, &sha, BlobMode::Exclusive).await;
-        first.rollback().await?;
-        locked.context("the first removal waited for a blob lock held by a removal that waits for it")
-    };
-    let (copied, removed, finished) = tokio::join!(copying, removing, finishing);
-    finished?;
-    copied?;
-    removed?;
+    hold_for_copy(&mut backup).await?;
+    let mut tx = f.db.pool.begin().await?;
+    let removed = tokio::time::timeout(
+        Duration::from_secs(5),
+        remove_unheld_upload(&mut tx, &f.jobs.blobs, profile, &sha),
+    )
+    .await;
+    tx.rollback().await?;
+    end_copy(&mut backup).await?;
+    let removed = removed.context("the removal waited for the backup")??;
+    assert!(!removed, "a removal ran while a backup copied the files");
+    assert!(f.jobs.blobs.exists(BlobOwner::Profile(profile), &sha));
+    let mut tx = f.db.pool.begin().await?;
+    assert!(remove_unheld_upload(&mut tx, &f.jobs.blobs, profile, &sha).await?);
+    tx.commit().await?;
+    assert!(!f.jobs.blobs.exists(BlobOwner::Profile(profile), &sha));
     Ok(())
 }
 
@@ -1385,7 +1360,14 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
     // The gate holds because an exclusive file lock is gated by its profile row or bare and alone: a
     // removal's lock with only the copy lock before it passes, and nothing may follow it ...
     let mut tx = f.db.pool.begin().await?;
-    ownhealth_core::lock_set::lock_blob_removal(&mut tx, f.profile(), &fresh, true).await?;
+    let claimed = ownhealth_core::blobs::claim(
+        &mut tx,
+        ownhealth_core::blobs::BlobOwner::Profile(f.profile()),
+        &fresh,
+        ownhealth_core::blobs::ClaimMode::Remove,
+    )
+    .await?;
+    assert!(matches!(claimed, ownhealth_core::blobs::Claim::Remove(_)), "{claimed:?}");
     let mut attempt = (*tx).begin().await?;
     let refused = ownhealth_core::lock_set::lock_profile(&mut attempt, f.profile(), RowMode::KeyShare).await;
     attempt.rollback().await?;
@@ -1408,13 +1390,31 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
     Ok(())
 }
 
+/// A row lock records only the rows it locked: a document that is gone holds no place in the order,
+/// so a file lock asked after it passes.
+#[tokio::test]
+#[cfg_attr(not(debug_assertions), ignore = "the lock order check runs in debug builds")]
+async fn review_lock_order_a_row_that_is_gone_is_not_recorded_as_held() -> Result<()> {
+    use ownhealth_core::lock_set::{BlobMode, LockSet, RowMode, lock_blob};
+    let f = Fixture::new().await?;
+    let mut tx = f.db.pool.begin().await?;
+    LockSet::new()
+        .document(uuid::Uuid::new_v4(), RowMode::Update)
+        .acquire(&mut tx)
+        .await?;
+    let after = lock_blob(&mut tx, f.profile(), &"ab".repeat(32), BlobMode::Shared).await;
+    tx.rollback().await?;
+    after.context("a file lock after a document row that does not exist")?;
+    Ok(())
+}
+
 /// The copy lock is checked against the order before it waits: a removal asked after a document row is
 /// refused at once, even while a backup copies the files, and never waits for that backup while it holds
 /// the row.
 #[tokio::test]
 #[cfg_attr(not(debug_assertions), ignore = "the lock order check runs in debug builds")]
 async fn review_lock_order_a_copy_lock_after_a_document_lock_is_refused_before_it_waits() -> Result<()> {
-    use ownhealth_core::blobs::{end_copy, hold_for_copy, removal_lock};
+    use ownhealth_core::blobs::{end_copy, hold_for_copy, wait_for_copy};
     use ownhealth_core::lock_set::{LockSet, RowMode};
     use sqlx::Connection;
     let f = Fixture::new().await?;
@@ -1427,7 +1427,7 @@ async fn review_lock_order_a_copy_lock_after_a_document_lock_is_refused_before_i
         .acquire(&mut tx)
         .await?;
     let mut attempt = (*tx).begin().await?;
-    let asked = tokio::time::timeout(Duration::from_secs(5), removal_lock(&mut attempt, true)).await;
+    let asked = tokio::time::timeout(Duration::from_secs(5), wait_for_copy(&mut attempt)).await;
     let refused = match asked {
         Ok(refused) => {
             attempt.rollback().await?;
@@ -1444,7 +1444,10 @@ async fn review_lock_order_a_copy_lock_after_a_document_lock_is_refused_before_i
     tx.rollback().await?;
     end_copy(&mut backup).await?;
     let error = refused.expect_err("a copy lock after a document row must be refused");
-    assert!(error.to_string().contains("lock order: copy"), "{error:?}");
+    assert!(
+        error.to_string().contains("lock order: a copy lock that waits for a backup"),
+        "{error:?}"
+    );
     Ok(())
 }
 

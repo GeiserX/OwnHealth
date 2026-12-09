@@ -1129,7 +1129,7 @@ async fn archive_new_rows(
         return Ok(());
     }
     let bytes = serde_json::to_vec(&fresh).map_err(ownhealth_core::Error::from)?;
-    let (stored, _) = store_bytes(&ctx.blobs, BlobOwner::Profile(profile), bytes).await?;
+    let (stored, _) = store_bytes(&mut *conn, &ctx.blobs, BlobOwner::Profile(profile), bytes).await?;
     sqlx::query(
         "insert into source_item (source_id, external_id, blob_sha256, profile_id)
          select $1, k, $3, $4 from unnest($2::text[]) k on conflict do nothing",

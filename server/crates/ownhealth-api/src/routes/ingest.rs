@@ -155,22 +155,29 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
     Ok(out)
 }
 
-/// Put the spooled files in the blob store (off the async threads).
-async fn store(rt: &Runtime, owner: BlobOwner, files: &[Spool]) -> R<Vec<StoredFile>> {
-    let mut stored = Vec::with_capacity(files.len());
+/// Put the spooled files in the blob store: staged off the async threads, then landed under the write
+/// claims of `conn`'s transaction, which the arrivals of the same transaction hold until they commit.
+async fn store(rt: &Runtime, conn: &mut sqlx::PgConnection, owner: BlobOwner, files: &[Spool]) -> R<Vec<StoredFile>> {
+    let mut staged = Vec::with_capacity(files.len());
     for f in files {
         let (blobs, path) = (rt.blobs.clone(), f.path.clone());
-        let (sha256, size) = tokio::task::spawn_blocking(move || blobs.put_file(owner, &path))
+        let one = tokio::task::spawn_blocking(move || blobs.stage(owner, std::fs::File::open(&path)?))
             .await
             .map_err(|e| Error::Other(e.into()))?
             .map_err(Error::from)?;
-        stored.push(StoredFile {
+        staged.push(one);
+    }
+    let landed =
+        ownhealth_core::blobs::land_all_claimed(conn, owner, staged, ownhealth_core::blobs::ClaimMode::Write).await?;
+    Ok(files
+        .iter()
+        .zip(landed)
+        .map(|(f, (sha256, size))| StoredFile {
             filename: f.filename.clone(),
             sha256,
             size: i64::try_from(size).unwrap_or(i64::MAX),
-        });
-    }
-    Ok(stored)
+        })
+        .collect())
 }
 
 fn items(stored: &[StoredFile], arrived: &[Arrived]) -> R<Value> {
@@ -195,7 +202,7 @@ async fn share_target(State(rt): State<Runtime>, caller: Caller, headers: Header
         .unwrap_or_else(|| "me".into());
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, profile.trim(), None, Some("import")).await?;
-    let stored = store(&rt, BlobOwner::Profile(perm.profile.id), &form.files).await?;
+    let stored = store(&rt, &mut tx, BlobOwner::Profile(perm.profile.id), &form.files).await?;
     drop(form);
     let arrived = share::ingest_files(
         &mut tx,
@@ -230,9 +237,9 @@ async fn shortcut_push(rt: &Runtime, source: &Source, req: Request) -> R<(RunOut
         ))
     })?;
     let form = read_form(rt, req, &["file", "files"]).await?;
-    let stored = store(rt, BlobOwner::Profile(profile_id), &form.files).await?;
-    drop(form);
     let mut tx = rt.pool.begin().await?;
+    let stored = store(rt, &mut tx, BlobOwner::Profile(profile_id), &form.files).await?;
+    drop(form);
     let arrived = share::ingest_files(
         &mut tx,
         &rt.blobs,

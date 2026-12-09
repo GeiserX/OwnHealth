@@ -187,21 +187,33 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
     let perm = caller.require(&mut tx, &profile, None, Some("import")).await?;
     // never a refusal: a zone Postgres does not know, even by its current name, is no zone
     let zone = ownhealth_devices::cgm_csv::known_zone(&mut tx, timezone.as_deref()).await?;
-    let mut stored = Vec::with_capacity(files.len());
+    // Stage every file, then land them all under the upload's claims, held exclusively until this
+    // transaction ends (`blobs::land_all_claimed`): a removal queued for the same bytes before (a
+    // duplicate arrival's) waits for this upload, then sees its rows, and the files the
+    // classification below reads are the ones the importer opens.
+    let owner = BlobOwner::Profile(perm.profile.id);
+    let mut staged = Vec::with_capacity(files.len());
     for f in &files {
         let blobs = rt.blobs.clone();
         let path = f.path.clone();
-        let owner = BlobOwner::Profile(perm.profile.id);
-        let (sha256, size) = tokio::task::spawn_blocking(move || blobs.put_file(owner, &path))
+        let one = tokio::task::spawn_blocking(move || blobs.stage(owner, std::fs::File::open(&path)?))
             .await
             .map_err(|e| Error::Other(e.into()))?
             .map_err(Error::from)?;
-        stored.push(StoredFile {
+        staged.push(one);
+    }
+    let landed =
+        ownhealth_core::blobs::land_all_claimed(&mut tx, owner, staged, ownhealth_core::blobs::ClaimMode::WriteAlone)
+            .await?;
+    let stored: Vec<StoredFile> = files
+        .iter()
+        .zip(landed)
+        .map(|(f, (sha256, size))| StoredFile {
             filename: f.filename.clone(),
             sha256,
             size: i64::try_from(size).unwrap_or(i64::MAX),
-        });
-    }
+        })
+        .collect();
     drop(files);
     use ownhealth_core::review_locks::{MAX_REASSIGN_RETRIES, lock_upload_profiles};
     // Read the files before any profile lock, and once for every attempt below.

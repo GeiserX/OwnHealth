@@ -11,8 +11,8 @@
 //! settles any upload such a close left ([`settle_left_behind`]). The upload row
 //! goes at once; the `imaging.release_upload` job then removes the zip, once no row of the profile
 //! names those bytes (and the plain copy once no row names them at all: the same check as a profile
-//! delete, `household::BLOB_COLUMNS`), waiting while a backup copies the files
-//! (`blobs::removal_lock`). A held study of a removed upload that is reopened refuses Accept with
+//! delete, `household::BLOB_COLUMNS`), under the removal claim of the zip (`blobs::claim`); while a
+//! backup copies the files it runs again after the copy, holding no worker meanwhile. A held study of a removed upload that is reopened refuses Accept with
 //! [`crate::import::UPLOAD_REMOVED`].
 //!
 //! Removal and review decisions lock the profile, the zip advisory key and the upload,
@@ -23,9 +23,8 @@ use std::collections::HashSet;
 
 use futures::future::BoxFuture;
 use ownhealth_auth::household::{held_by, still_referenced};
-use ownhealth_core::blobs::{BlobOwner, sha256_hex_to_bytes};
+use ownhealth_core::blobs::{BlobOwner, Claim, ClaimMode, claim, sha256_hex_to_bytes};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue};
-use ownhealth_core::lock_set::lock_blob_removal;
 use ownhealth_core::review::ReviewItem;
 use ownhealth_core::review_locks::lock_imaging_import;
 use ownhealth_core::{Error, Result};
@@ -237,15 +236,21 @@ pub async fn release(ctx: JobContext, job: Job) -> HandlerResult {
         .ok_or_else(|| JobError::permanent("the job names no zip"))?
         .to_ascii_lowercase();
     let mut tx = ctx.pool.begin().await?;
-    // the copy lock, then the lock an upload of the same bytes to the profile takes shared (upload::record)
-    lock_blob_removal(&mut tx, profile_id, &sha, true).await?;
+    // the removal claim: it waits for an upload of the same bytes to the profile (upload::record), and
+    // answers at once while a backup copies the files
+    let owner = BlobOwner::Profile(profile_id);
+    let Claim::Remove(removal) = claim(&mut tx, owner, &sha, ClaimMode::Remove).await? else {
+        return Err(JobError {
+            waits: true,
+            ..JobError::retry("a backup is copying the files; the zip goes after it")
+        });
+    };
     // every blob column a profile delete checks (household::BLOB_COLUMNS), with the same ownership
     let bytes = sha256_hex_to_bytes(&sha).map_err(Error::from)?;
-    let owner = BlobOwner::Profile(profile_id);
     let gone = if !still_referenced(&mut tx, &bytes).await? {
-        ctx.blobs.delete(owner, &sha).map_err(Error::from)?
+        ctx.blobs.unlink(&removal).map_err(Error::from)?
     } else if !held_by(&mut tx, profile_id, &sha).await? {
-        ctx.blobs.drop_sealed(owner, &sha).map_err(Error::from)?
+        ctx.blobs.unlink_owned(&removal).map_err(Error::from)?
     } else {
         false
     };

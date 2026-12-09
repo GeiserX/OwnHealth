@@ -238,6 +238,12 @@ fn import(
     }
 }
 
+/// The removal jobs the pruned pushes queued (`blobs::queue_removal`), run to the end.
+async fn removals(env: &Env) -> anyhow::Result<usize> {
+    let kinds = [ownhealth_core::blobs::REMOVE_UPLOAD_JOB.to_string()];
+    Ok(ownhealth_core::jobs::drain(&env.ctx, "core", 10, Some(&kinds)).await?)
+}
+
 #[tokio::test]
 async fn a_day_bucket_resent_after_the_phone_changed_time_zone_stays_one_sample() -> R {
     let env = Env::new().await?;
@@ -371,6 +377,7 @@ async fn push_bodies_older_than_the_keep_window_are_removed() -> R {
         .execute(&env.db.pool)
         .await?;
     import(&env, &source, &push(start() + Duration::hours(5))).await?;
+    removals(&env).await?;
     let kept: Vec<String> =
         sqlx::query_scalar("select encode(blob_sha256, 'hex') from source_item where source_id = $1 order by seen_at")
             .bind(source.id)
@@ -432,6 +439,7 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     // Alex's push expires first: his copy goes, Sam's stays
     age(mine.id).await?;
     import(&env, &mine, &push(start() + Duration::hours(4))).await?;
+    removals(&env).await?;
     assert!(
         !env.blobs.exists(owner(alex), &sha),
         "Alex's copy stayed after his last push went"
@@ -440,6 +448,7 @@ async fn each_persons_copy_of_a_shared_push_goes_with_their_own_last_push() -> R
     // then Sam's: his copy goes too
     age(theirs.id).await?;
     import(&env, &theirs, &push(start() + Duration::hours(5))).await?;
+    removals(&env).await?;
     assert!(
         !env.blobs.exists(owner(sam), &sha),
         "Sam's copy stayed after his last push went"

@@ -32,7 +32,7 @@ use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jose::{self, JoseError};
 use ownhealth_core::net::{self, Egress, NetError};
-use ownhealth_core::{Error, Result};
+use ownhealth_core::Result;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -1107,9 +1107,9 @@ pub async fn store(
                 (Form::Text, _) | (_, None) => named,
                 (_, Some(given)) => given.to_string(),
             };
-            let sha = blobs
-                .put_bytes(BlobOwner::Profile(profile.id), bytes)
-                .map_err(|e| Error::Other(e.into()))?;
+            // lands under this transaction's write claim, held until the document row commits
+            let (sha, _) = ownhealth_core::arrive::store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile.id), bytes.to_vec())
+                .await?;
             let doc = create_document(
                 &mut *conn,
                 &NewDocument {

@@ -125,6 +125,14 @@ impl Env {
     }
 }
 
+/// One retry of a rule's locked PDFs, in its own transaction, as the route runs it.
+async fn retry(env: &Env, rule: Uuid) -> anyhow::Result<Vec<Uuid>> {
+    let mut tx = env.db.pool.begin().await?;
+    let opened = email::retry_locked(&mut tx, &env.ctx.blobs, &env.sb, rule).await?;
+    tx.commit().await?;
+    Ok(opened)
+}
+
 fn fixture(name: &str) -> anyhow::Result<Vec<u8>> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../fixtures/A-email/injection")
@@ -479,13 +487,9 @@ async fn a_locked_pdf_held_before_its_password_opens_once_the_password_is_added(
     let rule = email::list_rules(&mut c, source.id).await?[0].id;
     // a wrong password changes nothing
     email::add_pdf_password(&mut c, &env.sb, rule, &SecretString::new("99999999R"), None).await?;
-    assert!(
-        email::retry_locked(&mut c, &env.ctx.blobs, &env.sb, rule)
-            .await?
-            .is_empty()
-    );
+    assert!(retry(&env, rule).await?.is_empty());
     email::add_pdf_password(&mut c, &env.sb, rule, &SecretString::new("12345678Z"), Some("DNI")).await?;
-    let opened = email::retry_locked(&mut c, &env.ctx.blobs, &env.sb, rule).await?;
+    let opened = retry(&env, rule).await?;
     assert_eq!(opened.len(), 1, "{opened:?}");
     let derived: Option<Uuid> = sqlx::query_scalar("select derived_from from document where id = $1")
         .bind(opened[0])
@@ -498,11 +502,7 @@ async fn a_locked_pdf_held_before_its_password_opens_once_the_password_is_added(
     assert_eq!(status, "dismissed");
     assert_eq!(env.n("select count(*) from job where kind = 'import.pdf'").await?, 1);
     // nothing left to open
-    assert!(
-        email::retry_locked(&mut c, &env.ctx.blobs, &env.sb, rule)
-            .await?
-            .is_empty()
-    );
+    assert!(retry(&env, rule).await?.is_empty());
     drop(c);
 
     // the same path through the mailbox: a report held before its password, sent again after it
@@ -616,9 +616,9 @@ async fn allowing_a_sender_already_listed_for_another_profile_is_refused() -> R 
         .await?
         .quarantine_id
         .ok_or_else(|| anyhow::anyhow!("not held"))?;
-    let mut c = env.db.pool.acquire().await?;
+    let mut tx = env.db.pool.begin().await?;
     let r = email::release(
-        &mut c,
+        &mut tx,
         &env.ctx.blobs,
         Some(&env.sb),
         qid,
@@ -628,12 +628,15 @@ async fn allowing_a_sender_already_listed_for_another_profile_is_refused() -> R 
     )
     .await;
     assert!(matches!(r, Err(ownhealth_core::Error::Review(_))), "{r:?}");
+    drop(tx);
+    let mut c = env.db.pool.acquire().await?;
     let rules = email::list_rules(&mut c, source.id).await?;
     assert_eq!(rules.len(), 2);
     assert!(rules.iter().all(|r| r.profile_id == env.fam.profile("alex")));
     // into the profile the rule already names, allowing is a no-op and the release goes through
+    let mut tx = env.db.pool.begin().await?;
     let out = email::release(
-        &mut c,
+        &mut tx,
         &env.ctx.blobs,
         Some(&env.sb),
         qid,
@@ -642,6 +645,7 @@ async fn allowing_a_sender_already_listed_for_another_profile_is_refused() -> R 
         true,
     )
     .await?;
+    tx.commit().await?;
     assert_eq!(out.document_ids.len(), 1);
     Ok(())
 }
@@ -888,13 +892,18 @@ async fn allowing_a_sender_needs_a_trusted_receiving_server() -> R {
         .quarantine_id
         .ok_or_else(|| anyhow::anyhow!("not held"))?;
     let (user, carmen) = (env.fam.user("alex"), env.fam.profile("carmen"));
-    let mut c = env.db.pool.acquire().await?;
+    // each release in its own transaction, as the route runs it
+    let mut tx = env.db.pool.begin().await?;
     // the rule it would add requires authentication nobody can give here: refused, nothing changed
-    let r = email::release(&mut c, &env.ctx.blobs, Some(&env.sb), qid, user, carmen, true).await;
+    let r = email::release(&mut tx, &env.ctx.blobs, Some(&env.sb), qid, user, carmen, true).await;
     assert!(matches!(r, Err(ownhealth_core::Error::Invalid(_))), "{r:?}");
+    drop(tx);
+    let mut c = env.db.pool.acquire().await?;
     assert!(email::list_rules(&mut c, source.id).await?.len() == 1);
     // releasing just this one message still works
-    let out = email::release(&mut c, &env.ctx.blobs, Some(&env.sb), qid, user, carmen, false).await?;
+    let mut tx = env.db.pool.begin().await?;
+    let out = email::release(&mut tx, &env.ctx.blobs, Some(&env.sb), qid, user, carmen, false).await?;
+    tx.commit().await?;
     assert_eq!(out.document_ids.len(), 1);
     Ok(())
 }

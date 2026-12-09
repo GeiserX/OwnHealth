@@ -1,11 +1,14 @@
 //! "A document arrives": the one entry point every inbox calls (email, watched folder, Paperless,
 //! share target, iOS Shortcut), ingestion.md 2 and 3.
 //!
-//! The bytes are already in the blob store (`store_bytes`). `arrive` then runs, in the caller's
-//! transaction:
+//! The bytes are already in the blob store, landed under the caller's write claim in the same
+//! transaction (`store_bytes`, `blobs::land_claimed`). `arrive` then runs, in that transaction:
 //!
-//! 1. the source's own id (Message-ID, Paperless id, path) seen before: stop (`AlreadySeen`);
-//! 2. sniff the kind; a kind nobody imports is remembered and listed, not processed (`Unsupported`);
+//! 1. the source's own id (Message-ID, Paperless id, path) seen before: stop (`AlreadySeen`), and when
+//!    the earlier copy was released, queue the removal of this one (`blobs::queue_removal`);
+//! 2. claim the bytes for writing (`blobs::claim`) and read them under the claim, so no removal can
+//!    take the file between this read and the commit of the rows that name it;
+//!    then sniff the kind; a kind nobody imports is remembered and listed, not processed (`Unsupported`);
 //! 3. exact file hash for the profile: one more `document_source` row on the existing document, stop
 //!    (`Duplicate`);
 //! 4. enqueue the importer: `import.pdf` for PDFs and images (classify, text layer first, OCR or
@@ -20,7 +23,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::blobs::{BlobOwner, BlobStore, remove_unheld_upload_or_defer, sha256_hex_to_bytes};
+use crate::blobs::{BlobOwner, BlobStore, ClaimMode, claim, land_claimed, queue_removal, sha256_hex_to_bytes};
 use crate::dedup::{record_item, seen_item};
 use crate::documents::{NewDocument, UploadKind, create_document, job_kind, mime, projected_export, sniff_reader};
 use crate::error::{Error, Result};
@@ -86,16 +89,15 @@ pub enum Arrived {
     Unsupported { kind: UploadKind },
 }
 
-/// Put `owner`'s bytes in the blob store off the async runtime. Returns `(sha256 hex, size)`.
-pub async fn store_bytes(blobs: &BlobStore, owner: BlobOwner, data: Vec<u8>) -> Result<(String, u64)> {
-    let blobs = blobs.clone();
-    tokio::task::spawn_blocking(move || {
-        let n = data.len() as u64;
-        blobs.put_bytes(owner, &data).map(|sha| (sha, n))
-    })
-    .await
-    .map_err(|e| Error::Other(anyhow::anyhow!("blob write task failed: {e}")))?
-    .map_err(Error::from)
+/// Put `owner`'s bytes in the blob store, in the transaction whose rows will name them: they are staged
+/// off the async runtime, then land under this transaction's write claim (`blobs::land_claimed`), which
+/// holds until it ends. Returns `(sha256 hex, size)`.
+pub async fn store_bytes(conn: &mut PgConnection, blobs: &BlobStore, owner: BlobOwner, data: Vec<u8>) -> Result<(String, u64)> {
+    let store = blobs.clone();
+    let staged = tokio::task::spawn_blocking(move || store.stage(owner, &data[..]))
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("blob write task failed: {e}")))??;
+    land_claimed(conn, owner, staged).await
 }
 
 async fn sniff_blob(blobs: &BlobStore, owner: BlobOwner, sha256: &str, filename: String) -> Result<UploadKind> {
@@ -125,7 +127,7 @@ async fn remember(conn: &mut PgConnection, a: &Arrival<'_>, document_id: Option<
 
 /// A previously imported account export can match the next arrival by its raw hash, even when its
 /// new inbox ID differs. The original archive has already been released, so release this copy too.
-async fn export_duplicate(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>) -> Result<Option<Arrived>> {
+async fn export_duplicate(conn: &mut PgConnection, a: &Arrival<'_>) -> Result<Option<Arrived>> {
     let (Some(source), Some(ext)) = (a.source_id, a.external_id) else {
         return Ok(None);
     };
@@ -155,7 +157,7 @@ async fn export_duplicate(conn: &mut PgConnection, blobs: &BlobStore, a: &Arriva
     .bind(hash)
     .execute(&mut *conn)
     .await?;
-    remove_unheld_upload_or_defer(conn, blobs, a.household_id, a.profile_id, a.sha256).await?;
+    queue_removal(conn, a.household_id, a.profile_id, a.sha256).await?;
     Ok(Some(match document_id {
         Some(document_id) => Arrived::Duplicate { document_id },
         None => Arrived::AlreadySeen { document_id: None },
@@ -163,9 +165,8 @@ async fn export_duplicate(conn: &mut PgConnection, blobs: &BlobStore, a: &Arriva
 }
 
 /// An export kind's key of `profile`, under the profile row in share mode, as an upload takes them. A
-/// duplicate arrival then removes its raw copy with an exclusive file lock, which the lock order takes
-/// under the profile row once the transaction holds another lock. That removal never waits for a backup
-/// while it holds these: it queues itself instead (`blobs::remove_unheld_upload_or_defer`).
+/// duplicate arrival queues the removal of its raw copy (`blobs::queue_removal`): it holds a write claim
+/// of the bytes, and the removal runs in a transaction of its own.
 async fn lock_export(conn: &mut PgConnection, profile: Uuid, flag: &str) -> Result<()> {
     crate::lock_set::LockSet::new()
         .profile(profile, crate::lock_set::RowMode::Share)
@@ -183,39 +184,29 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
     if let (Some(source_id), Some(ext)) = (a.source_id, a.external_id)
         && let Some(item) = seen_item(&mut *conn, source_id, ext).await?
     {
+        // The earlier copy was released, and storing this arrival put it back: its removal reads the
+        // holders again in a job of its own, after this transaction.
         if item.raw_released_at.is_some()
             && item.profile_id == Some(a.profile_id)
             && item.blob_sha256.as_deref() == Some(sha256_hex_to_bytes(a.sha256)?.as_slice())
         {
-            let kind = sniff_blob(
-                blobs,
-                BlobOwner::Profile(a.profile_id),
-                a.sha256,
-                a.filename.unwrap_or("").into(),
-            )
-            .await;
-            match kind {
-                Ok(kind) => {
-                    if let Some(flag) = projected_export(kind) {
-                        lock_export(&mut *conn, a.profile_id, flag).await?;
-                    }
-                    remove_unheld_upload_or_defer(&mut *conn, blobs, a.household_id, a.profile_id, a.sha256).await?;
-                }
-                Err(Error::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
+            queue_removal(&mut *conn, a.household_id, a.profile_id, a.sha256).await?;
         }
         return Ok(Arrived::AlreadySeen {
             document_id: item.document_id,
         });
     }
+    // Every branch below writes a row that names the bytes: claim them first, then read them, so the
+    // file this read finds stays until the rows commit. A file a removal took before the claim is not
+    // found here, and nothing names it.
+    claim(&mut *conn, BlobOwner::Profile(a.profile_id), a.sha256, ClaimMode::Write).await?;
     let filename = a.filename.unwrap_or("").to_string();
     let kind = sniff_blob(blobs, BlobOwner::Profile(a.profile_id), a.sha256, filename.clone()).await?;
     if let Some(flag) = projected_export(kind) {
         // Hold the import's lock while registering the raw hash, so a duplicate arrival that
         // shares the running job cannot register a new holder after that job releases the hash.
         lock_export(&mut *conn, a.profile_id, flag).await?;
-        if let Some(duplicate) = export_duplicate(&mut *conn, blobs, a).await? {
+        if let Some(duplicate) = export_duplicate(&mut *conn, a).await? {
             return Ok(duplicate);
         }
     }

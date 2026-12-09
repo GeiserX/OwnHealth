@@ -699,7 +699,8 @@ fn read_stored(reader: impl Read, export: &ExportSettings) -> Result<Vec<Reading
 struct Prepared {
     readings: Vec<Readings>,
     details: Value,
-    kept_sha: Option<String>,
+    /// The readings file, staged: it lands under the write claim of the transaction that files it.
+    kept: Option<ownhealth_core::blobs::Staged>,
 }
 
 fn prepare(ctx: &JobContext, owner: BlobOwner, sha: &str, export: &ExportSettings) -> Result<Prepared> {
@@ -724,7 +725,7 @@ fn prepare(ctx: &JobContext, owner: BlobOwner, sha: &str, export: &ExportSetting
         return Ok(Prepared {
             readings: report.readings,
             details,
-            kept_sha: None,
+            kept: None,
         });
     }
     let mut file = tempfile::tempfile()?;
@@ -764,11 +765,11 @@ fn prepare(ctx: &JobContext, owner: BlobOwner, sha: &str, export: &ExportSetting
         writer.flush()?;
     }
     file.rewind()?;
-    let (kept, _) = ctx.blobs.put_reader(owner, file)?;
+    let kept = ctx.blobs.stage(owner, file)?;
     Ok(Prepared {
         readings: report.readings,
         details,
-        kept_sha: Some(kept),
+        kept: Some(kept),
     })
 }
 
@@ -934,11 +935,7 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
         tokio::task::spawn_blocking(move || prepare(&worker_ctx, BlobOwner::Profile(profile), &worker_sha, &export))
             .await
             .map_err(|e| JobError::from(Error::Other(e.into())))?;
-    let Prepared {
-        readings,
-        details,
-        kept_sha,
-    } = match prepared {
+    let Prepared { readings, details, kept } = match prepared {
         Ok(prepared) => prepared,
         Err(Error::Upload(code)) => {
             let mut tx = ctx.pool.begin().await?;
@@ -955,10 +952,19 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
     // document (`create_document`) takes both again, and must find them held.
     let mut locks = LockSet::new();
     locks.profile(profile, RowMode::Share).export(profile, export.flag);
-    if let Some(kept) = &kept_sha {
-        locks.blob(profile, kept, BlobMode::Shared);
+    if let Some(kept) = &kept {
+        locks.blob(profile, kept.sha256(), BlobMode::Shared);
     }
     locks.acquire(&mut tx).await?;
+    // the readings file lands under the claim just taken, held until this transaction ends
+    let kept_sha = match kept {
+        Some(kept) => Some(
+            ownhealth_core::blobs::land_claimed(&mut tx, BlobOwner::Profile(profile), kept)
+                .await?
+                .0,
+        ),
+        None => None,
+    };
     let (mut out, document) = if let Some(kept) = kept_sha {
         let mut payload = job.payload.clone();
         payload["blob_sha256"] = json!(kept);

@@ -10,7 +10,7 @@ use std::io::{Cursor, Write};
 
 use common::{Env, R};
 use ownhealth_core::arrive::{Arrival, Arrived, arrive};
-use ownhealth_core::blobs::BlobOwner;
+use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB};
 use ownhealth_core::documents::{StoredFile, dispatch_upload, sniff};
 use ownhealth_core::jobs;
 use serde_json::{Value, json};
@@ -301,6 +301,7 @@ async fn a_garmin_zip_from_an_inbox_keeps_its_channel_and_releases_the_raw_blob(
         Arrived::Duplicate { document_id: doc }
     );
     tx.commit().await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?; // the queued removal of the copy runs
     assert!(!env.blobs.exists(owner, &sha), "duplicate stored the raw ZIP again");
 
     env.blobs.put_bytes(owner, &archive)?;
@@ -310,6 +311,7 @@ async fn a_garmin_zip_from_an_inbox_keeps_its_channel_and_releases_the_raw_blob(
         Arrived::AlreadySeen { document_id: Some(doc) },
     );
     tx.commit().await?;
+    jobs::drain(&env.ctx, "core", 5, None).await?; // the queued removal of the copy runs
     assert!(
         !env.blobs.exists(owner, &sha),
         "a repeated inbox item stored the ZIP again"
@@ -332,6 +334,8 @@ async fn a_run_again_after_its_commit_returns_the_same_answer() -> R {
     assert_eq!(job.id, id);
     let handler = jobs::handler_for(&job.kind).expect("Garmin handler");
     let first = handler(env.ctx.clone(), job).await?.expect("Garmin result");
+    // the upload's removal job, queued by the import, runs; the Garmin job keeps its lease
+    jobs::drain(&env.ctx, "core", 5, Some(&[REMOVE_UPLOAD_JOB.to_string()])).await?;
     assert!(!env.blobs.exists(BlobOwner::Profile(env.fam.profile("lucia")), &sha));
 
     // The handler committed, but the worker stopped before completing its lease.

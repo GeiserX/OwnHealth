@@ -845,6 +845,7 @@ async fn a_fitbit_zip_from_an_inbox_takes_its_own_lock_and_is_seen_once() -> R {
         Arrived::Duplicate { document_id: doc }
     );
     tx.commit().await?;
+    jobs::drain(&env.ctx, "core", 10, None).await?; // the queued removal of the copy runs
     assert!(!env.blobs.exists(owner, &sha), "the duplicate stored the raw ZIP again");
     Ok(())
 }

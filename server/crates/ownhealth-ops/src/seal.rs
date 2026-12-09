@@ -383,7 +383,9 @@ async fn warm(blobs: &BlobStore, owners: &[BlobOwner]) -> Result<()> {
 /// row that names it says whose it is (a backup that reads the row in between finds the plain file).
 async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut FileProgress) -> Result<Outcome> {
     let bytes = sha256_hex_to_bytes(sha)?;
-    for _ in 0..TRIES {
+    let mut tries = 0;
+    while tries < TRIES {
+        tries += 1;
         let mut conn = pool.acquire().await?;
         let before = owners(&mut conn, &bytes, false).await?;
         warm(blobs, &before.owners).await?;
@@ -401,10 +403,16 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
         if ownhealth_core::review_locks::lock_existing_profiles(&mut tx, &profiles).await? != profiles {
             continue;
         }
-        // a backup that copies the files now may name the plain file: wait for its copy
-        if !blobs::removal_lock(&mut tx, false).await? {
+        // A backup that copies the files now may name the plain file. Its copy is never waited for
+        // while this transaction holds the profiles, which would stall every write and deletion of
+        // them for the whole copy: roll back, wait in a transaction that holds nothing, and look again
+        // (a wait spends no try).
+        if !blobs::claim_folders(&mut tx).await? {
+            tx.rollback().await?;
             tracing::info!("waiting for a running backup to finish copying the files");
-            blobs::removal_lock(&mut tx, true).await?;
+            blobs::wait_for_copy(&mut conn).await?;
+            tries -= 1;
+            continue;
         }
         lock_owner_rows(&mut tx, &before.rows).await?;
         let now = owners(&mut tx, &bytes, true).await?;
@@ -416,6 +424,12 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
         if !now.named() {
             return Ok(Outcome::Unnamed);
         }
+        // The removal claim of the plain copy, last of this transaction's locks: it never waits, and
+        // while a writer of any owner claims the same bytes the plain copy stays, for the next run.
+        let removal = match blobs::claim(&mut tx, BlobOwner::Reference, sha, blobs::ClaimMode::RemoveForgotten).await? {
+            blobs::Claim::Remove(removal) => removal,
+            _ => continue,
+        };
         let claimed = !now.claims.is_empty();
         let (store, sha_owned, owners_now) = (blobs.clone(), sha.to_string(), now.owners.clone());
         let removed_plain = !now.ownerless && !claimed;
@@ -428,7 +442,7 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
                         sealed += 1;
                     }
                 }
-                Ok(removed_plain && store.drop_plain(&sha_owned)?)
+                Ok(removed_plain && store.unlink(&removal)?)
             })();
             (sealed, removal)
         })
