@@ -53,7 +53,7 @@ Migration 1394 adds `observation.ref_basis`: where a lab result's bounds come fr
 - A Spanish FHIR result with a text-only range is read in Spanish (`<2.234` is 2234 per µL).
 - A FHIR result equal to one of its received bounds is inside the range, since FHIR bounds are inclusive (a result of `5` with a received upper bound of `5` is `N`, not `H`).
 
-Migration 1395 adds `observation.source_fhir`: the FHIR resource a source sent for a lab result. From this version on, `observation.fhir` is built from the row as judged (the flag, the reference range, the value's unit and code, and the effective time), so an export never states a flag or a range the row does not store. Results stored before the upgrade keep `null` in `source_fhir`, and their `fhir` stays as it arrived until a writer or `normalize.rederive` stores them again. Readers fall back to `fhir` when `source_fhir` is `null`.
+Migration 1395 adds `observation.source_fhir`: the FHIR resource a source sent for a lab result, exactly as sent (a reviewer's edit changes only `fhir`). From this version on, `observation.fhir` is built from the row as judged (the flag, the reference range, the value's unit and code, and the effective time), so an export never states a flag or a range the row does not store. Results stored before the upgrade keep `null` in `source_fhir`, and their `fhir` stays as it arrived until a writer or `normalize.rederive` stores them again. Readers fall back to `fhir` when `source_fhir` is `null`.
 
 ## Private records migrations
 
