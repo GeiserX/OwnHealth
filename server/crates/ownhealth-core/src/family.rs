@@ -1918,14 +1918,18 @@ pub async fn retract_edge(conn: &mut PgConnection, edge_id: Uuid, reason: &str) 
 /// Re-point current edges when a relative is superseded by a new version so current edges stay
 /// attached to current member IDs. When the new member already holds the same edge (an adoption into
 /// an endpoint that has its own), or the edge would join the member to itself, the old edge ends with
-/// no successor instead of a duplicate.
+/// no successor instead of a duplicate. An edge that would close a cycle ends with no successor too,
+/// and its `status_reason` says so (`"{reason}: would close a cycle"`): the new member's own edges
+/// win, so an endpoint that is X's parent never becomes X's child through an adoption (#328 review
+/// round 4). Each edge is checked against the profile's other current edges and the edges written
+/// before it, so the pedigree stays acyclic, as [`add_edge`] keeps it. Returns the dropped edges.
 async fn repoint_edges_for_member(
     conn: &mut PgConnection,
     profile_id: Uuid,
     old_member_id: Uuid,
     new_member_id: Uuid,
     reason: &str,
-) -> Result<()> {
+) -> Result<Vec<Uuid>> {
     let rows: Vec<FamilyEdge> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {EDGE_COLUMNS} from family_edge          where profile_id = $1 and status = 'current'          and (from_member_id = $2 or to_member_id = $2) for update"
     )))
@@ -1933,6 +1937,17 @@ async fn repoint_edges_for_member(
     .bind(old_member_id)
     .fetch_all(&mut *conn)
     .await?;
+    // the graph a repointed edge is checked against: the profile's other current edges, then each
+    // repointed edge as it is written
+    let moving: std::collections::BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
+    let mut graph: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select id, from_member_id, to_member_id from family_edge where profile_id = $1 and status = 'current'",
+    )
+    .bind(profile_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    graph.retain(|(id, _, _)| !moving.contains(id));
+    let mut dropped = Vec::new();
     for row in rows {
         let from_id = if row.from_member_id == old_member_id {
             new_member_id
@@ -1943,13 +1958,6 @@ async fn repoint_edges_for_member(
             Some(id) if id == old_member_id => Some(new_member_id),
             other => other,
         };
-        sqlx::query(
-            "update family_edge set status = 'superseded', status_reason = $2, superseded_at = now()              where id = $1",
-        )
-        .bind(row.id)
-        .bind(reason)
-        .execute(&mut *conn)
-        .await?;
         let merged: bool = sqlx::query_scalar(
             "select exists (select 1 from family_edge where profile_id = $1 and status = 'current' \
              and from_member_id = $2 and to_member_id is not distinct from $3 and relationship = $4)",
@@ -1960,11 +1968,28 @@ async fn repoint_edges_for_member(
         .bind(&row.relationship)
         .fetch_one(&mut *conn)
         .await?;
-        if merged || to_id == Some(from_id) {
+        let ends = merged || to_id == Some(from_id);
+        let cycle = !ends && would_cycle(&graph, from_id, to_id, None);
+        let why = if cycle {
+            format!("{reason}: would close a cycle")
+        } else {
+            reason.to_string()
+        };
+        sqlx::query(
+            "update family_edge set status = 'superseded', status_reason = $2, superseded_at = now()              where id = $1",
+        )
+        .bind(row.id)
+        .bind(&why)
+        .execute(&mut *conn)
+        .await?;
+        if cycle {
+            dropped.push(row.id);
+        }
+        if ends || cycle {
             continue;
         }
-        sqlx::query(
-            "insert into family_edge (profile_id, from_member_id, to_member_id, relationship,              src_id, accepted_by, supersedes)              values ($1, $2, $3, $4, $5, $6, $7)",
+        let id: Uuid = sqlx::query_scalar(
+            "insert into family_edge (profile_id, from_member_id, to_member_id, relationship,              src_id, accepted_by, supersedes)              values ($1, $2, $3, $4, $5, $6, $7) returning id",
         )
         .bind(row.profile_id)
         .bind(from_id)
@@ -1973,10 +1998,11 @@ async fn repoint_edges_for_member(
         .bind(&row.src_id)
         .bind(&row.accepted_by)
         .bind(row.id)
-        .execute(&mut *conn)
+        .fetch_one(&mut *conn)
         .await?;
+        graph.push((id, from_id, to_id));
     }
-    Ok(())
+    Ok(dropped)
 }
 
 pub async fn get_edge(conn: &mut PgConnection, edge_id: Uuid) -> Result<Option<FamilyEdge>> {

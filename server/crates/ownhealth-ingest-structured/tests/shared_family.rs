@@ -1338,6 +1338,89 @@ async fn an_adoption_keeps_the_local_relatives_edges_and_documents() -> R {
     Ok(())
 }
 
+/// An adoption keeps the pedigree acyclic (#328 review round 4). Two shapes close a cycle when the
+/// local relative's edges move to the shared endpoint: the endpoint is the parent of X and X the
+/// parent of the local relative, or the local relative is the parent of Y and Y the parent of the
+/// endpoint. In each, the endpoint's own edge stays and the moved edge is dropped, superseded with a
+/// reason that says it would close a cycle; an edge that closes nothing still moves.
+#[tokio::test]
+async fn an_adoption_never_closes_a_cycle_in_the_pedigree() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let env = Env::new().await?;
+    // each shape whose adoption closed a cycle, lost an edge or left no reason
+    let mut broken = Vec::new();
+    for endpoint_is_parent in [true, false] {
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+        upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex"), &[TOMAS]).await?;
+        let endpoint = the_shared(&mut tx, alex).await?.id;
+        let plain = Rel { tag: None, ..TOMAS };
+        let (doc, _) = upload(&mut tx, &env, &fam, "alex", Some("synthetic-alex-b"), &[plain]).await?;
+        let adopt = one_item(&mut tx, doc, intake::ADOPT).await?;
+        let local: Uuid = adopt.payload["member_id"]
+            .as_str()
+            .expect("the local relative")
+            .parse()?;
+        let src = SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(user))
+        });
+        let typed = |code: &str| family::MemberIn::new(alex, code);
+        let middle = family::add(&mut tx, &typed("PGRFTH"), &src, "person", None, None)
+            .await?
+            .id;
+        // a relative that closes nothing: its edge moves in both shapes
+        let other = family::add(&mut tx, &typed("PGRMTH"), &src, "person", None, None)
+            .await?
+            .id;
+        let edge = |from: Uuid, to: Uuid| family::EdgeIn {
+            profile_id: alex,
+            from_member_id: from,
+            to_member_id: Some(to),
+            relationship: "parent_of".into(),
+        };
+        // the edge the endpoint keeps, and the local edge that would close the cycle
+        let (kept, moved) = if endpoint_is_parent {
+            ((endpoint, middle), (middle, local))
+        } else {
+            ((middle, endpoint), (local, middle))
+        };
+        family::add_edge(&mut tx, &edge(kept.0, kept.1), &src, "person", None).await?;
+        family::add_edge(&mut tx, &edge(moved.0, moved.1), &src, "person", None).await?;
+        family::add_edge(&mut tx, &edge(local, other), &src, "person", None).await?;
+        approve(&mut tx, &adopt, user, json!({})).await?;
+
+        let mut edges: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "select from_member_id, to_member_id from family_edge where profile_id = $1 and status = 'current'",
+        )
+        .bind(alex)
+        .fetch_all(&mut *tx)
+        .await?;
+        edges.sort();
+        let mut want = vec![(kept.0, Some(kept.1)), (endpoint, Some(other))];
+        want.sort();
+        if edges != want {
+            broken.push(format!("endpoint is parent: {endpoint_is_parent}: edges {edges:?}"));
+            continue;
+        }
+        let reason: Option<String> = sqlx::query_scalar(
+            "select status_reason from family_edge where profile_id = $1 and from_member_id = $2 \
+             and to_member_id = $3 and status = 'superseded'",
+        )
+        .bind(alex)
+        .bind(moved.0)
+        .bind(moved.1)
+        .fetch_one(&mut *tx)
+        .await?;
+        if reason.as_deref() != Some("shared: would close a cycle") {
+            broken.push(format!("endpoint is parent: {endpoint_is_parent}: reason {reason:?}"));
+        }
+    }
+    assert!(broken.is_empty(), "an adoption closed a cycle in the pedigree: {broken:#?}");
+    Ok(())
+}
+
 /// Finding 5 of the #305 review: a shared relative nobody holds any more takes no change from
 /// someone who is not its editor. Another profile's file that would change it waits; only a
 /// restoration of the same version from the same profile needs no editor.
