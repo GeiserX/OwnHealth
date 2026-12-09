@@ -858,7 +858,7 @@ mod tests {
             z.write_all(xml)?;
             z.finish().map_err(unreadable)?;
         }
-        let sha = blobs.put_bytes(
+        let sha = blobs.write_bytes(
             &ownhealth_core::blobs::Claim::unclaimed("test"),
             owner,
             &buf.into_inner(),
@@ -923,7 +923,7 @@ mod tests {
             z.write_all(xml)?;
             z.finish().map_err(unreadable)?;
         }
-        let sha = blobs.put_bytes(
+        let sha = blobs.write_bytes(
             &ownhealth_core::blobs::Claim::unclaimed("test"),
             owner,
             &buf.into_inner(),

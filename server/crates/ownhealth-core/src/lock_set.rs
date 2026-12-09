@@ -12,6 +12,7 @@
 //! | 4 | `imaging_import` rows, then `candidate_row` rows, by id |
 //! | 5 | Dependent rows by id: `source`, `genome_dataset`, then `imaging_study` |
 //! | 6 | Review items by id; a staged transfer after its proposal (`documents::import_transfer`) |
+//! | 7 | A held mail's `quarantine_item` row, for its release (`quarantine::lock_held`) |
 //!
 //! A path never waits for a lock of a lower step while it holds one of a higher step, and within a
 //! step it takes rows in key order. The order a path writes in, or answers in, is its own: a bulk
@@ -56,7 +57,11 @@
 //! never waits while it holds anything another transaction wants. Either way no cycle closes on a file
 //! lock behind the gate.
 //!
-//! A single helper's profile, grant or export lock is recorded but not refused: the one such lock found
+//! Once the transaction claims a file (a blob lock), every acquisition refuses a profile, a grant, an
+//! export key or a mail-move key it does not hold yet in at least the mode asked: each would close a
+//! cycle with a writer that holds that lock and waits for the claim.
+//!
+//! After a row, a single helper's profile, grant or export lock is recorded but not refused: the one such lock found
 //! after a row, a reviewed FHIR acceptance's grant check after the decision's key-share document lock,
 //! meets no path that writes grants and then locks a document. Two acquisitions skip the check, each with
 //! its reason at its call: [`LockSet::acquire_out_of_order`] for the imaging report filing, and
@@ -136,6 +141,7 @@ pub struct LockSet {
     datasets: BTreeSet<Uuid>,
     studies: BTreeSet<Uuid>,
     review_items: BTreeSet<Uuid>,
+    quarantine_items: BTreeSet<Uuid>,
 }
 
 fn stronger<K: Ord, M: Ord + Copy>(map: &mut BTreeMap<K, M>, key: K, mode: M) {
@@ -244,6 +250,13 @@ impl LockSet {
         self
     }
 
+    /// A held mail's row `FOR UPDATE`, for its release (`quarantine::lock_held`): after the profile it
+    /// goes to, as a profile delete takes that profile before it deletes the profile's held mail.
+    pub fn quarantine_item(&mut self, id: Uuid) -> &mut Self {
+        self.quarantine_items.insert(id);
+        self
+    }
+
     /// The documents of the set, in lock order.
     pub fn documents(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.documents.keys().copied()
@@ -319,6 +332,7 @@ impl LockSet {
         self.datasets.extend(&other.datasets);
         self.studies.extend(&other.studies);
         self.review_items.extend(&other.review_items);
+        self.quarantine_items.extend(&other.quarantine_items);
     }
 
     /// Whether holding this set holds every lock of `other`, each in at least its mode.
@@ -339,6 +353,7 @@ impl LockSet {
             && other.datasets.is_subset(&self.datasets)
             && other.studies.is_subset(&self.studies)
             && other.review_items.is_subset(&self.review_items)
+            && other.quarantine_items.is_subset(&self.quarantine_items)
     }
 
     /// Take every lock of the set in the global order, in `conn`'s open transaction (an error when it has
@@ -479,7 +494,8 @@ impl LockSet {
         }
         let (candidates, datasets) = (updates(&self.candidate_rows), updates(&self.datasets));
         let (studies, items) = (updates(&self.studies), updates(&self.review_items));
-        let rows: [(&'static str, Step, &BTreeMap<Uuid, RowMode>); 7] = [
+        let held_mail = updates(&self.quarantine_items);
+        let rows: [(&'static str, Step, &BTreeMap<Uuid, RowMode>); 8] = [
             ("document", Step::Document, &self.documents),
             ("imaging_import", Step::ImagingImport, &self.imaging_imports),
             ("candidate_row", Step::CandidateRow, &candidates),
@@ -487,6 +503,7 @@ impl LockSet {
             ("genome_dataset", Step::Dataset, &datasets),
             ("imaging_study", Step::Study, &studies),
             ("review_item", Step::ReviewItem, &items),
+            ("quarantine_item", Step::QuarantineItem, &held_mail),
         ];
         for (table, step, ids) in rows {
             for (&id, &mode) in ids {
@@ -529,6 +546,7 @@ enum Step {
     Dataset,
     Study,
     ReviewItem,
+    QuarantineItem,
 }
 
 /// One lock of the review order, ordered as [`LockSet::acquire`] takes them. A grant sorts right after
@@ -605,6 +623,7 @@ impl Rank {
                     "Dataset" => Step::Dataset,
                     "Study" => Step::Study,
                     "ReviewItem" => Step::ReviewItem,
+                    "QuarantineItem" => Step::QuarantineItem,
                     _ => return None,
                 },
                 id()?,
@@ -783,15 +802,18 @@ impl HeldOrder {
                 )));
             }
         }
-        // A file claim ranks after the export and mail-move keys: a transaction that claims a file's copy
-        // asks for no such key it does not hold yet. An arrival that held its claim while it waited for its
-        // export key, behind a move that held the key and asked for the same file's claim behind a queued
-        // removal, closed a cycle of three. PostgreSQL breaks that cycle by moving the move ahead of the
-        // removal once `deadlock_timeout` passes, so it cost a stall, not an error; the order removes the
-        // stall. Profiles and grants after a claim stay with the profile gate above and the plans: filing
-        // a document under its claim locks its profile again, in the mode the gate asks for.
+        // A file claim ranks after every profile, grant, export key and mail-move key: a transaction that
+        // claims a file's copy asks for none of them that it does not hold yet, in at least the mode
+        // asked. Each closes a cycle with a writer that takes the lower lock first and then the file:
+        // an arrival that held its claim while it waited for its export key, behind a move that held the
+        // key and asked for the same claim; a claim holder that upgraded its profile row, or locked a
+        // second profile, while an upload (`review_locks::lock_upload_profiles`, `ClaimMode::WriteAlone`)
+        // held those rows in share mode and waited for the claim exclusively. A path that needs a
+        // profile in a stronger mode, or another profile, asks for it in the acquisition that claims the
+        // file, where the set takes profiles first. Only a copy lock taken with a try passes: it never
+        // waits, so it closes no cycle.
         if self.check != Check::Off
-            && matches!(rank, Rank::Export(..) | Rank::Mail(_))
+            && rank.tier() < Rank::Copy.tier()
             && let Some(file) = self.held.keys().find(|held| matches!(held, Rank::Blob(..)))
         {
             return Err(Error::Other(anyhow::anyhow!(
@@ -1271,13 +1293,14 @@ mod tests {
             Rank::Mail(id(4)),
             Rank::Copy,
             Rank::Blob(id(2), "ab".into()),
+            Rank::Row(Step::QuarantineItem, id(3)),
         ] {
             assert_eq!(Rank::parse(&rank.key()), Some(rank));
         }
     }
 
     #[test]
-    fn a_file_claim_ranks_after_export_keys_and_mail_keys() {
+    fn a_file_claim_ranks_after_profiles_grants_export_keys_and_mail_keys() {
         let fresh = |check| HeldOrder {
             held: BTreeMap::new(),
             changed: false,
@@ -1315,17 +1338,23 @@ mod tests {
                 );
             }
             assert!(order.refused, "a refused lock marks the acquisition refused");
-            // profiles and grants after a claim are the profile gate's and the plans' to order: a document
-            // filed under its claim locks its profile again
+            // a new profile, a stronger mode of a held one, or a grant after a claim: each closes a cycle with
+            // an upload that holds the profile rows in share mode and waits for the claim exclusively
             for (rank, mode) in [
                 (Rank::Profile(id(2), None), RowMode::Share as u8),
                 (Rank::Profile(id(1), None), RowMode::NoKeyUpdate as u8),
+                (Rank::Profile(id(1), None), RowMode::Update as u8),
                 (Rank::Profile(id(1), Some(id(9))), RowMode::Share as u8),
             ] {
-                order
-                    .take(rank.clone(), mode)
-                    .unwrap_or_else(|e| panic!("{check:?}: {rank:?} after a file claim: {e}"));
+                let refused = order.take(rank.clone(), mode);
+                assert!(
+                    refused.is_err(),
+                    "{check:?}: {rank:?} after a file claim should be refused"
+                );
             }
+            order
+                .take(Rank::Profile(id(1), None), RowMode::Share as u8)
+                .expect("the profile is held in that mode already");
             order
                 .take(Rank::Copy, CopyLock::Try as u8)
                 .expect("a copy lock taken with a try never waits");

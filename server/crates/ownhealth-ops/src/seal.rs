@@ -415,7 +415,7 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
             continue;
         }
         // The write claims of the copies this run seals, one for each owner, before the owners' rows: the
-        // copies land under them ([`BlobStore::rekey`]), and an owner that came later is not covered, so
+        // copies land under them ([`BlobStore::rekey_claimed`]), and an owner that came later is not covered, so
         // the run looks again.
         let writes: Vec<(BlobOwner, &str)> = before
             .owners
@@ -448,7 +448,7 @@ async fn seal_file(pool: &PgPool, blobs: &BlobStore, sha: &str, progress: &mut F
             let removal = (|| -> Result<bool> {
                 for owner in owners_now {
                     // Verify the plain file against its sha256 before placing each copy.
-                    if store.rekey(&write, BlobOwner::Reference, owner, &sha_owned)? {
+                    if store.rekey_claimed(&write, BlobOwner::Reference, owner, &sha_owned)? {
                         sealed += 1;
                     }
                 }

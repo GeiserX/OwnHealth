@@ -6,7 +6,7 @@ mod common;
 
 use anyhow::Result;
 use common::family;
-use ownhealth_core::blobs::{BlobOwner, BlobStore, Claim, Removed, remove_unheld_upload};
+use ownhealth_core::blobs::{BlobOwner, BlobStore, Removed, remove_unheld_upload};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::testing::TestDb;
 
@@ -20,7 +20,7 @@ async fn a_removal_that_finds_the_plain_copy_claimed_runs_again_until_it_goes() 
     let fam = family(&mut conn).await?;
     let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
     let data = b"%PDF-1.4 LabNorte lipid panel, filed for Alex and for Lucia Rivera";
-    let sha = blobs.put_bytes(&Claim::unclaimed("test"), BlobOwner::Profile(lucia), data)?;
+    let sha = blobs.put_bytes(BlobOwner::Profile(lucia), data)?;
     let document = create_document(
         &mut conn,
         &NewDocument::upload(

@@ -1782,7 +1782,7 @@ pub async fn rekey_document(
     let moved = tokio::task::spawn_blocking(move || {
         'copies: for (sha, read_from, to, what) in &copies {
             for from in read_from {
-                match blobs.rekey(&claim, *from, *to, sha) {
+                match blobs.rekey_claimed(&claim, *from, *to, sha) {
                     Ok(_) => continue 'copies,
                     Err(BlobError::NotFound) => {}
                     Err(e) => return Err(Error::from(e)),

@@ -552,11 +552,9 @@ async fn an_uploaded_ccd_is_sniffed_and_imported_by_its_job_and_a_broken_one_fai
     let p = fam.profile("lucia");
     let bytes = fixture("ccd-2.xml");
     assert_eq!(sniff("record.xml", &bytes[..4096], None), "ccda");
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(p),
-        &bytes,
-    )?;
+    let sha = env
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(p), &bytes)?;
     let out = dispatch_upload(
         &mut tx,
         &env.blobs,
@@ -596,11 +594,9 @@ async fn an_uploaded_ccd_is_sniffed_and_imported_by_its_job_and_a_broken_one_fai
     // the same root, then broken XML: a retry reads the same bytes, so it fails for good
     let broken = b"<?xml version=\"1.0\"?><ClinicalDocument xmlns=\"urn:hl7-org:v3\"><title>cut".to_vec();
     assert_eq!(sniff("cut.xml", &broken, None), "ccda");
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(p),
-        &broken,
-    )?;
+    let sha = env
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(p), &broken)?;
     let payload = json!({"profile_id": p.to_string(), "household_id": fam.household_id.to_string(),
         "blob_sha256": sha, "filename": "cut.xml"});
     let Err(e) = ccda::import_ccda_job(ctx, job(payload)).await else {
@@ -1936,11 +1932,9 @@ async fn a_file_with_too_many_security_labels_writes_nothing() -> R {
             "the file's records would carry more than 250000 security labels in all",
         ),
     ] {
-        let sha = env.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            ownhealth_core::blobs::BlobOwner::Profile(p),
-            &bytes,
-        )?;
+        let sha = env
+            .blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(p), &bytes)?;
         let settings = Arc::new(env.db.settings(env.dir.path())?);
         let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
         let payload = json!({"profile_id": p.to_string(), "household_id": fam.household_id.to_string(),

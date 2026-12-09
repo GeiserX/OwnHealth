@@ -151,7 +151,6 @@ async fn a_vcf_whose_sha256_differs_is_refused_and_nothing_is_written() -> R {
         &raw,
     )?;
     let stranger = e.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Reference,
         b"\x1f\x8b not the file the facts describe",
     )?;
@@ -336,22 +335,14 @@ async fn upload_job_end_to_end() -> R {
     let data = serde_json::to_vec(&facts)?;
     let mut files = vec![StoredFile {
         filename: "AR-01_genome_facts.json".into(),
-        sha256: e.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            ownhealth_core::blobs::BlobOwner::Reference,
-            &data,
-        )?,
+        sha256: e.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &data)?,
         size: data.len() as i64,
     }];
     for (_, f) in &raw {
         for (name, bytes) in [(f.name.clone(), &f.data), (f.index_name(), &f.index)] {
             files.push(StoredFile {
                 filename: name,
-                sha256: e.blobs.put_bytes(
-                    &ownhealth_core::blobs::Claim::unclaimed("test"),
-                    ownhealth_core::blobs::BlobOwner::Reference,
-                    bytes,
-                )?,
+                sha256: e.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, bytes)?,
                 size: bytes.len() as i64,
             });
         }
@@ -361,11 +352,7 @@ async fn upload_job_end_to_end() -> R {
     let bad = serde_json::to_vec(&lucia_bad)?;
     let bad_file = StoredFile {
         filename: "bad.json".into(),
-        sha256: e.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            ownhealth_core::blobs::BlobOwner::Reference,
-            &bad,
-        )?,
+        sha256: e.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &bad)?,
         size: bad.len() as i64,
     };
     let (alex, lucia) = (e.profile("alex"), e.profile("lucia"));

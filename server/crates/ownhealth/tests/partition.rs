@@ -166,11 +166,7 @@ async fn watch(c: &mut PgConnection, profile: Uuid) -> anyhow::Result<i16> {
 }
 
 async fn document(d: &Demo, bytes: &[u8], mime: &str) -> anyhow::Result<Uuid> {
-    let sha = d.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(d.alex),
-        bytes,
-    )?;
+    let sha = d.blobs.put_bytes(BlobOwner::Profile(d.alex), bytes)?;
     let mut c = d.db.pool.acquire().await?;
     let doc = create_document(
         &mut c,

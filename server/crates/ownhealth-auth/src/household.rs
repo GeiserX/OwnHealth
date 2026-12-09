@@ -748,10 +748,10 @@ async fn profile_blobs(conn: &mut PgConnection, profile_id: Uuid) -> Result<BTre
 /// old profile's key after the new profile is deleted. Each check and removal holds the removal claim
 /// of that copy (`blobs::claim`), which waits for an upload of the same bytes to that profile, so an
 /// upload in flight keeps its file. A backup that copies the files now may still show the document
-/// under the profile it left: then nothing more goes and the answer is None, so the job runs again
-/// after the copy instead of waiting for it. Returns how many files went. The move queues this as
-/// [`DROP_MOVED_JOB`].
-pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved: Moved) -> Result<Option<usize>> {
+/// under the profile it left: then nothing more goes and the answer says so, so the job runs again
+/// after the copy instead of waiting for it. So does a plain copy that another transaction claims. The
+/// move queues this as [`DROP_MOVED_JOB`].
+pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved: Moved) -> Result<Dropped> {
     match moved.from {
         BlobOwner::Profile(_) => {}
         // a document that had no profile: its item key was shredded with the move, and its folder
@@ -759,33 +759,44 @@ pub async fn drop_moved_copies(conn: &mut PgConnection, blobs: &BlobStore, moved
         BlobOwner::Pending(item) => {
             let mut tx = conn.begin().await?;
             if !claim_folders(&mut tx).await? {
-                return Ok(None);
+                return Ok(Dropped::BackupCopying);
             }
             let blobs = blobs.clone();
             let gone = tokio::task::spawn_blocking(move || blobs.forget_pending(item))
                 .await
                 .map_err(|e| Error::Other(anyhow::anyhow!("blob task failed: {e}")))??;
             tx.commit().await?;
-            return Ok(Some(if gone { moved.shas.len() } else { 0 }));
+            return Ok(Dropped::Gone(if gone { moved.shas.len() } else { 0 }));
         }
-        BlobOwner::Reference => return Ok(Some(0)),
+        BlobOwner::Reference => return Ok(Dropped::Gone(0)),
     }
     let mut gone = 0;
     for sha in &moved.shas {
         let mut tx = conn.begin().await?;
         let removal = match claim(&mut tx, moved.from, sha, ClaimMode::Remove).await? {
             Claimed::Remove(removal) => removal,
-            _ => return Ok(None),
+            _ => return Ok(Dropped::BackupCopying),
         };
         let unlinked = unlink_unheld(&mut tx, blobs, &removal).await?;
         tx.commit().await?;
         gone += usize::from(unlinked.gone);
         // nobody holds the bytes now, and another transaction claims the plain copy: run again for it
         if unlinked.plain_busy {
-            return Ok(None);
+            return Ok(Dropped::PlainBusy);
         }
     }
-    Ok(Some(gone))
+    Ok(Dropped::Gone(gone))
+}
+
+/// What [`drop_moved_copies`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    /// Every copy nobody holds went: how many files.
+    Gone(usize),
+    /// A backup copies the files now: nothing more went, and the job runs again after the copy.
+    BackupCopying,
+    /// Nobody holds the bytes, but another transaction claims their plain copy: the job runs again.
+    PlainBusy,
 }
 
 /// What `delete_profile` removed: rows per table (only tables with rows) and the blob hashes nobody
@@ -1173,8 +1184,9 @@ async fn drop_moved_job(ctx: JobContext, job: Job) -> HandlerResult {
     let mut conn = ctx.pool.acquire().await?;
     let moved = Moved { from, shas };
     match drop_moved_copies(&mut conn, &ctx.blobs, moved).await {
-        Ok(Some(removed)) => Ok(Some(json!({"removed": removed}))),
-        Ok(None) => Err(backup_copying()),
+        Ok(Dropped::Gone(removed)) => Ok(Some(json!({"removed": removed}))),
+        Ok(Dropped::BackupCopying) => Err(backup_copying()),
+        Ok(Dropped::PlainBusy) => Err(plain_claimed()),
         Err(e) => {
             tracing::warn!(error = %e, "removing a moved document's old copies failed");
             Err(JobError::retry(

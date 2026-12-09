@@ -131,11 +131,9 @@ async fn deleting_a_profile_leaves_none_of_its_files_or_credentials() -> R {
         env.fam().household_id,
     );
     let put = |bytes: &str| {
-        env.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            ownhealth_core::blobs::BlobOwner::Reference,
-            bytes.as_bytes(),
-        )
+        env.rt
+            .blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, bytes.as_bytes())
     };
     let mut c = env.pool().acquire().await?;
 
@@ -317,14 +315,7 @@ async fn deleting_a_profile_leaves_none_of_its_files_or_credentials() -> R {
         .await?;
     drop(c);
     let push_body = env.rt.blobs.get_bytes(BlobOwner::Profile(alex), &alex_push)?;
-    assert_eq!(
-        env.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Profile(sam),
-            &push_body
-        )?,
-        alex_push
-    );
+    assert_eq!(env.rt.blobs.put_bytes(BlobOwner::Profile(sam), &push_body)?, alex_push);
     let sealed = |p: Uuid| env.rt.settings.blobs_path().join("enc").join(p.simple().to_string());
     assert!(sealed(alex).is_dir(), "Alex's push is not sealed");
 
@@ -333,7 +324,6 @@ async fn deleting_a_profile_leaves_none_of_its_files_or_credentials() -> R {
         .fetch_one(env.pool())
         .await?;
     let home_eml = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Reference,
         b"From: y@unknown.example\r\n\r\nheld for the household",
     )?;
@@ -391,11 +381,7 @@ async fn deleting_a_profile_deletes_its_key_and_its_sealed_files() -> R {
     let mut c = env.pool().acquire().await?;
     let mut sha = String::new();
     for p in [alex, sam] {
-        sha = env.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Profile(p),
-            &bytes,
-        )?;
+        sha = env.rt.blobs.put_bytes(BlobOwner::Profile(p), &bytes)?;
         create_document(
             &mut c,
             &NewDocument::upload(household, Some(p), &sha, "application/pdf", i64::try_from(bytes.len())?),
@@ -439,11 +425,10 @@ async fn household_source(env: &Env, kind: &str, config: Value) -> anyhow::Resul
 
 /// A document of `profile` holding `bytes`; returns its id and file hash.
 async fn document(env: &Env, profile: Uuid, bytes: &str, mime: &str) -> anyhow::Result<(Uuid, String)> {
-    let sha = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Reference,
-        bytes.as_bytes(),
-    )?;
+    let sha = env
+        .rt
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, bytes.as_bytes())?;
     let mut c = env.pool().acquire().await?;
     let doc = create_document(
         &mut c,
@@ -543,7 +528,6 @@ async fn a_file_that_reached_the_person_through_a_household_inbox_goes_too() -> 
     )
     .await?;
     let odt = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Reference,
         b"synthetic notes Alex dropped in the scanner folder",
     )?;
@@ -569,7 +553,6 @@ async fn a_file_that_reached_the_person_through_a_household_inbox_goes_too() -> 
     .fetch_one(env.pool())
     .await?;
     let theirs = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Reference,
         b"synthetic notes of the other household's alex",
     )?;
@@ -651,11 +634,9 @@ async fn mail_a_household_mailbox_filed_to_the_person_goes_too() -> R {
     let (alex, household) = (env.profile("alex"), env.fam().household_id);
     let mailbox = household_source(&env, "email", json!({})).await?;
     let put = |bytes: &str| {
-        env.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            ownhealth_core::blobs::BlobOwner::Reference,
-            bytes.as_bytes(),
-        )
+        env.rt
+            .blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, bytes.as_bytes())
     };
     let hold = |eml: String, status: &'static str, released: Option<Uuid>| {
         sqlx::query_scalar::<_, Uuid>(
@@ -919,7 +900,6 @@ async fn a_file_the_delete_could_not_remove_goes_on_the_retry() -> R {
     std::fs::remove_dir_all(&path)?;
     assert_eq!(
         env.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
             ownhealth_core::blobs::BlobOwner::Reference,
             b"%PDF-1.7 synthetic report the disk would not let go"
         )?,
@@ -1135,11 +1115,10 @@ async fn a_mail_with_nothing_to_import_goes_with_the_person() -> R {
         ownhealth_inbox::email::ingest_message(&mut c, &env.rt.blobs, None, &source, raw.as_bytes(), None).await?;
     c.commit().await?;
     assert!(out.document_ids.is_empty(), "{out:?}");
-    let eml = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Reference,
-        raw.as_bytes(),
-    )?;
+    let eml = env
+        .rt
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, raw.as_bytes())?;
     assert_eq!(
         items(&env, mailbox).await?,
         vec![("mid:aviso-77@labnorte.example".into(), Some(eml.clone()))]
@@ -1220,11 +1199,10 @@ async fn a_released_mail_with_only_a_body_goes_with_the_person() -> R {
         .await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     assert_eq!(r.json["document_ids"], json!([]), "{}", r.json);
-    let eml = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Reference,
-        raw.as_bytes(),
-    )?;
+    let eml = env
+        .rt
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, raw.as_bytes())?;
 
     let r = me.delete("/api/profiles/alex?confirm=alex").await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
@@ -1273,11 +1251,10 @@ async fn a_push_an_inbox_received_for_someone_else_keeps_its_file() -> R {
     let source = sources::get_source(&mut c, id).await?.expect("source");
     ownhealth_devices::hae::import_push(&mut c, &env.rt.blobs, &source, body).await?;
     drop(c);
-    let sha = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Reference,
-        body,
-    )?;
+    let sha = env
+        .rt
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, body)?;
 
     let mut me = env.as_user(env.user("alex")).await?;
     let r = me.delete("/api/profiles/alex?confirm=alex").await?;
@@ -2148,19 +2125,16 @@ async fn live_keys(env: &Env, p: Uuid) -> anyhow::Result<i64> {
 async fn a_key_write_after_the_delete_is_refused() -> R {
     let env = Env::new(true).await?;
     let alex = env.profile("alex");
-    env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"%PDF-1.7 synthetic LabNorte report",
-    )?;
+    env.rt
+        .blobs
+        .put_bytes(BlobOwner::Profile(alex), b"%PDF-1.7 synthetic LabNorte report")?;
     let mut me = env.as_user(env.user("alex")).await?;
     let r = me.delete("/api/profiles/alex?confirm=alex").await?;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
-    let late = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"%PDF-1.7 a late synthetic page",
-    );
+    let late = env
+        .rt
+        .blobs
+        .put_bytes(BlobOwner::Profile(alex), b"%PDF-1.7 a late synthetic page");
     assert!(late.is_err(), "a file was sealed for a deleted profile");
     let keys = ownhealth_core::keys::Keyring::new(
         ownhealth_core::keys::Kek::from_settings(&env.settings)?,
@@ -2210,11 +2184,7 @@ async fn the_retry_is_queued_when_every_file_is_shared() -> R {
     let bytes = b"%PDF-1.7 synthetic LabNorte report both hold".to_vec();
     let mut c = env.pool().acquire().await?;
     for p in [alex, sam] {
-        let sha = env.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Profile(p),
-            &bytes,
-        )?;
+        let sha = env.rt.blobs.put_bytes(BlobOwner::Profile(p), &bytes)?;
         create_document(
             &mut c,
             &NewDocument::upload(household, Some(p), &sha, "application/pdf", i64::try_from(bytes.len())?),
@@ -2262,11 +2232,10 @@ async fn a_sealed_folder_the_delete_could_not_remove_goes_on_the_retry() -> R {
     let env = Env::new(true).await?;
     ownhealth_auth::register();
     let alex = env.profile("alex");
-    let sha = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"%PDF-1.7 synthetic LabNorte report",
-    )?;
+    let sha = env
+        .rt
+        .blobs
+        .put_bytes(BlobOwner::Profile(alex), b"%PDF-1.7 synthetic LabNorte report")?;
     let mut c = env.pool().acquire().await?;
     create_document(
         &mut c,
@@ -2302,11 +2271,7 @@ async fn sealed_held_mail(env: &Env, profile: Uuid, raw: &str) -> anyhow::Result
         .execute(env.pool())
         .await?;
     let q = Uuid::new_v4();
-    let sha = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Pending(q),
-        raw.as_bytes(),
-    )?;
+    let sha = env.rt.blobs.put_bytes(BlobOwner::Pending(q), raw.as_bytes())?;
     sqlx::query(
         "insert into quarantine_item (id, household_id, source_id, raw_blob, reason) \
          values ($1, $2, $3, $4, 'sender_not_allowed')",
@@ -2359,11 +2324,7 @@ async fn a_delete_while_a_backup_copies_leaves_the_files_to_the_retry() -> R {
     let env = Env::new(true).await?;
     let (alex, household) = (env.profile("alex"), env.fam().household_id);
     let bytes = b"%PDF-1.7 synthetic LabNorte report, sealed".to_vec();
-    let sha = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &bytes,
-    )?;
+    let sha = env.rt.blobs.put_bytes(BlobOwner::Profile(alex), &bytes)?;
     let mut c = env.pool().acquire().await?;
     create_document(
         &mut c,
@@ -2432,7 +2393,6 @@ async fn the_retry_counts_only_the_folders_of_its_own_delete() -> R {
     let q = sealed_held_mail(&env, alex, "From: nueva@clinica.example\r\n\r\nheld for Alex").await?;
     let other = Uuid::new_v4();
     env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
         BlobOwner::Pending(other),
         b"From: LabNorte, released mail of someone else",
     )?;
@@ -2533,20 +2493,9 @@ async fn deleting_a_profile_shreds_staged_evidence_and_keeps_attached_evidence()
     let staged = Uuid::new_v4();
     let attached = Uuid::new_v4();
     let bytes = b"synthetic evidence of a shared ancestor";
-    let sha = env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        bytes,
-    )?;
+    let sha = env.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
     for (id, ancestor, profile) in [(staged, None, Some(profile)), (attached, Some(ancestor), None)] {
-        assert_eq!(
-            env.rt.blobs.put_bytes(
-                &ownhealth_core::blobs::Claim::unclaimed("test"),
-                BlobOwner::Pending(id),
-                bytes
-            )?,
-            sha
-        );
+        assert_eq!(env.rt.blobs.put_bytes(BlobOwner::Pending(id), bytes)?, sha);
         sqlx::query(
             "insert into family_ancestor_document
                 (id, ancestor_id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)

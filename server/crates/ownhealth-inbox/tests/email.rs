@@ -572,8 +572,10 @@ async fn a_held_message_with_two_senders_shows_both() -> R {
         item.sender.as_deref(),
         Some("resultados@labnorte.example, promo@ofertas-salud.example")
     );
+    drop(c);
+    let mut tx = env.db.pool.begin().await?;
     let r = email::release(
-        &mut c,
+        &mut tx,
         &env.ctx.blobs,
         Some(&env.sb),
         qid,
@@ -582,6 +584,7 @@ async fn a_held_message_with_two_senders_shows_both() -> R {
         true,
     )
     .await;
+    tx.rollback().await?;
     assert!(matches!(r, Err(ownhealth_core::Error::Invalid(_))), "{r:?}");
     Ok(())
 }
@@ -693,7 +696,9 @@ async fn a_person_releases_a_held_message_once() -> R {
     );
 
     // a second release is refused, and so is a profile of another household
-    let again = email::release(&mut c, &env.ctx.blobs, Some(&env.sb), qid, user, carmen, false).await;
+    let mut tx = env.db.pool.begin().await?;
+    let again = email::release(&mut tx, &env.ctx.blobs, Some(&env.sb), qid, user, carmen, false).await;
+    tx.rollback().await?;
     assert!(matches!(again, Err(ownhealth_core::Error::Review(_))), "{again:?}");
     let raw2 = Mail::new("rel-2@ofertas-salud.example", "promo@ofertas-salud.example").build();
     drop(c);
@@ -704,8 +709,9 @@ async fn a_person_releases_a_held_message_once() -> R {
         .ok_or_else(|| anyhow::anyhow!("not held"))?;
     let mut c = env.db.pool.acquire().await?;
     let other = create_rivera_family(&mut c, "Ortega").await?;
+    let mut tx = env.db.pool.begin().await?;
     let r = email::release(
-        &mut c,
+        &mut tx,
         &env.ctx.blobs,
         Some(&env.sb),
         q2,
@@ -714,9 +720,77 @@ async fn a_person_releases_a_held_message_once() -> R {
         false,
     )
     .await;
+    tx.rollback().await?;
     assert!(matches!(r, Err(ownhealth_core::Error::Invalid(_))), "{r:?}");
     quarantine::mark_deleted(&mut c, q2, user).await?;
     assert_eq!(env.n("select count(*) from document").await?, 1);
+    Ok(())
+}
+
+/// A release takes the profile it goes to before the held item, in the order a profile delete takes
+/// them (the profile, then its held mail). While a delete holds the profile, the release waits for it
+/// holding nothing of the item, so the delete can still remove the item instead of closing a cycle.
+#[tokio::test]
+async fn a_release_waits_for_its_profile_before_it_locks_the_held_mail() -> R {
+    use std::time::Duration;
+    let env = Env::new().await?;
+    let source = env.mailbox(json!({})).await?;
+    let raw = Mail::new("order-1@clinica-norte.example", "Citas@Clinica-Norte.example")
+        .attach("informe.pdf", "application/pdf", slip())
+        .build();
+    let qid = env
+        .ingest(&source, &raw)
+        .await?
+        .quarantine_id
+        .ok_or_else(|| anyhow::anyhow!("not held"))?;
+    let alex = env.fam.profile("alex");
+    let user = env.fam.user("alex");
+    // a profile delete's first step: the profile row, exclusively
+    let mut deleting = env.db.pool.begin().await?;
+    let deleter: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *deleting)
+        .await?;
+    sqlx::query("select id from profile where id = $1 for update")
+        .bind(alex)
+        .execute(&mut *deleting)
+        .await?;
+    let (pool, blobs, sb) = (env.db.pool.clone(), env.ctx.blobs.clone(), env.sb.clone());
+    let release = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        let out = email::release(&mut tx, &blobs, Some(&sb), qid, user, alex, false).await;
+        tx.rollback().await?;
+        out.map(|_| ()).map_err(anyhow::Error::from)
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(deleter)
+            .fetch_one(&env.db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the release never waited for the profile delete"))??;
+    // the release waits for the profile: the held item is free for the delete to take
+    let mut probe = env.db.pool.begin().await?;
+    let free = sqlx::query("select id from quarantine_item where id = $1 for update nowait")
+        .bind(qid)
+        .execute(&mut *probe)
+        .await;
+    probe.rollback().await?;
+    deleting.rollback().await?;
+    release.await??;
+    assert!(
+        free.is_ok(),
+        "the release held the item while it waited for the profile: {free:?}"
+    );
     Ok(())
 }
 
@@ -860,9 +934,9 @@ Subject: Informe escaneado\r\n\r\n";
         .ok_or_else(|| anyhow::anyhow!("not held"))?;
     tx.commit().await?;
     let user = env.fam.user("alex");
-    let mut c = env.db.pool.acquire().await?;
+    let mut tx = env.db.pool.begin().await?;
     let r = email::release(
-        &mut c,
+        &mut tx,
         &env.ctx.blobs,
         Some(&env.sb),
         qid,
@@ -871,7 +945,9 @@ Subject: Informe escaneado\r\n\r\n";
         false,
     )
     .await;
+    tx.rollback().await?;
     assert!(matches!(r, Err(ownhealth_core::Error::Review(_))), "{r:?}");
+    let mut c = env.db.pool.acquire().await?;
     let item = quarantine::get_item(&mut c, qid)
         .await?
         .ok_or_else(|| anyhow::anyhow!("gone"))?;

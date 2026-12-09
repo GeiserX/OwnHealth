@@ -310,7 +310,7 @@ async fn record_run(
 ) -> Result<(), Error> {
     let (status, blob, count, mean, seconds, error) = match page {
         Ok(p) => {
-            let sha = blobs.put_bytes(claim, owner, &layer_bytes(p)?)?;
+            let sha = blobs.write_bytes(claim, owner, &layer_bytes(p)?)?;
             (
                 "done",
                 Some(hex::decode(sha).map_err(|e| Error::Other(e.into()))?),
@@ -686,7 +686,7 @@ mod tests {
         photo.extend(&jpeg[2..]);
         let dir = tempfile::tempdir()?;
         let blobs = BlobStore::new(dir.path())?;
-        let sha = blobs.put_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, &photo)?;
+        let sha = blobs.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, &photo)?;
         let (rgb, w, h, _) = page_image(&blobs, BlobOwner::Profile(Uuid::nil()), &sha, false, 1)?;
         assert_eq!((w, h, rgb.len()), (200, 300, 200 * 300 * 3));
         Ok(())

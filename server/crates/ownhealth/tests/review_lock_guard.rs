@@ -1,6 +1,6 @@
 //! Every lock of the review lock order is taken in `ownhealth-core/src/lock_set.rs`, through its
-//! plans and sets, and nowhere else. This scan reads every string literal of every crate's `src`
-//! (code and comments apart) and hands the SQL to PostgreSQL's own parser (`pg_query`, libpg_query,
+//! plans and sets, and nowhere else. This scan reads every string literal of every crate's `src` and
+//! `examples` (code and comments apart) and hands the SQL to PostgreSQL's own parser (`pg_query`, libpg_query,
 //! a dev-dependency of this test only). It fails on:
 //!
 //! - a statement with a row lock clause (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`,
@@ -27,7 +27,10 @@
 //! quoted identifiers are read exactly as PostgreSQL 17 reads them. Test modules in their own files
 //! (`tests.rs`, `tests/`) are skipped: their gates lock rows on purpose.
 //!
-//! The literals of one `concat!` are scanned joined, as the compiler joins them. SQL that the program
+//! The literals of one `concat!` are scanned joined, as the compiler joins them; an argument that is
+//! no literal of the call (a constant, another macro) joins as a piece the scan cannot read, so a lock
+//! clause around it fails, and the advisory keys are read in the joined literals too. Every statement
+//! of a literal is read, so a body after another statement is scanned as well. SQL that the program
 //! joins at run time (`format!` arguments that are themselves SQL, `String::push_str`) is scanned piece
 //! by piece: a lock clause alone does not parse and fails as a fragment, and a statement with a hole
 //! for the clause has a piece and fails until reviewed. The runtime order check (`LockSet::acquire` in a
@@ -124,8 +127,8 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-ops/src/partition.rs",
         "lock table only {table} in access share mode",
     ),
-    // A column list from a constant (`EDGE_COLUMNS`, `NOTE_COLS`, `DIRECTIVE_COLS`, `CYCLE_COLS`,
-    // quarantine's `COLS`): the row of its own table, none of the review order.
+    // A column list from a constant (`EDGE_COLUMNS`, `NOTE_COLS`, `DIRECTIVE_COLS`, `CYCLE_COLS`): the
+    // row of its own table, none of the review order.
     (
         "ownhealth-core/src/family.rs",
         "select {edge_columns} from family_edge where profile_id = $1 and status = 'current' and (from_member_id = $2 or to_member_id = $2) for update",
@@ -154,10 +157,6 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-core/src/private_records.rs",
         "select {cycle_cols} from cycle_entry where id = $1 for update",
     ),
-    (
-        "ownhealth-core/src/quarantine.rs",
-        "select {cols} from quarantine_item where id = $1 for update",
-    ),
     // Not a `format!` string: `'{}'` is SQL's empty array. A journal note row, none of the review order.
     (
         "ownhealth-mcp/src/tools/records/changes.rs",
@@ -170,6 +169,7 @@ const AUDITED: &[(&str, &str)] = &[
 /// directly before anything else.
 const GUARDED: &[&str] = &[
     "document",
+    "quarantine_item",
     "review_item",
     "candidate_row",
     "imaging_import",
@@ -186,6 +186,10 @@ const ADVISORY_KEYS: &[&str] = &[
     "ownhealth.blob_copy",
     "ownhealth.mail_move",
 ];
+
+/// The folders of each crate this scan reads, the same as `tests/blob_claims.rs` reads: the library and
+/// binaries, and the examples, which run against a real database too.
+const SOURCE_DIRS: &[&str] = &["src", "examples"];
 
 /// The only file that takes these locks.
 const PRIMITIVE: &str = "ownhealth-core/src/lock_set.rs";
@@ -210,6 +214,18 @@ struct Literal {
     end: usize,
     text: String,
 }
+
+/// A `concat!` call: where it starts, just past its end, its text with each argument that is no
+/// literal as a piece ([`GAP`]), and its literals alone, joined.
+struct Concat {
+    start: usize,
+    end: usize,
+    text: String,
+    literals: String,
+}
+
+/// What a `concat!` argument that is no literal joins as: a `format!` piece the scan cannot read.
+const GAP: &str = "{ohgap}";
 
 struct Scan {
     /// A `format!` piece: `{name}`, `{0}`, `{}`, with a format spec; `{{` and `}}` are literal braces.
@@ -340,21 +356,33 @@ impl Scan {
         found
     }
 
-    /// The text of each `concat!` call: its literals joined, as the compiler joins them.
-    fn concats(&self, source: &str, literals: &[Literal]) -> Vec<Literal> {
+    /// The text of each `concat!` call: its literals joined, as the compiler joins them. An argument that
+    /// is no literal of the call itself (a constant, another macro such as `env!` or `stringify!`, a
+    /// literal nested in one) is text the scan cannot read: it joins as a `format!` piece (`{ohgap}`), so
+    /// a statement with a lock clause around it fails as a piece does, and the literals around it are
+    /// still read joined (`literals`, for the advisory keys).
+    fn concats(&self, source: &str, literals: &[Literal]) -> Vec<Concat> {
         let mut out = Vec::new();
         for call in self.concat.find_iter(source) {
             let mut depth = 0usize;
             let mut at = call.end() - 1;
-            let mut text = String::new();
+            let (mut text, mut joined) = (String::new(), String::new());
+            let mut gap = false;
             let mut inside = literals.iter().filter(|literal| literal.start >= call.end()).peekable();
             while at < source.len() {
                 if let Some(literal) = inside.next_if(|literal| literal.start == at) {
-                    text.push_str(&literal.text);
+                    if depth == 1 {
+                        text.push_str(&literal.text);
+                        joined.push_str(&literal.text);
+                    } else if !gap {
+                        text.push_str(GAP);
+                        gap = true;
+                    }
                     at = literal.end;
                     continue;
                 }
-                match source.as_bytes()[at] {
+                let byte = source.as_bytes()[at];
+                match byte {
                     b'(' | b'[' | b'{' => depth += 1,
                     b')' | b']' | b'}' => {
                         depth -= 1;
@@ -362,14 +390,21 @@ impl Scan {
                             break;
                         }
                     }
+                    b',' if depth == 1 => gap = false,
+                    _ if byte.is_ascii_whitespace() => {}
+                    _ if !gap => {
+                        text.push_str(GAP);
+                        gap = true;
+                    }
                     _ => {}
                 }
                 at += 1;
             }
-            out.push(Literal {
+            out.push(Concat {
                 start: call.start(),
                 end: at,
                 text,
+                literals: joined,
             });
         }
         out
@@ -383,16 +418,27 @@ impl Scan {
             .collect()
     }
 
-    /// The lines of string literals that name an advisory lock key of the review order.
+    /// The lines of string literals that name an advisory lock key of the review order, alone or joined
+    /// by a `concat!` (its literals read together, whatever arguments stand between them).
     fn advisory_keys(&self, source: &str) -> Vec<(usize, &'static str)> {
-        rust_literals(source)
-            .into_iter()
-            .filter_map(|literal| {
-                let text = literal.text.to_ascii_lowercase();
+        let literals = rust_literals(source);
+        let concats = self.concats(source, &literals);
+        // a literal of a `concat!` is read joined with the others, as the compiler joins them
+        let joined = |literal: &&Literal| concats.iter().any(|c| c.start < literal.start && literal.start < c.end);
+        let texts = literals
+            .iter()
+            .filter(|literal| !joined(literal))
+            .map(|literal| (literal.start, literal.text.as_str()))
+            .chain(concats.iter().map(|c| (c.start, c.literals.as_str())));
+        let mut found: Vec<(usize, &'static str)> = texts
+            .filter_map(|(start, text)| {
+                let text = text.to_ascii_lowercase();
                 let key = ADVISORY_KEYS.iter().find(|key| text.contains(**key))?;
-                Some((line_of(source, literal.start), *key))
+                Some((line_of(source, start), *key))
             })
-            .collect()
+            .collect();
+        found.sort_by_key(|(line, _)| *line);
+        found
     }
 
     /// The lines that call a private function of the copy lock.
@@ -468,45 +514,50 @@ fn words(sql: &str) -> Option<Vec<String>> {
     Some(tokens(sql)?.into_iter().map(|(_, word)| word).collect())
 }
 
-/// Whether the words start as a statement does.
+/// Whether the words start as a statement does, in any statement of the literal.
 fn starts_a_statement(words: &[String]) -> bool {
-    matches!(
-        words.first().map(String::as_str),
-        Some(
-            "select"
-                | "with"
-                | "update"
-                | "delete"
-                | "insert"
-                | "merge"
-                | "lock"
-                | "table"
-                | "values"
-                | "do"
-                | "create"
-                | "execute"
-                | "call"
-                | "("
+    words.split(|word| word == ";").any(|statement| {
+        matches!(
+            statement.first().map(String::as_str),
+            Some(
+                "select"
+                    | "with"
+                    | "update"
+                    | "delete"
+                    | "insert"
+                    | "merge"
+                    | "lock"
+                    | "table"
+                    | "values"
+                    | "do"
+                    | "create"
+                    | "execute"
+                    | "call"
+                    | "("
+            )
         )
-    )
+    })
 }
 
 /// SQL whose statements the parser reads as a string constant: a `DO` block, a function or procedure
-/// body, or an `EXECUTE` of one (PL/pgSQL's too, inside a body).
+/// body, or an `EXECUTE` of one (PL/pgSQL's too, inside a body). Every statement of the literal counts,
+/// not only the first: `select 1; do $$ ... $$` runs a body too.
 fn runs_a_body(words: &[String]) -> bool {
-    let word = |i: usize| words.get(i).map(String::as_str);
-    match word(0) {
-        Some("do") => true,
-        Some("create") => {
-            let kind = if word(1) == Some("or") && word(2) == Some("replace") {
-                3
-            } else {
-                1
-            };
-            matches!(word(kind), Some("function" | "procedure"))
+    words.split(|word| word == ";").any(|statement| {
+        let word = |i: usize| statement.get(i).map(String::as_str);
+        match word(0) {
+            Some("do") => true,
+            Some("create") => {
+                let kind = if word(1) == Some("or") && word(2) == Some("replace") {
+                    3
+                } else {
+                    1
+                };
+                matches!(word(kind), Some("function" | "procedure"))
+            }
+            _ => statement.iter().any(|word| word == "execute"),
         }
-        _ => words.iter().any(|word| word == "execute"),
-    }
+    })
 }
 
 /// The text of a string constant as PostgreSQL's scanner cut it (`'...'`, `E'...'`, `$tag$...$tag$`).
@@ -732,9 +783,11 @@ fn every_review_order_lock_goes_through_the_lock_primitive() -> anyhow::Result<(
     let mut violations = Vec::new();
     let mut audited = BTreeSet::new();
     for entry in fs::read_dir(crates)? {
-        let dir = entry?.path().join("src");
-        if dir.is_dir() {
-            scan.walk(crates, &dir, &mut violations, &mut audited)?;
+        let krate = entry?.path();
+        for dir in SOURCE_DIRS.iter().map(|dir| krate.join(dir)) {
+            if dir.is_dir() {
+                scan.walk(crates, &dir, &mut violations, &mut audited)?;
+            }
         }
     }
     violations.sort();
@@ -750,6 +803,11 @@ fn every_review_order_lock_goes_through_the_lock_primitive() -> anyhow::Result<(
         .collect();
     assert!(stale.is_empty(), "Remove stale review lock exceptions: {stale:?}");
     Ok(())
+}
+
+#[test]
+fn the_scan_reads_the_examples_as_the_blob_claims_scan_does() {
+    assert_eq!(SOURCE_DIRS, ["src", "examples"]);
 }
 
 /// Every probe as a Rust literal of a source file.
@@ -892,6 +950,58 @@ fn literals_a_concat_joins_are_scanned_joined() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A body after another statement of the same literal runs as well: the scan reads every statement,
+/// not only the first.
+#[test]
+fn a_body_after_another_statement_of_the_literal_fails() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let probes = [
+        "select 1; do $$ begin perform id from document for update; end $$",
+        "select 1; create function f() returns void language plpgsql as $$ begin perform 1 from profile for update; end $$",
+        "select 1; CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS 'select id from review_item for share'",
+    ];
+    let found = scan.source_locks(&literals(&probes));
+    let lines: Vec<_> = found.iter().map(|(line, ..)| *line).collect();
+    assert_eq!(lines, (1..=probes.len()).collect::<Vec<_>>(), "missed: {found:#?}");
+    assert!(found.iter().all(|(_, _, why)| *why == BODY), "{found:#?}");
+    Ok(())
+}
+
+/// A `concat!` argument that is no literal of the call (a constant, a macro, a literal nested in one) is
+/// a piece the scan cannot read: around a lock clause it fails, and the literals around it are still
+/// read joined for the advisory keys.
+#[test]
+fn a_concat_argument_that_is_no_literal_fails_closed() -> anyhow::Result<()> {
+    let scan = Scan::new()?;
+    let source = r#"
+        let a = concat!("select id from document for ", MODE);
+        let b = concat!("select id from document for ", stringify!(update));
+        let c = concat!("select id from document where id = $1 for ", concat!("upd", "ate"));
+        let ok = concat!(env!("CARGO_MANIFEST_DIR"), "/../data/x.yaml", MORE);
+    "#;
+    let found = scan.source_locks(source);
+    let lines: Vec<_> = found.iter().map(|(line, ..)| *line).collect();
+    assert_eq!(lines, [2, 3, 4], "{found:#?}");
+    assert!(found.iter().all(|(_, _, why)| *why == PIECE), "{found:#?}");
+    let source = r#"
+        let a = concat!("ownhealth.", "blob:", "{}");
+        let b = concat!("ownhealth.", BETWEEN, "mail_move");
+        let c = concat!("pg_advisory_xact_lock(hashtext('ownhealth.blob", "_copy'))");
+        let ok = concat!("ownhealth.", "import.staging:");
+    "#;
+    let keys: Vec<_> = scan.advisory_keys(source);
+    assert_eq!(
+        keys,
+        [
+            (2, "ownhealth.blob:"),
+            (3, "ownhealth.mail_move"),
+            (4, "ownhealth.blob_copy")
+        ],
+        "{keys:#?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_query_builder_needs_review() -> anyhow::Result<()> {
     let scan = Scan::new()?;
@@ -926,7 +1036,7 @@ fn locks_of_other_tables_and_lock_words_in_comments_pass() -> anyhow::Result<()>
     let source = r#"
         // "select id from document for update" in a comment is not a lock
         /* select id from review_item for share */
-        let _ = "select id from quarantine_item where id = any($1) order by id for update";
+        let _ = "select id from note where id = any($1) order by id for update";
         let _ = "select i.source_id from source_item i order by i.source_id for update of i";
         let _ = "select id from family_ancestor_document where id = any($1) for update";
         let _ = "select id from document where id = $1";

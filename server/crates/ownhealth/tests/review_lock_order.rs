@@ -634,7 +634,6 @@ async fn review_lock_order_upload_removal_never_waits_for_a_backup() -> Result<(
     let f = Fixture::new().await?;
     let profile = f.profile();
     let sha = f.jobs.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
         BlobOwner::Profile(profile),
         b"synthetic upload removed while a backup copies",
     )?;
@@ -1059,16 +1058,14 @@ async fn review_lock_order_document_move_takes_the_page_image_lock_before_the_ro
     use ownhealth_core::blobs::BlobOwner;
     let f = Fixture::new().await?;
     let sam = f.family.profile("sam");
-    let pdf = f.jobs.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(sam),
-        b"%PDF page image move",
-    )?;
-    let png = f.jobs.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(sam),
-        b"PNG page of the moved report",
-    )?;
+    let pdf = f
+        .jobs
+        .blobs
+        .put_bytes(BlobOwner::Profile(sam), b"%PDF page image move")?;
+    let png = f
+        .jobs
+        .blobs
+        .put_bytes(BlobOwner::Profile(sam), b"PNG page of the moved report")?;
     let mut conn = f.db.pool.acquire().await?;
     let document = documents::create_document(
         &mut conn,
@@ -1555,6 +1552,48 @@ async fn review_lock_order_an_export_key_after_a_file_claim_is_refused() -> Resu
     let mut tx = f.db.pool.begin().await?;
     ownhealth_core::documents::lock_exports(&mut tx, f.profile(), "garmin").await?;
     let _claim = claim(&mut tx, BlobOwner::Profile(f.profile()), &sha, ClaimMode::Write).await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// A file claim ranks after every profile: a transaction that claims a file asks for no other profile
+/// and no stronger mode of its own after it. Either closes a cycle with an upload that holds the same
+/// profile rows in share mode and waits for the claim exclusively (`lock_upload_profiles`, a
+/// `WriteAlone` landing), so a debug build refuses it before it waits. The mode held already passes.
+#[tokio::test]
+#[cfg_attr(not(debug_assertions), ignore = "the lock order check runs in debug builds")]
+async fn review_lock_order_a_profile_lock_after_a_file_claim_is_refused() -> Result<()> {
+    use ownhealth_core::blobs::{BlobOwner, ClaimMode, claim_writes};
+    use ownhealth_core::lock_set::{RowMode, lock_profile};
+    use sqlx::Connection;
+    let f = Fixture::new().await?;
+    let sha = "ab".repeat(32);
+    let carmen = f.family.profile("carmen");
+    let mut tx = f.db.pool.begin().await?;
+    let claim = claim_writes(
+        &mut tx,
+        &[(BlobOwner::Profile(f.profile()), sha.as_str())],
+        ClaimMode::Write,
+    )
+    .await?;
+    assert!(claim.covers(BlobOwner::Profile(f.profile()), &sha));
+    lock_profile(&mut tx, f.profile(), RowMode::Share)
+        .await
+        .context("the profile in the mode the claim holds it")?;
+    for (profile, mode) in [
+        (f.profile(), RowMode::NoKeyUpdate),
+        (f.profile(), RowMode::Update),
+        (carmen, RowMode::Share),
+    ] {
+        let mut attempt = (*tx).begin().await?;
+        let refused = lock_profile(&mut attempt, profile, mode).await;
+        attempt.rollback().await?;
+        let error = refused.expect_err("a profile lock after a file claim must be refused");
+        assert!(
+            error.to_string().contains("while this transaction claims blob"),
+            "{profile} {mode:?}: {error:?}"
+        );
+    }
     tx.rollback().await?;
     Ok(())
 }

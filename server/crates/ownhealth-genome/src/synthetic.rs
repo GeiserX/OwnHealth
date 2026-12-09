@@ -677,12 +677,12 @@ pub fn with_files(
     let mut doc = doc.clone();
     let mut attachments = Vec::new();
     for (role, file) in raw {
-        let sha = blobs.put_bytes(
+        let sha = blobs.write_bytes(
             &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
             owner,
             &file.data,
         )?;
-        let isha = blobs.put_bytes(
+        let isha = blobs.write_bytes(
             &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
             owner,
             &file.index,
@@ -724,7 +724,7 @@ pub async fn seed_genome(
     imported_at: Option<DateTime<Utc>>,
 ) -> Result<(Uuid, ImportSummary)> {
     let data = facts_bytes(facts)?;
-    let sha = blobs.put_bytes(
+    let sha = blobs.write_bytes(
         &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
         BlobOwner::Profile(profile_id),
         &data,

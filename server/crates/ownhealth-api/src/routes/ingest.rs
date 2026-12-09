@@ -159,8 +159,15 @@ async fn read_form(rt: &Runtime, req: Request, file_fields: &[&str]) -> R<Form> 
 /// Put the spooled files in the blob store: staged off the async threads, then landed under the write
 /// claims of `conn`'s transaction, which the arrivals of the same transaction hold until they commit.
 /// The export keys of the account exports among them come first (`arrive::lock_arrival`): the lock
-/// order puts them before file claims.
-async fn store(rt: &Runtime, conn: &mut sqlx::PgConnection, profile: Uuid, files: &[Spool]) -> R<Vec<StoredFile>> {
+/// order puts them before file claims. `landing` gets each file's hash before the first one lands, so
+/// the caller queues their removal when its transaction does not commit (`blobs::queue_uncommitted`).
+async fn store(
+    rt: &Runtime,
+    conn: &mut sqlx::PgConnection,
+    profile: Uuid,
+    files: &[Spool],
+    landing: &mut Vec<String>,
+) -> R<Vec<StoredFile>> {
     let owner = BlobOwner::Profile(profile);
     let mut staged = Vec::with_capacity(files.len());
     let mut exports = std::collections::BTreeSet::new();
@@ -177,6 +184,7 @@ async fn store(rt: &Runtime, conn: &mut sqlx::PgConnection, profile: Uuid, files
         exports.extend(export);
     }
     ownhealth_core::arrive::lock_arrival(&mut *conn, profile, exports).await?;
+    landing.extend(staged.iter().map(|one| one.sha256().to_string()));
     let landed =
         ownhealth_core::blobs::land_all_claimed(conn, owner, staged, ownhealth_core::blobs::ClaimMode::Write).await?;
     Ok(files
@@ -212,26 +220,41 @@ async fn share_target(State(rt): State<Runtime>, caller: Caller, headers: Header
         .unwrap_or_else(|| "me".into());
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, profile.trim(), None, Some("import")).await?;
-    let stored = store(&rt, &mut tx, perm.profile.id, &form.files).await?;
+    // the files land before the transaction that names them commits: when it does not, their removal
+    // is queued after the rollback
+    let mut landing = Vec::new();
+    let filed = async {
+        let stored = store(&rt, &mut tx, perm.profile.id, &form.files, &mut landing).await?;
+        let arrived = share::ingest_files(
+            &mut tx,
+            &rt.blobs,
+            perm.profile.household_id,
+            perm.profile.id,
+            None,
+            "share",
+            &stored,
+        )
+        .await?;
+        let mut audit = AuditEvent::new(caller.0.actor_kind(), "ui", "import");
+        audit.actor_id = caller.0.user_id;
+        audit.tool = Some("POST /api/ingest/share".into());
+        audit.profile_id = Some(perm.profile.id);
+        audit.resource_type = Some("upload".into());
+        audit.resource_ids = Some(stored.iter().map(|s| s.sha256.clone()).collect());
+        write_audit(&mut tx, &audit).await?;
+        tx.commit().await?;
+        Ok::<_, Fail>((stored, arrived))
+    }
+    .await;
     drop(form);
-    let arrived = share::ingest_files(
-        &mut tx,
-        &rt.blobs,
-        perm.profile.household_id,
-        perm.profile.id,
-        None,
-        "share",
-        &stored,
-    )
-    .await?;
-    let mut audit = AuditEvent::new(caller.0.actor_kind(), "ui", "import");
-    audit.actor_id = caller.0.user_id;
-    audit.tool = Some("POST /api/ingest/share".into());
-    audit.profile_id = Some(perm.profile.id);
-    audit.resource_type = Some("upload".into());
-    audit.resource_ids = Some(stored.iter().map(|s| s.sha256.clone()).collect());
-    write_audit(&mut tx, &audit).await?;
-    tx.commit().await?;
+    let (stored, arrived) = match filed {
+        Ok(filed) => filed,
+        Err(e) => {
+            ownhealth_core::blobs::queue_uncommitted(&rt.pool, perm.profile.household_id, perm.profile.id, &landing)
+                .await;
+            return Err(e);
+        }
+    };
     if headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) == Some("navigate") {
         return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, "/import-review")]).into_response());
     }
@@ -248,19 +271,33 @@ async fn shortcut_push(rt: &Runtime, source: &Source, req: Request) -> R<(RunOut
     })?;
     let form = read_form(rt, req, &["file", "files"]).await?;
     let mut tx = rt.pool.begin().await?;
-    let stored = store(rt, &mut tx, profile_id, &form.files).await?;
+    // the files land before the transaction that names them commits: when it does not, their removal
+    // is queued after the rollback
+    let mut landing = Vec::new();
+    let filed = async {
+        let stored = store(rt, &mut tx, profile_id, &form.files, &mut landing).await?;
+        let arrived = share::ingest_files(
+            &mut tx,
+            &rt.blobs,
+            source.household_id,
+            profile_id,
+            Some(source.id),
+            "shortcut",
+            &stored,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<_, Fail>((stored, arrived))
+    }
+    .await;
     drop(form);
-    let arrived = share::ingest_files(
-        &mut tx,
-        &rt.blobs,
-        source.household_id,
-        profile_id,
-        Some(source.id),
-        "shortcut",
-        &stored,
-    )
-    .await?;
-    tx.commit().await?;
+    let (stored, arrived) = match filed {
+        Ok(filed) => filed,
+        Err(e) => {
+            ownhealth_core::blobs::queue_uncommitted(&rt.pool, source.household_id, profile_id, &landing).await;
+            return Err(e);
+        }
+    };
     let mut o = RunOutcome::default();
     for a in &arrived {
         o.seen += 1;

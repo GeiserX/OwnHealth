@@ -50,11 +50,7 @@ pub async fn store_doc(
     filename: &str,
     mime: &str,
 ) -> anyhow::Result<Uuid> {
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(fam.profile(slug)),
-        data,
-    )?;
+    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(fam.profile(slug)), data)?;
     let d = create_document(
         conn,
         &NewDocument {

@@ -612,11 +612,7 @@ async fn synthetic_document(w: &World, kind: &str, flags: Value) -> anyhow::Resu
     use ownhealth_core::documents::{NewDocument, create_document};
 
     let bytes = format!("Synthetic {kind} document");
-    let sha = w.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        bytes.as_bytes(),
-    )?;
+    let sha = w.rt.blobs.put_bytes(BlobOwner::Reference, bytes.as_bytes())?;
     let document = NewDocument::upload(
         w.family.household_id,
         Some(w.pid("alex")),

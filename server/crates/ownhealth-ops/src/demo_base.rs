@@ -605,7 +605,7 @@ async fn add_document(
     pdf: &[u8],
     pages: usize,
 ) -> Result<Uuid> {
-    let sha = ctx.blobs.put_bytes(
+    let sha = ctx.blobs.write_bytes(
         &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
         BlobOwner::Profile(ctx.family.profile(slug)),
         pdf,
@@ -949,7 +949,7 @@ async fn seed_visits(conn: &mut PgConnection, ctx: &DemoContext) -> Result<()> {
     // A dated report that is not a lab report, so the timeline shows a document event.
     let day = "2024-02-14";
     let pdf = ecg_pdf();
-    let sha = ctx.blobs.put_bytes(
+    let sha = ctx.blobs.write_bytes(
         &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
         BlobOwner::Profile(ctx.family.profile("alex")),
         &pdf,
@@ -1455,7 +1455,7 @@ pub async fn seed_supplements(conn: &mut PgConnection, ctx: &mut DemoContext) ->
     )
     .await?;
     let png = demo_label_png()?;
-    let sha = ctx.blobs.put_bytes(
+    let sha = ctx.blobs.write_bytes(
         &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
         BlobOwner::Profile(alex),
         &png,

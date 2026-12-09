@@ -549,6 +549,30 @@ mod mapped {
             ]),
             "{v}"
         );
+        // no row names the received files while the person decides: each waits under a removal queued for
+        // after the round trip, so a link left unanswered leaves nothing behind
+        let kept: Vec<(String, bool)> = sqlx::query_as(
+            "select payload->>'blob', run_after > clock_timestamp() + interval '12 hours' from job \
+             where kind = $1 and payload->>'profile_id' = $2 order by 1",
+        )
+        .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+        .bind(a.family.profile("alex").to_string())
+        .fetch_all(&a.rt.pool)
+        .await?;
+        let mut received: Vec<String> = v["held"]
+            .as_array()
+            .map(|h| {
+                h.iter()
+                    .map(|f| f["sha"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        received.sort();
+        assert_eq!(
+            kept,
+            received.iter().map(|sha| (sha.clone(), true)).collect::<Vec<_>>(),
+            "the received files wait under no removal, or under one that runs during the round trip"
+        );
         // the client sends each held file back as the answer gave it, with the yes for the issuer
         let held: Vec<String> = v["held"]
             .as_array()

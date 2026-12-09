@@ -13,11 +13,7 @@ use serde_json::json;
 fn stored(blobs: &BlobStore, name: &str, bytes: &[u8]) -> anyhow::Result<StoredFile> {
     Ok(StoredFile {
         filename: name.into(),
-        sha256: blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            ownhealth_core::blobs::BlobOwner::Reference,
-            bytes,
-        )?,
+        sha256: blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, bytes)?,
         size: bytes.len() as i64,
     })
 }
@@ -173,11 +169,7 @@ async fn removing_a_released_upload_waits_for_an_upload_of_the_same_bytes() -> R
     let mut c = db.pool.acquire().await?;
     let f = family(&mut c).await?;
     let (hh, alex) = (f.household_id, f.profile("alex"));
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"%PDF synthetic LabNorte report",
-    )?;
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), b"%PDF synthetic LabNorte report")?;
     // A second upload of the bytes files its document; filing holds the blob lock until it commits.
     let mut u = db.pool.acquire().await?;
     let mut upload = u.begin().await?;
@@ -260,11 +252,7 @@ async fn a_removal_waits_for_the_arrival_of_a_structured_file() -> R {
     let mut c = db.pool.acquire().await?;
     let f = family(&mut c).await?;
     let (hh, alex) = (f.household_id, f.profile("alex"));
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        BUNDLE,
-    )?;
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), BUNDLE)?;
     let mut a = db.pool.acquire().await?;
     let mut arriving = a.begin().await?;
     let arrival = Arrival {
@@ -344,19 +332,11 @@ async fn a_removal_leaves_the_plain_copy_another_profile_s_writer_claims() -> R 
     let f = family(&mut c).await?;
     let (hh, alex, lucia) = (f.household_id, f.profile("alex"), f.profile("lucia"));
     let bytes = b"%PDF synthetic plain report";
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        bytes,
-    )?;
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
     // Lucía's upload of the same bytes files its document and holds its claim until it commits.
     let mut u = db.pool.acquire().await?;
     let mut upload = u.begin().await?;
-    blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(lucia),
-        bytes,
-    )?;
+    blobs.put_bytes(BlobOwner::Profile(lucia), bytes)?;
     create_document(
         &mut upload,
         &NewDocument::upload(hh, Some(lucia), &sha, "application/pdf", bytes.len() as i64),
@@ -466,11 +446,7 @@ async fn removing_a_released_upload_keeps_the_bytes_any_blob_column_names() -> R
 
     // the same profile's imaging zip
     let zip = format!("PK imaging LabNorte {}", uuid::Uuid::new_v4());
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        zip.as_bytes(),
-    )?;
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), zip.as_bytes())?;
     sqlx::query(
         "insert into imaging_import (profile_id, zip_blob, size_bytes, files) values ($1, decode($2, 'hex'), $3, 1)",
     )
@@ -497,11 +473,7 @@ async fn removing_a_released_upload_keeps_the_bytes_any_blob_column_names() -> R
 
     // a rendered page of the same profile's document
     let png = format!("PNG page LabNorte {}", uuid::Uuid::new_v4());
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        png.as_bytes(),
-    )?;
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), png.as_bytes())?;
     let doc = bare_document(&mut c, hh, alex).await?;
     sqlx::query(
         "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, image_blob) \
@@ -519,19 +491,8 @@ async fn removing_a_released_upload_keeps_the_bytes_any_blob_column_names() -> R
 
     // a rendered page of another profile's document, over a plain copy from before the keys
     let png = format!("PNG page LabNorte {}", uuid::Uuid::new_v4());
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        png.as_bytes(),
-    )?;
-    assert_eq!(
-        blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Reference,
-            png.as_bytes()
-        )?,
-        sha
-    );
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), png.as_bytes())?;
+    assert_eq!(blobs.put_bytes(BlobOwner::Reference, png.as_bytes())?, sha);
     let doc = bare_document(&mut c, hh, lucia).await?;
     sqlx::query(
         "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, words_blob) \
@@ -576,11 +537,7 @@ async fn a_legacy_inbox_item_keeps_its_upload(linked_document: bool) -> R {
         None
     };
     // The inbox item holds the raw file. The document, if linked, holds a different file.
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"LabNorte inbox arrival",
-    )?;
+    let sha = blobs.put_bytes(BlobOwner::Profile(alex), b"LabNorte inbox arrival")?;
     sqlx::query(
         "insert into source_item (source_id, external_id, blob_sha256, document_id)          values ($1, 'legacy-arrival', decode($2, 'hex'), $3)",
     )
@@ -596,11 +553,7 @@ async fn a_legacy_inbox_item_keeps_its_upload(linked_document: bool) -> R {
         "the legacy inbox item lost its sealed upload"
     );
     if linked_document {
-        let other_sha = blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Profile(inbox_profile),
-            b"LabNorte inbox arrival",
-        )?;
+        let other_sha = blobs.put_bytes(BlobOwner::Profile(inbox_profile), b"LabNorte inbox arrival")?;
         assert_eq!(sha, other_sha);
         remove_released_upload(&mut c, &blobs, inbox_profile, &sha).await?;
         assert!(!blobs.exists(BlobOwner::Profile(inbox_profile), &sha));
@@ -650,11 +603,7 @@ async fn a_legacy_mail_upload_keeps_only_its_released_profile_copy(released: boo
     } else {
         Vec::new()
     };
-    let raw = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        b"LabNorte original email",
-    )?;
+    let raw = blobs.put_bytes(BlobOwner::Reference, b"LabNorte original email")?;
     let quarantine: uuid::Uuid = sqlx::query_scalar(
         "insert into quarantine_item (household_id, source_id, raw_blob, reason, status, released_document_ids) \
          values ($1, $2, decode($3, 'hex'), 'sender_not_allowed', $4, $5) returning id",
@@ -667,19 +616,8 @@ async fn a_legacy_mail_upload_keeps_only_its_released_profile_copy(released: boo
     .fetch_one(&mut *c)
     .await?;
     let bytes = b"LabNorte mail attachment";
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(sam),
-        bytes,
-    )?;
-    assert_eq!(
-        blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Profile(alex),
-            bytes
-        )?,
-        sha
-    );
+    let sha = blobs.put_bytes(BlobOwner::Profile(sam), bytes)?;
+    assert_eq!(blobs.put_bytes(BlobOwner::Profile(alex), bytes)?, sha);
     sqlx::query(
         "insert into source_item (source_id, external_id, blob_sha256, quarantine_id) \
          values ($1, 'legacy-mail', decode($2, 'hex'), $3)",
@@ -767,17 +705,9 @@ async fn a_moved_document_keeps_its_legacy_inbox_file(link: LegacyLink) -> R {
     }
     // The inbox item holds the raw file, sealed for alex. The document holds a different file.
     let bytes = b"LabNorte inbox arrival before the move";
-    let raw = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        bytes,
-    )?;
+    let raw = blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
     let mail: Option<uuid::Uuid> = if link == LegacyLink::ReleasedMail {
-        let original = blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Reference,
-            b"LabNorte released original",
-        )?;
+        let original = blobs.put_bytes(BlobOwner::Reference, b"LabNorte released original")?;
         Some(
             sqlx::query_scalar(
                 "insert into quarantine_item (household_id, source_id, raw_blob, reason, status, \
@@ -806,11 +736,7 @@ async fn a_moved_document_keeps_its_legacy_inbox_file(link: LegacyLink) -> R {
     .await?;
     // Rows that no profile reads through the document: mail still held, a row filed to its own
     // profile, and a released raw file. Older rows keep their raw file in the plain layout.
-    let held_raw = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        b"LabNorte held original",
-    )?;
+    let held_raw = blobs.put_bytes(BlobOwner::Reference, b"LabNorte held original")?;
     let quarantine: uuid::Uuid = sqlx::query_scalar(
         "insert into quarantine_item (household_id, source_id, raw_blob, reason, status) \
          values ($1, $2, decode($3, 'hex'), 'sender_not_allowed', 'held') returning id",
@@ -820,21 +746,9 @@ async fn a_moved_document_keeps_its_legacy_inbox_file(link: LegacyLink) -> R {
     .bind(held_raw)
     .fetch_one(&mut *c)
     .await?;
-    let held = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        b"LabNorte mail still held",
-    )?;
-    let filed = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        b"LabNorte arrival filed to its profile",
-    )?;
-    let released = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"LabNorte arrival already released",
-    )?;
+    let held = blobs.put_bytes(BlobOwner::Reference, b"LabNorte mail still held")?;
+    let filed = blobs.put_bytes(BlobOwner::Reference, b"LabNorte arrival filed to its profile")?;
+    let released = blobs.put_bytes(BlobOwner::Profile(alex), b"LabNorte arrival already released")?;
     sqlx::query(
         "insert into source_item (source_id, external_id, blob_sha256, document_id, quarantine_id, profile_id, \
          raw_released_at) \
@@ -876,14 +790,7 @@ async fn a_moved_document_keeps_its_legacy_inbox_file(link: LegacyLink) -> R {
     );
 
     // a duplicate arrival of the same bytes for the profile the item resolved to before the move
-    assert_eq!(
-        blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Profile(alex),
-            bytes
-        )?,
-        raw
-    );
+    assert_eq!(blobs.put_bytes(BlobOwner::Profile(alex), bytes)?, raw);
     remove_released_upload(&mut c, &blobs, alex, &raw).await?;
     assert_eq!(
         blobs.get_bytes(BlobOwner::Profile(sam), &raw)?,
@@ -943,11 +850,7 @@ async fn concurrent_moves_of_one_released_mail_keep_its_raw_file_readable() -> R
         bare_document(&mut c, hh, alex).await?,
         bare_document(&mut c, hh, alex).await?,
     ];
-    let original = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        b"LabNorte mail with two reports",
-    )?;
+    let original = blobs.put_bytes(BlobOwner::Reference, b"LabNorte mail with two reports")?;
     let mail: uuid::Uuid = sqlx::query_scalar(
         "insert into quarantine_item (household_id, source_id, raw_blob, reason, status, released_document_ids) \
          values ($1, $2, decode($3, 'hex'), 'sender_not_allowed', 'released', $4) returning id",
@@ -959,11 +862,7 @@ async fn concurrent_moves_of_one_released_mail_keep_its_raw_file_readable() -> R
     .fetch_one(&mut *c)
     .await?;
     let bytes = b"LabNorte mail attachment before the moves";
-    let raw = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        bytes,
-    )?;
+    let raw = blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
     sqlx::query(
         "insert into source_item (source_id, external_id, blob_sha256, quarantine_id) \
          values ($1, 'legacy-mail', decode($2, 'hex'), $3)",
@@ -1028,14 +927,7 @@ async fn concurrent_moves_of_one_released_mail_keep_its_raw_file_readable() -> R
     second.await??;
 
     // a duplicate arrival of the same bytes for the profile the documents left
-    assert_eq!(
-        blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Profile(alex),
-            bytes
-        )?,
-        raw
-    );
+    assert_eq!(blobs.put_bytes(BlobOwner::Profile(alex), bytes)?, raw);
     remove_released_upload(&mut c, &blobs, alex, &raw).await?;
     assert_eq!(
         blobs.get_bytes(BlobOwner::Profile(sam), &raw)?,

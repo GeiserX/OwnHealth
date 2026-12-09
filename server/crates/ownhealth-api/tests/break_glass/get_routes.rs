@@ -451,11 +451,7 @@ async fn a_shared_attachment_downloads_with_ordinary_access_and_not_with_emergen
     let mut sam = b.sam().await?;
     let id = Uuid::new_v4();
     let bytes = b"Fictional family register page";
-    let sha = b.env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Pending(id),
-        bytes,
-    )?;
+    let sha = b.env.rt.blobs.put_bytes(BlobOwner::Pending(id), bytes)?;
     sqlx::query(
         "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
          values ($1, $2, $3, decode($4, 'hex'), 'application/octet-stream', $5)",
@@ -501,11 +497,7 @@ async fn a_shared_attachment_still_downloads_with_ordinary_access_during_another
     let mut sam = b.sam().await?;
     let id = Uuid::new_v4();
     let bytes = b"Fictional family register page";
-    let sha = b.env.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Pending(id),
-        bytes,
-    )?;
+    let sha = b.env.rt.blobs.put_bytes(BlobOwner::Pending(id), bytes)?;
     sqlx::query(
         "insert into family_ancestor_document (id, staged_profile_id, uploaded_by, blob_sha256, mime, size_bytes)
          values ($1, $2, $3, decode($4, 'hex'), 'application/octet-stream', $5)",

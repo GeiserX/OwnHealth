@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
     let n = if db {
         let test_db = TestDb::new().await?;
         let blobs = BlobStore::new(tmp.path().join("blobs"))?;
-        let (sha, size) = blobs.put_file(
+        let (sha, size) = blobs.write_file(
             &ownhealth_core::blobs::Claim::unclaimed("a memory measurement in a throwaway store"),
             ownhealth_core::blobs::BlobOwner::Reference,
             &path,

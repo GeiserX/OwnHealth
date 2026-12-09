@@ -33,7 +33,7 @@ pub async fn seed_demo(conn: &mut PgConnection, ctx: &mut DemoContext) -> Result
         let png = render_page_png(&blobs, owner, &hex::encode(sha), 1, DEMO_DPI / 72.0)?;
         let size = png.len() as i64;
         Ok((
-            blobs.put_bytes(
+            blobs.write_bytes(
                 &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
                 owner,
                 &png,

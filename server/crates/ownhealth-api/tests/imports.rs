@@ -108,6 +108,45 @@ async fn test_upload_pdf_enqueues_import_and_job_list() -> R {
     Ok(())
 }
 
+/// An upload refused after its files landed (one file of it is no kind we import) names none of them in
+/// a row: their removal is queued, and each removal then takes its file.
+#[tokio::test]
+async fn an_upload_refused_after_its_files_landed_queues_their_removal() -> R {
+    use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB, Removed, remove_queued_upload};
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let pdf = glucose_pdf("LN-REFUSED");
+    let (s, v) = a
+        .upload(
+            "alex",
+            &[("profile", "alex")],
+            &[("informe.pdf", &pdf[..]), ("notas.txt", &b"hola, no es un informe"[..])],
+        )
+        .await?;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{v}");
+    let queued: Vec<(i64, String)> = sqlx::query_as(
+        "select id, payload->>'blob' from job where kind = $1 and payload->>'profile_id' = $2 order by id",
+    )
+    .bind(REMOVE_UPLOAD_JOB)
+    .bind(alex.to_string())
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(
+        queued.len(),
+        2,
+        "the landed files of a refused upload were left with no removal"
+    );
+    for (job, sha) in &queued {
+        assert!(a.rt.blobs.exists(BlobOwner::Profile(alex), sha), "{sha} never landed");
+        let mut tx = a.rt.pool.begin().await?;
+        let removed = remove_queued_upload(&mut tx, &a.rt.blobs, *job, alex, sha).await?;
+        tx.commit().await?;
+        assert_eq!(removed, Removed::Done);
+        assert!(!a.rt.blobs.exists(BlobOwner::Profile(alex), sha), "{sha} stayed");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_upload_needs_both_fields() -> R {
     let a = app().await?;
@@ -504,11 +543,9 @@ async fn a_wearables_document_needs_read_wearables_to_be_listed_opened_or_downlo
         ),
         ("letter.pdf", "application/pdf", "other", &b"a letter"[..]),
     ] {
-        let sha = a.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            ownhealth_core::blobs::BlobOwner::Profile(alex),
-            bytes,
-        )?;
+        let sha =
+            a.rt.blobs
+                .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), bytes)?;
         let id: uuid::Uuid = sqlx::query_scalar(
             "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type) \
              values ($1, $2, decode($3, 'hex'), $4, $5, $6, $7) returning id",
@@ -627,7 +664,6 @@ async fn the_migration_moves_stored_wearables_exports_to_their_type() -> R {
     .enumerate()
     {
         let sha = a.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
             ownhealth_core::blobs::BlobOwner::Profile(alex),
             format!("export {i}").as_bytes(),
         )?;
@@ -668,11 +704,9 @@ async fn dated_document(
     provider: Option<&str>,
 ) -> anyhow::Result<uuid::Uuid> {
     let alex = a.family.profile("alex");
-    let sha = a.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(alex),
-        name.as_bytes(),
-    )?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), name.as_bytes())?;
     Ok(sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type, \
          provider_name, collected_at) \
@@ -939,7 +973,6 @@ async fn the_migration_moves_stored_cgm_exports_to_the_wearables_type() -> R {
     .enumerate()
     {
         let sha = a.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
             ownhealth_core::blobs::BlobOwner::Profile(alex),
             format!("csv {i}").as_bytes(),
         )?;
@@ -976,11 +1009,9 @@ async fn the_migration_moves_stored_cgm_exports_to_the_wearables_type() -> R {
 /// `OWNHEALTH_TIMEZONE` and the browser sent `zone`.
 async fn cgm_export_in(a: &App, slug: &str, bytes: &[u8], zone: &str) -> anyhow::Result<uuid::Uuid> {
     let profile = a.family.profile(slug);
-    let sha = a.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(profile),
-        bytes,
-    )?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile), bytes)?;
     let payload = json!({
         "profile_id": profile.to_string(),
         "household_id": a.family.household_id.to_string(),
@@ -1158,11 +1189,9 @@ async fn a_cgm_export_never_reads_into_a_document_of_another_type() -> R {
     let a = app().await?;
     ownhealth_devices::register();
     let alex = a.family.profile("alex");
-    let sha = a.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(alex),
-        CLARITY,
-    )?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), CLARITY)?;
     let doc: uuid::Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type) \
          values ($1, $2, decode($3, 'hex'), 'notes.csv', 'text/csv', $4, 'other') returning id",
@@ -1211,11 +1240,9 @@ async fn a_cgm_export_never_reads_into_a_document_of_another_type() -> R {
 async fn a_document_with_cgm_flags_needs_read_wearables_whatever_its_type() -> R {
     let a = app().await?;
     let alex = a.family.profile("alex");
-    let sha = a.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(alex),
-        CLARITY,
-    )?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), CLARITY)?;
     let doc: uuid::Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, doc_type) \
          values ($1, $2, decode($3, 'hex'), 'notes.csv', 'text/csv', $4, 'other') returning id",
@@ -3073,9 +3100,7 @@ async fn staged_approval_rollback_keeps_a_blob_adopted_by_another_upload() -> R 
         anyhow::ensure!(query.eq_ignore_ascii_case("commit"), "approval waited at {query}");
         anyhow::ensure!(a.rt.blobs.is_sealed(owner, &sha)?, "the provisional blob did not land");
         // Ordinary upload producers may store before they obtain the database blob lock.
-        let adopted =
-            a.rt.blobs
-                .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &pdf);
+        let adopted = a.rt.blobs.put_bytes(owner, &pdf);
         gate.rollback().await?;
         Ok::<_, anyhow::Error>(adopted?)
     };

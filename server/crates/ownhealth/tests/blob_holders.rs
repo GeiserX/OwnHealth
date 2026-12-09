@@ -107,3 +107,53 @@ async fn an_upload_removal_keeps_the_index_a_queued_genome_import_names() -> Res
     );
     Ok(())
 }
+
+/// The cleanup of a moved document that finds nobody holding the bytes while another transaction claims
+/// their plain copy runs again for it, and its job says that, not that a backup is copying the files.
+#[tokio::test]
+async fn a_moved_documents_cleanup_that_finds_the_plain_copy_claimed_says_so() -> Result<()> {
+    use ownhealth_core::documents::DROP_MOVED_JOB;
+    use ownhealth_core::jobs::{JobContext, run_one};
+    use ownhealth_core::lock_set::{BlobMode, LockSet};
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let settings = db.settings(dir.path())?;
+    // a store that does not seal: every owner reads one plain copy
+    let blobs = BlobStore::new(dir.path())?;
+    let mut conn = db.pool.acquire().await?;
+    let family = create_rivera_family(&mut conn, "Rivera").await?;
+    let alex = family.profile("alex");
+    let sha = blobs.put_bytes(
+        BlobOwner::Profile(alex),
+        b"%PDF-1.4 LabNorte lipid panel, moved off Alex Rivera",
+    )?;
+    ownhealth_auth::household::register();
+    let ctx = JobContext::new(db.pool.clone(), settings.into(), blobs.clone());
+    enqueue(
+        &mut conn,
+        DROP_MOVED_JOB,
+        &json!({"profile_id": alex.to_string(), "blobs": [sha]}),
+        EnqueueOptions::default(),
+    )
+    .await?;
+    // a writer of the same bytes holds the plain copy's claim while the cleanup runs
+    let mut writer = db.pool.begin().await?;
+    LockSet::new()
+        .plain(&sha, BlobMode::Shared)
+        .acquire(&mut writer)
+        .await?;
+    let ran = run_one(&ctx, "core", Some(&[DROP_MOVED_JOB.to_string()])).await?;
+    writer.rollback().await?;
+    anyhow::ensure!(ran.is_some(), "the cleanup did not run");
+    let error: Option<String> = sqlx::query_scalar("select last_error from job where kind = $1")
+        .bind(DROP_MOVED_JOB)
+        .fetch_one(&db.pool)
+        .await?;
+    let error = error.unwrap_or_default();
+    assert!(
+        error.contains("plain copy") && !error.contains("backup"),
+        "the job's error names the wrong reason: {error}"
+    );
+    assert!(blobs.has_plain(&sha)?, "the claimed plain copy went");
+    Ok(())
+}

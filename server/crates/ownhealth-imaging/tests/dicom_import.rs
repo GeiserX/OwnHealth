@@ -78,11 +78,7 @@ impl Env {
 
     async fn upload_zip(&self, slug: &str, zip: &[u8], files: usize) -> anyhow::Result<Recorded> {
         let profile = self.fam.profile(slug);
-        let sha = self.rt.blobs.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Profile(profile),
-            zip,
-        )?;
+        let sha = self.rt.blobs.put_bytes(BlobOwner::Profile(profile), zip)?;
         let mut tx = self.rt.pool.begin().await?;
         let r = upload::record(
             &mut tx,

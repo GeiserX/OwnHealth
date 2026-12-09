@@ -118,3 +118,73 @@ impl Drop for TestDb {
         .join();
     }
 }
+
+/// The store writers with the signatures they had before claims, for a test that writes into a store
+/// no other transaction sees. Production code calls the claimed writers (`write_bytes`,
+/// `write_reader`, `write_async`, `write_file`, `rekey_claimed`); `tests/blob_claims.rs` fails a
+/// source outside this file that calls one of these.
+impl crate::blobs::BlobStore {
+    /// [`crate::blobs::BlobStore::write_bytes`] without a claim.
+    pub fn put_bytes(&self, owner: crate::blobs::BlobOwner, data: &[u8]) -> Result<String, crate::blobs::BlobError> {
+        self.write_bytes(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            owner,
+            data,
+        )
+    }
+
+    /// [`crate::blobs::BlobStore::write_reader`] without a claim.
+    pub fn put_reader(
+        &self,
+        owner: crate::blobs::BlobOwner,
+        reader: impl std::io::Read,
+    ) -> Result<(String, u64), crate::blobs::BlobError> {
+        self.write_reader(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            owner,
+            reader,
+        )
+    }
+
+    /// [`crate::blobs::BlobStore::write_async`] without a claim.
+    pub async fn put_async(
+        &self,
+        owner: crate::blobs::BlobOwner,
+        reader: impl tokio::io::AsyncRead + Unpin,
+    ) -> Result<(String, u64), crate::blobs::BlobError> {
+        self.write_async(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            owner,
+            reader,
+        )
+        .await
+    }
+
+    /// [`crate::blobs::BlobStore::write_file`] without a claim.
+    pub fn put_file(
+        &self,
+        owner: crate::blobs::BlobOwner,
+        path: &Path,
+    ) -> Result<(String, u64), crate::blobs::BlobError> {
+        self.write_file(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            owner,
+            path,
+        )
+    }
+
+    /// [`crate::blobs::BlobStore::rekey_claimed`] without a claim.
+    pub fn rekey(
+        &self,
+        from: crate::blobs::BlobOwner,
+        to: crate::blobs::BlobOwner,
+        sha256: &str,
+    ) -> Result<bool, crate::blobs::BlobError> {
+        self.rekey_claimed(
+            &crate::blobs::Claim::unclaimed("a test writes into its own store"),
+            from,
+            to,
+            sha256,
+        )
+    }
+}

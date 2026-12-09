@@ -2860,11 +2860,7 @@ async fn a_wearable_file_with_no_known_provider_stays_out_of_the_family_view() -
     let owner = Principal::session(w.user("alex"), w.family.household_id);
     let agent = w.connect(&w.tok().await?).await?;
     let bytes = b"Synthetic wearable export";
-    let sha = w.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        bytes,
-    )?;
+    let sha = w.rt.blobs.put_bytes(BlobOwner::Reference, bytes)?;
     let upload = NewDocument::upload(
         w.family.household_id,
         Some(w.pid("alex")),

@@ -72,11 +72,7 @@ fn history(root: &str) -> anyhow::Result<Vec<u8>> {
 
 async fn upload(env: &Env, archive: &[u8]) -> anyhow::Result<(i64, String)> {
     let profile = env.fam.profile("lucia");
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(profile),
-        archive,
-    )?;
+    let sha = env.blobs.put_bytes(BlobOwner::Profile(profile), archive)?;
     let mut conn = env.db.pool.acquire().await?;
     let answer = dispatch_upload(
         &mut conn,
@@ -259,9 +255,7 @@ async fn a_garmin_zip_from_an_inbox_keeps_its_channel_and_releases_the_raw_blob(
     let inbox = env.source("folder", Some("lucia"), json!({}), None).await?;
     let archive = zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?;
     let owner = BlobOwner::Profile(profile);
-    let sha = env
-        .blobs
-        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
+    let sha = env.blobs.put_bytes(owner, &archive)?;
     let mut c = env.db.pool.acquire().await?;
     let arrival = Arrival {
         source_id: Some(inbox.id),
@@ -297,8 +291,7 @@ async fn a_garmin_zip_from_an_inbox_keeps_its_channel_and_releases_the_raw_blob(
     .await?;
     assert_eq!(ledger_sha, sha);
 
-    env.blobs
-        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
+    env.blobs.put_bytes(owner, &archive)?;
     let duplicate = Arrival {
         external_id: Some("second-arrival"),
         ..arrival
@@ -313,8 +306,7 @@ async fn a_garmin_zip_from_an_inbox_keeps_its_channel_and_releases_the_raw_blob(
     jobs::drain(&env.ctx, "core", 5, None).await?; // the queued removal of the copy runs
     assert!(!env.blobs.exists(owner, &sha), "duplicate stored the raw ZIP again");
 
-    env.blobs
-        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &archive)?;
+    env.blobs.put_bytes(owner, &archive)?;
     let mut tx = c.begin().await?;
     ownhealth_core::arrive::lock_arrival(&mut tx, profile, Some("garmin")).await?;
     assert_eq!(

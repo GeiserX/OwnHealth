@@ -353,6 +353,56 @@ async fn an_arrival_is_deduplicated_by_source_item_and_file_hash_then_queued() -
     Ok(())
 }
 
+/// A held mail's copy is its pending item's, and no holder names a pending owner: a removal through the
+/// holders would see the item's own row as someone else's and unlink the copy under the live item. It
+/// is refused, and the mail still opens; the folder goes whole with its key (`forget_pending`).
+#[tokio::test]
+async fn a_held_mails_copy_never_goes_through_the_holders() -> R {
+    use ownhealth_core::blobs::{BlobOwner, ClaimMode, Claimed, claim, unlink_unheld};
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    drop(c);
+    let raw = b"From: desconocido@spam.example\r\nSubject: Hola\r\n\r\nhola".to_vec();
+    let id = uuid::Uuid::new_v4();
+    let mut tx = db.pool.begin().await?;
+    let (sha, _) = store_bytes(&mut tx, &blobs, BlobOwner::Pending(id), raw.clone()).await?;
+    quarantine::hold(
+        &mut tx,
+        &QuarantineIn {
+            id,
+            household_id: f.household_id,
+            source_id: None,
+            raw_sha256: &sha,
+            message_id: Some("<held-1@spam.example>"),
+            sender: Some("desconocido@spam.example"),
+            subject: Some("Hola"),
+            attachments: json!([]),
+            reason: "sender_not_allowed",
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let mut tx = db.pool.begin().await?;
+    let Claimed::Remove(removal) = claim(&mut tx, BlobOwner::Pending(id), &sha, ClaimMode::Remove).await? else {
+        anyhow::bail!("no removal claim");
+    };
+    let unlinked = unlink_unheld(&mut tx, &blobs, &removal).await;
+    tx.rollback().await?;
+    assert!(
+        unlinked.is_err(),
+        "a pending copy went through the holders: {unlinked:?}"
+    );
+    assert_eq!(
+        blobs.get_bytes(BlobOwner::Pending(id), &sha)?,
+        raw,
+        "the held mail no longer opens"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn quarantine_holds_a_message_without_parsing_it() -> R {
     let db = TestDb::new().await?;
@@ -400,13 +450,19 @@ async fn quarantine_holds_a_message_without_parsing_it() -> R {
     let user: uuid::Uuid = sqlx::query_scalar("select id from app_user limit 1")
         .fetch_one(&mut *c)
         .await?;
-    quarantine::lock_held(&mut c, q).await?;
-    quarantine::mark_released(&mut c, q, user, &[]).await?;
+    // a release locks the profile it goes to, then the item, in its transaction
+    let mut tx = db.pool.begin().await?;
+    quarantine::lock_held(&mut tx, q, f.profile("alex")).await?;
+    quarantine::mark_released(&mut tx, q, user, &[]).await?;
+    tx.commit().await?;
     assert!(matches!(
         quarantine::mark_released(&mut c, q, user, &[]).await,
         Err(Error::Review(_))
     ));
-    assert!(matches!(quarantine::lock_held(&mut c, q).await, Err(Error::Review(_))));
+    let mut tx = db.pool.begin().await?;
+    let again = quarantine::lock_held(&mut tx, q, f.profile("alex")).await;
+    tx.rollback().await?;
+    assert!(matches!(again, Err(Error::Review(_))), "{again:?}");
     assert!(matches!(
         quarantine::mark_deleted(&mut c, q, user).await,
         Err(Error::Review(_))
@@ -449,7 +505,6 @@ async fn near_duplicates_are_found_by_page_fingerprints_and_flagged_once() -> R 
     let (a, _) = lab_document(&mut c, &blobs, &f, "alex").await?;
     // a second, different file (a portal re-download) with near-identical pages
     let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
         ownhealth_core::blobs::BlobOwner::Reference,
         b"%PDF-1.4 the same report downloaded again",
     )?;

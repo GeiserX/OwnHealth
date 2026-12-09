@@ -28,11 +28,7 @@ async fn upload(env: &Env, members: &[(&str, &str)]) -> anyhow::Result<(String, 
 
 async fn upload_bytes(env: &Env, bytes: &[u8]) -> anyhow::Result<(String, String, Value)> {
     let profile = env.fam.profile("lucia");
-    let hash = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(profile),
-        bytes,
-    )?;
+    let hash = env.blobs.put_bytes(BlobOwner::Profile(profile), bytes)?;
     let mut db = env.db.pool.acquire().await?;
     let out = dispatch_upload(
         &mut db,
@@ -330,11 +326,7 @@ async fn retraction_restores_overlapping_samples_from_the_other_readings_documen
     let member = "Takeout/Fitbit/Google Data/heart_rate_2024-07-04.csv";
     let first = [(member, "timestamp,bpm\n2024-07-04T08:00:00Z,72\n")];
     let second = [(member, "timestamp,bpm\n2024-07-04T08:00:00Z,74\n")];
-    let raw = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(profile),
-        &archive(&first)?,
-    )?;
+    let raw = env.blobs.put_bytes(BlobOwner::Profile(profile), &archive(&first)?)?;
     let (state, error, first) = upload(&env, &first).await?;
     assert_eq!(state, "done", "{error}");
     let first_id: Uuid = first["document_id"].as_str().expect("first document").parse()?;
@@ -797,9 +789,7 @@ async fn a_fitbit_zip_from_an_inbox_takes_its_own_lock_and_is_seen_once() -> R {
     let inbox = env.source("folder", Some("lucia"), serde_json::json!({}), None).await?;
     let member = "Takeout/Fitbit/Global Export Data/heart_rate-2024-07-04.json";
     let bytes = archive(&[(member, r#"[{"dateTime":"07/04/24 08:10:00","value":{"bpm":72}}]"#)])?;
-    let sha = env
-        .blobs
-        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &bytes)?;
+    let sha = env.blobs.put_bytes(owner, &bytes)?;
     let arrival = Arrival {
         source_id: Some(inbox.id),
         external_id: Some("first-arrival"),
@@ -847,8 +837,7 @@ async fn a_fitbit_zip_from_an_inbox_takes_its_own_lock_and_is_seen_once() -> R {
     assert!(!env.blobs.exists(owner, &sha), "raw ZIP still exists");
 
     // The same ZIP under a new inbox id is the document already made, and its bytes go again.
-    env.blobs
-        .put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &bytes)?;
+    env.blobs.put_bytes(owner, &bytes)?;
     let duplicate = Arrival {
         external_id: Some("second-arrival"),
         ..arrival

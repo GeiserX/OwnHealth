@@ -75,11 +75,7 @@ async fn ccda_blob_job_locks_profile_before_reactivating_document() -> R {
   <title>Synthetic Continuity Summary</title>
   <component><structuredBody/></component>
 </ClinicalDocument>"#;
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        xml,
-    )?;
+    let sha = env.blobs.put_bytes(BlobOwner::Profile(alex), xml)?;
     let doc = create_document(
         &mut tx,
         &NewDocument::upload(fam.household_id, Some(alex), &sha, MIME, xml.len() as i64),
@@ -150,11 +146,7 @@ async fn apple_health_blob_job_locks_profile_before_reactivating_document() -> R
         },
     )?;
     let zip_bytes = buf.into_inner();
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &zip_bytes,
-    )?;
+    let sha = env.blobs.put_bytes(BlobOwner::Profile(alex), &zip_bytes)?;
     let doc = create_document(
         &mut tx,
         &NewDocument::upload(
@@ -224,11 +216,7 @@ async fn lock_profile_then_document_releases_old_profile_lock_and_bounds_retries
     let sam = fam.profile("sam");
     let lucia = fam.profile("lucia");
     let leo = fam.profile("carmen");
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"{}",
-    )?;
+    let sha = env.blobs.put_bytes(BlobOwner::Profile(alex), b"{}")?;
     let doc = create_document(
         &mut setup_tx,
         &NewDocument::upload(fam.household_id, Some(alex), &sha, "application/fhir+json", 2),
@@ -350,11 +338,9 @@ async fn blob_backed_apple_health_retry_returns_stored_summary_after_document_ch
     let fam = common::family(&mut tx).await?;
     let alex = fam.profile("alex");
     let raw = b"not a valid zip archive";
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(alex),
-        raw,
-    )?;
+    let sha = env
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), raw)?;
     let doc = ownhealth_core::documents::create_document(
         &mut tx,
         &ownhealth_core::documents::NewDocument {
@@ -428,11 +414,9 @@ async fn blob_backed_apple_health_retry_ignores_replacement_document_from_anothe
     let fam = common::family(&mut tx).await?;
     let alex = fam.profile("alex");
     let raw = b"not a valid zip archive";
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(alex),
-        raw,
-    )?;
+    let sha = env
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), raw)?;
     // The same bytes appear under a new document after the first document was removed.
     let replacement = ownhealth_core::documents::create_document(
         &mut tx,
@@ -510,11 +494,9 @@ async fn blob_backed_apple_health_fresh_upload_records_document_source_even_when
         z.write_all(xml)?;
         z.finish()?;
     }
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(alex),
-        &buf.into_inner(),
-    )?;
+    let sha = env
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &buf.into_inner())?;
 
     let settings = Arc::new(env.db.settings(env.dir.path())?);
     let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
@@ -586,11 +568,7 @@ async fn apple_health_export_on_final_attempt(document_backed: bool) -> anyhow::
         },
     )?;
     let bytes = buf.into_inner();
-    let sha = env.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(profile),
-        &bytes,
-    )?;
+    let sha = env.blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
     let mut payload = json!({"household_id": fam.household_id, "profile_id": profile, "blob_sha256": sha});
     if document_backed {
         let doc = create_document(

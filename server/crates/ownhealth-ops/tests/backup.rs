@@ -51,11 +51,7 @@ async fn live() -> anyhow::Result<Live> {
     let (alex, household): (Uuid, Uuid) = sqlx::query_as("select id, household_id from profile where slug = 'alex'")
         .fetch_one(&db.pool)
         .await?;
-    let sha = BlobStore::new(settings.blobs_path())?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        LEGACY,
-    )?;
+    let sha = BlobStore::new(settings.blobs_path())?.put_bytes(BlobOwner::Reference, LEGACY)?;
     let mut c = db.pool.acquire().await?;
     create_document(
         &mut c,
@@ -350,11 +346,7 @@ async fn a_tree_with_an_items_own_key_backs_up_verifies_and_restores() -> R {
         .bind(l.alex)
         .fetch_one(&l.db.pool)
         .await?;
-    let sha = BlobStore::new(l.dir.path().join("scratch"))?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Reference,
-        SCAN,
-    )?;
+    let sha = BlobStore::new(l.dir.path().join("scratch"))?.put_bytes(BlobOwner::Reference, SCAN)?;
     let mut c = l.db.pool.acquire().await?;
     let doc = create_document(
         &mut c,
@@ -364,14 +356,7 @@ async fn a_tree_with_an_items_own_key_backs_up_verifies_and_restores() -> R {
     .id;
     drop(c);
     let live_store = BlobStore::for_settings(&l.settings)?;
-    assert_eq!(
-        live_store.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Pending(doc),
-            SCAN
-        )?,
-        sha
-    );
+    assert_eq!(live_store.put_bytes(BlobOwner::Pending(doc), SCAN)?, sha);
     let key = live_store.key_of(BlobOwner::Pending(doc), &sha)?;
     assert!(key.starts_with(&format!("pending/{}/", doc.simple())), "{key}");
     let archive = ownhealth_ops::backup(&l.settings, &l.dir.path().join("backup2").join("staging")).await?;
@@ -715,11 +700,7 @@ async fn verify_restore_fails_when_a_held_mails_file_is_gone() -> R {
         let raw = format!(
             "From: promo@ofertas-salud.example\r\nSubject: held {n}\r\n\r\nheld mail {n} of the Rivera household"
         );
-        let sha = store.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Pending(id),
-            raw.as_bytes(),
-        )?;
+        let sha = store.put_bytes(BlobOwner::Pending(id), raw.as_bytes())?;
         let mut c = l.db.pool.acquire().await?;
         quarantine::hold(
             &mut c,
@@ -1241,10 +1222,7 @@ async fn a_damaged_copy_of_an_accepted_loss_stays_an_omission() -> R {
     assert!(read_restore_losses(&settings)?[&l.alex].contains(&sha));
 
     let store = BlobStore::for_settings(&settings)?;
-    assert_eq!(
-        store.put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &bytes)?,
-        sha
-    );
+    assert_eq!(store.put_bytes(owner, &bytes)?, sha);
     let key = store.key_of(owner, &sha)?;
     assert!(key.contains('/'), "the copy is sealed: {key}");
     flip_last_byte(&tree_files(&settings.blobs_path())?[&key])?;
@@ -1316,10 +1294,7 @@ async fn a_backup_requires_a_repaired_file_if_it_goes_missing_again() -> R {
     assert!(!store.exists(owner, &sha));
     assert!(read_restore_losses(&settings)?[&l.alex].contains(&sha));
 
-    assert_eq!(
-        store.put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &bytes)?,
-        sha
-    );
+    assert_eq!(store.put_bytes(owner, &bytes)?, sha);
     let repaired = l.dir.path().join("repaired");
     ownhealth_ops::backup(&settings, &repaired).await?;
     assert_eq!(verify_restore(&settings, &repaired).await?["ok"], true);
@@ -1747,11 +1722,7 @@ async fn an_unscoped_tombstone_refuses_new_sealed_files_after_a_keyless_restore(
     keyfile::write(&settings.keyring_path(), &ring)?;
 
     let store = BlobStore::for_settings(&settings)?;
-    let written = store.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"LabNorte report after restoring 0.4.0",
-    );
+    let written = store.put_bytes(BlobOwner::Profile(alex), b"LabNorte report after restoring 0.4.0");
     assert!(
         matches!(written, Err(BlobError::Key(ref e)) if e.0 == PROFILE_DELETED),
         "{written:?}"
@@ -1808,11 +1779,7 @@ async fn a_tombstone_closes_only_the_deleted_key_after_a_restore_from_before_the
         .fetch_one(&db.pool)
         .await?;
     let bytes = b"%PDF-1.4 LabNorte report of Alex Rivera, stored after the restore".to_vec();
-    let sha = BlobStore::for_settings(&settings)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &bytes,
-    )?;
+    let sha = BlobStore::for_settings(&settings)?.put_bytes(BlobOwner::Profile(alex), &bytes)?;
     let mut c = db.pool.acquire().await?;
     create_document(
         &mut c,
@@ -1982,11 +1949,7 @@ async fn a_restore_gives_a_profile_the_archive_holds_no_key_for_the_keyrings_key
     let b = ownhealth_ops::backup(&s1, &dir.path().join("b")).await?;
     assert!(!strs(&manifest(&b)?["keys"]["keyring"]).contains(&alex.to_string()));
     let day2 = b"%PDF-1.4 LabNorte report of Alex Rivera, day 2".to_vec();
-    let day2_sha = BlobStore::for_settings(&s1)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &day2,
-    )?;
+    let day2_sha = BlobStore::for_settings(&s1)?.put_bytes(BlobOwner::Profile(alex), &day2)?;
     let mut c = first.pool.acquire().await?;
     create_document(
         &mut c,
@@ -2030,11 +1993,7 @@ async fn a_restore_gives_a_profile_the_archive_holds_no_key_for_the_keyrings_key
         .flatten();
     assert_eq!(row.as_ref(), Some(&k), "Alex did not get the keyring's key");
     let later = b"%PDF-1.4 LabNorte report of Alex Rivera, after restoring B".to_vec();
-    let later_sha = BlobStore::for_settings(&s2)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &later,
-    )?;
+    let later_sha = BlobStore::for_settings(&s2)?.put_bytes(BlobOwner::Profile(alex), &later)?;
     let mut c = db.pool.acquire().await?;
     create_document(
         &mut c,
@@ -2078,11 +2037,7 @@ async fn a_profile_a_dump_from_before_1_0_brings_back_takes_the_keyrings_key_for
         .fetch_one(&first.pool)
         .await?;
     let day2 = b"%PDF-1.4 LabNorte report of Alex Rivera, day 2".to_vec();
-    let day2_sha = BlobStore::for_settings(&s1)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &day2,
-    )?;
+    let day2_sha = BlobStore::for_settings(&s1)?.put_bytes(BlobOwner::Profile(alex), &day2)?;
     let mut c = first.pool.acquire().await?;
     create_document(
         &mut c,
@@ -2101,11 +2056,7 @@ async fn a_profile_a_dump_from_before_1_0_brings_back_takes_the_keyrings_key_for
     assert_eq!(restored["ok"], true, "{restored:#}");
     migrate::migrate_embedded(&db.pool).await?;
     let later = b"%PDF-1.4 LabNorte report of Alex Rivera, after restoring 0.4.0".to_vec();
-    let later_sha = BlobStore::for_settings(&s2)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &later,
-    )?;
+    let later_sha = BlobStore::for_settings(&s2)?.put_bytes(BlobOwner::Profile(alex), &later)?;
     let row: Option<Vec<u8>> = sqlx::query_scalar("select wrapped_dek from profile_key where profile_id = $1")
         .bind(alex)
         .fetch_optional(&db.pool)
@@ -2197,7 +2148,7 @@ async fn a_shredded_key_does_not_exempt_a_legacy_plain_report() -> R {
     let store = BlobStore::for_settings(&settings)?;
     let legacy = store.get_bytes(owner, &legacy_sha)?;
     let sealed = b"%PDF-1.4 LabNorte report stored after the upgrade";
-    let sealed_sha = store.put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, sealed)?;
+    let sealed_sha = store.put_bytes(owner, sealed)?;
     let mut conn = first.pool.acquire().await?;
     create_document(
         &mut conn,
@@ -2281,10 +2232,7 @@ async fn older_restore_keeps_its_omission_without_remarking_a_newer_store() -> R
     assert_eq!(verify_restore(&settings, &older).await?["ok"], true);
 
     let store = BlobStore::for_settings(&settings)?;
-    assert_eq!(
-        store.put_bytes(&ownhealth_core::blobs::Claim::unclaimed("test"), owner, &bytes)?,
-        sha
-    );
+    assert_eq!(store.put_bytes(owner, &bytes)?, sha);
     let repaired = ownhealth_ops::backup(&settings, &l.dir.path().join("newer-repair")).await?;
     assert_eq!(verify_restore(&settings, &repaired).await?["ok"], true);
     let current = read_restore_losses(&settings)?;
@@ -2353,11 +2301,7 @@ async fn round_ten_a_profile_the_backup_holds_no_key_for_makes_a_new_key_after_a
     let before = ownhealth_ops::backup(&s1, &dir.path().join("before")).await?;
     assert!(!strs(&manifest(&before)?["keys"]["keyring"]).contains(&alex.to_string()));
     let bytes = b"%PDF-1.4 LabNorte report of Alex Rivera, sealed under his first key".to_vec();
-    let sha = BlobStore::for_settings(&s1)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &bytes,
-    )?;
+    let sha = BlobStore::for_settings(&s1)?.put_bytes(BlobOwner::Profile(alex), &bytes)?;
     let mut c = first.pool.acquire().await?;
     create_document(
         &mut c,
@@ -2398,11 +2342,7 @@ async fn round_ten_a_profile_the_backup_holds_no_key_for_makes_a_new_key_after_a
         None,
         "a profile with no key in the backup got a shredded row"
     );
-    BlobStore::for_settings(&s2)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &later,
-    )?;
+    BlobStore::for_settings(&s2)?.put_bytes(BlobOwner::Profile(alex), &later)?;
     assert_eq!(shredded_row(&db, alex).await?, Some(false));
 
     let db = TestDb::empty().await?;
@@ -2416,11 +2356,7 @@ async fn round_ten_a_profile_the_backup_holds_no_key_for_makes_a_new_key_after_a
         Some(true),
         "the deleted key's row is not shredded"
     );
-    let refused = BlobStore::for_settings(&s3)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &later,
-    );
+    let refused = BlobStore::for_settings(&s3)?.put_bytes(BlobOwner::Profile(alex), &later);
     assert!(matches!(refused, Err(BlobError::Key(_))), "{refused:?}");
     Ok(())
 }
@@ -2474,11 +2410,7 @@ async fn round_eleven_a_closed_profile_stays_closed_after_another_backup_and_res
         .fetch_one(&first.pool)
         .await?;
     let bytes = b"%PDF-1.4 LabNorte report of Alex Rivera, sealed".to_vec();
-    let sha = BlobStore::for_settings(&s1)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &bytes,
-    )?;
+    let sha = BlobStore::for_settings(&s1)?.put_bytes(BlobOwner::Profile(alex), &bytes)?;
     let mut c = first.pool.acquire().await?;
     create_document(
         &mut c,
@@ -2514,11 +2446,7 @@ async fn round_eleven_a_closed_profile_stays_closed_after_another_backup_and_res
     let report = ownhealth_ops::restore(&s2, &keyed).await?;
     assert_eq!(report["ok"], true, "{report:#}");
     assert_eq!(shredded_row(&second, alex).await?, Some(true));
-    let refused = BlobStore::for_settings(&s2)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        &later,
-    );
+    let refused = BlobStore::for_settings(&s2)?.put_bytes(BlobOwner::Profile(alex), &later);
     assert!(matches!(refused, Err(BlobError::Key(_))), "{refused:?}");
 
     let next = ownhealth_ops::backup(&s2, &dir.path().join("next")).await?;
@@ -2535,11 +2463,7 @@ async fn round_eleven_a_closed_profile_stays_closed_after_another_backup_and_res
             Some(true),
             "the closed profile lost its shredded row ({name} restore)"
         );
-        let refused = BlobStore::for_settings(&s)?.put_bytes(
-            &ownhealth_core::blobs::Claim::unclaimed("test"),
-            BlobOwner::Profile(alex),
-            &later,
-        );
+        let refused = BlobStore::for_settings(&s)?.put_bytes(BlobOwner::Profile(alex), &later);
         assert!(
             matches!(refused, Err(BlobError::Key(_))),
             "the closed profile stores sealed files again ({name} restore): {refused:?}"
@@ -2582,11 +2506,7 @@ async fn a_closed_profile_keeps_a_newer_keyring_key_on_restore() -> R {
     let alex: Uuid = sqlx::query_scalar("select id from profile where slug = 'alex'")
         .fetch_one(&first.pool)
         .await?;
-    BlobStore::for_settings(&s1)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"%PDF-1.4 one",
-    )?;
+    BlobStore::for_settings(&s1)?.put_bytes(BlobOwner::Profile(alex), b"%PDF-1.4 one")?;
     let keyed = ownhealth_ops::backup(&s1, &dir.path().join("keyed")).await?;
     let mut tx = first.pool.begin().await?;
     shred(&mut tx, alex).await?;
@@ -2612,11 +2532,7 @@ async fn a_closed_profile_keeps_a_newer_keyring_key_on_restore() -> R {
     let s3 = stack(&third, "third")?;
     ownhealth_ops::restore(&s3, &fixture).await?;
     migrate::migrate_embedded(&third.pool).await?;
-    BlobStore::for_settings(&s3)?.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        BlobOwner::Profile(alex),
-        b"%PDF-1.4 two",
-    )?;
+    BlobStore::for_settings(&s3)?.put_bytes(BlobOwner::Profile(alex), b"%PDF-1.4 two")?;
     let mut c = third.pool.acquire().await?;
     let ring = keyfile::rewrite(&mut c, &s3).await?;
     drop(c);

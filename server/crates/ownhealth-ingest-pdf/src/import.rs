@@ -886,7 +886,7 @@ async fn store_pages(
         ));
     };
     for (page, is_ocr, layer_kind, bytes) in layers {
-        let words_sha = blobs.put_bytes(&claim, owner, &bytes)?;
+        let words_sha = blobs.write_bytes(&claim, owner, &bytes)?;
         sqlx::query(
             "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, words_blob, \
              flags, text_content, fts, word_layer, text_simhash) values ($1, $2, $3, $4, $5, $6, $7, $8, \

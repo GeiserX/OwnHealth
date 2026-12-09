@@ -313,11 +313,7 @@ async fn alex_exports_an_ips_that_imports_back_with_the_same_values_and_units() 
     )
     .await?;
     let bytes = out.to_bytes()?;
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Reference,
-        &bytes,
-    )?;
+    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &bytes)?;
     let doc = create_document(
         &mut c,
         &NewDocument {
@@ -582,11 +578,7 @@ async fn a_panel_is_one_entry_with_only_the_components_the_sheet_shows() -> R {
         }}],
     });
     let bytes = serde_json::to_vec(&bundle)?;
-    let sha = blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Reference,
-        &bytes,
-    )?;
+    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &bytes)?;
     let doc = create_document(
         &mut c,
         &NewDocument {

@@ -592,11 +592,9 @@ async fn carmen_pull_from(a: &App, source: Uuid, page: &str, resources: Vec<Valu
         .collect();
     let bytes =
         serde_json::to_vec(&json!({"resourceType": "Bundle", "id": page, "type": "searchset", "entry": entries}))?;
-    let sha = a.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(carmen),
-        &bytes,
-    )?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(carmen), &bytes)?;
     let doc = create_document(
         &mut c,
         &NewDocument {
@@ -711,11 +709,9 @@ async fn test_the_newest_fhir_import_is_named_however_many_dated_documents_come_
     let second = carmen_pull_from(&a, source, "day-2", vec![]).await?;
     // a dated report, stored after the pulls: the list puts it first, and pulls carry no date
     let mut c = a.conn().await?;
-    let sha = a.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Profile(carmen),
-        b"%PDF-1.7 report",
-    )?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(carmen), b"%PDF-1.7 report")?;
     let report = create_document(
         &mut c,
         &NewDocument::upload(fam.household_id, Some(carmen), &sha, "application/pdf", 15),
@@ -2418,11 +2414,9 @@ async fn review_lock_order_agent_accept_retries_with_the_refreshed_document() ->
     let mut setup = a.rt.pool.begin().await?;
     let (original, _) = lab_document(&mut setup, &a, "alex").await?;
     let pdf = lane_i::glucose_pdf("LN-REFRESH");
-    let sha = a.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Reference,
-        &pdf,
-    )?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &pdf)?;
     let refreshed = create_document(
         &mut setup,
         &NewDocument::upload(
@@ -2812,11 +2806,9 @@ async fn review_lock_order_mcp_refresh_waits_on_the_document_before_the_item() -
 
 async fn another_lock_order_pdf(a: &App, profile: Uuid, name: &str) -> anyhow::Result<Uuid> {
     let pdf = lane_i::glucose_pdf(name);
-    let sha = a.rt.blobs.put_bytes(
-        &ownhealth_core::blobs::Claim::unclaimed("test"),
-        ownhealth_core::blobs::BlobOwner::Reference,
-        &pdf,
-    )?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &pdf)?;
     Ok(create_document(
         &mut *a.conn().await?,
         &NewDocument::upload(

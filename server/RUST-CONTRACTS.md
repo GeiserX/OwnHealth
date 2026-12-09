@@ -134,9 +134,10 @@ migrate::pending(conn, &[Migration]) -> Vec<i32>
 // with no profile yet (a held mail, a document with no profile) blobs/pending/<item>/ab/cd/<address>
 // (keys.rs); mode 0440, tmp + rename. Every call names the owner (BlobOwner); reads take both layouts
 BlobStore::for_settings(&settings) / ::new(root) (plain) / ::with_keys(root, Arc<Keyring>)
-        .put_bytes(owner, &[u8]) -> String .put_reader / .put_async / .put_file -> (String, u64)
+        .write_bytes(&claim, owner, &[u8]) -> String .write_reader / .write_async / .write_file -> (String, u64)
+        // tests (feature testing): .put_bytes(owner, &[u8]) and the rest without the claim, .rekey(from, to, sha)
         .open_seek / .open_async / .with_local_copy / .get_bytes / .exists / .size (owner, sha)
-        .rekey(from, to, sha) .delete(owner, sha) .forget_profile(id) .forget_pending(item)
+        .rekey_claimed(&claim, from, to, sha) .delete(owner, sha) .forget_profile(id) .forget_pending(item)
         .sweep_unkeyed(conn)   // removes enc/ and pending/ folders whose key row is gone or a tombstone
         .forget_settled(conn, slot)   // a settled item's or deleted profile's folder, unless a backup copies
         .files / .copy_into / .key_of / .place, blobs::tree_files(root)   // backup and restore

@@ -917,7 +917,8 @@ pub async fn release(
     profile_id: Uuid,
     allow_sender: bool,
 ) -> Result<MessageOutcome> {
-    let item = quarantine::lock_held(&mut *conn, quarantine_id).await?;
+    // the profile first, then the held item, as a profile delete takes them
+    let item = quarantine::lock_held(&mut *conn, quarantine_id, profile_id).await?;
     if item.reason == "too_large" {
         // only the header was downloaded: releasing it would import nothing and lose the message
         return Err(Error::Review(
@@ -1216,7 +1217,7 @@ async fn seed_demo(conn: &mut PgConnection, ctx: &mut ownhealth_core::demo::Demo
     let id = Uuid::new_v4();
     let sha = blocking(move || {
         blobs
-            .put_bytes(
+            .write_bytes(
                 &ownhealth_core::blobs::Claim::unclaimed("demo seed: a new household that no other transaction sees"),
                 BlobOwner::Pending(id),
                 &raw,
