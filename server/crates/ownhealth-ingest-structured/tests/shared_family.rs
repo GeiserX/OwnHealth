@@ -2047,6 +2047,152 @@ async fn a_composition_subject_the_file_does_not_hold_vouches_for_no_relative_af
     Ok(())
 }
 
+/// A Patient as the file states `slug`'s person, under `id`, with one identifier.
+async fn patient_of(
+    conn: &mut PgConnection,
+    fam: &Family,
+    slug: &str,
+    id: &str,
+    identifier: (&str, &str),
+) -> anyhow::Result<Value> {
+    let person = ownhealth_core::access::get_profile(conn, fam.profile(slug))
+        .await?
+        .expect("profile");
+    Ok(json!({
+        "resourceType": "Patient", "id": id, "name": [{"text": person.display_name}],
+        "birthDate": person.birth_date,
+        "identifier": [{"system": identifier.0, "value": identifier.1}],
+    }))
+}
+
+/// The bundle's identity and the relatives it vouches for come from one resolution of the file's
+/// subject (#328 review round 4): a relative of Alex in a file whose first Patient is Lucía never
+/// takes Lucía's identity match. Each shape used to resolve the two apart: an identifier-only
+/// Composition subject (the identity fell back to the first Patient), the same `Patient.id` at two
+/// bases (the identity took the last one indexed), and a file with no Composition and two Patients
+/// that a person moved (the first Patient was vouched for). In each, Alex's relative waits for review
+/// on Lucía, and Lucía's own relative in the same file routes.
+#[tokio::test]
+async fn a_relative_of_another_patient_never_takes_the_files_identity() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, lucia) = (fam.profile("alex"), fam.profile("lucia"));
+    let one = "https://one.example/fhir";
+    let two = "https://two.example/fhir";
+    let tagged = |id: &'static str, patient: &str, url: Option<String>| {
+        let mut r = relative(Rel {
+            id,
+            tag: Some(id),
+            ..TOMAS
+        });
+        r["patient"] = json!({"reference": patient});
+        let mut e = json!({"resource": r});
+        if let Some(url) = url {
+            e["fullUrl"] = json!(url);
+        }
+        e
+    };
+    let summary = |subject: Value, url: Option<String>| {
+        let mut e = json!({"resource": {"resourceType": "Composition", "id": "c", "status": "final",
+            "type": {"text": "Summary"}, "date": "2026-01-01", "title": "Summary",
+            "author": [{"display": "Synthetic clinic"}], "subject": subject}});
+        if let Some(url) = url {
+            e["fullUrl"] = json!(url);
+        }
+        e
+    };
+    // what reaches Lucía from the file `doc`: whether `rel` published or asks to link there
+    async fn routed(conn: &mut PgConnection, doc: Uuid, lucia: Uuid, rel: &str) -> anyhow::Result<bool> {
+        let published: i64 = sqlx::query_scalar(
+            "select count(*) from family_publication p
+               join family_source_observation o on o.id = p.observation_id
+              where p.document_id = $1 and p.profile_id = $2 and o.tagged_ancestor = $3",
+        )
+        .bind(doc)
+        .bind(lucia)
+        .bind(rel)
+        .fetch_one(&mut *conn)
+        .await?;
+        let asks = open_items(conn, doc).await?.into_iter().any(|i| {
+            i.profile_id == Some(lucia) && i.kind == intake::LINK && i.payload.to_string().contains(rel)
+        });
+        Ok(published > 0 || asks)
+    }
+
+    // each shape in which Alex's relative took the file's identity on Lucía
+    let mut took = Vec::new();
+
+    // 1. an identifier-only Composition subject naming Alex; Lucía is the file's first Patient
+    let lucia_p = patient_of(&mut tx, &fam, "lucia", "lucia", (REGISTER, "lucia-1")).await?;
+    let alex_p = patient_of(&mut tx, &fam, "alex", "alex", ("urn:mrn", "alex-1")).await?;
+    let file = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"resource": lucia_p}, {"resource": alex_p},
+        tagged("alex-by-identifier", "Patient/alex", None),
+        tagged("lucia-by-identifier", "Patient/lucia", None),
+        summary(json!({"identifier": {"system": "urn:mrn", "value": "alex-1"}}), None),
+    ]});
+    let (doc, _) = upload_file(&mut tx, &env, &fam, "lucia", file).await?;
+    if routed(&mut tx, doc, lucia, "alex-by-identifier").await? {
+        took.push("an identifier-only Composition subject");
+    }
+    assert!(
+        routed(&mut tx, doc, lucia, "lucia-by-identifier").await?,
+        "control: Lucía's own relative routes"
+    );
+
+    // 2. the same `Patient.id` at two bases: Alex at the Composition's base, Lucía at another
+    let mut alex_p = patient_of(&mut tx, &fam, "alex", "p", ("urn:mrn", "alex-2")).await?;
+    let mut lucia_p = patient_of(&mut tx, &fam, "lucia", "p", (REGISTER, "lucia-2")).await?;
+    alex_p["id"] = json!("p");
+    lucia_p["id"] = json!("p");
+    let file = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"fullUrl": format!("{one}/Patient/p"), "resource": alex_p},
+        {"fullUrl": format!("{two}/Patient/p"), "resource": lucia_p},
+        tagged("alex-two-bases", "Patient/p", Some(format!("{one}/FamilyMemberHistory/alex-two-bases"))),
+        tagged("lucia-two-bases", "Patient/p", Some(format!("{two}/FamilyMemberHistory/lucia-two-bases"))),
+        summary(json!({"reference": "Patient/p"}), Some(format!("{one}/Composition/c"))),
+    ]});
+    let (doc, _) = upload_file(&mut tx, &env, &fam, "lucia", file).await?;
+    if routed(&mut tx, doc, lucia, "alex-two-bases").await? {
+        took.push("the same Patient.id at two bases");
+    }
+    assert!(
+        routed(&mut tx, doc, lucia, "lucia-two-bases").await?,
+        "control: Lucía's own relative routes"
+    );
+
+    // 3. no Composition, Alex first and Lucía second, uploaded to Alex and moved to Lucía by a person
+    let alex_p = patient_of(&mut tx, &fam, "alex", "alex", ("urn:mrn", "alex-3")).await?;
+    let lucia_p = patient_of(&mut tx, &fam, "lucia", "lucia", (REGISTER, "lucia-3")).await?;
+    let file = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"resource": alex_p}, {"resource": lucia_p},
+        tagged("alex-no-summary", "Patient/alex", None),
+    ]});
+    let (doc, _) = upload_file(&mut tx, &env, &fam, "alex", file).await?;
+    shared::lock_history(&mut tx, fam.household_id).await?;
+    intake::close(&mut tx, doc, "moved").await?;
+    retract_document_facts(&mut tx, doc, "document moved to another profile").await?;
+    sqlx::query("update document set profile_id = $1, identity_match = null, flags = flags - 'import' where id = $2")
+        .bind(lucia)
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    ownhealth_core::documents::rekey_document(&mut tx, &env.blobs, doc, Some(alex), Some(lucia)).await?;
+    intake::mark_placed(&mut tx, doc, lucia).await?;
+    import_fhir(&mut tx, &env.blobs, doc).await?;
+    if routed(&mut tx, doc, lucia, "alex-no-summary").await?
+        || !open_kinds(&mut tx, doc).await?.iter().any(|k| k == "fhir_unmapped")
+    {
+        took.push("no Composition, two Patients, moved by a person");
+    }
+    assert!(
+        took.is_empty(),
+        "Alex's relative took the file's identity on Lucía: {took:?}"
+    );
+    Ok(())
+}
+
 /// A family approval takes its profile in the mode its writes need before it locks the file: while
 /// another transaction holds the profile `FOR SHARE` (a bulk review of the same file does), the
 /// approval waits holding nothing of the file, so the other transaction can still lock the

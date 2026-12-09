@@ -740,35 +740,19 @@ async fn import_with(
         index
     });
 
-    // the Patient the bundle's identity is read from: the Composition's subject, else the first one
-    let mut identity_patient = None;
-    if let Some(c) = entries.iter().find(|e| e.rtype() == "Composition") {
-        identity_patient = run_index.resolve(
-            c.resource
-                .get("subject")
-                .and_then(|s| s.get("reference"))
-                .and_then(Value::as_str),
-        );
-    }
-    let identity_patient =
-        identity_patient.or_else(|| entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource));
+    let patients = Patients::of(entries.iter().filter(|e| e.rtype() == "Patient").collect());
+    // the Patient the file is about, resolved once ([`file_subject`]): the bundle's identity is read
+    // from it, and the bundle's identity and a person's placement of the file hold only for its
+    // relatives. A subject the file does not hold, or holds ambiguously, is no one's.
+    let vouched = file_subject(entries, &patients);
     let identity = match identity {
         Some(i) => i.to_string(),
-        None => mapping::match_patient(identity_patient, &profile.display_name, profile.birth_date).to_string(),
-    };
-    let patients = Patients::of(entries.iter().filter(|e| e.rtype() == "Patient").collect());
-    // the Patient the file is about, for its relatives: the Composition's subject by exact reference
-    // only, as a relative names its own (#305 review round 6), or the first Patient of a file with no
-    // Composition subject. The bundle's identity and a person's placement of the file hold only for a
-    // relative of this Patient. A subject the file does not hold, or holds ambiguously, is no one's, even
-    // when the document identity above fell back to another Patient.
-    let composition = entries.iter().find(|e| e.rtype() == "Composition");
-    let vouched = match composition.and_then(|c| c.resource.get("subject").map(|s| (c, s))) {
-        Some((c, subject)) => match name_patient(Some(subject), full_url_base(c), &patients) {
-            Named::Patient(i) => Some(i),
-            Named::FileWide | Named::Nothing => None,
-        },
-        None => (!patients.is_empty()).then_some(0),
+        None => mapping::match_patient(
+            vouched.map(|i| &patients[i].resource),
+            &profile.display_name,
+            profile.birth_date,
+        )
+        .to_string(),
     };
 
     let mut report_keys: HashMap<String, String> = HashMap::new();
@@ -929,16 +913,20 @@ fn identifier_of(patient: &Value) -> Option<String> {
     })
 }
 
-/// An Identifier as one exact key, `system|value` (an empty system when it has none), or None when it
-/// has no value: an identifier with no value identifies no one.
-fn identifier_key(identifier: &Value) -> Option<String> {
+/// An Identifier as one exact key, `(system, value)` (an empty system when it has none), or None when
+/// it has no value: an identifier with no value identifies no one. The pair is kept apart, never joined
+/// with a delimiter, so a `|` inside a system or a value cannot make two identifiers one.
+fn identifier_key(identifier: &Value) -> Option<IdentifierKey> {
     let value = identifier
         .get("value")
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())?;
     let system = identifier.get("system").and_then(Value::as_str).unwrap_or_default();
-    Some(format!("{system}|{value}"))
+    Some((system.to_string(), value.to_string()))
 }
+
+/// An Identifier's `(system, value)` ([`identifier_key`]).
+type IdentifierKey = (String, String);
 
 /// The base of an absolute `fullUrl` that ends with the resource's type and id.
 fn full_url_base(e: &Entry) -> Option<String> {
@@ -1009,9 +997,10 @@ struct Run<'a> {
     /// Every Patient of the bundle: a relative's own subject is checked against them
     /// ([`Run::family_subject`]).
     patients: Patients<'a>,
-    /// The index in `patients` of the Patient the file is about, resolved exactly: the Composition's
-    /// subject, or the first Patient when no Composition names one. The bundle's `identity` and a
-    /// person's placement of the file hold for a relative of this Patient only.
+    /// The index in `patients` of the Patient the file is about ([`file_subject`]): the Composition's
+    /// subject resolved exactly, or the only Patient of a file whose Composition names none. The
+    /// bundle's `identity` is read from this Patient, and it and a person's placement of the file hold
+    /// for a relative of this Patient only.
     vouched: Option<usize>,
     /// A person placed the file on this profile ([`family::intake::mark_placed`]).
     placed: bool,
@@ -1659,8 +1648,8 @@ pub(crate) struct Patients<'a> {
     by_id: HashMap<String, Vec<usize>>,
     /// By `fullUrl` and id together: the Patient a base-qualified relative reference names.
     by_url_id: HashMap<(String, String), Vec<usize>>,
-    /// By each identifier a Patient carries, `system|value` ([`identifier_key`]).
-    by_identifier: HashMap<String, Vec<usize>>,
+    /// By each identifier a Patient carries, `(system, value)` ([`identifier_key`]).
+    by_identifier: HashMap<IdentifierKey, Vec<usize>>,
 }
 
 impl<'a> Patients<'a> {
@@ -1668,9 +1657,9 @@ impl<'a> Patients<'a> {
         let mut by_url: HashMap<&'a str, Vec<usize>> = HashMap::new();
         let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_url_id: HashMap<(String, String), Vec<usize>> = HashMap::new();
-        let mut by_identifier: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_identifier: HashMap<IdentifierKey, Vec<usize>> = HashMap::new();
         for (i, p) in entries.iter().enumerate() {
-            let mut keys: Vec<String> = py::list(Some(&p.resource), "identifier")
+            let mut keys: Vec<IdentifierKey> = py::list(Some(&p.resource), "identifier")
                 .iter()
                 .filter_map(identifier_key)
                 .collect();
@@ -1717,7 +1706,7 @@ impl<'a> Patients<'a> {
     }
 
     /// The Patients that carry this identifier key.
-    fn identified(&self, key: &str) -> &[usize] {
+    fn identified(&self, key: &IdentifierKey) -> &[usize] {
         self.by_identifier.get(key).map_or(&[], Vec::as_slice)
     }
 
@@ -1744,6 +1733,21 @@ fn unversioned(reference: &str) -> Option<&str> {
         None => Some(reference),
         Some((head, version)) if !version.is_empty() && !version.contains('/') => Some(head),
         Some(_) => None,
+    }
+}
+
+/// The Patient the file is about, as an index in `patients`, resolved once for both the bundle's
+/// identity and the relatives it vouches for (#328 review round 4). The first Composition's `subject`
+/// names it by exact match ([`name_patient`], read against the Composition's own base): a reference,
+/// or an identifier that exactly one Patient carries. A file with no Composition, or a Composition with
+/// no subject, is about its only Patient, and about no one when it holds several or none. Nothing
+/// falls back to the first Patient, and nothing matches by suffix.
+fn file_subject(entries: &[Entry], patients: &Patients<'_>) -> Option<usize> {
+    let composition = entries.iter().find(|e| e.rtype() == "Composition");
+    let subject = composition.and_then(|c| c.resource.get("subject"));
+    match name_patient(subject, composition.and_then(full_url_base), patients) {
+        Named::Patient(i) => Some(i),
+        Named::FileWide | Named::Nothing => None,
     }
 }
 
@@ -2756,6 +2760,9 @@ mod inherit_tests {
             json!([{"system": reg, "value": "ben"}, {"system": "urn:other", "value": "x"}]),
         );
         let twin = patient("t", json!([{"system": reg, "value": "ana"}]));
+        // a `|` inside a system or a value: joined with a delimiter, these two would be one key
+        let pipe_value = patient("v", json!([{"system": "a", "value": "b|c"}]));
+        let pipe_system = patient("s", json!([{"system": "a|b", "value": "c"}]));
         let by = |system: Option<&str>, value: &str| match system {
             Some(system) => json!({"identifier": {"system": system, "value": value}}),
             None => json!({"identifier": {"value": value}}),
@@ -2816,6 +2823,18 @@ mod inherit_tests {
                 vec![],
                 Named::Nothing,
             ),
+            (
+                "a `|` in the system is not a `|` in the value",
+                by(Some("a|b"), "c"),
+                vec![&pipe_value, &pipe_system],
+                Named::Patient(1),
+            ),
+            (
+                "a `|` in the value is not a `|` in the system",
+                by(Some("a"), "b|c"),
+                vec![&pipe_value, &pipe_system],
+                Named::Patient(0),
+            ),
             // controls: with no identity at all, the file's only Patient, or the file's own person
             (
                 "no identity, one Patient",
@@ -2831,6 +2850,93 @@ mod inherit_tests {
                 want,
                 "{shape}"
             );
+        }
+    }
+
+    /// The Patient a file is about is resolved once ([`file_subject`]) and both the bundle's identity
+    /// and the relatives it vouches for read it (#328 review round 4). Each case is one the two used to
+    /// answer apart: an identifier-only subject, the same `Patient.id` at two bases, and a file with no
+    /// Composition subject and several Patients, which is about no one rather than its first Patient.
+    #[test]
+    fn a_file_is_about_the_one_patient_its_subject_names() {
+        let entry = |url: Option<&str>, resource: Value| Entry {
+            pointer: "/".into(),
+            resource,
+            full_url: url.map(str::to_string),
+        };
+        let one = "https://one.example/fhir";
+        let two = "https://two.example/fhir";
+        let lucia = entry(
+            None,
+            json!({"resourceType": "Patient", "id": "lucia",
+                   "identifier": [{"system": "urn:synthetic-register", "value": "lucia-1"}]}),
+        );
+        let alex = entry(
+            None,
+            json!({"resourceType": "Patient", "id": "alex",
+                   "identifier": [{"system": "urn:mrn", "value": "alex-1"}]}),
+        );
+        let p_one = entry(
+            Some(&format!("{one}/Patient/p")),
+            json!({"resourceType": "Patient", "id": "p"}),
+        );
+        let p_two = entry(
+            Some(&format!("{two}/Patient/p")),
+            json!({"resourceType": "Patient", "id": "p"}),
+        );
+        let pipe_value = entry(
+            None,
+            json!({"resourceType": "Patient", "id": "v", "identifier": [{"system": "a", "value": "b|c"}]}),
+        );
+        let pipe_system = entry(
+            None,
+            json!({"resourceType": "Patient", "id": "s", "identifier": [{"system": "a|b", "value": "c"}]}),
+        );
+        let composition = |url: Option<&str>, subject: Option<Value>| {
+            let mut c = json!({"resourceType": "Composition", "id": "c"});
+            if let Some(subject) = subject {
+                c["subject"] = subject;
+            }
+            entry(url, c)
+        };
+        let at_one = format!("{one}/Composition/c");
+        // what the case shows, the file's entries, the answer as an index in its Patients
+        type Case<'a> = (&'a str, Vec<&'a Entry>, Option<usize>);
+        let by_identifier = composition(
+            None,
+            Some(json!({"identifier": {"system": "urn:mrn", "value": "alex-1"}})),
+        );
+        let by_reference = composition(Some(&at_one), Some(json!({"reference": "Patient/p"})));
+        let absent = composition(None, Some(json!({"reference": "Patient/bruno"})));
+        let no_subject = composition(None, None);
+        let null_subject = composition(None, Some(Value::Null));
+        let pipe = composition(None, Some(json!({"identifier": {"system": "a|b", "value": "c"}})));
+        let cases: Vec<Case<'_>> = vec![
+            ("an identifier-only subject", vec![&lucia, &alex, &by_identifier], Some(1)),
+            (
+                "the same Patient.id at two bases, read at the Composition's base",
+                vec![&p_one, &p_two, &by_reference],
+                Some(0),
+            ),
+            (
+                "the same Patient.id at two bases, the Composition at the other",
+                vec![&p_two, &p_one, &by_reference],
+                Some(1),
+            ),
+            ("no Composition, two Patients", vec![&alex, &lucia], None),
+            ("a Composition with no subject, two Patients", vec![&alex, &lucia, &no_subject], None),
+            ("a null subject, two Patients", vec![&alex, &lucia, &null_subject], None),
+            ("a subject the file does not hold", vec![&lucia, &absent], None),
+            ("a `|` inside a system", vec![&pipe_value, &pipe_system, &pipe], Some(1)),
+            // controls: the only Patient of a file with no subject; no Patient at all
+            ("no Composition, one Patient", vec![&alex], Some(0)),
+            ("a Composition with no subject, one Patient", vec![&no_subject, &lucia], Some(0)),
+            ("no Patient", vec![&no_subject], None),
+        ];
+        for (shape, entries, want) in cases {
+            let entries: Vec<Entry> = entries.into_iter().cloned().collect();
+            let patients = Patients::of(entries.iter().filter(|e| e.rtype() == "Patient").collect());
+            assert_eq!(file_subject(&entries, &patients), want, "{shape}");
         }
     }
 }
