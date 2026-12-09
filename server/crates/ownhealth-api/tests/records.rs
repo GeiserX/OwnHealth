@@ -6803,15 +6803,34 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
         }
     }
     if matches!(tc.via, Via::Legacy) {
-        // the row as a writer before migration 1394 stored it: no basis
+        // the row as a writer before migration 1394 stored it: no basis, and the resource it was
+        // sent with stored as its `fhir` (from 1395 that copy is `source_fhir`). Rows are immutable,
+        // so the test bypasses the trigger to plant it.
+        let mut tx = a.rt.pool.begin().await?;
+        sqlx::query("set local session_replication_role = replica")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "update observation set ref_basis = null where profile_id = $1 and printed_name = $2 \
              and superseded_at is null and status = 'current'",
         )
         .bind(pid)
         .bind(FIXPOINT_NAME)
-        .execute(&a.rt.pool)
+        .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "do $$ begin \
+               if exists (select 1 from information_schema.columns \
+                          where table_name = 'observation' and column_name = 'source_fhir') then \
+                 execute 'update observation set fhir = source_fhir, source_fhir = null \
+                          where printed_name = ''Synthetic fixpoint'' and superseded_at is null \
+                          and status = ''current'' and source_fhir is not null'; \
+               end if; \
+             end $$",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -6973,7 +6992,11 @@ async fn every_writer_stores_the_row_rederive_would_store() -> R {
             if row.basis().is_none() && !matches!(tc.via, Via::Legacy) {
                 failures.push(format!("{what} seed: no stored basis"));
             }
-            failures.extend(fixpoint_fhir_failure(&row).map(|f| format!("{what} seed: {f}")));
+            // a row stored before migration 1395 keeps the resource it was stored with until a
+            // writer stores it again
+            if !matches!(tc.via, Via::Legacy) {
+                failures.extend(fixpoint_fhir_failure(&row).map(|f| format!("{what} seed: {f}")));
+            }
             failures.extend(fixpoint_failure(&a, pid, &format!("{what} seed")).await?);
             for (n, fix) in tc.fixes.iter().enumerate() {
                 if let Some(sex) = fix.sex {
