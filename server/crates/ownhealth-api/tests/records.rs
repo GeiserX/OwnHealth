@@ -4419,9 +4419,10 @@ async fn a_structured_correction_judges_the_utc_date_an_unspecified_row_stores()
 
 #[tokio::test]
 async fn received_bounds_kept_on_a_text_result_assess_nothing() -> R {
-    // CodeRabbit round 5: a received creatinine of 0.9 against 0.6 - 1.2 corrected to the text
-    // `Negative` keeps its received bounds, but numeric bounds never assess a text result: the
-    // kidney card stays unassessed, as the trend leaves the point unassessed
+    // CodeRabbit round 5: a received creatinine of 0.9 against unitless bounds 0.6 - 1.2 corrected
+    // to the text `Negative` keeps its received bounds (on the same scale, so the scale check keeps
+    // them), but numeric bounds never assess a text result: the marker stays unassessed, as the
+    // trend leaves the point unassessed
     use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
 
     ownhealth_normalize::register();
@@ -4442,8 +4443,8 @@ async fn received_bounds_kept_on_a_text_result_assess_nothing() -> R {
             "code": {"coding": [{"system": "http://loinc.org", "code": "2160-0"}], "text": name},
             "subject": {"reference": "Patient/p"},
             "effectiveDateTime": "2026-03-02T12:00:00+00:00",
-            "valueQuantity": {"value": 0.9, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
-            "referenceRange": [{"low": {"value": 0.6, "unit": "mg/dL"}, "high": {"value": 1.2, "unit": "mg/dL"}}],
+            "valueQuantity": {"value": 0.9},
+            "referenceRange": [{"low": {"value": 0.6}, "high": {"value": 1.2}}],
         }},
     ]});
     let doc = synthetic_doc(&a, "en", "application/fhir+json").await?;
