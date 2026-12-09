@@ -1255,8 +1255,11 @@ async fn a_unit_correction_reads_the_stored_range_with_the_new_unit() -> R {
     let saved = get_observation(&mut *w.conn().await?, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("corrected count"))?;
-    // under a count unit "<1.234" is "<1234", which excludes 1234
-    assert_eq!(saved.interpretation.as_deref(), Some("H"));
+    // under a count unit "<1.234" is "<1234", and the two bands `<1234` and `<=1234` disagree at
+    // 1234, so no band applies: the stored cutoff is not kept from that reading and the result is
+    // unassessed (CodeRabbit round 5, a cutoff from an ambiguous re-read)
+    assert_eq!(saved.interpretation.as_deref(), None);
+    assert_eq!(saved.ref_high, None);
     let mut tx = w.db.pool.begin().await?;
     assert_eq!(
         ownhealth_normalize::rederive(&mut tx, Some(w.pid("alex")), None).await?,

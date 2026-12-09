@@ -97,6 +97,10 @@ let their_lab: Option<String> = r.try_get("provider_name")?;
 -- a visit's own provider in the owner's FHIR export
 v.provider_name
 
+== ownhealth-core/src/observations.rs
+-- a reviewer's edit of the raw group, applied to the row before it is judged; never shown
+if let Some(v) = required("alias_group", &self.alias_group, &obs.alias_group)? {
+mark("alias_group");
 == ownhealth-core/src/provenance.rs
 -- writes a region label when a value is read
 let provider: Option<Option<String>> = sqlx::query_scalar("select provider_name from document where id = $1")
@@ -353,7 +357,7 @@ let group = item.get("lab").map(text).unwrap_or_default();
 
 == ownhealth-rules/src/engine.rs
 -- marks a change of lab on a series; never shown
-cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, d.provider_name as lab \
+cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, d.provider_name as lab, \
 lab: r.try_get("lab")?,
 -- the raw group of a pending or corrected row; rendering.rs names it through GroupsShown::group_shown (groups_of)
 .map(|(g, at, src)| json!({"group": g, "date": iso(at.date_naive()), "src": src}))

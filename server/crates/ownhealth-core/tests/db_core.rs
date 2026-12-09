@@ -831,14 +831,20 @@ async fn review_routes_accepts_rejects_and_reopens() -> R {
         .await?
         .ok_or_else(|| anyhow::anyhow!("no item"))?;
     assert!(item.status == "open" && item.payload["checks"][0]["reason"] == "unit_dimension_mismatch");
-    let edits = json!({"value_canonical": "2.51", "unit_canonical": "mmol/L"});
+    // the canonical layer is derived, never a reviewer's edit: refused, and the item stays open
+    let derived = json!({"value_canonical": "2.51", "unit_canonical": "mmol/L"});
+    assert!(matches!(
+        review::accept(&mut c, item_id, f.user("alex"), Some(&derived)).await,
+        Err(Error::BadRequest(_))
+    ));
+    let edits = json!({"value_num": "98", "printed_value": "98"});
     let created = review::accept(&mut c, item_id, f.user("alex"), Some(&edits)).await?;
     let row = get_observation(&mut c, created[0])
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
     assert!(row.accepted_by == "person" && row.reviewed_by == Some(f.user("alex")));
-    assert_eq!(row.value_canonical.map(|d| d.to_string()).as_deref(), Some("2.51"));
-    assert_eq!(row.printed_value, "97");
+    assert_eq!(row.value_num.map(|d| d.to_string()).as_deref(), Some("98"));
+    assert_eq!(row.printed_value, "98");
     assert!(matches!(
         review::accept(&mut c, item_id, f.user("alex"), None).await,
         Err(Error::Review(_))
@@ -987,15 +993,16 @@ async fn an_edit_keeps_the_received_resource_in_step_with_the_columns() -> R {
         RouteFact::new(&o, &src, &checks, 0.99, "structured_valid", "matched"),
     )
     .await?;
-    let edits =
+    // the resource is never a reviewer's edit: refused, and the item stays open
+    let item = res.review_item_id.unwrap_or_default();
+    let resource_edit =
         json!({"value_num": "79", "printed_value": "79", "fhir": {"resourceType": "Observation", "valueString": "x"}});
-    let created = review::accept(
-        &mut c,
-        res.review_item_id.unwrap_or_default(),
-        f.user("alex"),
-        Some(&edits),
-    )
-    .await?;
+    assert!(matches!(
+        review::accept(&mut c, item, f.user("alex"), Some(&resource_edit)).await,
+        Err(Error::BadRequest(_))
+    ));
+    let edits = json!({"value_num": "79", "printed_value": "79"});
+    let created = review::accept(&mut c, item, f.user("alex"), Some(&edits)).await?;
     let resource: Value = sqlx::query_scalar("select fhir from observation where id = $1")
         .bind(created[0])
         .fetch_one(&mut *c)

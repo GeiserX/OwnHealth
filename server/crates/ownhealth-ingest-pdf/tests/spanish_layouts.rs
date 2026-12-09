@@ -1476,7 +1476,8 @@ async fn a_copy_cites_the_value_edited_in_review_and_follows_later_corrections()
     ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
     let review = items(&mut c, original, Some("candidate_row")).await?;
     assert_eq!(review.len(), 1);
-    let edit = json!({"printed_value": "86", "value_num": "86", "value_canonical": "86"});
+    // the canonical value is derived from the edited value, never edited itself
+    let edit = json!({"printed_value": "86", "value_num": "86"});
     let accepted = accept(&mut c, uuid(&review[0]["id"]), user, Some(&edit)).await?;
     assert_eq!(accepted.len(), 1);
 
