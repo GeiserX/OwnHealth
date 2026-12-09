@@ -2067,9 +2067,9 @@ fn map_with<'a>(e: &'a Entry, pid: Uuid, resolve: impl Fn(Option<&str>) -> Optio
 
 /// Whether entry `e` carries a sensitivity label of its own: a category label, or the generic
 /// restriction OwnHealth's export writes for a relative that is sensitive through its files
-/// ([`ownhealth_core::family::RESTRICTED`]).
+/// ([`mapping::is_sensitive`]).
 fn labelled(e: &Entry) -> bool {
-    !mapping::sensitivity(&e.resource).is_empty() || ownhealth_core::family::restricted(&e.resource)
+    mapping::is_sensitive(&e.resource)
 }
 
 /// How many entries of `file`, read as an upload for `profile`, are sensitive, its labelled Bundles

@@ -566,6 +566,15 @@ from units order by ancestor_id, ord;
 
 -- ------------------------------------------------------------ eligibility ----
 
+-- One rule for a held payload (a review item's `observation`, `record` or relative `member`): it is
+-- sensitive when it has labels of its own or carries a relative's generic restriction. The review
+-- list keeps the same rule in Rust (`review_shown::held_sensitive`).
+create function oh_held_is_sensitive(held jsonb) returns boolean language sql immutable as $$
+  select case when jsonb_typeof(held->'sensitivity') = 'array'
+              then jsonb_array_length(held->'sensitivity') > 0 else false end
+      or coalesce(held->'restricted' = 'true'::jsonb, false)
+$$;
+
 -- One rule for "this document is sensitive", for document access and the family views alike:
 -- `documents::sensitive_document_sql` calls it.
 create function oh_document_is_sensitive(doc uuid) returns boolean language sql stable as $$
@@ -573,12 +582,9 @@ create function oh_document_is_sensitive(doc uuid) returns boolean language sql 
     exists (select 1 from observation o left join src s on s.id = o.src_id
             where (o.document_id = doc or s.document_id = doc) and cardinality(o.sensitivity) > 0)
     or exists (select 1 from review_item r where r.document_id = doc and (
-         (jsonb_typeof(r.payload->'observation'->'sensitivity') = 'array'
-          and jsonb_array_length(r.payload->'observation'->'sensitivity') > 0)
-      or (jsonb_typeof(r.payload->'record'->'sensitivity') = 'array'
-          and jsonb_array_length(r.payload->'record'->'sensitivity') > 0)
-      or (jsonb_typeof(r.payload->'member'->'sensitivity') = 'array'
-          and jsonb_array_length(r.payload->'member'->'sensitivity') > 0)))
+         oh_held_is_sensitive(r.payload->'observation')
+      or oh_held_is_sensitive(r.payload->'record')
+      or oh_held_is_sensitive(r.payload->'member')))
     or exists (select 1 from medication_label l join medication_statement m on m.id = l.medication_id
                where l.document_id = doc and cardinality(m.sensitivity) > 0)
     or exists (select 1 from document u where u.id = doc

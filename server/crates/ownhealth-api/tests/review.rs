@@ -1181,6 +1181,104 @@ async fn test_a_held_fhir_resource_shows_only_with_its_scope_and_read_sensitive(
     Ok(())
 }
 
+/// #328 review round 4: a relative an export marked restricted (the generic restriction, no category
+/// label) is as sensitive in review as a labelled one. A `FamilyMemberHistory` a file import held
+/// unmapped shows its resource only with read:sensitive, a held relative (`member`) that carries the
+/// restriction does too, and its document counts as sensitive (`oh_held_is_sensitive`). The same
+/// relative without the restriction shows with read:records alone.
+#[tokio::test]
+async fn test_a_restricted_relative_held_in_review_needs_read_sensitive() -> R {
+    use ownhealth_core::family;
+    let a = app().await?;
+    let relative = |restricted: bool| {
+        let mut r = json!({"resourceType": "FamilyMemberHistory", "status": "completed",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "XGRFTH"}]},
+            "name": "Synthetic relative"});
+        if restricted {
+            family::mark_restricted(&mut r);
+            // our tag alone: no HL7 confidentiality code, no category label
+            r["meta"]["security"] = json!([]);
+        }
+        r
+    };
+    let held_resource = |resource: Value| {
+        json!({"projection": null, "note": "relationship not mapped", "resource_type": "FamilyMemberHistory",
+               "json_pointer": "/entry/1/resource", "src": {"import_ref": "familia#1"}, "resource": resource})
+    };
+    let held_member = |restricted: bool| {
+        json!({"projection": null, "member": {"relationship": "PGRFTH", "sensitivity": [], "restricted": restricted}})
+    };
+    let mut ids = Vec::new();
+    let mut docs = Vec::new();
+    for (name, payload) in [
+        ("restricted.json", held_resource(relative(true))),
+        ("plain.json", held_resource(relative(false))),
+        ("restricted-member.json", held_member(true)),
+        ("plain-member.json", held_member(false)),
+    ] {
+        let doc = carmen_document(&a, name, json!({})).await?;
+        let id = item(&a, "carmen", "fhir_unmapped", Some(payload), json!({})).await?;
+        sqlx::query("update review_item set document_id = $1 where id = $2")
+            .bind(doc)
+            .bind(id)
+            .execute(&a.rt.pool)
+            .await?;
+        ids.push(id);
+        docs.push(doc);
+    }
+    let shown = |grant: &'static [&'static str]| {
+        let a = &a;
+        let ids = ids.clone();
+        async move {
+            alex_on_carmen(a, grant).await?;
+            let (s, queue) = a.get("alex", "/review?profile=carmen").await?;
+            assert_eq!(s, StatusCode::OK, "{queue}");
+            let mut listed = Vec::new();
+            for (i, id) in ids.iter().enumerate() {
+                let in_list = queue["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|item| item["id"] == json!(id));
+                let one = a.get("alex", &format!("/review/{id}")).await?.0;
+                assert_eq!(in_list, one == StatusCode::OK, "{grant:?}: list and item disagree on {i}");
+                if in_list {
+                    listed.push(i);
+                }
+            }
+            anyhow::Ok(listed)
+        }
+    };
+    assert_eq!(
+        shown(&["read:summary", "read:records"]).await?,
+        [1, 3],
+        "a restricted relative held in review showed without read:sensitive"
+    );
+    assert_eq!(
+        shown(&["read:summary", "read:records", "read:sensitive"]).await?,
+        [0, 1, 2, 3],
+        "control: read:sensitive shows every one"
+    );
+    // the document of a held restricted relative is sensitive; the plain one's is not
+    let sensitive = |doc: Uuid| {
+        let pool = a.rt.pool.clone();
+        async move {
+            anyhow::Ok(
+                sqlx::query_scalar::<_, bool>("select oh_document_is_sensitive($1)")
+                    .bind(doc)
+                    .fetch_one(&pool)
+                    .await?,
+            )
+        }
+    };
+    assert!(
+        sensitive(docs[2]).await?,
+        "the document of a restricted held relative is not sensitive"
+    );
+    assert!(!sensitive(docs[3]).await?, "control: the plain held relative's document");
+    Ok(())
+}
+
 /// CR-REVIEWPAGE: a page holds only items the reader may see. With 450 older held activity values a
 /// labs-only reviewer may not see and one newer lab value they may, the first page shows the lab value
 /// and `open` counts it. 450 is more than two read batches (review_shown::SCAN_BATCH, 200), so the lab

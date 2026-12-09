@@ -68,6 +68,14 @@ fn is_truthy(v: Option<&Value>) -> bool {
     v.is_some_and(truthy)
 }
 
+/// Whether a held payload (a held `observation`, `record` or relative `member`) is sensitive: labels
+/// of its own, or a relative's generic restriction. The one rule for a held payload; SQL keeps it in
+/// `oh_held_is_sensitive` (#328 review round 4: a check of the labels alone showed a restricted
+/// relative).
+fn held_sensitive(held: &Map<String, Value>) -> bool {
+    is_truthy(held.get("sensitivity")) || is_truthy(held.get("restricted"))
+}
+
 /// A held payload carries the values it would write: show it only to someone whose scopes would
 /// show the committed fact (its category scope, and read:sensitive for a sensitive one). A held
 /// imaging study names the patient and the study, which the timeline and the viewer show only with
@@ -121,11 +129,11 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
         return false;
     }
     // a FHIR import's held record, or a held relative (`member`), which the family list shows only
-    // with read:records, and a relative with a sensitivity tag only with read:sensitive too
+    // with read:records, and a sensitive one (labels, or a relative's restriction) only with
+    // read:sensitive too
     for held in ["record", "member"] {
         if let Some(held) = p.get(held).and_then(Value::as_object)
-            && (!perm.has("read:records")
-                || (is_truthy(held.get("sensitivity")) && !perm.may_read_sensitive("read:records")))
+            && (!perm.has("read:records") || (held_sensitive(held) && !perm.may_read_sensitive("read:records")))
         {
             return false;
         }
@@ -133,7 +141,7 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
     observations.iter().all(|o| {
         let category = o.get("category").and_then(Value::as_str).filter(|c| !c.is_empty());
         let scope = obs_scope(category);
-        perm.has(scope) && (!is_truthy(o.get("sensitivity")) || perm.may_read_sensitive(scope))
+        perm.has(scope) && (!held_sensitive(o) || perm.may_read_sensitive(scope))
     })
 }
 
@@ -142,7 +150,8 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
 /// category the importer gives it (`mapping::observation_category`: the first category whose first
 /// code it reads, `social-history` as a survey, `imaging` and `procedure` as exams, else laboratory);
 /// any other type with read:records; and with read:sensitive too when a security label or a
-/// social-history code makes it sensitive.
+/// social-history code makes it sensitive, or a relative carries the generic restriction
+/// ([`mapping::is_sensitive`]).
 fn resource_shows(resource: &Value, perm: &Permission) -> bool {
     use ownhealth_ingest_structured::fhir::mapping;
     let scope = if resource.get("resourceType").and_then(Value::as_str) == Some("Observation") {
@@ -150,8 +159,7 @@ fn resource_shows(resource: &Value, perm: &Permission) -> bool {
     } else {
         "read:records"
     };
-    let sensitive = !mapping::sensitivity(resource).is_empty();
-    perm.has(scope) && (!sensitive || perm.may_read_sensitive(scope))
+    perm.has(scope) && (!mapping::is_sensitive(resource) || perm.may_read_sensitive(scope))
 }
 
 /// A pull's grouped item carries no values: it points at the bundle that holds them. It shows to

@@ -297,6 +297,15 @@ fn social_history_words_sensitivity(text: &str) -> Vec<&'static str> {
     tags
 }
 
+/// Whether a FHIR resource as received is sensitive: a category label of its own ([`sensitivity`]),
+/// or the generic restriction OwnHealth's export writes for a relative that is sensitive through its
+/// files ([`family::restricted`]). The one rule for a raw resource: the file's `sensitive` count, a
+/// held resource in the review list and a C-CDA file's count all read it (#328 review round 4).
+pub fn is_sensitive(resource: &Value) -> bool {
+    // gate: labels, the one place a raw resource's labels join the restriction
+    !sensitivity(resource).is_empty() || family::restricted(resource)
+}
+
 pub fn sensitivity(resource: &Value) -> Vec<String> {
     let mut tags: BTreeSet<&str> = list(resource.get("meta"), "security")
         .iter()

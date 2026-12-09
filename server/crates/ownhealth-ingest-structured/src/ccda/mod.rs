@@ -124,7 +124,7 @@ pub async fn import_ccda(conn: &mut PgConnection, blobs: &BlobStore, document_id
     let sensitive = converted
         .entries
         .iter()
-        .filter(|e| !crate::fhir::mapping::sensitivity(&e.resource).is_empty())
+        .filter(|e| crate::fhir::mapping::is_sensitive(&e.resource))
         .count();
     for payload in held {
         let count = payload["count"].as_i64().unwrap_or(0);
