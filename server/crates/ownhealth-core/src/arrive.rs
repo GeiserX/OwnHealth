@@ -92,7 +92,12 @@ pub enum Arrived {
 /// Put `owner`'s bytes in the blob store, in the transaction whose rows will name them: they are staged
 /// off the async runtime, then land under this transaction's write claim (`blobs::land_claimed`), which
 /// holds until it ends. Returns `(sha256 hex, size)`.
-pub async fn store_bytes(conn: &mut PgConnection, blobs: &BlobStore, owner: BlobOwner, data: Vec<u8>) -> Result<(String, u64)> {
+pub async fn store_bytes(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    owner: BlobOwner,
+    data: Vec<u8>,
+) -> Result<(String, u64)> {
     let store = blobs.clone();
     let staged = tokio::task::spawn_blocking(move || store.stage(owner, &data[..]))
         .await

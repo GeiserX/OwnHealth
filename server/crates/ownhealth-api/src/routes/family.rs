@@ -917,18 +917,20 @@ async fn delete_profile_now(rt: &Runtime, p: &Principal, profile_id: Uuid, slug:
         };
         // the deleted profile's copy, and the plain copy unless a writer of any owner claims the same
         // bytes now (`blobs::claim`)
-        let removal = match ownhealth_core::blobs::claim(tx, owner, sha, ownhealth_core::blobs::ClaimMode::RemoveForgotten).await {
-            Ok(ownhealth_core::blobs::Claim::Remove(removal)) => removal,
-            Ok(_) => {
-                stuck.push(Value::from(sha.as_str()));
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "could not claim a blob for removal: a job retries it");
-                stuck.push(Value::from(sha.as_str()));
-                continue;
-            }
-        };
+        let removal =
+            match ownhealth_core::blobs::claim(tx, owner, sha, ownhealth_core::blobs::ClaimMode::RemoveForgotten).await
+            {
+                Ok(ownhealth_core::blobs::Claim::Remove(removal)) => removal,
+                Ok(_) => {
+                    stuck.push(Value::from(sha.as_str()));
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not claim a blob for removal: a job retries it");
+                    stuck.push(Value::from(sha.as_str()));
+                    continue;
+                }
+            };
         // a row of another profile that came after the delete keeps the plain copy
         let unlinked = match ownhealth_auth::household::still_referenced(tx, &sha_bytes(sha)).await {
             Ok(false) => rt.blobs.unlink(&removal),

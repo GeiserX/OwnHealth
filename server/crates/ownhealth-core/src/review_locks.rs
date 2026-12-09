@@ -537,7 +537,9 @@ impl LockPlan for ExportImport<'_> {
             #[cfg(any(test, feature = "testing"))]
             {
                 let step = {
-                    let mut hook = BETWEEN_OWNER_AND_PEERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut hook = BETWEEN_OWNER_AND_PEERS
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if hook.as_ref().is_some_and(|(id, _)| *id == self.id) {
                         hook.take().map(|(_, step)| step)
                     } else {

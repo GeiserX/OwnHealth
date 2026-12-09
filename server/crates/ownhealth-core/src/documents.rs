@@ -106,7 +106,11 @@ pub(crate) async fn export_peers(conn: &mut PgConnection, documents: &[Uuid]) ->
 
 /// [`export_peers`] on profile `on` only: the peers of the owner a plan already read and locks, never
 /// those of an owner a move committed meanwhile.
-pub(crate) async fn export_peers_on(conn: &mut PgConnection, documents: &[Uuid], on: Option<Uuid>) -> Result<Vec<Uuid>> {
+pub(crate) async fn export_peers_on(
+    conn: &mut PgConnection,
+    documents: &[Uuid],
+    on: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
     let (mimes, flags): (Vec<&str>, Vec<&str>) = REIMPORTED_EXPORTS
         .iter()
         .map(|(kind, flag)| (stored_mime(kind).unwrap_or_default(), *flag))

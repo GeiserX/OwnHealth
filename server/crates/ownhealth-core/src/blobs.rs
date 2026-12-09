@@ -584,7 +584,12 @@ impl Removal {
 /// for its writers; one of the plain copy never waits: while any writer holds it, the plain copy stays
 /// ([`Removal::plain`]), so a removal never waits on a writer of another owner while it holds its own
 /// claim. A removal never waits for a backup either: it takes the copy lock with a try.
-pub async fn claim(conn: &mut sqlx::PgConnection, owner: BlobOwner, sha: &str, mode: ClaimMode) -> crate::Result<Claim> {
+pub async fn claim(
+    conn: &mut sqlx::PgConnection,
+    owner: BlobOwner,
+    sha: &str,
+    mode: ClaimMode,
+) -> crate::Result<Claim> {
     sha256_hex(sha)?;
     let id = match owner {
         BlobOwner::Profile(id) | BlobOwner::Pending(id) => Some(id),
@@ -624,7 +629,12 @@ pub async fn claim(conn: &mut sqlx::PgConnection, owner: BlobOwner, sha: &str, m
 
 /// The write claims of `owner`'s copies of `shas`, in one acquisition, so two writers of the same files
 /// take them in one order.
-async fn claim_writes(conn: &mut sqlx::PgConnection, owner: BlobOwner, shas: &[&str], mode: ClaimMode) -> crate::Result<()> {
+async fn claim_writes(
+    conn: &mut sqlx::PgConnection,
+    owner: BlobOwner,
+    shas: &[&str],
+    mode: ClaimMode,
+) -> crate::Result<()> {
     let blob_mode = if mode == ClaimMode::WriteAlone {
         crate::lock_set::BlobMode::Exclusive
     } else {
@@ -654,7 +664,11 @@ async fn claim_writes(conn: &mut sqlx::PgConnection, owner: BlobOwner, shas: &[&
 
 /// Land `staged` under its writer's claim, in the transaction whose rows will name it. Returns
 /// `(sha256 hex, size)`.
-pub async fn land_claimed(conn: &mut sqlx::PgConnection, owner: BlobOwner, staged: Staged) -> crate::Result<(String, u64)> {
+pub async fn land_claimed(
+    conn: &mut sqlx::PgConnection,
+    owner: BlobOwner,
+    staged: Staged,
+) -> crate::Result<(String, u64)> {
     let mut landed = land_all_claimed(conn, owner, vec![staged], ClaimMode::Write).await?;
     Ok(landed.remove(0))
 }
@@ -669,7 +683,9 @@ pub async fn land_all_claimed(
     mode: ClaimMode,
 ) -> crate::Result<Vec<(String, u64)>> {
     if !matches!(mode, ClaimMode::Write | ClaimMode::WriteAlone) {
-        return Err(crate::Error::Other(anyhow::anyhow!("staged files land under a write claim")));
+        return Err(crate::Error::Other(anyhow::anyhow!(
+            "staged files land under a write claim"
+        )));
     }
     let shas: Vec<String> = staged.iter().map(|s| s.sha.clone()).collect();
     let refs: Vec<&str> = shas.iter().map(String::as_str).collect();
@@ -822,7 +838,12 @@ pub const REMOVE_UPLOAD_JOB: &str = "blobs.remove_upload";
 /// job reads the holders only after the caller's changes: it frees its key under its claim, before it
 /// reads them ([`remove_queued_upload`]), and that update waits for the row. A request after that is a
 /// job of its own.
-pub async fn queue_removal(conn: &mut sqlx::PgConnection, household: Uuid, profile: Uuid, sha: &str) -> crate::Result<()> {
+pub async fn queue_removal(
+    conn: &mut sqlx::PgConnection,
+    household: Uuid,
+    profile: Uuid,
+    sha: &str,
+) -> crate::Result<()> {
     let sha = sha256_hex(sha)?;
     let key = format!("{REMOVE_UPLOAD_JOB}:{profile}:{sha}");
     let queued = crate::jobs::enqueue(
@@ -1339,7 +1360,12 @@ impl BlobStore {
 
     /// `put_reader`, and with `expect` the bytes must hash to it: otherwise only the staging file goes
     /// and nothing lands, so a copy whose source holds other bytes never replaces or removes a file.
-    fn put_expecting(&self, owner: BlobOwner, reader: impl Read, expect: Option<&str>) -> Result<(String, u64), BlobError> {
+    fn put_expecting(
+        &self,
+        owner: BlobOwner,
+        reader: impl Read,
+        expect: Option<&str>,
+    ) -> Result<(String, u64), BlobError> {
         let staged = self.stage_expecting(owner, reader, expect)?;
         let out = (staged.sha.clone(), staged.size);
         staged.land()?;
@@ -1354,7 +1380,12 @@ impl BlobStore {
         self.stage_expecting(owner, reader, None)
     }
 
-    fn stage_expecting(&self, owner: BlobOwner, mut reader: impl Read, expect: Option<&str>) -> Result<Staged, BlobError> {
+    fn stage_expecting(
+        &self,
+        owner: BlobOwner,
+        mut reader: impl Read,
+        expect: Option<&str>,
+    ) -> Result<Staged, BlobError> {
         let mismatch = |h: &str| {
             expect.is_some_and(|e| e != h).then(|| {
                 BlobError::Io(io::Error::new(
@@ -1427,7 +1458,11 @@ impl BlobStore {
     }
 
     /// The async twin of `put_reader`, for request bodies.
-    pub async fn put_async(&self, owner: BlobOwner, reader: impl AsyncRead + Unpin) -> Result<(String, u64), BlobError> {
+    pub async fn put_async(
+        &self,
+        owner: BlobOwner,
+        reader: impl AsyncRead + Unpin,
+    ) -> Result<(String, u64), BlobError> {
         let staged = self.stage_async(owner, reader).await?;
         let out = (staged.sha.clone(), staged.size);
         staged.land()?;
@@ -1839,7 +1874,10 @@ impl BlobStore {
             keys.forget_slot(slot);
         }
         let mut tx = conn.begin().await.map_err(lock_error)?;
-        if !claim_folders(&mut tx).await.map_err(|e| BlobError::Io(io::Error::other(e.to_string())))? {
+        if !claim_folders(&mut tx)
+            .await
+            .map_err(|e| BlobError::Io(io::Error::other(e.to_string())))?
+        {
             return Ok(None);
         }
         let store = self.clone();
@@ -1893,7 +1931,10 @@ impl BlobStore {
         };
         crate::keys::shred_pending_orphans(&mut *conn).await?;
         let mut tx = conn.begin().await.map_err(lock_error)?;
-        if !claim_folders(&mut tx).await.map_err(|e| BlobError::Io(io::Error::other(e.to_string())))? {
+        if !claim_folders(&mut tx)
+            .await
+            .map_err(|e| BlobError::Io(io::Error::other(e.to_string())))?
+        {
             return Ok(0);
         }
         let store = self.clone();

@@ -1367,7 +1367,10 @@ async fn review_lock_order_a_helper_lock_after_a_document_lock_is_refused() -> R
         ownhealth_core::blobs::ClaimMode::Remove,
     )
     .await?;
-    assert!(matches!(claimed, ownhealth_core::blobs::Claim::Remove(_)), "{claimed:?}");
+    assert!(
+        matches!(claimed, ownhealth_core::blobs::Claim::Remove(_)),
+        "{claimed:?}"
+    );
     let mut attempt = (*tx).begin().await?;
     let refused = ownhealth_core::lock_set::lock_profile(&mut attempt, f.profile(), RowMode::KeyShare).await;
     attempt.rollback().await?;
@@ -1445,7 +1448,9 @@ async fn review_lock_order_a_copy_lock_after_a_document_lock_is_refused_before_i
     end_copy(&mut backup).await?;
     let error = refused.expect_err("a copy lock after a document row must be refused");
     assert!(
-        error.to_string().contains("lock order: a copy lock that waits for a backup"),
+        error
+            .to_string()
+            .contains("lock order: a copy lock that waits for a backup"),
         "{error:?}"
     );
     Ok(())

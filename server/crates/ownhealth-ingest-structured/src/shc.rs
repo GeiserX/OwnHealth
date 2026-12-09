@@ -26,13 +26,13 @@ use std::io::Cursor;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
+use ownhealth_core::Result;
 use ownhealth_core::access::Profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jose::{self, JoseError};
 use ownhealth_core::net::{self, Egress, NetError};
-use ownhealth_core::Result;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -1108,8 +1108,9 @@ pub async fn store(
                 (_, Some(given)) => given.to_string(),
             };
             // lands under this transaction's write claim, held until the document row commits
-            let (sha, _) = ownhealth_core::arrive::store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile.id), bytes.to_vec())
-                .await?;
+            let (sha, _) =
+                ownhealth_core::arrive::store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile.id), bytes.to_vec())
+                    .await?;
             let doc = create_document(
                 &mut *conn,
                 &NewDocument {

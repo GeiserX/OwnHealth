@@ -171,7 +171,9 @@ impl Scan {
     fn new() -> Result<Self, regex::Error> {
         Ok(Self {
             piece: Regex::new(r"\{\{|\}\}|\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]*)(?::[^{}]*)?\}")?,
-            loose: Regex::new(r"\bfor\s+(?:no\s+key\s+update|key\s+share|update|share)\b|(?:^|;)\s*lock\s+(?:table|only)\b")?,
+            loose: Regex::new(
+                r"\bfor\s+(?:no\s+key\s+update|key\s+share|update|share)\b|(?:^|;)\s*lock\s+(?:table|only)\b",
+            )?,
             private_calls: Regex::new(&format!(r"\b(?:{})\s*\(", PRIVATE_CALLS.join("|")))?,
         })
     }
@@ -335,7 +337,8 @@ fn has_lock(words: &[String]) -> bool {
             || (w == "lock"
                 && (i == 0 || words[i - 1] == ";")
                 && (matches!(word(i + 1), Some("table" | "only"))
-                    || (word(i + 1).is_some() && matches!(word(i + 2), None | Some("in" | "nowait" | "," | ";" | ".")))))
+                    || (word(i + 1).is_some()
+                        && matches!(word(i + 2), None | Some("in" | "nowait" | "," | ";" | ".")))))
     })
 }
 
@@ -405,7 +408,10 @@ fn rust_literals(source: &str) -> Vec<Literal> {
                 // A char literal, or a lifetime or label.
                 let rest = &source[i + 1..];
                 if rest.starts_with('\\') {
-                    let end = rest.get(2..).and_then(|r| r.find('\'')).map_or(source.len(), |at| i + 1 + 2 + at);
+                    let end = rest
+                        .get(2..)
+                        .and_then(|r| r.find('\''))
+                        .map_or(source.len(), |at| i + 1 + 2 + at);
                     i = end + 1;
                 } else if let Some(c) = rest.chars().next()
                     && rest[c.len_utf8()..].starts_with('\'')
@@ -647,7 +653,12 @@ fn an_advisory_key_of_the_lock_order_outside_the_primitive_needs_review() -> any
     let keys: Vec<_> = scan.advisory_keys(source).into_iter().map(|(_, key)| key).collect();
     assert_eq!(
         keys,
-        ["ownhealth.blob:", "ownhealth.blob_copy", "ownhealth.blob_plain", "ownhealth.mail_move"]
+        [
+            "ownhealth.blob:",
+            "ownhealth.blob_copy",
+            "ownhealth.blob_plain",
+            "ownhealth.mail_move"
+        ]
     );
     Ok(())
 }
@@ -770,7 +781,8 @@ fn the_shapes_the_hand_tokenizer_missed_fail() -> anyhow::Result<()> {
     let source = "let _ = \"select id from job -- note\\t\n, document\nfor update\";\n";
     assert_eq!(scan.source_locks(source).len(), 1, "{source}");
     // A raw string with four hashes holds its quoted identifiers.
-    let source = r#####"let _ = r####"select d.id from "document" d where exists (select 1 from job) for update"####;"#####;
+    let source =
+        r#####"let _ = r####"select d.id from "document" d where exists (select 1 from job) for update"####;"#####;
     let found = scan.source_locks(source);
     assert_eq!(found.len(), 1, "{found:#?}");
     assert_eq!(found[0].2, LOCKED_GUARDED);

@@ -994,8 +994,9 @@ async fn store_fhir(
     plaintext: &[u8],
 ) -> Result<(Uuid, bool, ImportSummary, String)> {
     // lands under this transaction's write claim, held until the document row commits
-    let (sha, _) = ownhealth_core::arrive::store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile.id), plaintext.to_vec())
-        .await?;
+    let (sha, _) =
+        ownhealth_core::arrive::store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile.id), plaintext.to_vec())
+            .await?;
     let doc = create_document(
         &mut *conn,
         &NewDocument {

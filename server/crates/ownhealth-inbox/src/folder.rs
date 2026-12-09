@@ -991,7 +991,11 @@ mod tests {
         assert!(status.success(), "mkfifo");
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(read_stable(&blobs, BlobOwner::Reference, &f).map(|staged| staged.is_none()).map_err(|e| e.to_string()));
+            let _ = tx.send(
+                read_stable(&blobs, BlobOwner::Reference, &f)
+                    .map(|staged| staged.is_none())
+                    .map_err(|e| e.to_string()),
+            );
         });
         let got = rx
             .recv_timeout(Duration::from_secs(5))

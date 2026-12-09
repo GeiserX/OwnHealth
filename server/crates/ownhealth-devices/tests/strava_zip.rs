@@ -371,7 +371,10 @@ async fn removal_jobs_hold_no_worker_while_a_backup_copies() -> R {
     let env = Env::new().await?;
     jobs::register_handler("test.after_removals", |_, _| Box::pin(async { Ok(None) }));
     let mut copies = Vec::new();
-    for (who, body) in [("lucia", &b"first synthetic upload"[..]), ("alex", &b"second synthetic upload"[..])] {
+    for (who, body) in [
+        ("lucia", &b"first synthetic upload"[..]),
+        ("alex", &b"second synthetic upload"[..]),
+    ] {
         let owner = BlobOwner::Profile(env.fam.profile(who));
         let sha = env.blobs.put_bytes(owner, body)?;
         sqlx::query(
@@ -386,9 +389,10 @@ async fn removal_jobs_hold_no_worker_while_a_backup_copies() -> R {
         .await?;
         copies.push((owner, sha));
     }
-    let other: i64 = sqlx::query_scalar("insert into job (kind, payload) values ('test.after_removals', '{}') returning id")
-        .fetch_one(&env.db.pool)
-        .await?;
+    let other: i64 =
+        sqlx::query_scalar("insert into job (kind, payload) values ('test.after_removals', '{}') returning id")
+            .fetch_one(&env.db.pool)
+            .await?;
     let mut backup = env.db.pool.acquire().await?;
     hold_for_copy(&mut backup).await?;
     let ran = tokio::time::timeout(Duration::from_secs(10), jobs::drain(&env.ctx, "core", 10, None)).await;
@@ -419,7 +423,10 @@ async fn removal_jobs_hold_no_worker_while_a_backup_copies() -> R {
         .await?;
     jobs::drain(&env.ctx, "core", 10, None).await?;
     for (owner, sha) in &copies {
-        assert!(!env.blobs.exists(*owner, sha), "a removal left its copy after the backup");
+        assert!(
+            !env.blobs.exists(*owner, sha),
+            "a removal left its copy after the backup"
+        );
     }
     Ok(())
 }

@@ -765,7 +765,10 @@ impl HeldOrder {
                 )));
             }
             if self.bare_exclusive(rank, mode)
-                && let Some(other) = self.held.keys().find(|held| **held != Rank::Copy && !matches!(held, Rank::Plain(_)))
+                && let Some(other) = self
+                    .held
+                    .keys()
+                    .find(|held| **held != Rank::Copy && !matches!(held, Rank::Plain(_)))
             {
                 return Err(Error::Other(anyhow::anyhow!(
                     "lock order: {} asked exclusively without its profile row while this transaction holds {}",
@@ -826,11 +829,7 @@ fn updates(ids: &BTreeSet<Uuid>) -> BTreeMap<Uuid, RowMode> {
 
 /// Lock rows of `table` in id order, one statement for each run of rows that share a mode. Returns the
 /// rows it found and locked; a row that is gone is not among them.
-async fn lock_rows(
-    conn: &mut PgConnection,
-    table: &'static str,
-    rows: &BTreeMap<Uuid, RowMode>,
-) -> Result<Vec<Uuid>> {
+async fn lock_rows(conn: &mut PgConnection, table: &'static str, rows: &BTreeMap<Uuid, RowMode>) -> Result<Vec<Uuid>> {
     let mut locked = Vec::with_capacity(rows.len());
     let mut rows = rows.iter().peekable();
     while let Some((&first, &mode)) = rows.next() {

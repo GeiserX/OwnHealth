@@ -935,7 +935,11 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
         tokio::task::spawn_blocking(move || prepare(&worker_ctx, BlobOwner::Profile(profile), &worker_sha, &export))
             .await
             .map_err(|e| JobError::from(Error::Other(e.into())))?;
-    let Prepared { readings, details, kept } = match prepared {
+    let Prepared {
+        readings,
+        details,
+        kept,
+    } = match prepared {
         Ok(prepared) => prepared,
         Err(Error::Upload(code)) => {
             let mut tx = ctx.pool.begin().await?;

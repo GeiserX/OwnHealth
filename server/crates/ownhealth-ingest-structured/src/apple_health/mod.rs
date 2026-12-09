@@ -737,7 +737,8 @@ async fn store_ecg(
     parent: Uuid,
 ) -> Result<()> {
     // lands under this transaction's write claim, held until the document row commits
-    let (sha, _) = ownhealth_core::arrive::store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile_id), data.to_vec()).await?;
+    let (sha, _) =
+        ownhealth_core::arrive::store_bytes(&mut *conn, blobs, BlobOwner::Profile(profile_id), data.to_vec()).await?;
     let filename = name.rsplit('/').next().unwrap_or(name);
     let r = create_document(
         &mut *conn,
