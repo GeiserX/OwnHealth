@@ -680,7 +680,10 @@ impl ObservationEdit {
         let mut edited = Edited::default();
         if ucum.is_some() || display.is_some() {
             edited.unit = true;
-            edited.ucum = ucum.clone().flatten();
+            // the code the reviewer sent with the edit, changed or not: the judge checks the pair
+            // (a code it cannot read, or one on another scale than the display, is refused); a
+            // display edited with no code sent drops the old code, which named the old display
+            edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
             obs.printed_unit = match (display, &ucum) {
                 (Some(d), _) => d,
                 (None, Some(code)) => code.clone(),
@@ -1149,4 +1152,57 @@ pub async fn latest_per_group(
         .bind(category.filter(|c| !c.is_empty()))
         .fetch_all(conn)
         .await?)
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    fn queued() -> ObservationIn {
+        ObservationIn::from_json(serde_json::json!({
+            "profile_id": "00000000-0000-0000-0000-000000000001",
+            "category": "laboratory",
+            "source_kind": "clinical",
+            "printed_name": "Glucose",
+            "printed_value": "120",
+            "printed_unit": "milligrams per deciliter",
+            "unit_ucum": "mg/dL",
+            "value_num": "120",
+            "alias_group": "glucose",
+            "derivation_version": "test",
+            "effective_at": "2026-12-07T12:00:00+00:00",
+        }))
+        .expect("observation")
+    }
+
+    /// A reviewer who fixes the display unit and sends the unchanged UCUM code with it keeps the
+    /// code: the judge checks the pair, and nothing is cleared behind the reviewer's back.
+    #[test]
+    fn a_display_edit_keeps_the_ucum_code_sent_with_it() {
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({
+            "printed_unit": "milligram per decilitre",
+            "unit_ucum": "mg/dL",
+        })))
+        .expect("edit");
+        let (obs, columns, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        assert_eq!(obs.printed_unit.as_deref(), Some("milligram per decilitre"));
+        assert_eq!(obs.unit_ucum.as_deref(), Some("mg/dL"));
+        assert!(edited.unit);
+        assert_eq!(edited.ucum.as_deref(), Some("mg/dL"));
+        assert!(columns.contains("printed_unit"));
+        // a display edited with no code sent drops the old code, which named the old display
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({"printed_unit": "mmol/L"}))).expect("edit");
+        let (obs, _, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        assert_eq!(obs.unit_ucum, None);
+        assert_eq!(edited.ucum, None);
+        // the same code resent with the same display is no edit at all
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({
+            "printed_unit": "milligrams per deciliter",
+            "unit_ucum": "mg/dL",
+        })))
+        .expect("edit");
+        let (obs, columns, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        assert!(!edited.unit && columns.is_empty());
+        assert_eq!(obs.unit_ucum.as_deref(), Some("mg/dL"));
+    }
 }
