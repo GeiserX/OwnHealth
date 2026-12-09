@@ -23,7 +23,13 @@ async fn a_removal_that_finds_the_plain_copy_claimed_runs_again_until_it_goes() 
     let sha = blobs.put_bytes(&Claim::unclaimed("test"), BlobOwner::Profile(lucia), data)?;
     let document = create_document(
         &mut conn,
-        &NewDocument::upload(fam.household_id, Some(lucia), &sha, "application/pdf", data.len() as i64),
+        &NewDocument::upload(
+            fam.household_id,
+            Some(lucia),
+            &sha,
+            "application/pdf",
+            data.len() as i64,
+        ),
     )
     .await?
     .id;
