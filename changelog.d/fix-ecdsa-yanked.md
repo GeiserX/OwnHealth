@@ -1,0 +1,1 @@
+- **Security.** ecdsa is now 0.17.1. Version 0.17.0 was yanked from crates.io, so the `cargo deny` CI check failed while the lockfiles still pinned it.
