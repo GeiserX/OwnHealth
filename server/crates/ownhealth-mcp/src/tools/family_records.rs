@@ -108,13 +108,27 @@ fn shared_cutoff(call: &Call<'_>) -> family::Cutoff {
         .map_or_else(|| call.as_of.at_utc().into(), family::Cutoff::History)
 }
 
-/// Where a relative sorts in the members view. A shared relative sorts by its link (the profile's one
-/// endpoint of the ancestor), which a relink keeps under a new row, so a later page never shows it
-/// again (#305 review round 5); a local relative by its `handle`.
-fn member_sort_key(secret: &str, principal: &access::Principal, member: &Member, handle: &str) -> String {
+/// Where a relative sorts in the members view: its depth, then a tie-break. A local relative sorts by
+/// its depth in the pedigree (`depth`, from the placements) and its `handle`. A shared relative sorts
+/// by its link (the profile's one endpoint of the ancestor), which a relink keeps under a new row
+/// (#305 review round 5), at the depth its relationship gives: a relink can drop a parent edge of the
+/// old row that set its pedigree depth, so a depth read from the edges could move it past a cursor
+/// and show it on a later page again (round 6).
+fn member_sort_key(
+    secret: &str,
+    principal: &access::Principal,
+    cat: &family::Catalog,
+    member: &Member,
+    handle: &str,
+    depth: i32,
+) -> (i32, String) {
     match member.ancestor_id {
-        Some(ancestor) => v2::record_handle(secret, principal, "family_link", ancestor),
-        None => handle.to_owned(),
+        Some(ancestor) => (
+            cat.relationship(&member.relationship)
+                .map_or(0, |rel| rel.generation.abs()),
+            v2::record_handle(secret, principal, "family_link", ancestor),
+        ),
+        None => (depth, handle.to_owned()),
     }
 }
 
@@ -570,11 +584,13 @@ pub async fn get_family_history(call: &mut Call<'_>) -> ToolResult<Answer> {
         "members" => {
             let wanted = call.arg_str("id").map(str::to_owned);
             let mut keyed = Vec::with_capacity(rows.len());
+            let cat = family::catalog()?;
             for row in &rows {
                 let handle = v2::record_handle(&secret, call.principal, "family_member", row.member.id);
                 if wanted.as_ref().is_none_or(|wanted| wanted == &handle) {
-                    let sort = member_sort_key(&secret, call.principal, &row.member, &handle);
-                    keyed.push(((member_depth(row.member.id), sort), handle, row));
+                    let depth = member_depth(row.member.id);
+                    let key = member_sort_key(&secret, call.principal, cat, &row.member, &handle, depth);
+                    keyed.push((key, handle, row));
                 }
             }
             if wanted.is_some() && keyed.is_empty() {
@@ -2039,14 +2055,19 @@ mod tests {
         local.id = Uuid::new_v4();
         for mode in ["full", "pseudonymous"] {
             principal.identity_mode = mode.into();
-            let key = |m: &Member| {
+            let cat = family::catalog().expect("the relationship catalog");
+            let key = |m: &Member, depth: i32| {
                 let handle = v2::record_handle("synthetic secret", &principal, "family_member", m.id);
-                member_sort_key("synthetic secret", &principal, m, &handle)
+                member_sort_key("synthetic secret", &principal, cat, m, &handle, depth)
             };
-            assert_eq!(key(&first), key(&relinked), "{mode}");
+            // the whole key, depth included: the old row sat at depth 1 through a parent edge to the
+            // subject, and the relinked row lost that edge and would sit at its catalog depth, 3
+            // (#305 review round 6)
+            assert_eq!(key(&first, 1), key(&relinked, 3), "{mode}");
+            assert_eq!(key(&first, 1).0, 3, "{mode}: a shared relative's depth is its relationship's");
             let handle = v2::record_handle("synthetic secret", &principal, "family_member", local.id);
-            assert_eq!(key(&local), handle, "{mode}");
-            assert_ne!(key(&first), key(&local), "{mode}");
+            assert_eq!(key(&local, 2), (2, handle), "{mode}");
+            assert_ne!(key(&first, 3), key(&local, 3), "{mode}");
         }
     }
 }
