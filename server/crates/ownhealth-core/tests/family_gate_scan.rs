@@ -155,8 +155,11 @@ fn code_only(text: &str) -> String {
     String::from_utf8(out).expect("blanking whole literals keeps UTF-8")
 }
 
-/// The body of every `fn` in `code`, as byte ranges from its `{` to its `}`.
-fn fn_bodies(code: &str) -> Vec<(usize, usize)> {
+/// A function body, as the byte offsets of its `{` and its `}`.
+type Span = (usize, usize);
+
+/// The body of every `fn` in `code`.
+fn fn_bodies(code: &str) -> Vec<Span> {
     let bytes = code.as_bytes();
     let mut bodies = Vec::new();
     for m in Regex::new(r"\bfn\s+\w+").expect("fn pattern").find_iter(code) {
@@ -189,7 +192,7 @@ fn fn_bodies(code: &str) -> Vec<(usize, usize)> {
 }
 
 /// The innermost function body that holds byte `at`, or None at the top level.
-fn function_of(bodies: &[(usize, usize)], at: usize) -> Option<(usize, usize)> {
+fn function_of(bodies: &[Span], at: usize) -> Option<Span> {
     bodies
         .iter()
         .copied()
@@ -210,14 +213,14 @@ fn sql_label_filters(text: &str) -> Vec<(usize, String)> {
         sensitivity_filter(),
     );
     let bodies = fn_bodies(&code_only(text));
-    let sql: Vec<(usize, Option<(usize, usize)>, String)> = literals()
+    let sql: Vec<(usize, Option<Span>, String)> = literals()
         .captures_iter(text)
         .filter_map(|c| c.name("sql"))
         .map(|m| (m.start(), function_of(&bodies, m.start()), decode(m.as_str())))
         .collect();
     // what a function reads: its own literals and the top level's (a fragment kept in a `const`); a
     // top-level fragment counts with every query of the file
-    let reads_relatives = |function: Option<(usize, usize)>| {
+    let reads_relatives = |function: Option<Span>| {
         sql.iter()
             .filter(|(_, f, _)| function.is_none() || f.is_none() || *f == function)
             .any(|(_, _, s)| table.is_match(s) || held.is_match(s))
