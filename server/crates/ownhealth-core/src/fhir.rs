@@ -920,37 +920,25 @@ pub fn loinc_of(concept: Option<&Value>) -> Option<String> {
     })
 }
 
-/// The UCUM code a stored Observation sent (valueQuantity.code with the UCUM system): on the
-/// resource, or on the component coded `loinc`. Truth like the received LOINC, so `rederive` keeps
-/// it. (Lane C's `received_ucum`, here because lane A needs it too.)
-pub fn received_ucum(resource: Option<&Value>, loinc: Option<&str>) -> Option<String> {
-    let resource = resource?.as_object()?;
-    let mut parts: Vec<&Map<String, Value>> = vec![resource];
-    if let Some(components) = resource.get("component").and_then(Value::as_array) {
-        parts.extend(components.iter().filter_map(Value::as_object));
-    }
-    let mut found: Vec<(Option<String>, String)> = Vec::new();
-    for part in parts {
-        let Some(q) = part.get("valueQuantity").and_then(Value::as_object) else {
-            continue;
-        };
-        let is_ucum = q.get("system").and_then(Value::as_str) == Some(UCUM);
-        let unit = q.get("code").and_then(Value::as_str).filter(|c| !c.is_empty());
-        let has_value = q.get("value").is_some_and(|v| !v.is_null());
-        if let (true, Some(u), true) = (is_ucum, unit, has_value) {
-            found.push((loinc_of(part.get("code")), u.to_string()));
-        }
-    }
-    if let Some(want) = loinc
-        && let Some((_, u)) = found.iter().find(|(c, _)| c.as_deref() == Some(want))
-    {
-        return Some(u.clone());
-    }
-    if found.len() == 1 {
-        found.pop().map(|(_, u)| u)
-    } else {
-        None
-    }
+/// The UCUM code a received Observation sent with the value of the part a row's value came from:
+/// that part's `valueQuantity.code` when its `system` is UCUM. The part is the one the row's
+/// judgment is written on ([`locate`], from the part its importer named and the row's `loinc`), so
+/// the code another part sent never answers: none when the part cannot be told or sent no code.
+/// Rows read it only through `ownhealth_normalize::value_ucum`, which also reads a reviewer's
+/// correction (a scan in `ownhealth-api/tests/value_unit_readers.rs` refuses any other reader).
+pub fn sent_ucum(resource: &Value, part: ValuePart, loinc: Option<&str>) -> Option<String> {
+    let resource = resource.as_object()?;
+    let valued = match locate(resource, part, loinc).ok()? {
+        None => resource,
+        Some(i) => resource.get("component")?.as_array()?.get(i)?.as_object()?,
+    };
+    let q = valued.get("valueQuantity")?.as_object()?;
+    let has_value = q.get("value").is_some_and(|v| !v.is_null());
+    let is_ucum = q.get("system").and_then(Value::as_str) == Some(UCUM);
+    (has_value && is_ucum)
+        .then(|| q.get("code").and_then(Value::as_str).filter(|c| !c.is_empty()))
+        .flatten()
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -1179,5 +1167,39 @@ mod tests {
         let received = o.fhir.as_ref().expect("received");
         assert_eq!(received.sent(), &sent);
         assert_eq!(serde_json::to_value(received).expect("json"), sent);
+    }
+
+    /// The code a part sent is read on that part only: a display-only component beside a coded
+    /// one, or a component sharing its LOINC with another, never takes the other's code.
+    #[test]
+    fn the_code_sent_is_read_on_the_rows_own_part() {
+        let q = |v: f64, code: Option<&str>| match code {
+            Some(c) => json!({"value": v, "unit": c, "system": UCUM, "code": c}),
+            None => json!({"value": v, "unit": "mg/dL"}),
+        };
+        let coded = |loinc: &str| json!({"coding": [{"system": "http://loinc.org", "code": loinc}]});
+        let panel = |a: Value, b: Value| json!({"resourceType": "Observation", "component": [a, b]});
+        let display = panel(
+            json!({"code": coded("8480-6"), "valueQuantity": q(120.0, Some("mm[Hg]"))}),
+            json!({"code": coded("2345-7"), "valueQuantity": q(120.0, None)}),
+        );
+        let first = ValuePart::of_import_ref(Some("b/Observation/p#component0"));
+        let second = ValuePart::of_import_ref(Some("b/Observation/p#component1"));
+        assert_eq!(sent_ucum(&display, second, Some("2345-7")), None);
+        assert_eq!(sent_ucum(&display, ValuePart::Unknown, Some("2345-7")), None);
+        assert_eq!(sent_ucum(&display, first, Some("8480-6")).as_deref(), Some("mm[Hg]"));
+        let same = panel(
+            json!({"code": coded("2160-0"), "valueQuantity": q(0.9, Some("mg/dL"))}),
+            json!({"code": coded("2160-0"), "valueQuantity": q(80.0, Some("umol/L"))}),
+        );
+        assert_eq!(sent_ucum(&same, second, Some("2160-0")).as_deref(), Some("umol/L"));
+        assert_eq!(sent_ucum(&same, first, Some("2160-0")).as_deref(), Some("mg/dL"));
+        // two parts with the row's LOINC and none named: the part cannot be told
+        assert_eq!(sent_ucum(&same, ValuePart::Unknown, Some("2160-0")), None);
+        let single =
+            json!({"resourceType": "Observation", "code": coded("2345-7"), "valueQuantity": q(5.5, Some("mmol/L"))});
+        let resource = ValuePart::of_import_ref(Some("b/Observation/s"));
+        assert_eq!(sent_ucum(&single, resource, Some("2345-7")).as_deref(), Some("mmol/L"));
+        assert_eq!(sent_ucum(&single, ValuePart::Unknown, None).as_deref(), Some("mmol/L"));
     }
 }

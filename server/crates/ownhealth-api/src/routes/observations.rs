@@ -5,7 +5,7 @@
 //! with the normalizer and fall back to the printed value when a unit does not convert. No status
 //! words are computed here: those come from lane E.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -266,7 +266,12 @@ impl Shown {
 
 /// The documents rows were read from, once each.
 /// The ids of the sources of `rows` that are FHIR imports.
-async fn fhir_import_srcs(conn: &mut PgConnection, rows: &[Observation]) -> ApiResult<BTreeSet<String>> {
+/// The sources of `rows` a FHIR import wrote, each with the `import_ref` naming the part of the
+/// resource its row's value came from.
+async fn fhir_import_srcs(
+    conn: &mut PgConnection,
+    rows: &[Observation],
+) -> ApiResult<BTreeMap<String, Option<String>>> {
     let ids: Vec<String> = rows
         .iter()
         .map(|r| r.src_id.clone())
@@ -274,13 +279,14 @@ async fn fhir_import_srcs(conn: &mut PgConnection, rows: &[Observation]) -> ApiR
         .into_iter()
         .collect();
     if ids.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(BTreeMap::new());
     }
-    let found: Vec<(String,)> = sqlx::query_as("select id from src where kind = 'fhir_import' and id = any($1)")
-        .bind(&ids)
-        .fetch_all(&mut *conn)
-        .await?;
-    Ok(found.into_iter().map(|(id,)| id).collect())
+    let found: Vec<(String, Option<String>)> =
+        sqlx::query_as("select id, import_ref from src where kind = 'fhir_import' and id = any($1)")
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(found.into_iter().collect())
 }
 
 fn docs_of<'a>(rows: impl IntoIterator<Item = &'a Observation>) -> Vec<Uuid> {
@@ -1009,10 +1015,15 @@ async fn trend(
         }
         let ucum = r.unit_ucum.as_deref();
         // stored bounds that cannot judge the value (another scale, out of order) are not drawn
-        let source = normalize::source_ucum(
-            fhir_srcs.contains(&r.src_id),
-            Some(r.source_resource()),
-            r.loinc.as_deref(),
+        // the value's unit as rederive and the rules read it: the unit its reviewer corrected it
+        // to, else the code its own part of the received resource sent
+        let fhir_src = fhir_srcs.get(&r.src_id);
+        let source = normalize::value_ucum(
+            normalize::ValueSource::stored(fhir_src.is_some(), r, fhir_src.and_then(Option::as_deref)),
+            normalize::ReviewedUnit::Stored {
+                unit_ucum: r.unit_ucum.as_deref(),
+                display: r.printed_unit.as_deref(),
+            },
         );
         let (ref_low, ref_high) = if normalize::bounds_judge(
             r.ref_low,

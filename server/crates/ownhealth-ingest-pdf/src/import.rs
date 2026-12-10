@@ -1210,7 +1210,7 @@ pub(crate) async fn accept_amended(
     let precision = ownhealth_core::observations::EffectivePrecision::Unspecified;
     let (obs, _, reread) = edit.apply(obs, precision)?;
     let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
-    let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, false, &reread).await?;
+    let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, None, &reread).await?;
     let src_v = merge(
         &p["src"],
         Some(&json!({"actor_kind": "user", "actor_id": user_id.to_string()})),

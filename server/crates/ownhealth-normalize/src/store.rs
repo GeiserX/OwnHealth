@@ -4,7 +4,7 @@
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::Check;
-use ownhealth_core::fhir::{Received, received_ucum};
+use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
 pub use ownhealth_core::observations::{BoundsSource, RefBasis};
 use ownhealth_core::observations::{
@@ -553,6 +553,7 @@ struct RederiveRow {
     sex_at_birth: Option<String>,
     birth_date: Option<NaiveDate>,
     src_kind: Option<String>,
+    src_import_ref: Option<String>,
 }
 
 /// `_json`: decimals as their `str`, everything else as it is.
@@ -851,12 +852,18 @@ pub async fn stored_basis(conn: &mut PgConnection, row: &Observation) -> Result<
     }
     let received = has_fhir_bounds(&mut *conn, row.id).await?;
     let doc_lang = range_language(&mut *conn, row.document_id).await?;
-    let fhir_import: bool =
-        sqlx::query_scalar("select coalesce(bool_or(kind = 'fhir_import'), false) from src where id = $1")
+    let (fhir_import, import_ref): (bool, Option<String>) =
+        sqlx::query_as("select coalesce(bool_or(kind = 'fhir_import'), false), max(import_ref) from src where id = $1")
             .bind(&row.src_id)
             .fetch_one(&mut *conn)
             .await?;
-    let source = stored_source_ucum(fhir_import, row);
+    let source = value_ucum(
+        ValueSource::stored(fhir_import, row, import_ref.as_deref()),
+        ReviewedUnit::Stored {
+            unit_ucum: row.unit_ucum.as_deref(),
+            display: row.printed_unit.as_deref(),
+        },
+    );
     Ok(legacy_basis(row, received, doc_lang, source.as_deref()))
 }
 
@@ -884,7 +891,7 @@ pub struct RangeInput<'a> {
 
 impl<'a> RangeInput<'a> {
     /// A stored row stored again as it is (`rederive`): its own value, unit, bounds and basis.
-    /// `source_ucum` is the UCUM code its source sent with the value ([`source_ucum`]).
+    /// `source_ucum` is the UCUM code its value is read with ([`value_ucum`]).
     pub fn stored(row: &'a Observation, basis: &'a RefBasis, source_ucum: Option<&str>) -> Self {
         Self {
             printed_ref_range: row.printed_ref_range.as_deref(),
@@ -975,31 +982,99 @@ impl<'a> RangeInput<'a> {
     }
 }
 
-/// The UCUM code a stored row's source sent with its value: the received resource's code for a row
-/// a FHIR source sent (`src.kind = fhir_import`), else none, and the display unit is the unit.
-/// Rederive, the trend view and the rules engine read a stored value's unit with this and
-/// [`crate::units::unit_of`].
-pub fn source_ucum(fhir_import: bool, fhir: Option<&Value>, loinc: Option<&str>) -> Option<String> {
-    fhir_import.then(|| received_ucum(fhir, loinc)).flatten()
+/// Where a row's value came from, as [`value_ucum`] reads its unit: the resource its FHIR source
+/// sent (none for a row any other source wrote), the part of it the row's value came from, as its
+/// importer named it in the row's `import_ref`, and the row's LOINC.
+#[derive(Debug, Clone, Copy)]
+pub struct ValueSource<'a> {
+    resource: Option<&'a Value>,
+    part: ValuePart,
+    loinc: Option<&'a str>,
 }
 
-/// The UCUM code a stored row's value is read with, as the writer that stored it read it: the code
-/// its source sent ([`source_ucum`] of the resource as sent), unless a reviewer corrected the unit.
-/// A corrected unit is the one the row stores: its source's code then names another unit than the
-/// row's columns, and the code the row stores is the reviewer's (none when they gave only a display
-/// unit).
-pub fn stored_source_ucum(fhir_import: bool, row: &Observation) -> Option<String> {
-    let sent = source_ucum(fhir_import, Some(row.source_resource()), row.loinc.as_deref());
-    stored_unit_code(sent, row.unit_ucum.as_deref(), row.printed_unit.as_deref())
-}
-
-/// [`stored_source_ucum`] from its parts: `sent`, the code the source sent, and the row's stored
-/// `unit_ucum` and display unit.
-pub fn stored_unit_code(sent: Option<String>, unit_ucum: Option<&str>, display: Option<&str>) -> Option<String> {
-    if sent.is_some() && crate::units::unit_of(sent.as_deref(), display) != crate::units::unit_of(unit_ucum, display) {
-        return unit_ucum.map(str::to_string);
+impl<'a> ValueSource<'a> {
+    /// A row from a source of kind `fhir_import` or another, which sent `resource` (the resource as
+    /// sent: `source_fhir`, else `fhir`) and named the part with `import_ref` (`src.import_ref`).
+    pub fn new(
+        fhir_import: bool,
+        resource: Option<&'a Value>,
+        import_ref: Option<&str>,
+        loinc: Option<&'a str>,
+    ) -> Self {
+        Self {
+            resource: resource.filter(|_| fhir_import),
+            part: ValuePart::of_import_ref(import_ref),
+            loinc,
+        }
     }
-    sent
+
+    /// A stored row, from a source of kind `fhir_import` or another, whose `src.import_ref` is
+    /// `import_ref`.
+    pub fn stored(fhir_import: bool, row: &'a Observation, import_ref: Option<&str>) -> Self {
+        Self::new(
+            fhir_import,
+            Some(row.source_resource()),
+            import_ref,
+            row.loinc.as_deref(),
+        )
+    }
+
+    /// A row about to be committed by lane A's judge: `received` is the part a FHIR source's
+    /// resource gave its value ([`ownhealth_core::observations::Judge`]).
+    fn committing(obs: &'a ObservationIn, received: Option<ValuePart>) -> Self {
+        Self {
+            resource: received.and(obs.fhir.as_ref().map(Received::sent)),
+            part: received.unwrap_or_default(),
+            loinc: obs.loinc.as_deref(),
+        }
+    }
+}
+
+/// What a reviewer left of a row's unit, as [`value_ucum`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub enum ReviewedUnit<'a> {
+    /// A row about to be committed, with the inputs its reviewer changed: a corrected unit is the
+    /// code they gave (none for a display unit alone).
+    Edit(&'a Edited),
+    /// A stored row, with the `unit_ucum` and display unit it stores. A stored code on another
+    /// unit than the code its source sent is a reviewer's correction (the judge stores the code a
+    /// reviewer gives, and the code sent otherwise); so is a display unit stored with no code, on
+    /// another unit than the code sent.
+    Stored {
+        unit_ucum: Option<&'a str>,
+        display: Option<&'a str>,
+    },
+}
+
+/// The UCUM code a row's value is read with, as the writer that stored it read it: the unit a
+/// reviewer corrected it to, else the code its source sent with the row's own part of the resource
+/// ([`ValueSource`]), else none (its display unit is then its unit, [`crate::units::unit_of`]).
+///
+/// The one reader of a row's value unit: the judge, rederive, the stored basis, the trend view and
+/// the rules engine all read it here, so they never disagree on a row (a scan in
+/// `ownhealth-api/tests/value_unit_readers.rs` refuses any other reader).
+pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option<String> {
+    use crate::units::unit_of;
+    if let ReviewedUnit::Edit(edited) = reviewed
+        && edited.unit
+    {
+        return edited.ucum.clone();
+    }
+    let sent = sent_ucum(source.resource?, source.part, source.loinc)?;
+    let ReviewedUnit::Stored { unit_ucum, display } = reviewed else {
+        return Some(sent);
+    };
+    let corrected = match unit_ucum {
+        // each code read alone: a code we cannot read names no unit, so an unreadable code sent
+        // never stands for the display unit beside it
+        Some(_) => unit_of(Some(&sent), None) != unit_of(unit_ucum, None),
+        None => unit_of(Some(&sent), display) != unit_of(None, display),
+    };
+    if corrected {
+        unit_ucum.map(str::to_string)
+    } else {
+        Some(sent)
+    }
 }
 
 /// Resolve the judging range and persisted bounds for a row.
@@ -1314,7 +1389,7 @@ struct LayerIn<'a> {
     loinc: Option<&'a str>,
     /// the row's LOINC is received truth: committed by an import, or sent by a FHIR source
     received: bool,
-    /// the UCUM code the value's source (or its reviewer) gave, which is truth too ([`source_ucum`])
+    /// the UCUM code the value's source (or its reviewer) gave, which is truth too ([`value_ucum`])
     source_ucum: Option<&'a str>,
     /// the language of the row's report, which names are resolved in
     lang: &'a str,
@@ -1363,10 +1438,13 @@ pub fn judge<'c>(
     conn: &'c mut PgConnection,
     mut obs: ObservationIn,
     timing: EffectiveTiming,
-    received: bool,
+    part: Option<ValuePart>,
     edited: &'c Edited,
 ) -> BoxFuture<'c, Result<ObservationIn>> {
     Box::pin(async move {
+        // a row a FHIR source sent: its codes are received truth, and its value's unit is read on
+        // the part of the resource it came from
+        let received = part.is_some();
         let (doc_lang, provider, household_id): (Option<String>, Option<String>, Uuid) = sqlx::query_as(
             "select d.language, d.provider_name, p.household_id from profile p \
              left join document d on d.id = $2 where p.id = $1",
@@ -1376,29 +1454,28 @@ pub fn judge<'c>(
         .fetch_one(&mut *conn)
         .await?;
         let doc_lang = known_lang(doc_lang.as_deref());
-        // the unit the value is on: the code a reviewer gave, else (unit untouched) the code the
-        // source sent; a new display unit alone is read as printed
-        let source = if edited.unit {
-            if let Some(code) = &edited.ucum {
-                let read = crate::units::to_ucum(Some(code)).filter(|u| crate::units::parse_ucum(u).is_ok());
-                if read.is_none() {
-                    return Err(Error::Invalid(format!(
-                        "unit_ucum: {code:?} is not a UCUM unit we read"
-                    )));
-                }
-                if !crate::units::same_scale(
-                    crate::units::unit_of(None, obs.printed_unit.as_deref()).as_deref(),
-                    read.as_deref(),
-                ) {
-                    return Err(Error::Invalid(
-                        "unit_ucum and printed_unit name units on different scales.".into(),
-                    ));
-                }
+        // a code a reviewer gave must name a unit we read, on the scale of the display unit
+        if edited.unit
+            && let Some(code) = &edited.ucum
+        {
+            let read = crate::units::to_ucum(Some(code)).filter(|u| crate::units::parse_ucum(u).is_ok());
+            if read.is_none() {
+                return Err(Error::Invalid(format!(
+                    "unit_ucum: {code:?} is not a UCUM unit we read"
+                )));
             }
-            edited.ucum.clone()
-        } else {
-            source_ucum(received, obs.fhir.as_ref().map(Received::sent), obs.loinc.as_deref())
-        };
+            if !crate::units::same_scale(
+                crate::units::unit_of(None, obs.printed_unit.as_deref()).as_deref(),
+                read.as_deref(),
+            ) {
+                return Err(Error::Invalid(
+                    "unit_ucum and printed_unit name units on different scales.".into(),
+                ));
+            }
+        }
+        // the unit the value is on: the code a reviewer gave, else (unit untouched) the code the
+        // source sent with the row's part; a new display unit alone is read as printed
+        let source = value_ucum(ValueSource::committing(&obs, part), ReviewedUnit::Edit(edited));
         let value_unit = crate::units::unit_of(source.as_deref(), obs.printed_unit.as_deref());
         // a bound kept beside a typed one is stored and judged in the value's unit with it: it must
         // have been read on the value's scale
@@ -1548,7 +1625,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
             .map(|t| t.with_timezone(&Utc))
     });
     let sql = "select o.*, d.language as doc_lang, d.provider_name, p.household_id as household_id, \
-               p.sex_at_birth, p.birth_date, s.kind as src_kind \
+               p.sex_at_birth, p.birth_date, s.kind as src_kind, s.import_ref as src_import_ref \
                from observation o join profile p on p.id = o.profile_id left join src s on s.id = o.src_id \
                left join document d on d.id = o.document_id where o.status = 'current' and o.superseded_at is null \
                and o.category = 'laboratory' and ($1::uuid is null or o.profile_id = $1) \
@@ -1567,7 +1644,13 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         let fhir_import = row.src_kind.as_deref() == Some("fhir_import");
         // the value's unit as every writer reads it: the code its source (or its reviewer) gave,
         // else its display
-        let source = stored_source_ucum(fhir_import, r);
+        let source = value_ucum(
+            ValueSource::stored(fhir_import, r, row.src_import_ref.as_deref()),
+            ReviewedUnit::Stored {
+                unit_ucum: r.unit_ucum.as_deref(),
+                display: r.printed_unit.as_deref(),
+            },
+        );
         // the range is read on the basis the row stores, as its writer read it
         let basis = match r.basis() {
             Some(basis) => basis.clone(),
@@ -1719,4 +1802,82 @@ pub fn register() {
     tracing::debug!(lane = LANE, "register");
     jobs::register_handler("normalize.rederive", rederive_job);
     register_judge(judge);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sent(code: &str) -> Value {
+        json!({"resourceType": "Observation", "valueQuantity":
+            {"value": 5.5, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": code}})
+    }
+
+    fn stored(resource: &Value, unit_ucum: Option<&str>, display: Option<&str>) -> Option<String> {
+        value_ucum(
+            ValueSource::new(true, Some(resource), Some("b/Observation/x"), None),
+            ReviewedUnit::Stored { unit_ucum, display },
+        )
+    }
+
+    /// A reviewer's code over a code sent that names no unit we read is the unit; the code sent
+    /// stays the unit of a row nobody corrected, as the judge read it.
+    #[test]
+    fn a_reviewed_code_over_an_unreadable_code_sent_is_the_unit() {
+        let r = sent("not a unit");
+        assert_eq!(stored(&r, Some("mmol/L"), Some("mmol/L")).as_deref(), Some("mmol/L"));
+        assert_eq!(
+            stored(&r, Some("not a unit"), Some("mmol/L")).as_deref(),
+            Some("not a unit")
+        );
+        assert_eq!(stored(&r, None, Some("mmol/L")).as_deref(), Some("not a unit"));
+    }
+
+    #[test]
+    fn a_reviewed_unit_over_a_readable_code_sent_is_the_unit() {
+        let r = sent("mg/dL");
+        assert_eq!(stored(&r, Some("mmol/L"), Some("mmol/L")).as_deref(), Some("mmol/L"));
+        assert_eq!(
+            stored(&r, Some("mg/dL"), Some("milligrams per deciliter")).as_deref(),
+            Some("mg/dL")
+        );
+        // a display unit alone, on another unit: read as printed
+        assert_eq!(stored(&r, None, Some("mmol/L")), None);
+        assert_eq!(stored(&r, None, Some("mg/dL")).as_deref(), Some("mg/dL"));
+    }
+
+    #[test]
+    fn a_row_another_source_wrote_sent_no_code() {
+        let r = sent("mg/dL");
+        let source = ValueSource::new(false, Some(&r), Some("b/Observation/x"), None);
+        let unit = ReviewedUnit::Stored {
+            unit_ucum: Some("mg/dL"),
+            display: Some("mg/dL"),
+        };
+        assert_eq!(value_ucum(source, unit), None);
+    }
+
+    #[test]
+    fn a_unit_edited_on_accept_is_the_reviewers() {
+        let r = sent("mg/dL");
+        let source = ValueSource::new(true, Some(&r), Some("b/Observation/x"), None);
+        let edited = Edited {
+            unit: true,
+            ucum: Some("mmol/L".into()),
+            ..Edited::default()
+        };
+        assert_eq!(
+            value_ucum(source, ReviewedUnit::Edit(&edited)).as_deref(),
+            Some("mmol/L")
+        );
+        let display_only = Edited {
+            unit: true,
+            ..Edited::default()
+        };
+        assert_eq!(value_ucum(source, ReviewedUnit::Edit(&display_only)), None);
+        assert_eq!(
+            value_ucum(source, ReviewedUnit::Edit(&Edited::default())).as_deref(),
+            Some("mg/dL")
+        );
+    }
 }

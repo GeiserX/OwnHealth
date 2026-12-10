@@ -768,7 +768,7 @@ async fn seed_reports(
                 }))?;
                 // the row as every other writer and rederive store it: range basis, bounds and flag
                 let timing = EffectiveTiming::unspecified(obs.effective_at);
-                let obs = ownhealth_normalize::judge(&mut *conn, obs, timing, false, &Edited::default()).await?;
+                let obs = ownhealth_normalize::judge(&mut *conn, obs, timing, None, &Edited::default()).await?;
                 let done = commit_observation(conn, &obs, &SrcRef::New(src), CommitOptions::new("auto")).await?;
                 if let Some(lit) = wanted {
                     assigned.insert(lit, done.src_id);

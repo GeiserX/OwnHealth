@@ -568,8 +568,10 @@ async fn accept_candidate(
         Version::Changed(old) => Some(old),
     };
     // judged again as it is stored, with any reviewer edits: the range, flag and basis every other
-    // writer and rederive give it
-    let obs = crate::observations::judged(&mut *conn, obs, timing, src.kind == "fhir_import", &reread).await?;
+    // writer and rederive give it, reading the unit of the part of the resource its value came from
+    let received =
+        (src.kind == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src.import_ref.as_deref()));
+    let obs = crate::observations::judged(&mut *conn, obs, timing, received, &reread).await?;
     // the edited value and code parts of the resource are built from the edited columns; the
     // commit builds the flag, range, unit and date from the judged row, so the export never carries
     // one the row does not store; the parts nobody edited stay as received

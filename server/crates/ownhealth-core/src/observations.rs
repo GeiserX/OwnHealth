@@ -762,14 +762,15 @@ impl ObservationEdit {
 }
 
 /// Lane A's judge (see [`register_judge`]): the lab row as it will be stored with `timing`, with the
-/// reference range, flag and [`RefBasis`] rederive would give it. `received` marks a row from a
-/// structured source, for a row that carries no basis yet; `edited` says which of its inputs a
-/// reviewer changed, so they are read again.
+/// reference range, flag and [`RefBasis`] rederive would give it. `received` is, for a row a FHIR
+/// source sent, the part of its resource the row's value came from (read from the row's
+/// `import_ref`, [`crate::fhir::ValuePart::of_import_ref`]), and none for a row from any other
+/// source; `edited` says which of its inputs a reviewer changed, so they are read again.
 pub type Judge = for<'c> fn(
     &'c mut PgConnection,
     ObservationIn,
     EffectiveTiming,
-    bool,
+    Option<crate::fhir::ValuePart>,
     &'c Edited,
 ) -> futures::future::BoxFuture<'c, Result<ObservationIn>>;
 
@@ -791,7 +792,7 @@ pub async fn judged(
     conn: &mut PgConnection,
     obs: ObservationIn,
     timing: EffectiveTiming,
-    received: bool,
+    received: Option<crate::fhir::ValuePart>,
     edited: &Edited,
 ) -> Result<ObservationIn> {
     let judge = JUDGE.read().ok().and_then(|j| *j);

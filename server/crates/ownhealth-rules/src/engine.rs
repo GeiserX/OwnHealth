@@ -422,7 +422,7 @@ async fn load_points(
          o.printed_value, o.printed_unit, o.unit_ucum, o.printed_ref_range, o.ref_low, o.ref_high, \
          nullif(to_jsonb(o) -> 'ref_basis', 'null') as ref_basis, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
-         cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, d.provider_name as lab, \
+         cardinality(o.sensitivity) > 0 as sensitive, s.kind as src_kind, s.import_ref, d.provider_name as lab, \
          case when s.kind = 'fhir_import' \
               then coalesce(nullif(to_jsonb(o) -> 'source_fhir', 'null'), o.fhir) end as source_fhir \
          from observation o join src s on s.id = o.src_id left join document d on d.id = o.document_id \
@@ -461,10 +461,18 @@ async fn load_points(
         let unit: Option<String> = r.try_get("printed_unit")?;
         let source_fhir: Option<Value> = r.try_get("source_fhir")?;
         let unit_ucum: Option<String> = r.try_get("unit_ucum")?;
-        let source = ownhealth_normalize::stored_unit_code(
-            ownhealth_normalize::source_ucum(source_fhir.is_some(), source_fhir.as_ref(), loinc.as_deref()),
-            unit_ucum.as_deref(),
-            unit.as_deref(),
+        let import_ref: Option<String> = r.try_get("import_ref")?;
+        let source = ownhealth_normalize::value_ucum(
+            ownhealth_normalize::ValueSource::new(
+                source_fhir.is_some(),
+                source_fhir.as_ref(),
+                import_ref.as_deref(),
+                loinc.as_deref(),
+            ),
+            ownhealth_normalize::ReviewedUnit::Stored {
+                unit_ucum: unit_ucum.as_deref(),
+                display: unit.as_deref(),
+            },
         );
         let value_num: Option<Decimal> = r.try_get("value_num")?;
         let (ref_low, ref_high): (Option<Decimal>, Option<Decimal>) = (r.try_get("ref_low")?, r.try_get("ref_high")?);

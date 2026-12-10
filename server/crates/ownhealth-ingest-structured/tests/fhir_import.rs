@@ -3302,3 +3302,131 @@ async fn a_reviewed_unit_survives_rederive() -> R {
     assert_eq!(fhir["valueQuantity"]["code"], "mmol/L");
     Ok(())
 }
+
+/// Accept every row of `items` as it stands: each stored row by the part its value came from.
+async fn accept_panel(
+    conn: &mut PgConnection,
+    items: Vec<ReviewItem>,
+    reviewer: Uuid,
+) -> anyhow::Result<BTreeMap<String, Uuid>> {
+    let mut rows = BTreeMap::new();
+    for item in items {
+        let id = review::accept(&mut *conn, item.id, reviewer, None).await?[0];
+        let (_, _, _, _, part) = stored_row(&mut *conn, id).await?;
+        rows.insert(part, id);
+    }
+    Ok(rows)
+}
+
+/// A panel row is judged on its own component's unit: never on the UCUM code another component
+/// sent, whether its own component sent a display unit only or shares its LOINC with the other.
+/// Accepted and rederived alike.
+#[tokio::test]
+async fn a_panel_row_reads_the_unit_of_its_own_component() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let mgdl = json!([{"low": {"value": 70, "unit": "mg/dL"}, "high": {"value": 100, "unit": "mg/dL"}}]);
+    let umol = json!([{"low": ucum(62.0, "umol/L", "umol/L"), "high": ucum(106.0, "umol/L", "umol/L")}]);
+    let cases = [
+        (
+            "display-only",
+            lab_panel(
+                "synthetic-panel-display",
+                vec![
+                    json!({"code": lab_coded("8480-6"), "valueQuantity": ucum(120.0, "mmHg", "mm[Hg]")}),
+                    json!({"code": lab_coded("2345-7"), "valueQuantity": {"value": 120, "unit": "mg/dL"},
+                           "referenceRange": mgdl}),
+                ],
+            ),
+            "mg/dL",
+        ),
+        (
+            "same-loinc",
+            lab_panel(
+                "synthetic-panel-same-loinc",
+                vec![
+                    json!({"code": lab_coded("2160-0"), "valueQuantity": ucum(0.9, "mg/dL", "mg/dL")}),
+                    json!({"code": lab_coded("2160-0"), "valueQuantity": ucum(120.0, "micromoles per liter", "umol/L"),
+                           "referenceRange": umol}),
+                ],
+            ),
+            "umol/L",
+        ),
+    ];
+    for (case, sent, unit) in cases {
+        let held = hold_reviewed_rows(&mut tx, &env, &fam, case, "urn:labnorte", &sent).await?;
+        assert_eq!(held.len(), 2, "{case}");
+        let rows = accept_panel(&mut tx, held, reviewer).await?;
+        let id = rows["#component1"];
+        let (flag, stored_unit, fhir, _, _) = stored_row(&mut tx, id).await?;
+        assert_eq!(flag.as_deref(), Some("H"), "{case}: judged on another component's unit");
+        assert_eq!(
+            stored_unit.as_deref(),
+            Some(unit),
+            "{case}: stores another component's unit"
+        );
+        assert_eq!(
+            fhir["component"][1]["valueQuantity"]["code"].as_str(),
+            Some(unit),
+            "{case}: {fhir}"
+        );
+        stale_flag(&mut tx, id).await?;
+        assert!(ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await? >= 1);
+        let successor = current_successor(&mut tx, id).await?;
+        let (flag, stored_unit, _, _, _) = stored_row(&mut tx, successor).await?;
+        assert_eq!(
+            flag.as_deref(),
+            Some("H"),
+            "{case}: rederive judged on another component's unit"
+        );
+        assert_eq!(
+            stored_unit.as_deref(),
+            Some(unit),
+            "{case}: rederive took another component's unit"
+        );
+    }
+    Ok(())
+}
+
+async fn canonical(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> anyhow::Result<(Option<String>, Option<Decimal>, Option<String>)> {
+    Ok(
+        sqlx::query_as("select unit_ucum, value_canonical, unit_canonical from observation where id = $1")
+            .bind(id)
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+/// A reviewer's unit for a value whose source sent a code we cannot read is the unit rederive keeps,
+/// with the canonical value it gives.
+#[tokio::test]
+async fn a_reviewed_unit_over_an_unreadable_code_survives_rederive() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let reviewer = fam.user("alex");
+    let sent = json!({
+        "resourceType": "Observation", "id": "synthetic-unreadable", "status": "final",
+        "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
+        "code": lab_coded("2345-7"),
+        "effectiveDateTime": "2026-05-12T09:00:00+02:00",
+        "valueQuantity": ucum(5.5, "mmol/L", "not a unit"),
+    });
+    let held = hold_reviewed_rows(&mut tx, &env, &fam, "unreadable", "urn:labnorte", &sent).await?;
+    let edit = json!({"printed_unit": "mmol/L", "unit_ucum": "mmol/L"});
+    let id = review::accept(&mut tx, held[0].id, reviewer, Some(&edit)).await?[0];
+    let accepted = canonical(&mut tx, id).await?;
+    assert_eq!(accepted.0.as_deref(), Some("mmol/L"));
+    assert!(accepted.1.is_some(), "{accepted:?}");
+    stale_flag(&mut tx, id).await?;
+    assert!(ownhealth_normalize::rederive(&mut tx, Some(fam.profile("alex")), None).await? >= 1);
+    let successor = current_successor(&mut tx, id).await?;
+    let rederived = canonical(&mut tx, successor).await?;
+    assert_eq!(rederived, accepted, "rederive dropped the reviewer's unit");
+    Ok(())
+}

@@ -44,10 +44,10 @@ pub mod text;
 pub mod units;
 
 pub use store::{
-    AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, add_alias, age_at,
-    has_fhir_bounds, judge, known_sex, normalize_correction, normalize_pdf_row, normalize_received_row, normalize_row,
-    range_language, read_basis, rederive, register, report_provider, resolve_stored_range, resource_language,
-    source_ucum, stored_basis, stored_source_ucum, stored_unit_code,
+    AliasIn, BoundsSource, JudgingContext, RangeInput, RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit,
+    ValueSource, add_alias, age_at, has_fhir_bounds, judge, known_sex, normalize_correction, normalize_pdf_row,
+    normalize_received_row, normalize_row, range_language, read_basis, rederive, register, report_provider,
+    resolve_stored_range, resource_language, stored_basis, value_ucum,
 };
 
 pub const NORMALIZER_VERSION: &str = "0.1.0";
@@ -325,7 +325,7 @@ pub fn pick_range_at<'r>(ranges: &'r [RefRange], sex: Option<&str>, age: Option<
 /// True when a row's stored bounds can judge its value: in order, and on the scale of the value's
 /// unit by the scale rule of [`resolve_stored_range`] (a row stored before migration 1394 has no
 /// basis and is read as before). The value's unit is read as every writer reads it
-/// ([`units::unit_of`] of the code its source sent, [`source_ucum`], and its display unit).
+/// ([`units::unit_of`] of the code [`value_ucum`] reads, and its display unit).
 /// Received bounds of another scale stay stored, but the trend view and the rules engine neither
 /// draw them on the value's axis nor count them as an assessment.
 pub fn bounds_judge(

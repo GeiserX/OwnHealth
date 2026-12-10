@@ -1551,3 +1551,76 @@ async fn a_tie_between_two_units_keeps_the_oldest() -> R {
     assert_eq!(trend["unit"], json!("u-beta"), "{trend}");
     Ok(())
 }
+
+/// The trend reads a received value's unit as rederive and the rules do: the unit a reviewer
+/// corrected it to, not the code its source sent. Bounds sent for the old unit are not drawn on the
+/// corrected value; bounds typed for the corrected unit are.
+#[tokio::test]
+async fn the_trend_reads_a_reviewed_unit_over_the_code_sent() -> R {
+    let a = app().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let sent = json!({
+        "resourceType": "Observation", "id": "synthetic-glucose", "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+        "valueQuantity": {"value": 5.5, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"},
+    });
+    for (day, low, high, basis) in [
+        (
+            10,
+            "70",
+            "100",
+            ownhealth_normalize::read_basis(ownhealth_normalize::BoundsSource::Received, Some("mg/dL"), "en"),
+        ),
+        (
+            11,
+            "3.9",
+            "5.5",
+            ownhealth_normalize::read_basis(ownhealth_normalize::BoundsSource::Typed, Some("mmol/L"), "en"),
+        ),
+    ] {
+        let sent = sent.clone();
+        cited_row(
+            &mut tx,
+            &a,
+            Some("lab_report"),
+            "LabA",
+            "fhir_import",
+            &format!("LabA · 2026-03-{day}"),
+            "indice_q@laba",
+            day,
+            |o| {
+                o.category = "laboratory".into();
+                o.printed_value = "5.5".into();
+                o.value_num = "5.5".parse().ok();
+                o.printed_unit = Some("mmol/L".into());
+                o.unit_ucum = Some("mmol/L".into());
+                o.value_canonical = None;
+                o.unit_canonical = None;
+                o.loinc = None;
+                o.ref_low = low.parse().ok();
+                o.ref_high = high.parse().ok();
+                o.ref_basis = Some(basis);
+                o.interpretation = None;
+                o.fhir = Some(ownhealth_core::fhir::Received::new(sent));
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    let (s, trend) = get(&a, "alex", "/profiles/alex/trend?window=all&lang=en&code=indice_q@laba").await?;
+    assert_eq!(s, StatusCode::OK, "{trend}");
+    let points = trend["points"].as_array().cloned().unwrap_or_default();
+    assert_eq!(points.len(), 2, "{trend}");
+    let bounds = |p: &Value| (p["ref_low"].clone(), p["ref_high"].clone());
+    assert_eq!(
+        bounds(&points[0]),
+        (Value::Null, Value::Null),
+        "bounds sent in mg/dL drawn on a value corrected to mmol/L: {trend}"
+    );
+    assert_ne!(
+        bounds(&points[1]).0,
+        Value::Null,
+        "bounds typed in the corrected unit hidden: {trend}"
+    );
+    Ok(())
+}

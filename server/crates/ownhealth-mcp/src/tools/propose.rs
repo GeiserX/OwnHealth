@@ -1236,7 +1236,7 @@ pub async fn accept_proposal(
                 // judged again as it is stored, as every other writer and rederive judge it
                 let timing = ownhealth_core::observations::EffectiveTiming::unspecified(obs.effective_at);
                 let none = ownhealth_core::observations::Edited::default();
-                let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, false, &none).await?;
+                let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, None, &none).await?;
                 let bbox: Option<[f64; 4]> = row
                     .get("bbox")
                     .filter(|b| crate::envelope::truthy(b))
