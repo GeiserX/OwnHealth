@@ -1181,6 +1181,109 @@ async fn test_a_held_fhir_resource_shows_only_with_its_scope_and_read_sensitive(
     Ok(())
 }
 
+/// #328 review round 4: a relative an export marked restricted (the generic restriction, no category
+/// label) is as sensitive in review as a labelled one. A `FamilyMemberHistory` a file import held
+/// unmapped shows its resource only with read:sensitive, a held relative (`member`) that carries the
+/// restriction does too, and its document counts as sensitive (`oh_held_is_sensitive`). The same
+/// relative without the restriction shows with read:records alone.
+#[tokio::test]
+async fn test_a_restricted_relative_held_in_review_needs_read_sensitive() -> R {
+    use ownhealth_core::family;
+    let a = app().await?;
+    let relative = |restricted: bool| {
+        let mut r = json!({"resourceType": "FamilyMemberHistory", "status": "completed",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "XGRFTH"}]},
+            "name": "Synthetic relative"});
+        if restricted {
+            family::mark_restricted(&mut r);
+            // our tag alone: no HL7 confidentiality code, no category label
+            r["meta"]["security"] = json!([]);
+        }
+        r
+    };
+    let held_resource = |resource: Value| {
+        json!({"projection": null, "note": "relationship not mapped", "resource_type": "FamilyMemberHistory",
+               "json_pointer": "/entry/1/resource", "src": {"import_ref": "familia#1"}, "resource": resource})
+    };
+    let held_member = |restricted: bool| json!({"projection": null, "member": {"relationship": "PGRFTH", "sensitivity": [], "restricted": restricted}});
+    let mut ids = Vec::new();
+    let mut docs = Vec::new();
+    for (name, payload) in [
+        ("restricted.json", held_resource(relative(true))),
+        ("plain.json", held_resource(relative(false))),
+        ("restricted-member.json", held_member(true)),
+        ("plain-member.json", held_member(false)),
+    ] {
+        let doc = carmen_document(&a, name, json!({})).await?;
+        let id = item(&a, "carmen", "fhir_unmapped", Some(payload), json!({})).await?;
+        sqlx::query("update review_item set document_id = $1 where id = $2")
+            .bind(doc)
+            .bind(id)
+            .execute(&a.rt.pool)
+            .await?;
+        ids.push(id);
+        docs.push(doc);
+    }
+    let shown = |grant: &'static [&'static str]| {
+        let a = &a;
+        let ids = ids.clone();
+        async move {
+            alex_on_carmen(a, grant).await?;
+            let (s, queue) = a.get("alex", "/review?profile=carmen").await?;
+            assert_eq!(s, StatusCode::OK, "{queue}");
+            let mut listed = Vec::new();
+            for (i, id) in ids.iter().enumerate() {
+                let in_list = queue["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|item| item["id"] == json!(id));
+                let one = a.get("alex", &format!("/review/{id}")).await?.0;
+                assert_eq!(
+                    in_list,
+                    one == StatusCode::OK,
+                    "{grant:?}: list and item disagree on {i}"
+                );
+                if in_list {
+                    listed.push(i);
+                }
+            }
+            anyhow::Ok(listed)
+        }
+    };
+    assert_eq!(
+        shown(&["read:summary", "read:records"]).await?,
+        [1, 3],
+        "a restricted relative held in review showed without read:sensitive"
+    );
+    assert_eq!(
+        shown(&["read:summary", "read:records", "read:sensitive"]).await?,
+        [0, 1, 2, 3],
+        "control: read:sensitive shows every one"
+    );
+    // the document of a held restricted relative is sensitive; the plain one's is not
+    let sensitive = |doc: Uuid| {
+        let pool = a.rt.pool.clone();
+        async move {
+            anyhow::Ok(
+                sqlx::query_scalar::<_, bool>("select oh_document_is_sensitive($1)")
+                    .bind(doc)
+                    .fetch_one(&pool)
+                    .await?,
+            )
+        }
+    };
+    assert!(
+        sensitive(docs[2]).await?,
+        "the document of a restricted held relative is not sensitive"
+    );
+    assert!(
+        !sensitive(docs[3]).await?,
+        "control: the plain held relative's document"
+    );
+    Ok(())
+}
+
 /// CR-REVIEWPAGE: a page holds only items the reader may see. With 450 older held activity values a
 /// labs-only reviewer may not see and one newer lab value they may, the first page shows the lab value
 /// and `open` counts it. 450 is more than two read batches (review_shown::SCAN_BATCH, 200), so the lab
@@ -2139,13 +2242,24 @@ async fn staged_upload_approval_waits_for_profile_deletion_before_locking_the_it
             kind: MCP_CHANGE_KIND.into(),
             ref_table: Some(import_transfer::REF_TABLE.into()),
             ref_id: Some(Uuid::new_v4()),
-            payload: json!({"draft": {}}),
+            // an upload Alex may approve: one nobody sees answers 404 before any lock
+            payload: json!({
+                "draft": {"record_kind": "document", "op": "add", "fields": {"filename": "synthetic.pdf"}},
+                "category": "read:records",
+                "sensitive": false,
+                "manage": false,
+                "checks": [],
+                "previous_fields": {},
+            }),
             ..ReviewItemIn::default()
         },
     )
     .await?;
     setup.commit().await?;
     let mut deleting = a.rt.pool.begin().await?;
+    // the delete's own order: the household's history head, then the profile, as
+    // `household::delete_profile` takes them (#305 review round 6)
+    ownhealth_core::family::shared::lock_history_of_profile(&mut deleting, pid).await?;
     let blocker: i32 = sqlx::query_scalar("select pg_backend_pid() from profile where id = $1 for update")
         .bind(pid)
         .fetch_one(&mut *deleting)
@@ -2167,5 +2281,204 @@ async fn staged_upload_approval_waits_for_profile_deletion_before_locking_the_it
     deleted?;
     let (status, body) = approved?;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    Ok(())
+}
+
+/// A shared relative Alex's caregiver grant on Carmen reads only when `sensitive` is false: an
+/// ancestor written by a person, manually linked to Carmen, with a free-text condition.
+async fn carmen_relative(a: &App, sensitive: bool) -> anyhow::Result<Uuid> {
+    use ownhealth_core::family::{FamilyCondition, MemberIn, ancestors};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let mut m = MemberIn::new(a.family.profile("carmen"), "MGRMTH");
+    m.display_name = Some("Synthetic grandmother".into());
+    m.deceased = true;
+    m.conditions.push(FamilyCondition {
+        kind: "other".into(),
+        text: Some("synthetic private wording".into()),
+        ..FamilyCondition::default()
+    });
+    if sensitive {
+        m.sensitivity = vec!["mental_health".into()];
+    }
+    let mut c = a.conn().await?;
+    let user = a.family.user("alex");
+    let made = ancestors::create(
+        &mut c,
+        &m,
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        "person",
+        Some(user),
+    )
+    .await?;
+    Ok(
+        sqlx::query_scalar("select ancestor_id from family_member where id = $1")
+            .bind(made.id)
+            .fetch_one(&mut *c)
+            .await?,
+    )
+}
+
+/// A conflict about a shared relative shows only to who sees the relative: a reader without
+/// read:sensitive is not listed it, does not count it, gets 404 on its detail and its dismiss, and the
+/// item that does show carries no field key, which may hold a condition's own words (#305 review
+/// round 2, finding 2).
+#[tokio::test]
+async fn test_a_family_conflict_shows_only_to_who_sees_its_relative() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &["read:records", "read:summary"]).await?;
+    let mut ids = Vec::new();
+    for sensitive in [true, false] {
+        let ancestor = carmen_relative(&a, sensitive).await?;
+        let payload = json!({"ancestor_id": ancestor, "fields": ["condition:text:synthetic private wording"],
+                             "digest_seen": Uuid::new_v4()});
+        ids.push(
+            item(
+                &a,
+                "carmen",
+                ownhealth_core::family::intake::CONFLICT,
+                Some(payload),
+                json!({}),
+            )
+            .await?,
+        );
+    }
+    let (hidden, shown) = (ids[0], ids[1]);
+    let (s, listed) = a.get("alex", "/review?profile=carmen").await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    let text = listed.to_string();
+    assert!(text.contains(&shown.to_string()), "positive control: {listed}");
+    assert!(!text.contains(&hidden.to_string()), "{listed}");
+    assert!(!text.contains("private wording"), "a field key leaks: {listed}");
+    assert_eq!(listed["open"], json!(1), "{listed}");
+    let (s, v) = a.get("alex", &format!("/review/{hidden}")).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, v) = a.post("alex", &format!("/review/{hidden}/dismiss"), None).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(status_of(&a, hidden).await?, "open");
+    let (s, v) = a.get("alex", &format!("/review/{shown}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["payload"].get("fields").is_none(), "{v}");
+    let (s, me) = a.get("alex", "/me").await?;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(me["review_open"], json!(1), "the count holds the hidden conflict: {me}");
+    Ok(())
+}
+
+/// A caller with a grant on the profile but no right to review there gets the answer a missing item
+/// gets for a family item hidden from them, and 403 only for one they would see (#305 review round 2,
+/// finding 8).
+#[tokio::test]
+async fn test_a_hidden_family_item_answers_as_a_missing_one_whatever_the_role() -> R {
+    let a = app().await?;
+    // Sam views Alex's profile only: no review role, no read:sensitive
+    let ancestor = {
+        use ownhealth_core::family::{MemberIn, ancestors};
+        use ownhealth_core::provenance::{SrcIn, SrcRef};
+        let mut m = MemberIn::new(a.family.profile("alex"), "MGRMTH");
+        m.display_name = Some("Synthetic grandmother".into());
+        m.deceased = true;
+        m.sensitivity = vec!["mental_health".into()];
+        let mut c = a.conn().await?;
+        let user = a.family.user("alex");
+        let made = ancestors::create(
+            &mut c,
+            &m,
+            &SrcRef::New(SrcIn::manual(Some(user))),
+            "person",
+            Some(user),
+        )
+        .await?;
+        sqlx::query_scalar::<_, Uuid>("select ancestor_id from family_member where id = $1")
+            .bind(made.id)
+            .fetch_one(&mut *c)
+            .await?
+    };
+    let payload = json!({"ancestor_id": ancestor, "fields": [], "digest_seen": Uuid::new_v4()});
+    let hidden = item(
+        &a,
+        "alex",
+        ownhealth_core::family::intake::CONFLICT,
+        Some(payload),
+        json!({}),
+    )
+    .await?;
+    let missing = Uuid::new_v4();
+    for path in ["", "/family-preview"] {
+        let (s, v) = a.get("sam", &format!("/review/{hidden}{path}")).await?;
+        let (s_missing, v_missing) = a.get("sam", &format!("/review/{missing}{path}")).await?;
+        assert_eq!((s, &v), (s_missing, &v_missing), "{path}");
+    }
+    let (s, v) = a
+        .post("sam", &format!("/review/{hidden}/accept"), Some(json!({})))
+        .await?;
+    let (s_missing, v_missing) = a
+        .post("sam", &format!("/review/{missing}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!((s, v), (s_missing, v_missing));
+    Ok(())
+}
+
+/// A relative a FHIR file holds on the local path (its patient does not match the profile) shows only
+/// while its file shows: another entry that makes the file sensitive hides it from a reader without
+/// read:sensitive, though the relative itself carries no tag (#305 review round 2, finding 2).
+#[tokio::test]
+async fn test_a_held_relative_from_a_sensitive_file_stays_closed_without_read_sensitive() -> R {
+    use ownhealth_core::documents::{NewDocument, create_document};
+    let a = app().await?;
+    alex_on_carmen(&a, &["read:summary", "read:records"]).await?;
+    let carmen = a.family.profile("carmen");
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": "synthetic-held", "entry": [
+        {"resource": {"resourceType": "Patient", "id": "subject", "name": [{"text": "Someone Unrelated"}],
+                      "birthDate": "1971-03-04"}},
+        {"resource": {"resourceType": "Condition", "id": "c1",
+            "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIV"}]},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "86406008"}]},
+            "subject": {"reference": "Patient/subject"}}},
+        {"resource": {"resourceType": "FamilyMemberHistory", "id": "r1", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Synthetic Relative", "deceasedDate": "1951",
+            "relationship": {"coding": [{"system": ownhealth_core::family::ROLE_CODE, "code": "GGRFTH"}]}}},
+    ]});
+    let data = serde_json::to_vec(&bundle)?;
+    let mut c = a.conn().await?;
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(carmen), &data)?;
+    let doc = create_document(
+        &mut c,
+        &NewDocument {
+            filename: Some("relatives.json"),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(carmen),
+                &sha,
+                "application/fhir+json",
+                data.len() as i64,
+            )
+        },
+    )
+    .await?
+    .id;
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_structured::fhir::import_fhir(&mut c, &a.rt.blobs, doc).await?;
+    let held: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'fhir_unmapped'
+         and payload->>'projection' = 'family_member'",
+    )
+    .bind(doc)
+    .fetch_one(&mut *c)
+    .await?;
+    drop(c);
+    let (s, listed) = a.get("alex", "/review?profile=carmen").await?;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    assert!(!listed.to_string().contains(&held.to_string()), "{listed}");
+    assert!(!listed.to_string().contains("Synthetic Relative"), "{listed}");
+    assert_eq!(
+        a.get("alex", &format!("/review/{held}")).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    // positive control: with read:sensitive the held relative shows
+    alex_on_carmen(&a, &["read:summary", "read:records", "read:sensitive"]).await?;
+    let (_, listed) = a.get("alex", "/review?profile=carmen").await?;
+    assert!(listed.to_string().contains(&held.to_string()), "{listed}");
     Ok(())
 }

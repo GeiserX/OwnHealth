@@ -666,10 +666,17 @@ pub async fn set_identity(
         ..new.clone()
     };
     let before: Option<Identity> =
-        sqlx::query_as("select display_name, birth_date, sex_at_birth, country from profile where id = $1 for update")
-            .bind(profile_id)
-            .fetch_optional(&mut *conn)
-            .await?;
+        if ownhealth_core::access::lock_profile(&mut *conn, profile_id, ownhealth_core::access::ProfileLock::Update)
+            .await?
+            .is_some()
+        {
+            sqlx::query_as("select display_name, birth_date, sex_at_birth, country from profile where id = $1")
+                .bind(profile_id)
+                .fetch_optional(&mut *conn)
+                .await?
+        } else {
+            None
+        };
     let Some(before) = before else {
         return Err(AuthError::refused("unknown", "No such profile."));
     };
@@ -919,6 +926,10 @@ impl Deleted {
 /// The audit log keeps its events (ids only, no payloads). Tokens drop the profile; a token left with
 /// no profile is deleted.
 pub async fn delete_profile(conn: &mut PgConnection, profile_id: Uuid) -> AuthResult<Deleted> {
+    // The delete removes the profile's shared links, placements and publications, and each of those
+    // writes advances the household's history head (#305 review round 6), so the head comes first,
+    // before the profile and its links.
+    ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
     let ancestors = ownhealth_core::family::ancestors::lock_profile_links_for_delete(&mut *conn, profile_id).await?;
     let candidates = profile_blobs(&mut *conn, profile_id).await?;
     // The credentials the profile's inboxes keep (a mailbox password, a Nightscout token) and the PDF

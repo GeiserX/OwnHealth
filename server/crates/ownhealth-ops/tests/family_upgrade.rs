@@ -292,3 +292,127 @@ async fn a_relative_imported_before_the_upgrade_stays_local_and_matches_later_co
     assert_eq!(shared(&mut tx).await?, (0, 0, 0), "nothing became shared");
     Ok(())
 }
+
+/// A shared relative written before 1394 with two conditions coded X and a third whose own code is
+/// the literal `X#2` keeps all three after the backfill turns its revision into authored values: the
+/// second X's unit never takes the third's slot (#305 review, finding 12).
+#[tokio::test]
+async fn a_shared_relative_keeps_every_condition_through_the_1394_backfill() -> anyhow::Result<()> {
+    use ownhealth_core::family::{resolve::Unit, shared};
+    use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
+    use serde_json::json;
+
+    let db = TestDb::empty().await?;
+    let all = embedded()?;
+    let old: Vec<_> = all.iter().filter(|m| m.version < 1394).cloned().collect();
+    migrate(&db.pool, &old).await?;
+    let mut c = db.pool.acquire().await?;
+    let demo = create_rivera_family(&mut c, "Synthetic slot family").await?;
+    let alex = demo.profile("alex");
+    let src = ensure_src(&mut c, &SrcRef::New(SrcIn::manual(None)), Some(alex)).await?;
+    let ancestor: Uuid =
+        sqlx::query_scalar("insert into family_ancestor (household_id, created_by) values ($1, $2) returning id")
+            .bind(demo.household_id)
+            .bind(demo.user("alex"))
+            .fetch_one(&mut *c)
+            .await?;
+    let condition = |text: &str, code: &str| json!({"kind": "cancer", "text": text, "code_system": "synthetic", "code": code, "onset_approx": false});
+    let facts = json!({
+        "display_name": "Synthetic grandmother",
+        "conditions": [condition("first", "X"), condition("second", "X"), condition("third", "X#2")],
+        "sensitivity": [],
+    });
+    let revision: Uuid = sqlx::query_scalar(
+        "insert into family_ancestor_revision (ancestor_id, facts, changed_by, src_id) values ($1, $2, $3, $4)
+         returning id",
+    )
+    .bind(ancestor)
+    .bind(&facts)
+    .bind(demo.user("alex"))
+    .bind(&src)
+    .fetch_one(&mut *c)
+    .await?;
+    sqlx::query("update family_ancestor set revision_id = $1 where id = $2")
+        .bind(revision)
+        .bind(ancestor)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query(
+        "insert into family_member (profile_id, relationship, deceased, src_id, ancestor_id, fhir)
+         values ($1, 'MGRMTH', true, $2, $3, $4)",
+    )
+    .bind(alex)
+    .bind(&src)
+    .bind(ancestor)
+    .bind(json!({"resourceType": "FamilyMemberHistory", "status": "completed"}))
+    .execute(&mut *c)
+    .await?;
+    drop(c);
+
+    migrate(&db.pool, &all).await?;
+    let mut c = db.pool.acquire().await?;
+    let mut resolved = shared::current(&mut c, &[ancestor]).await?;
+    let (now, _) = resolved.remove(&ancestor).expect("the shared relative");
+    let mut texts: Vec<String> = now
+        .facts
+        .iter()
+        .filter(|(u, _)| matches!(u, Unit::Condition(_)))
+        .filter_map(|(_, v)| v.get("text").and_then(serde_json::Value::as_str).map(String::from))
+        .collect();
+    texts.sort();
+    assert_eq!(texts, ["first", "second", "third"], "{:?}", now.facts);
+    Ok(())
+}
+
+/// The backfill's `oh_condition_slot` and the resolver's `condition_slot` give one string for every
+/// condition, and two different (system, code) tuples never share a slot, even when a `|`, `#` or `\`
+/// sits inside a part (#305 review round 2, finding 14).
+#[tokio::test]
+async fn the_backfill_and_the_resolver_give_each_condition_one_slot() -> anyhow::Result<()> {
+    use ownhealth_core::family::FamilyCondition;
+    use ownhealth_core::family::resolve::condition_slot;
+
+    let db = TestDb::empty().await?;
+    migrate(&db.pool, &embedded()?).await?;
+    let coded = |system: &str, code: &str| FamilyCondition {
+        kind: "cancer".into(),
+        code_system: Some(system.into()),
+        code: Some(code.into()),
+        ..FamilyCondition::default()
+    };
+    let text = |text: &str| FamilyCondition {
+        kind: "other".into(),
+        text: Some(text.into()),
+        ..FamilyCondition::default()
+    };
+    let cases = [
+        coded("a|b", "c"),
+        coded("a", "b|c"),
+        coded("x", "X#2"),
+        coded("x\\", "|y"),
+        coded("x", "\\|y"),
+        text("  Breast\u{a0}\u{2003}CANCER\t"),
+        text("Cáncer De  Mama"),
+        text("a|b#2"),
+        text("\u{3000}\u{85}"),
+        FamilyCondition {
+            kind: "stroke".into(),
+            ..FamilyCondition::default()
+        },
+    ];
+    let mut c = db.pool.acquire().await?;
+    let mut slots = Vec::new();
+    for case in &cases {
+        let sql: String = sqlx::query_scalar("select oh_condition_slot($1)")
+            .bind(serde_json::to_value(case)?)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(sql, condition_slot(case), "{case:?}");
+        slots.push(sql);
+    }
+    assert_ne!(slots[0], slots[1], "(a|b, c) and (a, b|c) are different conditions");
+    assert_ne!(slots[3], slots[4], "(x\\, |y) and (x, \\|y) are different conditions");
+    assert_eq!(slots[5], "text:breast cancer");
+    assert_eq!(slots[8], "kind:other", "white space alone is no text");
+    Ok(())
+}

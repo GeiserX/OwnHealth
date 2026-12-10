@@ -112,6 +112,13 @@ create table family_history_head (
 );
 alter table family_ancestor add column created_in bigint not null check (created_in >= 0);
 
+-- When the manual revision writers stopped (section 8). A timestamp read before it reads the
+-- retained revisions.
+create table family_history_cutover (
+  only_row boolean primary key default true check (only_row),
+  at       timestamptz not null
+);
+
 -- 1. Each interval when a document was active on a profile.
 create table family_document_placement (
   document_id  uuid not null,
@@ -154,6 +161,8 @@ create table family_source_observation (
   version_key     bytea not null check (octet_length(version_key) = 32),
   received        jsonb not null,
   facts           jsonb not null,     -- typed AncestorFacts
+  relationship    text not null,      -- the role code relative to the file's patient
+  deceased        boolean not null,   -- only a deceased tagged relative takes the shared route
   tagged_ancestor text,               -- code of the urn:ownhealth:shared-ancestor tag, a proposal only
   unique (document_id, entry_locator),
   unique (id, document_id),
@@ -204,6 +213,7 @@ create table family_publication (
   profile_id     uuid not null,
   ancestor_id    uuid not null,
   version_key    bytea not null,
+  src_id         text not null references src on delete cascade, -- the file citation of this acceptance
   accepted_by    uuid references app_user on delete set null,   -- account, if retained
   accepted_at    timestamptz not null,
   accepted_in    bigint not null check (accepted_in > 0),
@@ -245,7 +255,8 @@ create index on family_authored_change (ancestor_id, seq);
 -- 7. The profile's endpoint stays the existing family_member row.
 alter table family_member
   add column link_kind text check (link_kind in ('manual', 'file')),
-  add column unlinked_at timestamptz;
+  add column unlinked_at timestamptz,
+  add column linked_in bigint check (linked_in >= 0);
 ```
 
 The write guards enforce these rules.
@@ -253,17 +264,18 @@ The write guards enforce these rules.
 - Observations and acceptance ranks reject updates. Publications and authored changes allow only the declared foreign keys to set attribution columns from a value to null on deletion. Those columns are `accepted_by` and `review_item_id` on a publication. On an authored change, they are `actor_id`, `review_item_id`, `src_id`, and `source_member_id`. The trigger checks that the referenced row is being deleted and every other column is unchanged. These four tables allow deletion through their parent cascades.
 - A placement closes once with `closed_in`, `closed_at`, and `close_reason`. Its `opened_by` foreign key can set that column to null on account deletion. All other columns stay fixed.
 - A publication uses its observation's `version_key`. Insert it on an open placement with `accepted_in >= opened_in`. A deferred constraint trigger also requires a current `family_member` endpoint for its `(profile_id, ancestor_id)` when the publication is inserted. A foreign key cannot target the partial unique index on `family_member`.
+- `linked_in` is the history version at which a link began: an insert of a new link advances the household head and takes its version, and a new version of the same link keeps the version of the row it supersedes. Links that exist at the migration get version 0. A link is set exactly when `ancestor_id` is.
 - The migration extends the `family_member_lifecycle` guard (today `oh_clinical_lifecycle_guard()`) so an explicit unlink may set `unlinked_at` when it retracts the endpoint. The migration backfill uses the order in section 8.
 
 At receipt, freeze both the source version and the content hash. For a FHIR stream, use a nonempty `meta.versionId` as the opaque `source_version`. Treat a missing version id as null. For FHIR, the content hash excludes `meta.versionId`, `meta.lastUpdated`, and `meta.source`. It includes `meta.tag` and `meta.security`.
 
-Compute `version_key` as an HMAC-SHA-256 of a canonical encoding of `(Support, source_version, content_sha256)`. Derive the HMAC key from the household key-encryption key with a purpose specific to family version ranks and the household id. For standalone support, use `standalone_id` and a null source version.
+Compute `version_key` as an HMAC-SHA-256 of a canonical encoding of `(Support, source_version, content_sha256)`. The deployment has one key-encryption key, not one per household, so derive the HMAC key from it with HKDF and the info `ownhealth family version rank v1` followed by the household id. A deployment without a key-encryption key (tests, plain blob layout) uses a fixed key with the same info, so keys stay stable but are not secret there. For standalone support, use `standalone_id` and a null source version.
 
 Say a stream sends version 1 with content A, version 2 with B, and version 3 with A. Version 3 gets a new key at receipt and a new rank on approval. A replay of version 1 keeps its key and rank. An id reused with changed content has a new key and follows the rules for a new version. The resolver never sorts the source ids. With no source version, identical content has one key. A person can make a manual correction when the file gives no way to identify a reversion.
 
 The first publication inserts the rank in the same transaction. The unique key makes concurrent acceptances of the same version use one rank. On conflict, reuse the existing rank. The rank row stores the fingerprint and rank for the life of the household. Profile deletion can remove observations and publications while the rank remains available to other profiles.
 
-The `born` and `death` units each hold the date, its precision and the derived year as one value. A date and its precision can then never mix from two sources. A condition's unit is `condition:<slot>`. The slot is `system|code` for a coded condition and `text:<normalised text>` otherwise. A rename of an uncoded condition sets a new display on the same slot, so the rename cannot create a second condition.
+The `born` unit holds the date, its precision and the derived year as one value. The `death` unit holds the date, its precision and the age at death as one value. A date and its precision can then never mix from two sources. A condition's unit is `condition:<slot>`. The slot is `system|code` for a coded condition and `text:<normalised text>` otherwise. A relative can hold two conditions in one slot (two cancers under the catalog's one code): the later ones get the slots `<slot>#2`, `<slot>#3` in entry order. A rename of an uncoded condition sets a new display on the same slot, so the rename cannot create a second condition.
 
 ### 5.3 Eligibility
 
@@ -312,15 +324,17 @@ The current view checks the open placement against the live `document` row. The 
 
 A transaction that creates an ancestor, opens or closes placements, publishes, or writes authored changes locks its household's `family_history_head` row before other write locks. Create the row at version 0 if absent. Increment the version once when the transaction writes any of these changes and use it for all those rows. Keep the row lock until the outer transaction commits. A rollback leaves the head and the inputs unchanged. After taking the write locks, read `clock_timestamp()` once and pass it as the audit time for the operation. The history predicates use the history version.
 
-A read captures the household head and loads the inputs in the same `REPEATABLE READ` snapshot. A household with no head reads as version 0. Return the version in a server-issued token scoped to the household. An as-of read reuses that token. A transaction that has started but has yet to commit is absent from the captured state.
+A read captures the household head and loads the inputs in the same `REPEATABLE READ` snapshot. A household with no head reads as version 0. Every read that pairs links with resolved facts (the family list, the inputs of `shared::load`, a single relative's hydration and the MCP family readers) goes through one helper, `shared::Snapshot`. Outside a transaction it opens its own `REPEATABLE READ` transaction, and inside a `REPEATABLE READ` or `SERIALIZABLE` one it uses the caller's snapshot. Inside a `READ COMMITTED` transaction it reads the household heads before and after its statements and reads again when they moved, because every history write advances the head in its own transaction. It takes no lock, so it fits any lock order. Return the version in a server-issued token scoped to the household. An as-of read reuses that token. A transaction that has started but has yet to commit is absent from the captured state.
 
-Current callers can keep reading the latest state. After cutover, callers pass the history token to read earlier shared facts, including on later MCP pages. An explicit post-cutover timestamp without a token returns an unsupported-cutoff error for shared facts. Existing time-based reads of local data and pre-cutover shared history still use their timestamp cutoff.
+Current callers can keep reading the latest state. After cutover, callers pass the history token to read earlier shared facts, including on later MCP pages. An explicit post-cutover timestamp without a token reads no shared facts: the shared relative is left out of that read, never shown with facts from another time. The rules reports pass the end of a day as their cutoff, so a report for a past day after the cutover lists only local relatives; a report for today reads the current state. Existing time-based reads of local data and pre-cutover shared history still use their timestamp cutoff.
 
 `family_eligible_publication_at(household, cutoff_version)` selects `pl.opened_in <= cutoff_version`, `pl.closed_in is null or cutoff_version < pl.closed_in`, and `p.accepted_in <= cutoff_version`. It uses the placement interval as the historical active assignment. It omits both current `document` status and profile predicates. The resolver includes ancestors with `created_in <= cutoff_version` and authored changes with `recorded_in <= cutoff_version`. History covers retained rows. A hard purge removes its data from as-of reads as well.
 
-Shared reads require a visible link and the caller's own `read:records` grant. `family::relative_visible` also requires `read:sensitive` for a sensitive ancestor. Emergency access still excludes shared relatives. For shared endpoints, `family_member_access` takes availability from `family_link_visible` and sensitivity from `family_ancestor_sensitive`. The family list, note link validation and redaction, exports, and MCP use that same decision. The editor and shared attachment checks also join through the visible link. Profile document citations still require the caller's own file access.
+Shared reads require a visible link and the caller's own `read:records` grant, and `read:sensitive` for a sensitive ancestor. A shared relative's sensitivity is the ancestor's, from its inputs, so a relative is sensitive with no label of its own when a file behind it is sensitive. Emergency access still excludes shared relatives. For shared endpoints, `family_member_access` takes availability from `family_link_visible` and sensitivity from `family_ancestor_sensitive`.
 
-As-of reads require access through a current visible link and sensitive access if either the current or the as-of inputs are sensitive. In both cases the document sensitivity rule evaluates the retained files at read time.
+Every reader outside the family module goes through one gate, `family::gate`: the HTTP family routes, note link validation and redaction, the review list, detail and preview, MCP, the rules reports and exports. Its checks read the full sensitivity (`Member::is_sensitive`), never the labels alone. A relative the caller may not see and a relative that does not exist give the same answer. A change needs the caller's own read access to the relative, so a caregiver without `read:sensitive` cannot change a relative a sensitive file made sensitive. A source scan, `ownhealth-core/tests/family_gate_scan.rs`, fails the build when other code reads relatives or shared facts directly. The editor and shared attachment checks also join through the visible link. Profile document citations still require the caller's own file access: an MCP row for a shared relative stays while its link is visible, and only a citation of a file the caller cannot open is withheld.
+
+As-of reads require a link that is visible now and was visible at the captured version: `linked_in` at or before it, and for a file link an eligible publication at that version. They require sensitive access if either the current or the as-of inputs are sensitive. In both cases the document sensitivity rule evaluates the retained files at read time.
 
 ### 5.4 The resolver
 
@@ -385,13 +399,16 @@ If any of the four parts is missing, all four are null and the observation uses 
 
 The importer stores the observation first, then routes it:
 
+0. If the relative's patient is not this profile's person, the relative takes the v1.0.4 local path, where it waits for review. Each relative belongs to the Patient its own `patient.reference` names, and its stream uses that Patient's identifier. The bundle's identity check covers only a relative of the Patient it was read from; a relative of another Patient is checked on its own. A relative with no reference belongs to the bundle's Patient when it has only one. A reference that names no resource in the bundle may name a person the file left out, so that relative waits for review, in every file. An OwnHealth profile export never hits this: it writes every relative's `patient.reference` as the export's own Patient, never the reference of the file the relative came from. With several Patients, or with a reference to a resource that is not a Patient, the relative waits for review. The identity check must say "matched"; a person who moves or copies a file to a profile stands in for that check (`document.flags.placed_on`), for the bundle's Patient only. Another person's export uploaded to the wrong profile never feeds a shared ancestor.
 1. If the observation has a stream and the profile has an open binding for it, the binding selects an ancestor or keeps the relative local when `ancestor_id` is null.
 2. Else, if the resource is deceased and carries the shared-ancestor tag, it goes to the shared path. An ancestor id in the current household proposes that ancestor. For an unknown code, look up this household's prior publications with the same `tagged_ancestor`. One matching ancestor is a proposal. Several matches require a target choice. If nothing matches, create an ancestor. Serialize lookup and creation for the same unknown code in the household.
 3. Else, the v1.0.4 local path runs unchanged. If a shared ancestor of the household looks like the same person (deceased, same relationship class, a similar name), the importer adds an "adopt?" suggestion. It never adopts automatically.
 
+Two cases keep a tagged relative on the local path. A file whose relative v1.0.4 already imported on this profile (the v1.0.4 match finds the local relative) keeps importing there, so its later versions correct that relative as before; the person can adopt it. A bundle an assistant supplied for review (a reviewed ingest) holds every relative on the v1.0.4 review path. Only a FamilyMemberHistory the mapper accepts becomes an observation; an unmapped one waits in review as before.
+
 A standalone observation can follow the tagged route or be adopted. The publication names the observation, placement and ancestor directly. Create or check a `family_source_binding` only when the observation has a stream. For a standalone observation, replays use the observation and placement keys. A new placement on another profile needs its own decision.
 
-Give each original standalone observation a fresh `standalone_id` at receipt. OwnHealth can copy a known document within its household. Check read access to the original and write access to the destination. Reuse the standalone id only for an unchanged copy of the same source entry. The copy receives its own observation, locator, and publication. A copy of a copy keeps the same standalone id. The id survives deletion of the original because it has no foreign key to that observation. An independent import gets a fresh id. Equal facts, a tag, and a claimed copy id from the file establish no copy lineage.
+Give each original standalone observation a fresh `standalone_id` at receipt. OwnHealth can copy a known document within its household (`family::intake::copy_document`; no route or tool calls it yet). Check read access to the original and write access to the destination. Reuse the standalone id only for an unchanged copy of the same source entry. The copy receives its own observation, locator, and publication. A copy of a copy keeps the same standalone id. The id survives deletion of the original because it has no foreign key to that observation. An independent import gets a fresh id. Equal facts, a tag, and a claimed copy id from the file establish no copy lineage.
 
 ### 5.7 Operations
 
@@ -408,23 +425,24 @@ Give each original standalone observation a fresh `standalone_id` at receipt. Ow
 | Reject | closes the item | Nothing is published and no binding is made. |
 | Manual correction | authored `set` or `clear` for each changed unit, after a digest check | Holds through every file event |
 | Release a field | authored `release` | The file value shows again. |
-| Manual link or unlink | `family_member` endpoint | Visible or hidden on that profile, independent of files |
+| Manual link or unlink | `family_member` endpoint. A link to a profile whose file endpoint no file supports supersedes that endpoint with a manual one. | Visible or hidden on that profile, independent of files |
 | Move from Ana to Bruno | Close generation g and open g+1 on Bruno | Ana loses this placement's support. Bruno can publish automatically if his binding points to the same ancestor and the version passes the comparison. Otherwise a review item asks. |
 | Move back to Ana | Close g+1 and open g+2 on Ana | A prior publication can resume on Ana under the restoration rule below. The rows of g stay closed. |
 | Retract | `document.status = 'retracted'`, close the placement | The resolver falls back to the remaining support. A file-only link with no support disappears. |
 | Re-upload after retraction | New placement generation, with observations reused or new | A prior publication can resume under the restoration rule. New observations follow the import rules. |
 | Delete Carla's profile | Remove Carla's placements, publications, bindings and endpoints | Ana keeps her own publications and their ranks. The ancestor and its authored changes stay. |
 | File with two cards from two signers | two observations with their own streams | Each card matches only its own stream. |
-| Adopt a local relative | One transaction adds or selects the ancestor, adds the endpoint, and supersedes the local row. For a file, publish its observation and bind its stream if present. | The local history stays. A manual local relative becomes an authored baseline. |
-| Keep local | Binding with `ancestor_id` null for a stream. A local decision on the review item for a standalone observation. | A stream stays local on this profile. For a standalone observation, the decision applies to that placement. |
+| Adopt a local relative | One transaction adds or selects the ancestor, adds the endpoint, and supersedes the local row. The local row's parent edges and profile documents move to the endpoint, as in a promotion. For a file, publish its observation and bind its stream if present. Adopting into an existing ancestor follows the link approval of section 6: a preview, its digest, and the approval check: the ancestor shows to the approver, and a file that would change it, or change who may read it, needs one of its editors. | The local history stays. A manual local relative becomes an authored baseline. |
+| Keep local | Retire a binding to an ancestor, then a binding with `ancestor_id` null for a stream. A local decision on the review item for a standalone observation. | A stream stays local on this profile, its next file too. For a standalone observation, the decision applies to that placement. |
+| Move with no re-import (a SMART Health Card) | Each observation that fed an ancestor or waits in a `family_link` or `family_change` item routes again on the new profile. One the new profile keeps local adds the local relative there. One the new profile has no binding for gets a `family_link` item naming the ancestors it fed or was offered. Each candidate carries every field of the frozen observation. | A pending decision is asked again on the new profile, never dropped. |
 
-For writes that advance history, lock the household head first. Then lock the affected profile and document rows as needed before the household's unknown tag keys and the `family_ancestor` rows. Lock rows of each type in id order. A move and an approval on the same file run in sequence. The second sees the first one's result.
+For writes that advance history, lock the household head first. Every write that changes what a read of the history sees advances the head: a link or unlink, a placement opened or closed, a publication, an authored change, and the delete of any of them, a profile delete included. A trigger on those tables advances it, so no writer can skip it, and a writer that locked a profile first fails the debug-build order check. A read inside a read committed transaction compares the heads before and after its statements and reads again when they moved. A document's sensitivity is not part of the history: each read that shows a relative reads it again after the facts and keeps the union. A move or a retraction takes it first when the file has placements. A file with none takes no head: a first import can add placements before the move holds the profile, so the move checks again under the document lock, and when the file has placements by then it rolls back and starts over with the head first. A file that never fed a relative never waits on the household's family writes. Then lock the affected profile rows in the strongest mode the write needs (a family approval and a move of a file that imports relatives take `FOR NO KEY UPDATE`, never a shared lock they upgrade later) and the document rows before the household's unknown tag keys and the `family_ancestor` rows. Lock rows of each type in id order. A move and an approval on the same file run in sequence. The second sees the first one's result. The outer entry points take the head before any other lock: the REST move, the PDF assignment, review acceptance, the SMART and Blue Button pulls, a manual link, and the FHIR import. Review acceptance checks the caller's right to the item before it takes the head, for every kind, so a caller without access gets the answer an unknown id gets with no wait. The lock takes the proof that check returns. The FHIR import reads and parses the file before it takes any lock, then checks under the locks that the document still holds the same bytes on the same profile.
 
-Under those locks, resolve the existing ancestor before and after adding the proposed publication. Use the rank that the publication would commit with. A new rank commits only with its first publication. Publish automatically only if the field values, conflict values, and withheld values stay the same. Changes to citations are allowed. Check the proposed publications together when an operation publishes several to the same ancestor. If the check requires facts from a file the actor cannot open, send the item to review. Matching version keys can establish that a publication only adds a citation without opening another file.
+Under those locks, resolve the existing ancestor before and after adding the proposed publication. Use the rank that the publication would commit with. A new rank commits only with its first publication. Publish automatically only if the field values, conflict values, withheld values and the ancestor's sensitivity stay the same. The importer writes the file's sensitivity before any of its relatives routes, so the comparison reads the whole file. Changes to citations are allowed. Check the proposed publications together when an operation publishes several to the same ancestor. If the check requires facts from a file the actor cannot open, send the item to review. Matching version keys can establish that a publication only adds a citation without opening another file.
 
-Restoration reuses the same observation on the same profile and ancestor as a prior publication. For a stream, the profile must still bind it to that ancestor. For a standalone observation, use the prior accepted target. Restoration uses the existing rank and requires live file and profile access. It passes the same before/after check as automatic publication: if the resolved facts, conflicts or withheld values would change, it opens a review item instead of resuming. Any other target or profile follows the new placement rules.
+Restoration reuses the same observation on the same profile and ancestor as a prior publication. An approval that restores an ancestor nobody holds any more (no profile sees it) needs no editor only when it publishes the same version this profile published to that ancestor before and writes no authored change, so every retained authored choice stays. For a stream, the profile must still bind it to that ancestor. For a standalone observation, use the prior accepted target. Restoration uses the existing rank and requires live file and profile access. A reviewer who no longer sees the ancestor, because a person wrote part of it and no link shows it, may still restore it: the preview says `restores` and shows no field, and the approval takes every field. An adopt suggestion follows the same rule: when its preview says `restores`, the approval restores the ancestor and the local relative becomes the shared one. The retained facts show again through the restored link to whoever it authorizes. It passes the same before/after check as automatic publication: if the resolved facts, conflicts or withheld values would change, it opens a review item instead of resuming. Any other target or profile follows the new placement rules.
 
-An explicitly unlinked endpoint requires an explicit link before files can publish on it again.
+An explicitly unlinked endpoint requires an explicit link before files can publish on it again. An approval previewed before the unlink is sent back; a fresh preview says the approval links the relative again (`relinks`), and approving it is that explicit link.
 
 ## 6. Review flow
 
@@ -435,7 +453,11 @@ There are four kinds of review item for this flow:
 - `family_conflict`: the resolver reports a conflict that nobody resolved, for example after a chosen source was retracted.
 - `family_adopt`: a suggestion to share a local relative.
 
-For a publication, the payload holds `observation_id`, `generation`, `suggested_ancestor_id`, and `digest_seen`. A target choice needs a fresh preview and digest before approval. Approval computes its own diff.
+For a publication, the payload holds `observation_id`, `generation`, `suggested_ancestor_id`, `candidates` and `digest_seen`. The review list and detail never show the target, the candidates or the digest: they name shared relatives the reader may not see. An item shows only to a reviewer whose own grant opens its file, with its sensitivity, on the placement the item was made for. Approval computes its own diff. The approval edits carry the reviewer's decision: `ancestor_id` (a target among the candidates), `digest_seen` (always required: the `digest` of the preview the reviewer saw, or its `keep_digest` with `keep_local: true`), and `choices` (`{field: "take" | "keep" | {"value": v}}`, "take" by default).
+
+The digest covers everything the reviewer decided on: the item, the target, the stream's binding, the profile's endpoint for the target and whether the profile unlinked it, and the target's resolved facts. The queue-time digest never stands in for it. A change to any of these after the preview returns 409 and the client previews again.
+
+`GET /review/{id}/family-preview` returns that preview. For a link, change or adopt item it lists the fields on offer, each with its current, incoming and resulting value, plus `digest`, `keep_digest`, `relinks` and the candidates. `?ancestor_id=` previews another candidate. A candidate shows only when it shows to the reviewer: every file behind it opens to them, its sensitivity is within their own grant, and a relative a person wrote shows to them through a visible link. A hidden target, a missing one and an id the item does not offer all answer `{"unavailable": true, "candidates": [...], "keep_digest": ...}` with no id. For a conflict item the route returns the values the files disagree on and a `digest`, under the same rule. The review page offers **Take it** and **Keep the current value** for each field. A typed value goes through the API only. The page shows only the newest preview and enables approval only once the preview of the selected target has arrived.
 
 Approval of a publication runs in one transaction.
 
@@ -443,13 +465,17 @@ Approval of a publication runs in one transaction.
 2. Check that generation `g` is still open, the document is active and on the item's profile, and the observation belongs to that document. If not, close the item as "file moved or retracted".
 3. Check that the approver can open the document.
 4. Check the current binding if the observation has a stream. If the binding now points elsewhere, keeps the stream local, or the suggested ancestor is gone, leave the item open and show the current state.
-5. Resolve the ancestor now. If its digest differs from `digest_seen`, return 409 with the new diff.
+5. Resolve the ancestor now and compute the decision digest with the current binding and endpoint. If it differs from `digest_seen`, return 409.
 6. Resolve the ancestor with the proposed publication and no new authored changes, and compare that result with the current one. Offer these choices for each field whose resolved value or selected support would change, and for each field the file supplies with a different value. A new rank alone can change which support wins a field, even when the file supplies the field's current value. Sensitivity always follows section 5.3.
    - **Take it.** Write a `choose` for the incoming support. This replaces the previous operation for the unit, including a `set` or `clear`. Use a stream choice when the observation has a stream. Otherwise choose its standalone id.
    - **Keep the current value.** Write a `set` with the current value or a `clear` if the field is empty.
-   - **Type a value.** Write a `set`.
-7. Resolve with the proposed publication and authored changes. Check that each **Take it** shows the chosen value from that support. If a newer eligible version or validation prevents that, return the new diff and leave the item open. Require ancestor editor access for a change to the resolved facts or for an authored operation.
-8. Write the binding if there is a stream and no binding. Write a file endpoint if there is none, then the publication and authored changes. Close the item.
+   - **Type a value.** Write a `set`. The value is decoded strictly, checked as part of the whole relative a person's correction would save, conditions included, and stored in that checked form.
+
+   A `set` of a value that sensitive support states, or that an earlier sensitive `set` holds, is marked sensitive and keeps the ancestor sensitive while it stays, as a file's tag would.
+7. Resolve with the proposed publication and authored changes. Check that each **Take it** shows the chosen value from that support. If a newer eligible version or validation prevents that, return the new diff and leave the item open. A typed or kept value must pass the date and field rules of a person's correction (a birth after an authored death is refused). Require ancestor editor access for a change to the resolved facts or for an authored operation. The one exception is the restoration of section 5.7. Steps 5 and 7 are one check, `precondition`, that every approval runs: link and change items, conflicts and adopt suggestions.
+
+A conflict approval takes the history head and the ancestor, requires the preview's digest, and accepts only a value the preview offered for each field.
+8. Write the binding if there is a stream and no binding. A binding another decision wrote meanwhile returns 409. Write a file endpoint if there is none, then the publication and authored changes. Close the item.
 
 A comparison uses only facts from documents the approver can open. Apply the same rule to the review diff and the checks at approval. If the available inputs cannot establish the effect of a choice, leave the item open.
 
@@ -538,7 +564,7 @@ Its own naive `expected_facts` and `expected_links` functions implement sections
 10. `resolve` with shuffled inputs gives the same output.
 11. After S1 drops the pointer, the normal manual create, promote, and correction paths update the authored inputs and match the model. A stale digest leaves facts and citations unchanged.
 
-Each CI run checks 256 sequences, and a nightly job checks 10,000. Failing seeds are shrunk and saved in `proptest-regressions/`. The regression set starts with one hand-written seed for each case in section 1.
+Planned, not built yet (section 10.6): each CI run will check 256 sequences, and a nightly job will check 10,000. Failing seeds will be shrunk and saved in `proptest-regressions/`. The regression set will start with one hand-written seed for each case in section 1.
 
 ### 10.4 Targeted cases
 
@@ -569,7 +595,9 @@ Each must end in a state that the model accepts for one of the two serial orders
 
 ### 10.6 Positive controls
 
-Each control proves that the model test can fail. A test-only switch, `OWNHEALTH_MUTANT`, swaps in a broken part: the resolver reads it, and the test harness replaces the view in the test database. A CI job, `family-model-mutants`, runs each mutant with the regression seeds, 256 random sequences and the late-commit concurrency test of section 10.5. It passes only if each mutant fails. M8 fails only under that concurrency test, because sequential runs commit in timestamp order; from S1 on, M8 runs it against authored edits too.
+Each control proves that the model test can fail. A test-only switch, `OWNHEALTH_MUTANT`, swaps in a broken part: the resolver reads it, and the test harness replaces the view in the test database. A CI job, `family-model-mutants`, runs each mutant and passes only if each mutant fails. The plan is to run it with the regression seeds, 256 random sequences and the late-commit concurrency test of section 10.5; what it runs today is below. M8 fails only under that concurrency test, because sequential runs commit in timestamp order; from S1 on, M8 runs it against authored edits too.
+
+What ships with #305: each mutant has a deterministic test that fails under it (`shared_family.rs` in ownhealth-ingest-structured and `deleting_the_first_accepter_keeps_each_versions_first_rank` in ownhealth-api's `family_fhir.rs`), and the `family-model-mutants` CI job runs those tests under every mutant through `scripts/family-mutants.sh`. Both test targets must pass with no mutant before and after the mutant runs. A mutant counts as caught only when both targets ran, the database canary `mutant_canary_database_answers` passed in both, and a test named for that mutant failed; a build, database or runner failure catches nothing and fails the job. The random-sequence model of sections 10.1 to 10.3 and its 256 sequences are not built yet; until they are, the job runs the deterministic tests only.
 
 | Mutant | Broken part | Assertion that must fail |
 |---|---|---|
@@ -577,7 +605,7 @@ Each control proves that the model test can fail. A test-only switch, `OWNHEALTH
 | M2 signer scope | The stream key drops `patient` | 1 and 3: two Patients' cards from one signer merge into one relative |
 | M3 manual precedence | File values apply after authored values | 3 and 7: a retraction or a move undoes a person's edit |
 | M4 replay rank | The version rank uses the newest acceptance | 3: a re-upload of an old version replaces a newer correction |
-| M5 approval fallback | A stale target falls back to a new ancestor | 1 and 6: a second Rosa appears |
+| M5 approval fallback | A stale target (the ancestor is gone, or the binding now keeps the stream local or points elsewhere) falls back to a new ancestor | 1 and 6: a second Rosa appears |
 | M6 rank retention | Recompute the first rank from surviving publications | 3: deleting the first accepter lets an older version replace a newer correction |
 | M7 source version | Drop the source version from the version key | 3 and 6: the third version with content A keeps the first rank and cannot resolve after approval |
 | M8 commit visibility | Filter history by audit timestamps | 9: after a late commit the earlier token admits inputs the reader never saw |
@@ -606,6 +634,8 @@ Each stage merges on its own and keeps the product working.
 | S4 | Conflict review, adopt and keep-local in the UI and MCP. Add those operations to the PostgreSQL model suite. | 1 week |
 | S5 | C-CDA Family History Organizer mapping | 3 to 4 days |
 
+#305 ships S0 to S4 without the random-sequence model (section 10.6). S5 is not built: a C-CDA file still adds no relatives, as in 1.0.4, and its import only takes the household history lock.
+
 The full plan takes about seven to eight weeks for one engineer.
 
 ## 13. Open questions
@@ -615,6 +645,6 @@ The full plan takes about seven to eight weeks for one engineer.
 3. **Retention on profile deletion.** Publications vanish with the deleted profile's placements. Should their facts survive as authored baselines on ancestors that other profiles still see?
 4. **Plain FHIR uploads.** Do `fhir_base` namespaces group versions, or do they stay one support per observation?
 5. **A source that says the relative is alive.** A shared ancestor is deceased. A resource that says otherwise could raise a conflict, or it could go to the local path. Which one?
-6. **Rights for restoration.** Should restoring a prior publication on the same profile and ancestor require editor access?
+6. **Rights for restoration.** Should restoring a prior publication on the same profile and ancestor require editor access? For now it does, except when no profile sees the ancestor any more (section 6, step 7).
 7. **The cache threshold.** Is 100 ms at p95 the right trigger?
 8. **Trusting a SMART signer.** We verify the card's signature against the key set of its `iss`. Do we also require the `iss` to appear in a trust directory before we call it verified?

@@ -80,6 +80,13 @@ pub fn retract_document_facts<'c>(
                 records.insert(table.to_string(), Value::Array(ids));
             }
         }
+        // The file's publications stop counting: its placement closes (a move closed it first, as
+        // moved). Shared relatives resolve again from their remaining inputs; one whose files now
+        // disagree gets a conflict to review.
+        let fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
+        if ownhealth_core::family::intake::close(&mut *conn, document_id, "retracted").await? {
+            ownhealth_core::family::intake::flag_fed(&mut *conn, &fed).await?;
+        }
         let mut samples = conn.begin().await?;
         let mut gone: Vec<(Uuid, String, i16)> = sqlx::query_as(
             "delete from wearable_sample where document_id = $1 returning profile_id, metric, source_id",
@@ -280,6 +287,8 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
     for _ in 0..crate::jobs::MAX_REASSIGN_RETRIES {
         let mut sp = conn.begin().await?;
         let hint = export_document(&mut sp, document_id, false).await?;
+        // a document that fed shared relatives moves or leaves under the history head, taken first
+        let head = ownhealth_core::family::intake::lock_for_document_event(&mut sp, document_id).await?;
         if let Some(hint) = &hint
             && let Some(owner) = hint.profile_id
         {
@@ -292,6 +301,12 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
         }
         lock_export_snapshot(&mut sp, hint.as_ref()).await?;
         if export_document(&mut sp, document_id, true).await? == hint {
+            // a first family import may have added placements before this held the profile: then
+            // the head comes first, so start over (#305 review round 2, finding 6)
+            if !head && ownhealth_core::family::intake::tracked(&mut sp, document_id).await? {
+                sp.rollback().await?;
+                continue;
+            }
             sp.commit().await?;
             return Ok(());
         }

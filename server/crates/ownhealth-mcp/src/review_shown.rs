@@ -68,6 +68,14 @@ fn is_truthy(v: Option<&Value>) -> bool {
     v.is_some_and(truthy)
 }
 
+/// Whether a held payload (a held `observation`, `record` or relative `member`) is sensitive: labels
+/// of its own, or a relative's generic restriction. The one rule for a held payload; SQL keeps it in
+/// `oh_held_is_sensitive` (#328 review round 4: a check of the labels alone showed a restricted
+/// relative).
+fn held_sensitive(held: &Map<String, Value>) -> bool {
+    is_truthy(held.get("sensitivity")) || is_truthy(held.get("restricted"))
+}
+
 /// A held payload carries the values it would write: show it only to someone whose scopes would
 /// show the committed fact (its category scope, and read:sensitive for a sensitive one). A held
 /// imaging study names the patient and the study, which the timeline and the viewer show only with
@@ -121,11 +129,11 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
         return false;
     }
     // a FHIR import's held record, or a held relative (`member`), which the family list shows only
-    // with read:records, and a relative with a sensitivity tag only with read:sensitive too
+    // with read:records, and a sensitive one (labels, or a relative's restriction) only with
+    // read:sensitive too
     for held in ["record", "member"] {
         if let Some(held) = p.get(held).and_then(Value::as_object)
-            && (!perm.has("read:records")
-                || (is_truthy(held.get("sensitivity")) && !perm.may_read_sensitive("read:records")))
+            && (!perm.has("read:records") || (held_sensitive(held) && !perm.may_read_sensitive("read:records")))
         {
             return false;
         }
@@ -133,7 +141,7 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
     observations.iter().all(|o| {
         let category = o.get("category").and_then(Value::as_str).filter(|c| !c.is_empty());
         let scope = obs_scope(category);
-        perm.has(scope) && (!is_truthy(o.get("sensitivity")) || perm.may_read_sensitive(scope))
+        perm.has(scope) && (!held_sensitive(o) || perm.may_read_sensitive(scope))
     })
 }
 
@@ -142,7 +150,8 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
 /// category the importer gives it (`mapping::observation_category`: the first category whose first
 /// code it reads, `social-history` as a survey, `imaging` and `procedure` as exams, else laboratory);
 /// any other type with read:records; and with read:sensitive too when a security label or a
-/// social-history code makes it sensitive.
+/// social-history code makes it sensitive, or a relative carries the generic restriction
+/// ([`mapping::is_sensitive`]).
 fn resource_shows(resource: &Value, perm: &Permission) -> bool {
     use ownhealth_ingest_structured::fhir::mapping;
     let scope = if resource.get("resourceType").and_then(Value::as_str) == Some("Observation") {
@@ -150,8 +159,7 @@ fn resource_shows(resource: &Value, perm: &Permission) -> bool {
     } else {
         "read:records"
     };
-    let sensitive = !mapping::sensitivity(resource).is_empty();
-    perm.has(scope) && (!sensitive || perm.may_read_sensitive(scope))
+    perm.has(scope) && (!mapping::is_sensitive(resource) || perm.may_read_sensitive(scope))
 }
 
 /// A pull's grouped item carries no values: it points at the bundle that holds them. It shows to
@@ -204,6 +212,14 @@ pub async fn opens_review_documents(
             crate::tools::change::review_documents_open(conn, &perm, item, &change, allow_detach_receipt).await
         }
         ("fhir_unmapped_summary", Some(doc)) => ownhealth_core::documents::file_opens(conn, perm, doc).await,
+        // a shared-relative item carries what its file says: it shows only while that file opens to
+        // the reader's own grant where the item was made (#305 review, finding 1)
+        (kind, _) if ownhealth_core::family::intake::is_family_kind(kind) => {
+            ownhealth_core::family::intake::item_opens(conn, item, perm).await
+        }
+        // a relative a file import held on the local path: the same live file check (round 2,
+        // finding 2)
+        ("fhir_unmapped", Some(_)) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         _ => Ok(true),
     }
 }
@@ -218,7 +234,10 @@ async fn opens_document_once(
     perm: &Permission,
     decided: &mut Opens,
 ) -> Result<bool> {
-    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
+    if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
+        || item.kind == "fhir_unmapped"
+        || ownhealth_core::family::intake::is_family_kind(&item.kind)
+    {
         return opens_document(conn, item, perm).await;
     }
     let Some(doc) = item.document_id.filter(|_| item.kind == "fhir_unmapped_summary") else {
@@ -284,7 +303,11 @@ pub async fn shown_per_document(
     for i in &items {
         let show = match i.profile_id {
             // the list takes a held study or a sync alert only on a profile it names
-            None => i.kind != ownhealth_imaging::import::REVIEW_KIND && i.kind != SOURCE_GAP,
+            None => {
+                i.kind != ownhealth_imaging::import::REVIEW_KIND
+                    && i.kind != SOURCE_GAP
+                    && household_item_shows(i, true)
+            }
             Some(_) => shown_on(&mut *conn, i, perm, &mut decided).await?,
         };
         if let (true, Some(doc)) = (show, i.document_id) {
@@ -340,6 +363,13 @@ pub fn shows_household_items<'a>(perms: impl IntoIterator<Item = &'a Permission>
     perms.into_iter().any(|p| p.can("review"))
 }
 
+/// Whether item `i`, which names no profile, shows to a caller who sees the household's own items
+/// (`household_items`, [`shows_household_items`]). A shared-relative item never shows without a
+/// profile: its check needs the reader's grant there ([`ownhealth_core::family::intake::item_opens`]).
+pub fn household_item_shows(i: &ReviewItem, household_items: bool) -> bool {
+    household_items && !ownhealth_core::family::intake::is_family_kind(&i.kind)
+}
+
 /// How many open items the list shows the caller, ordinary and emergency alike: the list's `open` and
 /// `review_open` on `/api/me`. `perms` are the caller's permissions on the profiles to count.
 pub async fn count_shown(conn: &mut PgConnection, household: Uuid, perms: &[&Permission]) -> Result<i64> {
@@ -382,7 +412,7 @@ pub async fn count_shown_by_kind(
         }
         for i in batch {
             let show = match i.profile_id.map(|pid| by_profile.get(&pid)) {
-                None => household_items,
+                None => household_item_shows(&i, household_items),
                 Some(Some(p)) => shown_on(&mut *conn, &i, p, &mut decided).await?,
                 Some(None) => false,
             };

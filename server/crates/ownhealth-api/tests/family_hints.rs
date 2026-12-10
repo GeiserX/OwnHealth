@@ -582,6 +582,65 @@ async fn a_relative_row_with_a_sensitivity_tag_feeds_no_hint_without_read_sensit
     Ok(())
 }
 
+/// A relative under our generic restriction is as closed as a tagged one: with no clinical label,
+/// it feeds no hint to a reader without read:sensitive (#305 review round 6, finding 1: the hint
+/// query checked the labels alone).
+#[tokio::test]
+async fn a_restricted_relative_feeds_no_hint_without_read_sensitive() -> R {
+    let e = env().await?;
+    e.share("alex", "carmen", "alex", &["labs"]).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let alex = e.fam.profile("alex");
+    let mth: Uuid = sqlx::query_scalar(
+        "select id from family_member where profile_id = $1 and relationship = 'MTH' and status = 'current'",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    let mut restricted = MemberIn::new(alex, "MTH");
+    restricted.restricted = true;
+    family::supersede(
+        &mut c,
+        mth,
+        &restricted,
+        &SrcRef::New(manual(alex)),
+        "person",
+        "restricted",
+        family::LinkChange::Keep,
+    )
+    .await?;
+    let (labels, kept): (Vec<String>, bool) = sqlx::query_as(
+        "select sensitivity, restricted from family_member where profile_id = $1 and relationship = 'MTH' \
+         and status = 'current'",
+    )
+    .bind(alex)
+    .fetch_one(&mut *c)
+    .await?;
+    assert!(labels.is_empty() && kept, "positive control: restricted, with no label");
+    let grant = |scopes: &[&str]| scope_set(scopes.iter().copied());
+    let open = grant(&["read:summary", "read:records", "read:labs"]);
+    set_grant(&mut c, e.fam.user("sam"), alex, "caregiver", Some(&open), None, None).await?;
+    drop(c);
+    let seen = e.pedigree("sam", "alex").await?;
+    assert!(seen.get("hints").is_none(), "a restricted relative fed a hint: {seen}");
+    // the control: the same caller with read:sensitive gets the hint
+    let mut c = e.db.pool.acquire().await?;
+    let sensitive = grant(&["read:summary", "read:records", "read:labs", "read:sensitive"]);
+    set_grant(
+        &mut c,
+        e.fam.user("sam"),
+        alex,
+        "caregiver",
+        Some(&sensitive),
+        None,
+        None,
+    )
+    .await?;
+    drop(c);
+    assert_eq!(hints(&e.pedigree("sam", "alex").await?), ["lab.ldl_fh MTH"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_hint_names_no_source_and_opens_no_source_record() -> R {
     let e = env().await?;

@@ -1478,66 +1478,71 @@ async fn shared_evidence_as_of_excludes_later_adoptions() -> R {
     Ok(())
 }
 
+/// A read at a captured history version sees the shared facts of that version, never a correction
+/// written after the capture, while the current read sees the correction.
 #[tokio::test]
-async fn shared_revision_at_a_tied_timestamp_prefers_current_version() -> R {
+async fn shared_facts_at_a_captured_history_version_ignore_later_corrections() -> R {
     let w = world().await?;
     let member = shared_for_test(&w, "GGRFTH").await?;
-    let current = member.ancestor_revision.context("current revision")?;
-    let at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-        "insert into family_ancestor_revision (id, ancestor_id, facts, recorded_at)
-         select 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid, ancestor_id,
-                jsonb_set(facts, '{notes}', to_jsonb('Earlier fictional register'::text)), recorded_at
-         from family_ancestor_revision where id = $1 returning recorded_at",
-    )
-    .bind(current)
-    .fetch_one(&w.db.pool)
-    .await?;
     let mut conn = w.conn().await?;
-    let reread = family::get_at(&mut conn, member.id, Some(at))
+    let captured = family::shared::capture(&mut conn, w.family.household_id).await?;
+    let mut corrected = MemberIn::new(member.profile_id, &member.relationship);
+    corrected.notes = Some("Later fictional correction".into());
+    family::ancestors::correct(&mut conn, &member, &corrected, w.user("alex")).await?;
+    let then = family::get_at(&mut conn, member.id, captured)
         .await?
-        .context("revision at timestamp")?;
-    assert_eq!(reread.ancestor_revision, Some(current));
-    assert_eq!(reread.notes, member.notes);
+        .context("relative at the captured version")?;
+    assert_eq!(then.notes, member.notes);
+    assert_eq!(then.ancestor_revision, member.ancestor_revision);
+    let now = family::get(&mut conn, member.id).await?.context("current relative")?;
+    assert_eq!(now.notes.as_deref(), Some("Later fictional correction"));
+    assert_ne!(now.ancestor_revision, member.ancestor_revision);
     Ok(())
 }
 
+/// A correction committed by a transaction that began before its predecessor still lands after it
+/// in the household's history: the history head orders writers by commit, not by start time.
 #[tokio::test]
 async fn a_shared_correction_is_recorded_after_its_predecessor_even_in_an_older_transaction() -> R {
     let w = world().await?;
     let first = shared_for_test(&w, "GGRFTH").await?;
     let actor = w.user("alex");
+    let household = w.family.household_id;
     let mut waiting = w.db.pool.begin().await?;
     let _: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select now()").fetch_one(&mut *waiting).await?;
     let mut other = w.conn().await?;
     let mut corrected = MemberIn::new(first.profile_id, &first.relationship);
     corrected.notes = Some("First fictional correction".into());
     let previous = family::ancestors::correct(&mut other, &first, &corrected, actor).await?;
+    let after_first = family::shared::capture(&mut other, household).await?;
     let current = family::get(&mut waiting, first.id).await?.context("shared relative")?;
-    assert_eq!(current.ancestor_revision, Some(previous));
     corrected.notes = Some("Second fictional correction".into());
     let newest = family::ancestors::correct(&mut waiting, &current, &corrected, actor).await?;
     waiting.commit().await?;
+    let after_second = family::shared::capture(&mut other, household).await?;
 
-    let (previous_at, newest_at): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
-        "select a.recorded_at, b.recorded_at from family_ancestor_revision a,
-                       family_ancestor_revision b where a.id = $1 and b.id = $2",
+    let (previous_in, newest_in): (i64, i64) = sqlx::query_as(
+        "select (select max(recorded_in) from family_authored_change where change_set = $1),
+                (select max(recorded_in) from family_authored_change where change_set = $2)",
     )
     .bind(previous)
     .bind(newest)
     .fetch_one(&w.db.pool)
     .await?;
     assert!(
-        previous_at < newest_at,
+        previous_in < newest_in,
         "the two corrections were recorded out of order"
     );
-    let history = family::get_at(&mut other, first.id, Some(previous_at))
+    assert_eq!((previous_in, newest_in), (after_first.version, after_second.version));
+    let history = family::get_at(&mut other, first.id, after_first)
         .await?
         .context("historical relative")?;
-    assert_eq!(history.ancestor_revision, Some(previous));
-    let latest = family::get_at(&mut other, first.id, Some(newest_at))
+    assert_eq!(history.notes.as_deref(), Some("First fictional correction"));
+    assert_eq!(history.ancestor_revision, current.ancestor_revision);
+    let latest = family::get_at(&mut other, first.id, after_second)
         .await?
-        .context("latest revision")?;
-    assert_eq!(latest.ancestor_revision, Some(newest));
+        .context("latest version")?;
+    assert_eq!(latest.notes.as_deref(), Some("Second fictional correction"));
     Ok(())
 }
 
@@ -1922,7 +1927,9 @@ async fn shared_retraction_checks_the_version_after_waiting_on_another_editor() 
     )
     .await?;
 
+    // The editor holds what every shared writer takes first: the history head, then the ancestor.
     let mut editor = w.db.pool.begin().await?;
+    family::shared::lock_history(&mut editor, w.family.household_id).await?;
     let holder: i32 = sqlx::query_scalar("select pg_backend_pid() from family_ancestor where id = $1 for update")
         .bind(ancestor)
         .fetch_one(&mut *editor)
@@ -2061,11 +2068,12 @@ async fn a_visible_pattern_survives_a_correction_with_a_restricted_citation() ->
     );
 
     input.notes = Some("Synthetic note correction.".into());
-    let revision = family::ancestors::correct(&mut conn, &relative, &input, actor).await?;
-    let restricted_src: String = sqlx::query_scalar("select src_id from family_ancestor_revision where id = $1")
-        .bind(revision)
-        .fetch_one(&mut *conn)
-        .await?;
+    let change_set = family::ancestors::correct(&mut conn, &relative, &input, actor).await?;
+    let restricted_src: String =
+        sqlx::query_scalar("select distinct src_id from family_authored_change where change_set = $1")
+            .bind(change_set)
+            .fetch_one(&mut *conn)
+            .await?;
     let after = family_view(&client, args).await?;
     let pattern = after["data"]["items"]
         .as_array()
@@ -2789,12 +2797,13 @@ async fn a_shared_relative_made_sensitive_during_a_paged_read_is_left_out() -> R
          select m.id, m.src_id, m.profile_id,
            case when not test_wait_for_gate() then null
                 when m.ancestor_id is null then cardinality(m.sensitivity) > 0
-                else coalesce(jsonb_array_length(r.facts->'sensitivity') > 0, true) end as sensitive,
-           m.ancestor_id is not null and (m.status <> 'current' or a.id is null) as unavailable
+                else coalesce(s.sensitive, true) end as sensitive,
+           m.ancestor_id is not null and (a.id is null or v.member_id is null) as unavailable
          from family_member m
          join profile p on p.id = m.profile_id
          left join family_ancestor a on a.id = m.ancestor_id and a.household_id = p.household_id
-         left join family_ancestor_revision r on r.id = a.revision_id",
+         left join family_ancestor_sensitive s on s.ancestor_id = a.id
+         left join family_link_visible v on v.member_id = m.id",
     )
     .execute(&w.db.pool)
     .await?;
@@ -3082,5 +3091,240 @@ async fn family_members_page_batches_evidence_and_preserves_order_across_pages()
         paged_items, expected_items,
         "paged items and ordering must match unpaged output identically"
     );
+    Ok(())
+}
+
+/// A tagged FHIR file on `profile` naming great-grandfather Tomás (died `died`, with `note`), stored
+/// and imported. `sensitive` marks the file as holding a sensitive resource besides the relative.
+async fn tomas_file(
+    w: &World,
+    profile: &str,
+    patient: &str,
+    died: &str,
+    note: Option<&str>,
+    sensitive: bool,
+) -> anyhow::Result<Uuid> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, create_document};
+    let pid = w.pid(profile);
+    let mut c = w.conn().await?;
+    let person = ownhealth_core::access::get_profile(&mut c, pid)
+        .await?
+        .context("profile")?;
+    let mut relative = json!({
+        "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+        "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
+        "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+        "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]},
+    });
+    if let Some(note) = note {
+        relative["note"] = json!([{"text": note}]);
+    }
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": Uuid::new_v4().to_string(), "entry": [
+        {"resource": {"resourceType": "Patient", "id": "subject", "name": [{"text": person.display_name}],
+            "birthDate": person.birth_date,
+            "identifier": [{"system": "urn:synthetic-register", "value": patient}]}},
+        {"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas", "resource": relative},
+    ]});
+    let bytes = serde_json::to_vec(&bundle)?;
+    let sha = w.rt.blobs.put_bytes(BlobOwner::Profile(pid), &bytes)?;
+    let doc = create_document(
+        &mut c,
+        &NewDocument {
+            filename: Some("relatives.json"),
+            ..NewDocument::upload(
+                w.family.household_id,
+                Some(pid),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    if sensitive {
+        sqlx::query("update document set flags = flags || '{\"sensitive\": true}' where id = $1")
+            .bind(doc.id)
+            .execute(&mut *c)
+            .await?;
+    }
+    ownhealth_ingest_structured::fhir::import_fhir(&mut c, &w.rt.blobs, doc.id).await?;
+    Ok(doc.id)
+}
+
+/// Approve the open family item of `doc` as `user`, taking every field, with the preview's digest.
+async fn approve_file(w: &World, doc: Uuid, user: &str) -> R {
+    let mut c = w.conn().await?;
+    let id: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind like 'family_%' and status = 'open'",
+    )
+    .bind(doc)
+    .fetch_one(&mut *c)
+    .await?;
+    let item = ownhealth_core::review::get_item(&mut c, id).await?.context("item")?;
+    let preview = family::intake::preview(&mut c, &item, w.user(user), None).await?;
+    let edits = json!({"digest_seen": preview["digest"]});
+    ownhealth_core::review::accept(&mut c, id, w.user(user), Some(&edits)).await?;
+    Ok(())
+}
+
+/// Every member row of Alex's profile from `args` on, following the cursor to the end.
+async fn all_pages(client: &Client, mut args: Value) -> anyhow::Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    loop {
+        let page = family_view(client, args.clone()).await?;
+        rows.extend(page["data"]["items"].as_array().cloned().unwrap_or_default());
+        if page["next_cursor"].is_null() {
+            return Ok(rows);
+        }
+        args["cursor"] = page["next_cursor"].clone();
+    }
+}
+
+/// Two manual relatives of Alex, so a first page of one row leaves a cursor that covers the rest.
+async fn first_relatives(w: &World) -> R {
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    for (relationship, name) in [
+        ("MTH", "Synthetic first relative"),
+        ("FTH", "Synthetic second relative"),
+    ] {
+        let mut member = MemberIn::new(alex, relationship);
+        member.display_name = Some(name.into());
+        family::add(&mut c, &member, &manual_src(alex), "person", None, None).await?;
+    }
+    Ok(())
+}
+
+fn mentions(rows: &[Value], text: &str) -> bool {
+    rows.iter().any(|r| r.to_string().contains(text))
+}
+
+/// Whether the first page and the pages after it show both manual relatives of `first_relatives`,
+/// in whichever order they sort.
+fn covers_both(first: &Value, rest: &[Value]) -> bool {
+    let mut rows = first["data"]["items"].as_array().cloned().unwrap_or_default();
+    rows.extend(rest.iter().cloned());
+    mentions(&rows, "Synthetic first relative") && mentions(&rows, "Synthetic second relative")
+}
+
+/// Finding 3 of the #305 review: an MCP cursor captured while a sensitive file fed a shared relative
+/// never shows what that file said, after the file is retracted, to a token without sensitive
+/// access. The relative is sensitive at the captured version, so the old cursor withholds it.
+#[tokio::test]
+async fn an_old_cursor_never_shows_what_a_sensitive_file_said() -> R {
+    let w = world().await?;
+    first_relatives(&w).await?;
+    tomas_file(&w, "alex", "synthetic-alex", "1951", None, false).await?;
+    let note = "a note only the sensitive file has";
+    let sensitive = tomas_file(&w, "lucia", "synthetic-lucia", "1951", Some(note), true).await?;
+    approve_file(&w, sensitive, "alex").await?;
+    let token = w
+        .token(Tok {
+            profiles: vec!["alex"],
+            scopes: scopes(&["read:records"]),
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&token).await?;
+    let args = json!({"profile": "alex", "view": "members", "limit": 1});
+    let first = family_view(&client, args.clone()).await?;
+    assert!(first["next_cursor"].is_string(), "{first}");
+
+    let mut c = w.conn().await?;
+    ownhealth_ingest_structured::retract::retract_document_facts(&mut c, sensitive, "synthetic withdrawal").await?;
+    drop(c);
+    let mut rest = args.clone();
+    rest["cursor"] = first["next_cursor"].clone();
+    let old = all_pages(&client, rest).await?;
+    assert!(covers_both(&first, &old), "the cursor pages are real: {old:?}");
+    assert!(!mentions(&old, note), "{old:?}");
+    assert!(
+        !mentions(&old, "Tomás"),
+        "the relative was sensitive at the cursor's version: {old:?}"
+    );
+    let now = all_pages(&client, args).await?;
+    assert!(mentions(&now, "Tomás") && !mentions(&now, note), "{now:?}");
+    Ok(())
+}
+
+/// Finding 10 of the #305 review: a shared relative whose first file moved away still shows on MCP
+/// while another file of the profile feeds it, as it does over HTTP.
+#[tokio::test]
+async fn a_shared_relative_shows_while_any_file_still_feeds_it() -> R {
+    let w = world().await?;
+    let first = tomas_file(&w, "alex", "synthetic-alex", "1951", None, false).await?;
+    tomas_file(&w, "alex", "synthetic-alex", "1951", None, false).await?;
+    let mut c = w.conn().await?;
+    family::shared::lock_history(&mut c, w.family.household_id).await?;
+    family::intake::close(&mut c, first, "moved").await?;
+    sqlx::query("update document set profile_id = $1 where id = $2")
+        .bind(w.pid("sam"))
+        .bind(first)
+        .execute(&mut *c)
+        .await?;
+    family::intake::reroute_document(&mut c, first, w.pid("sam")).await?;
+    drop(c);
+    let token = w
+        .token(Tok {
+            profiles: vec!["alex"],
+            scopes: scopes(&["read:records"]),
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&token).await?;
+    let rows = all_pages(&client, json!({"profile": "alex", "view": "members"})).await?;
+    assert!(mentions(&rows, "Tomás"), "{rows:?}");
+    Ok(())
+}
+
+/// Finding 17 of the #305 review: a link committed after an MCP cursor was captured, by a writer
+/// that began before it, does not show on the old cursor; a fresh read shows it.
+#[tokio::test]
+async fn a_link_committed_after_the_cursor_does_not_show_on_it() -> R {
+    let w = world().await?;
+    first_relatives(&w).await?;
+    let sam = w.pid("sam");
+    let mut member = MemberIn::new(sam, "GGRFTH");
+    member.deceased = true;
+    member.display_name = Some("Synthetic late link".into());
+    let mut c = w.conn().await?;
+    let created = family::ancestors::create(&mut c, &member, &manual_src(sam), "person", Some(w.user("sam"))).await?;
+    let shared = family::get(&mut c, created.id).await?.context("shared relative")?;
+    drop(c);
+    let token = w
+        .token(Tok {
+            profiles: vec!["alex"],
+            scopes: scopes(&["read:records"]),
+            ..Tok::default()
+        })
+        .await?;
+    let client = w.connect(&token).await?;
+    let args = json!({"profile": "alex", "view": "members", "limit": 1});
+
+    // the writer links the relative to Alex and pauses before commit; the reader captures meanwhile
+    let mut writer = w.db.pool.begin().await?;
+    family::ancestors::link_descendant(
+        &mut writer,
+        &shared,
+        w.pid("alex"),
+        "GGRFTH",
+        false,
+        w.user("sam"),
+        &manual_src(w.pid("alex")),
+    )
+    .await?;
+    let read = tokio::time::timeout(std::time::Duration::from_secs(20), family_view(&client, args.clone()));
+    let first = read.await.context("the read waited on the uncommitted link")??;
+    writer.commit().await?;
+    assert!(first["next_cursor"].is_string(), "{first}");
+
+    let mut rest = args.clone();
+    rest["cursor"] = first["next_cursor"].clone();
+    let old = all_pages(&client, rest).await?;
+    assert!(covers_both(&first, &old), "the cursor pages are real: {old:?}");
+    assert!(!mentions(&old, "Synthetic late link"), "{old:?}");
+    let now = all_pages(&client, args).await?;
+    assert!(mentions(&now, "Synthetic late link"), "{now:?}");
     Ok(())
 }

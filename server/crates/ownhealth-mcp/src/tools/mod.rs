@@ -172,6 +172,9 @@ pub struct Call<'c> {
     pub tool: String,
     /// The profile household's age of majority (`access::majority`), read once per call.
     pub majority: i32,
+    /// The household's shared family history this call reads at: captured for a current read,
+    /// carried by a v2 cursor to its later pages. None for an explicit `as_of`.
+    pub family_history: Option<ownhealth_core::family::shared::History>,
 }
 
 impl Call<'_> {
@@ -990,12 +993,14 @@ async fn run(
         as_of.at = Some(db_now(&mut *conn).await?);
     }
     let secret = rt.settings.secret_key.clone();
+    let mut family_history = None;
     if v2 && let Some(cursor) = args.get("cursor").and_then(Value::as_str) {
         let page = v2_contract::decode_page(&secret, &qhash, cursor)?;
         as_of.day = page.cutoff.date_naive();
         as_of.label = as_of.day.to_string();
         as_of.at = Some(page.cutoff);
         inner = Some(page.after);
+        family_history = page.family_history;
     } else if let Some(cursor) = args.get("cursor").and_then(Value::as_str).filter(|c| !c.is_empty()) {
         let (cur_as_of, key) = decode_cursor(&secret, cursor, &qhash).map_err(|e| {
             ToolError::fix(
@@ -1022,6 +1027,14 @@ async fn run(
                 })?;
             as_of.at = Some(at);
         }
+    }
+
+    if v2
+        && requested_as_of.is_none()
+        && args.get("cursor").is_none()
+        && let Some(household) = principal.household_id
+    {
+        family_history = Some(ownhealth_core::family::shared::capture(&mut *conn, household).await?);
     }
 
     let token_id = principal.token_id.unwrap_or_default();
@@ -1052,6 +1065,7 @@ async fn run(
         limits: lim,
         tool: spec.name.to_string(),
         majority,
+        family_history,
     };
     let answer = run_tool(&mut call).await?;
     let counters = answer.counters;
@@ -1349,6 +1363,7 @@ async fn finish_envelope(
                     &v2_contract::Cursor {
                         cutoff: pin,
                         after: last.clone(),
+                        family_history: call.family_history,
                     },
                 )?)
             } else {

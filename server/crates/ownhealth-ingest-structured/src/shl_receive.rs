@@ -927,6 +927,8 @@ pub async fn store(
         identity: String::new(),
         not_imported: Vec::new(),
     };
+    // a link may add shared family history, whose head every shared writer locks first
+    ownhealth_core::family::shared::lock_history(&mut *conn, profile.household_id).await?;
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
     let mut identity: Option<String> = None;
     for o in opened {

@@ -1311,6 +1311,10 @@ pub async fn assign_document(
     user_id: Uuid,
     skip_item: Option<Uuid>,
 ) -> Result<Option<i64>> {
+    // The household's history head first when the document has shared-relative placements: the
+    // move closes and opens them. A caller that locked profiles or the document holds the head
+    // already, as the assign route and the review accept do (#305 review, finding 9).
+    ownhealth_core::family::intake::lock_for_document_event(&mut *conn, document_id).await?;
     // Take the CGM or Garmin export lock before the document row. A caller that locked the row
     // already holds the export lock, as the assign route does.
     ownhealth_ingest_structured::retract::lock_export_of(&mut *conn, document_id).await?;
@@ -1352,9 +1356,11 @@ pub async fn assign_document(
     // gave the family history would be retracted or dismissed with nothing to bring it back: the
     // relatives it added and a family candidate still open for review.
     if kind == "import.pdf" {
+        // Relatives the card shared move with it (their observations route again on the new
+        // profile, below); its own local relatives would be lost, as in v1.0.4.
         let relatives: bool = sqlx::query_scalar(
             "select exists (select 1 from family_member fm join src s on s.id = fm.src_id \
-             where s.document_id = $1 and fm.status in ('current', 'provisional')) \
+             where s.document_id = $1 and fm.ancestor_id is null and fm.status in ('current', 'provisional')) \
              or exists (select 1 from review_item where document_id = $1 and status = 'open' \
                         and payload->>'projection' = 'family_member' and id is distinct from $2)",
         )
@@ -1383,12 +1389,26 @@ pub async fn assign_document(
             "a genome-facts file cannot move; retract it and upload it to the right profile".into(),
         ));
     }
+    // the file's stay on the old profile ends as a move, before its facts are withdrawn; the shared
+    // relatives it fed are checked for conflicts once it stops counting (#305 review round 4)
+    let fed = ownhealth_core::family::intake::fed_ancestors(&mut *conn, document_id).await?;
+    ownhealth_core::family::intake::close(&mut *conn, document_id, "moved").await?;
     retract_document_facts(&mut *conn, document_id, "document moved to another profile").await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
         .bind(profile_id)
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
+    // a person placed the file here: that decision stands in for the identity check of its
+    // relatives' shared route on the new profile (#305 review round 2, finding 7)
+    ownhealth_core::family::intake::mark_placed(&mut *conn, document_id, profile_id).await?;
+    if kind == "import.pdf" {
+        // no job reads a card's bundle again: its relatives route on the new profile now
+        ownhealth_core::family::intake::reroute_document(&mut *conn, document_id, profile_id).await?;
+    }
+    // after the move, and after a card's relatives route again: values the moved file decided may
+    // now disagree with nobody to choose
+    ownhealth_core::family::intake::flag_fed(&mut *conn, &fed).await?;
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, document_id, doc.profile_id, Some(profile_id)).await?;
     let key = format!("{kind}:{document_id}:{profile_id}");

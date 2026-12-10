@@ -398,6 +398,12 @@ async fn a_legacy_family_snapshot_exports_the_condition_name_and_detail() -> any
     assert_eq!(updated["condition"][0]["onsetString"], "~61");
     let external = rows.iter().find(|r| r["id"] == "external-relative").expect("external");
     assert_eq!(external["condition"], imported["condition"]);
+    // the relative names the exported Patient, not the one of the file it came from
+    assert_eq!(
+        external["patient"]["reference"],
+        format!("Patient/{alex}"),
+        "{external}"
+    );
     assert!(
         external["meta"]["tag"]
             .as_array()
@@ -544,10 +550,11 @@ async fn family_vital_details_and_sources_round_trip_through_a_profile_archive()
     Ok(())
 }
 
-/// An archive that exported a shared relative carries the shared tag, and importing it gives the
-/// selected profile its own relative, as in v1.0.4: nothing becomes shared.
+/// An archive that exported a shared relative carries the shared tag, and importing it into another
+/// household restores the relative as a shared relative there (#305). The tag names an ancestor of
+/// the first household, which the import never touches.
 #[tokio::test]
-async fn tagged_fhir_import_restores_a_local_record_in_the_selected_household() -> anyhow::Result<()> {
+async fn tagged_fhir_import_restores_a_shared_relative_in_the_selected_household() -> anyhow::Result<()> {
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
     let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
@@ -557,7 +564,7 @@ async fn tagged_fhir_import_restores_a_local_record_in_the_selected_household() 
     let mut member = MemberIn::new(alex, "GGRPRN");
     member.death_date = Some("1943".into());
     member.notes = Some("Willow Sound registry reference WS-8.".into());
-    family::ancestors::create(
+    let original = family::ancestors::create(
         &mut c,
         &member,
         &SrcRef::New(SrcIn::manual(None)),
@@ -565,6 +572,7 @@ async fn tagged_fhir_import_restores_a_local_record_in_the_selected_household() 
         Some(demo.user("alex")),
     )
     .await?;
+    let original_ancestor = family::get(&mut c, original.id).await?.and_then(|m| m.ancestor_id);
     drop(c);
     let (patient, relatives) = export_family(&db, &blobs, alex).await?;
     let tags = lines(&relatives)?[0]["meta"]["tag"].clone();
@@ -587,16 +595,27 @@ async fn tagged_fhir_import_restores_a_local_record_in_the_selected_household() 
     assert_eq!((summary.accepted, summary.queued), (1, 0), "{summary:?}");
     let rows = family::list(&mut c, restored, true).await?;
     assert_eq!(rows.len(), 1);
-    assert!(
-        rows[0].ancestor_id.is_none(),
-        "the imported relative stays on the restored profile"
+    let restored_ancestor = rows[0].ancestor_id.expect("the tagged relative restores as shared");
+    assert_ne!(Some(restored_ancestor), original_ancestor);
+    let household: Uuid = sqlx::query_scalar("select household_id from family_ancestor where id = $1")
+        .bind(restored_ancestor)
+        .fetch_one(&mut *c)
+        .await?;
+    let restored_household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(restored)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(
+        household, restored_household,
+        "the restored relative lives in the selected household"
     );
     assert_eq!(rows[0].notes, member.notes);
+    assert_eq!(rows[0].death_date, member.death_date);
     drop(c);
     assert_eq!(
         shared(&db).await?,
-        before,
-        "the import wrote no shared relative or revision"
+        (before.0 + 1, before.1),
+        "one new shared relative, and no revision"
     );
     Ok(())
 }
@@ -655,10 +674,108 @@ async fn a_held_fhir_update_of_a_shared_relative_is_refused() -> anyhow::Result<
     let after = family::get(&mut conn, added.id).await?.expect("shared relative");
     assert_eq!(after.notes, original.notes);
     assert_eq!(after.ancestor_revision, original.ancestor_revision);
-    let revisions: i64 = sqlx::query_scalar("select count(*) from family_ancestor_revision")
+    let authored: i64 = sqlx::query_scalar("select count(distinct change_set) from family_authored_change")
         .fetch_one(&mut *conn)
         .await?;
-    assert_eq!(revisions, 1);
+    assert_eq!(authored, 1, "only the creation's change set");
+    Ok(())
+}
+
+/// Deleting the profile that first accepted a version keeps that version's first rank (#305,
+/// mutants M4 and M6): Sam's file accepts version 1, Lucía's file brings version 2, which Sam
+/// approves, and then a copy of version 1. After Sam's profile goes, Lucía still sees version 2.
+#[tokio::test]
+async fn deleting_the_first_accepter_keeps_each_versions_first_rank() -> anyhow::Result<()> {
+    // This test's assertions carry the marker `scripts/family-mutants.sh` requires (finding 15 of
+    // the #305 round-2 review): a setup error is never a kill.
+    macro_rules! assert_eq {
+        ($a:expr, $b:expr $(,)?) => {
+            ::std::assert_eq!($a, $b, "MUTANT-CAUGHT")
+        };
+        ($a:expr, $b:expr, $($arg:tt)+) => {
+            ::std::assert_eq!($a, $b, "MUTANT-CAUGHT: {}", format_args!($($arg)+))
+        };
+    }
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::family::intake;
+    use serde_json::json;
+    ownhealth_ingest_structured::register();
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut tx = db.pool.begin().await?;
+    intake::install_sql_mutants(&mut tx).await?;
+    let fam = ownhealth_core::demo::create_rivera_family(&mut tx, "Fernhollow synthetic household").await?;
+    let (sam, lucia, editor) = (fam.profile("sam"), fam.profile("lucia"), fam.user("sam"));
+    let upload = async |tx: &mut sqlx::PgConnection,
+                        profile: Uuid,
+                        version: &str,
+                        died: &str|
+           -> anyhow::Result<(Uuid, ImportSummary)> {
+        let person = get_profile(&mut *tx, profile).await?.expect("profile");
+        let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": Uuid::new_v4().to_string(), "entry": [
+            {"resource": {"resourceType": "Patient", "id": "subject", "name": [{"text": person.display_name}],
+                "birthDate": person.birth_date,
+                "identifier": [{"system": "urn:synthetic-register", "value": "synthetic-shared"}]}},
+            {"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas", "resource": {
+                "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+                "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": died,
+                "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+                "meta": {"versionId": version, "tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}}
+        ]});
+        let bytes = serde_json::to_vec(&bundle)?;
+        let sha = blobs.put_bytes(BlobOwner::Profile(profile), &bytes)?;
+        let doc = create_document(
+            &mut *tx,
+            &NewDocument {
+                filename: Some("relatives.json"),
+                ..NewDocument::upload(
+                    fam.household_id,
+                    Some(profile),
+                    &sha,
+                    "application/fhir+json",
+                    bytes.len() as i64,
+                )
+            },
+        )
+        .await?;
+        let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut *tx, &blobs, doc.id).await?;
+        Ok((doc.id, summary))
+    };
+    let death = async |tx: &mut sqlx::PgConnection| -> anyhow::Result<Option<String>> {
+        Ok(family::list(tx, lucia, true)
+            .await?
+            .into_iter()
+            .find(|m| m.ancestor_id.is_some())
+            .and_then(|m| m.death_date))
+    };
+    // Sam's file makes the shared relative, so Sam is its editor and a guardian of Lucía
+    let (_, first) = upload(&mut tx, sam, "1", "1951").await?;
+    assert_eq!((first.accepted, first.queued), (1, 0), "{first:?}");
+    let (v2, held) = upload(&mut tx, lucia, "2", "1952").await?;
+    assert_eq!((held.accepted, held.queued), (0, 1), "{held:?}");
+    let item: Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
+        .bind(v2)
+        .fetch_one(&mut *tx)
+        .await?;
+    let queued = ownhealth_core::review::get_item(&mut tx, item).await?.expect("item");
+    let preview = intake::preview(&mut tx, &queued, editor, None).await?;
+    let edits = json!({"digest_seen": preview["digest"]});
+    ownhealth_core::review::accept(&mut tx, item, editor, Some(&edits)).await?;
+    assert_eq!(death(&mut tx).await?.as_deref(), Some("1952"));
+    let (_, copy) = upload(&mut tx, lucia, "1", "1951").await?;
+    assert_eq!((copy.accepted, copy.queued), (1, 0), "{copy:?}");
+    assert_eq!(
+        death(&mut tx).await?.as_deref(),
+        Some("1952"),
+        "a copy of version 1 keeps its first rank"
+    );
+    ownhealth_auth::household::delete_profile(&mut tx, sam).await?;
+    assert_eq!(
+        death(&mut tx).await?.as_deref(),
+        Some("1952"),
+        "version 1 keeps its first rank after its first accepter is deleted"
+    );
     Ok(())
 }
 
@@ -984,6 +1101,89 @@ async fn unmarked_external_sub_year_range_is_not_imported_as_exact_age_zero() ->
     assert!(
         back[0].conditions[0].onset_approx,
         "unmarked external inclusive onsetRange [0 mo, 12 mo] must remain approximate"
+    );
+    Ok(())
+}
+
+/// The mutant job's proof that a run reached the database: it does the setup every family test
+/// does and reads one row. `scripts/family-mutants.sh` counts a mutant as caught only when this
+/// test passed in the same run, so a database that is down never counts as a kill.
+#[tokio::test]
+async fn mutant_canary_database_answers() -> anyhow::Result<()> {
+    ownhealth_ingest_structured::register();
+    let db = TestDb::new().await?;
+    let mut tx = db.pool.begin().await?;
+    ownhealth_core::family::intake::install_sql_mutants(&mut tx).await?;
+    ownhealth_core::demo::create_rivera_family(&mut tx, "Canary synthetic household").await?;
+    let one: i32 = sqlx::query_scalar("select 1").fetch_one(&mut *tx).await?;
+    assert_eq!(one, 1);
+    Ok(())
+}
+
+/// A shared relative that is sensitive only because its file holds a sensitive record exports with a
+/// generic restricted marker, and restores sensitive: a reader without sensitive access never sees
+/// it in the restored household (#305 review round 4).
+#[tokio::test]
+async fn a_relative_sensitive_through_its_file_restores_sensitive() -> anyhow::Result<()> {
+    use serde_json::json;
+    ownhealth_ingest_structured::register();
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::for_settings(&db.settings(dir.path())?)?;
+    let mut c = db.pool.acquire().await?;
+    let demo = ownhealth_core::demo::create_rivera_family(&mut c, "Saltmere family").await?;
+    let alex = demo.profile("alex");
+    let person = get_profile(&mut c, alex).await?.expect("alex");
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": Uuid::new_v4().to_string(), "entry": [
+        {"fullUrl": "https://fhir.synthetic.example/r4/Patient/subject", "resource": {
+            "resourceType": "Patient", "id": "subject", "name": [{"text": person.display_name}],
+            "birthDate": person.birth_date,
+            "identifier": [{"system": "urn:synthetic-register", "value": "synthetic-saltmere"}]}},
+        {"fullUrl": "https://fhir.synthetic.example/r4/FamilyMemberHistory/tomas", "resource": {
+            "resourceType": "FamilyMemberHistory", "id": "tomas", "status": "completed",
+            "patient": {"reference": "Patient/subject"}, "name": "Tomás Ortega", "deceasedDate": "1951",
+            "relationship": {"coding": [{"system": family::ROLE_CODE, "code": "GGRFTH"}]},
+            "meta": {"tag": [{"system": family::ancestors::FHIR_TAG, "code": "tomas"}]}}},
+        {"fullUrl": "https://fhir.synthetic.example/r4/Condition/c1", "resource": {
+            "resourceType": "Condition", "id": "c1",
+            "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIV"}]},
+            "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "86406008"}]},
+            "subject": {"reference": "Patient/subject"}}}]});
+    let bytes = serde_json::to_vec(&bundle)?;
+    let sha = blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), &bytes)?;
+    let doc = create_document(
+        &mut c,
+        &NewDocument {
+            filename: Some("relatives.json"),
+            ..NewDocument::upload(
+                demo.household_id,
+                Some(alex),
+                &sha,
+                "application/fhir+json",
+                bytes.len() as i64,
+            )
+        },
+    )
+    .await?;
+    ownhealth_ingest_structured::fhir::import_fhir(&mut c, &blobs, doc.id).await?;
+    let rows = family::list(&mut c, alex, true).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].sensitivity.is_empty(), "positive control: no label of its own");
+    assert!(
+        family::list(&mut c, alex, false).await?.is_empty(),
+        "positive control: sensitive by its file"
+    );
+    drop(c);
+
+    let (patient, relatives) = export_family(&db, &blobs, alex).await?;
+    let mut c = db.pool.acquire().await?;
+    let (restored, summary) =
+        import_fresh(&mut c, &blobs, alex, "Saltmere restore", &[patient, relatives].concat()).await?;
+    assert_eq!(family::list(&mut c, restored, true).await?.len(), 1, "{summary:?}");
+    assert!(
+        family::list(&mut c, restored, false).await?.is_empty(),
+        "the restored relative is readable without sensitive access"
     );
     Ok(())
 }

@@ -165,6 +165,9 @@ pub fn demo_hook_names() -> Vec<String> {
 }
 
 pub async fn seed_into(conn: &mut PgConnection, ctx: &mut DemoContext) -> Result<()> {
+    // the hooks lock profiles and some import relatives: the household's history head comes first
+    // (`docs/design/shared-ancestor-sources.md`, section 5.7)
+    crate::family::shared::lock_history(&mut *conn, ctx.family.household_id).await?;
     let hooks: Vec<HookEntry> = HOOKS.read().map(|h| h.clone()).unwrap_or_default();
     for h in hooks {
         tracing::info!(hook = %h.name, "demo hook");

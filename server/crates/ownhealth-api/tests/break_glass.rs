@@ -3970,7 +3970,7 @@ async fn emergency_patterns_leave_out_a_shared_relative_that_is_sensitive_now() 
         ..SrcIn::manual(None)
     });
     let link = ancestors::create(&mut conn, &brother, &src, "person", Some(alex_user)).await?;
-    // The link and its first revision date from a month ago.
+    // The link dates from a month ago.
     sqlx::query("alter table family_member disable trigger family_member_lifecycle")
         .execute(&mut *conn)
         .await?;
@@ -3981,14 +3981,8 @@ async fn emergency_patterns_leave_out_a_shared_relative_that_is_sensitive_now() 
     sqlx::query("alter table family_member enable trigger family_member_lifecycle")
         .execute(&mut *conn)
         .await?;
-    sqlx::query(
-        "update family_ancestor_revision set recorded_at = recorded_at - interval '30 days'
-         where ancestor_id = (select ancestor_id from family_member where id = $1)",
-    )
-    .bind(link.id)
-    .execute(&mut *conn)
-    .await?;
-    let as_of = (Utc::now() - Duration::days(10)).date_naive();
+    // Shared facts after the #305 cutover read by history version, so the patterns read today.
+    let as_of = Utc::now().date_naive();
     let member = link.id.to_string();
     let pool = bg.env.pool().clone();
     // As the REST layer does for every request: Sam's open request counts only while armed.
@@ -4067,14 +4061,8 @@ async fn a_relative_made_sensitive_during_the_patterns_read_is_left_out() -> R {
     sqlx::query("alter table family_member enable trigger family_member_lifecycle")
         .execute(&mut *conn)
         .await?;
-    sqlx::query(
-        "update family_ancestor_revision set recorded_at = recorded_at - interval '30 days'
-         where ancestor_id = (select ancestor_id from family_member where id = $1)",
-    )
-    .bind(link.id)
-    .execute(&mut *conn)
-    .await?;
-    let as_of = (Utc::now() - Duration::days(10)).date_naive();
+    // Shared facts after the #305 cutover read by history version, so the patterns read today.
+    let as_of = Utc::now().date_naive();
     let member = link.id.to_string();
     let pool = bg.env.pool().clone();
     let reads = async |conn: &mut sqlx::PgConnection, user: Uuid| -> anyhow::Result<bool> {

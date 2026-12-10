@@ -27,7 +27,7 @@ use crate::observations::{CommitOptions, ObservationIn, commit_observation, supe
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
 
-pub const REVIEW_KINDS: [&str; 17] = [
+pub const REVIEW_KINDS: [&str; 21] = [
     "candidate_row",
     "agent_proposal",
     "fhir_unmapped",
@@ -45,6 +45,10 @@ pub const REVIEW_KINDS: [&str; 17] = [
     "family_proposal",
     "imaging_study",
     MCP_CHANGE_KIND,
+    crate::family::intake::LINK,
+    crate::family::intake::CHANGE,
+    crate::family::intake::CONFLICT,
+    crate::family::intake::ADOPT,
 ];
 
 /// Edits correct what was read; they never move a fact to another profile, household, document or
@@ -129,6 +133,19 @@ static ACCEPT_HANDLERS: LazyLock<RwLock<HashMap<String, AcceptHandler>>> = LazyL
     let mut m: HashMap<String, AcceptHandler> = HashMap::new();
     m.insert("candidate_row".into(), accept_candidate_boxed);
     m.insert(crate::gedcom::KIND.into(), crate::gedcom::accept_proposal_boxed);
+    m.insert(crate::family::intake::LINK.into(), crate::family::intake::accept_boxed);
+    m.insert(
+        crate::family::intake::CHANGE.into(),
+        crate::family::intake::accept_boxed,
+    );
+    m.insert(
+        crate::family::intake::CONFLICT.into(),
+        crate::family::intake::accept_conflict_boxed,
+    );
+    m.insert(
+        crate::family::intake::ADOPT.into(),
+        crate::family::intake::accept_adopt_boxed,
+    );
     RwLock::new(m)
 });
 
@@ -626,8 +643,15 @@ pub async fn accept_with(
 }
 
 /// Returns the profile id to lock `FOR NO KEY UPDATE` before locking `review_item` for family
-/// approvals (GEDCOM `family_proposal` and FHIR `FamilyMemberHistory`), matching `delete_profile`.
+/// approvals (GEDCOM `family_proposal`, FHIR `FamilyMemberHistory`, and the shared-relative kinds,
+/// whose keep-local and endpoint writes need that mode), matching `delete_profile`. The profile is
+/// taken in that mode before the document: a shared lock upgraded after the document is locked
+/// waits on a bulk review of the same file that holds its own shared lock and waits on the
+/// document (#305 review round 2, finding 6).
 pub fn family_approval_profile(item: &ReviewItem) -> Option<Uuid> {
+    if crate::family::intake::is_family_kind(&item.kind) {
+        return item.profile_id;
+    }
     let is_family = item.kind == crate::gedcom::KIND
         || (item.kind == "fhir_unmapped"
             && item.payload.get("projection").and_then(Value::as_str) == Some("family_member"));
@@ -643,6 +667,67 @@ pub fn family_approval_profile(item: &ReviewItem) -> Option<Uuid> {
     })
 }
 
+/// The profile whose household's shared family history an accept of `item` may write: family
+/// approvals, agent proposals (they may correct a shared relative) and document moves (they move
+/// placements). Its history head is locked before any other lock, as every shared writer does.
+fn family_history_profile(item: &ReviewItem) -> Option<Uuid> {
+    family_approval_profile(item).or_else(|| writes_family_history(item).then_some(item.profile_id).flatten())
+}
+
+/// Whether an accept of `item` may write shared family history: family approvals, agent proposals
+/// (they may correct a shared relative) and document moves (they move placements).
+fn writes_family_history(item: &ReviewItem) -> bool {
+    family_approval_profile(item).is_some()
+        || matches!(
+            item.kind.as_str(),
+            "agent_proposal"
+                | "mcp_change"
+                | "document_identity"
+                | "family_link"
+                | "family_change"
+                | "family_conflict"
+                | "family_adopt"
+        )
+}
+
+/// Proof that the caller of an accept may act on its item. [`lock_family_history`] takes one, so
+/// nobody waits on a household's history head before that check has run: a caller without access
+/// gets their answer at once, as for an unknown id, and learns nothing from the wait (#305 review
+/// round 3, finding 1). The REST accept route makes it from its caller check, for every kind.
+#[must_use]
+pub struct Cleared<'a>(&'a ReviewItem);
+
+impl<'a> Cleared<'a> {
+    /// The proof for `item`, made by a caller check that has just passed for it, and nowhere else.
+    pub fn checked(item: &'a ReviewItem) -> Self {
+        Cleared(item)
+    }
+}
+
+/// Lock the household history head an accept of the cleared item may write, before any profile,
+/// document or item lock (section 5.7). A conflict item may name no profile; it locks its
+/// household's head. The REST accept route and [`accept`] both take it first (#305 review,
+/// finding 9).
+pub async fn lock_family_history(conn: &mut PgConnection, cleared: &Cleared<'_>) -> Result<()> {
+    lock_history_for(conn, cleared.0).await
+}
+
+/// [`lock_family_history`] for the callers of [`accept`], which check the caller before they call.
+/// An item of a kind that may write shared family history locks its profile's household head, and
+/// one that names no profile (a conflict, a file that was unassigned when its item opened) its own
+/// household's: the accept may still reach the history through the file's later placements, and the
+/// head must come before the profile locks it takes on the way (#305 review round 5).
+async fn lock_history_for(conn: &mut PgConnection, item: &ReviewItem) -> Result<()> {
+    if let Some(profile_id) = family_history_profile(item) {
+        crate::family::shared::lock_history_of_profile(conn, profile_id).await?;
+    } else if writes_family_history(item)
+        && let Some(household) = item.household_id
+    {
+        crate::family::shared::lock_history(conn, household).await?;
+    }
+    Ok(())
+}
+
 async fn accept_in(
     conn: &mut PgConnection,
     blobs: Option<&BlobStore>,
@@ -651,6 +736,7 @@ async fn accept_in(
     edits: Option<&Value>,
 ) -> Result<Vec<Uuid>> {
     if let Some(existing) = get_item(&mut *conn, item_id).await? {
+        lock_history_for(&mut *conn, &existing).await?;
         if let Some(profile_id) = family_approval_profile(&existing) {
             if !crate::access::lock_profile_for_update(&mut *conn, profile_id).await? {
                 return Err(Error::Review(format!("review item {item_id} not found")));
@@ -696,7 +782,8 @@ async fn accept_in(
         (None, Some(h), _) => h(&mut *conn, &item, user_id, edits).await?,
         (None, None, _) => Vec::new(), // refused above
     };
-    sqlx::query("update review_item set status = 'accepted', decided_by = $1, decided_at = now(), result_ids = $2 where id = $3")
+    // a handler that closed the item itself (a family item whose file moved) keeps that decision
+    sqlx::query("update review_item set status = 'accepted', decided_by = $1, decided_at = now(), result_ids = $2 where id = $3 and status = 'open'")
         .bind(user_id)
         .bind(&created)
         .bind(item_id)

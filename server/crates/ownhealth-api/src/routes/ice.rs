@@ -150,15 +150,14 @@ async fn issue(State(rt): State<Runtime>, caller: Caller, Path(slug): Path<Strin
     let first = owner(&mut tx, &caller, &slug).await?;
     // Serialize reissues for this profile. Keep its locks, owner's grant, and login fixed until
     // the new card commits. NO KEY UPDATE permits foreign-key checks while a reader logs access.
-    let locked: Option<i32> = sqlx::query_scalar(
-        "select 1 from profile p join profile_grant g on g.profile_id = p.id join app_user u on u.id = g.user_id
-         where p.id = $1 and g.user_id = $2 and u.disabled_at is null for no key update of p for share of g, u",
+    let locked = ownhealth_core::access::lock_profile_with_grant(
+        &mut tx,
+        first.profile.id,
+        user,
+        ownhealth_core::access::ProfileLock::NoKeyUpdate,
     )
-    .bind(first.profile.id)
-    .bind(user)
-    .fetch_optional(&mut *tx)
     .await?;
-    if locked.is_none() {
+    if !locked {
         return Err(Error::access_denied("ice_owner", OWNER).into());
     }
     let perm = owner(&mut tx, &caller, &slug).await?;

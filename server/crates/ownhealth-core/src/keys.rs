@@ -133,6 +133,16 @@ fn hkdf32(ikm: &[u8], salt: Option<&[u8]>, info: &[u8]) -> Zeroizing<[u8; 32]> {
     out
 }
 
+/// HKDF-SHA-256 of `ikm` for one purpose (`info`).
+pub fn derive_key(ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    hkdf32(ikm, None, info)
+}
+
+/// HMAC-SHA-256 of the concatenated `parts` under `key`.
+pub fn mac32(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    hmac(key, parts).finalize().into_bytes().into()
+}
+
 fn hmac(key: &[u8], parts: &[&[u8]]) -> HmacSha256 {
     // HMAC takes a key of any length
     let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
@@ -198,6 +208,11 @@ impl Kek {
                 .as_deref()
                 .ok_or_else(|| KeyError::new(MISSING_KEY))?,
         )
+    }
+
+    /// A 32-byte key for one purpose (`info`), derived from the KEK. It never wraps or seals.
+    pub fn derive(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
+        hkdf32(&self.key[..], None, info)
     }
 
     /// 8 bytes that name this KEK without revealing it (an HMAC under the KEK).

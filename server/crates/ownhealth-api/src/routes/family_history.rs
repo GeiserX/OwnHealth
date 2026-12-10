@@ -37,12 +37,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Datelike;
 use ownhealth_core::Runtime;
-use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission};
+use ownhealth_core::access::{self, Permission, Principal, accessible_profiles, effective_permission};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
-use ownhealth_core::family::ancestors;
 use ownhealth_core::family::{
     self, Catalog, DerivedPlacement, EdgeIn, FamilyDocument, FamilyEdge, LinkChange, Member, MemberIn,
 };
+use ownhealth_core::family::{ancestors, gate};
 use ownhealth_core::gedcom;
 use ownhealth_core::langs::LANGS;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -240,17 +240,14 @@ impl Shown {
 }
 
 async fn shown(conn: &mut PgConnection, principal: &Principal, perm: &Permission) -> Result<Vec<Shown>, ApiError> {
-    let rows = family::list(&mut *conn, perm.profile.id, perm.may_read_sensitive("read:records")).await?;
+    let rows = gate::relatives(&mut *conn, perm).await?;
     let mut out = Vec::with_capacity(rows.len());
     for member in rows {
         let linked = match member.linked_profile_id {
             Some(id) => readable(&mut *conn, principal, id, true).await?,
             None => None,
         };
-        if !family::relative_visible(perm, member.ancestor_id.is_some(), !member.sensitivity.is_empty()) {
-            continue;
-        }
-        if !member.sensitivity.is_empty() {
+        if member.is_sensitive() {
             perm.record_read(&["read:sensitive"]);
         }
         let can_edit_shared = match (member.ancestor_id, principal.user_id) {
@@ -397,17 +394,8 @@ async fn editable(
     masked_ok: bool,
 ) -> Result<Member, ApiError> {
     let id = Uuid::parse_str(id).map_err(|_| unknown())?;
-    let m = family::get(&mut *conn, id)
-        .await?
-        .filter(|m| m.profile_id == perm.profile.id && m.status == "current");
-    let m = m.ok_or_else(unknown)?;
-    // a change needs read:sensitive on the caller's own grant: emergency access only reads
-    if m.ancestor_id.is_some() && !perm.own_scopes.contains("read:records") {
-        return Err(unknown());
-    }
-    if !m.sensitivity.is_empty() && !perm.own_only().may_read_sensitive("read:records") {
-        return Err(unknown());
-    }
+    // a change needs the caller's own grant to read the relative: emergency access only reads
+    let m = gate::changeable(&mut *conn, perm, id).await?.ok_or_else(unknown)?;
     if let Some(l) = m.linked_profile_id
         && !masked_ok
         && readable(&mut *conn, principal, l, false).await?.is_none()
@@ -422,9 +410,7 @@ async fn editable(
 }
 
 fn documents_shown(perm: &Permission, row: &Shown) -> bool {
-    !row.masked()
-        && perm.has("read:records")
-        && (row.member.sensitivity.is_empty() || perm.may_read_sensitive("read:records"))
+    !row.masked() && perm.has("read:records") && (!row.member.is_sensitive() || perm.may_read_sensitive("read:records"))
 }
 
 async fn fill_documents(conn: &mut PgConnection, perm: &Permission, row: &mut Shown) -> Result<(), ApiError> {
@@ -472,7 +458,9 @@ async fn fill_all_documents(conn: &mut PgConnection, perm: &Permission, rows: &m
 }
 
 async fn one(conn: &mut PgConnection, principal: &Principal, perm: &Permission, id: Uuid) -> Result<Value, ApiError> {
-    let member = family::get(&mut *conn, id).await?.ok_or_else(unknown)?;
+    let own = perm.own_only();
+    // the caller wrote this row; its facts show only when the caller's own grant reads them
+    let (member, seen) = gate::written(&mut *conn, &own, id).await?.ok_or_else(unknown)?;
     let linked = match member.linked_profile_id {
         Some(l) => readable(&mut *conn, principal, l, false).await?,
         None => None,
@@ -490,9 +478,10 @@ async fn one(conn: &mut PgConnection, principal: &Principal, perm: &Permission, 
         profile_documents: Vec::new(),
         can_edit_shared,
     };
-    let own = perm.own_only();
-    fill_documents(conn, &own, &mut row).await?;
-    Ok(row.out(own.has("read:records")))
+    if seen {
+        fill_documents(conn, &own, &mut row).await?;
+    }
+    Ok(row.out(seen))
 }
 
 fn document_ids(body: &Map<String, Value>, key: &str) -> Result<Vec<Uuid>, ApiError> {
@@ -677,7 +666,8 @@ async fn add(
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
     let member = member_in(perm.profile.id, &body, None)?;
     let own = perm.own_only();
-    if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
+    // the new version's own sensitivity, labels or restriction: the caller must be able to read it
+    if member.is_sensitive() && !own.may_read_sensitive("read:records") {
         return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
     }
     lock_profile(&mut tx, perm.profile.id).await?;
@@ -702,10 +692,7 @@ async fn add(
         }
         let user = caller.0.user_id.ok_or_else(unknown)?;
         let added = ancestors::create(&mut tx, &member, &source, "person", Some(user)).await?;
-        let ancestor = family::get(&mut tx, added.id)
-            .await?
-            .and_then(|row| row.ancestor_id)
-            .ok_or_else(unknown)?;
+        let ancestor = gate::ancestor_of(&mut tx, &perm, added.id).await?.ok_or_else(unknown)?;
         let staged = document_ids(&body, "attach_document_ids")?;
         ancestors::change_documents(&mut tx, &own, ancestor, user, &staged, &[]).await?;
         added
@@ -759,7 +746,8 @@ async fn update(
     // Nothing of a version the caller may not read decides the new one.
     let member = member_in(perm.profile.id, &body, keep.then_some(&old))?;
     let own = perm.own_only();
-    if !member.sensitivity.is_empty() && !own.may_read_sensitive("read:records") {
+    // the new version's own sensitivity, labels or restriction: the caller must be able to read it
+    if member.is_sensitive() && !own.may_read_sensitive("read:records") {
         return Err(ownhealth_core::Error::access_denied("insufficient_scope", "This needs read:sensitive.").into());
     }
     let reason = body
@@ -813,10 +801,7 @@ async fn update(
         }
         let user = caller.0.user_id.ok_or_else(unknown)?;
         let done = ancestors::promote(&mut tx, &old, &member, &src(&caller.0, perm.profile.id), user, &reason).await?;
-        let ancestor = family::get(&mut tx, done.id)
-            .await?
-            .and_then(|row| row.ancestor_id)
-            .ok_or_else(unknown)?;
+        let ancestor = gate::ancestor_of(&mut tx, &perm, done.id).await?.ok_or_else(unknown)?;
         ancestors::change_documents(
             &mut tx,
             &own,
@@ -932,15 +917,9 @@ async fn share_ancestor(
 
 async fn shared_for(conn: &mut PgConnection, perm: &Permission, raw: &str) -> Result<Member, ApiError> {
     let id = Uuid::parse_str(raw).map_err(|_| unknown())?;
-    family::get(conn, id)
+    gate::relative(conn, perm, id, family::Cutoff::Now)
         .await?
-        .filter(|row| {
-            row.profile_id == perm.profile.id
-                && row.status == "current"
-                && row.ancestor_id.is_some()
-                && perm.has("read:records")
-                && (row.sensitivity.is_empty() || perm.may_read_sensitive("read:records"))
-        })
+        .filter(|row| row.status == "current" && row.ancestor_id.is_some())
         .ok_or_else(unknown)
 }
 
@@ -1021,11 +1000,9 @@ async fn stage_ancestor_document(
         return Err(unknown());
     }
     let user = caller.0.user_id.ok_or_else(unknown)?;
-    sqlx::query_scalar::<_, Uuid>("select id from profile where id = $1 for share")
-        .bind(own.profile.id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(unknown)?;
+    if !access::lock_profile_for_share(&mut tx, own.profile.id).await? {
+        return Err(unknown());
+    }
     let result = store_ancestor_document(&rt, &mut tx, upload, None, Some(own.profile.id), user, sensitive).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!(result))))
@@ -1156,6 +1133,9 @@ async fn retract(
     }
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, None, Some("write")).await?;
+    // a retraction of a shared relative advances the household's history head, which comes before
+    // the profile (#305 review round 6)
+    family::shared::lock_history_of_profile(&mut tx, perm.profile.id).await?;
     lock_profile(&mut tx, perm.profile.id).await?;
     check_edge_graph_visibility(&perm)?;
     let old = editable(&mut tx, &caller.0, &perm, &id, true).await?;
@@ -1192,11 +1172,11 @@ fn edge_in(profile_id: Uuid, body: &Map<String, Value>) -> Result<EdgeIn, ApiErr
 
 /// Serialize graph mutations and visibility checks against concurrent member or edge writes
 /// on the same profile, matching the profile lock order used in `ownhealth_core::family`.
+/// Lock the household's family history head, then the profile: every family write takes the head
+/// before any other write lock (docs/design/shared-ancestor-sources.md, section 5.3).
 async fn lock_profile(conn: &mut PgConnection, profile_id: Uuid) -> Result<(), ApiError> {
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(profile_id)
-        .execute(&mut *conn)
-        .await?;
+    family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
+    access::lock_profile_for_update(&mut *conn, profile_id).await?;
     Ok(())
 }
 
@@ -1215,10 +1195,7 @@ fn check_edge_graph_visibility(perm: &Permission) -> Result<(), ApiError> {
 }
 
 async fn edge_endpoint_visible(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<bool, ApiError> {
-    let m = family::get(&mut *conn, id)
-        .await?
-        .filter(|m| m.profile_id == perm.profile.id && m.status == "current");
-    Ok(m.is_some_and(|m| m.sensitivity.is_empty() || perm.own_only().may_read_sensitive("read:records")))
+    Ok(gate::changeable(&mut *conn, perm, id).await?.is_some())
 }
 
 async fn check_edge_endpoint(conn: &mut PgConnection, perm: &Permission, id: Uuid) -> Result<(), ApiError> {
@@ -1633,10 +1610,7 @@ async fn share_writer(conn: &mut PgConnection, caller: &Caller, p: &str) -> Resu
     let perm = share_manager(&mut *conn, caller, p).await?;
     // no key update: it still waits for a claim and for another write of this source, and it lets a
     // share that references this profile check its foreign key meanwhile (no A-to-B, B-to-A deadlock)
-    sqlx::query("select 1 from profile where id = $1 for no key update")
-        .bind(perm.profile.id)
-        .execute(&mut *conn)
-        .await?;
+    access::lock_profile_for_update(&mut *conn, perm.profile.id).await?;
     share_manager(conn, caller, p).await
 }
 
@@ -1653,23 +1627,11 @@ async fn share_writer_with_target(
     let target = share_target(&mut *conn, &source, target_ref).await?;
     let (src_id, tgt_id) = (source.profile.id, target.id);
     if src_id < tgt_id {
-        sqlx::query("select 1 from profile where id = $1 for no key update")
-            .bind(src_id)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("select 1 from profile where id = $1 for share")
-            .bind(tgt_id)
-            .execute(&mut *conn)
-            .await?;
+        access::lock_profile_for_update(&mut *conn, src_id).await?;
+        access::lock_profile_for_share(&mut *conn, tgt_id).await?;
     } else {
-        sqlx::query("select 1 from profile where id = $1 for share")
-            .bind(tgt_id)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("select 1 from profile where id = $1 for no key update")
-            .bind(src_id)
-            .execute(&mut *conn)
-            .await?;
+        access::lock_profile_for_share(&mut *conn, tgt_id).await?;
+        access::lock_profile_for_update(&mut *conn, src_id).await?;
     }
     // Re-read both rows after locking so any concurrent claim or birth-date edit is visible.
     let perm = share_manager(&mut *conn, caller, p).await?;
@@ -1798,8 +1760,9 @@ async fn list_shares(State(rt): State<Runtime>, caller: Caller, Path(p): Path<St
         } else {
             sqlx::query_scalar(
                 "select m.relationship from family_member m join family_member_link l on l.family_member_id = m.id \
+             join family_member_access access on access.id = m.id \
              where m.profile_id = $1 and m.status = 'current' and l.linked_profile_id = $2 \
-             and ($3 or m.sensitivity = '{}') limit 1",
+             and ($3 or not access.sensitive) limit 1",
             )
             .bind(t.id)
             .bind(perm.profile.id)

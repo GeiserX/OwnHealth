@@ -157,6 +157,7 @@ fn expand(res: Value, prefix: &str, out: &mut Read) -> Result<()> {
     // into its own `meta.security`, so its facts, its held review item and the document's
     // `sensitive` flag read them as the entry's own. The Bundle counts on its own too, so a labelled
     // Bundle with no entry still makes its file sensitive.
+    // gate: labels, a Bundle's category labels pass to its entries; a relative's restriction is its own
     let inherited: Vec<Value> = if mapping::sensitivity(&res).is_empty() {
         Vec::new()
     } else {
@@ -223,12 +224,35 @@ pub async fn import_fhir(conn: &mut PgConnection, blobs: &BlobStore, document_id
     import_fhir_for_profile(conn, blobs, document_id, None).await
 }
 
+/// A document's profile, blob sha256 (hex), mime, filename and whether it was imported, read
+/// before the locks.
+type DocHint = (Option<Uuid>, String, String, Option<String>, bool);
+
 pub(crate) async fn import_fhir_for_profile(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
     approved_profile: Option<Uuid>,
 ) -> Result<ImportSummary> {
+    // Read and parse the file before the locks: a large bundle must not hold the household's
+    // history head while it parses (#305 review, finding 9). The locked row is checked against it.
+    let hint: Option<DocHint> = sqlx::query_as(
+        "select profile_id, encode(blob_sha256, 'hex'), mime, filename, flags ? 'import' from document where id = $1",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let prepared = match hint {
+        Some((Some(profile), sha, mime, filename, false)) => {
+            let ndjson = is_ndjson(&mime, filename.as_deref());
+            match blobs.get_bytes(BlobOwner::Profile(profile), &sha) {
+                Ok(bytes) => read(&bytes, ndjson).ok().map(|file| (profile, sha, ndjson, file)),
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+    lock_family_history_of_document(&mut *conn, document_id).await?;
     let Some(doc) = crate::jobs::lock_profile_then_document(&mut *conn, document_id, approved_profile).await? else {
         let mut summary = ImportSummary::new(document_id.to_string());
         summary.reasons.insert("not_assigned_or_retracted".into(), 1);
@@ -258,8 +282,17 @@ pub(crate) async fn import_fhir_for_profile(
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("unknown profile {profile_id}")))?;
-    let ndjson = mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson");
-    let file = read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?;
+    // the file read before the locks, when the document still holds the same bytes on the same
+    // profile; otherwise it is read again here
+    let ndjson = is_ndjson(&mime, filename.as_deref());
+    let file = match prepared {
+        Some((profile, prepared_sha, prepared_ndjson, file))
+            if profile == profile_id && prepared_sha == sha && prepared_ndjson == ndjson =>
+        {
+            file
+        }
+        _ => read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?,
+    };
     let key = file.bundle_id.clone().unwrap_or_else(|| format!("doc-{}", &sha[..12]));
     let (summary, identity) = import_read(conn, &file, &profile, document_id, &key, "FHIR").await?;
     mark_imported(conn, document_id, &summary, Some(&identity)).await?;
@@ -465,13 +498,28 @@ pub(crate) async fn import_pull_with_identity(
         .await?;
     let profile_id =
         profile_id.ok_or_else(|| Error::Invalid("a pull is stored on the profile of its connection".into()))?;
+    // the pull's own bytes, read before the locks: only a pull that carries a relative may add shared
+    // family history, whose head every shared writer locks first; any other pull stays off it (#305
+    // review round 4)
+    let ndjson = mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson");
+    let file = read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?;
+    if carries_relatives(&file.entries) {
+        family::shared::lock_history_of_profile(&mut *conn, profile_id).await?;
+    }
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
-    let (kind, label, source_profile, issuer): (String, String, Option<Uuid>, Option<String>) =
-        sqlx::query_as("select kind, label, profile_id, config#>>'{endpoints,issuer}' from source where id = $1")
-            .bind(source_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("unknown source {source_id}")))?;
+    let (kind, label, source_profile, issuer, granted_patient): (
+        String,
+        String,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select kind, label, profile_id, config#>>'{endpoints,issuer}', config->>'patient' from source where id = $1",
+    )
+    .bind(source_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("unknown source {source_id}")))?;
     if source_profile != Some(profile_id) {
         return Err(Error::Invalid(
             "a pull is stored on the profile of its connection".into(),
@@ -480,8 +528,6 @@ pub(crate) async fn import_pull_with_identity(
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("unknown profile {profile_id}")))?;
-    let ndjson = mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson");
-    let file = read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?;
     let key = file.bundle_id.clone().unwrap_or_else(|| format!("doc-{}", &sha[..12]));
     let entries = &file.entries;
     let imported_before = flags.get("import").is_some_and(|d| truthy(Some(d)));
@@ -510,6 +556,10 @@ pub(crate) async fn import_pull_with_identity(
         file.labelled_bundles,
         None,
         Some(pull),
+        FamilyNs::Connector {
+            base: fhir_base.clone(),
+            patient: granted_patient,
+        },
     )
     .await?;
     if tally.unprojected > 0 {
@@ -561,6 +611,59 @@ pub async fn import_resources(
         0,
         None,
         None,
+        FamilyNs::File,
+    )
+    .await?;
+    Ok((summary, identity))
+}
+
+/// Where the source streams of a file's relatives live (`docs/design/shared-ancestor-sources.md`,
+/// section 5.5): an uploaded file's `fullUrl` base, a SMART Health Card's verified signer, or a
+/// connector's authenticated server and the patient its grant names.
+#[derive(Debug, Clone, Default)]
+pub enum FamilyNs {
+    #[default]
+    File,
+    Signer(String),
+    Connector {
+        base: Option<String>,
+        patient: Option<String>,
+    },
+    /// A C-CDA document: each organizer's `id` as `urn:hl7ii:{root}:{extension}` in the entry's
+    /// `fullUrl`, under the `recordTarget` patient id (`root|extension`).
+    Ccda {
+        patient: Option<String>,
+    },
+}
+
+/// [`import_read`] for the relatives of one SMART Health Card: their streams live under the card's
+/// verified `iss`.
+pub async fn import_read_ns(
+    conn: &mut PgConnection,
+    file: &Read,
+    profile: &Profile,
+    document_id: Uuid,
+    bundle_key: &str,
+    label: &str,
+    ns: FamilyNs,
+) -> Result<(ImportSummary, String)> {
+    // the card's verified signer also keys the import source of its other facts
+    let signer = match &ns {
+        FamilyNs::Signer(iss) => Some(iss.clone()),
+        _ => None,
+    };
+    let (summary, identity, _) = import_with(
+        conn,
+        &file.entries,
+        profile,
+        document_id,
+        bundle_key,
+        None,
+        label,
+        file.labelled_bundles,
+        signer.as_deref(),
+        None,
+        ns,
     )
     .await?;
     Ok((summary, identity))
@@ -599,6 +702,7 @@ pub(crate) async fn import_read_with_signer(
         file.labelled_bundles,
         signer,
         None,
+        FamilyNs::File,
     )
     .await?;
     Ok((summary, identity))
@@ -618,6 +722,7 @@ async fn import_with(
     labelled_bundles: i64,
     signer: Option<&str>,
     pull: Option<Pull<'_>>,
+    family_ns: FamilyNs,
 ) -> Result<(ImportSummary, String, Tally)> {
     if let Some(e) = entries
         .iter()
@@ -625,17 +730,7 @@ async fn import_with(
     {
         return Err(Error::Invalid(format!("'resourceType' missing at {}", e.pointer)));
     }
-    let mut index: HashMap<String, &Value> = HashMap::new();
-    for e in entries {
-        let r = &e.resource;
-        if let Some(id) = py::get_truthy(Some(r), "id") {
-            index.insert(format!("{}/{}", e.rtype(), py::py_str(Some(id))), r);
-        }
-        if let Some(url) = e.full_url.as_deref().filter(|u| !u.is_empty()) {
-            index.insert(url.to_string(), r);
-        }
-    }
-    let run_index = Index(index);
+    let run_index = Index::of(entries);
     let smart_medications = pull.as_ref().filter(|p| p.kind == crate::smart::KIND).map(|p| {
         let mut index = smart_medication::Index::default();
         if let Some(base) = p.fhir_base {
@@ -646,21 +741,19 @@ async fn import_with(
         index
     });
 
+    let patients = Patients::of(entries.iter().filter(|e| e.rtype() == "Patient").collect());
+    // the Patient the file is about, resolved once ([`file_subject`]): the bundle's identity is read
+    // from it, and the bundle's identity and a person's placement of the file hold only for its
+    // relatives. A subject the file does not hold, or holds ambiguously, is no one's.
+    let vouched = file_subject(entries, &patients);
     let identity = match identity {
         Some(i) => i.to_string(),
-        None => {
-            let mut patient = None;
-            if let Some(c) = entries.iter().find(|e| e.rtype() == "Composition") {
-                patient = run_index.resolve(
-                    c.resource
-                        .get("subject")
-                        .and_then(|s| s.get("reference"))
-                        .and_then(Value::as_str),
-                );
-            }
-            let patient = patient.or_else(|| entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource));
-            mapping::match_patient(patient, &profile.display_name, profile.birth_date).to_string()
-        }
+        None => mapping::match_patient(
+            vouched.map(|i| &patients[i].resource),
+            &profile.display_name,
+            profile.birth_date,
+        )
+        .to_string(),
     };
 
     let mut report_keys: HashMap<String, String> = HashMap::new();
@@ -676,9 +769,28 @@ async fn import_with(
         }
     }
 
+    if carries_relatives(entries) {
+        // the history head comes before the profile; the entry points lock it first, this one
+        // re-takes it for callers that hold no profile lock yet (a caller that locked the profile
+        // first fails the debug-build order check here)
+        family::shared::lock_history_of_profile(&mut *conn, profile.id).await?;
+    }
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
+    let family_patient = match &family_ns {
+        FamilyNs::Ccda { patient } => patient.clone(),
+        FamilyNs::Connector { patient, .. } => patient.clone().or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.rtype() == "Patient")
+                .and_then(|e| py::get_truthy(Some(&e.resource), "id").map(|id| py::py_str(Some(id))))
+        }),
+        _ => patient_identifier(entries),
+    };
     lock_versions(&mut *conn, profile.id).await?;
     let source = ImportSource::register(conn, document_id, bundle_key, issuer_key(entries), signer).await?;
+    // a file a person moved here: the move stands in for the identity check of its relatives'
+    // shared route (finding 7); a pull never is
+    let placed = pull.is_none() && family::intake::placed_on(&mut *conn, document_id, profile.id).await?;
     let mut run = Run {
         profile,
         document_id,
@@ -693,7 +805,29 @@ async fn import_with(
         reviewed_ingest: ownhealth_core::documents::reviewed_ingest(&mut *conn, document_id).await?,
         pull,
         tally: Tally::default(),
+        family_ns,
+        family_patient,
+        patients,
+        vouched,
+        placed,
     };
+    // the file's sensitivity before any entry routes: a relative read from it is compared with
+    // everything the file holds, not with the entries read before it (finding 12)
+    let (sensitive, unprojected) = run.scan(entries);
+    let sensitive = sensitive + labelled_bundles;
+    if sensitive > 0 || unprojected > 0 {
+        sqlx::query(
+            "update document set flags = flags
+               || case when $1 > 0 then jsonb_build_object('sensitive', $1::bigint) else '{}' end
+               || case when $2 > 0 then jsonb_build_object('unprojected', $2::bigint) else '{}' end
+             where id = $3",
+        )
+        .bind(sensitive)
+        .bind(unprojected)
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     for e in entries {
         run.one(conn, e).await?;
     }
@@ -714,6 +848,21 @@ async fn import_with(
 struct Index<'a>(HashMap<String, &'a Value>);
 
 impl<'a> Index<'a> {
+    /// Every entry by `ResourceType/id` and by its `fullUrl`.
+    fn of(entries: &'a [Entry]) -> Index<'a> {
+        let mut index: HashMap<String, &Value> = HashMap::new();
+        for e in entries {
+            let r = &e.resource;
+            if let Some(id) = py::get_truthy(Some(r), "id") {
+                index.insert(format!("{}/{}", e.rtype(), py::py_str(Some(id))), r);
+            }
+            if let Some(url) = e.full_url.as_deref().filter(|u| !u.is_empty()) {
+                index.insert(url.to_string(), r);
+            }
+        }
+        Index(index)
+    }
+
     fn resolve(&self, reference: Option<&str>) -> Option<&'a Value> {
         let r = reference.filter(|r| !r.is_empty())?;
         if let Some(v) = self.0.get(r) {
@@ -723,6 +872,70 @@ impl<'a> Index<'a> {
         let tail = parts[parts.len().saturating_sub(2)..].join("/");
         self.0.get(&tail).copied()
     }
+}
+
+/// Lock the history head of the document's household before its profile: an import may add shared
+/// family history (`docs/design/shared-ancestor-sources.md`, section 5.7).
+pub(crate) async fn lock_family_history_of_document(conn: &mut PgConnection, document_id: Uuid) -> Result<()> {
+    let household: Option<Uuid> = sqlx::query_scalar("select household_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(h) = household {
+        family::shared::lock_history(conn, h).await?;
+    }
+    Ok(())
+}
+
+/// Whether `entries` hold a relative (a FamilyMemberHistory): only then may their import publish
+/// shared family history, and only then does an entry point take the household's history head before
+/// its profile ([`crate::jobs::lock_history_then_profile`]).
+pub fn carries_relatives(entries: &[Entry]) -> bool {
+    entries.iter().any(|e| e.rtype() == "FamilyMemberHistory")
+}
+
+fn is_ndjson(mime: &str, filename: Option<&str>) -> bool {
+    mime == "application/fhir+ndjson" || filename.unwrap_or_default().to_lowercase().ends_with(".ndjson")
+}
+
+/// The bundle's Patient identifier, `system|value`, for the streams of its relatives.
+fn patient_identifier(entries: &[Entry]) -> Option<String> {
+    identifier_of(entries.iter().find(|e| e.rtype() == "Patient").map(|e| &e.resource)?)
+}
+
+/// A Patient's first identifier, `system|value`.
+fn identifier_of(patient: &Value) -> Option<String> {
+    py::list(Some(patient), "identifier").iter().find_map(|ident| {
+        let value = py::get_truthy(Some(ident), "value")?;
+        let system = py::get_truthy(Some(ident), "system")
+            .map(|s| py::py_str(Some(s)))
+            .unwrap_or_default();
+        Some(format!("{system}|{}", py::py_str(Some(value))))
+    })
+}
+
+/// An Identifier as one exact key, `(system, value)` (an empty system when it has none), or None when
+/// it has no value: an identifier with no value identifies no one. The pair is kept apart, never joined
+/// with a delimiter, so a `|` inside a system or a value cannot make two identifiers one.
+fn identifier_key(identifier: &Value) -> Option<IdentifierKey> {
+    let value = identifier
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())?;
+    let system = identifier.get("system").and_then(Value::as_str).unwrap_or_default();
+    Some((system.to_string(), value.to_string()))
+}
+
+/// An Identifier's `(system, value)` ([`identifier_key`]).
+type IdentifierKey = (String, String);
+
+/// The base of an absolute `fullUrl` that ends with the resource's type and id.
+fn full_url_base(e: &Entry) -> Option<String> {
+    let url = e.full_url.as_deref()?;
+    let tail = format!("/{}/{}", e.rtype(), py::py_str(e.resource.get("id")));
+    ((url.starts_with("http://") || url.starts_with("https://")) && url.ends_with(&tail))
+        .then(|| url[..url.len() - tail.len()].trim_end_matches('/').to_string())
+        .filter(|b| !b.is_empty())
 }
 
 /// Who issued these resource ids, as a short hash, or None when the file does not say.
@@ -780,6 +993,28 @@ struct Run<'a> {
     /// Set for a connector pull: the `source_item` ledger and grouped unmapped resources.
     pull: Option<Pull<'a>>,
     tally: Tally,
+    family_ns: FamilyNs,
+    family_patient: Option<String>,
+    /// Every Patient of the bundle: a relative's own subject is checked against them
+    /// ([`Run::family_subject`]).
+    patients: Patients<'a>,
+    /// The index in `patients` of the Patient the file is about ([`file_subject`]): the Composition's
+    /// subject resolved exactly, or the only Patient of a file whose Composition names none. The
+    /// bundle's `identity` is read from this Patient, and it and a person's placement of the file hold
+    /// for a relative of this Patient only.
+    vouched: Option<usize>,
+    /// A person placed the file on this profile ([`family::intake::mark_placed`]).
+    placed: bool,
+}
+
+/// Whose family history a relative is ([`Run::family_subject`]): the identity of its own subject
+/// against the profile, and the patient key its stream lives under.
+struct FamilySubject {
+    identity: String,
+    patient: Option<String>,
+    /// The subject is the Patient the file is about, resolved exactly (or the file names none): a
+    /// person's placement of the file vouches for it, and for no other Patient.
+    bundle: bool,
 }
 
 impl Run<'_> {
@@ -951,30 +1186,52 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// What entry `e` (mapped as `m`; None for a context entry) adds to the file's flags: whether it
+    /// makes the file sensitive (a security label, or a record or relative the mapper read as
+    /// sensitive), and whether a pull's bundle holds it unread (nothing read it for sensitivity). The
+    /// tally of [`Run::one`] and the scan before any entry routes ([`Run::scan`]) both count with it.
+    fn marks(&self, e: &Entry, m: Option<&Mapped>) -> (bool, bool) {
+        let labelled = labelled(e);
+        if is_context(e.rtype()) {
+            return (labelled, false);
+        }
+        let unprojected = self.pull.is_some() && matches!(m, None | Some(Mapped::Unmapped(_) | Mapped::Skip(_)));
+        (labelled || mapped_sensitive(m), unprojected)
+    }
+
+    /// The file's `sensitive` and `unprojected` counts, read from every entry before any of them is
+    /// imported: the flags [`import_with`] writes at the end, written first, so a relative routed
+    /// while other entries still wait is compared with the file's real sensitivity (#305 review round
+    /// 2, finding 12).
+    fn scan(&self, entries: &[Entry]) -> (i64, i64) {
+        let mut out = (0, 0);
+        for e in entries {
+            let m = if is_context(e.rtype()) { None } else { self.map(e) };
+            let (sensitive, unprojected) = self.marks(e, m.as_ref());
+            out.0 += i64::from(sensitive);
+            out.1 += i64::from(unprojected);
+        }
+        out
+    }
+
     async fn one(&mut self, conn: &mut PgConnection, e: &Entry) -> Result<()> {
-        let r = &e.resource;
         let rtype = e.rtype();
         let pulled = self.pull.as_ref().map(|p| (p.source_id, p.sha.to_string()));
         // the stored file, a pull's bundle or an upload, holds every entry as received, whatever this
         // run does with it below
-        let labelled = !mapping::sensitivity(r).is_empty();
         if is_context(rtype) {
             self.tally.context += 1;
-            self.tally.sensitive += i64::from(labelled);
+            self.tally.sensitive += i64::from(self.marks(e, None).0);
             return Ok(()); // context for the others; kept in the stored bundle
         }
         let m = self.map(e);
-        if labelled || mapped_sensitive(m.as_ref()) {
-            self.tally.sensitive += 1;
-        }
+        let (sensitive, unprojected) = self.marks(e, m.as_ref());
+        self.tally.sensitive += i64::from(sensitive);
         let Some((source_id, sha)) = pulled else {
             self.import_one(&mut *conn, e, m, "").await?;
             return Ok(());
         };
-        if matches!(m, None | Some(Mapped::Unmapped(_) | Mapped::Skip(_))) {
-            // the bundle holds it as received, and nothing read it for sensitivity
-            self.tally.unprojected += 1;
-        }
+        self.tally.unprojected += i64::from(unprojected);
         // A pull asks the source's ledger first: a resource it sent before, in this version, in a
         // pull that still holds it, is not imported again, whatever a person did with it since. One
         // this run already grouped (twice in the bundle) waits for its summary's ledger row.
@@ -1090,28 +1347,14 @@ impl Run<'_> {
 
     /// The mapper's reading of a resource; None for a type with no table.
     fn map(&self, e: &Entry) -> Option<Mapped> {
-        let r = &e.resource;
-        let pid = self.profile.id;
-        match e.rtype() {
-            "Observation" => Some(mapping::observation(r)),
-            "Condition" => Some(mapping::condition(r, pid)),
-            "AllergyIntolerance" => Some(mapping::allergy(r, pid)),
-            "Immunization" => Some(mapping::immunization(r, pid)),
-            "Procedure" => Some(mapping::procedure(r, pid)),
-            "Encounter" => Some(mapping::encounter(r, pid)),
-            "MedicationStatement" | "MedicationRequest" => {
-                let medication = r["medicationReference"]["reference"].as_str();
-                Some(mapping::medication(r, pid, |reference| {
-                    if reference == medication {
-                        self.resolve_medication(e, reference)
-                    } else {
-                        self.index.resolve(reference)
-                    }
-                }))
+        let medication = e.resource["medicationReference"]["reference"].as_str();
+        map_with(e, self.profile.id, |reference| {
+            if reference == medication {
+                self.resolve_medication(e, reference)
+            } else {
+                self.index.resolve(reference)
             }
-            "FamilyMemberHistory" => Some(mapping::family_member_history(r, pid)),
-            _ => None,
-        }
+        })
     }
 
     /// Import one resource as `m` maps it. `key` is its ledger key in a pull (empty for a file).
@@ -1386,7 +1629,282 @@ impl Run<'_> {
     }
 }
 
+/// What a relative's `patient.reference` names among the bundle's Patients ([`named_patient`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    /// The Patient at this index of the bundle's Patients.
+    Patient(usize),
+    /// No reference, and the file holds no Patient: the relative is the file's own person.
+    FileWide,
+    /// No Patient of the bundle: a reference that matches none or several, names another resource
+    /// type, or is absent while the bundle has several Patients. The relative is held.
+    Nothing,
+}
+
+/// The bundle's Patients, indexed once per bundle (#305 review round 5): by `fullUrl` and by id, each
+/// key with every Patient that has it, so a key two Patients share stays ambiguous.
+pub(crate) struct Patients<'a> {
+    entries: Vec<&'a Entry>,
+    by_url: HashMap<&'a str, Vec<usize>>,
+    by_id: HashMap<String, Vec<usize>>,
+    /// By `fullUrl` and id together: the Patient a base-qualified relative reference names.
+    by_url_id: HashMap<(String, String), Vec<usize>>,
+    /// By each identifier a Patient carries, `(system, value)` ([`identifier_key`]).
+    by_identifier: HashMap<IdentifierKey, Vec<usize>>,
+}
+
+impl<'a> Patients<'a> {
+    pub(crate) fn of(entries: Vec<&'a Entry>) -> Self {
+        let mut by_url: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_url_id: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        let mut by_identifier: HashMap<IdentifierKey, Vec<usize>> = HashMap::new();
+        for (i, p) in entries.iter().enumerate() {
+            let mut keys: Vec<IdentifierKey> = py::list(Some(&p.resource), "identifier")
+                .iter()
+                .filter_map(identifier_key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            for key in keys {
+                by_identifier.entry(key).or_default().push(i);
+            }
+            let url = p.full_url.as_deref();
+            if let Some(url) = url {
+                by_url.entry(url).or_default().push(i);
+            }
+            if let Some(id) = py::get_truthy(Some(&p.resource), "id") {
+                let id = py::py_str(Some(id));
+                if let Some(url) = url {
+                    by_url_id.entry((url.to_string(), id.clone())).or_default().push(i);
+                }
+                by_id.entry(id).or_default().push(i);
+            }
+        }
+        Patients {
+            entries,
+            by_url,
+            by_id,
+            by_url_id,
+            by_identifier,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn url(&self, url: &str) -> &[usize] {
+        self.by_url.get(url).map_or(&[], Vec::as_slice)
+    }
+
+    fn id(&self, id: &str) -> &[usize] {
+        self.by_id.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The Patients that carry this identifier key.
+    fn identified(&self, key: &IdentifierKey) -> &[usize] {
+        self.by_identifier.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    /// The Patients with this id at this `fullUrl`.
+    fn at(&self, url: &str, id: &str) -> &[usize] {
+        self.by_url_id
+            .get(&(url.to_string(), id.to_string()))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+impl std::ops::Index<usize> for Patients<'_> {
+    type Output = Entry;
+    fn index(&self, i: usize) -> &Entry {
+        self.entries[i]
+    }
+}
+
+/// A reference without its version: `<head>/_history/<version>` with a version that is one
+/// non-empty path segment gives `<head>`; a reference with no `/_history/` is itself. None for a
+/// malformed version (empty, or with more segments after it), which names nothing.
+fn unversioned(reference: &str) -> Option<&str> {
+    match reference.split_once("/_history/") {
+        None => Some(reference),
+        Some((head, version)) if !version.is_empty() && !version.contains('/') => Some(head),
+        Some(_) => None,
+    }
+}
+
+/// The Patient the file is about, as an index in `patients`, resolved once for both the bundle's
+/// identity and the relatives it vouches for (#328 review round 4). The first Composition's `subject`
+/// names it by exact match ([`name_patient`], read against the Composition's own base): a reference,
+/// or an identifier that exactly one Patient carries. A file with no Composition, or a Composition with
+/// no subject, is about its only Patient, and about no one when it holds several or none. Nothing
+/// falls back to the first Patient, and nothing matches by suffix.
+fn file_subject(entries: &[Entry], patients: &Patients<'_>) -> Option<usize> {
+    let composition = entries.iter().find(|e| e.rtype() == "Composition");
+    let subject = composition.and_then(|c| c.resource.get("subject"));
+    match name_patient(subject, composition.and_then(full_url_base), patients) {
+        Named::Patient(i) => Some(i),
+        Named::FileWide | Named::Nothing => None,
+    }
+}
+
+/// The Patient a relative's `patient` names, by exact match only (#305 review rounds 4 to 6), total
+/// over every reference shape. A reference that is a Patient's `fullUrl` names that Patient; an
+/// absolute, `urn:` or `resource:n` reference names nothing else. A relative `Patient/id` resolves
+/// against the base of the relative's own `fullUrl`, as FHIR resolves a relative reference inside a
+/// bundle: when the relative has a base it names the Patient whose `fullUrl` is `{base}/Patient/id`
+/// and whose id is `id`, never one at another base (another server's), even when one Patient alone has
+/// that id; a Patient with no `fullUrl` stands for it only when it is the one Patient with that id.
+/// Without a base it names the one Patient with that id. A version suffix is ignored only as
+/// `/_history/<one non-empty segment>`; any other `/_history/` names nothing. Nothing ever matches by
+/// suffix, so `https://two.example/fhir/Patient/p` never names `https://one.example/fhir/Patient/p`,
+/// and a reference to a Patient the file left out names nothing even when the file holds no Patient
+/// at all. A `patient.identifier` with no reference names the one Patient that carries that
+/// identifier, and nothing when none or several do. Only a relative with neither names the only
+/// Patient.
+fn named_patient(relative: &Entry, patients: &Patients<'_>) -> Named {
+    name_patient(relative.resource.get("patient"), full_url_base(relative), patients)
+}
+
+/// [`named_patient`] for any Reference to a Patient (`subject`), read against `base`: the base of the
+/// `fullUrl` of the resource that holds it.
+fn name_patient(subject: Option<&Value>, base: Option<String>, patients: &Patients<'_>) -> Named {
+    let reference = subject
+        .and_then(|p| p.get("reference"))
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty());
+    let one = |hits: &[usize]| match hits {
+        [i] => Named::Patient(*i),
+        _ => Named::Nothing,
+    };
+    let Some(r) = reference else {
+        // an identifier is an identity: it names the Patient that carries it, never "the only one"
+        if let Some(identifier) = subject.and_then(|p| p.get("identifier")).filter(|i| !i.is_null()) {
+            return identifier_key(identifier).map_or(Named::Nothing, |key| one(patients.identified(&key)));
+        }
+        return match patients.len() {
+            0 => Named::FileWide,
+            1 => Named::Patient(0),
+            _ => Named::Nothing,
+        };
+    };
+    let Some(r) = unversioned(r) else {
+        return Named::Nothing;
+    };
+    let by_url = patients.url(r);
+    // an absolute, `urn:` or SMART Health Card `resource:n` reference names a `fullUrl` and nothing else
+    if !by_url.is_empty() || r.contains(':') {
+        return one(by_url);
+    }
+    let Some(id) = r
+        .strip_prefix("Patient/")
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    else {
+        return Named::Nothing;
+    };
+    let same_id = patients.id(id);
+    match base {
+        // the reference against the relative's own base: the Patient at that `fullUrl`, never one at
+        // another base, even when it is the only one with the id; a Patient with no `fullUrl` sits at
+        // no base, so it stands only when no other Patient has the id (#305 review round 6: beside a
+        // Patient at another base, nothing says which one the relative meant)
+        Some(base) => match patients.at(&format!("{base}/{r}"), id) {
+            [] => match same_id {
+                [i] if patients[*i].full_url.is_none() => Named::Patient(*i),
+                _ => Named::Nothing,
+            },
+            hits => one(hits),
+        },
+        None => one(same_id),
+    }
+}
+
 impl Run<'_> {
+    /// Whose family history the relative `e` is, from its own `patient.reference` (#305 review round
+    /// 2, finding 1): the bundle's identity holds only for a relative of the Patient the file is
+    /// about, resolved exactly (`vouched`, #305 review round 6). A relative of another Patient in the bundle is checked against the profile on its own,
+    /// and its stream lives under that Patient's identifier. [`named_patient`] reads the reference
+    /// by exact match; one that names no Patient of the bundle, or none when the bundle has several,
+    /// is held (`missing`), whether the file was uploaded or a person moved it here; a pull's
+    /// relative of another patient than the granted one is a `mismatch`. Only a relative that names
+    /// no Patient, in a file that holds none, keeps the bundle's identity.
+    fn family_subject(&self, e: &Entry) -> FamilySubject {
+        let held = |identity: &str| FamilySubject {
+            identity: identity.into(),
+            patient: None,
+            bundle: false,
+        };
+        let granted = match &self.family_ns {
+            FamilyNs::Connector { patient: Some(g), .. } => Some(g.as_str()),
+            _ => None,
+        };
+        let (index, subject) = match named_patient(e, &self.patients) {
+            Named::Patient(i) => (i, &self.patients[i].resource),
+            // a file with no Patient and a relative that names none: the file's own person
+            Named::FileWide => {
+                return FamilySubject {
+                    identity: self.identity.into(),
+                    patient: self.family_patient.clone(),
+                    bundle: true,
+                };
+            }
+            // a pull's relative that names no Patient of the pull is not the granted patient's
+            Named::Nothing if granted.is_some() => return held("mismatch"),
+            Named::Nothing => return held("missing"),
+        };
+        let bundle = self.vouched == Some(index);
+        let identity = if bundle {
+            self.identity.to_string()
+        } else {
+            mapping::match_patient(Some(subject), &self.profile.display_name, self.profile.birth_date).to_string()
+        };
+        let subject_id = py::get_truthy(Some(subject), "id").map(|id| py::py_str(Some(id)));
+        let patient = match &self.family_ns {
+            FamilyNs::File | FamilyNs::Signer(_) => identifier_of(subject),
+            FamilyNs::Connector { patient: Some(g), .. } => {
+                if subject_id.as_deref() != Some(g.as_str()) {
+                    return held("mismatch");
+                }
+                Some(g.clone())
+            }
+            FamilyNs::Connector { patient: None, .. } => subject_id,
+            FamilyNs::Ccda { .. } => self.family_patient.clone(),
+        };
+        FamilySubject {
+            identity,
+            patient,
+            bundle,
+        }
+    }
+
+    /// The source stream of a relative (section 5.5) under its subject's patient key, or None when a
+    /// part is missing.
+    fn family_stream(&self, e: &Entry, patient: Option<&str>) -> Option<family::intake::Stream> {
+        use family::resolve::NsKind;
+        if let FamilyNs::Ccda { .. } = &self.family_ns {
+            let (root, extension) = e
+                .full_url
+                .as_deref()
+                .and_then(|u| u.strip_prefix("urn:hl7ii:"))
+                .and_then(|u| u.split_once(':'))?;
+            return family::intake::Stream::new(NsKind::CcdaRoot, Some(root), patient, Some(extension));
+        }
+        let id = py::get_truthy(Some(&e.resource), "id").map(|id| py::py_str(Some(id)))?;
+        let resource = format!("{}/{id}", e.rtype());
+        match &self.family_ns {
+            FamilyNs::File => {
+                family::intake::Stream::new(NsKind::FhirBase, full_url_base(e).as_deref(), patient, Some(&resource))
+            }
+            FamilyNs::Signer(iss) => {
+                family::intake::Stream::new(NsKind::ShcSigner, Some(iss), patient, Some(&resource))
+            }
+            FamilyNs::Connector { base, .. } => {
+                family::intake::Stream::new(NsKind::Connector, base.as_deref(), patient, Some(&resource))
+            }
+            FamilyNs::Ccda { .. } => None,
+        }
+    }
+
     /// A relative (v0.3): auto-accepted under the same rule as records, held in review otherwise.
     async fn family(
         &mut self,
@@ -1409,6 +1927,53 @@ impl Run<'_> {
                 &mut checks,
             )
             .await?;
+        // the relative's own subject decides its identity and its stream, never the bundle's alone
+        let subject = self.family_subject(e);
+        // every relative read from a file is frozen as an observation, on the local path too
+        let obs = family::intake::store(
+            &mut *conn,
+            &family::intake::Receipt {
+                household: self.profile.household_id,
+                document: self.document_id,
+                locator: format!("{}{}", self.bundle_key, e.pointer),
+                stream: self.family_stream(e, subject.patient.as_deref()),
+                resource: &e.resource,
+                member,
+            },
+        )
+        .await?;
+        let src = self.src(reference, None);
+        // An assistant-supplied bundle holds every relative for review on the local path, as in v1.0.4.
+        let routed = if self.reviewed_ingest {
+            family::intake::Routed::Local { adopt: None }
+        } else {
+            family::intake::route(
+                &mut *conn,
+                &obs,
+                self.profile.id,
+                member,
+                &src,
+                skip || previous.is_some(),
+                subject.identity == "matched" || (self.placed && subject.bundle),
+            )
+            .await?
+        };
+        let adopt = match routed {
+            family::intake::Routed::Local { adopt } => adopt,
+            family::intake::Routed::Published { .. } => {
+                self.summary.accepted += 1;
+                return Ok(true);
+            }
+            family::intake::Routed::Queued(_) => {
+                self.summary.queued += 1;
+                self.count(&["shared_relative".to_string()]);
+                return Ok(true);
+            }
+            family::intake::Routed::Replay => {
+                self.skipped("duplicate");
+                return Ok(false);
+            }
+        };
         if skip {
             self.skipped("duplicate");
             return Ok(false);
@@ -1419,10 +1984,12 @@ impl Run<'_> {
             "structured_partial"
         };
         let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
-        let decision = auto_accept(1.0, &checks, allowance, self.identity, DEFAULT_THRESHOLD);
-        let src = self.src(reference, None);
+        let decision = auto_accept(1.0, &checks, allowance, &subject.identity, DEFAULT_THRESHOLD);
         if decision.auto {
-            family::add(conn, member, &SrcRef::New(src), "import", None, None).await?;
+            let added = family::add(&mut *conn, member, &SrcRef::New(src), "import", None, None).await?;
+            if let Some(ancestor) = adopt {
+                family::intake::suggest_adopt(conn, &obs, self.profile.id, added.id, ancestor).await?;
+            }
             self.summary.accepted += 1;
             return Ok(true);
         }
@@ -1432,7 +1999,7 @@ impl Run<'_> {
             "src": serde_json::to_value(&src)?,
             "supersedes": previous.map(|p| p.to_string()),
             "checks": serde_json::to_value(&checks)?,
-            "identity": self.identity,
+            "identity": subject.identity,
             "why_not": decision.why_not,
             "resource_type": e.rtype(),
             "json_pointer": e.pointer,
@@ -1478,10 +2045,52 @@ pub(crate) fn by_reference(r: &Value) -> bool {
 
 /// Whether the mapper read `m` as sensitive: a record's or a relative's own tags. An Observation's
 /// tags are its resource's `meta.security`, which [`Run::one`] reads for every entry.
+/// The mapper's reading of entry `e` for profile `pid`; None for a type with no table. `resolve`
+/// finds a medication's referenced Medication.
+fn map_with<'a>(e: &'a Entry, pid: Uuid, resolve: impl Fn(Option<&str>) -> Option<&'a Value>) -> Option<Mapped> {
+    let r = &e.resource;
+    match e.rtype() {
+        "Observation" => Some(mapping::observation(r)),
+        "Condition" => Some(mapping::condition(r, pid)),
+        "AllergyIntolerance" => Some(mapping::allergy(r, pid)),
+        "Immunization" => Some(mapping::immunization(r, pid)),
+        "Procedure" => Some(mapping::procedure(r, pid)),
+        "Encounter" => Some(mapping::encounter(r, pid)),
+        "MedicationStatement" | "MedicationRequest" => Some(mapping::medication(r, pid, resolve)),
+        "FamilyMemberHistory" => Some(mapping::family_member_history(r, pid)),
+        _ => None,
+    }
+}
+
+/// Whether entry `e` carries a sensitivity label of its own: a category label, or the generic
+/// restriction OwnHealth's export writes for a relative that is sensitive through its files
+/// ([`mapping::is_sensitive`]).
+fn labelled(e: &Entry) -> bool {
+    mapping::is_sensitive(&e.resource)
+}
+
+/// How many entries of `file`, read as an upload for `profile`, are sensitive, its labelled Bundles
+/// included: the `sensitive` count an import of it writes ([`Run::scan`]). A SMART Health Card
+/// document scans every card with it before any card's relative routes (#305 review round 4).
+pub fn file_sensitive(file: &Read, profile: Uuid) -> i64 {
+    let index = Index::of(&file.entries);
+    let sensitive = file
+        .entries
+        .iter()
+        .filter(|e| {
+            labelled(e)
+                || (!is_context(e.rtype())
+                    && mapped_sensitive(map_with(e, profile, |reference| index.resolve(reference)).as_ref()))
+        })
+        .count();
+    i64::try_from(sensitive).unwrap_or(i64::MAX) + file.labelled_bundles
+}
+
 fn mapped_sensitive(m: Option<&Mapped>) -> bool {
     match m {
+        // gate: labels, a clinical record has no restriction; a relative's is in `is_sensitive`
         Some(Mapped::Record { record, .. }) => !record.common().sensitivity.is_empty(),
-        Some(Mapped::Family { member, .. }) => !member.sensitivity.is_empty(),
+        Some(Mapped::Family { member, .. }) => member.is_sensitive(),
         _ => false,
     }
 }
@@ -1848,6 +2457,496 @@ mod inherit_tests {
                 ]
             );
             assert_eq!(mapping::sensitivity(&e.resource), ["mental_health", "sexual_health"]);
+        }
+    }
+
+    /// One table over every shape of a relative's `patient.reference` (#305 review round 4,
+    /// findings 5 and 8): only an exact match names a Patient, and a Patient the file left out is
+    /// never named, not even in a file that holds no Patient.
+    #[test]
+    fn a_relative_names_its_patient_only_by_exact_reference() {
+        let entry = |url: Option<&str>, resource: Value| Entry {
+            pointer: "/".into(),
+            resource,
+            full_url: url.map(str::to_string),
+        };
+        let patient = |url: Option<&str>, id: &str| entry(url, json!({"resourceType": "Patient", "id": id}));
+        let relative = |url: Option<&str>, reference: Option<&str>| {
+            let mut r = json!({"resourceType": "FamilyMemberHistory", "id": "r"});
+            if let Some(reference) = reference {
+                r["patient"] = json!({"reference": reference});
+            }
+            entry(url, r)
+        };
+        let one = "https://one.example/fhir";
+        let two = "https://two.example/fhir";
+        let p1 = patient(Some(&format!("{one}/Patient/p")), "p");
+        let p2 = patient(Some(&format!("{two}/Patient/p")), "p");
+        let q = patient(Some("urn:uuid:7d1c0a52-1f0e-4c1a-9a8e-2b8c1f0e4c1a"), "q");
+        let bare = patient(None, "b");
+        let card = patient(Some("resource:0"), "c");
+        let p3 = patient(Some("https://three.example/fhir/Patient/p"), "p");
+        let unplaced = patient(None, "p");
+        let misfiled = patient(Some(&format!("{one}/Patient/p")), "q");
+        let rel_one = format!("{one}/FamilyMemberHistory/r");
+        let rel_two = format!("{two}/FamilyMemberHistory/r");
+        // what the case shows, the relative's fullUrl, its reference, the file's Patients, the answer
+        type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Vec<&'a Entry>, Named);
+        let cases: Vec<Case<'_>> = vec![
+            ("relative", None, Some("Patient/b"), vec![&bare], Named::Patient(0)),
+            (
+                "relative, versioned",
+                None,
+                Some("Patient/b/_history/3"),
+                vec![&bare],
+                Named::Patient(0),
+            ),
+            (
+                "relative, other id",
+                None,
+                Some("Patient/c"),
+                vec![&bare],
+                Named::Nothing,
+            ),
+            (
+                "absolute",
+                None,
+                Some("https://one.example/fhir/Patient/p"),
+                vec![&p1, &q],
+                Named::Patient(0),
+            ),
+            (
+                "absolute, another server",
+                None,
+                Some("https://two.example/fhir/Patient/p"),
+                vec![&p1],
+                Named::Nothing,
+            ),
+            (
+                "absolute, versioned",
+                None,
+                Some("https://one.example/fhir/Patient/p/_history/1"),
+                vec![&p1],
+                Named::Patient(0),
+            ),
+            (
+                "urn:uuid",
+                None,
+                Some("urn:uuid:7d1c0a52-1f0e-4c1a-9a8e-2b8c1f0e4c1a"),
+                vec![&p1, &q],
+                Named::Patient(1),
+            ),
+            (
+                "urn:uuid, absent",
+                None,
+                Some("urn:uuid:00000000-0000-4000-8000-000000000000"),
+                vec![&q],
+                Named::Nothing,
+            ),
+            (
+                "absent from a file with no Patient",
+                None,
+                Some("Patient/absent"),
+                vec![],
+                Named::Nothing,
+            ),
+            (
+                "absent absolute, no Patient",
+                None,
+                Some("https://one.example/fhir/Patient/p"),
+                vec![],
+                Named::Nothing,
+            ),
+            (
+                "other resource type",
+                None,
+                Some("Group/b"),
+                vec![&bare],
+                Named::Nothing,
+            ),
+            (
+                "other type, same tail",
+                None,
+                Some("Practitioner/p"),
+                vec![&p1],
+                Named::Nothing,
+            ),
+            ("no reference, one Patient", None, None, vec![&bare], Named::Patient(0)),
+            ("no reference, no Patient", None, None, vec![], Named::FileWide),
+            (
+                "no reference, several Patients",
+                None,
+                None,
+                vec![&p1, &q],
+                Named::Nothing,
+            ),
+            (
+                "several share the id, no base",
+                None,
+                Some("Patient/p"),
+                vec![&p1, &p2],
+                Named::Nothing,
+            ),
+            (
+                "several share the id, base picks",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&p1, &p2],
+                Named::Patient(0),
+            ),
+            ("empty reference", None, Some(""), vec![&bare], Named::Patient(0)),
+            (
+                "health card resource:n",
+                None,
+                Some("resource:0"),
+                vec![&card],
+                Named::Patient(0),
+            ),
+            (
+                "health card, another entry",
+                None,
+                Some("resource:1"),
+                vec![&card],
+                Named::Nothing,
+            ),
+            (
+                "a fullUrl two Patients share",
+                None,
+                Some("https://one.example/fhir/Patient/p"),
+                vec![&p1, &p1],
+                Named::Nothing,
+            ),
+            // round 5: a relative reference binds across bases only when the bases match
+            (
+                "one Patient with the id, at another base",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&p2],
+                Named::Nothing,
+            ),
+            (
+                "one Patient with the id, at the relative's base",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&p1],
+                Named::Patient(0),
+            ),
+            (
+                "one Patient with the id and no fullUrl, relative with a base",
+                Some(rel_one.as_str()),
+                Some("Patient/b"),
+                vec![&bare],
+                Named::Patient(0),
+            ),
+            // round 6: the no-`fullUrl` fallback stands only for the one Patient with the id
+            (
+                "one with no fullUrl beside one at another base",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&p2, &unplaced],
+                Named::Nothing,
+            ),
+            (
+                "one with no fullUrl beside one at another base, the other order",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&unplaced, &p2],
+                Named::Nothing,
+            ),
+            (
+                "one with no fullUrl beside one at the relative's base",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&unplaced, &p1],
+                Named::Patient(1),
+            ),
+            (
+                "two with the id and no fullUrl",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&unplaced, &unplaced],
+                Named::Nothing,
+            ),
+            (
+                "several share the id, none at the relative's base",
+                Some(rel_two.as_str()),
+                Some("Patient/p"),
+                vec![&p1, &p3],
+                Named::Nothing,
+            ),
+            (
+                "versioned, at the relative's base",
+                Some(rel_one.as_str()),
+                Some("Patient/p/_history/2"),
+                vec![&p2, &p1],
+                Named::Patient(1),
+            ),
+            // round 5: only `/_history/<one non-empty segment>` is a version
+            (
+                "empty version",
+                None,
+                Some("Patient/b/_history/"),
+                vec![&bare],
+                Named::Nothing,
+            ),
+            (
+                "version with more segments",
+                None,
+                Some("Patient/b/_history/1/extra"),
+                vec![&bare],
+                Named::Nothing,
+            ),
+            (
+                "absolute, empty version",
+                None,
+                Some("https://one.example/fhir/Patient/p/_history/"),
+                vec![&p1],
+                Named::Nothing,
+            ),
+            (
+                "absolute, version with more segments",
+                None,
+                Some("https://one.example/fhir/Patient/p/_history/1/x"),
+                vec![&p1],
+                Named::Nothing,
+            ),
+            (
+                "history without a version",
+                None,
+                Some("Patient/b/_history"),
+                vec![&bare],
+                Named::Nothing,
+            ),
+            ("trailing slash", None, Some("Patient/b/"), vec![&bare], Named::Nothing),
+            ("contained", None, Some("#b"), vec![&bare], Named::Nothing),
+            // round 6: the reference's `fullUrl` holds a Patient with another id
+            (
+                "a Patient at the reference's fullUrl with another id",
+                Some(rel_one.as_str()),
+                Some("Patient/p"),
+                vec![&misfiled],
+                Named::Nothing,
+            ),
+        ];
+        for (shape, url, reference, patients, want) in cases {
+            assert_eq!(
+                named_patient(&relative(url, reference), &Patients::of(patients)),
+                want,
+                "{shape}"
+            );
+        }
+    }
+
+    /// A relative that names its patient by identifier, with no reference, names the one Patient that
+    /// carries that identifier: an identifier is an identity, never a missing reference, so the
+    /// single-Patient fallback does not apply to it (#305 review round 6).
+    #[test]
+    fn a_patient_identifier_names_only_the_patient_that_carries_it() {
+        let entry = |resource: Value| Entry {
+            pointer: "/".into(),
+            resource,
+            full_url: None,
+        };
+        let patient =
+            |id: &str, identifier: Value| entry(json!({"resourceType": "Patient", "id": id, "identifier": identifier}));
+        let relative =
+            |patient: Value| entry(json!({"resourceType": "FamilyMemberHistory", "id": "r", "patient": patient}));
+        let reg = "urn:synthetic-register";
+        let ana = patient("a", json!([{"system": reg, "value": "ana"}]));
+        let ben = patient(
+            "b",
+            json!([{"system": reg, "value": "ben"}, {"system": "urn:other", "value": "x"}]),
+        );
+        let twin = patient("t", json!([{"system": reg, "value": "ana"}]));
+        // a `|` inside a system or a value: joined with a delimiter, these two would be one key
+        let pipe_value = patient("v", json!([{"system": "a", "value": "b|c"}]));
+        let pipe_system = patient("s", json!([{"system": "a|b", "value": "c"}]));
+        let by = |system: Option<&str>, value: &str| match system {
+            Some(system) => json!({"identifier": {"system": system, "value": value}}),
+            None => json!({"identifier": {"value": value}}),
+        };
+        type Case<'a> = (&'a str, Value, Vec<&'a Entry>, Named);
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "another person's identifier, one Patient",
+                by(Some(reg), "ben"),
+                vec![&ana],
+                Named::Nothing,
+            ),
+            (
+                "its own identifier, one Patient",
+                by(Some(reg), "ana"),
+                vec![&ana],
+                Named::Patient(0),
+            ),
+            (
+                "the identifier of the second Patient",
+                by(Some(reg), "ben"),
+                vec![&ana, &ben],
+                Named::Patient(1),
+            ),
+            (
+                "any identifier the Patient carries",
+                by(Some("urn:other"), "x"),
+                vec![&ana, &ben],
+                Named::Patient(1),
+            ),
+            (
+                "two Patients carry it",
+                by(Some(reg), "ana"),
+                vec![&ana, &twin],
+                Named::Nothing,
+            ),
+            (
+                "the value under another system",
+                by(Some("urn:other"), "ana"),
+                vec![&ana],
+                Named::Nothing,
+            ),
+            (
+                "no system is not a wildcard",
+                by(None, "ana"),
+                vec![&ana],
+                Named::Nothing,
+            ),
+            (
+                "an identifier with no value",
+                json!({"identifier": {"system": reg}}),
+                vec![&ana],
+                Named::Nothing,
+            ),
+            (
+                "an identifier, no Patient in the file",
+                by(Some(reg), "ana"),
+                vec![],
+                Named::Nothing,
+            ),
+            (
+                "a `|` in the system is not a `|` in the value",
+                by(Some("a|b"), "c"),
+                vec![&pipe_value, &pipe_system],
+                Named::Patient(1),
+            ),
+            (
+                "a `|` in the value is not a `|` in the system",
+                by(Some("a"), "b|c"),
+                vec![&pipe_value, &pipe_system],
+                Named::Patient(0),
+            ),
+            // controls: with no identity at all, the file's only Patient, or the file's own person
+            (
+                "no identity, one Patient",
+                json!({"display": "Ana"}),
+                vec![&ana],
+                Named::Patient(0),
+            ),
+            ("no identity, no Patient", json!({}), vec![], Named::FileWide),
+        ];
+        for (shape, subject, patients, want) in cases {
+            assert_eq!(
+                named_patient(&relative(subject), &Patients::of(patients)),
+                want,
+                "{shape}"
+            );
+        }
+    }
+
+    /// The Patient a file is about is resolved once ([`file_subject`]) and both the bundle's identity
+    /// and the relatives it vouches for read it (#328 review round 4). Each case is one the two used to
+    /// answer apart: an identifier-only subject, the same `Patient.id` at two bases, and a file with no
+    /// Composition subject and several Patients, which is about no one rather than its first Patient.
+    #[test]
+    fn a_file_is_about_the_one_patient_its_subject_names() {
+        let entry = |url: Option<&str>, resource: Value| Entry {
+            pointer: "/".into(),
+            resource,
+            full_url: url.map(str::to_string),
+        };
+        let one = "https://one.example/fhir";
+        let two = "https://two.example/fhir";
+        let lucia = entry(
+            None,
+            json!({"resourceType": "Patient", "id": "lucia",
+                   "identifier": [{"system": "urn:synthetic-register", "value": "lucia-1"}]}),
+        );
+        let alex = entry(
+            None,
+            json!({"resourceType": "Patient", "id": "alex",
+                   "identifier": [{"system": "urn:mrn", "value": "alex-1"}]}),
+        );
+        let p_one = entry(
+            Some(&format!("{one}/Patient/p")),
+            json!({"resourceType": "Patient", "id": "p"}),
+        );
+        let p_two = entry(
+            Some(&format!("{two}/Patient/p")),
+            json!({"resourceType": "Patient", "id": "p"}),
+        );
+        let pipe_value = entry(
+            None,
+            json!({"resourceType": "Patient", "id": "v", "identifier": [{"system": "a", "value": "b|c"}]}),
+        );
+        let pipe_system = entry(
+            None,
+            json!({"resourceType": "Patient", "id": "s", "identifier": [{"system": "a|b", "value": "c"}]}),
+        );
+        let composition = |url: Option<&str>, subject: Option<Value>| {
+            let mut c = json!({"resourceType": "Composition", "id": "c"});
+            if let Some(subject) = subject {
+                c["subject"] = subject;
+            }
+            entry(url, c)
+        };
+        let at_one = format!("{one}/Composition/c");
+        // what the case shows, the file's entries, the answer as an index in its Patients
+        type Case<'a> = (&'a str, Vec<&'a Entry>, Option<usize>);
+        let by_identifier = composition(
+            None,
+            Some(json!({"identifier": {"system": "urn:mrn", "value": "alex-1"}})),
+        );
+        let by_reference = composition(Some(&at_one), Some(json!({"reference": "Patient/p"})));
+        let absent = composition(None, Some(json!({"reference": "Patient/bruno"})));
+        let no_subject = composition(None, None);
+        let null_subject = composition(None, Some(Value::Null));
+        let pipe = composition(None, Some(json!({"identifier": {"system": "a|b", "value": "c"}})));
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "an identifier-only subject",
+                vec![&lucia, &alex, &by_identifier],
+                Some(1),
+            ),
+            (
+                "the same Patient.id at two bases, read at the Composition's base",
+                vec![&p_one, &p_two, &by_reference],
+                Some(0),
+            ),
+            (
+                "the same Patient.id at two bases, the Composition at the other",
+                vec![&p_two, &p_one, &by_reference],
+                Some(1),
+            ),
+            ("no Composition, two Patients", vec![&alex, &lucia], None),
+            (
+                "a Composition with no subject, two Patients",
+                vec![&alex, &lucia, &no_subject],
+                None,
+            ),
+            ("a null subject, two Patients", vec![&alex, &lucia, &null_subject], None),
+            ("a subject the file does not hold", vec![&lucia, &absent], None),
+            ("a `|` inside a system", vec![&pipe_value, &pipe_system, &pipe], Some(1)),
+            // controls: the only Patient of a file with no subject; no Patient at all
+            ("no Composition, one Patient", vec![&alex], Some(0)),
+            (
+                "a Composition with no subject, one Patient",
+                vec![&no_subject, &lucia],
+                Some(0),
+            ),
+            ("no Patient", vec![&no_subject], None),
+        ];
+        for (shape, entries, want) in cases {
+            let entries: Vec<Entry> = entries.into_iter().cloned().collect();
+            let patients = Patients::of(entries.iter().filter(|e| e.rtype() == "Patient").collect());
+            assert_eq!(file_subject(&entries, &patients), want, "{shape}");
         }
     }
 }

@@ -181,6 +181,7 @@ impl NoteRow {
     }
 
     pub fn is_sensitive(&self) -> bool {
+        // gate: labels, a note's own labels; a relative it names is checked through `family::gate`
         !self.sensitivity.is_empty()
     }
 }
@@ -383,22 +384,11 @@ async fn validate_links(
         }
     }
     if !relative_ids.is_empty() {
-        // A shared relative's sensitivity is its ancestor's, which `family_member_access` reads.
-        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
-            "select m.id, m.ancestor_id is not null, access.sensitive from family_member m \
-             join family_member_access access on access.id = m.id \
-             where m.profile_id = $1 and m.status = 'current' and m.id = any($2)",
-        )
-        .bind(perm.profile.id)
-        .bind(relative_ids)
-        .fetch_all(&mut *conn)
-        .await?;
-        let visible: HashSet<Uuid> = rows
-            .into_iter()
-            .filter(|(_, shared, sensitive)| crate::family::relative_visible(&own, *shared, *sensitive))
-            .map(|(id, _, _)| id)
-            .collect();
-        if relative_ids.iter().any(|id| !visible.contains(id)) {
+        // A shared relative's sensitivity is its ancestor's, which the family gate reads.
+        if !crate::family::gate::hidden_among(&mut *conn, &own, relative_ids, true)
+            .await?
+            .is_empty()
+        {
             return Err(Error::NotFound(
                 "One or more referenced relatives are not available.".into(),
             ));
@@ -415,12 +405,8 @@ struct ResolvedQuote {
 
 /// Keep the profile-before-document lock order used by document metadata writes.
 async fn lock_quote_profile(conn: &mut PgConnection, profile: Uuid, quotes: &[NoteQuoteIn]) -> Result<()> {
-    if !quotes.is_empty() {
-        sqlx::query("select id from profile where id = $1 for share")
-            .bind(profile)
-            .fetch_optional(conn)
-            .await?
-            .ok_or_else(|| Error::NotFound("This profile is unavailable.".into()))?;
+    if !quotes.is_empty() && !crate::access::lock_profile_for_share(conn, profile).await? {
+        return Err(Error::NotFound("This profile is unavailable.".into()));
     }
     Ok(())
 }
@@ -687,7 +673,7 @@ async fn insert_quotes(
 }
 
 /// Drop the linked visit and relative handles the caller could not read on their own: a sensitive
-/// visit without `read:sensitive`, and a relative the family list hides (`family::relative_visible`).
+/// visit without `read:sensitive`, and a relative the family list hides (`family::gate`).
 async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows: &mut [NoteRow]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
@@ -715,17 +701,7 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
     let hidden_rels: HashSet<Uuid> = if rel_ids.is_empty() {
         HashSet::new()
     } else {
-        let rels: Vec<(Uuid, bool, bool)> = sqlx::query_as(
-            "select m.id, m.ancestor_id is not null, access.sensitive from family_member m \
-             join family_member_access access on access.id = m.id where m.id = any($1)",
-        )
-        .bind(&rel_ids)
-        .fetch_all(&mut *conn)
-        .await?;
-        rels.into_iter()
-            .filter(|(_, shared, sensitive)| !crate::family::relative_visible(perm, *shared, *sensitive))
-            .map(|(id, _, _)| id)
-            .collect()
+        crate::family::gate::hidden_among(&mut *conn, perm, &rel_ids, false).await?
     };
     for r in rows {
         if r.visit_id.is_some_and(|id| hidden_visits.contains(&id)) {
@@ -1134,6 +1110,7 @@ pub async fn add_note(
         ));
     }
     let (title, sensitivity, relative_ids) = validate_note_input(input, false)?;
+    // gate: labels, the note's own labels
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
     }
@@ -1263,6 +1240,7 @@ pub async fn correct_note(
     let allow_legacy = LEGACY_NOTE_KINDS.contains(&old.kind.as_str());
     let (title, sensitivity, relative_ids) = validate_note_input(&effective_input, allow_legacy)?;
 
+    // gate: labels, the note's own labels
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
     }

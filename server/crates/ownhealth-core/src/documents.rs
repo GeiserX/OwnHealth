@@ -1118,54 +1118,13 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
     if reviewed { "agent" } else { allowance }
 }
 
-const SENSITIVE_FACT_TABLES: [&str; 7] = [
-    "condition",
-    "medication_statement",
-    "allergy",
-    "immunization",
-    "procedure",
-    "encounter",
-    "note",
-];
-
-/// The payload keys of a held review row whose value carries `sensitivity`: `candidate_row`
-/// (`observation`), and a FHIR import's held record (`record`) or relative (`member`).
-const HELD_VALUES: [&str; 3] = ["observation", "record", "member"];
-
 /// The rule of `document_is_sensitive` as a SQL boolean over `doc` (a bind like `$1` or a column
-/// like `d.id`), for queries that must leave sensitive documents out.
+/// like `d.id`), for queries that must leave sensitive documents out. The rule lives once, in the
+/// SQL function `oh_document_is_sensitive` (migration 1394), because the shared family views use it
+/// too: a fact table row, a held review row (an observation, a record or a relative), a medication
+/// label, the document's `unprojected`/`sensitive` flags, or a family source observation it holds.
 pub fn sensitive_document_sql(doc: &str) -> String {
-    let via_src = SENSITIVE_FACT_TABLES
-        .iter()
-        .map(|t| {
-            format!(
-                "exists (select 1 from {t} f join src s on s.id = f.src_id where s.document_id = {doc} \
-                 and cardinality(f.sensitivity) > 0)"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" or ");
-    // a held row's value: a candidate row's observation, a FHIR import's record or relative
-    let held = HELD_VALUES
-        .iter()
-        .map(|k| {
-            format!(
-                "(jsonb_typeof(r.payload->'{k}'->'sensitivity') = 'array' \
-                 and jsonb_array_length(r.payload->'{k}'->'sensitivity') > 0)"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" or ");
-    format!(
-        "(exists (select 1 from observation o left join src s on s.id = o.src_id \
-         where (o.document_id = {doc} or s.document_id = {doc}) and cardinality(o.sensitivity) > 0) \
-         or exists (select 1 from review_item r where r.document_id = {doc} and ({held})) \
-         or exists (select 1 from medication_label l join medication_statement m on m.id = l.medication_id \
-         where l.document_id = {doc} and cardinality(m.sensitivity) > 0) \
-         or exists (select 1 from document u where u.id = {doc} \
-         and (u.flags->'unprojected' is not null or u.flags->'sensitive' is not null)) \
-         or {via_src})"
-    )
+    format!("oh_document_is_sensitive({doc})")
 }
 
 /// True when any value read from this document is sensitive (mental health, reproductive, sexual

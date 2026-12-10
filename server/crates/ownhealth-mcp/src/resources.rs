@@ -186,6 +186,7 @@ async fn make_call<'c>(
         limits: lim,
         tool: tool.into(),
         majority,
+        family_history: None,
     })
 }
 

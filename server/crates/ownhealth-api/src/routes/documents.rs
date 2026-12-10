@@ -805,6 +805,23 @@ pub async fn reassign_document(
     use ownhealth_ingest_structured::retract::{imports_family_members, try_lock_export_document};
 
     let target_ref = Uuid::parse_str(profile).map_or(ProfileRef::Name(profile), ProfileRef::Id);
+    // A move of a document with shared-relative placements closes and opens them, which writes the
+    // household's history: its head comes before the profile and document locks below (#305
+    // review, finding 9). Only a document of the caller's household takes it: another household's
+    // id waits on nothing. A document with no placements writes no history and takes no head,
+    // unless a first family import adds placements before the locks below are held: the loop
+    // then starts over with the head first (round 2, finding 6).
+    let household_of = async |conn: &mut PgConnection| -> R<Option<Uuid>> {
+        let h: Option<Uuid> = sqlx::query_scalar("select household_id from document where id = $1")
+            .bind(document_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(h.filter(|h| principal.household_id == Some(*h)))
+    };
+    let mut head = false;
+    if household_of(&mut *conn).await?.is_some() {
+        head = ownhealth_core::family::intake::lock_for_document_event(&mut *conn, document_id).await?;
+    }
     let mut attempts = 0usize;
     let target = loop {
         attempts += 1;
@@ -847,9 +864,18 @@ pub async fn reassign_document(
         let target_hint = require(&mut *conn, principal, target_ref, None, Some("import")).await?;
         let target_id = target_hint.profile.id;
 
+        // a file that imports relatives may add an endpoint on the destination: it takes the
+        // destination in the mode that write needs, never a shared lock it would upgrade later
+        let lock_target = async |conn: &mut PgConnection| {
+            if family_import {
+                ownhealth_core::access::lock_own_permission_for_update(conn, principal, target_id).await
+            } else {
+                lock_own_permission(conn, principal, target_id).await
+            }
+        };
         let mut sp = conn.begin().await?;
         let earlier_target = if target_id < source_id {
-            Some(lock_own_permission(&mut sp, principal, target_id).await?)
+            Some(lock_target(&mut sp).await?)
         } else {
             None
         };
@@ -867,13 +893,21 @@ pub async fn reassign_document(
         let target_perm = match earlier_target {
             Some(perm) => perm,
             None if target_id == source_id => source_perm.clone(),
-            None => lock_own_permission(&mut sp, principal, target_id).await?,
+            None => lock_target(&mut sp).await?,
         };
         if !target_perm.can("import") {
             return Err(Error::access_denied("forbidden", "The destination profile does not allow imports.").into());
         }
         if !try_lock_export_document(&mut sp, document_id, Some(source_id), family_import).await? {
             sp.rollback().await?;
+            continue;
+        }
+        if !head && ownhealth_core::family::intake::tracked(&mut sp, document_id).await? {
+            sp.rollback().await?;
+            if let Some(household) = household_of(&mut *conn).await? {
+                ownhealth_core::family::shared::lock_history(&mut *conn, household).await?;
+                head = true;
+            }
             continue;
         }
         // Classification and scope flags may have changed while we waited for the locks.

@@ -526,6 +526,10 @@ pub async fn pull(
         }
         entries.extend(got.entries.into_values());
     }
+    // a pull with no relative stays off the household's family history head (#305 review round 4)
+    let relatives = entries
+        .iter()
+        .any(|e| e["resource"]["resourceType"] == "FamilyMemberHistory");
     let bytes = serde_json::to_vec(&json!({"resourceType": "Bundle", "type": "collection", "entry": entries}))
         .map_err(ownhealth_core::error::Error::from)?;
     let filename = format!("{} · {}.json", source.label, now.format("%Y-%m-%d %H.%M UTC"));
@@ -535,6 +539,11 @@ pub async fn pull(
         .bind(format!("source.pull:{}", source.id))
         .execute(&mut *tx)
         .await?;
+    // the history head before the source and profile locks when the import may publish shared
+    // relatives (#305 review, finding 9)
+    if relatives {
+        ownhealth_core::family::shared::lock_history(&mut tx, source.household_id).await?;
+    }
     let unchanged: Option<bool> = sqlx::query_scalar(
         "select enabled and reconsent_needed_at is null and profile_id = $2            and oauth_grant_id is not distinct from $3 and config->>'patient' = $4            and config#>>'{endpoints,issuer}' = $5 as unchanged from source where id = $1 for share",
     )
@@ -549,11 +558,15 @@ pub async fn pull(
     if unchanged != Some(true) {
         return Err(JobError::permanent(GRANT_CHANGED));
     }
-    let current: Option<Identity> =
-        sqlx::query_as("select display_name, birth_date from profile where id = $1 for no key update")
+    // the row first, through the lock helper (the history head's order check sees it), then its identity
+    let current: Option<Identity> = if ownhealth_core::access::lock_profile_for_update(&mut tx, profile).await? {
+        sqlx::query_as("select display_name, birth_date from profile where id = $1")
             .bind(profile)
             .fetch_optional(&mut *tx)
-            .await?;
+            .await?
+    } else {
+        None
+    };
     if current.as_ref() != Some(&who) {
         return Err(JobError::permanent(PROFILE_CHANGED));
     }
